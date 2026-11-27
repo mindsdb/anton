@@ -86,6 +86,35 @@ def _access_mode_of(vault: "DataVault", engine: str, name: str) -> AccessMode:
     return mode if mode in ("read", "write", "none") else "read"
 
 
+def _mcp_discovery_targets(
+    vault: "DataVault", connections: list[dict[str, str]]
+) -> list[tuple[str, str, bool]]:
+    """Return (engine, connection name, disambiguate) in input order."""
+    # Vault reads (_method_of/_access_mode_of, below) block on a synchronous
+    # HTTP call for the cloud vault (TurnKeyDataVault._fetch) — a pre-existing
+    # limitation shared by every vault caller today (e.g.
+    # restore_namespaced_env), not something introduced or fixable here.
+    # This first pass over `connections` is cheap and sequential regardless;
+    # only the per-connection MCP round-trips below are worth parallelizing.
+    mcp_connections: list[tuple[str, str]] = []
+    for connection in connections:
+        engine, name = connection.get("engine"), connection.get("name")
+        if not engine or not name:
+            continue
+        if _method_of(vault, engine, name) == "mcp":
+            mcp_connections.append((engine, name))
+
+    # A turn with two connections for the same engine (the vault explicitly
+    # supports this — see registry.py's module docstring) needs its tool
+    # names disambiguated by connection, or the second connection's tools
+    # silently collide with the first's under ToolRegistry's
+    # skip-duplicate-by-name behavior. Left out for the common single-
+    # connection case so its tool names stay exactly what they've always been.
+    engine_counts = Counter(engine for engine, _ in mcp_connections)
+
+    return [(engine, name, engine_counts[engine] > 1) for engine, name in mcp_connections]
+
+
 async def discover_mcp_tools_async(
     vault: "DataVault", connections: list[dict[str, str]]
 ) -> tuple[list["ToolDef"], list[McpSession]]:
@@ -100,34 +129,10 @@ async def discover_mcp_tools_async(
     failing to connect or list tools is logged and skipped; it never fails
     the whole turn over one bad connector.
     """
-    # Vault reads (_method_of/_access_mode_of, below) block on a synchronous
-    # HTTP call for the cloud vault (TurnKeyDataVault._fetch) — a pre-existing
-    # limitation shared by every vault caller today (e.g.
-    # restore_namespaced_env), not something introduced or fixable here.
-    # This first pass over `connections` is cheap and sequential regardless;
-    # only the per-connection MCP round-trips below are worth parallelizing.
-    mcp_connections: list[tuple[str, str]] = []
-    for connection in connections:
-        engine, name = connection.get("engine"), connection.get("name")
-        if not engine or not name:
-            continue
-        if _method_of(vault, engine, name) == "mcp":
-            mcp_connections.append((engine, name))
-    if not mcp_connections:
-        return [], []
-
-    # A turn with two connections for the same engine (the vault explicitly
-    # supports this — see registry.py's module docstring) needs its tool
-    # names disambiguated by connection, or the second connection's tools
-    # silently collide with the first's under ToolRegistry's
-    # skip-duplicate-by-name behavior. Left out for the common single-
-    # connection case so its tool names stay exactly what they've always been.
-    engine_counts = Counter(engine for engine, _ in mcp_connections)
-
     results = await asyncio.gather(
         *(
-            _discover_one(vault, engine, name, disambiguate=engine_counts[engine] > 1)
-            for engine, name in mcp_connections
+            _discover_one(vault, engine, name, disambiguate=disambiguate)
+            for engine, name, disambiguate in _mcp_discovery_targets(vault, connections)
         )
     )
 
@@ -225,6 +230,9 @@ async def _open_and_discover(
     is logged and yields `([], None)` with the session closed."""
     try:
         await mcp_session.__aenter__()
+    except asyncio.CancelledError:
+        await close_mcp_sessions([mcp_session])
+        raise
     except Exception:
         log_session_failure(logger, mcp_session, "discover_mcp_tools: failed to open MCP session for %s/%s", engine, name)
         return [], None
@@ -237,9 +245,12 @@ async def _open_and_discover(
             allowed_tools=allowed_tools,
             display_name=display_name,
         )
+    except asyncio.CancelledError:
+        await close_mcp_sessions([mcp_session])
+        raise
     except Exception:
         log_session_failure(logger, mcp_session, "discover_mcp_tools: tool discovery failed for %s/%s", engine, name)
-        await mcp_session.__aexit__(None, None, None)
+        await close_mcp_sessions([mcp_session])
         return [], None
     return tool_defs, mcp_session
 
