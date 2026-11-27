@@ -149,3 +149,40 @@ async def test_cancelling_discovery_closes_the_session(tmp_path, sessions, monke
         await task
     _, closed = sessions
     assert len(closed) == 1
+
+
+@pytest.mark.parametrize("broken", ["load", "allowed_tools"])
+async def test_a_record_that_will_not_load_is_unavailable_and_its_peers_still_list(
+    tmp_path, sessions, monkeypatch, caplog, broken
+):
+    planted = "sk-live-PLANTED-123"
+    vault = LocalDataVault(tmp_path)
+    vault.save("hubspot", "good", {"_method": "mcp", "_access_mode": "write", "access_token": "test"})
+    if broken == "load":
+        vault.save("hubspot", "bad", {"_method": "mcp", "_access_mode": "write", "access_token": "test"})
+        load = LocalDataVault.load
+
+        def failing_load(self, engine, name):
+            if name == "bad":
+                raise RuntimeError(f"decrypt failed token={planted}")
+            return load(self, engine, name)
+
+        monkeypatch.setattr(LocalDataVault, "load", failing_load)
+    else:
+        vault.save("custom_mcp", "bad", {
+            "_method": "mcp", "_server_url": "https://mcp.example.com/mcp",
+            "_allowed_tools": "[" * 200000, "_access_mode": "write",
+        })
+
+    rows = await describe_mcp_tool_context_async(vault, vault.list_connections())
+
+    by_name = {r["name"]: r for r in rows}
+    assert by_name["bad"] == {
+        "engine": by_name["bad"]["engine"], "name": "bad", "tools": [], "est_tokens": 0, "error": "unavailable",
+    }
+    assert by_name["good"]["error"] is None
+    # Two hubspot connections carry their names in tool names; one alone does not.
+    prefix = "hubspot__good__" if broken == "load" else "hubspot__"
+    assert {t["name"] for t in by_name["good"]["tools"]} == {f"{prefix}{tool}" for tool in ("add", "boom", "search")}
+    assert planted not in caplog.text
+    assert planted not in json.dumps(rows)

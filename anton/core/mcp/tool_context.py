@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from typing import TYPE_CHECKING, Literal, TypedDict
 
 from anton.core.mcp.wiring import _discover_one, _mcp_discovery_targets, close_mcp_sessions
@@ -12,6 +13,8 @@ from anton.core.tools.registry import ToolRegistry
 if TYPE_CHECKING:
     from anton.core.datasources.data_vault import DataVault
     from anton.core.tools.tool_defs import ToolDef
+
+logger = logging.getLogger(__name__)
 
 
 class ToolContext(TypedDict):
@@ -34,8 +37,18 @@ def estimate_tool_tokens(definition: dict) -> int:
 
 
 async def _list_and_close(vault: DataVault, engine: str, name: str, disambiguate: bool) -> list[ToolDef] | None:
-    """Return definitions or None on discovery failure, closing the session in its opening task."""
-    tools, session = await _discover_one(vault, engine, name, disambiguate=disambiguate)
+    """Return definitions or None on discovery failure, closing the session in its opening task.
+
+    A failure before a session opens, such as a record that will not load,
+    is this connection's alone: it reads as unavailable and its peers still
+    list. Only the error's type is logged, since its message may carry a value
+    from the record.
+    """
+    try:
+        tools, session = await _discover_one(vault, engine, name, disambiguate=disambiguate)
+    except Exception as exc:
+        logger.warning("tool context: listing failed for %s/%s (%s)", engine, name, type(exc).__name__)
+        return None
     if session is None:
         return None
     # Only the turn needs live handlers. Release this session before waiting for slower peers.
