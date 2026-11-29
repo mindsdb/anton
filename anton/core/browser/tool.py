@@ -10,10 +10,14 @@ confirmations. Only their Done in the browser hands it back, or a host that
 watches for the one box or field a hand-over waits on does it for them.
 
 Some steps never run on the model's word alone, whoever proposed them:
-typing into a secret field is refused, a step that commits something (a
+typing into a secret field is refused, and a step that commits something (a
 submit, a purchase, a message, a deletion) waits for the user's Approve on
-the write gate's card, and on the desktop clicks by position ask once per
-page; on the web they run at once unless they land on a commit control.
+the write gate's card. A click or drag by position runs at once: the web's
+browser holds one only on a commit control (or when set to hold every one),
+and the desktop app approves by itself the card the tool shows for the page
+there, by its Approve line. One that may land in a frame waits for a
+one-step Approve on both: the web's browser holds it as a control it can't
+read, and on the desktop the tool shows the card each time.
 
 ``browser_jev`` (settings) decides how much Jev does:
 
@@ -37,9 +41,11 @@ import json
 import logging
 import re
 import unicodedata
+from collections import Counter, deque
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlparse, urlsplit
 
 import httpx2 as httpx
 from pydantic import ValidationError
@@ -51,8 +57,34 @@ from anton.core.browser.client import (
     BrowserError,
     cut_reason,
 )
-from anton.core.browser.models import ActionResult, Element, HeldStep, Page, SavedTab, Site, StepKey, Tab, WaitFor
-from anton.core.browser.page import CAPTCHA_NAME, format_page, human_check, signature
+from anton.core.browser.models import (
+    ActionResult,
+    Element,
+    FocusedType,
+    FocusOnElement,
+    FocusOnFrame,
+    FocusOnNone,
+    FocusOnUnlisted,
+    Frame,
+    FrameBox,
+    FrameElement,
+    HeldStep,
+    Page,
+    PagePoint,
+    SavedTab,
+    Site,
+    StepKey,
+    Tab,
+    WaitFor,
+)
+from anton.core.browser.page import (
+    CAPTCHA_NAME,
+    PAYMENT_FRAME_EXEMPT,
+    PAYMENT_FRAME_HOSTS,
+    format_page,
+    human_check,
+    signature,
+)
 from anton.core.browser.policy import (
     StepDecision,
     parse_step,
@@ -80,6 +112,17 @@ RISKY_P = 0.5
 DEFAULT_MAX_STEPS = 15
 #: A step that leaves the page unchanged this many times in a row ends the run.
 MAX_STALLS = 2
+#: Quiet steps, which bring no new element to the page, end the run after
+#: this many in a row, whatever the text does: beside a live feed each dead
+#: tab shows new words, so the run tells it from progress only once it comes
+#: around to a tab again.
+MAX_QUIET_STEPS = 8
+#: A scroll that brings the page back to where it was before any of the last
+#: SCROLL_MEMORY steps, with no new element, is a return. Returns repeat a
+#: step from the SCROLL_RETURNS-th in a row: a look back up at a chart and a
+#: scroll down past it again are two, which is reading.
+SCROLL_MEMORY = 4
+SCROLL_RETURNS = 4
 SCROLL_PX = 700
 
 ACTIONS = (
@@ -304,6 +347,14 @@ _MODIFIER_KEYS = frozenset({"alt", "control", "meta", "shift"})
 _KEY_ALIASES = {"enter": "Enter", "return": "Enter", "\n": "Enter", "\r": "Enter", "space": " ", "spacebar": " "}
 _HOLD_RANK = {None: 0, "position": 1, "commit": 2}
 Hold = Literal["commit", "position"]
+#: Keys that change what a radio group or a select has picked: an arrow,
+#: Home, End, PageUp or PageDown checks another radio of the group, which
+#: clicks it, or picks another option, and Space checks the radio that has
+#: the focus.
+_PICKING_KEYS = frozenset({"ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown", " "})
+#: The most controls a card names for a key that may pick one of them, and
+#: the most frames it names for a point that may land in one.
+_CARD_PICKS = 3
 
 
 @dataclass
@@ -329,6 +380,10 @@ class _BrowserState:
     #: Steps the user didn't approve, by (page address, step), with why: never
     #: asked again.
     refused: dict[tuple[str, str], str] = field(default_factory=dict)
+    #: Steps by position the desktop refused for landing in a frame, by
+    #: (page address, step), on a page with a frame the host couldn't place:
+    #: sent again, they ask as a step into that frame (``_frames_under``).
+    refused_into_frame: set[tuple[str, str]] = field(default_factory=set)
     #: Addresses where the user finished a human check; their widget may stay
     #: on the page, and it is never handed over again there.
     checked_urls: set[str] = field(default_factory=set)
@@ -513,6 +568,10 @@ def _track(session: "ChatSession", event: str, **props) -> None:
 
 #: How often a hand-over checks whether the person clicked Done in the browser.
 HANDBACK_POLL_S = 2.0
+#: How long the tool waits for the person's Done after a Take over cut a
+#: step short (``ActionResult.taken_over``), and how often it asks.
+TAKE_OVER_DONE_WAIT_S = 5.0
+TAKE_OVER_POLL_S = 0.25
 
 
 async def _ask(
@@ -592,6 +651,17 @@ async def _elicit_or_elsewhere(session, question_id, request, answered_elsewhere
 # ── actions ────────────────────────────────────────────────────────────────
 
 
+def _host_body(session: "ChatSession", body: dict, *, into_frame: bool = False) -> dict:
+    """``body`` as the host takes it. The desktop app's browser holds no
+    steps itself, so every body it gets says ``into_frame``: whether the
+    person approved a one-step card for a step whose point may land in a
+    frame (``_gate``). The web's browser holds its own steps and gets
+    ``body`` as it is."""
+    if not session._browser_config.in_app:
+        return body
+    return {**body, "into_frame": into_frame}
+
+
 async def _ensure_open(session: "ChatSession", url: str | None = None) -> None:
     """Open the profile's browser session once, and tell the host it is open
     so it shows the browser beside the chat. The event carries the session id
@@ -602,7 +672,9 @@ async def _ensure_open(session: "ChatSession", url: str | None = None) -> None:
         # The host relaunches the browser on the same profile by itself if it
         # was reaped for idleness, so only a new URL needs a call here.
         if url:
-            await state.client.act(session_id=state.session_id, step={"action": "navigate", "url": url, "include_page": False})
+            # A navigate has no point, so it never goes into a frame.
+            step = _host_body(session, {"action": "navigate", "url": url, "include_page": False})
+            await state.client.act(session_id=state.session_id, step=step)
         return
     await state.client.open_session(session_id=state.session_id, url=url)
     state.opened = True
@@ -682,10 +754,159 @@ def _has_position(step: dict) -> bool:
     return any("x" in end or "y" in end for end in _ends(step))
 
 
+class _FrameAt(NamedTuple):
+    """A frame a step's point may land in, as the person saw it on a card:
+    its address and its box."""
+
+    url: str
+    box: FrameBox | None
+
+
+def _frames_under(body: dict, page: Page, *, frame_refused: bool = False) -> frozenset[_FrameAt] | None:
+    """The frames a step by position may land in on ``page``: each frame
+    whose box holds one of its points, and with them each frame the host
+    couldn't place (box None), which may lie over those; or every frame when
+    the boxes can't rule a point out (a point not in screenshot pixels,
+    which the boxes are in, or a point that isn't two numbers). None from a
+    host that sends no ``frames``, which hasn't said where its frames are.
+
+    A point outside every placed frame lands in none: the desktop's browser,
+    the one host that reads it (``_gate``), refuses a press, or a drag's
+    release, that lands in a frame unless the step says ``into_frame``, so
+    one that lands in a frame the host couldn't place is refused there, and
+    the model reads the page again. Once the desktop has refused the step
+    there (``frame_refused``, ``_BrowserState.refused_into_frame``), it
+    lands in the frames the host couldn't place, so sent again it asks as a
+    step into them."""
+    if page.frames is None:
+        return None
+    every = frozenset(_FrameAt(frame.url, frame.box) for frame in page.frames)
+    if body.get("coords") != "screenshot":
+        return every
+    placed = [(_FrameAt(frame.url, frame.box), frame.box) for frame in page.frames if frame.box is not None]
+    under: set[_FrameAt] = set()
+    for end in _ends(body):
+        if "x" not in end and "y" not in end:
+            continue
+        x, y = end.get("x"), end.get("y")
+        if not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (x, y)):
+            return every
+        under |= {at for at, box in placed if box.x <= x < box.x + box.width and box.y <= y < box.y + box.height}
+    unplaced = frozenset(_FrameAt(frame.url, None) for frame in page.frames if frame.box is None)
+    if not under:
+        return unplaced if frame_refused else frozenset()
+    return frozenset(under) | unplaced
+
+
+def _in_frame(body: dict, page: Page, *, frame_refused: bool = False) -> bool:
+    """Whether a step by position may land inside one of the page's frames
+    (``_frames_under``); any point may on a host that sends no ``frames``."""
+    under = _frames_under(body, page, frame_refused=frame_refused)
+    return under is None or bool(under)
+
+
+class _Control(NamedTuple):
+    """A control a frame's read lists, as a press there meets it: its role
+    and accessible name."""
+
+    role: str
+    name: str
+
+
+#: The roles of the controls a press in a frame acts on, which
+#: ``_controls_under`` compares in any case. Both hosts list an element that
+#: takes a press without an ARIA role (a div with an onclick attribute, a
+#: tab stop) as clickable. A div whose click handler comes only from an
+#: event listener isn't in either host's frame read, so a swap of one goes
+#: unseen here. A status, timer, log, marquee, progress bar, meter or alert
+#: changes by design, and an element of any other role takes no press, so
+#: none of them counts.
+_PRESSED_ROLES = frozenset({
+    "button", "link", "checkbox", "radio", "switch", "textbox", "searchbox", "combobox", "listbox", "option",
+    "menuitem", "menuitemcheckbox", "menuitemradio", "tab", "slider", "spinbutton", "treeitem", "gridcell",
+    "clickable",
+})
+
+
+def _controls_under(
+    body: dict, page: Page, *, frame_refused: bool = False,
+) -> dict[_FrameAt, list[tuple[_Control, ...] | None]]:
+    """For each frame a step by position presses in (``_frames_under``), by
+    its address and box, the controls of a ``_PRESSED_ROLES`` role its read
+    on ``page`` lists in view: one tuple per frame, or None for a frame the
+    host didn't read. A drag presses at its ``from``; its drop point may
+    land on a zone that changes by design. The host's read of a frame gives
+    no control's place in it, so each such control in view stands for the
+    one under the point."""
+    press = {**body, "to": None} if body.get("action") == "drag" else body
+    under = _frames_under(press, page, frame_refused=frame_refused) or frozenset()
+    controls: dict[_FrameAt, list[tuple[_Control, ...] | None]] = {}
+    for frame in page.frames or []:
+        at = _FrameAt(frame.url, frame.box)
+        if at in under:
+            in_view = tuple(
+                _Control(el.role.lower(), el.name)
+                for el in frame.elements
+                if el.role.lower() in _PRESSED_ROLES and not el.offscreen
+            )
+            controls.setdefault(at, []).append(in_view if frame.read else None)
+    return controls
+
+
+def _control_swapped(body: dict, *, seen: Page, current: Page, frame_refused: bool = False) -> bool:
+    """Whether a frame the step presses in (``_controls_under``) lists other
+    controls in view on ``current`` than on ``seen``, by role and accessible
+    name, where the host read it on ``seen``. A widget that swaps the button
+    under the point in the same frame, at the same address and box ("See
+    all stores" to "Delete my saved stores"), changes them, and so does a
+    button that comes into a frame whose read listed none; the same button
+    drawn again as a new node doesn't. A frame the host read on ``seen`` and
+    can't read on ``current`` is a change, whatever it listed. A frame it
+    couldn't read on ``seen`` has only its address and box to compare
+    (``_frames_under``)."""
+    was = _controls_under(body, seen, frame_refused=frame_refused)
+    now = _controls_under(body, current, frame_refused=frame_refused)
+    return any(
+        any(listed is not None for listed in lists) and now.get(at) != lists for at, lists in was.items()
+    )
+
+
+def _frames_named(body: dict, page: Page, *, frame_refused: bool = False) -> str:
+    """What a card adds to a step by position for the frames it may land in
+    (``_frames_under``): their addresses, in the page's order, at most
+    ``_CARD_PICKS`` of them. It says only that the point may land there: a
+    frame the host couldn't place is named beside the frame under the
+    point, and when the boxes can't place a point, every frame is under it,
+    the ones far from it too. Empty on a host that sends no ``frames``."""
+    under = _frames_under(body, page, frame_refused=frame_refused)
+    if not under:
+        return ""
+    urls = list(dict.fromkeys(
+        json.dumps(frame.url, ensure_ascii=False) for frame in page.frames or [] if _FrameAt(frame.url, frame.box) in under
+    ))
+    more = f" or {len(urls) - _CARD_PICKS} more" if len(urls) > _CARD_PICKS else ""
+    return f", which may land in the frame {' or '.join(urls[:_CARD_PICKS])}{more}"
+
+
 def _step_body(tc_input: dict) -> dict:
     step = tc_input.get("step")
     if not isinstance(step, dict) or step.get("action") not in STEP_ACTIONS:
         raise ValueError(f"act needs `step` with an action in {', '.join(STEP_ACTIONS)}")
+    if "focused" in step:
+        try:
+            focused = FocusedType.model_validate(step)
+        except ValidationError as exc:
+            raise ValueError(
+                '`focused` goes only on a type step, as {"action": "type", "focused": true, "text": "…"} with '
+                'optional "submit": true, and no element, point or other field'
+            ) from exc
+        return {**focused.model_dump(), "include_page": True}
+    if step.get("action") == "type" and step.get("element") is None:
+        raise ValueError(
+            'type needs `element`, a number from the latest page, or "focused": true to type into the field that '
+            'has the focus, such as a field inside a frame you clicked by pixel: {"action": "type", "focused": true, '
+            '"text": "…"}'
+        )
     # Hosts read "7" as 7. Only a number is checked against the page below,
     # so only a number goes out.
     if any("element" in end and not _is_id(end["element"]) for end in _ends(step)):
@@ -704,7 +925,7 @@ def _element(page: Page, element_id: object) -> Element | None:
     return next((el for el in page.elements if el.id == element_id), None)
 
 
-def _named(el: Element) -> str:
+def _named(el: Element | FrameElement) -> str:
     return f"{el.role} {json.dumps(el.name, ensure_ascii=False)}"
 
 
@@ -727,6 +948,295 @@ def _moved_element(*, seen: Page | None, current: Page, body: dict) -> str | Non
             f"Element [{element_id}] is now {_named(now)}, not the {_named(before)} you read: "
             "the page changed since you last read it."
         )
+    return None
+
+
+#: How many screenshot pixels apart two reads may put a frame that only
+#: scrolled, or frames that scrolled together: each host rounds a box's edges
+#: and the scroll position on its own, the router's pod to the nearest pixel
+#: and the desktop app's outward.
+_FRAME_ROUNDING_PX = 2
+
+
+class _FrameSpot(NamedTuple):
+    """A placed frame as two reads of one page compare it, in screenshot
+    pixels. In this field order, sorting puts a page's frames by address,
+    then left to right, then from the top: an order a scroll leaves alone."""
+
+    url: str
+    x: int
+    width: int
+    y: int
+    height: int
+
+
+def _frame_spots(frames: list[Frame]) -> tuple[list[str], list[_FrameSpot]]:
+    """The addresses of the frames the host couldn't place, and the placed
+    frames, each sorted (``_FrameSpot``)."""
+    unplaced = sorted(frame.url for frame in frames if frame.box is None)
+    placed = sorted(
+        _FrameSpot(frame.url, frame.box.x, frame.box.width, frame.box.y, frame.box.height)
+        for frame in frames if frame.box is not None
+    )
+    return unplaced, placed
+
+
+def _scrolled_in_place(before: list[_FrameSpot], now: list[_FrameSpot], scrolled: int) -> bool:
+    """Whether each placed frame of ``before`` is in its place at the same
+    index of ``now`` (``_frames_moved``): where it was on screen, or moved
+    with the scroll by the same rows as every other frame that moved."""
+    shifts: list[int] = []
+    for was, spot in zip(before, now):
+        if spot == was:
+            continue
+        shift = spot.y - was.y
+        if (
+            not scrolled
+            or (spot.url, spot.x, spot.width) != (was.url, was.x, was.width)
+            or abs(spot.height - was.height) > 1
+            or shift * scrolled > 0
+            or abs(shift) > abs(scrolled) + _FRAME_ROUNDING_PX
+        ):
+            return False
+        shifts.append(shift)
+    return not shifts or max(shifts) - min(shifts) <= _FRAME_ROUNDING_PX
+
+
+#: How many pixels apart two reads may put a frame's at or size, or a
+#: stuck sticky frame's at against the page's scroll: each host rounds
+#: them from fractional parts on its own.
+_PLACE_ROUNDING_PX = 1
+
+
+class _FramePlace(NamedTuple):
+    """A placed frame that carries at, as two reads of one page compare it:
+    its address, where it sits in its document, and its screenshot box."""
+
+    url: str
+    at: PagePoint
+    box: FrameBox
+
+
+def _frame_places(frames: list[Frame]) -> list[_FramePlace] | None:
+    """The placed frames, each with its at, or None when one carries none."""
+    places = [
+        _FramePlace(frame.url, frame.at, frame.box) for frame in frames if frame.box is not None and frame.at is not None
+    ]
+    return places if len(places) == sum(frame.box is not None for frame in frames) else None
+
+
+def _same_place(was: _FramePlace, now: _FramePlace) -> bool:
+    """Whether ``now`` is ``was`` where it was in its document: the same
+    address, at and size, a pixel of rounding apart."""
+    return now.url == was.url and all(
+        abs(a - b) <= _PLACE_ROUNDING_PX
+        for a, b in ((now.at.x, was.at.x), (now.at.y, was.at.y), (now.box.width, was.box.width), (now.box.height, was.box.height))
+    )
+
+
+def _stuck_to_view(was: _FramePlace, now: _FramePlace, scrolled: int) -> bool:
+    """Whether ``now`` is ``was`` held stuck to the view by a sticky element
+    (a sticky ad): the same address and screenshot box, with an at that
+    moved down its document by the page's scroll, a pixel of rounding apart.
+    A frame fixed to the view (a chat widget) keeps its at, so it is in its
+    place by ``_same_place``."""
+    return (
+        now.url == was.url
+        and now.box == was.box
+        and abs(now.at.x - was.at.x) <= _PLACE_ROUNDING_PX
+        and abs(now.at.y - was.at.y - scrolled) <= _PLACE_ROUNDING_PX
+    )
+
+
+def _unpaired(
+    before: list[_FramePlace], now: list[_FramePlace], fits: Callable[[_FramePlace, _FramePlace], bool],
+) -> tuple[list[_FramePlace], list[_FramePlace]]:
+    """What is left of each read once every frame of ``before`` takes the
+    first frame of ``now`` it ``fits``."""
+    left = list(now)
+    rest: list[_FramePlace] = []
+    for was in before:
+        match = next((i for i, spot in enumerate(left) if fits(was, spot)), None)
+        if match is None:
+            rest.append(was)
+        else:
+            del left[match]
+    return rest, left
+
+
+def _frames_moved(seen: Page, current: Page) -> bool:
+    """Whether, between two reads of one page, a frame came or went, or
+    changed address, size or place on the page.
+
+    When every placed frame of both reads carries at, which no scroll moves,
+    the page's or an inner column's, for a frame that scrolls with the
+    content or one fixed to the view, the frames are first compared as a
+    multiset keyed by address, at and size, a pixel of rounding apart
+    (``_same_place``). A frame a sticky element holds stuck to the view
+    keeps its screenshot box while its at moves down the page by the page's
+    scroll, and is in its place too (``_stuck_to_view``); it is paired only
+    after the frames that kept their at, so a scroll that puts it exactly
+    where another frame of its address sits pairs each with its own. When
+    that puts every frame in its place, no frame moved. Otherwise, and on a
+    read without at, the place on the page is inferred from the boxes and
+    the page's scroll, as follows, and a frame moved only when the boxes
+    say so.
+
+    So at only clears a step the boxes refuse, such as one after an inner
+    column's scroll, and never refuses a step the boxes clear. A sticky
+    element that starts or stops holding a frame stuck to the view partway
+    through the page's scroll moves the frame's at by only part of the
+    scroll. One that holds a frame stuck in an inner column moves its at by
+    the column's scroll while its box stays put. at puts neither frame in
+    its place, and the boxes put both there. A frame that moved down an
+    inner column's content by exactly the column's scroll keeps its box
+    too, so it reads as in its place. A sticky element that starts holding
+    one frame partway through the page's scroll while another frame
+    scrolls on moves the two boxes by different rows, so the boxes say a
+    frame moved, and at says so too: that scroll moved the frames, and
+    ``_moved_focus`` refuses a step to the focus the person approved, which
+    the model sends again. A frame that came or went moved before either
+    comparison runs, and one that changed address or size moved by both.
+
+    The boxes are in screenshot pixels and the list goes on-screen first, so
+    a scroll moves every box and may reorder the list. The frames are
+    compared as a multiset keyed by address, each matched in the sorted
+    order ``_FrameSpot`` gives. A frame is in its place when its box is where
+    it was on screen (no scroll, or a frame fixed to the view, such as a chat
+    widget), or when it moved with the scroll: up the screenshot as the page
+    scrolled down, or down as it scrolled up, no farther than the scroll,
+    since a host shrinks a wide view's screenshot and never grows it, and by
+    the same rows as every other frame that moved (``_scrolled_in_place``).
+    A frame fixed to the view (a sticky ad) can share its address, left edge
+    and width with frames that scroll, and then the sorted order may pair it
+    with one of them; so when that order doesn't put every frame in its
+    place, the spots equal in both reads are taken out as fixed and the rest
+    matched again. Both pairings are tried, because a scroll can also put a
+    frame exactly where another of its address was, and then taking that
+    spot out pairs the wrong ones. The page read doesn't say how much the
+    screenshot is shrunk, so frames that all moved together by less than the
+    scroll read as scrolled; a lone frame that moved down the page by
+    exactly the scroll reads as fixed to the view, and a frame in an inner
+    column that scrolled reads as moved. A host that sends no ``frames`` on
+    one read and frames on the other moved them."""
+    if seen.frames is None or current.frames is None:
+        return (seen.frames is None) != (current.frames is None)
+    unplaced, before = _frame_spots(seen.frames)
+    unplaced_now, now = _frame_spots(current.frames)
+    if unplaced != unplaced_now or len(before) != len(now):
+        return True
+    scrolled = current.scroll.y - seen.scroll.y if seen.scroll is not None and current.scroll is not None else 0
+    places, places_now = _frame_places(seen.frames), _frame_places(current.frames)
+    if places is not None and places_now is not None:
+        places, places_now = _unpaired(places, places_now, _same_place)
+        places, places_now = _unpaired(places, places_now, lambda was, now: _stuck_to_view(was, now, scrolled))
+        if not places and not places_now:
+            return False
+    if _scrolled_in_place(before, now, scrolled):
+        return False
+    stayed = Counter(before) & Counter(now)
+    return not _scrolled_in_place(
+        sorted((Counter(before) - stayed).elements()), sorted((Counter(now) - stayed).elements()), scrolled,
+    )
+
+
+def _frames_came_or_went(*, seen: Page, current: Page) -> bool:
+    """Whether, between two reads of one page, frames only came, or only
+    went, each at an address the other read doesn't hold, and every other
+    frame is in its place (``_frames_moved``). A frame that came at an
+    address another frame has, or frames that came while others went, which
+    is how a frame that navigated reads, aren't."""
+    if seen.frames is None or current.frames is None or len(seen.frames) == len(current.frames):
+        return False
+    urls, urls_now = Counter(frame.url for frame in seen.frames), Counter(frame.url for frame in current.frames)
+    came, went = urls_now - urls, urls - urls_now
+    if came and went:
+        return False
+    if any(url in urls and url in urls_now for url in came | went):
+        return False
+
+    def without(page: Page) -> Page:
+        return page.model_copy(update={"frames": [frame for frame in page.frames or [] if frame.url not in came | went]})
+
+    return not _frames_moved(without(seen), without(current))
+
+
+def _focus_holder_moved(*, seen: Page, current: Page) -> str | None:
+    """Why what holds the focus (``Page.focus_on``, both reads carrying it)
+    may not be what held it at the card, or None: another kind, element or
+    frame, or the frame that holds it at another address, size or place on
+    the page, or gone. Keys and a focused type go to the focused document
+    whatever the page draws over it, so frames elsewhere on the page don't
+    count. A focus in a frame ``frames`` doesn't list, on both reads, has no
+    frame to compare; the focus token covers it."""
+    was, now = seen.focus_on, current.focus_on
+    moved = "The focus moved while the card waited, so it may now be on a control the card didn't show."
+    if was.kind != now.kind:
+        return moved
+    if isinstance(was, FocusOnElement) and isinstance(now, FocusOnElement) and was.element != now.element:
+        return moved
+    if not isinstance(was, FocusOnFrame) or not isinstance(now, FocusOnFrame):
+        return None
+    if was.frame is None or now.frame is None:
+        return None if was.frame is None and now.frame is None else moved
+    before = (seen.frames or [])[was.frame:was.frame + 1]
+    after = (current.frames or [])[now.frame:now.frame + 1]
+    if not before or not after or _frames_moved(
+        seen.model_copy(update={"frames": before}), current.model_copy(update={"frames": after}),
+    ):
+        return (
+            "The frame that holds the focus changed while the card waited, so the focus may now be on a control "
+            "the card didn't show."
+        )
+    return None
+
+
+def _moved_focus(*, seen: Page, current: Page, body: dict) -> str | None:
+    """Why the focus a step goes to may not be the one the card showed, or
+    None when nothing says so.
+
+    A press with no element and a focused type go wherever the focus is when
+    the step starts. The desktop's page read names the focused node
+    (``Page.focus``), and inside a frame it can't read, that frame's element,
+    so another token, or one present at one read and absent at the other,
+    says the focus moved: a page's own UI moved it inside its document (a
+    confirm dialog that takes it on its Delete button), into a frame, or
+    from one frame to another. Two reads that both leave it out have nothing
+    to compare.
+
+    When both reads say what holds the focus (``Page.focus_on``), that
+    decides the rest (``_focus_holder_moved``): another element, frame or
+    kind, or the frame that holds it at another address, size or place,
+    refuses the step, and a frame that came, went or changed elsewhere on
+    the page (an ad rotating its creative, a chat widget's greeting) runs
+    it. Otherwise the frames do, as follows.
+
+    A frame that came or went, or changed address, size or place on the page
+    (``_frames_moved``), says a page or a frame may have moved the focus, or
+    the focused frame navigated, which keeps its element's token. With the
+    same token on both reads, frames that only came or only went
+    (``_frames_came_or_went``) say neither: a frame that came isn't the one
+    the focus is in, and the focus leaves a frame that went, which changes
+    the token. Text that changes inside the same frame (a clock) says
+    nothing. Nor does a scroll, the page's or an inner column's, when the
+    boxes read it as one scroll or at puts every frame in its place
+    (``_frames_moved``). So a sticky element that starts holding a frame
+    partway through the page's scroll, or holds one stuck in a scrolling
+    column, runs the step. A scroll that the boxes and at both take for a
+    move refuses it, as on a read without at: one during which a sticky
+    element starts holding one frame while another frame scrolls on refuses
+    the step the person approved, and the model sends it again."""
+    to_focus = body.get("focused") is True or (body.get("action") == "press" and body.get("element") is None)
+    if not to_focus:
+        return None
+    if current.focus != seen.focus:
+        return "The focus moved while the card waited, so it may now be on a control the card didn't show."
+    if seen.focus_on is not None and current.focus_on is not None:
+        return _focus_holder_moved(seen=seen, current=current)
+    if seen.focus is not None and _frames_came_or_went(seen=seen, current=current):
+        return None
+    if _frames_moved(seen, current):
+        return "The page's frames changed while the card waited, so the focus may now be on a control the card didn't show."
     return None
 
 
@@ -857,7 +1367,7 @@ def _picks(step: dict) -> list[str]:
     return [str(v) for v in (value if isinstance(value, list) else [value]) if v is not None]
 
 
-def _select_holds(select: Element | None, picks: list[str]) -> bool:
+def _select_holds(select: Element | FrameElement | None, picks: list[str]) -> bool:
     """Whether picking ``picks`` in ``select`` commits something, as the pod
     holds it: by the select's own name when that reads as an action, or as a
     click on each option it picks, unless the select sorts or filters ("Order
@@ -902,9 +1412,14 @@ def _classify(step: dict, *, url: str, requested: str | None = None, element: El
     """What the step needs before it runs, by the commit list: "commit" (one
     approval runs it once), "position" (one approval covers steps by position
     on this page) or None. ``element`` is the element the step names, the one
-    under the point for a step by position, or the focused one for a press.
-    ``requested`` is the address the page's navigation asked for before a
-    redirect."""
+    under the point for a step by position, or the focused one for a press or
+    a focused type. ``requested`` is the address the page's navigation asked
+    for before a redirect.
+
+    A focused type reaches whatever has the focus, which the tool can't see,
+    so its element is None; each host types it only into a text entry that
+    isn't secret and refuses it anywhere else, so it holds only when it
+    submits or types a line break, as a type into a named text field does."""
     consent = _consent_page(url) or (requested is not None and _consent_page(requested))
     commit_control = element is not None and _commit_name(element.name)
     action = step.get("action")
@@ -917,13 +1432,11 @@ def _classify(step: dict, *, url: str, requested: str | None = None, element: El
     clicks_it = step.get("element") is not None and not _is_text_entry(element) and (consent or commit_control)
     if action == "type":
         text = str(step.get("text", ""))
-        # A line break typed key by key presses Enter too.
+        # A line break typed key by key presses Enter too. The pod host and the
+        # desktop app both insert a typed tab as text and never press the Tab
+        # key, so a typed tab keeps the focus in its field.
         sends = step.get("submit") is True or "\n" in text or "\r" in text
-        # Typed key by key, a Tab moves the focus, and a space after it presses
-        # the control it lands on.
-        tab = text.find("\t")
-        tabs_on = tab >= 0 and " " in text[tab:]
-        return "commit" if (sends and not _is_search(element)) or tabs_on or clicks_it else None
+        return "commit" if (sends and not _is_search(element)) or clicks_it else None
     if action == "press":
         keys = _chord_keys(step.get("key"))
         enter = "Enter" in keys
@@ -962,7 +1475,9 @@ def _touched(page: Page, step: dict) -> list[Element | None]:
     """The elements a step names on the page: a drag's ends, or the step's own.
     A number the page doesn't list reads as an element with no name, which
     holds: the tool can't tell what it is. A press with no element goes to
-    whatever holds the focus, which the tool can't see either."""
+    whatever holds the focus, which the tool can't see either. A focused
+    type goes there too, but each host types it only into a text entry that
+    isn't secret, so it reads as no element (``_classify``)."""
     unknown = Element(id=-1, role="", name="")
     named = [end["element"] for end in _ends(step) if end.get("element") is not None]
     if named:
@@ -982,11 +1497,159 @@ def _note_load(state: _BrowserState, asked: str | None, landed: str) -> None:
     state.redirect = (asked, landed) if asked and landed != asked else None
 
 
-def _hold_of(state: _BrowserState, step: dict, page: Page) -> Hold | None:
-    """The strictest hold over every element the step touches."""
+def _key_picks(page: Page, step: dict, *, consent: bool) -> list[str]:
+    """The controls that commit something a press may check or pick with an
+    arrow, Home, End, PageUp, PageDown or Space (``_PICKING_KEYS``), as a card
+    names them; empty for any other step, or when the keys pick nothing that
+    commits.
+
+    The web's browser holds those keys by what they pick, from its own read
+    of the focus, a frame's included. The desktop's browser holds nothing,
+    so the tool holds them by what the page lists: a radio the commit list
+    holds, or a select whose pick it holds (``_select_holds``), and on a
+    consent page any radio or select. A secret select (``value_hidden``)
+    comes with none of its options, so it holds whatever its name, as a
+    frame the host didn't read does. A press that names a radio may check
+    any other radio the page lists, since the page doesn't say which radios
+    share its group. Past its cap a host leaves elements out
+    (``truncated``), a radio of a listed radio's group or a whole radio
+    group or select among them. So a press that names a radio on a cut page
+    may check a radio the page left out.
+
+    A press with no element goes to whatever has the focus. When the page
+    read says what holds it (``Page.focus_on``) and the press's one key
+    besides modifiers picks, it may pick only there (``_at_the_focus``): at
+    a node the page doesn't list, only when the read says its keys pick
+    (``FocusOnUnlisted.picks``). An option the page lists as an element of
+    its own, as a listbox that keeps the focus on its options does, may be
+    in any list the page lists or left out, since no read says which list
+    holds it. Otherwise, with no
+    focus_on, one the read doesn't match, or another key before the pick
+    (Tab) that may move the focus first, it may pick any such control the
+    page or a read frame lists, or one in a frame the host didn't read, or
+    in any frame of a host that doesn't list its frames, and on a cut page,
+    or with a cut read frame, in a control a list left out, whatever the
+    list shows: Tab steps run at once and may have put the focus there.
+    Such a press already holds when a key of it types, deletes or is Enter
+    or Space (``_classify``); for Space at a commit control the focus is
+    on, the card names that control."""
+    keys = _chord_keys(step.get("key"))
+    if step.get("action") != "press" or not _PICKING_KEYS.intersection(keys):
+        return []
+
+    def pick(el: Element | FrameElement) -> str | None:
+        """What the card names when a key may commit by picking in ``el``."""
+        if el.role == "radio":
+            return _named(el) if consent or _commit_name(el.name) else None
+        if el.options or el.role in ("combobox", "listbox"):
+            # A host sends a secret select with none of its options, so any
+            # of them may commit, as in a frame it didn't read.
+            if el.value_hidden:
+                return f"an option of {_named(el)}, which the browser didn't list"
+            holds = consent or _select_holds(el, [option for option in el.options if option.strip()])
+            return f"an option of {_named(el)}" if holds else None
+        return None
+
+    def left_out(what: str, truncated: bool, where: str) -> list[str]:
+        """What a cut list may have left out that the key may pick."""
+        return [f"{what} {where} didn't list"] if truncated else []
+
+    named = step.get("element")
+    if named is not None:
+        pressed = _element(page, named)
+        if pressed is None or pressed.role != "radio":
+            return []
+        others = [el for el in page.elements if el.role == "radio" and el.id != pressed.id]
+        return [name for name in map(pick, others) if name is not None] + left_out("a radio", page.truncated, "the page")
+    at_the_focus = _at_the_focus(page=page, keys=keys)
+    if isinstance(at_the_focus, FocusOnNone):
+        return []
+    if isinstance(at_the_focus, FocusOnUnlisted):
+        # The read says whether the node's keys pick: a select past the cap
+        # does, a canvas grid doesn't.
+        return ["a radio or an option the page didn't list"] if at_the_focus.picks else []
+    if isinstance(at_the_focus, FocusOnElement):
+        focused = _element(page, at_the_focus.element)
+        if focused.role == "radio":
+            radios = [el for el in page.elements if el.role == "radio"]
+            return [name for name in map(pick, radios) if name is not None] + left_out("a radio", page.truncated, "the page")
+        if focused.role == "option":
+            # A listbox that lists its options as elements keeps the focus
+            # on the option, and no read says which list holds it.
+            lists = [el for el in page.elements if el.role != "radio"]
+            return [name for name in map(pick, lists) if name is not None] + left_out("an option", page.truncated, "the page")
+        # _classify holds every Space with no element; Space presses the
+        # control that has the focus, so the card names it when it commits.
+        if " " in keys and not _is_text_entry(focused) and (consent or _commit_name(focused.name)):
+            return [_named(focused)]
+        return [name for name in [pick(focused)] if name is not None]
+    if isinstance(at_the_focus, FocusOnFrame):
+        if at_the_focus.frame is None:
+            return ["a control in a frame the browser didn't list"]
+        frame = page.frames[at_the_focus.frame]
+        where = f"the frame {json.dumps(frame.url, ensure_ascii=False)}"
+        if not frame.read:
+            return [f"a control in {where} the browser didn't read"]
+        return [name for name in map(pick, frame.elements) if name is not None] + left_out(
+            "a radio or an option", frame.truncated, where,
+        )
+    read = [frame for frame in page.frames or [] if frame.read]
+    in_frames = [el for frame in read for el in frame.elements]
+    picks = [name for name in map(pick, [*page.elements, *in_frames]) if name is not None]
+    picks += left_out("a radio or an option", page.truncated, "the page")
+    for frame in read:
+        picks += left_out("a radio or an option", frame.truncated, f"the frame {json.dumps(frame.url, ensure_ascii=False)}")
+    if page.frames is None:
+        picks.append("a control in a frame the browser didn't list")
+    picks += [
+        f"a control in the frame {json.dumps(frame.url, ensure_ascii=False)} the browser didn't read"
+        for frame in page.frames or [] if not frame.read
+    ]
+    return picks
+
+
+def _at_the_focus(
+    *, page: Page, keys: list[str],
+) -> FocusOnElement | FocusOnFrame | FocusOnUnlisted | FocusOnNone | None:
+    """What holds the focus where a press of ``keys`` with no element picks
+    (``Page.focus_on``), when its one key besides modifiers picks and the
+    read matches it: an element it lists, a frame of its ``frames`` or one
+    they don't list, a node it doesn't list, or nothing. None otherwise: a
+    page read without focus_on, a key before the pick that may move the
+    focus first (Tab), or a focus_on the read doesn't match (an element it
+    doesn't list, a frame past its list, a frame on a read that lists none),
+    so the press holds by the whole page (``_key_picks``)."""
+    pressed = [key for key in keys if key.lower() not in _MODIFIER_KEYS]
+    if len(pressed) != 1 or pressed[0] not in _PICKING_KEYS:
+        return None
+    focus_on = page.focus_on
+    if isinstance(focus_on, FocusOnElement) and _element(page, focus_on.element) is None:
+        return None
+    if isinstance(focus_on, FocusOnFrame) and (
+        page.frames is None or (focus_on.frame is not None and not 0 <= focus_on.frame < len(page.frames))
+    ):
+        return None
+    return focus_on
+
+
+class _Holding(NamedTuple):
+    """What a step needs before it runs on a page (``_hold_of``)."""
+
+    kind: Hold | None
+    #: What its keys may pick that commits something (``_key_picks``).
+    picks: list[str]
+
+
+def _hold_of(state: _BrowserState, step: dict, page: Page) -> _Holding:
+    """The strictest hold over every element the step touches and every
+    control its keys may pick."""
     requested = _requested(state, page)
+    consent = _consent_page(page.url) or (requested is not None and _consent_page(requested))
+    picks = _key_picks(page, step, consent=consent)
     holds = [_classify(step, url=page.url, requested=requested, element=el) for el in _touched(page, step)]
-    return max(holds, key=_HOLD_RANK.__getitem__)
+    if picks:
+        holds.append("commit")
+    return _Holding(kind=max(holds, key=_HOLD_RANK.__getitem__), picks=picks)
 
 
 def _step_key(body: dict) -> str:
@@ -1008,6 +1671,8 @@ def _step_words(body: dict, element: Element | None, held: HeldStep | None = Non
         target = " and ".join(json.dumps(n, ensure_ascii=False) if n.strip() else "an unnamed control" for n in held.names)
         if _has_position(body) or action == "drag":
             return f"{_describe(body)}, on {target}"
+    elif body.get("focused") is True:
+        target = "the focused field"
     elif element is None or _has_position(body):
         return _describe(body)
     else:
@@ -1025,8 +1690,8 @@ def _step_words(body: dict, element: Element | None, held: HeldStep | None = Non
 def _secret_field(element_id: object) -> ToolOutcome:
     return ToolOutcome(
         content=(
-            f"Not typed: element [{element_id}] is a secret field (a password, a code or a card number). "
-            "Only the user fills those: call action=hand_to_user with a one-line reason."
+            f"Not done: element [{element_id}] is a secret field (a password, a code, or a card number the browser "
+            "takes for a payment card's). Only the user fills those: call action=hand_to_user with a one-line reason."
         ),
         ok=False,
         reason="browser_secret_field",
@@ -1047,8 +1712,15 @@ def _not_approved(body: dict, why: str) -> ToolOutcome:
     )
 
 
-def _card_prompt(*, hold: Hold, url: str, step: str, may_commit: bool = False) -> str:
+def _card_prompt(
+    *, hold: Hold, url: str, step: str, may_commit: bool = False, changed: str | None = None, allows_page: bool = False,
+) -> str:
+    """The card's text. ``changed`` is what changed after the person's
+    Approve on the card before (``_gate``), which makes this one ask again.
+    ``allows_page`` says the Approve on a one-step card also allows the
+    page's clicks by position outside its frames (``_gate``)."""
     shown = _fence(f"{url}\n{step}")
+    again = f"{changed} after your Approve, so this asks again. " if changed else ""
     if hold == "position":
         commits = (
             "It may also commit something for you, such as a purchase, a payment, a message, a deletion or a form. "
@@ -1056,70 +1728,173 @@ def _card_prompt(*, hold: Hold, url: str, step: str, may_commit: bool = False) -
         )
         return (
             "**Approve clicks by position on this page?**\n\n"
-            "This step clicks or drags at a point the page's element list doesn't name, so it can't be "
+            f"{again}This step clicks or drags at a point the page's element list doesn't name, so it can't be "
             f"checked first:\n\n{shown}\n\n{commits}"
             "Approve covers clicks and drags by position on this page until it goes to another address. "
+            "A click or drag into an embedded frame still asks each time. "
             "Cancel, Skip or no answer stops it."
         )
+    page = (
+        "Approve also allows clicks and drags by position on this page outside its frames, until it goes to another "
+        "address. "
+        if allows_page else ""
+    )
     return (
         "**Approve this browser step?**\n\n"
-        "This step may commit something for you, such as a purchase, a payment, a message, a deletion "
+        f"{again}This step may commit something for you, such as a purchase, a payment, a message, a deletion "
         f"or a form:\n\n{shown}\n\n"
-        "It runs only if you approve. Cancel, Skip or no answer stops it."
+        f"It runs only if you approve. {page}Cancel, Skip or no answer stops it."
     )
 
 
-async def _gate(session: "ChatSession", *, state: _BrowserState, body: dict, page: Page, risky: bool) -> ToolOutcome | None:
-    """None when the step may be sent on ``page``; otherwise what to answer in
-    its place, before anything is sent. ``act`` and ``run`` both ask it, in
-    every ``browser_jev`` mode, so a step a page talked the model or Jev into
-    still waits for the user. ``risky`` is Jev rating the step as one that
-    commits something.
+async def _gate(
+    session: "ChatSession", *, state: _BrowserState, body: dict, page: Page, risky: bool, changed: str | None = None,
+) -> dict | ToolOutcome:
+    """The body to send when the step may be sent on ``page``; otherwise what
+    to answer in its place, before anything is sent. ``act`` and ``run`` both
+    ask it, in every ``browser_jev`` mode, so a step a page talked the model
+    or Jev into still waits for the user. ``risky`` is Jev rating the step as
+    one that commits something.
 
-    On the web the browser pod holds every step the commit list names,
-    whoever sends it, so those go straight to it and the card comes when it
-    answers ``approval_required`` (``_send_step``). A step by position runs
-    at once there unless it lands on a commit control, which the pod holds as
-    that control's click. Only a step Jev alone flags gets the card first
-    there. The desktop app's browser holds nothing, so this card is the only
-    one it gets."""
+    On the web the browser pod holds every step the commit list names, and a
+    step by position that lands on a commit control (as that control's click)
+    or in a frame (or every step by position, when it is set to), whoever
+    sends it, so those go straight to it and the card comes when it answers
+    ``approval_required`` (``_send_step``).
+    Only a step Jev alone flags gets the card first there. The desktop app's
+    browser holds nothing, so this card is the only one it gets. There a step
+    by position that may land inside a frame (``_in_frame``) gets the
+    one-step card every time, even after clicks by position were approved on
+    the page: the tool can't tell which of a frame's controls a point lands
+    on, so it can't check that one against the commit list. That card names
+    the frames the point may land in (``_frames_named``). When that step's
+    own hold is by position and the page's clicks by position aren't
+    approved yet, its Approve approves them too, and the card says so, so a
+    click into a frame and then one beside it ask once. A press whose
+    arrow, Home, End, PageUp, PageDown or Space may pick a control that
+    commits something gets the one-step card naming it (``_key_picks``), by
+    what holds the focus when the page read says (``Page.focus_on``).
+
+    Every body it sends the desktop says whether the person approved a
+    one-step card for a step whose point may land in a frame
+    (``into_frame``), whatever held it: a click on a consent page or a drag
+    from a commit control gets the same card for the same step at the same
+    point. The desktop refuses a mouse press, or a drag's release, that lands
+    in a frame when it is false, so a frame that slides under the point after
+    this read gets no press under a position approval, or after a card for a
+    point outside every frame. When it refuses one beside a frame the host
+    couldn't place, the same step sent again on that page gets the one-step
+    card naming that frame (``_do_act``, ``_frames_under``), so a frame the
+    host never places can still take a click. With it true, the desktop
+    presses only into the frame under the point when the step starts. A
+    focused type has no point, so into_frame never stops it.
+
+    The desktop binds an approved step to nothing else the card showed: it
+    runs the step on whatever page is there when the step starts, and keeps
+    an element's number while the element lives. So after any Approve there
+    the tool reads the page again. An element the step names that now has
+    another role or name refuses the step (``_moved_element``), as act
+    refuses one before the card. So does, for a step that goes to the focus
+    (a press with no element, a focused type), a focus token that changed,
+    came or went, or on the same address what holds the focus
+    (``Page.focus_on``) naming another element, frame or kind, or the frame
+    that holds it changed; on reads that don't both say what holds it, a
+    frame that came or went, or changed address, size or place on the page,
+    unless frames only came or went while the token stayed
+    (``_moved_focus``). A scroll alone moves neither, and refuses the step
+    only where ``_moved_focus`` can't tell it from a frame that moved. A page that went to another address, or,
+    after a card for a point that may land in a frame, a frame under the
+    point with another address or box, or one the host read for the card
+    that lists other controls in view by role and accessible name, so a
+    widget that swapped the button under the point while the person read
+    the card (``_control_swapped``), is asked about again on the new read
+    (``changed``), once; a page that changes again refuses the step. The
+    web's browser binds its own approval to the page's address and document,
+    and gets neither the second read nor into_frame."""
     key = _step_key(body)
     refused = state.refused.get((page.url, key))
     if refused is not None:
         return _not_approved(body, f"{refused} when it was asked earlier in this turn")
     element = _element(page, body.get("element"))
-    # Keys pressed into a secret field type into it just the same.
-    if body.get("action") in ("type", "press") and element is not None and element.secret:
+    # Keys pressed into a secret field type into it just the same, and a
+    # select fills it as surely; both hosts refuse all three (403
+    # password_field).
+    if body.get("action") in ("type", "press", "select") and element is not None and element.secret:
         return _secret_field(body.get("element"))
     host_holds = not session._browser_config.in_app
+    send = _host_body(session, body)
     if state.position_url is not None and state.position_url != page.url:
         state.position_url = None
-    listed = _hold_of(state, body, page)
+    listed, picks = _hold_of(state, body, page)
+    frame_refused = (page.url, key) in state.refused_into_frame
+    into_frame = not host_holds and _has_position(body) and _in_frame(body, page, frame_refused=frame_refused)
+    # The one-step card for a click by position into a frame also approves
+    # the page's clicks by position, which the next click beside the frame
+    # would ask for.
+    allows_page = into_frame and listed == "position" and state.position_url != page.url
+    if into_frame and listed == "position":
+        listed = "commit"
     if listed == "position":
         if host_holds or state.position_url == page.url:
-            return None
+            return send
         hold: Hold = "position"
         approve = "Allow clicks by position on this page"
     elif listed == "commit":
         if host_holds:
-            return None
+            return send
         hold = "commit"
         approve = "Take this step once"
     elif risky:
         hold = "commit"
         approve = "Take this step once"
     else:
-        return None
+        return send
+    words = _step_words(body, element)
+    if into_frame:
+        words += _frames_named(body, page, frame_refused=frame_refused)
+    if picks:
+        shown = list(dict.fromkeys(picks))
+        more = f" or {len(shown) - _CARD_PICKS} more" if len(shown) > _CARD_PICKS else ""
+        words += f", which may pick {' or '.join(shown[:_CARD_PICKS])}{more}"
     cause = await ask_approval_card(
-        session, _card_prompt(hold=hold, url=page.url, step=_step_words(body, element)),
+        session, _card_prompt(hold=hold, url=page.url, step=words, changed=changed, allows_page=allows_page),
         approve_detail=approve, cancel_detail="Leave the page as it is", log_label="browser step",
     )
-    if cause is None:
-        if hold == "position":
-            state.position_url = page.url
-        return None
-    state.refused[(page.url, key)] = refusal_why(cause)
-    return _not_approved(body, refusal_why(cause))
+    if cause is not None:
+        state.refused[(page.url, key)] = refusal_why(cause)
+        return _not_approved(body, refusal_why(cause))
+    if hold == "position" or allows_page:
+        state.position_url = page.url
+    if host_holds:
+        return send
+    now = await state.client.page(session_id=state.session_id)
+    moved = _moved_element(seen=page, current=now, body=body)
+    if moved is None and now.url == page.url:
+        moved = _moved_focus(seen=page, current=now, body=body)
+    if moved is not None:
+        return ToolOutcome(
+            content=f"{moved} Nothing was done. The page now:\n\n{_show(state, now)}",
+            ok=False, reason="browser_stale_element",
+        )
+    if now.url != page.url:
+        changed_now = "The page went to another address"
+    elif into_frame and (
+        _frames_under(body, now, frame_refused=frame_refused) != _frames_under(body, page, frame_refused=frame_refused)
+    ):
+        changed_now = "The frame under this point changed"
+    elif into_frame and _control_swapped(body, seen=page, current=now, frame_refused=frame_refused):
+        changed_now = "A control in the frame under this point changed"
+    else:
+        return _host_body(session, body, into_frame=into_frame)
+    if changed is not None:
+        return ToolOutcome(
+            content=(
+                f"The page changed again after the user approved {_describe(body)} a second time. "
+                f"Nothing was done. The page now:\n\n{_show(state, now)}"
+            ),
+            ok=False, reason="browser_stale_element",
+        )
+    return await _gate(session, state=state, body=body, page=now, risky=risky, changed=changed_now)
 
 
 #: What a step can answer that doesn't say whether the browser ran it: no
@@ -1141,6 +1916,46 @@ def _unconfirmed(body: dict, exc: BrowserError) -> ToolOutcome:
         ok=False,
         reason="browser_unreachable",
     )
+
+
+async def _wait_for_done(*, state: _BrowserState) -> None:
+    """Wait up to TAKE_OVER_DONE_WAIT_S for the agent to hold the browser
+    again, asking GET /sessions/{id}, which answers while the person holds
+    it, every TAKE_OVER_POLL_S. A person who takes the browser over during a
+    step often hands it back with Done within seconds, and a page read
+    before that answers 409 human_in_control, which ends the turn unless
+    their Done comes inside the client's own short wait after it (client.py
+    ``_read_once_handed_back``). A failed ask raises BrowserError."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + TAKE_OVER_DONE_WAIT_S
+    while (await state.client.control(session_id=state.session_id)).holder != "agent":
+        if loop.time() >= deadline:
+            return
+        await asyncio.sleep(TAKE_OVER_POLL_S)
+
+
+async def _page_after(*, state: _BrowserState, result: ActionResult) -> Page:
+    """The page after a step: the one its answer carries, else a read. A
+    step a Take over cut short (``taken_over``) answers with none, while the
+    person holds the browser, so the read waits for their Done first
+    (``_wait_for_done``)."""
+    if result.page is not None:
+        return result.page
+    if result.taken_over:
+        await _wait_for_done(state=state)
+    return await state.client.page(session_id=state.session_id)
+
+
+def _cut_short(*, body: dict) -> str:
+    """What a step a Take over cut short (``ActionResult.taken_over``) left
+    undone, as act says it: the host ended its wait, pause, settle or page
+    load at the Take over."""
+    action = body.get("action")
+    if action == "wait":
+        return "it waited less than it asked: if what you waited for hasn't shown yet, wait again"
+    if action in ("navigate", "back", "forward", "reload"):
+        return "the page may still be loading"
+    return "what it started may not show on the page yet"
 
 
 async def _act_once(state: _BrowserState, body: dict) -> ActionResult | ToolOutcome:
@@ -1219,16 +2034,42 @@ async def _do_act(session: "ChatSession", tc_input: dict) -> str | ToolOutcome:
             content=f"{moved} Nothing was done. The page now:\n\n{_show(state, current)}",
             ok=False, reason="browser_stale_element",
         )
-    refusal = await _gate(session, state=state, body=body, page=current, risky=False)
-    if refusal is not None:
-        return refusal
-    result = await _send_step(session, state=state, body=body, page=current)
+    gated = await _gate(session, state=state, body=body, page=current, risky=False)
+    if isinstance(gated, ToolOutcome):
+        return gated
+    try:
+        result = await _send_step(session, state=state, body=gated, page=current)
+    except BrowserError as exc:
+        # The desktop refuses a step by position sent with into_frame false
+        # whose point lands in a frame; beside a frame it couldn't place,
+        # that is the one it may land in.
+        unplaced = any(frame.box is None for frame in current.frames or [])
+        if exc.code == "stale_element" and gated.get("into_frame") is False and _has_position(body) and unplaced:
+            state.refused_into_frame.add((current.url, _step_key(body)))
+        raise
     if isinstance(result, ToolOutcome):
         return result
     state.steps.append(_describe(body, typed=False))
-    page = result.page or await state.client.page(session_id=state.session_id)
+    done = f"Done: {_describe(body)}."
+    if result.taken_over:
+        done = (
+            f"Done, but cut short: {_describe(body)}. The user took the browser over during it, so {_cut_short(body=body)}."
+        )
+    try:
+        page = await _page_after(state=state, result=result)
+    except BrowserError as exc:
+        # The host answered the step, so it ran, whatever the read after it
+        # answers: a host that stops a step on a Take over answers one the
+        # person took past its last check with no page, and when they still
+        # hold the browser this read answers 409 human_in_control. The answer
+        # says the step ran first, so the model doesn't take it again after
+        # the hand-back.
+        refused = _refused(session, exc)
+        return ToolOutcome(content=f"{done}\n\n{refused.content}", ok=refused.ok, reason=refused.reason)
     checked = await _unless_human_check(session, page)
-    return f"Done: {_describe(body)}.\n\n{checked or _show(state, page)}"
+    # Only a host's false says so; null is a host that can't tell.
+    note = " The page did not change." if result.changed is False else ""
+    return f"{done}{note}\n\n{checked or _show(state, page)}"
 
 
 async def _do_screenshot(session: "ChatSession", tc_input: dict):
@@ -1258,6 +2099,27 @@ def _page_host(url: str | None) -> str | None:
     return urlparse(url or "").hostname
 
 
+def _payment_frame(page: Page) -> bool:
+    """Whether the page lists a frame on a payment provider's host
+    (PAYMENT_FRAME_HOSTS), matched as the hosts match it: that host or a
+    name under it, with any trailing dot dropped, unless PAYMENT_FRAME_EXEMPT
+    matches its address's origin and path (Stripe's pricing table and buy
+    button, the metrics frame Stripe.js nests inside each, and PayPal's Pay
+    Later message), so its secret alone decides. page.json's
+    sign_in_frame_hosts aren't counted: those providers let a page frame
+    their buttons, prompts and embeds, never their password step."""
+    for frame in page.frames or []:
+        host = (_page_host(frame.url) or "").rstrip(".")
+        if host and any(host == h or host.endswith(f".{h}") for h in PAYMENT_FRAME_HOSTS):
+            # Read as the host sent it: a port or a user name in the
+            # address keeps the frame on the payment host, and so does a
+            # ;param, which urlsplit keeps in the path as a browser does.
+            address = urlsplit(frame.url)
+            if PAYMENT_FRAME_EXEMPT.fullmatch(f"{address.scheme}://{address.netloc}{address.path}") is None:
+                return True
+    return False
+
+
 #: A choice among options: one option of it (a radio), a select, or a field
 #: with suggestions to pick from (combobox). The choice is the user's, so a
 #: hand-over for it ends with their Done.
@@ -1270,6 +2132,9 @@ _LEAVE_WAIT_FOR_OUT = (
     "For a sign-in, a code, a payment, a choice among options or anything with several steps, "
     "leave wait_for out: the user's Done ends the hand-over."
 )
+#: What a refused wait_for tells the model when the element it names is
+#: already checked or filled.
+_DONE_ENDS_IT = "Leave wait_for out: the user's Done ends the hand-over."
 #: The hand-over card's second line. Cowork's hand-over card
 #: (parseHandOverPrompt) matches each word for word, so a rewording here
 #: turns the card and the voice call into a plain question.
@@ -1279,21 +2144,91 @@ _HAND_BACK_BY_ITSELF = "Use the browser beside the chat. I'll carry on by myself
 
 class _ElementWait(NamedTuple):
     """A hand-over that waits on one element: what the host watches for, and
-    the element as the model read it and the page's address, which the page
-    after is held against."""
+    the element and the page's address, as the model read them
+    (``_wait_for``), then as the hand-over starts (``_still_waits``), which
+    the page after is held against."""
 
     wait_for: WaitFor
     element: Element
     url: str
 
 
+class _Unwatched(NamedTuple):
+    """Why a hand-over goes ahead without the wait_for it named: ``text`` is
+    what its answer tells the model, and ``name`` is what
+    browser_hand_over_unwatched sends, never the sentence."""
+
+    name: str
+    text: str
+
+
+#: The page may be a sign-in, a code or a payment, or the browser couldn't
+#: read the page the person gets.
+_SECRET_FIELD = _Unwatched("secret_field", "the page has a secret field")
+_CUT_SHORT = _Unwatched(
+    "cut_short",
+    "the browser cut the page's element list short, so a secret field may be among the ones it didn't list",
+)
+_SECRET_FRAME = _Unwatched("secret_frame", "the page has a frame with a secret or sign-in field in it")
+_PAYMENT_FRAME = _Unwatched("payment_frame", "the page has a payment provider's frame")
+_FRAME_UNKNOWN = _Unwatched(
+    "frame_unknown", "the browser couldn't tell whether a frame on the page holds a secret or sign-in field",
+)
+_UNLISTED_FRAME = _Unwatched(
+    "unlisted_frame",
+    "the page may hold a payment or sign-in frame the browser doesn't show, such as a payment option not opened yet",
+)
+_UNREAD = _Unwatched("unread", "the browser couldn't read the page as the hand-over started")
+
+
+class _NoWatch(Exception):
+    """A page anton keeps no watch on: the hand-over goes ahead in the same
+    call without its wait_for, and its answer tells the model ``why``."""
+
+    def __init__(self, why: _Unwatched) -> None:
+        super().__init__(why.text)
+        self.why = why
+
+
+def _refuse_a_watch_on(page: Page) -> None:
+    """Raise _NoWatch when ``page`` may be a sign-in, a code or a payment.
+    The other fields of one aren't secret (the email, "Remember me", the ZIP
+    code), and a wait on one comes back before the secret one is done. What
+    the host couldn't look into, or didn't say, counts as one: the person
+    gets the browser without the watch, and their Done ends the hand-over."""
+    if any(e.secret for e in page.elements):
+        raise _NoWatch(_SECRET_FIELD)
+    # Past its cap a host leaves elements out, and a password or card field
+    # can be among them.
+    if page.truncated:
+        raise _NoWatch(_CUT_SHORT)
+    # A checkout whose card fields sit in a frame lists no secret element,
+    # but lists that frame: the host marks it secret, or it is on a payment
+    # provider's host.
+    frames = page.frames or []
+    if any(frame.secret for frame in frames):
+        raise _NoWatch(_SECRET_FRAME)
+    if _payment_frame(page):
+        raise _NoWatch(_PAYMENT_FRAME)
+    # A host says false only after it looked into a frame in time, and a
+    # card frame on the shop's own host whose look ran late reads like an
+    # ad's. A host that sends no frames hasn't said where its frames are.
+    if page.frames is None or any(frame.secret is not False for frame in frames):
+        raise _NoWatch(_FRAME_UNKNOWN)
+    # Neither read lists a card option's frame the page doesn't draw yet.
+    if page.unlisted_secret_frame is not False:
+        raise _NoWatch(_UNLISTED_FRAME)
+
+
 def _wait_for(state: _BrowserState, raw: object) -> _ElementWait | None:
     """``hand_to_user``'s ``wait_for``, checked against the latest page the
-    model read; None when the hand-over names nothing. Raises ValueError,
-    which the model reads, for one the host couldn't watch, and for anything
-    but one checkbox, toggle or text field not yet done: a sign-in, a code, a
-    payment or a choice hands back too early when it's watched, and so does
-    a wait already met, so the user's Done ends those."""
+    model read, with no call to the browser; None when the hand-over names
+    nothing. Raises _NoWatch for a page that may be a sign-in, a code or a
+    payment, which a watch hands back too early, so the hand-over goes ahead
+    without it. Raises ValueError, which the model reads, for anything but
+    one checkbox, toggle or text field on the latest read: a choice hands
+    back too early too, so the user's Done ends one. ``_still_waits`` then
+    holds it against the page the browser shows as the hand-over starts."""
     if raw is None or raw == {}:
         return None
     try:
@@ -1305,11 +2240,7 @@ def _wait_for(state: _BrowserState, raw: object) -> _ElementWait | None:
     el = _element(state.page, wait_for.element) if state.page is not None else None
     if el is None:
         raise ValueError(f"wait_for: element [{wait_for.element}] isn't on the latest page you read. Read the page, then hand over.")
-    # The other fields of a sign-in or a payment aren't secret (the email,
-    # "Remember me", the ZIP code), and a wait on one comes back before the
-    # secret one is done.
-    if any(e.secret for e in state.page.elements):
-        raise ValueError(f"wait_for: this page has a secret field, so it is a sign-in, a code or a payment. {_LEAVE_WAIT_FOR_OUT}")
+    _refuse_a_watch_on(state.page)
     if el.role in _CHOICE_ROLES:
         raise ValueError(f"wait_for: element [{el.id}] is {_named(el)}, part of a choice among options. {_LEAVE_WAIT_FOR_OUT}")
     # Only an element whose state the page read shows: the hosts send
@@ -1318,18 +2249,35 @@ def _wait_for(state: _BrowserState, raw: object) -> _ElementWait | None:
         raise ValueError(f'wait_for: element [{el.id}] is {_named(el)}, which can\'t be checked. Use "filled" for a text field.')
     if wait_for.state == "filled" and not _is_text_entry(el):
         raise ValueError(f'wait_for: element [{el.id}] is {_named(el)}, not a text field. Use "checked" for a checkbox or toggle.')
-    # The hosts count a wait already met as done on the user's first pause.
-    done = el.checked if wait_for.state == "checked" else bool(el.value)
-    if done:
-        raise ValueError(
-            f"wait_for: element [{el.id}] is {_named(el)}, already {wait_for.state}. "
-            "Leave wait_for out: the user's Done ends the hand-over."
-        )
     return _ElementWait(wait_for=wait_for, element=el, url=state.page.url)
 
 
+def _still_waits(waited: _ElementWait, *, seen: Page | None, now: Page) -> _ElementWait:
+    """``waited``, which the model's read ``seen`` allows (``_wait_for``),
+    held against ``now``, the page the browser shows as the hand-over
+    starts. Raises ValueError, which the model reads, when the element there
+    isn't the one the model read or is already done, which the hosts count
+    as done on the user's first pause. Raises _NoWatch when ``now`` may be a
+    sign-in, a code or a payment (``_refuse_a_watch_on``): a payment option
+    opened since the model's read draws its card's frame, and a frame the
+    host found clean on the model's read can be one it couldn't look into
+    in time on this one."""
+    wait_for = waited.wait_for
+    moved = _moved_element(seen=seen, current=now, body={"element": wait_for.element})
+    if moved is not None:
+        raise ValueError(f"wait_for: {moved} Read the page, then hand over.")
+    _refuse_a_watch_on(now)
+    el = _element(now, wait_for.element)
+    done = el.checked if wait_for.state == "checked" else bool(el.value)
+    if done:
+        raise ValueError(f"wait_for: element [{el.id}] is {_named(el)}, already {wait_for.state}. {_DONE_ENDS_IT}")
+    return _ElementWait(wait_for=wait_for, element=el, url=now.url)
+
+
 def _waited_for(waited: _ElementWait | None, page: Page) -> str:
-    """What the page shows of the element the hand-over waited on, never a value."""
+    """What the page shows of the element the hand-over waited on, never a
+    value. A host marks every secret field value_hidden, filled or empty, so
+    the page can't say whether the person filled one."""
     if waited is None:
         return ""
     before = waited.element
@@ -1453,11 +2401,36 @@ async def _after_hand_over(
 
 async def _do_hand_to_user(session: "ChatSession", tc_input: dict) -> str:
     reason = (tc_input.get("reason") or "").strip() or "This step needs you."
-    waited = _wait_for(_state(session), tc_input.get("wait_for"))
+    state = _state(session)
+    # Why the hand-over goes ahead without the watch it named, when it does:
+    # the person still gets the browser in this call, and their Done ends it.
+    unwatched: _Unwatched | None = None
+    try:
+        waited = _wait_for(state, tc_input.get("wait_for"))
+    except _NoWatch as exc:
+        waited, unwatched = None, exc.why
     if waited is not None:
-        _track(session, "browser_hand_over_waits", state=waited.wait_for.state)
+        await _ensure_open(session)
+        try:
+            # The page the person gets, which can be newer than the model's read.
+            now = await state.client.page(session_id=state.session_id)
+        except BrowserError:
+            # The watch can't be held against a page the browser didn't show.
+            waited, unwatched = None, _UNREAD
+        else:
+            try:
+                waited = _still_waits(waited, seen=state.page, now=now)
+            except _NoWatch as exc:
+                waited, unwatched = None, exc.why
+            else:
+                _track(session, "browser_hand_over_waits", state=waited.wait_for.state)
+    if unwatched is not None:
+        _track(session, "browser_hand_over_unwatched", why=unwatched.name)
     answer = await _hand_over(session, reason=reason, wait_for=waited.wait_for if waited is not None else None)
-    return await _after_hand_over(session, answer, waited=waited)
+    result = await _after_hand_over(session, answer, waited=waited)
+    if unwatched is None:
+        return result
+    return f"Handed over without wait_for, so the user's Done ends the hand-over: {unwatched.text}.\n{result}"
 
 
 async def _unless_human_check(session: "ChatSession", page: Page) -> str | None:
@@ -1553,6 +2526,9 @@ def _describe(step: dict, *, typed: bool = True) -> str:
         return f"scroll {step.get('direction', 'down')}"
     if action == "press":
         return f"press {step.get('key', '')}"
+    if action == "type" and step.get("focused") is True:
+        text = f" {step['text']!r}" if typed and "text" in step else ""
+        return f"type{text} into the focused field"
     return action
 
 
@@ -1614,6 +2590,21 @@ def _handback(state: _BrowserState, reason: str, taken: list[str], page: Page) -
     return f"{reason}\n{_steps_taken(taken)}\n\n{kept}{_show(state, page)}"
 
 
+_DIGITS = re.compile(r"\d+")
+
+
+def _text_words(text: str) -> set[str]:
+    """A page text's words, lowercased, with each digit run masked, so a
+    clock, a countdown or a counter that ticks shows no new word."""
+    return set(_DIGITS.sub("0", text).lower().split())
+
+
+def _held(page: Page) -> tuple[str, frozenset[tuple[int, str | None, bool | None]]]:
+    """The page's address and each element's id, value and checked state:
+    what a step changes when it does more than rename an element."""
+    return page.url, frozenset((el.id, el.value, el.checked) for el in page.elements)
+
+
 async def _do_run(session: "ChatSession", tc_input: dict) -> str:
     goal = (tc_input.get("goal") or "").strip()
     if not goal:
@@ -1642,6 +2633,18 @@ async def _do_run(session: "ChatSession", tc_input: dict) -> str:
 
     taken: list[str] = []
     stalls = 0
+    quiet_steps = 0
+    # The last step the run sent, every step it sent, as _step_key compares
+    # two steps, and whether the last step was one it had sent before; and
+    # the words (_text_words) of every page the run sent a step from.
+    last_step: str | None = None
+    sent: set[str] = set()
+    last_revisit = False
+    seen_words: set[str] = set()
+    # Where the page was scrolled before each of the last SCROLL_MEMORY steps,
+    # and how many steps in a row were returns to one of those places.
+    places: deque[int] = deque(maxlen=SCROLL_MEMORY)
+    returns = 0
     # Pages kept this run, by signature: kept once each.
     kept_here: set[str] = set()
     state.kept = []
@@ -1707,27 +2710,113 @@ async def _do_run(session: "ChatSession", tc_input: dict) -> str:
                 return _handback(state, f"The next step is {step.action}{hint}, but it needs {what} from you; use action=act.", taken, page)
             if body.get("element") is not None and step.target_p < min_p:
                 return _handback(state, f"Not sure which element to {step.action}; take it with action=act.", taken, page)
+            if session._browser_config.in_app:
+                # The desktop's browser holds nothing and keeps an element's
+                # number while the element lives, so a button a wizard
+                # relabels in place ("Continue" to "Place order") during
+                # Jev's calls keeps the number Jev picked. The gate holds on
+                # the page as it is now, as act's does; the web's browser
+                # holds by its own read.
+                now = await state.client.page(session_id=state.session_id)
+                moved = _moved_element(seen=page, current=now, body=body)
+                page = now
+                if moved is not None:
+                    return _handback(state, f"Paused before {_describe(body)}. {moved} Nothing was done.", taken, page)
             if body.get("element") is not None and _is_captcha(page, body["element"]):
                 return _handback(
                     state, "The next step acts on a human check, which only the user completes. "
                     "Call action=hand_to_user with a one-line reason.", taken, page,
                 )
 
-            refusal = await _gate(session, state=state, body=body, page=page, risky=step.risky_p >= RISKY_P)
-            if refusal is not None:
-                return _handback(state, f"Paused before {_describe(body)}. {refusal.content}", taken, page)
+            gated = await _gate(session, state=state, body=body, page=page, risky=step.risky_p >= RISKY_P)
+            if isinstance(gated, ToolOutcome):
+                return _handback(state, f"Paused before {_describe(body)}. {gated.content}", taken, page)
 
             before = signature(page)
-            result = await _send_step(session, state=state, body={**body, "include_page": True}, page=page)
+            before_text = page.text
+            seen_words |= _text_words(before_text)
+            before_scroll = page.scroll
+            if before_scroll is not None:
+                places.append(before_scroll.y)
+            before_ids = {el.id for el in page.elements}
+            before_held = _held(page)
+            result = await _send_step(session, state=state, body={**gated, "include_page": True}, page=page)
             if isinstance(result, ToolOutcome):
                 return _handback(state, f"Paused at {_describe(body)}. {result.content}", taken, page)
             acted += 1
-            taken.append(_describe(body))
+            # After a Take over the page may hold the person's changes.
+            cut = " (cut short: the user took the browser over)" if result.taken_over else ""
+            taken.append(f"{_describe(body)}{cut}")
             state.steps.append(_describe(body, typed=False))
-            page = result.page or await state.client.page(session_id=state.session_id)
-            stalls = stalls + 1 if signature(page) == before else 0
+            page = await _page_after(state=state, result=result)
+            # A step is a stall when the text stays the same and either the
+            # page's elements stay as they were or the host says nothing
+            # changed while no new element came. It is a stall too when the
+            # elements stay as they were and the step repeats one: the run
+            # sent it already and the page's scroll position stays where it
+            # was, or it is a return that comes SCROLL_RETURNS or more in a
+            # row: a scroll that brings the page back to where it was before
+            # one of the last SCROLL_MEMORY steps, with no new element. So a
+            # run that scrolls up and down beside a live feed hands back,
+            # while one that looks back up at a chart, scrolls down past it
+            # again and reads on doesn't. A step the run sent counts when it
+            # is the one just before, or when the run sent it before and
+            # either the page shows no word the run hasn't seen (a clock's
+            # tick is no new word) or the step before it was one the run had
+            # sent before too: the run is going around, and a live feed shows
+            # new words during every step. Text that arrives late after a new
+            # step is progress, even after the host's settle ended, which it
+            # answers false, and so are a calendar's next month that
+            # re-renders the view in place after the settle, rows that
+            # arrive after the settle, each scroll down a long page
+            # whose elements all fit under the host's cap, so every read
+            # lists the same ones, two tabs each opened again once whose
+            # panels bring new words, and a question opened again on an FAQ
+            # before the next one. A dead button clicked again, or dead tabs
+            # clicked in turn, beside a clock, a rotating headline or a live
+            # feed, still hand back, and so do dead filters clicked in turn
+            # beside a link that renames itself. So do dead tabs that rename
+            # the heading above them, and so does a comparison of two tabs
+            # that goes around a third time: each step back shows a tab's
+            # name again with new words, so the words can't tell them apart.
+            # Until the run comes around, a dead tab beside a live feed looks
+            # like progress, so MAX_QUIET_STEPS quiet steps in a row end the
+            # run whatever the text does. A quiet step brings no new element:
+            # it leaves the elements as they were, the host says nothing
+            # changed while no new element came, or it changes neither the
+            # address nor an element's value or checked state, as when a
+            # carousel renames its link and its rotation lands inside the
+            # step's settle, so the host says true. A scroll to a place the
+            # page wasn't at before the last steps isn't one. The host's true
+            # never resets either count by itself.
+            step_key = _step_key(body)
+            same = signature(page) == before
+            grew = any(el.id not in before_ids for el in page.elements)
+            now_y = page.scroll.y if page.scroll is not None else None
+            moved = before_scroll is not None and now_y is not None and now_y != before_scroll.y
+            back = moved and now_y in places
+            returns = returns + 1 if back and not grew else 0
+            revisit = step_key in sent
+            again = step_key == last_step or (revisit and (last_revisit or _text_words(page.text) <= seen_words))
+            repeated = returns >= SCROLL_RETURNS or (again and not moved)
+            unchanged = same or (result.changed is False and not grew)
+            stalled = (unchanged and page.text == before_text) or (same and repeated)
+            quiet = unchanged or _held(page) == before_held
+            last_step = step_key
+            last_revisit = revisit
+            sent.add(step_key)
+            stalls = stalls + 1 if stalled else 0
+            quiet_steps = quiet_steps + 1 if quiet and (back or not moved) else 0
             if stalls >= MAX_STALLS:
                 return _handback(state, "The last steps changed nothing on the page; take over with action=act.", taken, page)
+            if quiet_steps >= MAX_QUIET_STEPS:
+                return _handback(
+                    state,
+                    f"The last {MAX_QUIET_STEPS} steps brought no new element to the page; "
+                    "check the page and take over with action=act.",
+                    taken,
+                    page,
+                )
 
         return _handback(state, f"Stopped after {max_steps} steps without finishing.", taken, page)
     except BrowserError as exc:
@@ -1872,12 +2961,33 @@ def _refused(session: "ChatSession", exc: BrowserError) -> ToolOutcome:
             ok=False, reason="browser_human_in_control",
         )
     if code == "password_field":
+        # A focused type reads the focus again before each key, so the page
+        # can move it onto a secret field after the first keys landed.
         return ToolOutcome(
             content=(
-                "Not typed: the browser refused to type into a secret field (a password, a code or a card "
-                "number). Only the user fills those: call action=hand_to_user with a one-line reason."
+                "Stopped at a secret field: the browser types nothing into a secret field (a password, a code, or a "
+                "card number the browser takes for a payment card's). A type stops when the focus moves onto one, "
+                "and anything it typed before that stays where it typed it, so read the page before you type again. "
+                "Only the user fills secret fields: call action=hand_to_user with a one-line reason."
             ),
             ok=False, reason="browser_secret_field",
+        )
+    if code == "not_a_text_field":
+        return ToolOutcome(
+            content=(
+                "Not typed: what has the focus isn't an ordinary text field (not_a_text_field), so the browser typed "
+                "nothing. Click the field by pixel first (inside a frame) or name its element, then type again."
+            ),
+            ok=False, reason="browser_bad_input",
+        )
+    if code == "focus_unreadable":
+        return ToolOutcome(
+            content=(
+                "Not typed: the browser couldn't tell what has the focus (focus_unreadable), so it typed nothing. "
+                "Click the field by pixel first and type again; a field in a payment or sign-in frame is the user's "
+                "to fill (hand_to_user)."
+            ),
+            ok=False, reason="browser_bad_input",
         )
     if code == "person_only":
         return ToolOutcome(
@@ -2143,8 +3253,8 @@ BROWSER: you and the user share a real browser. The user sees it beside this cha
 - When a site takes its search in the address (most travel, shopping and search sites, e.g. kayak.com/flights/SFO-WAS/2026-11-27/2026-11-29), open the results address directly instead of filling the form. Building that address from the site's known pattern is allowed.
 - Otherwise start with action=run, a goal, and every value it will need in `inputs` (dates as YYYY-MM-DD). run takes the steps it is sure of quickly, keeps what pages on its way show that the goal needs, and hands back with them and the page when it isn't sure; then continue with action=act.
 - To act yourself, use action=act with a step: {"action":"click","element":17}, {"action":"type","element":4,"text":"…","submit":true}, {"action":"select","element":9,"value":"Blue"}, {"action":"scroll","direction":"down"}, {"action":"press","element":4,"key":"Enter"}, {"action":"back"}, {"action":"navigate","url":"…"}. Element numbers come from the latest page.
-- Where the page list has nothing to point at (a canvas, a drawing, a map), use pixels from your latest screenshot: {"action":"click","x":412,"y":230}. Clicks also take "button":"right" and "clicks":2. Drag with {"action":"drag","from":{"element":5} or {"x":…,"y":…},"to":{…}}; that's how shapes get drawn, sliders moved and items reordered.
-- Never ask for, read out, or type a password, one-time code, or card number; the tool refuses to type into a secret field. For sign-ins, CAPTCHAs, two-factor codes and payments, call action=hand_to_user with a short reason and let the user do it in the browser.
+- Where the page list has nothing to point at (a canvas, a drawing, a map), use pixels from your latest screenshot: {"action":"click","x":412,"y":230}. Clicks also take "button":"right" and "clicks":2. Drag with {"action":"drag","from":{"element":5} or {"x":…,"y":…},"to":{…}}; that's how shapes get drawn, sliders moved and items reordered. Controls inside a frame have no number: click them by pixel from your latest screenshot; each such step waits for the user's Approve. To fill an ordinary field inside a frame, click it by pixel (one Approve), then type into it with {"action":"type","focused":true,"text":"…"}, which types at the caret of the field that has the focus, at once and with no card; with "submit":true it also presses Enter, and waits for the user's Approve. The browser refuses it when the focus isn't on an ordinary text field. A press step with no element goes wherever the focus is: Tab runs at once. In the desktop app's browser, Enter, Space and a key that types or deletes each wait for the user's Approve, and so does an arrow, Home, End, PageUp or PageDown where it may pick a radio or select option that commits something, or one the browser didn't list (a secret select's, or one in a frame it didn't read or in a list it cut short): at the control that has the focus, or anywhere on the page when the browser can't say what has it; the web's browser reads the focused control, even in a frame, and holds such a key only where it may commit something. In the web's browser a key that types or deletes into a frame's text field runs at once, Enter and Space there wait, and so does a chord with Tab before a key that picks or edits (Tab+ArrowDown, Tab+a), which the desktop app's browser refuses. The browser refuses keys and typing into a secret field there, as anywhere, and a sign-in, two-factor code or payment in a frame is the user's to do (hand_to_user).
+- Never ask for, read out, or type a password, one-time code, or payment card number; the tool refuses to type into a secret field. A field for a gift, loyalty or library card's number is usually an ordinary field; if the browser refuses it as a secret field, hand it over. For sign-ins, CAPTCHAs, two-factor codes and payments, call action=hand_to_user with a short reason and let the user do it in the browser.
 - Never tick, agree to or affirm a policy, consent, terms or "I've read and understood" box for the user, and never make a choice only they can make; those are theirs, through hand_to_user too. A cookie banner is the one exception: close or reject it when it offers that, and accept it only when accepting is the only way past and the banner covers cookies alone. A banner that also asks to agree to terms, a policy or anything beyond cookies is the user's.
 - hand_to_user is only for those. Never use it to hand over work you found hard; if you can't do something with these actions, stop and say so in the chat, with what you tried and another way to get it done.
 - When the user must act on the page, don't end your turn asking them to do it and tell you: call hand_to_user with a one-line reason they'll see ("Check United's unaccompanied-minor policy box"). The call waits while they do it and returns with the page when they click Done; then carry on. Add wait_for only when the hand-over is one checkbox or toggle ({"element": N, "state": "checked"}) or one text field ({"element": N, "state": "filled"}): the browser can then come back by itself a few seconds after it's done. A sign-in, a code, a payment, a choice among options or anything with several steps leaves wait_for out, so the user's Done ends it.
