@@ -51,6 +51,7 @@ import shutil
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import NamedTuple
 
 from anton.core.tools.skill_format import AgentSkill, dump_skill, parse_skill_dir, normalize_name, DESC_MAX
 
@@ -132,6 +133,13 @@ class Skill:
             "stage_2": _stage_stats_to_dict(self.stats.stage_2),
             "stage_3": _stage_stats_to_dict(self.stats.stage_3),
         }
+
+
+class _Located(NamedTuple):
+    """A loaded skill and the root it was read from."""
+
+    skill: Skill
+    root: Path
 
 
 def _stage_stats_to_dict(s: StageStats) -> dict:
@@ -396,6 +404,19 @@ class SkillStore:
         least visible. A user dir that exists but cannot be parsed falls back
         to the built-in rather than dead-ending the label.
         """
+        found = self._locate(label)
+        return found.skill if found is not None else None
+
+    def is_builtin(self, label: str) -> bool:
+        """Whether ``label`` loads anton's own built-in skill from
+        `builtin_root`, and not a user or host skill that shadows it. The
+        provenance a SKILL.md declares doesn't count: a user's copy of a
+        built-in, or a host's skill, can declare "builtin" too."""
+        found = self._locate(label)
+        return found is not None and found.root == self.builtin_root
+
+    def _locate(self, label: str) -> _Located | None:
+        """`load`'s skill for ``label``, and the root it was read from."""
         if self.root.is_dir():
             d = self._find_dir(label)
             if d is not None:
@@ -410,7 +431,7 @@ class SkillStore:
                             "skill %r: user skill shadows the built-in skill "
                             "of the same label", skill.label,
                         )
-                    return skill
+                    return _Located(skill, self.root)
                 fallback = self._load_builtin(label)
                 if fallback is not None:
                     logger.warning(
@@ -421,7 +442,8 @@ class SkillStore:
                 return None
         return self._load_builtin(label)
 
-    def _load_builtin(self, label: str) -> Skill | None:
+    def _load_builtin(self, label: str) -> _Located | None:
+        """The first read-only root's skill for ``label``, and that root."""
         norm = label.replace("_", "-")
         for base in self._readonly_roots():
             d = base / norm
@@ -434,7 +456,7 @@ class SkillStore:
             # keep whatever provenance their SKILL.md declares.
             if base == self.builtin_root:
                 skill.provenance = "builtin"
-            return skill
+            return _Located(skill, base)
         return None
 
     def _load_stats(self, label: str) -> SkillStats:

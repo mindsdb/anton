@@ -2633,6 +2633,10 @@ class ChatSession:
         provider_native = self._llm.planning_provider.native_web_tools()
         self._native_web_tools: set[str] = desired_web & provider_native
         self._fallback_web_tools: set[str] = desired_web - provider_native
+        # The BROWSER section and the browser skill read a page with web_fetch
+        # where the session offers it, natively or as a fallback, and in the
+        # scratchpad where it doesn't.
+        self._offers_web_fetch: bool = "web_fetch" in desired_web
 
     @property
     def history(self) -> list[dict]:
@@ -3426,6 +3430,7 @@ class ChatSession:
             internet_research=getattr(self, "_internet_research_enabled", True),
             classify=getattr(self, "_classify_enabled", True),
             reading_files_offered=self._reading_files_offered(),
+            web_fetch_offered=getattr(self, "_offers_web_fetch", True),
             direct_reports=self._direct_reports_enabled(),
             proactive_dashboards=self._proactive_dashboards,
             act_first=self._act_first,
@@ -3771,7 +3776,11 @@ class ChatSession:
         if self._browser_config is not None:
             from anton.core.browser.tool import build_browser_tool
 
-            self.tool_registry.register_tool(build_browser_tool())
+            self.tool_registry.register_tool(build_browser_tool(
+                in_app=self._browser_config.in_app,
+                internet_research=getattr(self, "_internet_research_enabled", True),
+                web_fetch=self._offers_web_fetch,
+            ))
 
     def _image_tool(self) -> ToolDef:
         """`generate_image`, advertising the pad's helper only where the pad

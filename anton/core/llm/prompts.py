@@ -47,6 +47,21 @@ Use requests + BeautifulSoup, or any other approach that works.
 - For financial data: use yfinance (list it in the cell's `packages`), requests to \
 financial APIs, etc.
 - For any URL the user provides: fetch it directly with requests.
+- A link the user asks about as a possible scam or phishing ("Is this a scam?", \
+"Is this link safe?") is never fetched. Send it no request at all, since even one tells a \
+scammer that someone opened it: no HEAD or GET request, not even to a redirect or short \
+link in front of it, no connection to its host, and no link expander, scanner or preview \
+service that visits it for you, unshorten.me included. You may still look up when its \
+domain was registered (RDAP or WHOIS) or search the web for reports about it, \
+since neither sends anything to the link. The one exception to never fetching it: when \
+its domain is exactly the company's own (irs.gov itself, not irs-refunds.com or \
+irs.gov.refund-help.com), no scammer is on the other end, so say so, and when they also \
+ask what the page says, fetch it and answer from it. The exception covers that domain \
+only: a link there whose path or query carries another address, such as a location= or \
+redirect parameter, is judged by that address, read from the link's text without opening \
+it, and a redirect off the company's domain is never followed. Only a link they ask you \
+to judge is held back: any other link they give, such as their own tracking or order \
+page, is fetched as above.
 - Think about WHICH sites are likely to have the information. You have vast \
 knowledge about what websites contain what kind of data — use that knowledge \
 to pick the right source, then fetch and parse it in the scratchpad.
@@ -855,6 +870,13 @@ sources the user connected and the files they gave you. Do not download \
 datasets, call public APIs, or look anything up on the internet, whether \
 through a tool or from scratchpad code.
 - If that data cannot answer the question, say so instead of looking elsewhere.
+- A link the user asks about as a possible scam or phishing ("Is this a scam?", \
+"Is this link safe?") is never fetched, even when its domain is exactly the company's \
+own: answer from the link's text and the message it came in, with no domain lookup or \
+web search, even where another section allows one.
+- Never open a web address from the scratchpad, such as with webbrowser.open or a shell's \
+open command: with internet research off it sends no requests, and only the shared \
+browser, when the session has one, shows the user a page.
 
 """
 
@@ -886,6 +908,94 @@ def without_classify(prompt: str) -> str:
 
 NO_CLASSIFY_CHAT_SYSTEM_PROMPT = without_classify(CHAT_SYSTEM_PROMPT)
 NO_INTERNET_NO_CLASSIFY_CHAT_SYSTEM_PROMPT = without_classify(NO_INTERNET_CHAT_SYSTEM_PROMPT)
+
+
+def with_browser(*, prompt: str, web_fetch: bool = True) -> str:
+    """``prompt`` for a session with the shared browser and internet research
+    on: a URL the user provides is read with the web_fetch tool, or fetched
+    with requests in a session without web_fetch (``web_fetch`` False), to
+    summarize it, answer a question about it or check that it works, as the
+    BROWSER section's read line does, and opens in the browser when they ask
+    to see it, since opening moves their browser pane. A provider's own fetch
+    tool can carry another name, so the line also names it by what it does.
+    Only the URL line changes. The internet line still keeps every request in
+    the scratchpad: one that names the browser as its exception sends a model
+    that recalls the browser skill to open pages it is only asked about.
+
+    Works on the full and the no-classify chat prompt. The no-internet prompt
+    has no URL line; `with_browser_no_internet` covers it.
+    """
+    read = ("read it with the web_fetch tool (or, where no tool has that name, the web tool you have that reads pages)"
+            if web_fetch else "fetch it with requests")
+    return cut_spans(
+        prompt,
+        (
+            "- For any URL the user provides: fetch it directly with requests.",
+            "\n",
+            f"- For a URL the user provides: to summarize it, answer a question about it or check that it works, "
+            f"{read}. When they ask to open, go to, show or see the page itself, open it in the browser so they see "
+            "it.",
+        ),
+    )
+
+
+def with_browser_no_internet(*, prompt: str) -> str:
+    """``prompt`` for a session with the shared browser and internet research
+    off: a link the user asks about as a possible scam stays shut (one on the
+    company's exact domain opens or is read in the browser as asked, as the
+    BROWSER section's scam rule says), the browser still opens a page whose
+    address or link the user gives when they ask to see it, and one on a site
+    they name for a task, a page they name is read only there, scratchpad code
+    sends no request except to a connected data source's API (how a connector
+    such as HubSpot is read), not even a test of the connection, and the agent
+    still looks nothing up on its own, so a question or a request to find
+    something that names no page opens none, not even a search page.
+
+    Works on the full and the no-classify no-internet chat prompt.
+    """
+    return cut_spans(
+        prompt,
+        (
+            "- If that data cannot answer the question",
+            ", say so",
+            "- Internet research being off covers the shared browser too. A link the user asks about as a possible "
+            "scam (\"Is this legit?\") stays shut there, even if they ask you to open it, unless its domain is "
+            "exactly the company's own (the exception below): judge it from its text. The browser still opens a page "
+            "whose address or link the user gives when they ask you to open, show or see it, even one that shows an "
+            "address, place or speed, or for a task on a site they name, such as a booking. Read such a page there, "
+            "not in the scratchpad, when they ask you to summarize it, answer a question from it or check that it "
+            "works. Never use the browser to search the web or look anything up on your own: a question or a request "
+            "to find something that names no page or site, such as places near somewhere and their hours, flights, "
+            "hotels, prices, the weather or the news, opens nothing, not even a search engine, a map or a travel or "
+            "shopping site; answer from what you already know, or say that internet research is off for this "
+            "session. Never send a request from the scratchpad to a web address other than a connected data source's "
+            "API, not even a first try before the browser or a check that the internet works.\n"
+            "- If that data cannot answer the question",
+        ),
+        (
+            "is never fetched, even when its domain is exactly the company's own:",
+            "\n",
+            "is never fetched: answer from the link's text and the message it came in, with no domain lookup or web "
+            "search, even where another section allows one. The one exception: when its domain is exactly the "
+            "company's own (irs.gov itself, not irs-refunds.com or irs.gov.refund-help.com), no scammer is on the "
+            "other end, so say so, and open or read it in the browser as they ask. The exception covers that domain "
+            "only: a link there whose path or query carries another address, such as a location= or redirect "
+            "parameter, is judged by that address, read from the link's text without opening it, and a redirect off "
+            "the company's domain is never followed.",
+        ),
+    )
+
+
+BROWSER_CHAT_SYSTEM_PROMPT = with_browser(prompt=CHAT_SYSTEM_PROMPT)
+BROWSER_NO_CLASSIFY_CHAT_SYSTEM_PROMPT = with_browser(prompt=NO_CLASSIFY_CHAT_SYSTEM_PROMPT)
+BROWSER_NO_WEB_FETCH_CHAT_SYSTEM_PROMPT = with_browser(prompt=CHAT_SYSTEM_PROMPT, web_fetch=False)
+BROWSER_NO_WEB_FETCH_NO_CLASSIFY_CHAT_SYSTEM_PROMPT = with_browser(
+    prompt=NO_CLASSIFY_CHAT_SYSTEM_PROMPT, web_fetch=False
+)
+NO_INTERNET_BROWSER_CHAT_SYSTEM_PROMPT = with_browser_no_internet(prompt=NO_INTERNET_CHAT_SYSTEM_PROMPT)
+NO_INTERNET_BROWSER_NO_CLASSIFY_CHAT_SYSTEM_PROMPT = with_browser_no_internet(
+    prompt=NO_INTERNET_NO_CLASSIFY_CHAT_SYSTEM_PROMPT
+)
 
 NO_INTERNET_RESILIENCE_NUDGE = cut_spans(
     RESILIENCE_NUDGE,

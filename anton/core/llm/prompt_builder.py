@@ -11,6 +11,10 @@ from .prompts import (
     ARTIFACTS_PROMPT,
     BASE_VISUALIZATIONS_PROMPT,
     BACKEND_GENERATION_PROMPT,
+    BROWSER_CHAT_SYSTEM_PROMPT,
+    BROWSER_NO_CLASSIFY_CHAT_SYSTEM_PROMPT,
+    BROWSER_NO_WEB_FETCH_CHAT_SYSTEM_PROMPT,
+    BROWSER_NO_WEB_FETCH_NO_CLASSIFY_CHAT_SYSTEM_PROMPT,
     CHAT_SYSTEM_PROMPT,
     CONVERSATION_DISCIPLINE_ACT_FIRST,
     CONVERSATION_DISCIPLINE_ASK_FIRST,
@@ -19,6 +23,8 @@ from .prompts import (
     NO_DIRECT_REPORTS_VISUALIZATIONS_HTML_OUTPUT_FORMAT_PROMPT,
     NO_DIRECT_REPORTS_VISUALIZATIONS_MARKDOWN_OUTPUT_FORMAT_PROMPT,
     NO_CLASSIFY_CHAT_SYSTEM_PROMPT,
+    NO_INTERNET_BROWSER_CHAT_SYSTEM_PROMPT,
+    NO_INTERNET_BROWSER_NO_CLASSIFY_CHAT_SYSTEM_PROMPT,
     NO_INTERNET_CHAT_SYSTEM_PROMPT,
     NO_INTERNET_NO_CLASSIFY_CHAT_SYSTEM_PROMPT,
     STATIC_ARTIFACTS_PROMPT,
@@ -120,6 +126,7 @@ class ChatSystemPromptBuilder:
         internet_research: bool = True,
         reading_files_offered: bool = True,
         chart_blocks: bool = False,
+        browser_offered: bool = False,
     ) -> str:
         """Build the '## Procedural memory' section listing available skills.
 
@@ -134,6 +141,10 @@ class ChatSystemPromptBuilder:
         ``reading_files_offered`` False leaves out `reading-files`, whose code
         imports libraries this interpreter does not have.
         ``chart_blocks`` False drops the dashboard skill's inline/widget note.
+        ``browser_offered`` False leaves out the built-in `browser`, which tells
+        the model to recall it when the user asks to open a page, for a tool
+        the session does not have. A user's own skill named `browser` shadows
+        the built-in and stays listed.
         """
         if skill_store is None:
             return ""
@@ -172,6 +183,8 @@ class ChatSystemPromptBuilder:
             if not internet_research and label == "public-data-sources":
                 continue
             if not reading_files_offered and label == "reading-files":
+                continue
+            if not browser_offered and label == "browser" and skill_store.is_builtin(label):
                 continue
             if when:
                 lines.append(f"- `{label}` — {when}")
@@ -228,6 +241,7 @@ class ChatSystemPromptBuilder:
         internet_research: bool = True,
         classify: bool = True,
         reading_files_offered: bool = True,
+        web_fetch_offered: bool = True,
         ui_locale_context: str = "",
         chart_blocks: bool = False,
     ) -> str:
@@ -238,7 +252,15 @@ class ChatSystemPromptBuilder:
         (`ChatSessionConfig.internet_research_enabled`) swaps the internet
         guidance for "use the connected data only" and leaves out the
         public-data-sources skill's line. ``classify`` False leaves out the
-        scratchpad's classify() and classify_yes_no(). ``ui_locale_context`` is
+        scratchpad's classify() and classify_yes_no(). A `browser` tool in
+        ``tool_defs`` lists the browser skill and changes the chat prompt. With
+        internet research on, a URL the user asks to see opens in the browser,
+        and one they want summarized, asked about or checked is read with the
+        web_fetch tool, or with requests when ``web_fetch_offered`` is False,
+        as the BROWSER section's read line does (`with_browser`). With it off,
+        the data sources note still lets the browser do what the user asks of
+        it, and reads a page they name only there
+        (`with_browser_no_internet`). ``ui_locale_context`` is
         the language line (`anton.core.llm.ui_locale.ui_locale_line`); empty
         adds nothing. ``chart_blocks`` True (`renders_chart_blocks` of the
         session's surface) teaches ```chartjs / ```mermaid blocks and inline
@@ -246,6 +268,7 @@ class ChatSystemPromptBuilder:
         direct_generation = any(getattr(tool, "name", "") == "generate_artifact"
                                 and "name" in tool.input_schema.get("properties", {})
                                 for tool in tool_defs or [])
+        browser_offered = any(getattr(tool, "name", "") == "browser" for tool in tool_defs or [])
         visualizations_section = self._build_visualizations_section(
             proactive_dashboards=proactive_dashboards,
             output_dir=output_dir,
@@ -289,8 +312,16 @@ class ChatSystemPromptBuilder:
             configured_block=system_prompt_context.runtime_context,
             product_block=list(product_lines) if product_lines else None,
         )
-        if internet_research:
+        if internet_research and browser_offered and web_fetch_offered:
+            chat_prompt = BROWSER_CHAT_SYSTEM_PROMPT if classify else BROWSER_NO_CLASSIFY_CHAT_SYSTEM_PROMPT
+        elif internet_research and browser_offered:
+            chat_prompt = (BROWSER_NO_WEB_FETCH_CHAT_SYSTEM_PROMPT if classify
+                           else BROWSER_NO_WEB_FETCH_NO_CLASSIFY_CHAT_SYSTEM_PROMPT)
+        elif internet_research:
             chat_prompt = CHAT_SYSTEM_PROMPT if classify else NO_CLASSIFY_CHAT_SYSTEM_PROMPT
+        elif browser_offered:
+            chat_prompt = (NO_INTERNET_BROWSER_CHAT_SYSTEM_PROMPT if classify
+                           else NO_INTERNET_BROWSER_NO_CLASSIFY_CHAT_SYSTEM_PROMPT)
         else:
             chat_prompt = (NO_INTERNET_CHAT_SYSTEM_PROMPT if classify
                            else NO_INTERNET_NO_CLASSIFY_CHAT_SYSTEM_PROMPT)
@@ -332,6 +363,7 @@ class ChatSystemPromptBuilder:
             skill_store, direct_generation=direct_generation, fullstack_offered=fullstack_offered,
             direct_reports=direct_reports, internet_research=internet_research,
             reading_files_offered=reading_files_offered, chart_blocks=chart_blocks,
+            browser_offered=browser_offered,
         )
         if procedural_memory:
             prompt += procedural_memory
