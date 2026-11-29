@@ -5139,7 +5139,29 @@ def test_the_action_fixture_says_how_a_focused_type_reaches_a_field_in_a_frame()
     errors = _load("error").examples
     assert [errors[code].status for code in ("password_field", "not_a_text_field", "focus_unreadable")] == [403, 409, 409]
     held = {name: e.body["held"] for name, e in _load("commit_steps").examples.items() if e.body["step"].get("focused")}
-    assert held == {"type into the focused field": None, "type into the focused field and submit": "commit"}
+    assert held == {
+        "type into the focused field": None,
+        "type text with a tab and then a space into a focused field": None,
+        "type into the focused field and submit": "commit",
+    }
+
+
+def test_the_commit_list_fixture_says_a_typed_tab_is_text_and_holds_nothing():
+    """Both hosts insert a typed tab as text and never press the Tab key, so
+    a type holds only by submit or a line break, and a tab then a space typed
+    into a field runs at once."""
+    commit_steps = _load("commit_steps")
+    assert (
+        "A tab typed in a type step is inserted as text and never presses the Tab key on either host, so a type "
+        "holds for a tab, a space or any other text only by submit or a line break."
+    ) in commit_steps.description
+    for name in (
+        "type text with a tab and then a space in a message box",
+        "type text with a tab and then a space into a focused field",
+    ):
+        body = commit_steps.examples[name].body
+        assert "\t" in body["step"]["text"], name
+        assert body["held"] is None, name
 
 
 def test_a_focused_type_whose_focus_leaves_the_field_mid_type_answers_stale_element():
