@@ -14,9 +14,13 @@ and live-app slots under it. A desktop keeps those, so they stay keyed on
 
 What the profile allows, measured on macOS 15 (ENG-4907):
 
-- read and execute anywhere on disk except ``denied_roots`` (Cowork's data
-  homes, Electron's user data, the login keychains), and metadata on the
-  folders above each grant so paths below a denied root still resolve;
+- read and execute anywhere on disk except the content of ``denied_roots``
+  (Cowork's data homes, Electron's user data, the login keychains): no file
+  there can be read, mapped or listed. Whether a path exists, and its
+  metadata, stay readable, so a tool that walks up from a project inside a
+  denied root looking for ``uv.toml`` or ``.git`` gets "not found" instead of
+  an error. A cell can learn the size of a file whose name it knows, never
+  its content;
 - read, write and execute in ``project_dir`` and ``private_dir`` (the
   person's temp folder and package caches);
 - read only in ``read_only_dirs`` (attachments, skills, and on a non-prod
@@ -195,8 +199,6 @@ class SeatbeltSandbox:
         """The SBPL profile for this sandbox."""
         services = " ".join(f'(global-name "{name}")' for name in MACH_SERVICES)
         denied = " ".join(f"(subpath {_literal(p)})" for p in self.denied_roots)
-        grants = (*self._writable, *self.read_only_dirs)
-        ancestors = " ".join(f"(path-ancestors {_literal(p)})" for p in grants)
         writable = " ".join(f"(subpath {_literal(p)})" for p in self._writable)
         lines = [
             "(version 1)",
@@ -226,14 +228,15 @@ class SeatbeltSandbox:
             "(allow network-bind)",
             "(allow system-socket)",
             '(allow file-read* file-test-existence file-map-executable (subpath "/"))',
-            f"(deny file-read* file-test-existence file-map-executable {denied})",
-            f"(allow file-read-metadata file-test-existence {ancestors})",
+            f"(deny file-read-data file-read-xattr file-map-executable {denied})",
         ]
         if self.read_only_dirs:
             read_only = " ".join(f"(subpath {_literal(p)})" for p in self.read_only_dirs)
-            lines.append(f"(allow file-read* file-test-existence file-map-executable {read_only})")
+            lines.append(f"(allow file-read* file-read-data file-read-xattr file-test-existence file-map-executable {read_only})")
         lines += [
-            f"(allow file-read* file-test-existence file-map-executable file-write* {writable})",
+            # Named operation by operation: a deny of file-read-data above outranks
+            # an allow of file-read* alone, inside a grant too.
+            f"(allow file-read* file-read-data file-read-xattr file-test-existence file-map-executable file-write* {writable})",
             '(allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty")'
             ' (literal "/dev/dtracehelper") (regex #"^/dev/fd/"))',
         ]

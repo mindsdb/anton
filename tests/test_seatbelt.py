@@ -20,6 +20,8 @@ import pytest
 from anton.core.backends.sandbox import cell_sandbox_of, read_policy_of
 from anton.core.backends.seatbelt import CACHE_ENV, SeatbeltSandbox, SeatbeltUnavailable, seatbelt_of
 
+from tests.test_agent_code_spawn_env import private_index  # noqa: E402,F401  (fixture)
+
 darwin = pytest.mark.skipif(sys.platform != "darwin", reason="Seatbelt is macOS only")
 
 
@@ -457,3 +459,53 @@ def test_the_failure_tail_reads_without_pread(tmp_path, monkeypatch):
         assert _scrubbed_log_tail(fd) == "first line\nbackend failed here\n"
     finally:
         os.close(fd)
+
+
+@darwin
+async def test_a_sandboxed_install_reaches_a_private_index_through_the_proxy(layout, monkeypatch, private_index):  # noqa: F811 (the shared fixture)
+    """uv runs under the sandbox; the proxy runs in this process and holds the password."""
+    from anton.core.backends.local import LocalScratchpadRuntime
+
+    monkeypatch.setenv("UV_INDEX_URL", private_index.url)
+    monkeypatch.chdir(layout.project)
+    # The test package's build backend reports into the sandbox's private folder.
+    sandbox = SeatbeltSandbox(
+        project_dir=layout.project, private_dir=private_index.report.parent,
+        denied_roots=layout.sandbox.denied_roots,
+    )
+    pad = LocalScratchpadRuntime(
+        "private-index", coding_provider="openai", coding_model="", coding_api_key="", coding_base_url="",
+        workspace_path=layout.project, seatbelt_sandbox=sandbox,
+    )
+    await pad.start()
+    try:
+        result = await pad.install_packages(["planted-probe-pkg"])
+    finally:
+        await pad.close()
+
+    assert "fail" not in result.lower(), result
+    build_env = json.loads(private_index.report.read_text())
+    assert not any("s3cret-index-pass" in value for value in build_env.values())
+
+
+@darwin
+def test_a_tool_walking_up_from_the_project_finds_nothing_rather_than_an_error(layout):
+    """uv and git look for config in the folders above the project. Under a
+    denied root a missing file must read as missing; content stays refused."""
+    probe = f"""
+import os
+def attempt(fn):
+    try:
+        fn(); return 'ok'
+    except Exception as e:
+        return type(e).__name__
+print(attempt(lambda: open({str(layout.home / 'projects' / 'uv.toml')!r})),
+      attempt(lambda: open({str(layout.home / '.master_key')!r}).read()),
+      attempt(lambda: os.listdir({str(layout.home)!r})))
+"""
+    layout.sandbox.prepare()
+    out = subprocess.run(
+        layout.sandbox.wrap([sys.executable, "-c", probe]),
+        capture_output=True, text=True, env=layout.sandbox.child_env(os.environ),
+    )
+    assert out.stdout.split() == ["FileNotFoundError", "PermissionError", "PermissionError"], out.stderr
