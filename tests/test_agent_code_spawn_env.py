@@ -684,3 +684,16 @@ async def test_the_install_reaches_its_own_index_proxy_past_a_corporate_proxy(tm
     assert env["HTTP_PROXY"] == env["HTTPS_PROXY"] == "http://corp-proxy.internal:3128"
     assert env["NO_PROXY"] == "internal.example,127.0.0.1"
     assert env["UV_NATIVE_TLS"] == "1"
+
+
+def test_a_routed_config_index_keeps_the_env_indexes_of_its_option(tmp_path):
+    """uv reads UV_INDEX only while --index is absent from the command line."""
+    from anton.core.backends.sandbox import routed_index_options
+
+    (tmp_path / "uv.toml").write_text('[[index]]\nname = "corp"\nurl = "https://corp.internal/simple"\n')
+    options, moved = routed_index_options(
+        {"UV_INDEX": "mirror=https://mirror.internal/simple", "UV_INDEX_CORP_USERNAME": "u", "UV_INDEX_CORP_PASSWORD": "p"},
+        installer="uv", route=lambda url, **kw: "proxy", cwd=tmp_path,
+    )
+    assert options == ["--index", "mirror=https://mirror.internal/simple", "--index", "corp=proxy"]
+    assert moved == {"UV_INDEX"}

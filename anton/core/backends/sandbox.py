@@ -719,6 +719,14 @@ def routed_index_options(
                 continue
             named_here.add(index_name)
             option = "--default-index" if default else "--index"
+            # uv reads UV_INDEX / UV_DEFAULT_INDEX only while its option is
+            # absent from the command line, so the setting moves there too.
+            for name, env_option, is_list in _INDEX_OPTIONS["uv"]:
+                held = env.get(name, "").strip()
+                if env_option == option and held and name not in moved:
+                    for word in held.split() if is_list else [held]:
+                        options += [option, word]
+                    moved.add(name)
             options += [option, f"{index_name}={route(url, username=username, password=password)}"]
     return options, moved
 
