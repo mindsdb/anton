@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -214,6 +215,22 @@ def test_a_clean_run_logs_nothing(monkeypatch, caplog, clean_page: Path):
     with caplog.at_level(logging.DEBUG, logger=html_lint.__name__):
         assert lint_html(clean_page, cell_sandbox=None) == []
     assert caplog.records == []
+
+
+def test_a_result_survives_browser_stderr_that_is_not_utf8(monkeypatch, tmp_path: Path, clean_page: Path):
+    browser = tmp_path / "browser"
+    browser.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "print('RESULT_JSON_START')\n"
+        "print('{\"consoleErrors\": [{\"message\": \"boom\"}]}')\n"
+        "print('RESULT_JSON_END')\n"
+        "sys.stderr.buffer.write(b'log \\xff\\xfe bad\\n')\n"
+    )
+    browser.chmod(0o755)
+    monkeypatch.setattr(html_lint, "discover_browser", lambda: str(browser))
+    findings = lint_html(clean_page, cell_sandbox=None)
+    assert findings == [html_lint.HtmlFinding(kind="console_error", detail="boom")]
 
 
 @pytest.fixture

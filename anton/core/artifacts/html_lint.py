@@ -130,6 +130,8 @@ def _lint_target(target: str) -> list[HtmlFinding] | None:
             capture_output=True,
             timeout=TIMEOUT_SECONDS,
             text=True,
+            # A stray non-UTF-8 byte in browser output must not discard a result.
+            errors="replace",
         )
     except OSError as exc:
         _warn_no_result("spawn_failed", started, error_class=type(exc).__name__)
@@ -175,7 +177,7 @@ def _warn_no_result(
 
 
 def _describe_exit(returncode: int) -> str:
-    """`-11 (SIGSEGV)` for a signal Python knows by name, the bare code otherwise."""
+    """The exit code, with the signal name when a negative code names one."""
     if returncode >= 0:
         return str(returncode)
     try:
