@@ -658,7 +658,8 @@ async def test_the_install_reaches_its_own_index_proxy_past_a_corporate_proxy(tm
     project .env's settings reach the installer."""
     monkeypatch.setenv("PIP_INDEX_URL", private_index.url)
     monkeypatch.setenv("PIP_PROXY", "http://corp-proxy.internal:3128")
-    monkeypatch.setenv("NO_PROXY", "internal.example")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.setenv("no_proxy", "internal.example")
     monkeypatch.setattr("anton.core.backends.local.LocalScratchpadRuntime._uv", lambda self: None)
     pad = await _started_pad(tmp_path, workspace_env_overlay={"UV_NATIVE_TLS": "1"})
     seen: dict = {}
@@ -683,8 +684,63 @@ async def test_the_install_reaches_its_own_index_proxy_past_a_corporate_proxy(tm
     env = seen["env"]
     assert "PIP_PROXY" not in env and "PIP_INDEX_URL" not in env
     assert env["HTTP_PROXY"] == env["HTTPS_PROXY"] == "http://corp-proxy.internal:3128"
-    assert env["NO_PROXY"] == "internal.example,127.0.0.1"
+    # Whichever spelling the user set, both carry the hosts, so uv and pip agree.
+    assert env["NO_PROXY"] == env["no_proxy"] == "internal.example,127.0.0.1"
     assert env["UV_NATIVE_TLS"] == "1"
+
+
+def test_a_proxy_with_no_scheme_is_an_http_proxy_for_the_index_proxy():
+    from anton.core.backends.sandbox import index_transport
+
+    assert index_transport({"PIP_PROXY": "proxy.corp:8080"}, installer="pip")[2] == "http://proxy.corp:8080"
+    assert index_transport({"PIP_PROXY": "socks5://proxy.corp:1080"}, installer="pip")[2] is None
+
+
+async def test_a_credentialed_index_in_the_project_dotenv_is_routed(tmp_path, monkeypatch):
+    """The .env is laid over the environment before the index settings are read,
+    so its credentialed index goes through the proxy, not to the installer."""
+    monkeypatch.delenv("PIP_INDEX_URL", raising=False)
+    monkeypatch.setattr("anton.core.backends.local.LocalScratchpadRuntime._uv", lambda self: None)
+    pad = await _started_pad(
+        tmp_path, workspace_env_overlay={"PIP_INDEX_URL": "https://user:secret@index.internal/simple"}
+    )
+    seen: dict = {}
+
+    class _Done:
+        returncode = 0
+
+        async def communicate(self):
+            return b"ok", None
+
+    async def fake_exec(*argv, **kwargs):
+        seen["env"] = kwargs.get("env")
+        seen["argv"] = [str(a) for a in argv]
+        return _Done()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    try:
+        await pad.install_packages(["planted-probe-pkg"])
+    finally:
+        monkeypatch.undo()
+        await pad.close()
+    joined = " ".join(seen["argv"]) + " " + " ".join(seen["env"].values())
+    assert "secret" not in joined
+    assert "--index-url" in seen["argv"]
+    assert seen["argv"][seen["argv"].index("--index-url") + 1].startswith("http://127.0.0.1:")
+    assert "PIP_INDEX_URL" not in seen["env"]
+
+
+def test_a_routed_config_index_keeps_the_env_indexes_of_its_option(tmp_path):
+    """uv reads UV_INDEX only while --index is absent from the command line."""
+    from anton.core.backends.sandbox import routed_index_options
+
+    (tmp_path / "uv.toml").write_text('[[index]]\nname = "corp"\nurl = "https://corp.internal/simple"\n')
+    options, moved = routed_index_options(
+        {"UV_INDEX": "mirror=https://mirror.internal/simple", "UV_INDEX_CORP_USERNAME": "u", "UV_INDEX_CORP_PASSWORD": "p"},
+        installer="uv", route=lambda url, **kw: "proxy", cwd=tmp_path,
+    )
+    assert options == ["--index", "mirror=https://mirror.internal/simple", "--index", "corp=proxy"]
+    assert moved == {"UV_INDEX"}
 
 
 def test_pip_reaches_the_relay_directly_behind_a_corporate_proxy(tmp_path, private_index):
