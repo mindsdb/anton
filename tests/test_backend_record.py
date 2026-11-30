@@ -1,6 +1,8 @@
+import asyncio
 import json
 import logging
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -14,6 +16,7 @@ from anton.core.artifacts.backend_record import (
     find_recorded_process,
     record_path,
     remove_record,
+    stop_process_tree,
     write_record,
 )
 
@@ -176,3 +179,89 @@ def test_a_symlinked_record_is_not_read(folder, spawn, tmp_path):
     }))
     record_path(folder).symlink_to(elsewhere)
     assert find_recorded_process(folder) is None
+
+
+posix_only = pytest.mark.skipif(os.name != "posix", reason="signals and reaping are POSIX semantics")
+
+
+@posix_only
+async def test_stopping_an_asyncio_child_leaves_its_exit_status_to_asyncio(caplog):
+    """Called on the loop thread. With the pidfd child watcher (Linux 5.3+)
+    asyncio then cannot reap first, so a waitpid in stop_process_tree would
+    always win and asyncio would report 255. macOS uses a threaded watcher,
+    where this only catches the regression some of the time."""
+    caplog.set_level(logging.WARNING, logger="asyncio")
+    proc = await asyncio.create_subprocess_exec(sys.executable, "-c", "import time; time.sleep(300)")
+    await asyncio.sleep(0.2)
+
+    assert stop_process_tree(psutil.Process(proc.pid)) is True
+
+    assert await proc.wait() == -signal.SIGTERM
+    assert "exit status already read" not in caplog.text
+
+
+@posix_only
+def test_a_process_that_ignores_sigterm_is_killed():
+    proc = subprocess.Popen(
+        [sys.executable, "-c",
+         "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('ready', flush=True); time.sleep(300)"],
+        stdout=subprocess.PIPE, text=True,
+    )
+    assert proc.stdout.readline().strip() == "ready"
+    assert stop_process_tree(psutil.Process(proc.pid), timeout=0.5) is True
+    assert proc.wait(timeout=5) == -signal.SIGKILL
+
+
+def test_descendants_are_stopped_with_the_process(tmp_path):
+    child_pid_file = tmp_path / "child.pid"
+    proc = subprocess.Popen([
+        sys.executable, "-c",
+        "import subprocess, sys, time\n"
+        "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'])\n"
+        f"open({str(child_pid_file)!r}, 'w').write(str(c.pid))\n"
+        "time.sleep(300)\n",
+    ])
+    deadline = time.monotonic() + 10
+    while not child_pid_file.exists() or not child_pid_file.read_text():
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+    child_pid = int(child_pid_file.read_text())
+
+    assert stop_process_tree(psutil.Process(proc.pid)) is True
+    proc.wait(timeout=5)
+    assert not _alive(child_pid)
+
+
+def test_an_exited_process_counts_as_stopped():
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    target = psutil.Process(proc.pid)
+    proc.wait()
+    assert stop_process_tree(target) is True
+
+
+@posix_only
+def test_a_process_it_may_not_signal_is_reported_as_running(monkeypatch):
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"])
+    try:
+        def denied(self):
+            raise psutil.AccessDenied(self.pid)
+
+        monkeypatch.setattr(psutil.Process, "terminate", denied)
+        monkeypatch.setattr(psutil.Process, "kill", denied)
+        assert stop_process_tree(psutil.Process(proc.pid), timeout=0.3) is False
+    finally:
+        monkeypatch.undo()
+        proc.kill()
+        proc.wait()
+
+
+def _alive(pid: int) -> bool:
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            if psutil.Process(pid).status() == psutil.STATUS_ZOMBIE:
+                return False
+        except psutil.NoSuchProcess:
+            return False
+        time.sleep(0.05)
+    return True

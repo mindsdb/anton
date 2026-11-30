@@ -125,3 +125,70 @@ def _runs_from(process: psutil.Process, folder: Path, *, script: str, port: int)
     return script in args and any(
         flag == "--port" and value == str(port) for flag, value in zip(args, args[1:])
     )
+
+
+_POLL_INTERVAL = 0.1
+_KILL_GRACE = 1.0
+
+
+def stop_process_tree(process: psutil.Process, *, timeout: float = 3.0) -> bool:
+    """Terminate ``process`` and its descendants, kill what outlives ``timeout``.
+
+    True when every one of them is gone; a zombie counts as gone. Never raises.
+
+    A child of this process is never waited on with psutil: on POSIX that is a
+    waitpid, which takes the exit status from asyncio's child watcher, and
+    asyncio then reports 255 for a backend it launched. Its status is polled
+    instead and asyncio reaps it.
+    """
+    try:
+        targets = [*process.children(recursive=True), process]
+    except (psutil.NoSuchProcess, psutil.ZombieProcess):
+        return True
+    except psutil.AccessDenied:
+        return False
+    own = {p.pid for p in targets if _is_own_posix_child(p)}
+    _signal_all(targets, "terminate")
+    alive = _wait_gone(targets, own, timeout)
+    if alive:
+        _signal_all(alive, "kill")
+        alive = _wait_gone(alive, own, _KILL_GRACE)
+    return not alive
+
+
+def _is_own_posix_child(process: psutil.Process) -> bool:
+    if os.name != "posix":
+        return False
+    try:
+        return process.ppid() == os.getpid()
+    except psutil.Error:
+        return False
+
+
+def _signal_all(processes: list[psutil.Process], method: str) -> None:
+    for process in processes:
+        with contextlib.suppress(psutil.NoSuchProcess, psutil.ZombieProcess, psutil.AccessDenied):
+            getattr(process, method)()
+
+
+def _gone(process: psutil.Process) -> bool:
+    try:
+        return process.status() == psutil.STATUS_ZOMBIE
+    except (psutil.NoSuchProcess, psutil.ZombieProcess):
+        return True
+    except psutil.AccessDenied:
+        return False
+
+
+def _wait_gone(processes: list[psutil.Process], own: set[int], timeout: float) -> list[psutil.Process]:
+    deadline = time.monotonic() + timeout
+    polled = [p for p in processes if p.pid in own]
+    while True:
+        polled = [p for p in polled if not _gone(p)]
+        if not polled or time.monotonic() >= deadline:
+            break
+        time.sleep(_POLL_INTERVAL)
+    others = [p for p in processes if p.pid not in own]
+    if others:
+        _, others = psutil.wait_procs(others, timeout=max(0.0, deadline - time.monotonic()))
+    return [*polled, *others]
