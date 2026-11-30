@@ -558,12 +558,14 @@ Changing a report's content or adding sections needs neither: use report_tools \
 """
 
 
+# The terminal wording below is what standalone anton gets; a host that draws
+# in-reply visuals (ENG-4684) gets MARKDOWN_OUTPUT_CHAT_WORDING instead.
 VISUALIZATIONS_MARKDOWN_OUTPUT_FORMAT_PROMPT = """\
-Do NOT proactively create HTML dashboards, chart artifacts, or browser-based visualizations. \
-Format all analysis output as markdown for the chat.
+Do NOT proactively create HTML dashboards, charts, or browser-based visualizations. \
+All analysis output should be formatted for the CLI terminal.
 
 - Present all results as well-formatted markdown: tables, bullet points, headers, and \
-inline numbers. The chat is the primary display — make it look great there.
+inline numbers. The terminal is the primary display — make it look great there.
 - Use markdown tables for tabular data. Keep columns aligned and readable.
 - Use bold/headers for section structure. Use bullet points for lists.
 - For large datasets, summarize the top N and offer to show more.
@@ -585,7 +587,7 @@ Fallback only if `create_artifact` is unavailable: save to `{output_dir}` \
 # Charts drawn inside the chat reply (ENG-4684). Added to whichever
 # visualization variant is in force, and only where the host renders chart
 # blocks and inline artifacts (`ChatSystemPromptBuilder` gets `chart_blocks`
-# from the session's surface): in a terminal a ```chartjs fence is raw JSON.
+# from the host's `inline_visuals`): in a terminal a ```chartjs fence is raw JSON.
 # Kept out of the `.format` templates above because the examples hold braces.
 IN_REPLY_VISUALS_PROACTIVE_HEAD = """\
 IN-REPLY VISUALS: this chat draws charts and small pages inside your reply. When \
@@ -672,6 +674,23 @@ flowchart LR
   Trial --> Churned
 ```\
 """
+
+
+# Where the host draws in-reply visuals the reply is a chat, not a terminal,
+# and a chart block is not an HTML chart: (terminal text, chat text) pairs
+# applied to the markdown output format (ENG-4684).
+MARKDOWN_OUTPUT_CHAT_WORDING = (
+    (
+        "Do NOT proactively create HTML dashboards, charts, or browser-based visualizations. "
+        "All analysis output should be formatted for the CLI terminal.",
+        "Do NOT proactively create HTML dashboards, chart artifacts, or browser-based visualizations. "
+        "Format all analysis output as markdown for the chat.",
+    ),
+    (
+        "The terminal is the primary display",
+        "The chat is the primary display",
+    ),
+)
 
 
 def in_reply_visuals(*, proactive: bool) -> str:
