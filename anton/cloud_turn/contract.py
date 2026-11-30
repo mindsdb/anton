@@ -161,6 +161,8 @@ controller's stall timer.
 A `tool_result` with `action: "message"` is a tool's message to the user,
 rendered as an agent message; the pod sends it only when the request set
 `tool_messages`.
+A request with `inline_visuals` set to true teaches the agent chart blocks,
+inline artifacts and widgets, which the cowork UI draws in the reply.
 A request with `jev_decisions` set to false never asks Jev, MindsHub's
 decision model, whether the agent finished: the organization opted out.
 A request with `jev_classify` set to false gives the agent no scratchpad
@@ -979,6 +981,11 @@ class TurnRequestV1:
     #: messages and the tool hands the content to the agent instead. Anything
     #: but a JSON `true` reads as False.
     tool_messages: bool = False
+    #: Whether the client watching this turn draws in-reply visuals (ENG-4684):
+    #: chart blocks, inline artifacts and widgets. The cowork UI does; without
+    #: it the session teaches none of them. Anything but a JSON `true` reads
+    #: as False.
+    inline_visuals: bool = False
     #: Whether the turn may ask Jev, MindsHub's decision model, whether the
     #: agent finished. A missing field or a JSON `true` keeps it on, so a
     #: controller that does not forward the field changes nothing; anything
@@ -1067,6 +1074,7 @@ class TurnRequestV1:
             ),
             interactive=d.get("interactive") is True,
             tool_messages=d.get("tool_messages") is True,
+            inline_visuals=d.get("inline_visuals") is True,
             jev_decisions=d.get("jev_decisions", True) is True,
             jev_classify=d.get("jev_classify", True) is True,
             ui_locale=d.get("ui_locale") if isinstance(d.get("ui_locale"), str) else None,

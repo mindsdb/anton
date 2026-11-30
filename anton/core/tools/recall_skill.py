@@ -264,9 +264,13 @@ async def handle_recall_skill(
     # Tier 1: the procedure was returned. Also covers the closest-match path,
     # where `warning` explains the substitution — a substitution is still a
     # served request.
-    return ToolOutcome(
-        content=_format_skill_response(skill, warning=warning, preface=preface), ok=True
-    )
+    content = _format_skill_response(skill, warning=warning, preface=preface)
+    # Inline charts and widgets exist only where the host draws them (ENG-4684).
+    from anton.core.llm.prompt_builder import renders_chart_blocks, without_inline_skill_text
+
+    if not renders_chart_blocks(session):
+        content = without_inline_skill_text(content)
+    return ToolOutcome(content=content, ok=True)
 
 
 RECALL_SKILL_TOOL = ToolDef(
