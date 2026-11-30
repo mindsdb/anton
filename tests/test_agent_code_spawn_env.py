@@ -684,3 +684,47 @@ async def test_the_install_reaches_its_own_index_proxy_past_a_corporate_proxy(tm
     assert env["HTTP_PROXY"] == env["HTTPS_PROXY"] == "http://corp-proxy.internal:3128"
     assert env["NO_PROXY"] == "internal.example,127.0.0.1"
     assert env["UV_NATIVE_TLS"] == "1"
+
+
+def test_pip_reaches_the_relay_directly_behind_a_corporate_proxy(tmp_path, private_index):
+    """Behind a corporate proxy, pip given the installer's environment (PIP_PROXY
+    turned into HTTP(S)_PROXY, 127.0.0.1 exempt) talks to the local relay
+    directly, and the relay's own requests go through the corporate proxy."""
+    import http.client
+    import subprocess
+    import urllib.parse
+    import venv
+
+    from anton.core.backends.index_proxy import IndexProxy, Transport
+
+    def forward(handler):
+        target = urllib.parse.urlsplit(handler.path)
+        conn = http.client.HTTPConnection(target.hostname, target.port, timeout=10)
+        headers = {k: v for k, v in handler.headers.items() if k.lower() != "host"}
+        conn.request("GET", target.path + ("?" + target.query if target.query else ""), headers=headers)
+        upstream = conn.getresponse()
+        _reply(handler, upstream.status, upstream.read(), [("Content-Type", upstream.getheader("Content-Type", ""))])
+
+    corporate, seen = _recording_server(forward)
+    corporate_url = f"http://127.0.0.1:{corporate.server_address[1]}"
+    env_dir = tmp_path / "pip-venv"
+    venv.create(env_dir, with_pip=True, symlinks=sys.platform != "win32")
+    python = env_dir / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    base = {k: v for k, v in os.environ.items() if not k.upper().startswith(("PIP_", "UV_", "HTTP", "NO_PROXY"))}
+    try:
+        with IndexProxy(Transport(proxy=corporate_url)) as relay:
+            routed = relay.route(private_index.url)
+            relay_port = routed.split("/")[2].rsplit(":", 1)[1]
+            # What install_packages gives pip when an index is routed.
+            env = {**base, "HTTP_PROXY": corporate_url, "HTTPS_PROXY": corporate_url,
+                   "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}
+            result = subprocess.run(
+                [str(python), "-m", "pip", "install", "--no-input", "--disable-pip-version-check",
+                 "--index-url", routed, "--target", str(tmp_path / "target"), "planted-probe-pkg"],
+                capture_output=True, text=True, env=env, timeout=120,
+            )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert seen, "the relay's upstream requests go through the corporate proxy"
+        assert not any(f":{relay_port}/" in req["path"] for req in seen)
+    finally:
+        corporate.shutdown()
