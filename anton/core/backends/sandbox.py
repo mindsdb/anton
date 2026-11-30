@@ -582,10 +582,22 @@ def index_transport(env: Mapping[str, str], *, installer: str) -> tuple[str | No
     def first(*names: str) -> str | None:
         return next((env[name] for name in names if env.get(name)), None)
 
+    def http_only(proxy: str | None) -> str | None:
+        # The index proxy speaks HTTP through urllib, which cannot use a SOCKS
+        # proxy; such a value is left out and the connection goes direct.
+        try:
+            return proxy if proxy and urlsplit(proxy).scheme.lower() in ("http", "https") else None
+        except ValueError:
+            return None
+
     if installer == "pip":
-        return first("PIP_CERT", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"), first("PIP_CLIENT_CERT"), first("PIP_PROXY")
+        return (
+            first("PIP_CERT", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"),
+            first("PIP_CLIENT_CERT"),
+            http_only(first("PIP_PROXY")),
+        )
     proxy = None if first("HTTPS_PROXY", "https_proxy") else first("ALL_PROXY", "all_proxy")
-    return first("SSL_CERT_FILE", "SSL_CERT_DIR"), first("SSL_CLIENT_CERT"), proxy
+    return first("SSL_CERT_FILE", "SSL_CERT_DIR"), first("SSL_CLIENT_CERT"), http_only(proxy)
 
 
 def _uv_config_files(env: Mapping[str, str], cwd: Path) -> list[Path]:
@@ -625,13 +637,18 @@ def _toml(path: Path) -> dict:
 
 
 def _uv_config_indexes(env: Mapping[str, str], cwd: Path) -> list[tuple[str, str, bool]]:
-    """(name, url, default) for each named index uv's config files define."""
+    """(name, url, default) for each named index uv's config files define.
+
+    An index with settings the command line cannot carry (``format``,
+    ``explicit``, ...) is left out: re-declaring it there would replace the
+    config's entry and drop them, so uv keeps reading it from the config.
+    """
     found: list[tuple[str, str, bool]] = []
     for path in _uv_config_files(env, cwd):
         data = _toml(path)
         table = data.get("tool", {}).get("uv", {}) if path.name == "pyproject.toml" else data
         for index in table.get("index", []) if isinstance(table.get("index"), list) else []:
-            if isinstance(index, dict) and index.get("name") and index.get("url"):
+            if isinstance(index, dict) and index.get("name") and index.get("url") and not set(index) - {"name", "url", "default"}:
                 found.append((str(index["name"]), str(index["url"]), bool(index.get("default"))))
     return found
 
@@ -673,7 +690,11 @@ def routed_index_options(
             if username is None and password is None and not _has_credentials(url):
                 routed.append(word)
                 continue
-            proxied = route(url, username=username, password=password)
+            try:
+                proxied = route(url, username=username, password=password)
+            except ValueError:
+                # A URL no installer could parse either; leave it out.
+                continue
             routed.append(f"{index_name}={proxied}" if index_name else proxied)
         if routed == words:
             continue

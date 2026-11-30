@@ -363,3 +363,15 @@ async def test_a_launched_backend_leaves_no_bytecode_in_the_artifact_folder(tmp_
     assert isinstance(result, str) and "exited early" in result
     assert list(tmp_path.rglob("__pycache__")) == []
     assert list(tmp_path.rglob("*.pyc")) == []
+
+
+def test_a_project_dotenv_key_the_server_also_holds_reaches_a_backend(monkeypatch):
+    """A cell sees the project's value for a key the server holds and the
+    allowlist drops; a backend gets it too, not nothing."""
+    monkeypatch.setenv("SERVER_ONLY_SETTING", "from-the-server")
+    env = build_backend_env(
+        None, {}, inherit_server_env=False,
+        workspace_overlay={"SERVER_ONLY_SETTING": "from-the-project", "ONLY_IN_DOTENV": "x"},
+    )
+    assert env["SERVER_ONLY_SETTING"] == "from-the-project"
+    assert "ONLY_IN_DOTENV" not in env

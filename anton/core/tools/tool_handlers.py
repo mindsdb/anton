@@ -1675,6 +1675,7 @@ async def handle_launch_backend(session: "ChatSession", tc_input: dict) -> ToolO
         path=rel_path,
         extra_args=extra_args,
         extra_env=extra_env,
+        workspace_overlay={k: v for k, v in overlay.items() if not k.startswith("ANTON_CLOUD_")},
         ds_env=ds_env,
         health_path=health_path,
         health_timeout=health_timeout,

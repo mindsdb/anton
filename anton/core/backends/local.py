@@ -629,7 +629,15 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         env = _utf8_env(os.environ)
         if self._inherit_server_env:
             return env
-        return agent_env(env, ds_env=self._scratchpad_ds_env or {}, host_basics=True)
+        # The project .env, judged as a cell's is, so a setting a person puts
+        # there (UV_NATIVE_TLS, a proxy) reaches the install as it reaches a cell.
+        overlay = overlay_for_agent_code(
+            {k: v for k, v in (self._workspace_env_overlay or {}).items() if not k.startswith("ANTON_CLOUD_")},
+            windows=_WINDOWS,
+        )
+        applied = _apply_workspace_overlay(env, overlay)
+        applied += _overlay_where_the_filter_drops_the_parent(env, overlay, applied, host_basics=True)
+        return agent_env(env, overlay_keys=applied, ds_env=self._scratchpad_ds_env or {}, host_basics=True)
 
     def _sandboxed_check_env(self) -> dict[str, str]:
         """The server's environment for a sandboxed health check or install, before the allowlist.
@@ -2254,9 +2262,13 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
             return proxy.route(url, username=username, password=password)
 
         if policy is None and not self._inherit_server_env:
-            index_options, moved = routed_index_options(
-                os.environ, installer="uv" if uv else "pip", route=route
-            )
+            try:
+                index_options, moved = routed_index_options(
+                    os.environ, installer="uv" if uv else "pip", route=route
+                )
+            except BaseException:
+                proxies.close()
+                raise
         if uv:
             cmd = [uv, "pip", "install", "--python", self._venv_python, *index_options, *needed]
         else:
@@ -2268,6 +2280,19 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
             launch: SandboxedSpawn | None = None
             if policy is None:
                 install_env = {k: v for k, v in self._unsandboxed_check_env().items() if k not in moved}
+                if proxy is not None:
+                    # The installer reaches the index proxy on this computer
+                    # directly, never through a corporate HTTP proxy. pip
+                    # ignores NO_PROXY for its own PIP_PROXY, so that setting
+                    # becomes the plain proxy variables, which honour it; the
+                    # index proxy uses it for its own leg (index_transport).
+                    pip_proxy = install_env.pop("PIP_PROXY", None)
+                    if pip_proxy:
+                        for name in ("HTTP_PROXY", "HTTPS_PROXY"):
+                            install_env[name] = pip_proxy
+                    for name in ("NO_PROXY", "no_proxy"):
+                        held = [h for h in install_env.get(name, "").split(",") if h.strip()]
+                        install_env[name] = ",".join([*held, "127.0.0.1"] if "127.0.0.1" not in held else held)
                 proc = await asyncio.create_subprocess_exec(
                     *cmd,
                     stdout=asyncio.subprocess.PIPE,
