@@ -763,6 +763,15 @@ async def test_the_clock_is_only_the_fallback(tmp_path, monkeypatch):
     assert pinned_today in fallback
 
 
+async def test_the_start_date_is_the_utc_date_and_says_so(tmp_path, monkeypatch):
+    """4:49 PM Pacific is already tomorrow in UTC. Unlabelled, that date read
+    as the user's today, and an evening report covered a day not yet over."""
+    pacific = await _real_cloud_session(
+        tmp_path, monkeypatch, started_at="2026-11-30T16:49:00-08:00",
+    )._build_system_prompt()
+    assert "Conversation started: Tuesday, December 01, 2026 (UTC)" in pacific
+
+
 def test_final_tool_set_equals_allowlist_after_real_build(tmp_path, monkeypatch):
     """The registry is built LAZILY at turn time, so the allowlist must be
     enforced by the real _build_tools() - assert the EXACT final tool set."""
