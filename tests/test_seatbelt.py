@@ -620,3 +620,62 @@ def test_a_private_folder_that_cannot_be_made_is_a_sandbox_failure(tmp_path):
     sandbox = SeatbeltSandbox(project_dir=project, private_dir=blocker, denied_roots=(tmp_path / "home",))
     with pytest.raises(SeatbeltUnavailable):
         sandbox.prepare()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows follows links")
+async def test_requirements_are_not_read_through_a_link(layout):
+    """The host reads requirements.txt itself; a link there must not show it another file."""
+    from anton.core.artifacts.backend_launcher import launch_artifact_backend
+
+    folder = layout.project / "artifacts" / "app"
+    folder.mkdir(parents=True)
+    (folder / "backend.py").write_text("raise SystemExit(1)\n")
+    (folder / "requirements.txt").symlink_to(layout.home / ".master_key")
+    installs: list[list[str]] = []
+
+    class Pad:
+        async def install_packages(self, packages):
+            installs.append(packages)
+            return "Installed"
+
+    pool = _SandboxedPool(layout.sandbox)
+    pool.get_or_create = lambda slug: _coroutine(Pad())
+    result = await launch_artifact_backend(
+        slug="app", artifact_folder=folder, scratchpad_pool=pool, tracked_backends={},
+    )
+    assert isinstance(result, str) and result.startswith("Error: could not read `requirements.txt`")
+    assert installs == []
+
+
+@darwin
+async def test_a_sandbox_that_cannot_start_keeps_the_venv_and_its_packages(layout, monkeypatch):
+    """A health check that fails because Seatbelt can't start says nothing
+    about the venv: it raises, and the venv with its packages stays."""
+    from anton.core.backends.local import LocalScratchpadRuntime
+
+    pad = LocalScratchpadRuntime(
+        "keep-venv", coding_provider="openai", coding_model="", coding_api_key="", coding_base_url="",
+        workspace_path=layout.project, seatbelt_sandbox=layout.sandbox,
+    )
+    await pad.start()
+    marker = Path(pad.venv_python()).parent.parent / "installed-package-marker"
+    await pad.close()
+    marker.write_text("x")
+
+    broken = SeatbeltSandbox(
+        project_dir=layout.project, private_dir=layout.sandbox.private_dir,
+        denied_roots=layout.sandbox.denied_roots,
+    )
+    monkeypatch.setattr(SeatbeltSandbox, "profile", lambda self: "(version 1)(deny default")
+    again = LocalScratchpadRuntime(
+        "keep-venv", coding_provider="openai", coding_model="", coding_api_key="", coding_base_url="",
+        workspace_path=layout.project, seatbelt_sandbox=broken,
+    )
+    with pytest.raises(SeatbeltUnavailable):
+        await again.start()
+    assert marker.exists()
+
+
+
+async def _coroutine(value):
+    return value

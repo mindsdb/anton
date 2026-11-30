@@ -282,6 +282,20 @@ def _overlay_where_the_filter_drops_the_parent(
 _WINDOWS = sys.platform == "win32"
 
 
+def _seatbelt_refusal(stderr: str) -> str | None:
+    """The reason sandbox-exec gave for not starting the target, or None.
+
+    It prints its own errors (a profile it can't apply, a sandbox it can't
+    enter) as ``sandbox-exec: ...`` before running anything. One that couldn't
+    exec the target itself (``execvp() ... failed``) is about the venv, not
+    the sandbox, so it is not a refusal.
+    """
+    first = stderr.splitlines()[0] if stderr else ""
+    if first.startswith("sandbox-exec:") and "execvp()" not in first:
+        return first
+    return None
+
+
 def _utf8_env(base: "os._Environ[str] | dict[str, str]") -> dict[str, str]:
     """A copy of ``base`` with Python UTF-8 mode forced for the scratchpad
     subprocess.
@@ -973,9 +987,15 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                 [self._venv_python, "-c", "print('ok')"], self._unsandboxed_check_env()
             )
             result = subprocess.run(check_argv, capture_output=True, timeout=5, env=check_env)
+            stderr = result.stderr.decode("utf-8", errors="replace").strip()
+            if self._seatbelt_sandbox is not None and result.returncode != 0:
+                # sandbox-exec itself failing (a profile it rejects) says
+                # nothing about the venv either.
+                refusal = _seatbelt_refusal(stderr)
+                if refusal is not None:
+                    raise SeatbeltUnavailable(refusal)
             ok = result.returncode == 0 and "ok" in result.stdout.decode("utf-8", errors="replace")
             if not ok:
-                stderr = result.stderr.decode("utf-8", errors="replace").strip()
                 self._last_verify_error = f"exit {result.returncode}" + (f": {stderr}" if stderr else "")
             return ok
         except SeatbeltUnavailable:
