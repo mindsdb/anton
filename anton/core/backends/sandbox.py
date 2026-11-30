@@ -535,22 +535,15 @@ def _pip_value_for_agent_code(key: str, value: str) -> str | None:
     return stripped
 
 
-#: Each installer's index settings, and the option that names the same index on
-#: its command line. A list setting is split on whitespace, as pip and uv do.
-_INSTALLER_INDEX_OPTIONS = {
-    "uv": (
-        ("UV_DEFAULT_INDEX", "--default-index", False),
-        ("UV_INDEX_URL", "--index-url", False),
-        ("UV_INDEX", "--index", True),
-        ("UV_EXTRA_INDEX_URL", "--extra-index-url", True),
-        ("UV_FIND_LINKS", "--find-links", True),
-    ),
-    "pip": (
-        ("PIP_INDEX_URL", "--index-url", False),
-        ("PIP_EXTRA_INDEX_URL", "--extra-index-url", True),
-        ("PIP_FIND_LINKS", "--find-links", True),
-    ),
-}
+#: uv's index settings, and the option that names the same index on its command
+#: line. A list setting is split on whitespace, as uv does.
+_UV_INDEX_OPTIONS = (
+    ("UV_DEFAULT_INDEX", "--default-index", False),
+    ("UV_INDEX_URL", "--index-url", False),
+    ("UV_INDEX", "--index", True),
+    ("UV_EXTRA_INDEX_URL", "--extra-index-url", True),
+    ("UV_FIND_LINKS", "--find-links", True),
+)
 
 
 def _has_credentials(word: str) -> bool:
@@ -562,21 +555,24 @@ def _has_credentials(word: str) -> bool:
         return True
 
 
-def installer_index_options(env: Mapping[str, str], *, installer: str) -> tuple[list[str], set[str]]:
-    """The installer's credentialed index settings as command-line options.
+def uv_index_options(env: Mapping[str, str]) -> tuple[list[str], set[str]]:
+    """uv's credentialed index settings as uv command-line options.
 
     Returns the options and the variable names they replace. The allowlist
     strips credentials from index URLs, since package build code inherits the
     installer's environment. An index that needs them would then fail, or a
     resolution would quietly fall through to another registry. So a setting
-    whose URLs carry credentials moves to the installer's own command line,
-    which pip and uv read and the build code they start never inherits; its
-    variable leaves the environment. A setting with none stays in the
-    environment, without moving. ``installer`` is ``"uv"`` or ``"pip"``.
+    whose URLs carry credentials moves to uv's own command line, which uv
+    reads and the build code it starts never inherits; its variable leaves
+    the environment. A setting with none stays in the environment.
+
+    uv only: it runs outside the project's venv. pip runs inside it, as the
+    venv's own Python, which executes the project's startup code, so pip's
+    index credentials go nowhere and a credentialed pip index can't be used.
     """
     options: list[str] = []
     moved: set[str] = set()
-    for name, option, is_list in _INSTALLER_INDEX_OPTIONS[installer]:
+    for name, option, is_list in _UV_INDEX_OPTIONS:
         value = env.get(name, "").strip()
         if not value:
             continue

@@ -24,7 +24,7 @@ from anton.core.backends.sandbox import (
     SandboxUnavailable,
     SandboxedSpawn,
     agent_env,
-    installer_index_options,
+    uv_index_options,
     overlay_for_agent_code,
     parent_value_passes,
     validate_pad_name,
@@ -2233,13 +2233,15 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
 
         uv = self._uv()
         policy = self._cell_sandbox
-        # With no policy, an index whose URL carries credentials moves from the
-        # environment, which package build code inherits, to the installer's
-        # command line (installer_index_options). Under a policy it stays out.
+        # With no policy, a uv index whose URL carries credentials moves from
+        # the environment, which package build code inherits, to uv's command
+        # line (uv_index_options). Never to pip's: pip runs as the venv's own
+        # Python, which runs the project's startup code. Under a policy it
+        # stays out.
         index_options: list[str] = []
         moved: set[str] = set()
-        if policy is None and not self._inherit_server_env:
-            index_options, moved = installer_index_options(os.environ, installer="uv" if uv else "pip")
+        if uv and policy is None and not self._inherit_server_env:
+            index_options, moved = uv_index_options(os.environ)
         if uv:
             cmd = [uv, "pip", "install", "--python", self._venv_python, *index_options, *needed]
         else:

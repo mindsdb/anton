@@ -225,16 +225,10 @@ async def test_the_package_install_gets_the_agent_code_environment(
 
     monkeypatch.setattr(local.asyncio, "create_subprocess_exec", capture)
     assert await pad.install_packages(["pandas"]) == "installed"
-    argv = list(expected_argv(pad._venv_python))
     env = {**(_environ() if cli else _ALLOWLISTED), "PYTHONUTF8": "1"}
-    if not cli and uv is None:
-        # pip reads PIP_INDEX_URL, whose URL has a password: it moves to pip's
-        # own command line, and the build code pip starts never inherits it.
-        argv[-1:-1] = ["--index-url", _PARENT_ENV["PIP_INDEX_URL"]]
-        env.pop("PIP_INDEX_URL")
     assert calls == [
         (
-            tuple(argv),
+            expected_argv(pad._venv_python),
             {
                 "stdout": asyncio.subprocess.PIPE,
                 "stderr": asyncio.subprocess.STDOUT,
@@ -343,3 +337,25 @@ async def test_the_backend_launch_gets_the_agent_code_environment(tmp_path, monk
     assert kwargs["stdin"] == asyncio.subprocess.DEVNULL
     assert (kwargs["preexec_fn"] is None) == (not sys.platform.startswith("linux"))
     assert kwargs["env"] == env
+
+
+async def test_the_pip_fallback_never_holds_the_index_credential(tmp_path, monkeypatch, parent_env):
+    """pip runs as the venv's own Python, which runs the project's startup code,
+    so the password in PIP_INDEX_URL reaches neither its arguments nor its env."""
+    monkeypatch.setattr(LocalScratchpadRuntime, "_find_uv", staticmethod(lambda: None))
+    pad = _pad(tmp_path)
+    monkeypatch.setattr(pad, "_verify_venv_python", lambda: True)
+    calls: list[tuple[tuple, dict]] = []
+
+    async def capture(*args, **kwargs):
+        calls.append((args, kwargs))
+        return _Proc(stdout=b"installed")
+
+    monkeypatch.setattr(local.asyncio, "create_subprocess_exec", capture)
+    await pad.install_packages(["pandas"])
+
+    ((args, kwargs),) = calls
+    assert args[0] == pad._venv_python
+    assert not any("pip-secret" in arg for arg in args)
+    assert not any("pip-secret" in value for value in kwargs["env"].values())
+    assert kwargs["env"]["PIP_INDEX_URL"] == "https://mirror.internal/simple"

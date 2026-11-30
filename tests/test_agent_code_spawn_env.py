@@ -334,8 +334,8 @@ async def test_an_install_resolves_against_a_credentialed_private_index(tmp_path
     assert not any("s3cret-index-pass" in value for value in build_env.values())
 
 
-def test_only_credentialed_index_settings_move_to_the_command_line():
-    from anton.core.backends.sandbox import installer_index_options
+def test_only_credentialed_uv_index_settings_move_to_uvs_command_line():
+    from anton.core.backends.sandbox import uv_index_options
 
     env = {
         "UV_INDEX_URL": "https://u:p@idx.internal/simple",
@@ -343,13 +343,10 @@ def test_only_credentialed_index_settings_move_to_the_command_line():
         "UV_EXTRA_INDEX_URL": "https://open.internal/simple",
         "PIP_INDEX_URL": "https://idx.internal/simple?token=t",
     }
-    assert installer_index_options(env, installer="uv") == (
+    assert uv_index_options(env) == (
         ["--index-url", "https://u:p@idx.internal/simple",
          "--index", "corp=https://u:p@corp.internal/simple", "--index", "open=https://open.internal/simple"],
         {"UV_INDEX_URL", "UV_INDEX"},
-    )
-    assert installer_index_options(env, installer="pip") == (
-        ["--index-url", "https://idx.internal/simple?token=t"], {"PIP_INDEX_URL"},
     )
 
 
