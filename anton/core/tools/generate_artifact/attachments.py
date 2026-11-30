@@ -36,6 +36,7 @@ Everything else is dropped with the reason, for both kinds of file.
 from __future__ import annotations
 
 import base64
+import errno
 import mimetypes
 import os
 import re
@@ -48,7 +49,7 @@ from urllib.parse import quote
 
 from anton.core.artifacts.render_check import MAX_PAGE_BYTES
 from anton.core.tools import file_access
-from anton.utils.nofollow import read_bytes_nofollow
+from anton.utils.nofollow import make_dirs_nofollow, read_bytes_nofollow, replace_bytes_nofollow
 
 if TYPE_CHECKING:
     from anton.core.backends.sandbox import ReadPolicy
@@ -237,7 +238,24 @@ def _data_uri_bytes(att: Attachment) -> int:
     return len(_data_uri_prefix(att.name)) + 4 * ((att.size + 2) // 3)
 
 
-def stage_assets(attachments: list[Attachment], artifact_path: Path, *, static: bool) -> list[str]:
+def _copy_confined(att: Attachment, artifact_path: Path, dest_dir: Path, policy: ReadPolicy) -> None:
+    """`shutil.copyfile(att.path, dest_dir / att.name)` for a host that agent code can race."""
+    source = Path(os.path.realpath(att.path))
+    if not policy.allows_read(source):
+        raise PermissionError(errno.EACCES, "outside the files this conversation may read", att.name)
+    data = read_bytes_nofollow(source.parent, source, limit=ASSET_MAX_BYTES)
+    if dest_dir != artifact_path:
+        make_dirs_nofollow(artifact_path, dest_dir)
+    replace_bytes_nofollow(artifact_path, dest_dir / att.name, data)
+
+
+def stage_assets(
+    attachments: list[Attachment],
+    artifact_path: Path,
+    *,
+    static: bool,
+    policy: ReadPolicy | None = None,
+) -> list[str]:
     """Copy every asset into the artifact (`static/` when `static`), return
     the relative paths written. Data files are left where they are.
 
@@ -246,6 +264,12 @@ def stage_assets(attachments: list[Attachment], artifact_path: Path, *, static: 
     generator is not told to reference a file that is not there. For the
     single-file page (not `static`), oversized means its `data:` URI, with
     those of the assets before it, would pass `EMBED_MAX_BYTES`.
+
+    Under a sandbox `policy` this host process copies for agent code that can
+    swap a file for a link between the check and now, and the artifact folder
+    is writable by it. So the source is checked against the policy again and
+    read once without following a link, and the copy is written without
+    following one at the destination or in the folders above it.
     """
     dest_dir = artifact_path / "static" if static else artifact_path
     written: list[str] = []
@@ -272,9 +296,12 @@ def stage_assets(attachments: list[Attachment], artifact_path: Path, *, static: 
                     f"over the {_human_size(EMBED_MAX_BYTES)} one page may take, not copied"
                 )
             continue
-        dest_dir.mkdir(parents=True, exist_ok=True)
         try:
-            shutil.copyfile(att.path, dest_dir / att.name)
+            if policy is None:
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(att.path, dest_dir / att.name)
+            else:
+                _copy_confined(att, artifact_path, dest_dir, policy)
         except OSError as exc:
             att.staged = ""
             att.skipped = f"copy failed: {exc.__class__.__name__}"

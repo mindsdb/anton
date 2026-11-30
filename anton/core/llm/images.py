@@ -236,8 +236,11 @@ def image_title(name: str | None, prompt: str) -> str:
     return title[:80] or "Generated image"
 
 
-def load_reference_image(path: Path) -> ReferenceImage:
+def load_reference_image(path: Path, *, nofollow: bool = False) -> ReferenceImage:
     """Read one reference image for an edit. Raises ValueError with the reason.
+
+    ``nofollow`` reads it without following a link at ``path``, for a caller
+    whose check of the path can be raced by code it confines.
 
     The format is read from the bytes, not the name: the edit is sent as
     multipart with the media type, and a JPEG named ``.png`` must not go out
@@ -252,7 +255,12 @@ def load_reference_image(path: Path) -> ReferenceImage:
     if size > MAX_REFERENCE_BYTES:
         raise ValueError(f"{path.name} is larger than {MAX_REFERENCE_BYTES // (1024 * 1024)} MiB")
     try:
-        data = path.read_bytes()
+        if nofollow:
+            from anton.utils.nofollow import read_bytes_nofollow
+
+            data = read_bytes_nofollow(path.parent, path, limit=MAX_REFERENCE_BYTES)
+        else:
+            data = path.read_bytes()
     except OSError as exc:
         raise ValueError(f"cannot read {path}: {exc.strerror or exc}") from exc
     fmt = sniff_image(data)[0]

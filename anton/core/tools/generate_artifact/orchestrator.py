@@ -483,7 +483,7 @@ async def _write_tech_spec(state: GenState) -> str | None:
     if not body:
         state.error = "make_tech_spec: model returned an empty specification."
         return state.error
-    (state.artifact_path / TECH_SPEC_FILENAME).write_text(body, encoding="utf-8")
+    write_text_nofollow(state.artifact_path, state.artifact_path / TECH_SPEC_FILENAME, body)
     if messages is not None:
         # Into the shared history, as the PRD step's reply is: the API-spec
         # step continues this history and copies its paths from the spec.
@@ -553,7 +553,7 @@ async def _make_api_spec(state: GenState) -> str | None:
         state.error = f"make_api_spec: {spec_or_err}"
         return state.error
     state.api_spec = spec_or_err
-    (state.artifact_path / API_SPEC_FILENAME).write_text(spec_or_err, encoding="utf-8")
+    write_text_nofollow(state.artifact_path, state.artifact_path / API_SPEC_FILENAME, spec_or_err)
     if API_SPEC_FILENAME not in state.internal_files:
         state.internal_files.append(API_SPEC_FILENAME)
     state.record("make_api_spec", "done", "wrote openapi.json")
@@ -1716,7 +1716,10 @@ def _stage_attachments(state: GenState) -> None:
     if not state.attachments:
         return
     written = attachments.stage_assets(
-        state.attachments, state.artifact_path, static=bool(state.is_fullstack)
+        state.attachments,
+        state.artifact_path,
+        static=bool(state.is_fullstack),
+        policy=read_policy_of(getattr(state.session, "_scratchpads", None)),
     )
     for rel in written:
         if rel not in state.files_written:

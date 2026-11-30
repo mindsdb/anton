@@ -3168,9 +3168,23 @@ async def handle_read_image(
 
     try:
         # Bounded, so a huge file is refused without being loaded into memory.
-        with path.open("rb") as f:
-            too_big = os.fstat(f.fileno()).st_size > _READ_IMAGE_MAX_FILE_BYTES
-            raw = b"" if too_big else f.read(_READ_IMAGE_MAX_FILE_BYTES + 1)
+        if reader is not None:
+            # The cells can swap the file for a link after the check above, and
+            # this process reads outside the sandbox: open it without following one.
+            real = Path(os.path.realpath(path))
+            if not reader.allows_read(real):
+                raise PermissionError(errno.EACCES, "outside the files this conversation may read")
+            try:
+                raw = read_bytes_nofollow(real.parent, real, limit=_READ_IMAGE_MAX_FILE_BYTES)
+                too_big = False
+            except OSError as exc:
+                if exc.errno != errno.EFBIG:
+                    raise
+                raw, too_big = b"", True
+        else:
+            with path.open("rb") as f:
+                too_big = os.fstat(f.fileno()).st_size > _READ_IMAGE_MAX_FILE_BYTES
+                raw = b"" if too_big else f.read(_READ_IMAGE_MAX_FILE_BYTES + 1)
     except OSError as exc:
         # Tier 2: the read itself failed. `ok=False` is certain — the model got
         # no image. The CAUSE is not: this wraps a bare `except Exception`, so
@@ -3446,7 +3460,7 @@ def _image_references(session: "ChatSession", raw: object) -> "tuple[list, str |
                 "If the user wants it edited, ask them to attach it to the conversation."
             )
         try:
-            refs.append(load_reference_image(path))
+            refs.append(load_reference_image(path, nofollow=reader is not None))
         except ValueError as exc:
             return [], f"reference image {text}: {exc}."
     return refs, None

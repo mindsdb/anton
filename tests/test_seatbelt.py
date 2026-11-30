@@ -679,3 +679,51 @@ async def test_a_sandbox_that_cannot_start_keeps_the_venv_and_its_packages(layou
 
 async def _coroutine(value):
     return value
+
+
+# ── staging an attachment copies for agent code ──────────────────────────────
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows follows links")
+def test_staging_copies_an_allowed_asset_under_the_policy(layout):
+    from anton.core.tools.generate_artifact.attachments import KIND_ASSET, Attachment, stage_assets
+
+    source = layout.project / "logo.png"
+    source.write_bytes(b"PNG-bytes")
+    folder = layout.project / "artifacts" / "app"
+    folder.mkdir(parents=True)
+    att = Attachment(path=str(source), name="logo.png", size=9, kind=KIND_ASSET)
+    assert stage_assets([att], folder, static=True, policy=layout.sandbox) == ["static/logo.png"]
+    assert (folder / "static" / "logo.png").read_bytes() == b"PNG-bytes"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows follows links")
+def test_staging_never_writes_through_a_link_at_the_destination(layout):
+    """The host copies; a link the cell planted at the name must not take the bytes."""
+    from anton.core.tools.generate_artifact.attachments import KIND_ASSET, Attachment, stage_assets
+
+    source = layout.project / "logo.png"
+    source.write_bytes(b"PNG-bytes")
+    folder = layout.project / "artifacts" / "app"
+    folder.mkdir(parents=True)
+    victim = layout.other / "zshrc"
+    victim.write_text("MARKER-victim")
+    (folder / "logo.png").symlink_to(victim)
+    att = Attachment(path=str(source), name="logo.png", size=9, kind=KIND_ASSET)
+    stage_assets([att], folder, static=False, policy=layout.sandbox)
+    assert victim.read_text() == "MARKER-victim"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows follows links")
+def test_staging_refuses_an_asset_swapped_for_a_link_to_a_denied_file(layout):
+    """Approved earlier, a link into the denied root now: nothing is copied."""
+    from anton.core.tools.generate_artifact.attachments import KIND_ASSET, Attachment, stage_assets
+
+    source = layout.project / "logo.png"
+    source.symlink_to(layout.home / ".master_key")
+    folder = layout.project / "artifacts" / "app"
+    folder.mkdir(parents=True)
+    att = Attachment(path=str(source), name="logo.png", size=10, kind=KIND_ASSET)
+    assert stage_assets([att], folder, static=False, policy=layout.sandbox) == []
+    assert not (folder / "logo.png").exists()
+    assert att.staged == "" and "copy failed" in att.skipped
