@@ -19,12 +19,22 @@ logger = logging.getLogger(__name__)
 
 
 class ToolContext(TypedDict):
+    """One tool as a turn sends it: its registered name, its description and
+    the estimated tokens of its whole definition (name, description, input
+    schema)."""
+
     name: str
     description: str
     est_tokens: int
 
 
 class ConnectionToolContext(TypedDict):
+    """One connection's tools in turn order and their summed estimate.
+
+    ``error`` is ``"unavailable"`` when the connection's record could not be
+    read or its server could not be listed; ``tools`` is then empty.
+    """
+
     engine: str
     name: str
     tools: list[ToolContext]
