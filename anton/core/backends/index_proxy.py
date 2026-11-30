@@ -151,7 +151,20 @@ def _rewritten(body: bytes, origin: str, prefix: str) -> bytes:
 
 
 def _opener(transport: Transport) -> urllib.request.OpenerDirector:
-    context = ssl.create_default_context()
+    # With no CA configured, the OS trust store, as minds_client does: a
+    # corporate CA installed there (and in no file) verifies as it does for
+    # pip's truststore and uv's native TLS. A configured CA is the installer's
+    # only trust, so it is loaded into the default context instead.
+    context: ssl.SSLContext | None = None
+    if not transport.ca:
+        try:
+            import truststore
+
+            context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        except ImportError:
+            pass
+    if context is None:
+        context = ssl.create_default_context()
     if transport.ca:
         if Path(transport.ca).is_dir():
             context.load_verify_locations(capath=transport.ca)

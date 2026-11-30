@@ -409,3 +409,15 @@ async def test_under_the_seatbelt_sandbox_a_linked_artifact_folder_is_not_writte
 
     assert isinstance(result, str) and result.startswith("Error: could not open the backend log")
     assert not (real / "backend.log").exists()
+
+
+def test_a_project_dotenv_key_the_server_also_holds_reaches_a_backend(monkeypatch):
+    """A cell sees the project's value for a key the server holds and the
+    allowlist drops; a backend gets it too, not nothing."""
+    monkeypatch.setenv("SERVER_ONLY_SETTING", "from-the-server")
+    env = build_backend_env(
+        None, {}, inherit_server_env=False,
+        workspace_overlay={"SERVER_ONLY_SETTING": "from-the-project", "ONLY_IN_DOTENV": "x"},
+    )
+    assert env["SERVER_ONLY_SETTING"] == "from-the-project"
+    assert "ONLY_IN_DOTENV" not in env

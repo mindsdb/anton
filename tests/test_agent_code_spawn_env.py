@@ -619,3 +619,69 @@ def test_the_index_transport_follows_each_installers_settings():
     assert index_transport(env, installer="pip") == ("/ca/pip.pem", "/ca/client.pem", "http://proxy:3128")
     assert index_transport(env, installer="uv") == ("/ca/system.pem", "/ca/uv-client.pem", "http://all:3128")
     assert index_transport({**env, "HTTPS_PROXY": "http://https:3128"}, installer="uv")[2] is None
+
+
+def test_a_socks_proxy_is_not_handed_to_the_index_proxy():
+    from anton.core.backends.sandbox import index_transport
+
+    assert index_transport({"ALL_PROXY": "socks5://host:1080"}, installer="uv")[2] is None
+    assert index_transport({"PIP_PROXY": "socks5h://host:1080"}, installer="pip")[2] is None
+    assert index_transport({"PIP_PROXY": "http://host:3128"}, installer="pip")[2] == "http://host:3128"
+
+
+def test_a_config_index_with_settings_the_command_line_cannot_carry_is_left_in_the_config(tmp_path, monkeypatch):
+    from anton.core.backends.sandbox import routed_index_options
+
+    (tmp_path / "uv.toml").write_text(
+        '[[index]]\nname = "flat"\nurl = "https://u:p@flat.internal/"\nformat = "flat"\n'
+        '[[index]]\nname = "plain"\nurl = "https://u:p@plain.internal/simple"\n'
+    )
+    monkeypatch.chdir(tmp_path)
+    options, _ = routed_index_options(
+        {"UV_NO_CONFIG": ""}, installer="uv", route=lambda url, **kw: "proxy", cwd=tmp_path
+    )
+    assert options == ["--index", "plain=proxy"]
+
+
+def test_an_unparseable_index_url_is_left_out_not_fatal():
+    from anton.core.backends.sandbox import routed_index_options
+
+    def route(url, **kw):
+        raise ValueError("bad url")
+
+    assert routed_index_options({"UV_INDEX_URL": "https://u:p@[bad/simple"}, installer="uv", route=route) == ([], {"UV_INDEX_URL"})
+
+
+async def test_the_install_reaches_its_own_index_proxy_past_a_corporate_proxy(tmp_path, monkeypatch, private_index):
+    """With an index routed, pip's PIP_PROXY becomes HTTP(S)_PROXY (pip ignores
+    NO_PROXY for PIP_PROXY itself) and 127.0.0.1 is exempt from the proxy; the
+    project .env's settings reach the installer."""
+    monkeypatch.setenv("PIP_INDEX_URL", private_index.url)
+    monkeypatch.setenv("PIP_PROXY", "http://corp-proxy.internal:3128")
+    monkeypatch.setenv("NO_PROXY", "internal.example")
+    monkeypatch.setattr("anton.core.backends.local.LocalScratchpadRuntime._uv", lambda self: None)
+    pad = await _started_pad(tmp_path, workspace_env_overlay={"UV_NATIVE_TLS": "1"})
+    seen: dict = {}
+
+    class _Done:
+        returncode = 0
+
+        async def communicate(self):
+            return b"ok", None
+
+    async def fake_exec(*argv, **kwargs):
+        seen["env"] = kwargs.get("env")
+        seen["argv"] = [str(a) for a in argv]
+        return _Done()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    try:
+        await pad.install_packages(["planted-probe-pkg"])
+    finally:
+        monkeypatch.undo()
+        await pad.close()
+    env = seen["env"]
+    assert "PIP_PROXY" not in env and "PIP_INDEX_URL" not in env
+    assert env["HTTP_PROXY"] == env["HTTPS_PROXY"] == "http://corp-proxy.internal:3128"
+    assert env["NO_PROXY"] == "internal.example,127.0.0.1"
+    assert env["UV_NATIVE_TLS"] == "1"
