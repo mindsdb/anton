@@ -269,7 +269,21 @@ def _scrubbed_log_tail(log_fd: int) -> str:
     """
     size = os.fstat(log_fd).st_size
     start = max(0, size - _LOG_TAIL_WINDOW)
-    data = os.pread(log_fd, size - start, start)
+    if hasattr(os, "pread"):
+        data = os.pread(log_fd, size - start, start)
+    else:
+        # Windows has no pread. This descriptor shares its offset with the
+        # backend's stdout, so it is moved only here, once the backend has
+        # exited: both callers read the tail after the process ended.
+        os.lseek(log_fd, start, os.SEEK_SET)
+        chunks, remaining = [], size - start
+        while remaining > 0:
+            chunk = os.read(log_fd, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        data = b"".join(chunks)
     return scrub_output(data.decode("utf-8", errors="replace"))[-2000:]
 
 

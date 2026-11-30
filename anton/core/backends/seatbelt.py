@@ -162,10 +162,20 @@ class SeatbeltSandbox:
         A server-side helper that reads a file for a cell asks this first, so
         it never reads what the cell itself could not.
         """
-        real = Path(os.path.realpath(path))
-        if any(_inside(real, grant) for grant in (*self._writable, *self.read_only_dirs)):
+        if self.grants_read(path):
             return True
+        real = Path(os.path.realpath(path))
         return not any(_inside(real, root) for root in self.denied_roots)
+
+    def grants_read(self, path: Path | str) -> bool:
+        """Whether ``path`` lies in a folder this sandbox names: the project, the
+        private folder, or a read-only grant (the turn's attachments and skills).
+
+        Narrower than ``allows_read``, which also covers the rest of the disk. A
+        host tool may admit a file its own rules call outside only on this.
+        """
+        real = Path(os.path.realpath(path))
+        return any(_inside(real, grant) for grant in (*self._writable, *self.read_only_dirs))
 
     def child_env(self, env: Mapping[str, str]) -> dict[str, str]:
         """``env`` with the person's own temp folder and package caches."""

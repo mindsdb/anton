@@ -423,3 +423,37 @@ def test_the_failure_tail_comes_from_the_validated_file_not_its_name(tmp_path):
         assert _scrubbed_log_tail(fd) == "backend said this\n"
     finally:
         os.close(fd)
+
+
+def test_an_upload_granted_for_this_turn_is_admitted_after_an_account_switch(tmp_path):
+    """After an account switch uploads sit at `.cowork-<kind>/accounts/<id>/files/`,
+    which the layout rule doesn't recognise; the turn's grant admits them."""
+    from anton.core.tools.file_access import REFUSED_OUTSIDE, under_policy
+
+    account = tmp_path / ".cowork-stable" / "accounts" / "second"
+    granted = account / "files" / "conv-1"
+    other = account / "files" / "conv-2"
+    for folder in (granted, other, account / "projects" / "p"):
+        folder.mkdir(parents=True)
+    (granted / "upload.csv").write_text("a\n")
+    (other / "upload.csv").write_text("b\n")
+    sandbox = SeatbeltSandbox(
+        project_dir=account / "projects" / "p", private_dir=tmp_path / "private",
+        denied_roots=(tmp_path / ".cowork-stable",), read_only_dirs=(granted,),
+    )
+    assert under_policy(REFUSED_OUTSIDE, granted / "upload.csv", sandbox, outside=REFUSED_OUTSIDE) is None
+    assert under_policy(REFUSED_OUTSIDE, other / "upload.csv", sandbox, outside=REFUSED_OUTSIDE) == REFUSED_OUTSIDE
+
+
+def test_the_failure_tail_reads_without_pread(tmp_path, monkeypatch):
+    """Windows has no os.pread; the tail still comes from the validated file."""
+    from anton.core.artifacts.backend_launcher import _scrubbed_log_tail
+
+    monkeypatch.delattr(os, "pread", raising=False)
+    log = tmp_path / "backend.log"
+    fd = os.open(log, os.O_RDWR | os.O_CREAT | os.O_APPEND)
+    try:
+        os.write(fd, b"first line\nbackend failed here\n")
+        assert _scrubbed_log_tail(fd) == "first line\nbackend failed here\n"
+    finally:
+        os.close(fd)
