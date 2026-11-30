@@ -70,11 +70,11 @@ see [Search providers](/configure/search-providers).
 | --- | --- | --- |
 | `ANTON_THEME` | `auto` | Terminal color theme |
 | `ANTON_DISABLE_AUTOUPDATES` | `false` | Skip automatic update checks — see [Updating](/start/updating) |
-| `ANTON_ANALYTICS_ENABLED` | `true` | Anonymous usage events, all transports — see [Analytics](/configure/analytics) |
-| `ANTON_ANALYTICS_URL` | MindsDB collector | The collector endpoint. Set empty to stop **every** event; re-point it to send the collector-path events elsewhere (the measurement events are unaffected by re-pointing) |
-| `ANTON_POSTHOG_HOST` | `https://us.i.posthog.com` | Where the measurement events are POSTed |
-| `ANTON_POSTHOG_KEY` | built-in | PostHog project key the measurement events are written with. Set empty to disable just those |
-| `ANTON_DEPLOYMENT_ENV` | unset | A short label for the deployment, such as `staging`, sent as `environment` on the measurement events — see [Analytics](/configure/analytics) |
+| `ANTON_ANALYTICS_ENABLED` | `true` | Set to `false` to stop all of Anton's usage events. See [Analytics](/configure/analytics). |
+| `ANTON_ANALYTICS_URL` | MindsDB collector | Set an empty URL to stop all agent events. A different URL redirects only events Anton sends through the collector. |
+| `ANTON_POSTHOG_HOST` | `https://us.i.posthog.com` | Destination for events Anton sends directly to PostHog. |
+| `ANTON_POSTHOG_KEY` | built-in | Project key for events sent directly to PostHog. Set an empty key to disable those events. |
+| `ANTON_DEPLOYMENT_ENV` | unset | A short deployment label, such as `staging`, sent as `environment` on direct PostHog events. See [Analytics](/configure/analytics). |
 | `ANTON_LANGFUSE_HEADERS` | unset | Set to `1` to attach Langfuse trace headers on any OpenAI-compatible endpoint — see [Trace headers](/configure/trace-headers) |
 | `ANTON_PROACTIVE_DASHBOARDS` | `false` | When `true`, Anton builds HTML dashboards proactively; when `false`, CLI output only |
 | `ANTON_MAX_IMAGES_PER_TURN` | `8` | Most images one turn makes, the `generate_image` tool and the scratchpad's `generate_image()` together |

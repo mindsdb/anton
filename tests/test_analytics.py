@@ -1,4 +1,4 @@
-"""Tests for the anonymous analytics layer (ENG-385).
+"""Tests for agent usage events.
 
 CI/automation traffic is dropped entirely rather than sent. ``send_event`` fires
 a daemon thread doing an HTTP GET; both are stubbed so we can assert what (if
@@ -361,7 +361,7 @@ def test_distinct_id_is_the_account_when_the_host_supplied_one(monkeypatch):
 def test_an_empty_account_falls_back_to_the_install(monkeypatch):
     """The emit site sends "" when the host said nothing (CLI, older hosts).
     That must read as "no account", never as a distinct_id of "", which would
-    merge every anonymous turn into one identity."""
+    merge turns from different installations into one identity."""
     _clear_ci(monkeypatch)
     monkeypatch.setattr(analytics, "_cached_aid", "abc123def456abcd")
     captured = _capture_posthog(monkeypatch)

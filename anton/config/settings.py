@@ -176,7 +176,7 @@ class AntonSettings(CoreSettings):
     terms_consent: bool = False
     first_run_done: bool = False
 
-    # Analytics — anonymous usage events (set ANTON_ANALYTICS_ENABLED=false to opt out)
+    # Set ANTON_ANALYTICS_ENABLED=false to stop the agent's usage events.
     analytics_enabled: bool = True
     analytics_url: str = "https://x6nik28qi6.execute-api.us-east-2.amazonaws.com/default/zoomInfoCollector"
 

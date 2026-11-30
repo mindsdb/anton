@@ -46,13 +46,7 @@ Three things, and only three:
 1. **Prompts to your LLM provider.** Whatever you type, plus the context
    Anton assembles, goes to the provider you configured (Anthropic, OpenAI,
    Minds, or your own endpoint) and is governed by that provider's terms.
-2. **Pseudonymous analytics**, to MindsDB and to PostHog Inc. (a US analytics
-   processor). Event names, timestamps, and for some events anonymous
-   measurements of the action — token counts, model names, durations, opaque
-   ids. Never query content. Inside MindsHub Cowork, the per-turn event also
-   carries your opaque MindsHub account and organisation ids; never your
-   email or name. Opt out any time: see
-   [Analytics](/configure/analytics).
+2. **Agent usage events** go to MindsDB and PostHog Inc., a US analytics processor. Events include an installation ID and can include token counts, model names, and durations. When you're signed in to MindsHub Cowork, the per-turn event also carries your account and organization IDs so MindsDB can tie it to your account. Agent events exclude messages, file contents, page text, and web addresses. See [Analytics](/configure/analytics) for the event details and opt-out setting.
 3. **Whatever you ask Anton to send.** Emails, API calls, published
    dashboards — actions you request.
 
