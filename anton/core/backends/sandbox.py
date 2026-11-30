@@ -535,15 +535,22 @@ def _pip_value_for_agent_code(key: str, value: str) -> str | None:
     return stripped
 
 
-#: uv's index settings, and the option that names the same index on its command
-#: line. A list setting is split on whitespace, as uv does.
-_UV_INDEX_OPTIONS = (
-    ("UV_DEFAULT_INDEX", "--default-index", False),
-    ("UV_INDEX_URL", "--index-url", False),
-    ("UV_INDEX", "--index", True),
-    ("UV_EXTRA_INDEX_URL", "--extra-index-url", True),
-    ("UV_FIND_LINKS", "--find-links", True),
-)
+#: Each installer's index settings, and the option naming the same index on its
+#: command line. A list setting is split on whitespace, as pip and uv do.
+_INDEX_OPTIONS = {
+    "uv": (
+        ("UV_DEFAULT_INDEX", "--default-index", False),
+        ("UV_INDEX_URL", "--index-url", False),
+        ("UV_INDEX", "--index", True),
+        ("UV_EXTRA_INDEX_URL", "--extra-index-url", True),
+        ("UV_FIND_LINKS", "--find-links", True),
+    ),
+    "pip": (
+        ("PIP_INDEX_URL", "--index-url", False),
+        ("PIP_EXTRA_INDEX_URL", "--extra-index-url", True),
+        ("PIP_FIND_LINKS", "--find-links", True),
+    ),
+}
 
 
 def _has_credentials(word: str) -> bool:
@@ -555,32 +562,54 @@ def _has_credentials(word: str) -> bool:
         return True
 
 
-def uv_index_options(env: Mapping[str, str]) -> tuple[list[str], set[str]]:
-    """uv's credentialed index settings as uv command-line options.
+def _named_index_credentials(env: Mapping[str, str], name: str) -> tuple[str | None, str | None]:
+    """uv's ``UV_INDEX_<NAME>_USERNAME`` and ``_PASSWORD`` for a named index."""
+    key = "".join(ch if ch.isalnum() else "_" for ch in name).upper()
+    return env.get(f"UV_INDEX_{key}_USERNAME"), env.get(f"UV_INDEX_{key}_PASSWORD")
 
-    Returns the options and the variable names they replace. The allowlist
-    strips credentials from index URLs, since package build code inherits the
-    installer's environment. An index that needs them would then fail, or a
-    resolution would quietly fall through to another registry. So a setting
-    whose URLs carry credentials moves to uv's own command line, which uv
-    reads and the build code it starts never inherits; its variable leaves
-    the environment. A setting with none stays in the environment.
 
-    uv only: it runs outside the project's venv. pip runs inside it, as the
-    venv's own Python, which executes the project's startup code, so pip's
-    index credentials go nowhere and a credentialed pip index can't be used.
+def routed_index_options(
+    env: Mapping[str, str],
+    *,
+    installer: str,
+    route: Callable[..., str],
+) -> tuple[list[str], set[str]]:
+    """The installer's credentialed index settings, as options naming ``route``'s URLs.
+
+    Returns the options and the variable names they replace. A credential an
+    install can see is a credential the agent's code can read: pip runs as the
+    project venv's own Python, and both installers start build code that
+    inherits their environment and can read their arguments. So no index
+    credential goes into either. A setting whose URL carries one, or a named
+    uv index with ``UV_INDEX_<NAME>_USERNAME``/``_PASSWORD``, is given to the
+    installer as ``route(url, username=..., password=...)`` instead: a URL
+    with no credentials, for an ``index_proxy.IndexProxy`` that adds them
+    itself. Its variable leaves the environment. A setting with no
+    credentials stays in the environment as it is. ``installer`` is ``"uv"``
+    or ``"pip"``.
     """
     options: list[str] = []
     moved: set[str] = set()
-    for name, option, is_list in _UV_INDEX_OPTIONS:
+    for name, option, is_list in _INDEX_OPTIONS[installer]:
         value = env.get(name, "").strip()
         if not value:
             continue
         words = value.split() if is_list else [value]
-        if not any(_has_credentials(word) for word in words):
+        routed: list[str] = []
+        for word in words:
+            index_name, sep, url = word.partition("=")
+            if not (sep and "://" not in index_name):
+                index_name, url = "", word
+            username, password = _named_index_credentials(env, index_name) if index_name and installer == "uv" else (None, None)
+            if username is None and password is None and not _has_credentials(url):
+                routed.append(word)
+                continue
+            proxied = route(url, username=username, password=password)
+            routed.append(f"{index_name}={proxied}" if index_name else proxied)
+        if routed == words:
             continue
         moved.add(name)
-        for word in words:
+        for word in routed:
             options += [option, word]
     return options, moved
 

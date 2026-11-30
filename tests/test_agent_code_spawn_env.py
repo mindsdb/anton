@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -313,40 +314,76 @@ def private_index(tmp_path):
     server.shutdown()
 
 
-async def test_an_install_resolves_against_a_credentialed_private_index(tmp_path, planted, monkeypatch, private_index):
-    """The install reaches the private index with its credentials, and the
-    package's build code sees neither the password nor the server's secrets."""
-    monkeypatch.setenv("UV_INDEX_URL", private_index.url)
+async def _install_recording_argv(pad, monkeypatch) -> tuple[str, list[str]]:
+    """Install the probe package, recording the installer's real arguments."""
+    argvs: list[str] = []
+    real_exec = asyncio.create_subprocess_exec
+
+    async def recording_exec(*argv, **kwargs):
+        argvs.extend(str(arg) for arg in argv)
+        return await real_exec(*argv, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", recording_exec)
+    try:
+        return await pad.install_packages(["planted-probe-pkg"]), argvs
+    finally:
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", real_exec)
+
+
+@pytest.mark.parametrize("form", ["url", "named"])
+async def test_an_install_resolves_against_a_credentialed_private_index(
+    tmp_path, planted, monkeypatch, private_index, form
+):
+    """The install reaches the private index with its credentials, given in the
+    URL or as uv's named-index variables, and neither the installer's arguments
+    nor the package's build code holds the password or the server's secrets."""
+    if form == "url":
+        monkeypatch.setenv("UV_INDEX_URL", private_index.url)
+    else:
+        bare = private_index.url.replace("reader:s3cret-index-pass@", "")
+        monkeypatch.setenv("UV_INDEX", f"private={bare}")
+        monkeypatch.setenv("UV_INDEX_PRIVATE_USERNAME", "reader")
+        monkeypatch.setenv("UV_INDEX_PRIVATE_PASSWORD", "s3cret-index-pass")
     monkeypatch.setenv("PIP_INDEX_URL", private_index.url)
     monkeypatch.setenv("UV_CACHE_DIR", str(tmp_path / "uv-cache"))
     # Away from this repository's pyproject.toml, whose uv settings would apply.
     monkeypatch.chdir(tmp_path)
     pad = await _started_pad(tmp_path)
     try:
-        result = await pad.install_packages(["planted-probe-pkg"])
+        result, argv = await _install_recording_argv(pad, monkeypatch)
     finally:
         await pad.close()
 
     assert "fail" not in result.lower() and "refused" not in result.lower(), result
+    assert not any("s3cret-index-pass" in arg for arg in argv)
     assert "/files/planted_probe_pkg-0.1.tar.gz" in private_index.seen
     build_env = json.loads(private_index.report.read_text())
     assert not set(_PLANTED_SECRETS) & build_env.keys()
     assert not any("s3cret-index-pass" in value for value in build_env.values())
 
 
-def test_only_credentialed_uv_index_settings_move_to_uvs_command_line():
-    from anton.core.backends.sandbox import uv_index_options
+def test_only_credentialed_index_settings_are_routed_and_leave_the_environment():
+    from anton.core.backends.sandbox import routed_index_options
+
+    def route(url, *, username, password):
+        return f"proxy({url}|{username}|{password})"
 
     env = {
         "UV_INDEX_URL": "https://u:p@idx.internal/simple",
-        "UV_INDEX": "corp=https://u:p@corp.internal/simple open=https://open.internal/simple",
+        "UV_INDEX": "corp=https://corp.internal/simple open=https://open.internal/simple",
+        "UV_INDEX_CORP_USERNAME": "reader",
+        "UV_INDEX_CORP_PASSWORD": "named-pass",
         "UV_EXTRA_INDEX_URL": "https://open.internal/simple",
         "PIP_INDEX_URL": "https://idx.internal/simple?token=t",
     }
-    assert uv_index_options(env) == (
-        ["--index-url", "https://u:p@idx.internal/simple",
-         "--index", "corp=https://u:p@corp.internal/simple", "--index", "open=https://open.internal/simple"],
+    assert routed_index_options(env, installer="uv", route=route) == (
+        ["--index-url", "proxy(https://u:p@idx.internal/simple|None|None)",
+         "--index", "corp=proxy(https://corp.internal/simple|reader|named-pass)",
+         "--index", "open=https://open.internal/simple"],
         {"UV_INDEX_URL", "UV_INDEX"},
+    )
+    assert routed_index_options(env, installer="pip", route=route) == (
+        ["--index-url", "proxy(https://idx.internal/simple?token=t|None|None)"], {"PIP_INDEX_URL"},
     )
 
 
@@ -363,3 +400,51 @@ def test_uv_index_settings_reach_agent_code_without_credentials():
         "UV_INDEX": "corp=https://corp.internal/simple",
         "UV_INDEX_STRATEGY": "unsafe-best-match",
     }
+
+
+
+def test_the_index_proxy_answers_only_its_own_secret(private_index):
+    """What pip and uv are handed: a local URL that reaches the index, with the
+    password held here, and nothing for a request that lacks the secret."""
+    import urllib.error
+    import urllib.request
+
+    from anton.core.backends.index_proxy import IndexProxy
+
+    with IndexProxy() as proxy:
+        routed = proxy.route(private_index.url)
+        assert "s3cret-index-pass" not in routed and routed.startswith("http://127.0.0.1:")
+        page = urllib.request.urlopen(routed + "/planted-probe-pkg/", timeout=10).read().decode()
+        assert "planted_probe_pkg-0.1.tar.gz" in page
+        link = page.split('href="', 1)[1].split('"', 1)[0]
+        origin = routed.split("/", 3)
+        sdist = urllib.request.urlopen(f"{origin[0]}//{origin[2]}{link}", timeout=10).read()
+        assert sdist[:2] == b"\x1f\x8b"
+        wrong = routed.replace(routed.split("/")[3], "not-the-secret")
+        with pytest.raises(urllib.error.HTTPError):
+            urllib.request.urlopen(wrong + "/planted-probe-pkg/", timeout=10)
+
+
+def test_pip_authenticates_through_the_index_proxy(tmp_path, private_index):
+    """The pip fallback reaches a private index with no credential in its
+    arguments or environment: the proxy adds it."""
+    import subprocess
+    import venv
+
+    from anton.core.backends.index_proxy import IndexProxy
+
+    env_dir = tmp_path / "pip-venv"
+    venv.create(env_dir, with_pip=True, symlinks=sys.platform != "win32")
+    python = env_dir / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    clean_env = {k: v for k, v in os.environ.items() if not k.startswith(("PIP_", "UV_"))}
+    with IndexProxy() as proxy:
+        routed = proxy.route(private_index.url)
+        argv = [str(python), "-m", "pip", "install", "--no-input", "--disable-pip-version-check",
+                "--index-url", routed, "--target", str(tmp_path / "target"), "planted-probe-pkg"]
+        result = subprocess.run(argv, capture_output=True, text=True, env=clean_env, timeout=120)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (tmp_path / "target" / "planted_probe_pkg.py").exists()
+    assert not any("s3cret-index-pass" in arg for arg in argv)
+    build_env = json.loads(private_index.report.read_text())
+    assert not any("s3cret-index-pass" in value for value in build_env.values())

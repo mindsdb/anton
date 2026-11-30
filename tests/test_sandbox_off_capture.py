@@ -226,9 +226,17 @@ async def test_the_package_install_gets_the_agent_code_environment(
     monkeypatch.setattr(local.asyncio, "create_subprocess_exec", capture)
     assert await pad.install_packages(["pandas"]) == "installed"
     env = {**(_environ() if cli else _ALLOWLISTED), "PYTHONUTF8": "1"}
+    argv = expected_argv(pad._venv_python)
+    if not cli and uv is None:
+        # pip reads PIP_INDEX_URL, whose URL has a password: pip is handed a
+        # local index proxy instead, and the variable leaves its environment.
+        (args, _), = calls
+        assert args[-3] == "--index-url" and args[-2].startswith("http://127.0.0.1:")
+        argv = (*argv[:-1], "--index-url", args[-2], argv[-1])
+        env.pop("PIP_INDEX_URL")
     assert calls == [
         (
-            expected_argv(pad._venv_python),
+            argv,
             {
                 "stdout": asyncio.subprocess.PIPE,
                 "stderr": asyncio.subprocess.STDOUT,
@@ -358,4 +366,5 @@ async def test_the_pip_fallback_never_holds_the_index_credential(tmp_path, monke
     assert args[0] == pad._venv_python
     assert not any("pip-secret" in arg for arg in args)
     assert not any("pip-secret" in value for value in kwargs["env"].values())
-    assert kwargs["env"]["PIP_INDEX_URL"] == "https://mirror.internal/simple"
+    assert "PIP_INDEX_URL" not in kwargs["env"]
+    assert args[args.index("--index-url") + 1].startswith("http://127.0.0.1:")

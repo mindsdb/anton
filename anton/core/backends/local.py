@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import errno
 import json
 import logging
@@ -19,12 +20,13 @@ from pathlib import Path
 from typing import TypeVar
 
 from anton.core.backends.base import ApiKeySupplier, Cell, ScratchpadRuntime, scrub_cell, stopped_line
+from anton.core.backends.index_proxy import IndexProxy
 from anton.core.backends.sandbox import (
     CellSandbox,
     SandboxUnavailable,
     SandboxedSpawn,
     agent_env,
-    uv_index_options,
+    routed_index_options,
     overlay_for_agent_code,
     parent_value_passes,
     validate_pad_name,
@@ -2233,69 +2235,81 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
 
         uv = self._uv()
         policy = self._cell_sandbox
-        # With no policy, a uv index whose URL carries credentials moves from
-        # the environment, which package build code inherits, to uv's command
-        # line (uv_index_options). Never to pip's: pip runs as the venv's own
-        # Python, which runs the project's startup code. Under a policy it
-        # stays out.
+        # With no policy, an index that needs credentials is reached through an
+        # IndexProxy in this process, which holds them: the installer, and the
+        # build code it starts, see only a local URL (routed_index_options).
+        # Under a policy the credentials are stripped as before.
         index_options: list[str] = []
         moved: set[str] = set()
-        if uv and policy is None and not self._inherit_server_env:
-            index_options, moved = uv_index_options(os.environ)
+        proxies = contextlib.ExitStack()
+        proxy: IndexProxy | None = None
+
+        def route(url: str, *, username: str | None, password: str | None) -> str:
+            nonlocal proxy
+            if proxy is None:
+                proxy = proxies.enter_context(IndexProxy())
+            return proxy.route(url, username=username, password=password)
+
+        if policy is None and not self._inherit_server_env:
+            index_options, moved = routed_index_options(
+                os.environ, installer="uv" if uv else "pip", route=route
+            )
         if uv:
             cmd = [uv, "pip", "install", "--python", self._venv_python, *index_options, *needed]
         else:
             cmd = [self._venv_python, "-m", "pip", "install", "--no-input", *index_options, *needed]
 
-        _install_timeout = CoreSettings().cell_install_timeout
-        launch: SandboxedSpawn | None = None
-        if policy is None:
-            install_env = {k: v for k, v in self._unsandboxed_check_env().items() if k not in moved}
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-                # UTF-8 mode, so pip/uv output on a non-UTF-8 host locale
-                # doesn't come back as mojibake (ENG-824).
-                env=install_env,
-            )
-        else:
-            # pip runs the venv's Python and any build backend it fetches, so
-            # it is agent code too.
-            launch = policy.launch(cmd, env=policy.child_env(self._sandboxed_check_env()))
-            try:
+        # The proxy serves until the install has finished.
+        with proxies:
+            _install_timeout = CoreSettings().cell_install_timeout
+            launch: SandboxedSpawn | None = None
+            if policy is None:
+                install_env = {k: v for k, v in self._unsandboxed_check_env().items() if k not in moved}
                 proc = await asyncio.create_subprocess_exec(
-                    *launch.argv,
+                    *cmd,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.STDOUT,
-                    env=launch.env,
-                    cwd=str(policy.project_dir),
-                    pass_fds=launch.pass_fds,
+                    # UTF-8 mode, so pip/uv output on a non-UTF-8 host locale
+                    # doesn't come back as mojibake (ENG-824).
+                    env=install_env,
                 )
-            except BaseException:
-                launch.refusal()
-                raise
+            else:
+                # pip runs the venv's Python and any build backend it fetches, so
+                # it is agent code too.
+                launch = policy.launch(cmd, env=policy.child_env(self._sandboxed_check_env()))
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        *launch.argv,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.STDOUT,
+                        env=launch.env,
+                        cwd=str(policy.project_dir),
+                        pass_fds=launch.pass_fds,
+                    )
+                except BaseException:
+                    launch.refusal()
+                    raise
+                finally:
+                    launch.close()
+            try:
+                stdout, _ = await asyncio.wait_for(
+                    proc.communicate(), timeout=_install_timeout
+                )
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+                return f"Install timed out after {_install_timeout}s."
             finally:
-                launch.close()
-        try:
-            stdout, _ = await asyncio.wait_for(
-                proc.communicate(), timeout=_install_timeout
-            )
-        except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
-            return f"Install timed out after {_install_timeout}s."
-        finally:
-            if launch is not None:
-                # Closes the refusal pipe; the launcher's stderr line in the
-                # output already names a refusal.
-                launch.refusal()
-        output = stdout.decode("utf-8", errors="replace")
-        if proc.returncode != 0:
-            return f"Install failed (exit {proc.returncode}):\n{output}"
-        for p in needed:
-            self._installed_packages.add(p.lower())
-        return output
+                if launch is not None:
+                    # Closes the refusal pipe; the launcher's stderr line in the
+                    # output already names a refusal.
+                    launch.refusal()
+            output = stdout.decode("utf-8", errors="replace")
+            if proc.returncode != 0:
+                return f"Install failed (exit {proc.returncode}):\n{output}"
+            for p in needed:
+                self._installed_packages.add(p.lower())
+            return output
 
     async def _stop_process(self) -> None:
         if self._proc is not None and self._proc.returncode is None:
