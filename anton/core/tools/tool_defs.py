@@ -303,7 +303,7 @@ CREATE_ARTIFACT_TOOL = ToolDef(
         "view worth keeping or sharing (a chart with range tabs, toggles or "
         "linked views that a chart block cannot do), on data that fits in a "
         "message. You write either page yourself: call "
-        "`recall_skill(\"build-html-dashboard\")` and follow its Inline section. "
+        "`recall_skill(\"inline-pages\")` and `recall_skill(\"build-html-dashboard\")`. "
         "Omit it for anything the user opens as a page or that holds a lot of data.\n\n"
         "To MODIFY an existing artifact instead of creating a new one, call "
         "`list_artifacts` to find it; its folder is `<root>/<slug>`."
@@ -451,7 +451,7 @@ LIST_ARTIFACTS_TOOL = ToolDef(
 
 
 # Cowork only (ENG-4684): the pages it reads exist only where the chat shows
-# inline artifacts, so the session registers it with `renders_chart_blocks`.
+# inline artifacts, so the session registers it only with `inline_visuals` on.
 INSPECT_ARTIFACT_TOOL = ToolDef(
     name="inspect_artifact",
     description=(
@@ -872,7 +872,7 @@ def without_display(tool: ToolDef) -> ToolDef:
     """`tool` with `display` (inline artifacts and widgets) left out (ENG-4684).
 
     For a chat that does not draw pages inside a reply (the CLI, or a host
-    that reported no surface), where `renders_chart_blocks` is False. Applies
+    that did not declare `inline_visuals`), where `renders_chart_blocks` is False. Applies
     to any variant of create_artifact, update_artifact and list_artifacts.
     """
     if tool.name == "create_artifact":

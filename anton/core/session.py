@@ -1997,6 +1997,14 @@ class ChatSessionConfig:
     # `live_tool_peek`; without it the relay drops the message and the tool
     # hands the content to the agent instead.
     tool_messages: bool = False
+    # Whether this host's chat draws in-reply visuals (ENG-4684): ```chartjs /
+    # ```mermaid blocks, inline artifacts and widgets, with their page state.
+    # Declared by the host like `tool_messages`, never inferred from `surface`:
+    # cowork-server sets it for the Cowork app. Off, none of it is in the loop
+    # (no IN-REPLY VISUALS prompt, no `display` on the artifact tools, no
+    # inspect_artifact, no inline section in the dashboard skill), so
+    # standalone anton and benchmark runs see the agent as it was before.
+    inline_visuals: bool = False
     # WHO the user is, for analytics attribution only (ENG-2121): the Keycloak
     # ``sub`` and the active organisation id, both UUIDs. ``turn_completed``
     # is keyed on ``user_id`` when it is set, which is the same distinct_id the
@@ -2328,6 +2336,7 @@ class ChatSession:
         )
         self.live_tool_peek = config.live_tool_peek
         self.tool_messages = config.tool_messages
+        self.inline_visuals = config.inline_visuals is True
         self._user_id = _validated_account_id(config.user_id)
         self._organization_id = _validated_account_id(config.organization_id)
         # Per-turn token cost books (ENG-1288). Created and armed at each
@@ -3439,8 +3448,8 @@ class ChatSession:
             workspace_context=workspace_ctx,
             # ENG-4149. Fixed for the session, so it sits with the stable lines.
             ui_locale_context=ui_locale_line(getattr(self, "_ui_locale", None)),
-            # ENG-4684. Fixed for the session like the surface it comes from.
-            chart_blocks=renders_chart_blocks(getattr(self, "_surface", None)),
+            # ENG-4684. Declared by the host and fixed for the session.
+            chart_blocks=renders_chart_blocks(self),
         )
 
         return prompt
@@ -3736,8 +3745,9 @@ class ChatSession:
             update = UPDATE_ARTIFACT_METADATA_TOOL if fullstack else STATIC_UPDATE_ARTIFACT_METADATA_TOOL
             listing = LIST_ARTIFACTS_TOOL
             # Inline pages and widgets exist only where the chat renders them
-            # (Cowork); elsewhere no tool offers `display` (ENG-4684).
-            inline_pages = renders_chart_blocks(getattr(self, "_surface", None))
+            # (the host declared `inline_visuals`); elsewhere no tool offers
+            # `display` (ENG-4684).
+            inline_pages = renders_chart_blocks(self)
             if not inline_pages:
                 create, update, listing = (without_display(t) for t in (create, update, listing))
             self.tool_registry.register_tool(create)

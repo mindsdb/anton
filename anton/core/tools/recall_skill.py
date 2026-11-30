@@ -54,14 +54,24 @@ _INPUT_SCHEMA = {
 
 
 def _hidden_labels(session) -> frozenset[str]:
-    """Skills this session must not load: `reading-files` where its libraries
-    aren't installed (`ChatSession._reading_files_offered`). Hiding it from the
-    prompt's list alone isn't enough: a recall by name, or a near-miss that
-    resolves to it, would still steer the agent to imports that fail here."""
+    """Skills this session must not load:
+
+    - `reading-files` where its libraries aren't installed
+      (`ChatSession._reading_files_offered`);
+    - `inline-pages` where the host did not declare `inline_visuals`
+      (ENG-4904): nothing there draws inline charts or widgets.
+
+    Hiding a skill from the prompt's list alone isn't enough: a recall by
+    name, or a near-miss that resolves to it, would still load it."""
+    from anton.core.llm.prompt_builder import INLINE_PAGES_SKILL, renders_chart_blocks
+
+    hidden: set[str] = set()
     offered = getattr(session, "_reading_files_offered", None)
     if callable(offered) and not offered():
-        return frozenset({"reading-files"})
-    return frozenset()
+        hidden.add("reading-files")
+    if not renders_chart_blocks(session):
+        hidden.add(INLINE_PAGES_SKILL)
+    return frozenset(hidden)
 
 
 def _recall_marker(label: str) -> str:
