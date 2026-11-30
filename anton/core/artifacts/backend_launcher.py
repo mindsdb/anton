@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from anton.core.artifacts.store import BACKEND_LOG_FILENAME
+from anton.core.backends.seatbelt import seatbelt_of
 from anton.core.backends.sandbox import (
     BACKENDS_OFF_MESSAGE,
     agent_env,
@@ -354,6 +355,12 @@ async def launch_artifact_backend(
         port = s.getsockname()[1]
 
     cmd = [venv_python, str(script), "--port", str(port), *extra_args]
+    env = build_backend_env(extra_env, ds_env, inherit_server_env=inherits_server_env(pad))
+    seatbelt = seatbelt_of(scratchpad_pool)
+    if seatbelt is not None:
+        # On a Mac desktop the backend runs under the session's Seatbelt sandbox.
+        seatbelt.prepare()
+        cmd, env = seatbelt.wrap(cmd), seatbelt.child_env(env)
     log_path = folder / BACKEND_LOG_FILENAME
     log_fd = open(log_path, "ab", buffering=0)
 
@@ -381,7 +388,7 @@ async def launch_artifact_backend(
             stderr=log_fd,
             stdin=asyncio.subprocess.DEVNULL,
             preexec_fn=preexec_fn,
-            env=build_backend_env(extra_env, ds_env, inherit_server_env=inherits_server_env(pad)),
+            env=env,
         )
     except OSError as exc:
         log_fd.close()

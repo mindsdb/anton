@@ -26,7 +26,7 @@ from anton.core.artifacts.internal_files import (
 from anton.core.artifacts import live_app_slots
 from anton.core.llm.client import asked_model
 from anton.core.artifacts.store import BACKEND_LOG_FILENAME
-from anton.core.backends.sandbox import BACKENDS_OFF_MESSAGE, CellSandbox, cell_sandbox_of
+from anton.core.backends.sandbox import BACKENDS_OFF_MESSAGE, CellSandbox, cell_sandbox_of, read_policy_of
 from anton.core.utils.scratchpad import WriteGate
 from anton.utils.datasources import scrub_output
 from anton.utils.nofollow import read_text_nofollow, write_text_nofollow
@@ -1733,7 +1733,8 @@ def _embed_attachments(state: GenState, entry_file: Path) -> None:
     try:
         html = read_text_nofollow(state.artifact_path, entry_file)
         embedded = attachments.embed_assets(
-            html, state.attachments, state.artifact_path, cell_sandbox=_cell_sandbox(state)
+            html, state.attachments, state.artifact_path,
+            cell_sandbox=read_policy_of(getattr(state.session, "_scratchpads", None)),
         )
         if embedded != html:
             # The thread this runs in outlives a cancelled run: once the

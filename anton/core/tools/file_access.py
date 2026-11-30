@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from anton.core.backends.sandbox import CellSandbox
+    from anton.core.backends.sandbox import ReadPolicy
 
 REFUSED_OUTSIDE = "outside the project, the artifacts and the conversation's attachments"
 REFUSED_HIDDEN = "a dot-file or inside a dot-directory"
@@ -52,7 +52,7 @@ def read_refusal(
 
 
 def under_policy(
-    reason: str | None, resolved: Path, policy: "CellSandbox | None", *, outside: str
+    reason: str | None, resolved: Path, policy: "ReadPolicy | None", *, outside: str
 ) -> str | None:
     """`reason`, held to what the person's own cells may read when a policy is set.
 

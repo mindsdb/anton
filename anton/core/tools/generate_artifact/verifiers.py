@@ -22,6 +22,7 @@ from anton.core.artifacts.geography import GeographyRequirement, check_geography
 from anton.core.artifacts.html_lint import lint_html, lint_url
 from anton.core.artifacts.render_check import RenderFinding
 from anton.core.artifacts.report_tools import shown_markup
+from anton.core.backends.seatbelt import SeatbeltSandbox, seatbelt_of
 from anton.core.backends.sandbox import (
     CellSandbox,
     SandboxedSpawn,
@@ -1169,12 +1170,17 @@ async def _spawn_check(
     argv: list[str],
     cwd: Path,
     env: dict[str, str] | None,
+    seatbelt: SeatbeltSandbox | None = None,
 ) -> _Check:
     """Start one verifier check, through the sandbox launcher when the pool has a policy.
 
     With no policy the child gets `env` as given; None means the server's own.
+    Under the desktop's Seatbelt sandbox it starts through `sandbox-exec`.
     """
     if policy is None:
+        if seatbelt is not None:
+            seatbelt.prepare()
+            argv, env = seatbelt.wrap(argv), seatbelt.child_env(env if env is not None else os.environ)
         return _Check(await asyncio.create_subprocess_exec(
             *argv,
             cwd=str(cwd),
@@ -1236,6 +1242,7 @@ async def _check_backend_syntax(
     *,
     policy: CellSandbox | None = None,
     inherit_server_env: bool = False,
+    seatbelt: SeatbeltSandbox | None = None,
 ) -> str | None:
     """Compile `backend.py` with the backend's own interpreter.
 
@@ -1259,6 +1266,7 @@ async def _check_backend_syntax(
         argv=[venv_python, "-I", "-B", "-X", "utf8", "-c", _SYNTAX_CHECK_SCRIPT],
         cwd=artifact_path,
         env=env,
+        seatbelt=seatbelt,
     )
     finished = await _finish_check(check, timeout=_COMPILE_TIMEOUT if policy is not None else None)
     if finished is None:
@@ -1356,7 +1364,8 @@ async def verify_backend(
 
     try:
         compile_error = await _check_backend_syntax(
-            venv_python, artifact_path, policy=policy, inherit_server_env=inherits_server_env(pad)
+            venv_python, artifact_path, policy=policy, inherit_server_env=inherits_server_env(pad),
+            seatbelt=seatbelt_of(scratchpad_pool),
         )
     except asyncio.TimeoutError:
         return VerifyResult(errors=[f"backend.py compile timed out after {_COMPILE_TIMEOUT:.0f}s."]), \
@@ -1380,6 +1389,7 @@ async def verify_backend(
             if policy is None
             else _sandboxed_check_env(ds_env)
         ),
+        seatbelt=seatbelt_of(scratchpad_pool),
     )
     finished = await _finish_check(check, timeout=import_timeout)
     if finished is None:

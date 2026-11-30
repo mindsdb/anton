@@ -51,7 +51,7 @@ from anton.core.tools import file_access
 from anton.utils.nofollow import read_bytes_nofollow
 
 if TYPE_CHECKING:
-    from anton.core.backends.sandbox import CellSandbox
+    from anton.core.backends.sandbox import ReadPolicy
 
 # Suffixes the gathering step reads as data rather than ships as an asset.
 DATA_SUFFIXES: frozenset[str] = frozenset({
@@ -180,7 +180,7 @@ def resolve_attachments(
     paths,
     *,
     workspace: Path | None = None,
-    policy: "CellSandbox | None" = None,
+    policy: "ReadPolicy | None" = None,
     owned_roots: Sequence[Path] = (),
 ) -> tuple[list[Attachment], list[str]]:
     """Turn the tool's `attachments` argument into records, dropping what is
@@ -287,7 +287,7 @@ def stage_assets(attachments: list[Attachment], artifact_path: Path, *, static: 
 
 
 def embed_assets(
-    html: str, attachments: list[Attachment], artifact_path: Path, *, cell_sandbox: CellSandbox | None
+    html: str, attachments: list[Attachment], artifact_path: Path, *, cell_sandbox: ReadPolicy | None
 ) -> str:
     """`html` with each reference to a staged asset replaced by the asset
     itself as a `data:` URI.

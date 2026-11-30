@@ -352,6 +352,49 @@ def test_agent_code_started_with_no_policy_gets_an_environment_built_for_it():
     assert covered == AGENT_CODE_ENV_SITES, f"No spawn call found at {sorted(AGENT_CODE_ENV_SITES - covered)}"
 
 
+#: The agent-code sites a Landlock policy never reaches. With no policy each
+#: one starts its command through the desktop's Seatbelt sandbox when the
+#: session has one, so it must call `_confined(` or a sandbox's `.wrap(`.
+SEATBELT_SITES = AGENT_CODE_ENV_SITES - {
+    ("core/backends/local.py", "LocalScratchpadRuntime._verify_venv_python_sandboxed"),
+    ("core/backends/sandbox.py", "self_test"),
+}
+
+
+def _calls_named(source: str, rel: str, fn: str, names: set[str]) -> bool:
+    tree = ast.parse(source)
+    found = False
+
+    class Finder(ast.NodeVisitor):
+        def __init__(self) -> None:
+            self.stack: list[str] = []
+
+        def _scope(self, node) -> None:
+            nonlocal found
+            self.stack.append(node.name)
+            if ".".join(self.stack) == fn:
+                found = found or any(
+                    isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in names
+                    for n in ast.walk(node)
+                )
+            self.generic_visit(node)
+            self.stack.pop()
+
+        visit_FunctionDef = visit_AsyncFunctionDef = visit_ClassDef = _scope
+
+    Finder().visit(tree)
+    return found
+
+
+def test_agent_code_with_no_policy_starts_through_the_seatbelt_sandbox():
+    missing = sorted(
+        (rel, fn)
+        for rel, fn in SEATBELT_SITES
+        if not _calls_named((ANTON_ROOT / rel).read_text(encoding="utf-8"), rel, fn, {"_confined", "wrap"})
+    )
+    assert not missing, f"These sites start agent code without the desktop's Seatbelt sandbox: {missing}"
+
+
 @pytest.mark.parametrize(
     ("body", "flagged"),
     [

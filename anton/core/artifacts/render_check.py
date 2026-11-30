@@ -57,7 +57,7 @@ from anton.utils.datasources import scrub_output
 from anton.utils.nofollow import read_bytes_nofollow
 
 if TYPE_CHECKING:
-    from anton.core.backends.sandbox import CellSandbox
+    from anton.core.backends.sandbox import ReadPolicy
 
 _log = logging.getLogger(__name__)
 
@@ -801,7 +801,7 @@ class _ReadRefused(PermissionError):
     not open (EACCES)."""
 
 
-def read_page_bytes(path: Path, *, cell_sandbox: CellSandbox | None) -> bytes:
+def read_page_bytes(path: Path, *, cell_sandbox: ReadPolicy | None) -> bytes:
     """PATH's bytes, read as `check_file` reads a page: only where the
     person's own cells may read (a `PermissionError` otherwise), never
     through a link, never past `MAX_PAGE_BYTES` (EFBIG). Raises OSError."""
@@ -815,7 +815,7 @@ def read_page_bytes(path: Path, *, cell_sandbox: CellSandbox | None) -> bytes:
 def check_file(
     path: Path,
     *,
-    cell_sandbox: CellSandbox | None,
+    cell_sandbox: ReadPolicy | None,
     previous_html: str | None = None,
     screenshot: bool = True,
     timeout: float = TIMEOUT_SECONDS,

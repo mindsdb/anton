@@ -46,6 +46,7 @@ def _session() -> AsyncMock:
     """A mock chat session whose scratchpad pool carries no sandbox policy."""
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     return session
 
 
@@ -474,6 +475,7 @@ async def test_public_generate_delegates_to_run(tmp_path: Path, monkeypatch, dec
 
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     captured = {}
     async def fake_run(state, *, entry):
         captured["type"] = state.artifact_type
@@ -562,6 +564,7 @@ def test_known_connection_hints_give_ready_env_prefixes():
 
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     session._data_vault = _Vault()
     assert orchestrator._known_connection_hints(session) == [
         "hubspot-main → DS_HUBSPOT_MAIN__<FIELD>",
@@ -917,6 +920,7 @@ def test_public_data_sources_skill_is_loaded_from_the_store():
 
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     store = _Store()
     session._skill_store = store
 
@@ -946,6 +950,7 @@ def test_public_data_sources_skill_is_defensive():
 
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     session._skill_store = _MissingStore()
     assert orchestrator._public_data_sources_skill(session) == ""
 

@@ -671,6 +671,7 @@ def select_checker(
     previous_html: str | None = None,
     screenshot: bool = True,
     preview_checker: PreviewCheckFn | None = None,
+    read_policy=None,
     live_app_address: Callable[[], Awaitable[str | None]] | None = None,
 ) -> ChainChecker:
     """The checks this environment can run for an artifact of ``kind``.
@@ -682,6 +683,10 @@ def select_checker(
     * a fullstack app: the service's URL mode when it is configured and a
       live-app address is known, else Electron against the running app;
     * then the user's preview, when the host can ask it.
+
+    ``read_policy`` limits the page the render check reads in this process:
+    the Landlock ``cell_sandbox`` when there is one, else the desktop's
+    Seatbelt sandbox. ``cell_sandbox`` alone decides which checks run.
     """
     from anton.core.artifacts import html_lint, render_check
 
@@ -695,7 +700,7 @@ def select_checker(
     elif kind == "html-app":
         if service:
             chain.append(RenderCheckChecker(previous_html=previous_html, screenshot=screenshot,
-                                            cell_sandbox=cell_sandbox))
+                                            cell_sandbox=read_policy if read_policy is not None else cell_sandbox))
         elif cell_sandbox is None and html_lint.discover_browser() is not None:
             chain.append(ElectronChecker())
     if preview_checker is not None and slug:

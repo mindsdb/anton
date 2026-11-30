@@ -213,6 +213,7 @@ async def test_a_partial_session_falls_back_to_the_working_directory(tmp_path, m
     (tmp_path / "a.txt").write_text("x\n")
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     out = await handle_read_text_file(session, {"path": "a.txt"})
     assert out.ok is True
 

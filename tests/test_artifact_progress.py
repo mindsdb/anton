@@ -48,6 +48,7 @@ def _session() -> AsyncMock:
     """A mock chat session whose scratchpad pool carries no sandbox policy."""
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     return session
 
 

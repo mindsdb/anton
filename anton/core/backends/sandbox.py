@@ -26,6 +26,7 @@ import sys
 import sysconfig
 import tempfile
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import Protocol
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from urllib.parse import urlsplit, urlunsplit
@@ -970,6 +971,24 @@ def cell_sandbox_of(pool: object) -> CellSandbox | None:
     if policy is None or isinstance(policy, CellSandbox):
         return policy
     raise TypeError(f"cell_sandbox is {type(policy).__name__}, not a CellSandbox")
+
+
+class ReadPolicy(Protocol):
+    """What limits the files anton's own process reads for a cell."""
+
+    def allows_read(self, path: Path | str) -> bool: ...
+
+
+def read_policy_of(pool: object) -> ReadPolicy | None:
+    """The policy a helper reading files for this pool's agent code must hold to.
+
+    The Landlock policy where there is one, else the desktop's Seatbelt
+    sandbox. Only the reads go through this: the features anton turns off on
+    a shared Landlock server stay keyed on ``cell_sandbox_of`` alone.
+    """
+    from anton.core.backends.seatbelt import seatbelt_of
+
+    return cell_sandbox_of(pool) or seatbelt_of(pool)
 
 
 def inherits_server_env(pad: object) -> bool:

@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING
 
 from anton.core.artifacts.internal_files import API_SPEC_FILENAME, PRD_FILENAME
 from anton.core.artifacts.models import GENERATOR_ARTIFACT_TYPES
-from anton.core.backends.sandbox import cell_sandbox_of
+from anton.core.backends.sandbox import read_policy_of
 from anton.utils.datasources import scrub_credentials
 from anton.core.llm.client import asked_model, routed_model
 from anton.core.llm.effort import WRITE_BUDGET_BY_EFFORT, client_stream_budget
@@ -491,7 +491,7 @@ async def generate(
     kept, dropped = resolve_attachments(
         attachments,
         workspace=ws_base if isinstance(ws_base, Path) else None,
-        policy=cell_sandbox_of(getattr(session, "_scratchpads", None)),
+        policy=read_policy_of(getattr(session, "_scratchpads", None)),
         owned_roots=(artifacts_root,) if isinstance(artifacts_root, Path) else (),
     )
     state.attachments = kept

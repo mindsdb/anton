@@ -15,7 +15,7 @@ from anton.core.artifacts import geography_pages
 from anton.core.artifacts.page_copies import FULLSTACK_TYPES as _FULLSTACK_TYPES
 from anton.core.artifacts.page_copies import display_name as _display_name
 from anton.core.backends.base import Cell
-from anton.core.backends.sandbox import CellSandbox, cell_sandbox_of
+from anton.core.backends.sandbox import CellSandbox, cell_sandbox_of, read_policy_of
 from anton.core.tools.registry import ToolOutcome
 from anton.core.tools.side_effect import SideEffectResult, now_iso
 from anton.core.utils.scratchpad import (
@@ -1186,7 +1186,7 @@ async def capture_turn_pages(session: "ChatSession", store) -> None:
         return
     try:
         await asyncio.to_thread(
-            turn_pages.capture, store, cell_sandbox=cell_sandbox_of(getattr(session, "_scratchpads", None))
+            turn_pages.capture, store, cell_sandbox=read_policy_of(getattr(session, "_scratchpads", None))
         )
     except Exception:
         _log.warning("keeping the turn's copies of the artifacts' pages failed", exc_info=True)
@@ -3096,7 +3096,8 @@ async def handle_read_image(
             ok=False, reason="invalid_type",
         )
 
-    if policy is not None and not policy.allows_read(path):
+    reader = read_policy_of(getattr(session, "_scratchpads", None))
+    if reader is not None and not reader.allows_read(path):
         # This process runs outside the sandbox, so it admits only what the
         # person's own cells may read. Checked before the file is looked at,
         # and worded without the resolved path, so the reply is the same
@@ -3422,7 +3423,8 @@ def _image_references(session: "ChatSession", raw: object) -> "tuple[list, str |
             path = _image_path(session, text, policy).resolve()
         except (OSError, RuntimeError, ValueError) as exc:
             return [], f"invalid path '{text}': {exc}"
-        if policy is not None and not policy.allows_read(path):
+        reader = read_policy_of(getattr(session, "_scratchpads", None))
+        if reader is not None and not reader.allows_read(path):
             return [], (
                 f"access denied: {text} is outside the files this conversation may read. "
                 "If the user wants it edited, ask them to attach it to the conversation."

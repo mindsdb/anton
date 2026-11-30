@@ -29,6 +29,7 @@ from anton.core.artifacts.geography import GeographyRequirement
 from anton.core.backends.base import Cell, ScratchpadRuntimeFactory
 from anton.core.backends.local import local_scratchpad_runtime_factory
 from anton.core.backends.sandbox import CellSandbox, cell_sandbox_of
+from anton.core.backends.seatbelt import SeatbeltSandbox
 from anton.core.datasources.data_vault import DataVault
 from anton.core.idle_scratchpad import (
     IDLE_ROUNDS_BEFORE_WITHHOLD,
@@ -1930,6 +1931,10 @@ class ChatSessionConfig:
     # session, since the folders differ per person; a runtime factory that
     # cannot take it makes the session refuse to build.
     cell_sandbox: CellSandbox | None = None
+    # The macOS desktop's confinement for the same spawns (`seatbelt`). It
+    # turns no feature off, unlike `cell_sandbox`; a factory that cannot take
+    # it makes the session refuse to build.
+    seatbelt_sandbox: SeatbeltSandbox | None = None
     # Who launches live apps and where each launch is recorded. Set by a host
     # that runs live apps in app slots (`live_app_slots`); None launches none.
     live_app_host: LiveAppHost | None = None
@@ -2443,6 +2448,7 @@ class ChatSession:
             data_vault=config.data_vault,
             workspace_env_overlay=config.workspace_env_overlay,
             cell_sandbox=config.cell_sandbox,
+            seatbelt_sandbox=config.seatbelt_sandbox,
             internet_research_enabled=config.internet_research_enabled,
             classify_enabled=self._classify_enabled,
             image_model=_named_model(getattr(self._llm, "image_model", None)),

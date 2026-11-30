@@ -55,6 +55,7 @@ def _stream_mock(*responses):
 async def test_run_loop_allows_no_files_when_not_required(tmp_path: Path):
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     # Round 0 (plan): call finish immediately, writing nothing.
     session._llm.plan_stream = _stream_mock(
         _resp([ToolCall(id="1", name="finish", input={"summary": "pad `a` cell 2: 100 rows"})])
@@ -75,6 +76,7 @@ async def test_run_loop_allows_no_files_when_not_required(tmp_path: Path):
 async def test_run_loop_still_requires_files_by_default(tmp_path: Path):
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     session._llm.plan_stream = _stream_mock(
         _resp([ToolCall(id="1", name="finish", input={"summary": "done"})])
     )
@@ -94,6 +96,7 @@ async def test_run_loop_records_scratchpad_execs(tmp_path: Path, monkeypatch):
     )
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     session._llm.plan_stream = _stream_mock(
         _resp([
             ToolCall(
@@ -255,6 +258,7 @@ async def test_run_loop_records_a_cell_that_left_out_action(tmp_path: Path, monk
     )
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     session._llm.plan_stream = _stream_mock(
         _resp([
             ToolCall(id="1", name="scratchpad", input={"name": "pad", "code": "print(df.head())"}),
@@ -283,6 +287,7 @@ async def test_run_loop_rejects_write_file_without_content(tmp_path: Path):
     """Cut off before `content`: the key is absent. This used to write a 0-byte file and report success."""
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     session._llm.plan_stream = _stream_mock(
         _resp([ToolCall(id="1", name="write_file", input={"path": "index.html"})])
     )
@@ -302,6 +307,7 @@ async def test_run_loop_rejects_write_file_with_empty_content(tmp_path: Path):
     """Cut off right after the opening quote: content == ""."""
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     session._llm.plan_stream = _stream_mock(
         _resp([ToolCall(id="1", name="write_file",
                         input={"path": "index.html", "content": ""})])
@@ -328,6 +334,7 @@ async def test_a_truncated_body_writes_nothing(tmp_path: Path):
     """
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     session._llm.max_tokens = 100
     session._llm.plan_stream = _stream_mock(
         _resp_capped(
@@ -362,6 +369,7 @@ async def test_a_body_without_write_file_still_answers_the_reply_s_other_tool_ca
 
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     session._llm.max_tokens = None
     session._llm.plan_stream = _stream_mock(
         _resp([ToolCall(id="f1", name="finish", input={"summary": "done"})], body=_body("<h1>Hi</h1>"))
@@ -429,6 +437,7 @@ async def test_run_loop_writes_when_response_is_not_capped(tmp_path: Path):
     """The same call goes through when the output is not capped — the detection must not be blanket."""
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     session._llm.max_tokens = 100
     session._llm.plan_stream = _stream_mock(
         _resp_capped(
@@ -481,6 +490,7 @@ async def test_append_mode_builds_a_file_across_rounds(tmp_path: Path):
     """
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     session._llm.plan_stream = _stream_mock(
         _resp([ToolCall(id="1", name="write_file", input={"path": "d.html", "mode": "w"})],
               body=_body("<head>"))
@@ -507,6 +517,7 @@ async def test_a_second_write_in_one_reply_is_refused(tmp_path: Path):
     """
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     session._llm.plan_stream = _stream_mock(
         _resp([
             ToolCall(id="1", name="write_file", input={"path": "a.html"}),
@@ -572,6 +583,7 @@ async def test_round_budget_with_files_hands_them_to_the_caller(tmp_path: Path):
     """
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     write_resp = _resp([ToolCall(id="1", name="write_file",
                                  input={"path": "d.html", "mode": "a"})],
                        body=_body("x"))
@@ -591,6 +603,7 @@ async def test_round_budget_with_files_hands_them_to_the_caller(tmp_path: Path):
 async def test_round_budget_without_files_is_still_an_error(tmp_path: Path):
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     view_resp = _resp([ToolCall(id="1", name="scratchpad",
                                 input={"action": "view", "name": "pad"})])
     session._llm.plan_stream = _stream_mock(view_resp)
@@ -619,6 +632,7 @@ async def test_round_budget_of_a_fetch_without_files_hands_the_cells_to_the_call
     )
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     exec_resp = _resp([ToolCall(
         id="1", name="scratchpad",
         input={"action": "exec", "name": "pad", "code": "print(1)"},
@@ -640,6 +654,7 @@ async def test_round_budget_of_a_fetch_without_files_hands_the_cells_to_the_call
 async def test_finished_flag_is_true_on_a_clean_finish(tmp_path: Path):
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     session._llm.plan_stream = _stream_mock(
         _resp([
             ToolCall(id="1", name="write_file", input={"path": "d.html"}),
@@ -659,6 +674,7 @@ async def test_rounds_left_note_rides_on_every_tool_result_message(tmp_path: Pat
     told to wrap up instead of spending the tail on self-checks."""
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     captured: list[list[dict]] = []
 
     def _capture_stream(**kw):
@@ -711,6 +727,7 @@ async def test_every_round_gets_the_raised_budget_including_round_zero(
     """
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     session._llm.plan_stream = _stream_mock(
         _resp([ToolCall(id="1", name="write_file", input={"path": "index.html"})],
               body=_body("<html></html>"))
@@ -750,6 +767,7 @@ async def test_a_top_effort_raises_each_rounds_budget_to_its_roles_write_budget(
     )
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     session._llm.stream_budget = client.stream_budget
     session._llm.plan_stream = _stream_mock(
         _resp([ToolCall(id="1", name="write_file", input={"path": "index.html"})],
@@ -778,6 +796,7 @@ async def test_truncation_on_a_write_round_is_judged_against_its_own_budget(
     """
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     session._llm.max_tokens = 8192          # client default, far below the round's
     session._llm.plan_stream = _stream_mock(
         # An inert round-0 call: the mock session has no workspace, so the read
@@ -826,6 +845,7 @@ async def test_dropped_stream_is_retried_once_with_a_halved_budget(tmp_path: Pat
     """
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     session._llm.plan_stream = _stream_mock(
         # An inert round-0 call: the mock session has no workspace, so the read
         # is refused (access denied) and touches nothing.
@@ -860,6 +880,7 @@ async def test_a_second_drop_in_the_same_round_propagates(tmp_path: Path):
     """
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     session._llm.plan_stream = _stream_mock(
         # An inert round-0 call: the mock session has no workspace, so the read
         # is refused (access denied) and touches nothing.
@@ -891,6 +912,7 @@ async def test_read_text_file_paths_are_relative_to_the_artifact_folder(tmp_path
     first_input = {"path": "index.html", "line_numbers": True}
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     session._llm.plan_stream = _stream_mock(
         _resp([
             ToolCall(id="1", name="read_text_file", input=first_input),
@@ -952,6 +974,7 @@ async def _read_result_through_the_loop(tmp_path: Path, path: str) -> str:
 
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     session._workspace = SimpleNamespace(base=tmp_path, artifacts_dir=tmp_path)
     session._skill_drafts_root = None
     captured: list[list[dict]] = []
@@ -1021,6 +1044,7 @@ async def test_run_loop_marks_a_cell_the_runtime_reported_as_failed(tmp_path: Pa
     monkeypatch.setattr(tool_handlers, "handle_scratchpad", AsyncMock(return_value=failed))
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     session._llm.plan_stream = _stream_mock(_resp([
         ToolCall(id="1", name="scratchpad", input={"action": "exec", "name": "pad", "code": "get('/sites')"}),
         ToolCall(id="2", name="finish", input={"summary": "tried"}),
@@ -1038,6 +1062,7 @@ async def test_a_fetch_that_ends_in_prose_keeps_the_cells_it_ran(tmp_path: Path,
     monkeypatch.setattr(tool_handlers, "handle_scratchpad", AsyncMock(return_value="cell 1 ok: 13 rows"))
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     session._llm.plan_stream = _stream_mock(_resp([
         ToolCall(id="1", name="scratchpad", input={"action": "exec", "name": "pad", "code": "rows = get('/sites')"}),
     ]))
@@ -1055,6 +1080,7 @@ async def test_a_fetch_that_ends_in_prose_keeps_the_cells_it_ran(tmp_path: Path,
 async def test_a_writer_that_ends_in_prose_still_fails(tmp_path: Path):
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     session._llm.plan_stream = _stream_mock(_resp([], body="I would write the page now."))
     result = await _run_loop(
         session=session, system="s", kickoff="k",

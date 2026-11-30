@@ -21,6 +21,7 @@ from typing import TypeVar
 
 from anton.core.backends.base import ApiKeySupplier, Cell, ScratchpadRuntime, scrub_cell, stopped_line
 from anton.core.backends.index_proxy import IndexProxy, Transport
+from anton.core.backends.seatbelt import SeatbeltSandbox
 from anton.core.backends.sandbox import (
     CellSandbox,
     SandboxUnavailable,
@@ -522,6 +523,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         classify_enabled: bool = True,
         image_model: str | None = None,
         inherit_server_env: bool = False,
+        seatbelt_sandbox: SeatbeltSandbox | None = None,
         _venvs_base: Path | None = None,
     ) -> None:
         # The name becomes a folder the host deletes and recreates, so one that
@@ -572,6 +574,10 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         # The Landlock policy every spawn of agent code runs under; None runs
         # them unlocked.
         self._cell_sandbox: CellSandbox | None = cell_sandbox
+        # The macOS desktop's sandbox for the same spawns; never with a policy.
+        if seatbelt_sandbox is not None and cell_sandbox is not None:
+            raise ValueError("a pad runs agent code under one sandbox, not both")
+        self._seatbelt_sandbox: SeatbeltSandbox | None = seatbelt_sandbox
         # True only for the CLI, whose cells run in the person's own shell
         # environment. Every other host's cells get the allowlisted one.
         self._inherit_server_env = inherit_server_env
@@ -612,6 +618,25 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
     def cell_sandbox(self) -> CellSandbox | None:
         """The sandbox policy this pad's agent code runs under, or None for none."""
         return self._cell_sandbox
+
+    @property
+    def seatbelt_sandbox(self) -> SeatbeltSandbox | None:
+        """The desktop's Seatbelt sandbox this pad's agent code runs under, or None."""
+        return self._seatbelt_sandbox
+
+    def _confined(self, argv: list[str], env: dict[str, str] | None) -> tuple[list[str], dict[str, str] | None]:
+        """``argv`` and ``env`` for a spawn of agent code with no Landlock policy.
+
+        Under the desktop's Seatbelt sandbox, the command starts through
+        ``sandbox-exec`` with the person's own temp folder and caches; it
+        raises rather than return an unconfined command. Otherwise both come
+        back as given.
+        """
+        sandbox = self._seatbelt_sandbox
+        if sandbox is None:
+            return argv, env
+        sandbox.prepare()
+        return sandbox.wrap(argv), sandbox.child_env(env if env is not None else os.environ)
 
     @property
     def inherit_server_env(self) -> bool:
@@ -936,12 +961,10 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         try:
             import subprocess
 
-            result = subprocess.run(
-                [self._venv_python, "-c", "print('ok')"],
-                capture_output=True,
-                timeout=5,
-                env=self._unsandboxed_check_env(),
+            check_argv, check_env = self._confined(
+                [self._venv_python, "-c", "print('ok')"], self._unsandboxed_check_env()
             )
+            result = subprocess.run(check_argv, capture_output=True, timeout=5, env=check_env)
             ok = result.returncode == 0 and "ok" in result.stdout.decode("utf-8", errors="replace")
             if not ok:
                 stderr = result.stderr.decode("utf-8", errors="replace").strip()
@@ -1452,12 +1475,13 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
 
         async def spawn() -> asyncio.subprocess.Process:
             if policy is None:
+                cell_argv, cell_env = self._confined(argv, env)
                 return await asyncio.create_subprocess_exec(
-                    *argv,
+                    *cell_argv,
                     stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
-                    env=env,
+                    env=cell_env,
                     cwd=proc_cwd,
                     start_new_session=(sys.platform != "win32"),
                 )
@@ -2267,13 +2291,14 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
             _install_timeout = CoreSettings().cell_install_timeout
             launch: SandboxedSpawn | None = None
             if policy is None:
+                # UTF-8 mode, so pip/uv output on a non-UTF-8 host locale doesn't
+                # come back as mojibake (ENG-824).
                 install_env = {k: v for k, v in self._unsandboxed_check_env().items() if k not in moved}
+                install_argv, install_env = self._confined(cmd, install_env)
                 proc = await asyncio.create_subprocess_exec(
-                    *cmd,
+                    *install_argv,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.STDOUT,
-                    # UTF-8 mode, so pip/uv output on a non-UTF-8 host locale
-                    # doesn't come back as mojibake (ENG-824).
                     env=install_env,
                 )
             else:
@@ -2376,6 +2401,7 @@ def local_scratchpad_runtime_factory(
     classify_enabled: bool = True,
     image_model: str | None = None,
     inherit_server_env: bool = False,
+    seatbelt_sandbox: SeatbeltSandbox | None = None,
 ) -> ScratchpadRuntime:
     """Build a local pad; every keyword is ``LocalScratchpadRuntime``'s own."""
     return LocalScratchpadRuntime(
@@ -2397,4 +2423,5 @@ def local_scratchpad_runtime_factory(
         classify_enabled=classify_enabled,
         image_model=image_model,
         inherit_server_env=inherit_server_env,
+        seatbelt_sandbox=seatbelt_sandbox,
     )

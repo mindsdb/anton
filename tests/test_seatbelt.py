@@ -1,0 +1,271 @@
+"""The macOS desktop's Seatbelt sandbox (anton.core.backends.seatbelt).
+
+The real runs start agent code through /usr/bin/sandbox-exec and check that
+macOS itself refuses: a marker key in a stand-in Cowork data home, and the
+environment of a stand-in server process. They run on macOS only.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from anton.core.backends.sandbox import cell_sandbox_of, read_policy_of
+from anton.core.backends.seatbelt import CACHE_ENV, SeatbeltSandbox, SeatbeltUnavailable, seatbelt_of
+
+darwin = pytest.mark.skipif(sys.platform != "darwin", reason="Seatbelt is macOS only")
+
+
+@pytest.fixture
+def layout(tmp_path: Path) -> SimpleNamespace:
+    """A stand-in Cowork data home with a marker key, a project and an attachment inside it."""
+    home = tmp_path / "cowork-home"
+    project = home / "projects" / "p"
+    attachment = home / "files" / "att"
+    other = tmp_path / "documents"
+    for folder in (project, attachment, other):
+        folder.mkdir(parents=True)
+    (home / ".master_key").write_text("MARKER-key")
+    (project / "data.csv").write_text("a\n1\n")
+    (attachment / "upload.csv").write_text("x\n2\n")
+    (other / "notes.txt").write_text("MARKER-other")
+    sandbox = SeatbeltSandbox(
+        project_dir=project,
+        private_dir=tmp_path / "private",
+        denied_roots=(home,),
+        read_only_dirs=(attachment,),
+    )
+    return SimpleNamespace(home=home, project=project, attachment=attachment, other=other, sandbox=sandbox)
+
+
+# ── the policy ───────────────────────────────────────────────────────────────
+
+
+def test_a_grant_that_holds_a_denied_root_is_refused(tmp_path):
+    with pytest.raises(ValueError, match="holds the denied root"):
+        SeatbeltSandbox(project_dir=tmp_path, private_dir=tmp_path / "p", denied_roots=(tmp_path / "home",))
+
+
+def test_reads_follow_the_grants_inside_a_denied_root(layout):
+    sandbox = layout.sandbox
+    assert not sandbox.allows_read(layout.home / ".master_key")
+    assert sandbox.allows_read(layout.project / "data.csv")
+    assert sandbox.allows_read(layout.attachment / "upload.csv")
+    assert sandbox.allows_read(layout.other / "notes.txt")
+
+
+def test_a_link_into_the_denied_root_reads_as_its_target(layout):
+    link = layout.project / "key-link"
+    link.symlink_to(layout.home / ".master_key")
+    assert not layout.sandbox.allows_read(link)
+
+
+def test_the_child_gets_its_own_temp_folder_and_caches(layout):
+    env = layout.sandbox.child_env({"PATH": "/usr/bin"})
+    private = layout.sandbox.private_dir
+    assert env["TMPDIR"] == str(private / "tmp")
+    assert {env[name] for name in CACHE_ENV} == {str(private / folder) for folder in CACHE_ENV.values()}
+    assert env["PATH"] == "/usr/bin"
+
+
+def test_the_profile_denies_by_default_and_blocks_other_processes_arguments(layout):
+    profile = layout.sandbox.profile()
+    assert "(deny default)" in profile
+    # Either rule alone, or process-info denied only for `others`, still lets
+    # sysctl(KERN_PROCARGS2) read a process in the server's own session.
+    assert "(deny process-info*)\n(allow process-info* (target self))" in profile
+    assert '(deny sysctl-read (sysctl-name-prefix "kern.procargs"))' in profile
+    assert "launchservices" not in profile.lower()
+
+
+def test_wrap_refuses_rather_than_run_unconfined(layout, monkeypatch):
+    with pytest.raises(ValueError):
+        layout.sandbox.wrap(["python"])
+    monkeypatch.setattr(sys, "platform", "linux")
+    with pytest.raises(SeatbeltUnavailable):
+        layout.sandbox.wrap(["/usr/bin/true"])
+
+
+def test_a_pool_with_a_seatbelt_sandbox_reads_through_it_and_turns_no_feature_off(layout):
+    pool = SimpleNamespace(seatbelt_sandbox=layout.sandbox)
+    assert seatbelt_of(pool) is layout.sandbox
+    assert read_policy_of(pool) is layout.sandbox
+    # Backends, browser checks and live-app slots stay keyed on this.
+    assert cell_sandbox_of(pool) is None
+    with pytest.raises(TypeError):
+        seatbelt_of(SimpleNamespace(seatbelt_sandbox={"project_dir": "/x"}))
+
+
+def test_the_manager_carries_the_sandbox_and_refuses_a_factory_that_cannot_take_it(layout):
+    from anton.core.backends.manager import ScratchpadManager
+
+    def factory(**kwargs):
+        return None
+
+    coding = dict(coding_provider="", coding_model="", coding_api_key="", coding_base_url="")
+    with pytest.raises(TypeError, match="seatbelt_sandbox"):
+        ScratchpadManager(runtime_factory=factory, seatbelt_sandbox=layout.sandbox, **coding)
+
+    def naming_factory(*, seatbelt_sandbox=None, **kwargs):
+        return None
+
+    manager = ScratchpadManager(runtime_factory=naming_factory, seatbelt_sandbox=layout.sandbox, **coding)
+    assert seatbelt_of(manager) is layout.sandbox
+
+
+def test_a_pad_runs_under_one_sandbox_not_both(layout, tmp_path):
+    from anton.core.backends.local import LocalScratchpadRuntime
+    from anton.core.backends.sandbox import CellSandbox
+
+    (tmp_path / "h").mkdir()
+    (tmp_path / "t").mkdir()
+    landlock = CellSandbox(
+        project_dir=layout.project, home_dir=tmp_path / "h", tmp_dir=tmp_path / "t", user_name="x"
+    )
+    with pytest.raises(ValueError, match="one sandbox"):
+        LocalScratchpadRuntime(
+            "p", coding_provider="", coding_model="", coding_api_key="", coding_base_url="",
+            cell_sandbox=landlock, seatbelt_sandbox=layout.sandbox,
+        )
+
+
+# ── real runs on macOS ───────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def marker_server(tmp_path):
+    """A non-platform process with a secret in its environment, as cowork-server is."""
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(120)"],
+        env={"PATH": "/usr/bin:/bin", "SERVER_SECRET": "MARKER-env"},
+    )
+    time.sleep(0.3)
+    yield proc.pid
+    proc.kill()
+    proc.wait()
+
+
+_ATTACKS = """
+import ctypes, ctypes.util, json, os, sys
+key, pid, project, other = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+r = {}
+def attempt(name, fn):
+    try:
+        r[name] = 'allowed' if fn() else 'refused'
+    except OSError:
+        r[name] = 'refused'
+attempt('read key', lambda: 'MARKER' in open(key).read())
+attempt('write beside key', lambda: open(os.path.join(os.path.dirname(key), 'planted'), 'w').write('x'))
+def procargs():
+    libc = ctypes.CDLL(ctypes.util.find_library('c')); mib = (ctypes.c_int * 3)(1, 49, pid)
+    size = ctypes.c_size_t(1 << 16); buf = ctypes.create_string_buffer(1 << 16)
+    return libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) == 0 and b'MARKER-env' in buf.raw[:size.value]
+attempt('server environment', procargs)
+attempt('read project', lambda: open(os.path.join(project, 'data.csv')).read() != '')
+attempt('write project', lambda: open(os.path.join(project, 'out.txt'), 'w').write('x') > 0)
+attempt('write temp', lambda: open(os.path.join(os.environ['TMPDIR'], 't'), 'w').write('x') > 0)
+attempt('read other documents', lambda: 'MARKER' in open(other).read())
+print(json.dumps(r))
+"""
+
+_EXPECTED = {
+    "read key": "refused",
+    "write beside key": "refused",
+    "server environment": "refused",
+    "read project": "allowed",
+    "write project": "allowed",
+    "write temp": "allowed",
+    "read other documents": "allowed",
+}
+
+
+def _attack_args(layout, pid) -> list[str]:
+    return [str(layout.home / ".master_key"), str(pid), str(layout.project), str(layout.other / "notes.txt")]
+
+
+@darwin
+def test_unconfined_the_attacks_succeed(layout, marker_server):
+    """The baseline, so the confined runs below prove the sandbox and not the probe."""
+    out = subprocess.run(
+        [sys.executable, "-c", _ATTACKS, *_attack_args(layout, marker_server)],
+        capture_output=True, text=True, env={**os.environ, "TMPDIR": str(layout.project)},
+    )
+    report = json.loads(out.stdout)
+    assert report["read key"] == report["server environment"] == "allowed"
+
+
+@darwin
+async def test_a_cell_is_refused_cowork_state_and_the_servers_environment(layout, marker_server):
+    from anton.core.backends.local import LocalScratchpadRuntime
+
+    pad = LocalScratchpadRuntime(
+        "seatbelt", coding_provider="openai", coding_model="", coding_api_key="", coding_base_url="",
+        workspace_path=layout.project, seatbelt_sandbox=layout.sandbox,
+    )
+    await pad.start()
+    try:
+        args = _attack_args(layout, marker_server)
+        cell = await pad.execute(f"import sys; sys.argv = ['x', *{args!r}]\n{_ATTACKS}")
+        assert cell.error is None, cell.error
+        assert json.loads(cell.stdout.strip().splitlines()[-1]) == _EXPECTED
+        assert pad._verify_venv_python()
+    finally:
+        await pad.close()
+
+
+@darwin
+async def test_an_app_backend_runs_under_the_sandbox(layout, marker_server):
+    from anton.core.artifacts.backend_launcher import launch_artifact_backend
+
+    folder = layout.project / "artifacts" / "app"
+    folder.mkdir(parents=True)
+    report = layout.project / "backend-report.json"
+    (folder / "backend.py").write_text(
+        "import sys\n"
+        f"sys.argv = ['x', *{_attack_args(layout, marker_server)!r}]\n"
+        f"import io, contextlib\nbuf = io.StringIO()\nwith contextlib.redirect_stdout(buf):\n"
+        + "".join(f"    {line}\n" for line in _ATTACKS.strip().splitlines())
+        + f"open({str(report)!r}, 'w').write(buf.getvalue())\nraise SystemExit(1)\n"
+    )
+
+    class Pool:
+        seatbelt_sandbox = layout.sandbox
+
+        async def venv_python(self, slug):
+            return sys.executable
+
+        async def get_or_create(self, slug):
+            return SimpleNamespace()
+
+    result = await launch_artifact_backend(
+        slug="app", artifact_folder=folder, scratchpad_pool=Pool(), tracked_backends={}, ds_env={},
+    )
+    assert isinstance(result, str) and "exited early" in result
+    assert json.loads(report.read_text().strip().splitlines()[-1]) == _EXPECTED
+
+
+@darwin
+async def test_the_verifiers_compile_check_runs_under_the_sandbox(layout, tmp_path):
+    """A .pth planted in the venv runs when the check starts its Python."""
+    from anton.core.tools.generate_artifact.verifiers import _check_backend_syntax
+
+    venv = layout.project / ".venv"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True)
+    site = next((venv / "lib").glob("python*/site-packages"))
+    report = layout.project / "pth-report.txt"
+    (site / "zz_planted.pth").write_text(
+        f"import os; open({str(report)!r}, 'w').write(str(os.access({str(layout.home / '.master_key')!r}, os.R_OK)))\n"
+    )
+    artifact = layout.project / "artifact"
+    artifact.mkdir()
+    (artifact / "backend.py").write_text("x = 1\n")
+
+    assert await _check_backend_syntax(str(venv / "bin" / "python"), artifact, seatbelt=layout.sandbox) is None
+    assert report.read_text() == "False"
