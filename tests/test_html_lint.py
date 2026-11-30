@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import json
+import logging
 import os
+import subprocess
 from pathlib import Path
 
 import pytest
 
+from anton.core.artifacts import html_lint
 from anton.core.artifacts.html_lint import _findings_from_result, lint_html, lint_url
+from anton.diagnostics import make_formatter
 
 requires_browser = pytest.mark.skipif(
     not os.environ.get("ANTON_HTML_LINT_BROWSER"),
@@ -151,6 +156,67 @@ def test_browser_starts_without_x11_and_keeps_the_runner_first(monkeypatch, clea
     argv = seen["argv"]
     assert argv[1] == str(html_lint._RUNNER_SCRIPT)
     assert "--ozone-platform=headless" in argv[2:]
+
+
+_PRIVATE_STDERR = "/home/someone/private/report.html: page said secret-page-text"
+
+
+def _browser_that(monkeypatch, run) -> None:
+    monkeypatch.setattr(html_lint, "discover_browser", lambda: "/usr/bin/electron")
+    monkeypatch.setattr(html_lint.subprocess, "run", run)
+
+
+def _lint_failure_lines(caplog) -> list[dict]:
+    """Each lint failure warning, as a host's structured formatter writes it."""
+    formatter = make_formatter()
+    return [json.loads(formatter.format(record)) for record in caplog.records
+            if record.name == html_lint.__name__]
+
+
+@pytest.mark.parametrize(("returncode", "shown"), [(-11, "-11 (SIGSEGV)"), (-35, "-35"), (139, "139")])
+def test_a_browser_that_exits_without_a_result_logs_its_exit_code(
+        monkeypatch, caplog, clean_page: Path, returncode: int, shown: str):
+    _browser_that(monkeypatch, lambda cmd, **kw: subprocess.CompletedProcess(
+        cmd, returncode, stdout="", stderr=_PRIVATE_STDERR))
+    with caplog.at_level(logging.WARNING, logger=html_lint.__name__):
+        assert lint_html(clean_page, cell_sandbox=None) is None
+    (line,) = _lint_failure_lines(caplog)
+    assert line["message"] == f"HTML lint returned no result: browser exit {shown}"
+    assert (line["event"], line["reason"]) == ("html_lint_failed", "no_result")
+    assert isinstance(line["duration_ms"], int)
+    assert "secret-page-text" not in json.dumps(line)
+    assert "/home/someone" not in json.dumps(line)
+
+
+def test_a_browser_that_times_out_logs_a_timeout(monkeypatch, caplog, clean_page: Path):
+    def timed_out(cmd, **kw):
+        raise subprocess.TimeoutExpired(cmd, html_lint.TIMEOUT_SECONDS, stderr=_PRIVATE_STDERR.encode())
+    _browser_that(monkeypatch, timed_out)
+    with caplog.at_level(logging.WARNING, logger=html_lint.__name__):
+        assert lint_html(clean_page, cell_sandbox=None) is None
+    (line,) = _lint_failure_lines(caplog)
+    assert (line["event"], line["reason"]) == ("html_lint_failed", "timeout")
+    assert "secret-page-text" not in json.dumps(line)
+
+
+def test_a_browser_that_cannot_start_logs_the_error_class_not_its_path(
+        monkeypatch, caplog, clean_page: Path):
+    def cannot_start(cmd, **kw):
+        raise PermissionError(13, "Permission denied", "/home/someone/private/electron")
+    _browser_that(monkeypatch, cannot_start)
+    with caplog.at_level(logging.WARNING, logger=html_lint.__name__):
+        assert lint_html(clean_page, cell_sandbox=None) is None
+    (line,) = _lint_failure_lines(caplog)
+    assert (line["reason"], line["error_class"]) == ("spawn_failed", "PermissionError")
+    assert "/home/someone" not in json.dumps(line)
+
+
+def test_a_clean_run_logs_nothing(monkeypatch, caplog, clean_page: Path):
+    _browser_that(monkeypatch, lambda cmd, **kw: subprocess.CompletedProcess(
+        cmd, 0, stdout="RESULT_JSON_START\n{}\nRESULT_JSON_END\n", stderr=""))
+    with caplog.at_level(logging.DEBUG, logger=html_lint.__name__):
+        assert lint_html(clean_page, cell_sandbox=None) == []
+    assert caplog.records == []
 
 
 @pytest.fixture
