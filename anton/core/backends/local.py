@@ -2312,9 +2312,8 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         proxies = contextlib.ExitStack()
         proxy: IndexProxy | None = None
         # The environment as the install will see it before the allowlist: a
-        # credentialed index (or proxy, or CA) the project .env sets is routed
-        # like one the server holds, not left to lose its credentials at the
-        # filter.
+        # credentialed index the project .env sets is routed like one the
+        # server holds, not left to lose its credentials at the filter.
         routing_env: Mapping[str, str] = os.environ
         if policy is None and not self._inherit_server_env:
             routing_env, _ = self._unsandboxed_parent_env()
@@ -2322,7 +2321,10 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         def route(url: str, *, username: str | None, password: str | None) -> str:
             nonlocal proxy
             if proxy is None:
-                ca, client_cert, http_proxy = index_transport(routing_env, installer="uv" if uv else "pip")
+                # The proxy sends the server's credentials upstream, so it
+                # reaches the index as the server would: a proxy or client
+                # certificate the project .env names never joins that leg.
+                ca, client_cert, http_proxy = index_transport(os.environ, installer="uv" if uv else "pip")
                 transport = Transport(ca=ca, client_cert=client_cert, proxy=http_proxy)
                 proxy = proxies.enter_context(IndexProxy(transport))
             return proxy.route(url, username=username, password=password)
@@ -2330,7 +2332,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         if policy is None and not self._inherit_server_env:
             try:
                 index_options, moved = routed_index_options(
-                    routing_env, installer="uv" if uv else "pip", route=route
+                    routing_env, installer="uv" if uv else "pip", route=route, server_env=os.environ
                 )
             except BaseException:
                 proxies.close()
