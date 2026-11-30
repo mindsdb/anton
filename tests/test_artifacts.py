@@ -449,6 +449,17 @@ def test_reconcile_excludes_the_backend_log(store: ArtifactStore):
     assert {f.path for f in opened.files} == {"backend.py"}
 
 
+def test_reconcile_excludes_the_backend_record(store: ArtifactStore):
+    """The launcher's record of the running backend is housekeeping, not content."""
+    artifact = store.create(name="App", description="x", type="fullstack-stateless-app")
+    folder = store.folder_for(artifact.slug)
+    (folder / "backend.py").write_text("print('hi')\n")
+    (folder / ".anton_backend.json").write_text('{"pid": 1}')
+    (folder / ".anton_backend.json.tmp").write_text('{"pid": 1}')
+    opened = store.open(artifact.slug)
+    assert [f.path for f in opened.files] == ["backend.py"]
+
+
 def test_reconcile_excludes_generation_inputs(store: ArtifactStore):
     """prd.md / spec.md / openapi.json are what the generator built FROM, not
     what it built. Listed among `files[]` they inflate file_count, show up in
@@ -548,7 +559,7 @@ def test_housekeeping_files_contract():
     assert HOUSEKEEPING_FILES == frozenset({
         "metadata.json", "README.md", "backend.log", ".published.json",
         ".anton_state.db", ".anton_state.db-wal", ".anton_state.db-shm",
-        ".state_manifest.published.json",
+        ".state_manifest.published.json", ".anton_backend.json", ".anton_backend.json.tmp",
     })
 
 
