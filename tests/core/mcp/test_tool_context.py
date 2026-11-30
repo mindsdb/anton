@@ -178,7 +178,8 @@ async def test_a_record_that_will_not_load_is_unavailable_and_its_peers_still_li
 
     by_name = {r["name"]: r for r in rows}
     assert by_name["bad"] == {
-        "engine": by_name["bad"]["engine"], "name": "bad", "tools": [], "est_tokens": 0, "error": "unavailable",
+        "engine": "hubspot" if broken == "load" else "custom_mcp",
+        "name": "bad", "tools": [], "est_tokens": 0, "error": "unavailable",
     }
     assert by_name["good"]["error"] is None
     # Two hubspot connections carry their names in tool names; one alone does not.
@@ -186,3 +187,87 @@ async def test_a_record_that_will_not_load_is_unavailable_and_its_peers_still_li
     assert {t["name"] for t in by_name["good"]["tools"]} == {f"{prefix}{tool}" for tool in ("add", "boom", "search")}
     assert planted not in caplog.text
     assert planted not in json.dumps(rows)
+
+
+PLANTED = "sk-live-PLANTED-456"
+
+
+def _corrupt(vault: LocalDataVault, engine: str, name: str, how: str, monkeypatch) -> None:
+    """Make one saved record unreadable the way a damaged file or vault does."""
+    if how == "bytes":
+        vault._path_for(engine, name).write_bytes(b'{"fields": {"_method": "mcp\xff"}}')
+    elif how == "list":
+        vault._path_for(engine, name).write_text('["mcp"]')
+    else:
+        read_record = LocalDataVault.read_record
+
+        def failing(self, e, n):
+            if (e, n) == (engine, name):
+                raise RuntimeError(f"decrypt failed token={PLANTED}")
+            return read_record(self, e, n)
+
+        monkeypatch.setattr(LocalDataVault, "read_record", failing)
+
+
+@pytest.mark.parametrize("how", ["bytes", "list", "raises"])
+async def test_an_unreadable_record_reads_unavailable_and_its_peers_keep_their_names(
+    tmp_path, sessions, monkeypatch, caplog, how
+):
+    vault = LocalDataVault(tmp_path)
+    for name in ("team", "personal", "bad"):
+        vault.save("hubspot", name, {"_method": "mcp", "_access_mode": "write", "access_token": "test"})
+    vault.save("slack", "alone", {"_method": "mcp", "_access_mode": "write", "access_token": "test"})
+    vault.save("slack", "broken", {"_method": "mcp", "_access_mode": "write", "access_token": "test"})
+    connections = vault.list_connections()
+    _corrupt(vault, "hubspot", "bad", how, monkeypatch)
+    _corrupt(vault, "slack", "broken", "list" if how != "raises" else "bytes", monkeypatch)
+
+    rows = await describe_mcp_tool_context_async(vault, connections)
+
+    by_key = {(r["engine"], r["name"]): r for r in rows}
+    for key in (("hubspot", "bad"), ("slack", "broken")):
+        assert by_key[key] == {"engine": key[0], "name": key[1], "tools": [], "est_tokens": 0, "error": "unavailable"}
+    # Two readable hubspot connections keep the connection in their names; the
+    # one readable slack connection lists as it would alone.
+    for name in ("team", "personal"):
+        assert {t["name"] for t in by_key[("hubspot", name)]["tools"]} == {
+            f"hubspot__{name}__{tool}" for tool in ("add", "boom", "search")
+        }
+    assert {t["name"] for t in by_key[("slack", "alone")]["tools"]} == {f"slack__{t}" for t in ("add", "boom", "search")}
+    assert [(r["engine"], r["name"]) for r in rows] == [(c["engine"], c["name"]) for c in connections]
+    assert PLANTED not in caplog.text
+    assert PLANTED not in json.dumps(rows)
+    opened, closed = sessions
+    assert len(opened) == len(closed) == 3
+
+
+@pytest.mark.parametrize("where", ["read_record", "load"])
+async def test_a_cancel_raised_for_one_connection_still_cancels_the_call(tmp_path, sessions, monkeypatch, where):
+    vault = LocalDataVault(tmp_path)
+    for name in ("team", "bad"):
+        vault.save("hubspot", name, {"_method": "mcp", "_access_mode": "write", "access_token": "test"})
+    real = getattr(LocalDataVault, where)
+
+    def cancelling(self, engine, name):
+        if name == "bad":
+            raise asyncio.CancelledError
+        return real(self, engine, name)
+
+    monkeypatch.setattr(LocalDataVault, where, cancelling)
+
+    with pytest.raises(asyncio.CancelledError):
+        await describe_mcp_tool_context_async(vault, vault.list_connections())
+    opened, closed = sessions
+    assert set(opened) == set(closed)
+
+
+async def test_a_connection_listed_twice_keeps_its_tools_on_its_first_row(tmp_path, sessions):
+    vault = LocalDataVault(tmp_path)
+    vault.save("hubspot", "team", {"_method": "mcp", "_access_mode": "write", "access_token": "test"})
+    connection = vault.list_connections()[0]
+
+    rows = await describe_mcp_tool_context_async(vault, [connection, dict(connection)])
+
+    assert [r["name"] for r in rows] == ["team", "team"]
+    assert {t["name"] for t in rows[0]["tools"]} == {f"hubspot__team__{t}" for t in ("add", "boom", "search")}
+    assert rows[1]["tools"] == [] and rows[1]["est_tokens"] == 0
