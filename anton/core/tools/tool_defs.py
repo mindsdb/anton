@@ -68,6 +68,12 @@ SCRATCHPAD_TOOL = ToolDef(
         "and restores everything else automatically on your next call — you do not "
         "need to reset for that; reset is only for when you want to deliberately "
         "clear all state yourself. "
+        "Processes a cell starts, including with `&` or nohup, are stopped when the "
+        "scratchpad stops: on reset, when a cell times out or is cancelled, and, "
+        "depending on the host, at the end of your turn. "
+        "Packages installed here go into the scratchpad's own environment, so programs "
+        "run outside the scratchpad do not see them; install what those need into that "
+        "program's own virtual environment (`<its python> -m pip install ...`). "
         "You MUST provide estimated_execution_time_seconds for every exec call — it "
         "sizes the total budget (roughly 2x the estimate; without one the default "
         "budget is small). Call progress(message) to narrate long phases — it is "
@@ -445,7 +451,7 @@ LIST_ARTIFACTS_TOOL = ToolDef(
 
 
 # Cowork only (ENG-4684): the pages it reads exist only where the chat shows
-# inline artifacts, so the session registers it with `renders_chart_blocks`.
+# inline artifacts, so the session registers it only with `inline_visuals` on.
 INSPECT_ARTIFACT_TOOL = ToolDef(
     name="inspect_artifact",
     description=(
@@ -866,7 +872,7 @@ def without_display(tool: ToolDef) -> ToolDef:
     """`tool` with `display` (inline artifacts and widgets) left out (ENG-4684).
 
     For a chat that does not draw pages inside a reply (the CLI, or a host
-    that reported no surface), where `renders_chart_blocks` is False. Applies
+    that did not declare `inline_visuals`), where `renders_chart_blocks` is False. Applies
     to any variant of create_artifact, update_artifact and list_artifacts.
     """
     if tool.name == "create_artifact":

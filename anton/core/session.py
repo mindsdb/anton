@@ -36,6 +36,13 @@ from anton.core.idle_scratchpad import (
     round_is_idle,
     without_scratchpad,
 )
+from anton.core.repeated_calls import (
+    REPEATS_BEFORE_NOTICE,
+    REPEATS_BEFORE_WITHHOLD,
+    RepeatedCalls,
+    repeat_notice,
+    without_tools,
+)
 from anton.core.llm import jev as _jev
 from anton.core.llm.effort import (
     TRUNCATION_RETRY_NOTE,
@@ -1110,27 +1117,34 @@ _VERIFIER_NO_PREAMBLE = (
 # into a redundant continuation that re-streamed the whole answer (ENG-1134).
 # The hallucinated-success safeguard is preserved: implying success while the
 # data the answer relies on errored/came back empty is still INCOMPLETE.
+# "Failed" is defined before the STUCK sentence: read after it, correct "not in
+# the data" answers matched STUCK by their number of searches.
 _VERIFIER_JUDGMENT_RUBRIC = (
     "Which status applies? Judge the FINAL outcome, not every intermediate step. "
+    "First decide which attempts FAILED. An attempt failed only when its source "
+    "refused, errored, timed out, or denied access, or the tool it needed is "
+    "absent. A source that answered (document text, rows, a list of tables or "
+    "fields) but does not hold the value has not failed, and neither has a "
+    "guessed table, field, or endpoint name rejected as unknown or not found "
+    "(including a 400 or 404 saying it does not exist): that is a search that "
+    "found nothing, however many places were searched. A reply that says the "
+    "value is not recorded, without substituting a related figure, is COMPLETE, "
+    "or WAITING if it asks the user for a source that might hold it. "
     "An errored or empty tool result only makes the task INCOMPLETE or STUCK when "
     "the assistant's final answer depends on data that never arrived and was not "
     "recovered another way. A tool that failed but the assistant worked around — "
     "getting what it needed elsewhere, or the failed step being inessential — and "
     "then answered from is COMPLETE. An assistant whose two or more distinct "
-    "approaches all failed, or that found the needed tool absent, and said plainly "
-    "what it could not obtain — leaving those values marked unavailable rather "
-    "than guessing — is STUCK, not INCOMPLETE, even if the rest was delivered and "
-    "whatever it says it will try next; one failed attempt with an obvious "
-    "alternative untried is INCOMPLETE — unless the assistant asked the user for "
-    "the file, link, access, or decision it needs, which is WAITING even after one "
-    "attempt. Conversely, an assistant that implied success "
+    "attempts all failed in the sense above, or that found the needed tool absent, "
+    "and said plainly what it could not obtain — leaving those values marked "
+    "unavailable rather than guessing — is STUCK, not INCOMPLETE, even if the rest "
+    "was delivered and whatever it says it will try next; one failed attempt with "
+    "an obvious alternative untried is INCOMPLETE — unless the assistant asked the "
+    "user for the file, link, access, or decision it needs, which is WAITING even "
+    "after one attempt. Conversely, an assistant that implied success "
     "while the data its answer relies on errored or came back empty is INCOMPLETE, "
     "not COMPLETE — and supplying such values with a disclaimer that they are "
-    "indicative or unverified is still implying success, not honesty. A source "
-    "that returned its contents but does not record what was asked has not "
-    "failed, and neither has a guessed table or field name rejected as unknown: "
-    "a reply that says the value is not recorded, without substituting a "
-    "related figure, is COMPLETE, not STUCK."
+    "indicative or unverified is still implying success, not honesty."
 )
 
 # Opens the block that shows the model text the user added mid-turn (ENG-4194).
@@ -1985,6 +1999,14 @@ class ChatSessionConfig:
     # `live_tool_peek`; without it the relay drops the message and the tool
     # hands the content to the agent instead.
     tool_messages: bool = False
+    # Whether this host's chat draws in-reply visuals (ENG-4684): ```chartjs /
+    # ```mermaid blocks, inline artifacts and widgets, with their page state.
+    # Declared by the host like `tool_messages`, never inferred from `surface`:
+    # cowork-server sets it for the Cowork app. Off, none of it is in the loop
+    # (no IN-REPLY VISUALS prompt, no `display` on the artifact tools, no
+    # inspect_artifact, no inline section in the dashboard skill), so
+    # standalone anton and benchmark runs see the agent as it was before.
+    inline_visuals: bool = False
     # WHO the user is, for analytics attribution only (ENG-2121): the Keycloak
     # ``sub`` and the active organisation id, both UUIDs. ``turn_completed``
     # is keyed on ``user_id`` when it is set, which is the same distinct_id the
@@ -2127,6 +2149,7 @@ class ChatSession:
         # count spans verifier continuations and provider-error retries alike.
         # Reset per turn in turn_stream.
         self._turn_tool_rounds = 0
+        self._repeated_calls = RepeatedCalls()
         # Verifier-forced continuations this turn has run, against
         # `max_continuations`. Per turn for the same reason: a retry must
         # not hand out a fresh set. Reset per turn in turn_stream.
@@ -2315,6 +2338,7 @@ class ChatSession:
         )
         self.live_tool_peek = config.live_tool_peek
         self.tool_messages = config.tool_messages
+        self.inline_visuals = config.inline_visuals is True
         self._user_id = _validated_account_id(config.user_id)
         self._organization_id = _validated_account_id(config.organization_id)
         # Per-turn token cost books (ENG-1288). Created and armed at each
@@ -3426,8 +3450,8 @@ class ChatSession:
             workspace_context=workspace_ctx,
             # ENG-4149. Fixed for the session, so it sits with the stable lines.
             ui_locale_context=ui_locale_line(getattr(self, "_ui_locale", None)),
-            # ENG-4684. Fixed for the session like the surface it comes from.
-            chart_blocks=renders_chart_blocks(getattr(self, "_surface", None)),
+            # ENG-4684. Declared by the host and fixed for the session.
+            chart_blocks=renders_chart_blocks(self),
         )
 
         return prompt
@@ -3723,8 +3747,9 @@ class ChatSession:
             update = UPDATE_ARTIFACT_METADATA_TOOL if fullstack else STATIC_UPDATE_ARTIFACT_METADATA_TOOL
             listing = LIST_ARTIFACTS_TOOL
             # Inline pages and widgets exist only where the chat renders them
-            # (Cowork); elsewhere no tool offers `display` (ENG-4684).
-            inline_pages = renders_chart_blocks(getattr(self, "_surface", None))
+            # (the host declared `inline_visuals`); elsewhere no tool offers
+            # `display` (ENG-4684).
+            inline_pages = renders_chart_blocks(self)
             if not inline_pages:
                 create, update, listing = (without_display(t) for t in (create, update, listing))
             self.tool_registry.register_tool(create)
@@ -6588,6 +6613,7 @@ class ChatSession:
         self._spend_ceiling_continued_tokens = 0
         self._round_cap_continued_rounds = 0
         self._turn_tool_rounds = 0
+        self._repeated_calls = RepeatedCalls()
         self._compacted_this_turn = False
         self._compaction_failures_this_turn = 0
         self._last_compaction_round = None
@@ -7774,6 +7800,7 @@ class ChatSession:
                 import time as _time
 
                 tool_results: list[dict] = []
+                repeated_tools: set[str] = set()
                 for tc in llm_response.tool_calls:
                     # Nothing runs after a question nobody answered, whatever the
                     # model sent with it. Refuse before inspecting its arguments.
@@ -8316,10 +8343,24 @@ class ChatSession:
                             tool=tc.name,
                         )
                     self._record_root_cause(tool_ok, tool_reason, result_text)
+                    # A cell the user declined never ran, so asking again is not a loop.
+                    repeats = (
+                        0 if tool_reason in CELL_NOT_RUN_REASONS
+                        else self._repeated_calls.record(tc.name, tc.input, result_text)
+                    )
                     result_text = self._apply_error_tracking(
                         result_text, tc.name, error_streak, resilience_nudged,
                         ok=tool_ok,
                     )
+                    if repeats >= REPEATS_BEFORE_NOTICE:
+                        withhold = repeats >= REPEATS_BEFORE_WITHHOLD
+                        result_text += repeat_notice(tc.name, repeats, withhold)
+                        if withhold:
+                            repeated_tools.add(tc.name)
+                            logger.info(
+                                "identical-call loop: '%s' %d times, withholding it for the next round",
+                                tc.name, repeats,
+                            )
                     # ACC: tool_result emit. Prefer the handler's own verdict
                     # (ENG-1276); heuristic text-detection only for handlers
                     # that haven't declared one — the conventional
@@ -8403,6 +8444,8 @@ class ChatSession:
                 tools = self._build_tools()
                 if withhold_scratchpad:
                     tools = without_scratchpad(tools)
+                if repeated_tools:
+                    tools = without_tools(tools, repeated_tools)
 
                 # Signal that tools are done and LLM is now reasoning
                 _reasoning_t0 = _time.monotonic()
@@ -8508,6 +8551,8 @@ class ChatSession:
                     message="Continuing past the time limit...",
                 )
                 response = None
+                # Rebuilt so a tool withheld for the last round is back.
+                tools = self._build_tools()
                 async for event in self.plan_stream_with_recovery(
                     system=system, tools=tools
                 ):
@@ -8559,6 +8604,8 @@ class ChatSession:
                         message="Taking your added message into account...",
                     )
                     response = None
+                    # Rebuilt so a tool withheld for the last round is back.
+                    tools = self._build_tools()
                     async for event in self.plan_stream_with_recovery(
                         system=system, tools=tools
                     ):
