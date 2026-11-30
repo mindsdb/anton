@@ -3175,7 +3175,7 @@ async def handle_read_image(
             if not reader.allows_read(real):
                 raise PermissionError(errno.EACCES, "outside the files this conversation may read")
             try:
-                raw = read_bytes_nofollow(real.parent, real, limit=_READ_IMAGE_MAX_FILE_BYTES)
+                raw = read_bytes_nofollow(real.anchor, real, limit=_READ_IMAGE_MAX_FILE_BYTES)
                 too_big = False
             except OSError as exc:
                 if exc.errno != errno.EFBIG:

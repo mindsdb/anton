@@ -338,12 +338,14 @@ def _load_prd(state) -> None:
     modes ran is recorded, so a wrong-looking artifact can be traced back to
     the requirements it was actually built from.
     """
-    path = state.artifact_path / PRD_FILENAME
+    from anton.core.artifacts.backend_launcher import read_artifact_text
+
     try:
-        if not path.is_file():
+        text = read_artifact_text(state.artifact_path, PRD_FILENAME, getattr(state.session, "_scratchpads", None))
+        if text is None:
             state.record("read_prd", "skipped", f"no {PRD_FILENAME} in the artifact folder")
             return
-        body = path.read_text(encoding="utf-8").strip()
+        body = text.strip()
     except OSError as exc:
         state.record("read_prd", "error", f"{PRD_FILENAME} could not be read: {exc}")
         return
@@ -365,12 +367,14 @@ def _load_api_spec(state) -> None:
     recorded and the run goes on with what it has — the file's absence at
     this entry is itself the thing worth seeing in the trace.
     """
-    path = state.artifact_path / API_SPEC_FILENAME
+    from anton.core.artifacts.backend_launcher import read_artifact_text
+
     try:
-        if not path.is_file():
+        text = read_artifact_text(state.artifact_path, API_SPEC_FILENAME, getattr(state.session, "_scratchpads", None))
+        if text is None:
             state.record("read_api_spec", "skipped", f"no {API_SPEC_FILENAME} in the artifact folder")
             return
-        body = path.read_text(encoding="utf-8").strip()
+        body = text.strip()
     except OSError as exc:
         state.record("read_api_spec", "error", f"{API_SPEC_FILENAME} could not be read: {exc}")
         return

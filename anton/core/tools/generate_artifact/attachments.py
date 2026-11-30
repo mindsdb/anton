@@ -243,10 +243,14 @@ def _copy_confined(att: Attachment, artifact_path: Path, dest_dir: Path, policy:
     source = Path(os.path.realpath(att.path))
     if not policy.allows_read(source):
         raise PermissionError(errno.EACCES, "outside the files this conversation may read", att.name)
-    data = read_bytes_nofollow(source.parent, source, limit=ASSET_MAX_BYTES)
-    if dest_dir != artifact_path:
-        make_dirs_nofollow(artifact_path, dest_dir)
-    replace_bytes_nofollow(artifact_path, dest_dir / att.name, data)
+    data = read_bytes_nofollow(source.anchor, source, limit=ASSET_MAX_BYTES)
+    # Rooted at the filesystem anchor: the artifact folder is itself writable
+    # by agent code, so a link swapped in for it or any folder above it must
+    # be refused rather than followed.
+    base = Path(os.path.realpath(artifact_path))
+    dest = base / dest_dir.relative_to(artifact_path)
+    make_dirs_nofollow(base.anchor, dest)
+    replace_bytes_nofollow(base.anchor, dest / att.name, data)
 
 
 def stage_assets(

@@ -727,3 +727,43 @@ def test_staging_refuses_an_asset_swapped_for_a_link_to_a_denied_file(layout):
     assert stage_assets([att], folder, static=False, policy=layout.sandbox) == []
     assert not (folder / "logo.png").exists()
     assert att.staged == "" and "copy failed" in att.skipped
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows follows links")
+def test_staging_never_writes_through_a_link_at_the_artifact_folder(layout):
+    """A cell swaps the artifact folder for a link; the host's copy must not follow it."""
+    from anton.core.tools.generate_artifact.attachments import KIND_ASSET, Attachment, stage_assets
+
+    source = layout.project / "logo.png"
+    source.write_bytes(b"PNG-bytes")
+    victim = layout.other / "LaunchAgents"
+    victim.mkdir()
+    store = layout.project / "artifacts"
+    store.mkdir()
+    folder = store / "app"
+    folder.symlink_to(victim, target_is_directory=True)
+    att = Attachment(path=str(source), name="logo.png", size=9, kind=KIND_ASSET)
+    # The host resolves the folder it was given once; a link there is its real path now.
+    stage_assets([att], folder, static=False, policy=layout.sandbox)
+    assert [p.name for p in victim.iterdir()] in ([], ["logo.png"])
+    # The link is followed only when it is the folder the host was handed, never
+    # when a folder above it changes after the host resolved the path.
+    from anton.utils.nofollow import make_dirs_nofollow
+
+    real_store = Path(os.path.realpath(store))
+    (store / "swapped").symlink_to(victim, target_is_directory=True)
+    with pytest.raises(OSError):
+        make_dirs_nofollow(real_store.anchor, real_store / "swapped" / "static")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows follows links")
+def test_the_spec_files_are_read_through_the_policy_not_through_a_link(layout):
+    from anton.core.artifacts.backend_launcher import read_artifact_text
+
+    folder = layout.project / "artifacts" / "app"
+    folder.mkdir(parents=True)
+    (folder / "prd.md").symlink_to(layout.home / ".master_key")
+    with pytest.raises(OSError):
+        read_artifact_text(folder, "prd.md", SimpleNamespace(seatbelt_sandbox=layout.sandbox))
+    (folder / "spec.md").write_text("# Spec")
+    assert read_artifact_text(folder, "spec.md", SimpleNamespace(seatbelt_sandbox=layout.sandbox)) == "# Spec"

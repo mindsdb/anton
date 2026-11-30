@@ -11,6 +11,7 @@ import dataclasses
 import inspect
 import json
 import logging
+import os
 import re
 import urllib.error
 import urllib.request
@@ -483,7 +484,7 @@ async def _write_tech_spec(state: GenState) -> str | None:
     if not body:
         state.error = "make_tech_spec: model returned an empty specification."
         return state.error
-    write_text_nofollow(state.artifact_path, state.artifact_path / TECH_SPEC_FILENAME, body)
+    _write_artifact_file(state, TECH_SPEC_FILENAME, body)
     if messages is not None:
         # Into the shared history, as the PRD step's reply is: the API-spec
         # step continues this history and copies its paths from the spec.
@@ -492,6 +493,17 @@ async def _write_tech_spec(state: GenState) -> str | None:
         state.internal_files.append(TECH_SPEC_FILENAME)
     state.record("make_tech_spec", "done", "wrote spec.md")
     return None
+
+
+def _write_artifact_file(state: GenState, name: str, text: str) -> None:
+    """Write ``name`` into the artifact folder without following a link.
+
+    Agent code can write the project, so it can swap the artifact folder, or a
+    folder above it, for a link. The write is rooted at the filesystem anchor
+    of the folder's real path, so a link at any level is refused.
+    """
+    base = Path(os.path.realpath(state.artifact_path))
+    write_text_nofollow(base.anchor, base / name, text)
 
 
 def _spec_context(state: GenState) -> str:
@@ -517,9 +529,16 @@ def _spec_context(state: GenState) -> str:
     attached = attachments.render_for_generation(state.attachments)
     if attached:
         parts.append(attached)
-    spec_path = state.artifact_path / TECH_SPEC_FILENAME
-    if spec_path.is_file():
-        parts.append("## Technical specification\n" + spec_path.read_text(encoding="utf-8"))
+    from anton.core.artifacts.backend_launcher import read_artifact_text
+
+    try:
+        spec = read_artifact_text(
+            state.artifact_path, TECH_SPEC_FILENAME, getattr(state.session, "_scratchpads", None)
+        )
+    except OSError:
+        spec = None
+    if spec is not None:
+        parts.append("## Technical specification\n" + spec)
     # After spec.md: the agent's markdown may carry a `## Backend` of its own,
     # and `engine._declared_api_paths` reads the first one in this context.
     known = prompts.known_data_section(state)
@@ -553,7 +572,7 @@ async def _make_api_spec(state: GenState) -> str | None:
         state.error = f"make_api_spec: {spec_or_err}"
         return state.error
     state.api_spec = spec_or_err
-    write_text_nofollow(state.artifact_path, state.artifact_path / API_SPEC_FILENAME, spec_or_err)
+    _write_artifact_file(state, API_SPEC_FILENAME, spec_or_err)
     if API_SPEC_FILENAME not in state.internal_files:
         state.internal_files.append(API_SPEC_FILENAME)
     state.record("make_api_spec", "done", "wrote openapi.json")

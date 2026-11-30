@@ -227,7 +227,9 @@ def read_artifact_text(folder: Path, name: str, pool: object, *, errors: str = "
     if not policy.allows_read(real):
         raise OSError(f"{name} is not readable under the sandbox")
     try:
-        data = read_bytes_nofollow(root, real, limit=_ARTIFACT_FILE_LIMIT)
+        # Rooted at the filesystem anchor, so a link swapped in for any folder
+        # above the file is refused too, not just one at the file.
+        data = read_bytes_nofollow(root.anchor, real, limit=_ARTIFACT_FILE_LIMIT)
     except ValueError as exc:
         raise OSError(str(exc)) from exc
     return data.decode("utf-8", errors=errors)

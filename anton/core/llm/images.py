@@ -258,7 +258,8 @@ def load_reference_image(path: Path, *, nofollow: bool = False) -> ReferenceImag
         if nofollow:
             from anton.utils.nofollow import read_bytes_nofollow
 
-            data = read_bytes_nofollow(path.parent, path, limit=MAX_REFERENCE_BYTES)
+            real = Path(os.path.realpath(path))
+            data = read_bytes_nofollow(real.anchor, real, limit=MAX_REFERENCE_BYTES)
         else:
             data = path.read_bytes()
     except OSError as exc:
