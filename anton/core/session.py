@@ -3349,8 +3349,16 @@ class ChatSession:
         # it never busts the prefix cache. The live "now" is NOT in the system
         # prompt: it rides on each user message's bracketed timestamp (see
         # turn_stream), keeping the whole prefix cacheable across turns.
-        _started = self._started_at or _dt.datetime.now()
-        _conversation_started = _started.strftime("%A, %B %d, %Y")
+        # Rendered in UTC and labelled, like the message stamps: a bare date
+        # reads as the user's own, and in the evening in the Americas the UTC
+        # date is already tomorrow. A naive value is UTC (SQLite's
+        # CURRENT_TIMESTAMP on desktop).
+        _started = self._started_at or _dt.datetime.now(_dt.timezone.utc)
+        if _started.tzinfo is None:
+            _started = _started.replace(tzinfo=_dt.timezone.utc)
+        _conversation_started = (
+            _started.astimezone(_dt.timezone.utc).strftime("%A, %B %d, %Y") + " (UTC)"
+        )
 
         # Inject memory context (replaces old self_awareness). Pinned for the
         # conversation, which also keeps a retry from repeating the rule filter calls.

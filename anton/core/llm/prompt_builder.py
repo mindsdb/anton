@@ -24,7 +24,7 @@ from .prompts import (
     STATIC_ARTIFACTS_PROMPT,
     VISUALIZATIONS_MARKDOWN_OUTPUT_FORMAT_PROMPT,
     VISUALIZATIONS_HTML_OUTPUT_FORMAT_PROMPT,
-    MARKDOWN_OUTPUT_CHAT_WORDING,
+    MARKDOWN_OUTPUT_DISPLAY,
     in_reply_visuals,
 )
 
@@ -55,26 +55,9 @@ def renders_chart_blocks(session: object) -> bool:
 DIRECT_REPORTS_SKILL_NOTE = re.compile(
     r"\s*NOT needed to change the content of a report.*?DIRECT REPORTS\)\.", re.DOTALL
 )
-# Its pointer to inline charts and widgets (ENG-4684), matched the same way and
-# left out where the chat draws no inline pages.
-INLINE_SKILL_NOTE = re.compile(
-    r"\s*Also recall it to write an inline chart.*?state and submit API\.", re.DOTALL
-)
-
-
-# The same skill's inline/widget text in its body (ENG-4684): the parenthetical
-# in its first step, and its INLINE AND WIDGET section, which runs to the end.
-INLINE_SKILL_BODY = (
-    re.compile(r" \(with `display=\"inline\"`.*?see INLINE AND WIDGET at the end\)", re.DOTALL),
-    re.compile(r"\n+INLINE AND WIDGET \(display=.*\Z", re.DOTALL),
-)
-
-
-def without_inline_skill_text(text: str) -> str:
-    """`text` (the build-html-dashboard skill) without its inline/widget parts."""
-    for pattern in (INLINE_SKILL_NOTE, *INLINE_SKILL_BODY):
-        text = pattern.sub("", text)
-    return text
+# The built-in skill for inline charts and widgets (ENG-4684). Listed and
+# recallable only where the host declared `inline_visuals`.
+INLINE_PAGES_SKILL = "inline-pages"
 
 
 @dataclass(frozen=True)
@@ -146,7 +129,8 @@ class ChatSystemPromptBuilder:
         catalog of internet endpoints the session must not use.
         ``reading_files_offered`` False leaves out `reading-files`, whose code
         imports libraries this interpreter does not have.
-        ``chart_blocks`` False drops the dashboard skill's inline/widget note.
+        ``chart_blocks`` False leaves out `inline-pages` (inline charts and
+        widgets), which only a host with `inline_visuals` draws.
         """
         if skill_store is None:
             return ""
@@ -178,13 +162,13 @@ class ChatSystemPromptBuilder:
             when = s.get("description", "").strip()
             if not direct_reports:
                 when = DIRECT_REPORTS_SKILL_NOTE.sub("", when).strip()
-            if not chart_blocks:
-                when = INLINE_SKILL_NOTE.sub("", when).strip()
             if not label or (not fullstack_offered and label == "build-fullstack-backend"):
                 continue
             if not internet_research and label == "public-data-sources":
                 continue
             if not reading_files_offered and label == "reading-files":
+                continue
+            if not chart_blocks and label == INLINE_PAGES_SKILL:
                 continue
             if when:
                 lines.append(f"- `{label}` — {when}")
@@ -215,10 +199,7 @@ class ChatSystemPromptBuilder:
         else:
             template = (VISUALIZATIONS_MARKDOWN_OUTPUT_FORMAT_PROMPT if direct_reports
                         else NO_DIRECT_REPORTS_VISUALIZATIONS_MARKDOWN_OUTPUT_FORMAT_PROMPT)
-        output_format = template.format(output_dir=output_dir)
-        if chart_blocks:
-            for terminal, chat in MARKDOWN_OUTPUT_CHAT_WORDING:
-                output_format = output_format.replace(terminal, chat)
+        output_format = template.format(output_dir=output_dir, **MARKDOWN_OUTPUT_DISPLAY[bool(chart_blocks)])
         return BASE_VISUALIZATIONS_PROMPT.format(output_format=output_format) + in_reply
 
     def build(
@@ -337,9 +318,14 @@ class ChatSystemPromptBuilder:
         # system prompt — each message carries its send time as a bracketed
         # prefix, so the model reads "now" from the latest message. Keeping the
         # clock out of the prefix lets it stay byte-identical across turns.
+        # The stamp carries no zone label, and a model reads a bare time as
+        # the user's own: in the evening in the Americas, "today" became
+        # tomorrow. The label lives here, once, rather than on each stamp,
+        # whose bytes must match cowork-server's replayed history stamp.
         prompt += (
-            "\n\n(Messages are prefixed with the time they were sent; that "
-            "bracketed timestamp is metadata, not part of the message text.)"
+            "\n\n(Messages are prefixed with the time they were sent, in UTC, "
+            "not the user's local time; that bracketed timestamp is metadata, "
+            "not part of the message text.)"
         )
 
         # Saved skills change rarely (the built-ins plus the user's own), so

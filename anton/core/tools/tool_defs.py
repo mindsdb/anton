@@ -303,7 +303,7 @@ CREATE_ARTIFACT_TOOL = ToolDef(
         "view worth keeping or sharing (a chart with range tabs, toggles or "
         "linked views that a chart block cannot do), on data that fits in a "
         "message. You write either page yourself: call "
-        "`recall_skill(\"build-html-dashboard\")` and follow its Inline section. "
+        "`recall_skill(\"inline-pages\")` and `recall_skill(\"build-html-dashboard\")`. "
         "Omit it for anything the user opens as a page or that holds a lot of data.\n\n"
         "To MODIFY an existing artifact instead of creating a new one, call "
         "`list_artifacts` to find it; its folder is `<root>/<slug>`."

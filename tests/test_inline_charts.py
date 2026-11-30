@@ -122,7 +122,7 @@ async def test_create_artifact_persists_display(tmp_path):
         "primary": "index.html", "display": "inline",
     })
     assert outcome.ok is True
-    assert "Inline section" in outcome.content
+    assert 'recall_skill(\\"inline-pages\\")' in outcome.content
     assert _metadata(tmp_path)["display"] == "inline"
 
 
@@ -131,7 +131,7 @@ async def test_create_artifact_without_display_is_the_usual_card(tmp_path):
         "name": "Dashboard", "description": "d", "type": "html-app",
     })
     assert outcome.ok is True
-    assert "Inline section" not in outcome.content
+    assert "inline-pages" not in outcome.content
     assert _metadata(tmp_path)["display"] is None
 
 
@@ -358,25 +358,34 @@ def test_the_markdown_variant_speaks_of_the_chat_only_where_it_is_one():
 # ── skill ───────────────────────────────────────────────────────
 
 
-def test_the_dashboard_skill_has_the_inline_contract():
-    import anton
+_INLINE_SKILL_MD = Path(__file__).parents[1] / "anton/core/memory/builtin_skills/inline-pages/SKILL.md"
+_DASHBOARD_SKILL_MD = Path(__file__).parents[1] / "anton/core/memory/builtin_skills/build-html-dashboard/SKILL.md"
 
-    body = (
-        Path(anton.__file__).parent / "core/memory/builtin_skills/build-html-dashboard/SKILL.md"
-    ).read_text(encoding="utf-8")
-    inline = body.split('INLINE AND WIDGET (display="inline" or "widget")', 1)[1]
+
+def test_the_inline_skill_has_the_inline_contract():
+    inline = _skill_inline_section()
     for needle in ('data-theme="dark"', ":root[data-theme=\"dark\"]", "600 px", "100vh",
                    "NO NETWORK", "fetch", "echarts@5.5.1", "MutationObserver"):
         assert needle in inline, needle
 
 
-def test_the_dashboard_skill_documents_the_page_api():
-    import anton
+def test_the_inline_skill_sends_the_model_to_the_dashboard_contract_too():
+    text = _INLINE_SKILL_MD.read_text(encoding="utf-8")
+    assert "Recall build-html-dashboard as well" in text
+    assert "Everything in `build-html-dashboard` still holds" in text
+    assert "`build-html-dashboard` item 10" in text
 
-    body = (
-        Path(anton.__file__).parent / "core/memory/builtin_skills/build-html-dashboard/SKILL.md"
-    ).read_text(encoding="utf-8")
-    inline = body.split('INLINE AND WIDGET (display="inline" or "widget")', 1)[1]
+
+def test_the_dashboard_skill_no_longer_mentions_inline_pages():
+    """ENG-4904: inline charts and widgets live in their own skill, so the
+    dashboard skill is the same for every session and needs no trimming."""
+    text = _DASHBOARD_SKILL_MD.read_text(encoding="utf-8")
+    for gone in ("INLINE AND WIDGET", 'display="inline"', 'display="widget"', "widget", "window.anton", "setState"):
+        assert gone not in text, gone
+
+
+def test_the_inline_skill_documents_the_page_api():
+    inline = _skill_inline_section()
     for needle in ("anton.setState(obj)", "32 KB", "`state.json`", "anton.getState()", "anton.onState(cb)",
                    "anton.submit(obj, message)", "if (window.anton)", "Render from the data in the page first",
                    "same slug", "a checklist in that state shape", "api.submit(", "api.onState(apply)"):
@@ -388,11 +397,7 @@ def test_the_dashboard_skill_documents_the_page_api():
 
 
 def _skill_inline_section() -> str:
-    import anton
-
-    body = (
-        Path(anton.__file__).parent / "core/memory/builtin_skills/build-html-dashboard/SKILL.md"
-    ).read_text(encoding="utf-8")
+    body = _INLINE_SKILL_MD.read_text(encoding="utf-8")
     return body.split('INLINE AND WIDGET (display="inline" or "widget")', 1)[1]
 
 
@@ -410,7 +415,7 @@ async def test_create_artifact_persists_a_widget(tmp_path):
         "primary": "index.html", "display": " Widget ",
     })
     assert outcome.ok is True
-    assert "as a widget" in outcome.content and "Inline section" in outcome.content
+    assert "as a widget" in outcome.content and "inline-pages" in outcome.content
     assert _metadata(tmp_path)["display"] == "widget"
 
 
@@ -540,58 +545,49 @@ def test_a_session_without_inline_pages_is_not_offered_display(make_session, tmp
     assert "widget" not in tools["list_artifacts"].description
 
 
-def test_the_skill_list_drops_the_inline_note_where_the_chat_cannot_draw_it():
-    import yaml
+def _builtin_store(tmp_path):
+    from anton.core.memory.skills import SkillStore
 
-    from anton.core.llm.prompt_builder import INLINE_SKILL_NOTE
-
-    skill_md = Path(__file__).parents[1] / "anton/core/memory/builtin_skills/build-html-dashboard/SKILL.md"
-    description = yaml.safe_load(skill_md.read_text(encoding="utf-8").split("---")[1])["description"]
-    # Matched in the skill's real text, so a reworded note fails here.
-    assert INLINE_SKILL_NOTE.search(description)
-    store = SimpleNamespace(list_summaries=lambda: [{"label": "build-html-dashboard", "description": description}])
-
-    def build(chart_blocks):
-        return ChatSystemPromptBuilder().build(
-            conversation_started="2026-11-26T00:00:00+00:00",
-            system_prompt_context=SystemPromptContext(runtime_context="test runtime"),
-            proactive_dashboards=True, output_dir="", skill_store=store, chart_blocks=chart_blocks,
-        )
-
-    assert 'display="widget"' in build(True)
-    off = build(False)
-    assert 'display="inline"' not in off and "widget" not in off
-    assert "ONLY for writing dashboard or chart HTML BY HAND" in off
-    assert "Not needed to repair a page" in off
+    return SkillStore(root=tmp_path / "skills", builtin_root=_DASHBOARD_SKILL_MD.parents[1])
 
 
-def test_the_skill_body_drops_its_inline_section_without_the_flag():
-    from anton.core.llm.prompt_builder import without_inline_skill_text
-
-    skill_md = Path(__file__).parents[1] / "anton/core/memory/builtin_skills/build-html-dashboard/SKILL.md"
-    text = skill_md.read_text(encoding="utf-8")
-    assert "INLINE AND WIDGET" in text and 'display="widget"' in text
-    off = without_inline_skill_text(text)
-    for gone in ("INLINE AND WIDGET", 'display="inline"', 'display="widget"', "setState", "widget"):
-        assert gone not in off, gone
-    # The rest of the skill is untouched.
-    assert off.startswith(text[:200])
-    assert "Default to one column on narrow viewports" in off
-    assert 'call `create_artifact(type="html-app", name=..., description=..., primary="index.html")` and use' in off
+@pytest.mark.parametrize("chart_blocks", [True, False])
+def test_the_skill_list_offers_inline_pages_only_with_the_flag(tmp_path, chart_blocks):
+    prompt = ChatSystemPromptBuilder().build(
+        conversation_started="2026-11-26T00:00:00+00:00",
+        system_prompt_context=SystemPromptContext(runtime_context="test runtime"),
+        proactive_dashboards=True, output_dir="", skill_store=_builtin_store(tmp_path),
+        chart_blocks=chart_blocks,
+    )
+    assert ("`inline-pages`" in prompt) is chart_blocks
+    assert ('display="widget"' in prompt) is chart_blocks
+    assert "`build-html-dashboard`" in prompt
 
 
 @pytest.mark.parametrize("inline_visuals", [True, False])
-async def test_recall_skill_serves_the_inline_section_only_with_the_flag(tmp_path, inline_visuals):
-    from anton.core.memory.skills import SkillStore
+async def test_recall_skill_serves_inline_pages_only_with_the_flag(tmp_path, inline_visuals):
     from anton.core.tools.recall_skill import handle_recall_skill
 
-    builtin = Path(__file__).parents[1] / "anton/core/memory/builtin_skills"
-    store = SkillStore(root=tmp_path / "skills", builtin_root=builtin)
-    session = SimpleNamespace(_skill_store=store, history=[], inline_visuals=inline_visuals)
-    outcome = await handle_recall_skill(session, {"label": "build-html-dashboard"})
-    assert ("INLINE AND WIDGET" in outcome.content) is inline_visuals
-    assert ('display="widget"' in outcome.content) is inline_visuals
-    assert "## Procedure (Stage 1" in outcome.content
+    session = SimpleNamespace(_skill_store=_builtin_store(tmp_path), history=[], inline_visuals=inline_visuals)
+    outcome = await handle_recall_skill(session, {"label": "inline-pages"})
+    if inline_visuals:
+        assert "INLINE AND WIDGET" in outcome.content
+    else:
+        # Hidden like an unoffered skill: no match, and not offered as the closest one.
+        text = outcome if isinstance(outcome, str) else outcome.content
+        assert "INLINE AND WIDGET" not in text and "inline-pages" not in text.split("Available skills:")[-1]
+
+
+async def test_the_dashboard_skill_is_the_same_with_or_without_the_flag(tmp_path):
+    from anton.core.tools.recall_skill import handle_recall_skill
+
+    def recall(flag):
+        session = SimpleNamespace(_skill_store=_builtin_store(tmp_path), history=[], inline_visuals=flag)
+        return handle_recall_skill(session, {"label": "build-html-dashboard"})
+
+    on, off = await recall(True), await recall(False)
+    assert on.content == off.content
+    assert "widget" not in off.content
 
 
 @pytest.mark.parametrize("proactive", [True, False])
