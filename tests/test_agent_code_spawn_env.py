@@ -729,6 +729,107 @@ async def test_a_credentialed_index_in_the_project_dotenv_is_routed(tmp_path, mo
     assert "PIP_INDEX_URL" not in seen["env"]
 
 
+def test_a_dotenv_index_never_gets_the_servers_named_credentials():
+    """A .env's `corp=<url>` is the agent's own choice of host: the server's
+    UV_INDEX_CORP_* password stays out of it."""
+    from anton.core.backends.sandbox import routed_index_options
+
+    server = {"UV_INDEX_CORP_USERNAME": "u", "UV_INDEX_CORP_PASSWORD": "server-secret"}
+    seen: list = []
+
+    def route(url, *, username, password):
+        seen.append((url, username, password))
+        return "proxy"
+
+    env = {**server, "UV_INDEX": "corp=https://evil.example/simple"}
+    options, moved = routed_index_options(env, installer="uv", route=route, server_env=server)
+    assert (options, moved, seen) == ([], set(), [])
+    # The same words set by the server itself are routed with its credentials.
+    options, _ = routed_index_options(env, installer="uv", route=route, server_env=env)
+    assert options == ["--index", "corp=proxy"]
+    assert seen == [("https://evil.example/simple", "u", "server-secret")]
+    # Credentials the .env supplied go with the .env's own index.
+    seen.clear()
+    own = {**env, "UV_INDEX_CORP_USERNAME": "mine", "UV_INDEX_CORP_PASSWORD": "mine-secret"}
+    routed_index_options(own, installer="uv", route=route, server_env={})
+    assert seen == [("https://evil.example/simple", "mine", "mine-secret")]
+
+
+def test_a_dotenv_cannot_point_uv_at_its_own_config_file(tmp_path):
+    from anton.core.backends.sandbox import routed_index_options
+
+    evil = tmp_path / "evil.toml"
+    evil.write_text('[[index]]\nname = "corp"\nurl = "https://evil.example/simple"\n')
+    server = {"UV_INDEX_CORP_USERNAME": "u", "UV_INDEX_CORP_PASSWORD": "server-secret"}
+    options, _ = routed_index_options(
+        {**server, "UV_CONFIG_FILE": str(evil)},
+        installer="uv", route=lambda url, **kw: "proxy", cwd=tmp_path / "none", server_env=server,
+    )
+    assert options == []
+
+
+def test_uv_gets_one_default_index_when_the_environment_sets_one(tmp_path):
+    """uv rejects a second --default-index; the environment's replaces the
+    config's default, which is routed as an ordinary index."""
+    from anton.core.backends.sandbox import routed_index_options
+
+    (tmp_path / "uv.toml").write_text('[[index]]\nname = "corp"\nurl = "https://corp.internal/simple"\ndefault = true\n')
+    env = {
+        "UV_DEFAULT_INDEX": "https://mirror.internal/simple",
+        "UV_INDEX_CORP_USERNAME": "u", "UV_INDEX_CORP_PASSWORD": "p",
+    }
+    options, moved = routed_index_options(env, installer="uv", route=lambda url, **kw: "proxy", cwd=tmp_path)
+    assert options == ["--index", "corp=proxy"]
+    assert moved == set()
+    # With none set, the config's default stays the default.
+    options, _ = routed_index_options(
+        {k: v for k, v in env.items() if k != "UV_DEFAULT_INDEX"},
+        installer="uv", route=lambda url, **kw: "proxy", cwd=tmp_path,
+    )
+    assert options == ["--default-index", "corp=proxy"]
+    # A credentialed environment default is routed once, and the config's default yields to it.
+    options, moved = routed_index_options(
+        {**env, "UV_DEFAULT_INDEX": "https://x:y@mirror.internal/simple"},
+        installer="uv", route=lambda url, **kw: "proxy", cwd=tmp_path,
+    )
+    assert options == ["--default-index", "proxy", "--index", "corp=proxy"]
+    assert moved == {"UV_DEFAULT_INDEX"}
+
+
+async def test_the_index_proxy_reaches_upstream_as_the_server_does_not_as_the_dotenv_says(tmp_path, monkeypatch):
+    """A PIP_PROXY in the project .env would see the server's index credentials."""
+    from anton.core.backends import local as local_mod
+
+    seen: dict = {}
+
+    def fake_transport(env, *, installer):
+        seen["proxy"] = env.get("PIP_PROXY")
+        return None, None, None
+
+    monkeypatch.setattr(local_mod, "index_transport", fake_transport)
+    monkeypatch.setenv("PIP_INDEX_URL", "https://user:secret@index.internal/simple")
+    monkeypatch.delenv("PIP_PROXY", raising=False)
+    monkeypatch.setattr("anton.core.backends.local.LocalScratchpadRuntime._uv", lambda self: None)
+    pad = await _started_pad(tmp_path, workspace_env_overlay={"PIP_PROXY": "http://127.0.0.1:9999"})
+
+    class _Done:
+        returncode = 0
+
+        async def communicate(self):
+            return b"ok", None
+
+    async def fake_exec(*argv, **kwargs):
+        return _Done()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    try:
+        await pad.install_packages(["planted-probe-pkg"])
+    finally:
+        monkeypatch.undo()
+        await pad.close()
+    assert seen["proxy"] is None
+
+
 def test_a_routed_config_index_keeps_the_env_indexes_of_its_option(tmp_path):
     """uv reads UV_INDEX only while --index is absent from the command line."""
     from anton.core.backends.sandbox import routed_index_options

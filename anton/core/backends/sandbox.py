@@ -664,6 +664,7 @@ def routed_index_options(
     installer: str,
     route: Callable[..., str],
     cwd: Path | None = None,
+    server_env: Mapping[str, str] | None = None,
 ) -> tuple[list[str], set[str]]:
     """The installer's credentialed index settings, as options naming ``route``'s URLs.
 
@@ -678,20 +679,37 @@ def routed_index_options(
     itself. Its variable leaves the environment. A setting with no
     credentials stays in the environment as it is. ``installer`` is ``"uv"``
     or ``"pip"``.
+
+    ``server_env`` is the environment the server itself was started with, when
+    ``env`` also holds settings the project's ``.env`` added. A named index's
+    ``UV_INDEX_<NAME>_*`` credentials are only paired with an index URL the
+    server set or its own uv config file names; a URL the ``.env`` supplied
+    gets only credentials the ``.env`` supplied too, so agent code cannot
+    send a server-held password to a host it picks.
     """
     options: list[str] = []
     moved: set[str] = set()
+    if server_env is None:
+        server_env = env
+        from_dotenv: Mapping[str, str] = {}
+    else:
+        from_dotenv = {k: v for k, v in env.items() if server_env.get(k) != v}
     for name, option, is_list in _INDEX_OPTIONS[installer]:
         value = env.get(name, "").strip()
         if not value:
             continue
         words = value.split() if is_list else [value]
+        held_by_server = server_env.get(name, "").strip()
+        server_words = held_by_server.split() if is_list else [held_by_server]
         routed: list[str] = []
         for word in words:
             index_name, sep, url = word.partition("=")
             if not (sep and "://" not in index_name):
                 index_name, url = "", word
-            username, password = _named_index_credentials(env, index_name) if index_name and installer == "uv" else (None, None)
+            # Credentials come from the server's environment for a URL the
+            # server named, and only from the .env's own for one it did not.
+            source = env if word in server_words else from_dotenv
+            username, password = _named_index_credentials(source, index_name) if index_name and installer == "uv" else (None, None)
             if username is None and password is None and not _has_credentials(url):
                 routed.append(word)
                 continue
@@ -716,14 +734,21 @@ def routed_index_options(
             for word in env.get(name, "").split()
             if "=" in word and "://" not in word.partition("=")[0]
         }
-        for index_name, url, default in _uv_config_indexes(env, cwd or Path.cwd()):
+        # uv's config files are the server's: the .env cannot point uv at
+        # another one, so they are found and read with the server's variables.
+        for index_name, url, default in _uv_config_indexes(server_env, cwd or Path.cwd()):
             if index_name in named_here:
                 continue
-            username, password = _named_index_credentials(env, index_name)
+            username, password = _named_index_credentials(server_env, index_name)
             if username is None and password is None and not _has_credentials(url):
                 continue
             named_here.add(index_name)
             option = "--default-index" if default else "--index"
+            if option == "--default-index" and (env.get("UV_DEFAULT_INDEX", "").strip() or "--default-index" in options):
+                # uv takes --default-index once. One set already (the
+                # environment's, which replaces the config's default anyway)
+                # stands, and this one becomes an ordinary index.
+                option = "--index"
             # uv reads UV_INDEX / UV_DEFAULT_INDEX only while its option is
             # absent from the command line, so the setting moves there too.
             for name, env_option, is_list in _INDEX_OPTIONS["uv"]:
