@@ -199,8 +199,11 @@ class SeatbeltSandbox:
 
     def prepare(self) -> None:
         """Make the private folders the child environment names."""
-        for folder in ("tmp", *CACHE_ENV.values()):
-            (self.private_dir / folder).mkdir(parents=True, exist_ok=True)
+        try:
+            for folder in ("tmp", *CACHE_ENV.values()):
+                (self.private_dir / folder).mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise SeatbeltUnavailable(f"could not make the sandbox's private folders: {exc}") from exc
 
     def profile(self) -> str:
         """The SBPL profile for this sandbox."""

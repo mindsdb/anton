@@ -1331,18 +1331,19 @@ async def verify_backend(
     installed, since its app slot installs nothing: a requirement the
     slot lacks fails the check instead, before any launch card.
     """
-    backend_py = artifact_path / "backend.py"
-    if not backend_py.is_file():
-        return VerifyResult(errors=["backend.py was not written."]), []
-    source = backend_py.read_text(encoding="utf-8")
-    req_text = ""
-    req_path = artifact_path / "requirements.txt"
-    if req_path.is_file():
-        req_text = req_path.read_text(encoding="utf-8")
-    state_manifest: str | None = None
-    manifest_path = artifact_path / "state_manifest.json"
-    if manifest_path.is_file():
-        state_manifest = manifest_path.read_text(encoding="utf-8")
+    from anton.core.artifacts.backend_launcher import read_artifact_text
+
+    # Under a read policy these are read as the sandbox would, so a link agent
+    # code planted at one of them can't bring a denied file's lines into the
+    # verifier's errors.
+    try:
+        source = read_artifact_text(artifact_path, "backend.py", scratchpad_pool)
+        if source is None:
+            return VerifyResult(errors=["backend.py was not written."]), []
+        req_text = read_artifact_text(artifact_path, "requirements.txt", scratchpad_pool) or ""
+        state_manifest = read_artifact_text(artifact_path, "state_manifest.json", scratchpad_pool)
+    except OSError as exc:
+        return VerifyResult(errors=[f"A backend file could not be read: {exc}"]), []
 
     # Provision venv and install deps. The launcher's parser, so the verifier
     # installs exactly what the real launch will: `anton_state` is skipped

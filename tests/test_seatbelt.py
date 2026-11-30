@@ -539,3 +539,84 @@ def test_the_attachment_resolver_takes_this_turns_upload_and_not_the_servers_run
 
     assert [Path(att.path).name for att in kept] == ["report.csv"]
     assert any("settings.py" in reason for reason in dropped)
+
+
+# ── host reads and the venv under the sandbox ───────────────────────────────
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows follows links")
+def test_a_requirements_link_into_the_denied_root_is_not_read_by_the_host(layout):
+    from anton.core.artifacts.backend_launcher import read_artifact_text
+
+    folder = layout.project / "artifacts" / "app"
+    folder.mkdir(parents=True)
+    (folder / "requirements.txt").symlink_to(layout.home / ".master_key")
+    pool = _SandboxedPool(layout.sandbox)
+    with pytest.raises(OSError):
+        read_artifact_text(folder, "requirements.txt", pool)
+
+    (folder / "requirements.txt").unlink()
+    assert read_artifact_text(folder, "requirements.txt", pool) is None
+    (folder / "requirements.txt").write_text("pandas\n")
+    assert read_artifact_text(folder, "requirements.txt", pool) == "pandas\n"
+    # A link that stays inside the project is refused too: no link is followed.
+    (folder / "real.txt").write_text("numpy\n")
+    (folder / "linked.txt").symlink_to(folder / "real.txt")
+    with pytest.raises(OSError):
+        read_artifact_text(folder, "linked.txt", pool)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows follows links")
+def test_the_backend_log_opens_when_the_project_is_spelled_through_a_link(layout, tmp_path):
+    """The sandbox holds the realpath'd project; the artifact folder may be
+    spelled through a link to it, and that is not an escape."""
+    from anton.core.artifacts.backend_launcher import _open_backend_log
+
+    alias = tmp_path / "alias"
+    alias.symlink_to(layout.project)
+    folder = alias / "artifacts" / "app"
+    (layout.project / "artifacts" / "app").mkdir(parents=True)
+    with _open_backend_log(folder, trusted_root=layout.sandbox.project_dir) as log:
+        log.write(b"ok\n")
+    assert (layout.project / "artifacts" / "app" / "backend.log").read_text() == "ok\n"
+
+
+def test_an_artifact_folder_outside_the_project_is_an_oserror_not_a_valueerror(layout):
+    from anton.core.artifacts.backend_launcher import _open_backend_log
+
+    with pytest.raises(OSError):
+        _open_backend_log(layout.other, trusted_root=layout.sandbox.project_dir)
+
+
+def test_a_sandbox_that_cannot_start_never_deletes_the_venv(layout, tmp_path, monkeypatch):
+    """The health check raises instead of answering False, so a missing
+    sandbox-exec keeps the person's venv and its packages."""
+    import anton.core.backends.seatbelt as seatbelt_module
+    from anton.core.backends.local import LocalScratchpadRuntime
+
+    pad = LocalScratchpadRuntime(
+        name="probe", _venvs_base=tmp_path, coding_provider="anthropic", coding_model="",
+        coding_api_key="", coding_base_url="", seatbelt_sandbox=layout.sandbox,
+    )
+    pad._venv_python = sys.executable
+    monkeypatch.setattr(seatbelt_module, "SANDBOX_EXEC", str(tmp_path / "no-sandbox-exec"))
+    nuked = []
+    monkeypatch.setattr(pad, "_nuke_venv", lambda: nuked.append(True))
+    with pytest.raises(SeatbeltUnavailable):
+        pad._verify_venv_python()
+    venv = tmp_path / "venv"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "bin" / "python").write_text("")
+    with pytest.raises(SeatbeltUnavailable):
+        pad._try_recycle_venv(venv)
+    assert not nuked
+
+
+def test_a_private_folder_that_cannot_be_made_is_a_sandbox_failure(tmp_path):
+    blocker = tmp_path / "private"
+    blocker.write_text("a file where the folder should go")
+    project = tmp_path / "project"
+    project.mkdir()
+    sandbox = SeatbeltSandbox(project_dir=project, private_dir=blocker, denied_roots=(tmp_path / "home",))
+    with pytest.raises(SeatbeltUnavailable):
+        sandbox.prepare()

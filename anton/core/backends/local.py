@@ -21,7 +21,7 @@ from typing import TypeVar
 
 from anton.core.backends.base import ApiKeySupplier, Cell, ScratchpadRuntime, scrub_cell, stopped_line
 from anton.core.backends.index_proxy import IndexProxy, Transport
-from anton.core.backends.seatbelt import SeatbeltSandbox
+from anton.core.backends.seatbelt import SeatbeltSandbox, SeatbeltUnavailable
 from anton.core.backends.sandbox import (
     CellSandbox,
     SandboxUnavailable,
@@ -832,7 +832,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                     raise RuntimeError(
                         f"venv Python binary at {self._venv_python} is not functional{detail}"
                     )
-                except SandboxUnavailable:
+                except (SandboxUnavailable, SeatbeltUnavailable):
                     # The sandbox refused, not the venv: keep it for when the
                     # sandbox works again.
                     raise
@@ -970,6 +970,10 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                 stderr = result.stderr.decode("utf-8", errors="replace").strip()
                 self._last_verify_error = f"exit {result.returncode}" + (f": {stderr}" if stderr else "")
             return ok
+        except SeatbeltUnavailable:
+            # The sandbox could not start, not the venv: False would make the
+            # caller delete a healthy venv and every package in it.
+            raise
         except Exception as exc:
             self._last_verify_error = str(exc)
             return False
@@ -1134,7 +1138,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
             self._load_requirements()
             self._setup_parent_site_packages()
             return True
-        except SandboxUnavailable:
+        except (SandboxUnavailable, SeatbeltUnavailable):
             raise
         except Exception:
             return False

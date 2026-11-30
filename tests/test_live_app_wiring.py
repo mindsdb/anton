@@ -825,8 +825,10 @@ def test_only_a_live_apps_frontend_prompt_carries_its_script_rule(tmp_path):
 
 
 async def test_a_live_apps_backend_installs_nothing_and_names_what_it_lacks(tmp_path, policy):
-    (tmp_path / "backend.py").write_text("app = None\n", encoding="utf-8")
-    (tmp_path / "requirements.txt").write_text("pydantic\nsurely-not-installed-pkg-29>=1\n", encoding="utf-8")
+    # The artifact sits in the project, where the policy lets the host read it.
+    artifact = policy.project_dir
+    (artifact / "backend.py").write_text("app = None\n", encoding="utf-8")
+    (artifact / "requirements.txt").write_text("pydantic\nsurely-not-installed-pkg-29>=1\n", encoding="utf-8")
 
     class _NoInstallPool(_Pool):
         async def get_or_create(self, name):
@@ -835,7 +837,7 @@ async def test_a_live_apps_backend_installs_nothing_and_names_what_it_lacks(tmp_
             return SimpleNamespace(install_packages=install_packages)
 
     verdict, _ = await verifiers.verify_backend(
-        scratchpad_pool=_NoInstallPool(policy), slug="app", artifact_path=tmp_path, live_app=True,
+        scratchpad_pool=_NoInstallPool(policy), slug="app", artifact_path=artifact, live_app=True,
     )
     (error,) = verdict.errors
     assert "`surely-not-installed-pkg-29`" in error and "pydantic" not in error

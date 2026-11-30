@@ -37,9 +37,10 @@ from anton.core.backends.sandbox import (
     cell_sandbox_of,
     inherits_server_env,
     overlay_for_agent_code,
+    read_policy_of,
 )
 from anton.utils.datasources import scrub_output
-from anton.utils.nofollow import open_append_nofollow
+from anton.utils.nofollow import open_append_nofollow, read_bytes_nofollow, relative_parts
 
 
 _log = logging.getLogger(__name__)
@@ -188,6 +189,37 @@ def build_backend_env(
     return env
 
 
+# The most a host-side read of one artifact file takes under a read policy.
+_ARTIFACT_FILE_LIMIT = 16 * 1024 * 1024
+
+
+def read_artifact_text(folder: Path, name: str, pool: object, *, errors: str = "strict") -> str | None:
+    """``folder/name`` as text, None when it is not a file.
+
+    Agent code can write the artifact folder, so it can plant ``name`` as a
+    link to a file it may not read itself. Under a read policy (Landlock or
+    the desktop's Seatbelt sandbox) the host reads it only when the policy
+    allows the file's real path, and through a nofollow open that refuses a
+    link at the file or above it. A refusal raises OSError. With no policy
+    the read is a plain one.
+    """
+    path = folder / name
+    policy = read_policy_of(pool)
+    if policy is None:
+        return path.read_text(encoding="utf-8", errors=errors) if path.is_file() else None
+    root = Path(os.path.realpath(folder))
+    real = root / name
+    if not os.path.lexists(real):
+        return None
+    if not policy.allows_read(real):
+        raise OSError(f"{name} is not readable under the sandbox")
+    try:
+        data = read_bytes_nofollow(root, real, limit=_ARTIFACT_FILE_LIMIT)
+    except ValueError as exc:
+        raise OSError(str(exc)) from exc
+    return data.decode("utf-8", errors=errors)
+
+
 def _open_backend_log(folder: Path, *, trusted_root: Path | None):
     """The artifact's backend log, opened for append in this process.
 
@@ -199,7 +231,13 @@ def _open_backend_log(folder: Path, *, trusted_root: Path | None):
     artifact folder as it always has.
     """
     if trusted_root is not None:
-        root, log = trusted_root, folder / BACKEND_LOG_FILENAME
+        # Spelled as the realpath'd project spells it; a folder that resolves
+        # outside it is refused as an OSError, which the callers report.
+        root, log = trusted_root, Path(os.path.realpath(folder)) / BACKEND_LOG_FILENAME
+        try:
+            relative_parts(root, log)
+        except ValueError as exc:
+            raise OSError(f"the artifact folder {folder} is not inside the project") from exc
     else:
         root = Path(os.path.realpath(folder))
         log = root / BACKEND_LOG_FILENAME
@@ -358,9 +396,12 @@ async def launch_artifact_backend(
 
     # venv_python made the pad, so this only looks it up.
     pad = await scratchpad_pool.get_or_create(slug)
-    req_path = folder / "requirements.txt"
-    if req_path.is_file():
-        packages = parse_requirements(req_path.read_text(encoding="utf-8"))
+    try:
+        req_text = read_artifact_text(folder, "requirements.txt", scratchpad_pool)
+    except OSError as exc:
+        return f"Error: could not read `requirements.txt`: {exc}"
+    if req_text is not None:
+        packages = parse_requirements(req_text)
         if packages:
             from datetime import datetime, timezone
 
