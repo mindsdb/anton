@@ -218,17 +218,18 @@ def test_a_clean_run_logs_nothing(monkeypatch, caplog, clean_page: Path):
 
 
 def test_a_result_survives_browser_stderr_that_is_not_utf8(monkeypatch, tmp_path: Path, clean_page: Path):
-    browser = tmp_path / "browser"
-    browser.write_text(
-        f"#!{sys.executable}\n"
+    # Python plays the browser and a script plays the runner: no shebang, so
+    # this runs wherever the interpreter path has spaces.
+    runner = tmp_path / "runner.py"
+    runner.write_text(
         "import sys\n"
         "print('RESULT_JSON_START')\n"
         "print('{\"consoleErrors\": [{\"message\": \"boom\"}]}')\n"
         "print('RESULT_JSON_END')\n"
         "sys.stderr.buffer.write(b'log \\xff\\xfe bad\\n')\n"
     )
-    browser.chmod(0o755)
-    monkeypatch.setattr(html_lint, "discover_browser", lambda: str(browser))
+    monkeypatch.setattr(html_lint, "_RUNNER_SCRIPT", runner)
+    monkeypatch.setattr(html_lint, "discover_browser", lambda: sys.executable)
     findings = lint_html(clean_page, cell_sandbox=None)
     assert findings == [html_lint.HtmlFinding(kind="console_error", detail="boom")]
 
