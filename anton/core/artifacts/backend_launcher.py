@@ -27,6 +27,7 @@ import sys
 import tempfile
 import urllib.error
 import urllib.request
+import weakref
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -221,6 +222,20 @@ def _scrubbed_log_tail(log_path: Path) -> str:
     return scrub_output(log_path.read_text(errors="replace"))[-2000:]
 
 
+# One lock per artifact folder and event loop. On the desktop the agent's turn
+# and the preview's auto-launch share one loop, and without the lock both could
+# stop nothing (no record yet) and start a backend each. asyncio.Lock binds to
+# the loop that first waits on it, hence one table per loop.
+_FOLDER_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _folder_lock(folder: Path) -> asyncio.Lock:
+    locks = _FOLDER_LOCKS.setdefault(asyncio.get_running_loop(), {})
+    return locks.setdefault(str(folder.resolve()), asyncio.Lock())
+
+
 async def _stop_previous(slug: str, folder: Path, tracked_backends: dict[str, dict]) -> None:
     """Stop the folder's previous backend: the one this caller tracks, and the
     one the folder's record names, which another session may have started."""
@@ -369,6 +384,40 @@ async def launch_artifact_backend(
                     + install_result
                 )
 
+    async with _folder_lock(folder):
+        return await _relaunch_locked(
+            slug=slug,
+            folder=folder,
+            script=script,
+            venv_python=venv_python,
+            extra_args=extra_args,
+            extra_env=extra_env,
+            ds_env=ds_env,
+            health_path=health_path,
+            health_timeout=health_timeout,
+            tracked_backends=tracked_backends,
+        )
+
+
+async def _relaunch_locked(
+    *,
+    slug: str,
+    folder: Path,
+    script: Path,
+    venv_python: str,
+    extra_args: list[str],
+    extra_env: dict[str, str] | None,
+    ds_env: dict[str, str] | None,
+    health_path: str,
+    health_timeout: float,
+    tracked_backends: dict[str, dict],
+) -> dict | str:
+    """Stop the previous backend, spawn, record and health-check the new one.
+
+    Runs under the folder lock through the health check: a second launch of the
+    same folder waits, then stops this backend and starts its own, so exactly
+    one runs at the end even though two were started.
+    """
     await _stop_previous(slug, folder, tracked_backends)
 
     # Bind-and-close to discover a free port. There is a TOCTOU window

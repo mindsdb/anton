@@ -244,3 +244,36 @@ async def test_an_early_exit_logs_no_record_warning(artifact, leftovers, caplog)
     assert isinstance(result, str) and "exited early" in result
     assert not record_path(artifact).exists()
     assert not [r for r in caplog.records if "record" in r.getMessage()]
+
+
+async def test_parallel_launches_of_one_folder_leave_one_backend(artifact, leftovers):
+    (artifact / "version.txt").write_text("v")
+    results = await asyncio.gather(*(
+        launch_artifact_backend(
+            slug=artifact.name, artifact_folder=artifact,
+            scratchpad_pool=_PoolWithHostPython(), tracked_backends={},
+        )
+        for _ in range(2)
+    ))
+    leftovers.extend(r["proc"] for r in results)
+
+    # Counted by pid: the second backend may get the first one's port back.
+    alive = [r for r in results if not _gone_soon(r["pid"], timeout=0.5)]
+    assert len(alive) == 1
+    assert _recorded_pid(artifact) == alive[0]["pid"]
+    assert _answer(alive[0]["port"]) is not None
+
+
+def test_folder_locks_are_per_event_loop(artifact):
+    """asyncio.Lock binds to a loop only when a task has to wait for it, so each
+    run makes two tasks contend; a module-wide lock reused from the second loop
+    would then raise RuntimeError."""
+    async def contend():
+        async def hold():
+            async with backend_launcher._folder_lock(artifact):
+                await asyncio.sleep(0.05)
+
+        await asyncio.gather(hold(), hold())
+
+    asyncio.run(contend())
+    asyncio.run(contend())
