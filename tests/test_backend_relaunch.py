@@ -1,0 +1,246 @@
+import asyncio
+import json
+import logging
+import os
+import shutil
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+import psutil
+import pytest
+
+from anton.core.artifacts import backend_launcher
+from anton.core.artifacts.backend_launcher import launch_artifact_backend
+from anton.core.artifacts.backend_record import record_path, stop_process_tree
+
+BACKEND = '''
+import argparse, http.server, os, subprocess, sys, time
+here = os.path.dirname(os.path.abspath(__file__))
+VERSION = open(os.path.join(here, "version.txt")).read().strip()
+if os.path.exists(os.path.join(here, "spawn_child")):
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"])
+    with open(os.path.join(here, "child-" + VERSION + ".pid"), "w") as f:
+        f.write(str(child.pid))
+parser = argparse.ArgumentParser()
+parser.add_argument("--port", type=int)
+args = parser.parse_args()
+if os.path.exists(os.path.join(here, "chdir_away")):
+    os.chdir(os.path.dirname(here))
+if os.path.exists(os.path.join(here, "never_ready")):
+    time.sleep(300)
+if os.path.exists(os.path.join(here, "exit_now")):
+    raise SystemExit(3)
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = (VERSION + " " + str(os.getpid())).encode()
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *a):
+        pass
+
+http.server.HTTPServer(("127.0.0.1", args.port), Handler).serve_forever()
+'''
+
+
+class _PoolWithHostPython:
+    async def venv_python(self, slug):
+        return sys.executable
+
+
+@pytest.fixture
+def artifact(tmp_path):
+    folder = tmp_path / "app"
+    folder.mkdir()
+    (folder / "backend.py").write_text(BACKEND)
+    return folder
+
+
+@pytest.fixture
+async def leftovers():
+    """Backends (asyncio processes) and plain pids to stop after the test,
+    whatever it asserted. Async so asyncio reaps the backends it launched."""
+    items: list = []
+    yield items
+    for item in items:
+        is_backend = isinstance(item, asyncio.subprocess.Process)
+        if is_backend and item.returncode is not None:
+            continue  # already reaped; its pid may belong to something else now
+        try:
+            target = psutil.Process(item.pid if is_backend else item)
+        except psutil.NoSuchProcess:
+            target = None
+        if target is not None:
+            await asyncio.to_thread(stop_process_tree, target, timeout=1)
+        if is_backend:
+            await item.wait()
+
+
+async def _launch(folder: Path, version: str, leftovers: list, *, tracked=None, **kwargs):
+    (folder / "version.txt").write_text(version)
+    result = await launch_artifact_backend(
+        slug=folder.name,
+        artifact_folder=folder,
+        scratchpad_pool=_PoolWithHostPython(),
+        tracked_backends={} if tracked is None else tracked,
+        **kwargs,
+    )
+    if isinstance(result, dict):
+        leftovers.append(result["proc"])
+    return result
+
+
+def _answer(port: int) -> str | None:
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=1) as response:
+            return response.read().decode()
+    except OSError:
+        return None
+
+
+def _gone_soon(pid: int, timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            if psutil.Process(pid).status() == psutil.STATUS_ZOMBIE:
+                return True
+        except psutil.NoSuchProcess:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def _recorded_pid(folder: Path) -> int:
+    return json.loads(record_path(folder).read_text())["pid"]
+
+
+# The new backend may get the old one's port back from the OS, so "the old
+# backend is stopped" is checked on its pid, never on its port.
+
+
+async def test_a_relaunch_from_another_session_stops_the_previous_backend(artifact, leftovers):
+    first = await _launch(artifact, "v1", leftovers)
+    second = await _launch(artifact, "v2", leftovers)
+
+    assert _gone_soon(first["pid"])
+    assert _answer(second["port"]).startswith("v2 ")
+    assert _recorded_pid(artifact) == second["pid"]
+
+
+async def test_a_relaunch_in_the_same_session_leaves_the_exit_status_to_asyncio(artifact, leftovers, caplog):
+    caplog.set_level(logging.WARNING, logger="asyncio")
+    tracked: dict[str, dict] = {}
+    first = await _launch(artifact, "v1", leftovers, tracked=tracked)
+    second = await _launch(artifact, "v2", leftovers, tracked=tracked)
+
+    assert _gone_soon(first["pid"])
+    assert _answer(second["port"]).startswith("v2 ")
+    assert _recorded_pid(artifact) == second["pid"]
+    assert first["proc"].returncode not in (None, 255)
+    assert "exit status already read" not in caplog.text
+
+
+async def test_a_copied_folder_does_not_stop_the_original_backend(artifact, leftovers, tmp_path):
+    original = await _launch(artifact, "v1", leftovers)
+    copy = tmp_path / "copy"
+    shutil.copytree(artifact, copy)
+
+    copied = await _launch(copy, "v1-copy", leftovers)
+
+    assert _answer(original["port"]).startswith("v1 ")
+    assert _answer(copied["port"]).startswith("v1-copy ")
+    assert _recorded_pid(artifact) == original["pid"]
+    assert _recorded_pid(copy) == copied["pid"]
+
+
+async def test_a_record_with_another_start_time_is_left_alone(artifact, leftovers):
+    first = await _launch(artifact, "v1", leftovers)
+    data = json.loads(record_path(artifact).read_text())
+    data["create_time"] -= 10
+    record_path(artifact).write_text(json.dumps(data))
+
+    second = await _launch(artifact, "v2", leftovers)
+
+    assert _answer(first["port"]).startswith("v1 ")
+    assert _recorded_pid(artifact) == second["pid"]
+
+
+@pytest.mark.parametrize("content", ["not json", "dead-pid"])
+async def test_a_stale_or_broken_record_does_not_block_a_launch(artifact, leftovers, content):
+    if content == "dead-pid":
+        proc = await asyncio.create_subprocess_exec(sys.executable, "-c", "pass")
+        await proc.wait()
+        content = json.dumps({"pid": proc.pid, "create_time": time.time(), "port": 1,
+                              "script": str((artifact / "backend.py").resolve())})
+    record_path(artifact).write_text(content)
+
+    result = await _launch(artifact, "v1", leftovers)
+
+    assert _answer(result["port"]).startswith("v1 ")
+    assert _recorded_pid(artifact) == result["pid"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges on Windows")
+async def test_a_symlinked_record_is_replaced_and_its_target_kept(artifact, leftovers, tmp_path):
+    target = tmp_path / "outside.txt"
+    target.write_text("keep")
+    record_path(artifact).symlink_to(target)
+
+    result = await _launch(artifact, "v1", leftovers)
+
+    assert target.read_text() == "keep"
+    assert not record_path(artifact).is_symlink()
+    assert _recorded_pid(artifact) == result["pid"]
+
+
+async def test_the_previous_backends_children_are_stopped(artifact, leftovers):
+    (artifact / "spawn_child").touch()
+    first = await _launch(artifact, "v1", leftovers)
+    child_pid = int((artifact / "child-v1.pid").read_text())
+    leftovers.append(child_pid)
+
+    second = await _launch(artifact, "v2", leftovers)
+    leftovers.append(int((artifact / "child-v2.pid").read_text()))
+
+    assert _gone_soon(first["pid"])
+    assert _gone_soon(child_pid)
+    assert _answer(second["port"]).startswith("v2 ")
+
+
+async def test_a_backend_that_changed_directory_is_still_stopped(artifact, leftovers):
+    (artifact / "chdir_away").touch()
+    first = await _launch(artifact, "v1", leftovers)
+
+    await _launch(artifact, "v2", leftovers)
+
+    assert _gone_soon(first["pid"])
+
+
+async def test_a_launch_that_never_gets_ready_leaves_nothing_running(artifact, leftovers):
+    first = await _launch(artifact, "v1", leftovers)
+    (artifact / "spawn_child").touch()
+    (artifact / "never_ready").touch()
+
+    result = await _launch(artifact, "v2", leftovers, health_timeout=2.0)
+
+    assert isinstance(result, str) and "did not become ready" in result
+    assert _gone_soon(first["pid"])
+    child_pid = int((artifact / "child-v2.pid").read_text())
+    leftovers.append(child_pid)
+    assert _gone_soon(child_pid)
+    assert not record_path(artifact).exists()
+
+
+async def test_an_early_exit_logs_no_record_warning(artifact, leftovers, caplog):
+    caplog.set_level(logging.WARNING)
+    (artifact / "exit_now").touch()
+
+    result = await _launch(artifact, "v1", leftovers)
+
+    assert isinstance(result, str) and "exited early" in result
+    assert not record_path(artifact).exists()
+    assert not [r for r in caplog.records if "record" in r.getMessage()]
