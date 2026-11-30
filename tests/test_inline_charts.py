@@ -122,7 +122,7 @@ async def test_create_artifact_persists_display(tmp_path):
         "primary": "index.html", "display": "inline",
     })
     assert outcome.ok is True
-    assert "Inline section" in outcome.content
+    assert 'recall_skill(\\"inline-pages\\")' in outcome.content
     assert _metadata(tmp_path)["display"] == "inline"
 
 
@@ -131,7 +131,7 @@ async def test_create_artifact_without_display_is_the_usual_card(tmp_path):
         "name": "Dashboard", "description": "d", "type": "html-app",
     })
     assert outcome.ok is True
-    assert "Inline section" not in outcome.content
+    assert "inline-pages" not in outcome.content
     assert _metadata(tmp_path)["display"] is None
 
 
@@ -285,11 +285,14 @@ def test_the_list_artifacts_tool_mentions_saved_state():
 # ── prompt ──────────────────────────────────────────────────────
 
 
-@pytest.mark.parametrize("surface, expected", [
-    ("desktop", True), ("web", True), ("cli", False), (None, False), ("other", False),
-])
-def test_chart_blocks_follow_the_surface(surface, expected):
-    assert renders_chart_blocks(surface) is expected
+@pytest.mark.parametrize("flag, expected", [(True, True), (False, False), (None, False), ("yes", False)])
+def test_chart_blocks_follow_the_host_flag(flag, expected):
+    assert renders_chart_blocks(SimpleNamespace(inline_visuals=flag)) is expected
+
+
+def test_chart_blocks_are_off_without_the_flag():
+    """A session object that predates the flag (or a bare host) has none of it."""
+    assert renders_chart_blocks(SimpleNamespace()) is False
 
 
 def test_the_block_teaches_both_fences_the_caps_and_the_opt_out():
@@ -342,34 +345,47 @@ def test_no_fences_where_the_chat_cannot_draw_them(proactive, direct_generation)
     assert "IN-REPLY VISUALS" not in prompt
 
 
-def test_the_markdown_variant_no_longer_assumes_a_terminal():
-    prompt = _build(proactive=False, chart_blocks=False, direct_generation=False)
-    assert "CLI terminal" not in prompt
-    assert "The chat is the primary display" in prompt
+def test_the_markdown_variant_speaks_of_the_chat_only_where_it_is_one():
+    cowork = _build(proactive=False, chart_blocks=True, direct_generation=False)
+    assert "CLI terminal" not in cowork
+    assert "The chat is the primary display" in cowork
+    # Standalone anton keeps its pre-ENG-4684 wording.
+    standalone = _build(proactive=False, chart_blocks=False, direct_generation=False)
+    assert "formatted for the CLI terminal" in standalone
+    assert "The chat is the primary display" not in standalone
 
 
 # ── skill ───────────────────────────────────────────────────────
 
 
-def test_the_dashboard_skill_has_the_inline_contract():
-    import anton
+_INLINE_SKILL_MD = Path(__file__).parents[1] / "anton/core/memory/builtin_skills/inline-pages/SKILL.md"
+_DASHBOARD_SKILL_MD = Path(__file__).parents[1] / "anton/core/memory/builtin_skills/build-html-dashboard/SKILL.md"
 
-    body = (
-        Path(anton.__file__).parent / "core/memory/builtin_skills/build-html-dashboard/SKILL.md"
-    ).read_text(encoding="utf-8")
-    inline = body.split('INLINE AND WIDGET (display="inline" or "widget")', 1)[1]
+
+def test_the_inline_skill_has_the_inline_contract():
+    inline = _skill_inline_section()
     for needle in ('data-theme="dark"', ":root[data-theme=\"dark\"]", "600 px", "100vh",
                    "NO NETWORK", "fetch", "echarts@5.5.1", "MutationObserver"):
         assert needle in inline, needle
 
 
-def test_the_dashboard_skill_documents_the_page_api():
-    import anton
+def test_the_inline_skill_sends_the_model_to_the_dashboard_contract_too():
+    text = _INLINE_SKILL_MD.read_text(encoding="utf-8")
+    assert "Recall build-html-dashboard as well" in text
+    assert "Everything in `build-html-dashboard` still holds" in text
+    assert "`build-html-dashboard` item 10" in text
 
-    body = (
-        Path(anton.__file__).parent / "core/memory/builtin_skills/build-html-dashboard/SKILL.md"
-    ).read_text(encoding="utf-8")
-    inline = body.split('INLINE AND WIDGET (display="inline" or "widget")', 1)[1]
+
+def test_the_dashboard_skill_no_longer_mentions_inline_pages():
+    """ENG-4904: inline charts and widgets live in their own skill, so the
+    dashboard skill is the same for every session and needs no trimming."""
+    text = _DASHBOARD_SKILL_MD.read_text(encoding="utf-8")
+    for gone in ("INLINE AND WIDGET", 'display="inline"', 'display="widget"', "widget", "window.anton", "setState"):
+        assert gone not in text, gone
+
+
+def test_the_inline_skill_documents_the_page_api():
+    inline = _skill_inline_section()
     for needle in ("anton.setState(obj)", "32 KB", "`state.json`", "anton.getState()", "anton.onState(cb)",
                    "anton.submit(obj, message)", "if (window.anton)", "Render from the data in the page first",
                    "same slug", "a checklist in that state shape", "api.submit(", "api.onState(apply)"):
@@ -381,11 +397,7 @@ def test_the_dashboard_skill_documents_the_page_api():
 
 
 def _skill_inline_section() -> str:
-    import anton
-
-    body = (
-        Path(anton.__file__).parent / "core/memory/builtin_skills/build-html-dashboard/SKILL.md"
-    ).read_text(encoding="utf-8")
+    body = _INLINE_SKILL_MD.read_text(encoding="utf-8")
     return body.split('INLINE AND WIDGET (display="inline" or "widget")', 1)[1]
 
 
@@ -403,7 +415,7 @@ async def test_create_artifact_persists_a_widget(tmp_path):
         "primary": "index.html", "display": " Widget ",
     })
     assert outcome.ok is True
-    assert "as a widget" in outcome.content and "Inline section" in outcome.content
+    assert "as a widget" in outcome.content and "inline-pages" in outcome.content
     assert _metadata(tmp_path)["display"] == "widget"
 
 
@@ -508,18 +520,20 @@ def _tools(session) -> dict:
     return {t.name: t for t in session.tool_registry.get_tool_defs()}
 
 
-@pytest.mark.parametrize("surface", ["desktop", "web"])
+@pytest.mark.parametrize("surface", ["desktop", "web", None])
 def test_a_cowork_session_offers_display_and_inspect_artifact(make_session, tmp_path, surface):
     from anton.workspace import Workspace
 
-    tools = _tools(make_session(workspace=Workspace(tmp_path), surface=surface))
+    tools = _tools(make_session(workspace=Workspace(tmp_path), surface=surface, inline_visuals=True))
     assert "inspect_artifact" in tools
     assert "display" in tools["create_artifact"].input_schema["properties"]
     assert "display" in tools["update_artifact"].input_schema["properties"]
     assert "widget" in tools["list_artifacts"].description
 
 
-@pytest.mark.parametrize("surface", ["cli", None])
+# A Cowork surface alone is not enough: standalone anton and benchmark runs
+# may report one, and the host's flag is what turns inline visuals on.
+@pytest.mark.parametrize("surface", ["cli", None, "desktop", "web"])
 def test_a_session_without_inline_pages_is_not_offered_display(make_session, tmp_path, surface):
     from anton.workspace import Workspace
 
@@ -531,26 +545,72 @@ def test_a_session_without_inline_pages_is_not_offered_display(make_session, tmp
     assert "widget" not in tools["list_artifacts"].description
 
 
-def test_the_skill_list_drops_the_inline_note_where_the_chat_cannot_draw_it():
-    import yaml
+def _builtin_store(tmp_path):
+    from anton.core.memory.skills import SkillStore
 
-    from anton.core.llm.prompt_builder import INLINE_SKILL_NOTE
+    return SkillStore(root=tmp_path / "skills", builtin_root=_DASHBOARD_SKILL_MD.parents[1])
 
-    skill_md = Path(__file__).parents[1] / "anton/core/memory/builtin_skills/build-html-dashboard/SKILL.md"
-    description = yaml.safe_load(skill_md.read_text(encoding="utf-8").split("---")[1])["description"]
-    # Matched in the skill's real text, so a reworded note fails here.
-    assert INLINE_SKILL_NOTE.search(description)
-    store = SimpleNamespace(list_summaries=lambda: [{"label": "build-html-dashboard", "description": description}])
 
-    def build(chart_blocks):
-        return ChatSystemPromptBuilder().build(
-            conversation_started="2026-11-26T00:00:00+00:00",
-            system_prompt_context=SystemPromptContext(runtime_context="test runtime"),
-            proactive_dashboards=True, output_dir="", skill_store=store, chart_blocks=chart_blocks,
-        )
+@pytest.mark.parametrize("chart_blocks", [True, False])
+def test_the_skill_list_offers_inline_pages_only_with_the_flag(tmp_path, chart_blocks):
+    prompt = ChatSystemPromptBuilder().build(
+        conversation_started="2026-11-26T00:00:00+00:00",
+        system_prompt_context=SystemPromptContext(runtime_context="test runtime"),
+        proactive_dashboards=True, output_dir="", skill_store=_builtin_store(tmp_path),
+        chart_blocks=chart_blocks,
+    )
+    assert ("`inline-pages`" in prompt) is chart_blocks
+    assert ('display="widget"' in prompt) is chart_blocks
+    assert "`build-html-dashboard`" in prompt
 
-    assert 'display="widget"' in build(True)
-    off = build(False)
-    assert 'display="inline"' not in off and "widget" not in off
-    assert "ONLY for writing dashboard or chart HTML BY HAND" in off
-    assert "Not needed to repair a page" in off
+
+@pytest.mark.parametrize("inline_visuals", [True, False])
+async def test_recall_skill_serves_inline_pages_only_with_the_flag(tmp_path, inline_visuals):
+    from anton.core.tools.recall_skill import handle_recall_skill
+
+    session = SimpleNamespace(_skill_store=_builtin_store(tmp_path), history=[], inline_visuals=inline_visuals)
+    outcome = await handle_recall_skill(session, {"label": "inline-pages"})
+    if inline_visuals:
+        assert "INLINE AND WIDGET" in outcome.content
+    else:
+        # Hidden like an unoffered skill: no match, and not offered as the closest one.
+        text = outcome if isinstance(outcome, str) else outcome.content
+        assert "INLINE AND WIDGET" not in text and "inline-pages" not in text.split("Available skills:")[-1]
+
+
+async def test_the_dashboard_skill_is_the_same_with_or_without_the_flag(tmp_path):
+    from anton.core.tools.recall_skill import handle_recall_skill
+
+    def recall(flag):
+        session = SimpleNamespace(_skill_store=_builtin_store(tmp_path), history=[], inline_visuals=flag)
+        return handle_recall_skill(session, {"label": "build-html-dashboard"})
+
+    on, off = await recall(True), await recall(False)
+    assert on.content == off.content
+    assert "widget" not in off.content
+
+
+@pytest.mark.parametrize("proactive", [True, False])
+def test_standalone_prompt_has_no_inline_visuals_text(proactive):
+    """Without the flag the prompt is what it was before ENG-4684 (benchmarks)."""
+    prompt = ChatSystemPromptBuilder().build(
+        conversation_started="2026-11-26T00:00:00+00:00",
+        system_prompt_context=SystemPromptContext(runtime_context="test runtime"),
+        proactive_dashboards=proactive, output_dir="",
+    )
+    for gone in ("IN-REPLY VISUALS", "chartjs", "mermaid", "widget", "inspect_artifact", "setState"):
+        assert gone not in prompt, gone
+    if not proactive:
+        assert "formatted for the CLI terminal" in prompt
+        assert "The terminal is the primary display" in prompt
+
+
+def test_cowork_prompt_speaks_of_the_chat():
+    prompt = ChatSystemPromptBuilder().build(
+        conversation_started="2026-11-26T00:00:00+00:00",
+        system_prompt_context=SystemPromptContext(runtime_context="test runtime"),
+        proactive_dashboards=False, output_dir="", chart_blocks=True,
+    )
+    assert "Format all analysis output as markdown for the chat." in prompt
+    assert "The chat is the primary display" in prompt
+    assert "terminal is the primary display" not in prompt

@@ -1439,7 +1439,7 @@ async def handle_create_artifact(session: "ChatSession", tc_input: dict) -> Tool
             f"Write output files under: {folder}"
             + (f" (primary: {artifact.primary})" if artifact.primary else "")
             + (f" Shown in the chat reply as {'a widget' if artifact.display == 'widget' else 'inline'}: "
-               "follow the Inline section of `recall_skill(\"build-html-dashboard\")`."
+               "follow `recall_skill(\"inline-pages\")` and `recall_skill(\"build-html-dashboard\")`."
                if artifact.display else "")
         ),
         resource_id=artifact.slug,

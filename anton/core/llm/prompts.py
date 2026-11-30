@@ -558,12 +558,14 @@ Changing a report's content or adding sections needs neither: use report_tools \
 """
 
 
+# `{no_proactive_visuals}` and `{primary_display}` say where the reply is read:
+# a terminal for standalone anton, the chat where the host draws in-reply
+# visuals (ENG-4684). See MARKDOWN_OUTPUT_DISPLAY.
 VISUALIZATIONS_MARKDOWN_OUTPUT_FORMAT_PROMPT = """\
-Do NOT proactively create HTML dashboards, chart artifacts, or browser-based visualizations. \
-Format all analysis output as markdown for the chat.
+{no_proactive_visuals}
 
 - Present all results as well-formatted markdown: tables, bullet points, headers, and \
-inline numbers. The chat is the primary display — make it look great there.
+inline numbers. The {primary_display} is the primary display — make it look great there.
 - Use markdown tables for tabular data. Keep columns aligned and readable.
 - Use bold/headers for section structure. Use bullet points for lists.
 - For large datasets, summarize the top N and offer to show more.
@@ -585,7 +587,7 @@ Fallback only if `create_artifact` is unavailable: save to `{output_dir}` \
 # Charts drawn inside the chat reply (ENG-4684). Added to whichever
 # visualization variant is in force, and only where the host renders chart
 # blocks and inline artifacts (`ChatSystemPromptBuilder` gets `chart_blocks`
-# from the session's surface): in a terminal a ```chartjs fence is raw JSON.
+# from the host's `inline_visuals`): in a terminal a ```chartjs fence is raw JSON.
 # Kept out of the `.format` templates above because the examples hold braces.
 IN_REPLY_VISUALS_PROACTIVE_HEAD = """\
 IN-REPLY VISUALS: this chat draws charts and small pages inside your reply. When \
@@ -629,7 +631,7 @@ unprompted. For a single question, use `ask_user` if you have it. A widget is \
 not a deliverable: the app offers no Share or publishing for it and keeps it out \
 of the Artifacts list.
    - The page saves the user's edits and sends them back through the `anton` \
-page API (the skill's Inline section). When the user refers to something they \
+page API (the `inline-pages` skill). When the user refers to something they \
 did or picked in an inline artifact or widget ("what did I pick", "use these \
 settings", "go with what I selected"), call `inspect_artifact` first and answer \
 from it: it shows the page's saved state, its form controls with their values, \
@@ -657,8 +659,9 @@ slug, nothing rebuilt.
 block cannot give (range tabs like 1D/5D/1M, toggles, linked views, a small \
 dashboard) and that still fits in a message: the same call with \
 display="inline". Its page state works as in rung 3.
-   For rungs 3 and 4, call `recall_skill("build-html-dashboard")` and write \
-the page yourself by its Inline section, not with generate_artifact. It renders \
+   For rungs 3 and 4, call `recall_skill("inline-pages")` and \
+`recall_skill("build-html-dashboard")`, and write the page yourself by \
+inline-pages, not with generate_artifact. It renders \
 live inside your reply, sandboxed and with no network, so every byte of data is \
 in the page.
 5. FULL ARTIFACT: large data, multi-chart dashboards, reports, anything the \
@@ -672,6 +675,27 @@ flowchart LR
   Trial --> Churned
 ```\
 """
+
+
+# The markdown output format's display wording, keyed by whether the host
+# draws in-reply visuals (ENG-4684): a chart block is not an HTML chart, and
+# the reply is a chat, not a terminal. False is the standalone wording.
+MARKDOWN_OUTPUT_DISPLAY = {
+    False: {
+        "no_proactive_visuals": (
+            "Do NOT proactively create HTML dashboards, charts, or browser-based visualizations. "
+            "All analysis output should be formatted for the CLI terminal."
+        ),
+        "primary_display": "terminal",
+    },
+    True: {
+        "no_proactive_visuals": (
+            "Do NOT proactively create HTML dashboards, chart artifacts, or browser-based "
+            "visualizations. Format all analysis output as markdown for the chat."
+        ),
+        "primary_display": "chat",
+    },
+}
 
 
 def in_reply_visuals(*, proactive: bool) -> str:
