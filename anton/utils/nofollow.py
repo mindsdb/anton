@@ -134,13 +134,16 @@ def _require_lone_regular_file(fd: int, *, shown: Path | str) -> None:
 
 
 def open_append_nofollow(root: Path | str, path: Path | str) -> int:
-    """A descriptor for appending to ``path`` below ``root``, created if missing.
+    """A descriptor for appending to and reading ``path`` below ``root``, created if missing.
 
     Refuses a symlink at ``path`` or any folder above it below ``root``, and
     anything but a regular file with no other hard link, so a link agent code
-    planted can't send the write outside ``root``.
+    planted can't send the write outside ``root``. Opened nonblocking, so a
+    FIFO at the name can't stall the caller before that check refuses it; the
+    flag has no effect on a regular file. Readable, so the caller can read
+    back what it wrote from this same file instead of reopening the name.
     """
-    fd = open_nofollow(root, path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    fd = open_nofollow(root, path, os.O_RDWR | os.O_APPEND | os.O_CREAT | _O_NONBLOCK, 0o644)
     try:
         _require_lone_regular_file(fd, shown=path)
     except BaseException:

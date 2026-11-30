@@ -305,3 +305,121 @@ def test_the_seatbelt_sandbox_narrows_a_tools_file_scope_and_never_widens_it(lay
     # This conversation's attachment stays readable.
     mine = layout.attachment / "upload.csv"
     assert under_policy(None, mine, layout.sandbox, outside=REFUSED_OUTSIDE) is None
+
+
+# ── host reads and writes held to the sandbox ───────────────────────────────
+
+
+class _SandboxedSession:
+    """A session whose pads run under ``sandbox``, for the host's own tools."""
+
+    def __init__(self, base: Path, sandbox: SeatbeltSandbox) -> None:
+        self._workspace = SimpleNamespace(base=base, artifacts_dir=base / ".anton" / "artifacts")
+        self._session_id = "conv-1"
+        self._turn_count = 0
+        self._artifacts_touched: set[str] = set()
+        self._data_vault = None
+        self._scratchpads = SimpleNamespace(cell_sandbox=None, seatbelt_sandbox=sandbox)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows follows links")
+async def test_read_text_file_reads_the_file_it_approved_not_one_swapped_in(layout, monkeypatch):
+    from anton.core.tools import file_access
+    from anton.core.tools.tool_handlers import handle_read_text_file
+
+    page = layout.project / "notes.txt"
+    page.write_text("approved\n")
+    approve = file_access.under_policy
+
+    def approve_then_swap(reason, resolved, policy, *, outside):
+        verdict = approve(reason, resolved, policy, outside=outside)
+        resolved.unlink()
+        resolved.symlink_to(layout.home / ".master_key")
+        return verdict
+
+    session = _SandboxedSession(layout.project, layout.sandbox)
+    assert (await handle_read_text_file(session, {"path": "notes.txt"})).ok
+    monkeypatch.setattr(file_access, "under_policy", approve_then_swap)
+    outcome = await handle_read_text_file(session, {"path": "notes.txt"})
+
+    assert not outcome.ok
+    assert "MARKER" not in outcome.content
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows follows links")
+def test_the_markup_check_reads_no_page_the_sandbox_denies(layout):
+    from anton.core.tools.tool_handlers import _ChangedPage, _markup_shown_as_text
+
+    hidden = layout.home / "escaped.html"
+    hidden.write_text("<p>&lt;div class=x&gt;secret&lt;/div&gt;</p>")
+    store = SimpleNamespace(root=layout.project / "artifacts")
+    page_path = store.root / "app" / "index.html"
+    page_path.parent.mkdir(parents=True)
+    page_path.symlink_to(hidden)
+    page = _ChangedPage(slug="app", path=page_path, edited=True, size=100)
+
+    assert _markup_shown_as_text(store, [page], read_policy=layout.sandbox) == {}
+
+
+class _SandboxedPool:
+    def __init__(self, sandbox: SeatbeltSandbox) -> None:
+        self.seatbelt_sandbox = sandbox
+
+    async def venv_python(self, slug):
+        return sys.executable
+
+    async def get_or_create(self, slug):
+        return SimpleNamespace()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no FIFOs on Windows")
+async def test_a_fifo_at_the_backend_log_does_not_stall_the_launch(layout):
+    import asyncio
+
+    from anton.core.artifacts.backend_launcher import launch_artifact_backend
+
+    folder = layout.project / "artifacts" / "app"
+    folder.mkdir(parents=True)
+    (folder / "backend.py").write_text("raise SystemExit(1)\n")
+    os.mkfifo(folder / "backend.log")
+
+    result = await asyncio.wait_for(
+        launch_artifact_backend(
+            slug="app", artifact_folder=folder, scratchpad_pool=_SandboxedPool(layout.sandbox), tracked_backends={},
+        ),
+        timeout=10,
+    )
+    assert isinstance(result, str) and result.startswith("Error: could not open the backend log")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows follows links")
+async def test_the_backend_log_is_anchored_at_the_granted_project(layout, tmp_path):
+    """The folder above the artifact sits inside the agent-writable project, so
+    a link there must not carry the host's write outside it."""
+    from anton.core.artifacts.backend_launcher import launch_artifact_backend
+
+    elsewhere = tmp_path / "elsewhere" / "app"
+    elsewhere.mkdir(parents=True)
+    (elsewhere / "backend.py").write_text("raise SystemExit(1)\n")
+    (layout.project / "artifacts").symlink_to(tmp_path / "elsewhere")
+
+    result = await launch_artifact_backend(
+        slug="app", artifact_folder=layout.project / "artifacts" / "app",
+        scratchpad_pool=_SandboxedPool(layout.sandbox), tracked_backends={},
+    )
+    assert isinstance(result, str) and result.startswith("Error: could not open the backend log")
+    assert not (elsewhere / "backend.log").exists()
+
+
+def test_the_failure_tail_comes_from_the_validated_file_not_its_name(tmp_path):
+    from anton.core.artifacts.backend_launcher import _scrubbed_log_tail
+
+    log = tmp_path / "backend.log"
+    fd = os.open(log, os.O_RDWR | os.O_CREAT | os.O_APPEND)
+    try:
+        os.write(fd, b"backend said this\n")
+        log.unlink()
+        log.write_text("a planted file in its place\n")
+        assert _scrubbed_log_tail(fd) == "backend said this\n"
+    finally:
+        os.close(fd)

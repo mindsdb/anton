@@ -188,21 +188,29 @@ def build_backend_env(
     return env
 
 
-def _open_backend_log(folder: Path, *, sandboxed: bool):
+def _open_backend_log(folder: Path, *, trusted_root: Path | None):
     """The artifact's backend log, opened for append in this process.
 
     Agent code can write the artifact folder, so the open follows no link at
     the log itself and accepts only a regular file with no other hard link.
-    Under the desktop's Seatbelt sandbox a linked artifact folder is refused
-    too; without one the host follows it as it always has.
+    Under the desktop's Seatbelt sandbox, ``trusted_root`` is the project the
+    host granted, and the open follows no link anywhere below it, so the log
+    must sit inside that project. Without a sandbox the host follows a linked
+    artifact folder as it always has.
     """
-    if sandboxed:
-        root, log = folder.parent, folder / BACKEND_LOG_FILENAME
+    if trusted_root is not None:
+        root, log = trusted_root, folder / BACKEND_LOG_FILENAME
     else:
         root = Path(os.path.realpath(folder))
         log = root / BACKEND_LOG_FILENAME
     fd = open_append_nofollow(root, log)
     return os.fdopen(fd, "ab", buffering=0)
+
+
+def _trusted_root(pool: object) -> Path | None:
+    """The project the desktop's Seatbelt sandbox grants, or None without one."""
+    seatbelt = seatbelt_of(pool)
+    return None if seatbelt is None else seatbelt.project_dir
 
 
 def parse_requirements(text: str) -> list[str]:
@@ -247,13 +255,22 @@ class ScratchpadPoolLike(Protocol):
     #     async install_packages(packages: list[str]) -> str
 
 
-def _scrubbed_log_tail(log_path: Path) -> str:
+#: How much of the backend log's end is read for its tail.
+_LOG_TAIL_WINDOW = 256 * 1024
+
+
+def _scrubbed_log_tail(log_fd: int) -> str:
     """Return the last 2000 characters of the backend log, scrubbed first.
 
-    Scrubbed before the cut, so a cut between a key and its token cannot strip
-    the key. Blocking, and the log grows across relaunches: run it in a thread.
+    Read from the descriptor the launcher validated, never by name. Scrubbed
+    before the cut, so a cut between a key and its token cannot strip the key;
+    the window read is far wider than the tail kept. Blocking: run it in a
+    thread.
     """
-    return scrub_output(log_path.read_text(errors="replace"))[-2000:]
+    size = os.fstat(log_fd).st_size
+    start = max(0, size - _LOG_TAIL_WINDOW)
+    data = os.pread(log_fd, size - start, start)
+    return scrub_output(data.decode("utf-8", errors="replace"))[-2000:]
 
 
 async def launch_artifact_backend(
@@ -339,7 +356,7 @@ async def launch_artifact_backend(
                 f"({datetime.now(timezone.utc).isoformat(timespec='seconds')}) ===\n"
             )
             try:
-                with _open_backend_log(folder, sandboxed=seatbelt_of(scratchpad_pool) is not None) as install_log:
+                with _open_backend_log(folder, trusted_root=_trusted_root(scratchpad_pool)) as install_log:
                     install_log.write(banner.encode("utf-8"))
                     install_log.write(install_result.encode("utf-8"))
                     install_log.write(b"\n")
@@ -384,121 +401,126 @@ async def launch_artifact_backend(
         cmd, env = seatbelt.wrap(cmd), seatbelt.child_env(env)
     log_path = folder / BACKEND_LOG_FILENAME
     try:
-        log_fd = _open_backend_log(folder, sandboxed=seatbelt is not None)
+        log_fd = _open_backend_log(folder, trusted_root=_trusted_root(scratchpad_pool))
     except OSError as exc:
         return f"Error: could not open the backend log: {exc}"
-
-    # PR_SET_PDEATHSIG so the backend dies with the parent on Linux. macOS
-    # has no equivalent; we rely on caller-side reap there.
-    preexec_fn = None
-    if sys.platform.startswith("linux"):
-        def _set_pdeathsig() -> None:
-            try:
-                import ctypes
-
-                libc = ctypes.CDLL("libc.so.6", use_errno=True)
-                PR_SET_PDEATHSIG = 1
-                libc.prctl(PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)
-            except Exception:
-                pass
-
-        preexec_fn = _set_pdeathsig
-
+    # The failure tail is read from this validated file, not reopened by name.
+    tail_fd = os.dup(log_fd.fileno())
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            cwd=str(folder),
-            stdout=log_fd,
-            stderr=log_fd,
-            stdin=asyncio.subprocess.DEVNULL,
-            preexec_fn=preexec_fn,
-            env=env,
-        )
-    except OSError as exc:
-        log_fd.close()
-        return f"Error: failed to spawn backend: {exc}"
-    finally:
-        try:
-            log_fd.close()
-        except OSError:
-            pass
 
-    # Readiness — try HTTP first, fall back to TCP-connect. HTTP 4xx
-    # still counts as "process is alive and answering" → ready.
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + health_timeout
-    ready = False
-    last_err: str | None = None
-    while loop.time() < deadline:
-        if proc.returncode is not None:
-            tail = ""
+        # PR_SET_PDEATHSIG so the backend dies with the parent on Linux. macOS
+        # has no equivalent; we rely on caller-side reap there.
+        preexec_fn = None
+        if sys.platform.startswith("linux"):
+            def _set_pdeathsig() -> None:
+                try:
+                    import ctypes
+
+                    libc = ctypes.CDLL("libc.so.6", use_errno=True)
+                    PR_SET_PDEATHSIG = 1
+                    libc.prctl(PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)
+                except Exception:
+                    pass
+
+            preexec_fn = _set_pdeathsig
+
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                cwd=str(folder),
+                stdout=log_fd,
+                stderr=log_fd,
+                stdin=asyncio.subprocess.DEVNULL,
+                preexec_fn=preexec_fn,
+                env=env,
+            )
+        except OSError as exc:
+            log_fd.close()
+            return f"Error: failed to spawn backend: {exc}"
+        finally:
             try:
-                tail = await asyncio.to_thread(_scrubbed_log_tail, log_path)
+                log_fd.close()
             except OSError:
                 pass
-            return (
-                f"Error: backend exited early (rc={proc.returncode}) before "
-                f"binding to :{port}.\nLog tail:\n{tail}"
-            )
-        url = f"http://127.0.0.1:{port}{health_path}"
-        try:
-            await asyncio.wait_for(
-                loop.run_in_executor(
-                    None, lambda: urllib.request.urlopen(url, timeout=1).close()
-                ),
-                timeout=1.5,
-            )
-            ready = True
-            break
-        except urllib.error.HTTPError:
-            ready = True
-            break
-        except Exception as exc:
-            last_err = str(exc)
+
+        # Readiness — try HTTP first, fall back to TCP-connect. HTTP 4xx
+        # still counts as "process is alive and answering" → ready.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + health_timeout
+        ready = False
+        last_err: str | None = None
+        while loop.time() < deadline:
+            if proc.returncode is not None:
+                tail = ""
+                try:
+                    tail = await asyncio.to_thread(_scrubbed_log_tail, tail_fd)
+                except OSError:
+                    pass
+                return (
+                    f"Error: backend exited early (rc={proc.returncode}) before "
+                    f"binding to :{port}.\nLog tail:\n{tail}"
+                )
+            url = f"http://127.0.0.1:{port}{health_path}"
             try:
-                await loop.run_in_executor(
-                    None,
-                    lambda: socket.create_connection(
-                        ("127.0.0.1", port), timeout=0.5
-                    ).close(),
+                await asyncio.wait_for(
+                    loop.run_in_executor(
+                        None, lambda: urllib.request.urlopen(url, timeout=1).close()
+                    ),
+                    timeout=1.5,
                 )
                 ready = True
                 break
-            except OSError:
-                await asyncio.sleep(0.2)
+            except urllib.error.HTTPError:
+                ready = True
+                break
+            except Exception as exc:
+                last_err = str(exc)
+                try:
+                    await loop.run_in_executor(
+                        None,
+                        lambda: socket.create_connection(
+                            ("127.0.0.1", port), timeout=0.5
+                        ).close(),
+                    )
+                    ready = True
+                    break
+                except OSError:
+                    await asyncio.sleep(0.2)
 
-    if not ready:
-        try:
-            proc.terminate()
+        if not ready:
             try:
-                await asyncio.wait_for(proc.wait(), timeout=2)
-            except asyncio.TimeoutError:
-                proc.kill()
-                await proc.wait()
-        except ProcessLookupError:
-            pass
-        tail = ""
-        try:
-            tail = await asyncio.to_thread(_scrubbed_log_tail, log_path)
-        except OSError:
-            pass
-        return (
-            f"Error: backend did not become ready on :{port} within "
-            f"{health_timeout}s (last error: {last_err}).\nLog tail:\n{tail}"
-        )
+                proc.terminate()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2)
+                except asyncio.TimeoutError:
+                    proc.kill()
+                    await proc.wait()
+            except ProcessLookupError:
+                pass
+            tail = ""
+            try:
+                tail = await asyncio.to_thread(_scrubbed_log_tail, tail_fd)
+            except OSError:
+                pass
+            return (
+                f"Error: backend did not become ready on :{port} within "
+                f"{health_timeout}s (last error: {last_err}).\nLog tail:\n{tail}"
+            )
 
-    tracked_backends[slug] = {
-        "proc": proc,
-        "port": port,
-        "pid": proc.pid,
-        "log_path": str(log_path),
-    }
+        tracked_backends[slug] = {
+            "proc": proc,
+            "port": port,
+            "pid": proc.pid,
+            "log_path": str(log_path),
+        }
 
-    return {
-        "slug": slug,
-        "port": port,
-        "pid": proc.pid,
-        "url": f"http://127.0.0.1:{port}",
-        "log_path": str(log_path),
-        "proc": proc,
-    }
+        return {
+            "slug": slug,
+            "port": port,
+            "pid": proc.pid,
+            "url": f"http://127.0.0.1:{port}",
+            "log_path": str(log_path),
+            "proc": proc,
+        }
+    finally:
+        os.close(tail_fd)

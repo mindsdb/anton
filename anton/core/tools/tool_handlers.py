@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import logging
 import os
@@ -18,6 +19,7 @@ from anton.core.backends.base import Cell
 from anton.core.backends.sandbox import CellSandbox, ReadPolicy, cell_sandbox_of, read_policy_of
 from anton.core.tools.registry import ToolOutcome
 from anton.core.tools.side_effect import SideEffectResult, now_iso
+from anton.utils.nofollow import read_bytes_nofollow
 from anton.core.utils.scratchpad import (
     SCRATCHPAD_ACTIONS,
     WRITE_REFUSED_READ_ONLY,
@@ -669,7 +671,9 @@ def _check_pages(
     put_back: set[PageKey] = set()
     out_of_repairs: set[PageKey] = set()
     edited = frozenset(page.key(store) for page in pages if page.edited)
-    static_findings = _markup_shown_as_text(store, pages)
+    static_findings = _markup_shown_as_text(
+        store, pages, read_policy=read_policy if read_policy is not None else cell_sandbox
+    )
 
     def _repairs_left_after(page: _ChangedPage) -> int:
         """The repair cells PAGE has left this turn once this check is done.
@@ -998,17 +1002,22 @@ def lint_changed_artifact_files(
     return replace(checked, messages=messages + checked.messages)
 
 
-def _markup_shown_as_text(store, pages: list[_ChangedPage]) -> dict[PageKey, str]:
+def _markup_shown_as_text(
+    store, pages: list[_ChangedPage], *, read_policy: "ReadPolicy | None" = None
+) -> dict[PageKey, str]:
     """A finding for each page this cell wrote that shows HTML tags as text.
     Escaped markup loads without an error, so no browser check fails such a page."""
-    from anton.core.artifacts import report_tools
+    from anton.core.artifacts import render_check, report_tools
 
     found: dict[PageKey, str] = {}
     for page in pages:
         if not page.edited or page.size > _ARTIFACT_LINT_SIZE_CEILING:
             continue
         try:
-            shown = report_tools.shown_markup(page.path.read_text(encoding="utf-8", errors="replace"))
+            # Read as the render check reads it: held to the read policy, no
+            # link at the page or above it, bounded.
+            raw = render_check.read_page_bytes(page.path, cell_sandbox=read_policy)
+            shown = report_tools.shown_markup(raw.decode("utf-8", errors="replace"))
         except OSError:
             continue
         if shown:
@@ -3773,9 +3782,20 @@ def _read_text_file(
         )
 
     try:
+        # Under a read policy the approved path is read once, without following
+        # a link at it or above it and only as a lone regular file, so a name
+        # swapped after the check can't put another file in its place.
+        data = None
+        if reader is not None:
+            try:
+                data = read_bytes_nofollow(resolved.anchor, resolved, limit=text_file.MAX_FILE_BYTES)
+            except OSError as exc:
+                if exc.errno == errno.EFBIG:
+                    raise text_file.FileTooLargeError from exc
+                raise
         result = text_file.read_text_range(
             resolved, shown, start_line, end_line,
-            line_numbers=_flag(tc_input.get("line_numbers")),
+            line_numbers=_flag(tc_input.get("line_numbers")), data=data,
         )
     except text_file.FileTooLargeError:
         limit_mb = text_file.MAX_FILE_BYTES // (1024 * 1024)
