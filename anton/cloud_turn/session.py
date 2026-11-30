@@ -37,6 +37,7 @@ from urllib.parse import urlsplit
 
 from anton.cloud_turn.contract import TurnRequestV1, TurnSkillEntry, parse_turn_skills
 from anton.cloud_turn.host_tools import CloudHostTools, proxy_tool_defs
+from anton.cloud_turn.scheduled_connectors import blocked_connector_tool
 from anton.core.llm.tracing import HARNESS_ANTON
 from anton.core.memory.always_on_skills import AlwaysOnSkill, render_always_on_skills
 from anton.core.tools.connector_draft import ConnectorDraftBox, connector_draft_tool
@@ -96,7 +97,7 @@ CLOUD_TOOL_ALLOWLIST = frozenset(
         # unknown-name check when it withholds the tool.
         "generate_image",
         # Read-only over one artifact folder's state.json / snapshot.json.
-        # Core registers it only on a Cowork surface (web for a pod), so the
+        # Core registers it only where the host declared `inline_visuals`, so the
         # session exempts it from the unknown-name check when withheld.
         "inspect_artifact",
     }
@@ -1170,6 +1171,11 @@ def build_cloud_chat_session(
         draft_tool = connector_draft_tool(connector_drafts)
         extra_tools.append(draft_tool)
         tool_allowlist |= {draft_tool.name}
+    if request.scheduled_excluded_connectors and not request.interactive:
+        report_tool = blocked_connector_tool(request.scheduled_excluded_connectors)
+        if report_tool.name not in tool_allowlist:
+            extra_tools.append(report_tool)
+            tool_allowlist |= {report_tool.name}
 
     # Tools the host runs, offered only with a bridge to carry their answers.
     # A name another tool of this turn has, or one core may register, is
@@ -1241,6 +1247,9 @@ def build_cloud_chat_session(
         # Whether cowork renders a tool's message to the user (UI turns do,
         # channel turns do not); only the request can say.
         tool_messages=request.tool_messages,
+        # Whether the client draws chart blocks, inline artifacts and widgets
+        # (ENG-4684); off, none of it reaches the session.
+        inline_visuals=request.inline_visuals,
         # The user's UI language (ENG-4149); the session drops a bad value.
         ui_locale=request.ui_locale,
         cortex=cortex,                      # org memory; writes are reported, not stored
