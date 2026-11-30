@@ -1,8 +1,9 @@
 """Fire-and-forget analytics events.
 
 Each event carries its name, a timestamp, an installation ID, and any
-action-specific measurements supplied by the caller. The agent's usage
-events exclude messages, files, page text, and web addresses.
+action-specific measurements supplied by the caller. Events omit message
+text, tool output, and file contents. Browser events omit page text and
+visited URLs.
 
 Where these events actually land
 ================================
@@ -49,8 +50,10 @@ When the host supplies them, the event also carries the user's account ID
 linking it to the account's existing PostHog person record. Otherwise the
 installation ID supplies the ``distinct_id``.
 
-Still never sent, by any caller: message text, prompts, tool output, file
-paths, credentials, hostnames, or email addresses.
+Datasource and model names are sent as supplied. An unrecognized response
+to the CLI's "Connect to" prompt becomes the datasource engine on the
+connection-attempt event, even if it is a URL. A model name can likewise
+contain a local file path.
 
 Guarantees:
   • Never blocks the caller.

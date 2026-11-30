@@ -9,7 +9,9 @@ Anton sends usage events so MindsDB can understand how people use the agent. For
 
 ## What is sent
 
-Each event includes the action name, a timestamp, and an installation ID. Some events include details about the action, such as a datasource engine, package name, model name, duration, or token count. Agent events exclude prompts, messages, tool output, file contents and paths, credentials, page text, web addresses, hostnames, and email addresses.
+Each event includes the action name, a timestamp, and an installation ID. Some events include a datasource engine, package name, model name, duration, or token count. Agent events omit prompts, messages, tool output, and file contents. Browser events omit page text and visited URLs.
+
+Anton sends datasource and model names as supplied. If you type an unrecognized URL at the CLI's “Connect to” prompt, the connection-attempt event includes that URL as the datasource engine, even if you cancel setup. If your model name is a local file path, the completed-turn event includes that path.
 
 **When you're signed in to MindsHub Cowork**, the completed-turn event also carries your account and organization IDs. MindsDB uses your account ID to associate the turn with the analytics profile that Cowork uses for your account. Cowork desktop also includes the installation ID on its own signed-in events, so MindsDB can link events from the same installation even when an agent event carries only the installation ID. Standalone Anton CLI turns omit the account and organization IDs.
 
@@ -29,23 +31,21 @@ Anton posts these events directly to PostHog Inc., a US analytics processor. The
 - `scratchpad_package_installed` reports a package installed in a scratchpad.
 - `browser_jev_step`, `browser_human_check`, and `browser_hand_over_waits` report browser steps, human checks, and handoffs. Their properties describe the actions, such as which step the agent took and the kind of check a site showed.
 
+When a conversation ID is available, `turn_completed` and `tool_completed` both carry it. MindsDB can use that ID to link the events to the conversation's trace.
+
 Anton sends other events by HTTP GET to the MindsDB-operated collector at `ANTON_ANALYTICS_URL`, which forwards supported events to PostHog. Events sent directly to PostHog use an HTTPS POST body, keeping their properties out of the URL.
 
 ## Opting out
 
-Set the environment variable:
+To stop CLI usage events from startup, run this in your shell before launching Anton:
 
 ```bash
 export ANTON_ANALYTICS_ENABLED=false
 ```
 
-Or add it to your workspace config (`.anton/.env`):
+To use a workspace setting, add `ANTON_ANALYTICS_ENABLED=false` to its `.anton/.env` and launch Anton from that workspace. With `anton --folder` started elsewhere, the startup event uses the launch directory's configuration. Global files can override the workspace value at startup. Of the global files, `~/.cowork/.env` takes precedence over `~/.anton/.env` when both set the same variable. See the [configuration order](/configure/env-vars#the-env-loading-chain).
 
-```text
-ANTON_ANALYTICS_ENABLED=false
-```
-
-Restart Anton for the setting to take effect. In Cowork desktop, turn off agent usage events in Settings and restart the app. This stops all agent events, including browser tool events. The desktop app continues sending its own analytics.
+In Cowork desktop, turn off agent usage events in Settings and restart the app. This stops the local agent's events, including browser tool events. The desktop app continues sending its own analytics.
 
 ### Turning off one transport only
 
@@ -55,8 +55,4 @@ An empty `ANTON_ANALYTICS_URL` stops every agent event. Changing it to another c
 ANTON_POSTHOG_KEY=
 ```
 
-To turn off agent events across workspaces, put `ANTON_ANALYTICS_ENABLED=false` in the
-global `~/.anton/.env`.
-See [Environment variables](/configure/env-vars) for how the config files are
-loaded, and [Security model](/configure/security) for the full picture of
-what leaves your machine.
+See [Security model](/configure/security) for other data that leaves your machine.

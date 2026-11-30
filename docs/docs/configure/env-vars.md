@@ -12,16 +12,16 @@ they are all available for scripting and overrides.
 
 ## The .env loading chain
 
-Anton reads configuration from three locations:
+At startup, Anton reads the following files in order. A later file overrides an earlier one when both set the same variable.
 
-1. `.env` in the current directory
-2. `.anton/.env` in the workspace (project-local config)
-3. `~/.anton/.env` (global config — LLM keys, search keys)
+1. `.env` in the directory where you launch Anton
+2. `.anton/.env` in that same directory
+3. `~/.anton/.env`
+4. `~/.cowork/.env`
 
-Variables set in your actual shell environment always take precedence over
-values from any file. Setup flows write LLM and search provider keys to the
-global file so they carry across workspaces, and workspace-specific settings
-to the local one.
+Shell environment variables take precedence over all four files. With `anton --folder`, the CLI loads the selected workspace's environment after the startup event. To stop usage events from startup with any launch directory, export `ANTON_ANALYTICS_ENABLED=false` in your shell before running Anton.
+
+Setup flows save LLM and search provider keys globally so you can use them across workspaces. Workspace-specific settings go in the local file.
 
 ## Providers and models
 
