@@ -104,6 +104,8 @@ def _lint_target(target: str) -> list[HtmlFinding] | None:
     # - a bare `electron` binary loads argv[1] as the app to run;
     # - a packaged app ignores argv[1] (it always loads its own app.asar) and
     #   picks the runner up from the env instead, in its lint-mode entry point.
+    # --ozone-platform=headless keeps Electron off X11, whose cursor code
+    # segfaults on a long HOME; Chromium outside Linux ignores the switch.
     env = {
         **os.environ,
         "ANTON_HTML_LINT_TARGET": target,
@@ -111,7 +113,13 @@ def _lint_target(target: str) -> list[HtmlFinding] | None:
     }
     try:
         proc = subprocess.run(
-            [browser, str(_RUNNER_SCRIPT), "--headless=new", "--disable-gpu"],
+            [
+                browser,
+                str(_RUNNER_SCRIPT),
+                "--headless=new",
+                "--disable-gpu",
+                "--ozone-platform=headless",
+            ],
             env=env,
             capture_output=True,
             timeout=TIMEOUT_SECONDS,

@@ -135,6 +135,24 @@ def test_lint_url_hands_the_runner_the_url_as_target(monkeypatch):
     assert seen["target"] == "http://127.0.0.1:5000"
 
 
+def test_browser_starts_without_x11_and_keeps_the_runner_first(monkeypatch, clean_page: Path):
+    import subprocess
+
+    from anton.core.artifacts import html_lint
+
+    seen: dict = {}
+
+    def fake_run(cmd, env, **kw):
+        seen["argv"] = cmd
+        return subprocess.CompletedProcess(cmd, 0, stdout="RESULT_JSON_START\n{}\nRESULT_JSON_END\n", stderr="")
+    monkeypatch.setattr(html_lint, "discover_browser", lambda: "/usr/bin/electron")
+    monkeypatch.setattr(html_lint.subprocess, "run", fake_run)
+    assert lint_html(clean_page, cell_sandbox=None) == []
+    argv = seen["argv"]
+    assert argv[1] == str(html_lint._RUNNER_SCRIPT)
+    assert "--ozone-platform=headless" in argv[2:]
+
+
 @pytest.fixture
 def served_broken_page(tmp_path: Path):
     """The broken page over http, on a loopback port: the runner treats the
