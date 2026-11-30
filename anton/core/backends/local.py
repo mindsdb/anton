@@ -24,7 +24,7 @@ from anton.core.backends.sandbox import (
     SandboxUnavailable,
     SandboxedSpawn,
     agent_env,
-    overlay_key_allowed,
+    overlay_for_agent_code,
     parent_value_passes,
     validate_pad_name,
 )
@@ -275,19 +275,6 @@ def _overlay_where_the_filter_drops_the_parent(
 
 
 _WINDOWS = sys.platform == "win32"
-
-
-def _overlay_for_agent_code(overlay: dict[str, str], *, windows: bool) -> dict[str, str]:
-    """The workspace ``.env`` keys agent code may get, before they are laid over the env.
-
-    A key that could repoint the interpreter, the loader or the folders of
-    agent code is dropped (``overlay_key_allowed``). On Windows, where
-    ``os.environ`` names are uppercase, keys are uppercased first, because
-    every later rule compares names exactly.
-    """
-    if windows:
-        overlay = {key.upper(): value for key, value in overlay.items()}
-    return {key: value for key, value in overlay.items() if overlay_key_allowed(key)}
 
 
 def _utf8_env(base: "os._Environ[str] | dict[str, str]") -> dict[str, str]:
@@ -622,6 +609,24 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         """The sandbox policy this pad's agent code runs under, or None for none."""
         return self._cell_sandbox
 
+    @property
+    def inherit_server_env(self) -> bool:
+        """Whether this pad's agent code keeps the server's environment (the CLI)."""
+        return self._inherit_server_env
+
+    def _unsandboxed_check_env(self) -> dict[str, str]:
+        """The environment for a health check or install started with no policy.
+
+        Both run the venv's Python, where agent code can plant a ``.pth`` file
+        or a package build backend, so they get the allowlist a cell gets,
+        with only this pad's own ``DS_*``. A host that keeps the server's
+        environment (the CLI) keeps it here too.
+        """
+        env = _utf8_env(os.environ)
+        if self._inherit_server_env:
+            return env
+        return agent_env(env, ds_env=self._scratchpad_ds_env or {}, host_basics=True)
+
     def _sandboxed_check_env(self) -> dict[str, str]:
         """The server's environment for a sandboxed health check or install, before the allowlist.
 
@@ -931,6 +936,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                 [self._venv_python, "-c", "print('ok')"],
                 capture_output=True,
                 timeout=5,
+                env=self._unsandboxed_check_env(),
             )
             ok = result.returncode == 0 and "ok" in result.stdout.decode("utf-8", errors="replace")
             if not ok:
@@ -1233,7 +1239,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         filtered = policy is not None or not self._inherit_server_env
         overlay = self._workspace_env_overlay
         if filtered and overlay:
-            overlay = _overlay_for_agent_code(overlay, windows=_WINDOWS)
+            overlay = overlay_for_agent_code(overlay, windows=_WINDOWS)
         # Before the DS_* strip, so a project .env cannot smuggle a credential.
         overlaid = _apply_workspace_overlay(env, overlay)
         # The pad's log is the cell output the model reads, so its calls send
@@ -2238,9 +2244,9 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
-                # Same UTF-8 mode as the scratchpad process, so pip/uv output on a
-                # non-UTF-8 host locale doesn't come back as mojibake (ENG-824).
-                env=_utf8_env(os.environ),
+                # UTF-8 mode, so pip/uv output on a non-UTF-8 host locale
+                # doesn't come back as mojibake (ENG-824).
+                env=self._unsandboxed_check_env(),
             )
         else:
             # pip runs the venv's Python and any build backend it fetches, so

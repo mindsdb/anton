@@ -21,11 +21,22 @@ def test_pythonpath_dir_contains_only_anton_state():
     ).resolve()
 
 
-def test_build_env_prepends_isolated_dir_to_pythonpath():
-    env = build_backend_env({"PYTHONPATH": "/existing"})
+def test_build_env_prepends_isolated_dir_to_pythonpath(monkeypatch):
+    monkeypatch.setenv("PYTHONPATH", "/existing")
+    env = build_backend_env(None)
     parts = env["PYTHONPATH"].split(os.pathsep)
     assert parts[0] == _anton_state_pythonpath_dir()
     assert "/existing" in parts
+
+
+def test_a_project_dotenv_cannot_set_the_backends_pythonpath(monkeypatch):
+    """The rule a cell follows: a .env must not repoint the interpreter. A
+    host that keeps the server's environment (the CLI) keeps the old merge."""
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+
+    assert build_backend_env({"PYTHONPATH": "/planted"})["PYTHONPATH"] == _anton_state_pythonpath_dir()
+    cli = build_backend_env({"PYTHONPATH": "/planted"}, inherit_server_env=True)
+    assert "/planted" in cli["PYTHONPATH"].split(os.pathsep)
 
 
 def test_build_env_without_existing_pythonpath():
@@ -57,13 +68,15 @@ def test_ds_env_replaces_inherited_ds_vars(monkeypatch):
     assert env["PATH"] == os.environ["PATH"]  # non-DS_ vars still inherited
 
 
-def test_ds_env_none_keeps_inherited_ds_vars(monkeypatch):
-    """Callers that route DS_* through extra_env keep the old behaviour."""
+def test_ds_env_none_keeps_inherited_ds_vars_only_for_the_cli(monkeypatch):
+    """Callers that route DS_* through extra_env keep the old merge, but only
+    a CLI backend gets the server's own DS_*, as only a CLI cell does."""
     monkeypatch.setenv("DS_LEFTOVER__PASSWORD", "inherited")
 
-    env = build_backend_env(None)
-
-    assert env["DS_LEFTOVER__PASSWORD"] == "inherited"
+    assert build_backend_env(None, inherit_server_env=True)["DS_LEFTOVER__PASSWORD"] == "inherited"
+    env = build_backend_env({"DS_ROUTED__HOST": "routed"})
+    assert "DS_LEFTOVER__PASSWORD" not in env
+    assert env["DS_ROUTED__HOST"] == "routed"
 
 
 def test_empty_ds_env_still_strips(monkeypatch):
@@ -232,8 +245,14 @@ def test_both_launch_paths_build_ds_env_through_the_shared_helper():
 
 
 class _PoolWithHostPython:
+    def __init__(self, pad: object | None = None) -> None:
+        self.pad = pad if pad is not None else SimpleNamespace()
+
     async def venv_python(self, slug):
         return sys.executable
+
+    async def get_or_create(self, slug):
+        return self.pad
 
 
 _LOGGED_TOKEN = "FAKE0tok3nZr1xK2mN4pL7vT9wY3sB6dF"

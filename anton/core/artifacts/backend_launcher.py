@@ -30,7 +30,13 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from anton.core.artifacts.store import BACKEND_LOG_FILENAME
-from anton.core.backends.sandbox import BACKENDS_OFF_MESSAGE, cell_sandbox_of
+from anton.core.backends.sandbox import (
+    BACKENDS_OFF_MESSAGE,
+    agent_env,
+    cell_sandbox_of,
+    inherits_server_env,
+    overlay_for_agent_code,
+)
 from anton.utils.datasources import scrub_output
 
 
@@ -137,8 +143,16 @@ def _anton_state_pythonpath_dir() -> str:
 def build_backend_env(
     extra_env: dict[str, str] | None,
     ds_env: dict[str, str] | None = None,
+    *,
+    inherit_server_env: bool = False,
 ) -> dict[str, str]:
-    """Subprocess env: inherited environ + extra_env, with anton_state on PYTHONPATH.
+    """Subprocess env: the server's environment + extra_env, with anton_state on PYTHONPATH.
+
+    The backend is agent code, so the result is the allowlist a cell gets
+    (``sandbox.agent_env``), with ``extra_env`` judged as a workspace .env,
+    and none of the server's own ``DS_*``. Only a host that keeps the
+    server's environment for its agent code (the CLI,
+    ``inherit_server_env=True``) passes all of it on.
 
     Public: `generate_artifact.verifiers.verify_backend` imports the artifact
     backend in the same venv (introspection subprocess) and must see the same
@@ -152,13 +166,19 @@ def build_backend_env(
     artifact.
     """
     env = {**os.environ}
+    overlay = dict(extra_env or {})
+    if not inherit_server_env:
+        env = {key: value for key, value in env.items() if not key.startswith("DS_")}
+        overlay = overlay_for_agent_code(overlay, windows=sys.platform == "win32")
     # Before the strip, so a caller's DS_* survive only when ds_env is None;
     # a project .env cannot add one to a backend that declared its own.
-    env.update(extra_env or {})
+    env.update(overlay)
     if ds_env is not None:
         for key in [k for k in env if k.startswith("DS_")]:
             del env[key]
         env.update(ds_env)
+    if not inherit_server_env:
+        env = agent_env(env, overlay_keys=overlay, host_basics=True)
     isolated = _anton_state_pythonpath_dir()
     existing = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = isolated + (os.pathsep + existing if existing else "")
@@ -286,13 +306,14 @@ async def launch_artifact_backend(
             "has run yet to provision the venv."
         )
 
+    # venv_python made the pad, so this only looks it up.
+    pad = await scratchpad_pool.get_or_create(slug)
     req_path = folder / "requirements.txt"
     if req_path.is_file():
         packages = parse_requirements(req_path.read_text(encoding="utf-8"))
         if packages:
             from datetime import datetime, timezone
 
-            pad = await scratchpad_pool.get_or_create(slug)
             install_result = await pad.install_packages(packages)
             banner = (
                 f"\n=== requirements.txt install "
@@ -360,7 +381,7 @@ async def launch_artifact_backend(
             stderr=log_fd,
             stdin=asyncio.subprocess.DEVNULL,
             preexec_fn=preexec_fn,
-            env=build_backend_env(extra_env, ds_env),
+            env=build_backend_env(extra_env, ds_env, inherit_server_env=inherits_server_env(pad)),
         )
     except OSError as exc:
         log_fd.close()

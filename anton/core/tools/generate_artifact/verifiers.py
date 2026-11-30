@@ -22,7 +22,13 @@ from anton.core.artifacts.geography import GeographyRequirement, check_geography
 from anton.core.artifacts.html_lint import lint_html, lint_url
 from anton.core.artifacts.render_check import RenderFinding
 from anton.core.artifacts.report_tools import shown_markup
-from anton.core.backends.sandbox import CellSandbox, SandboxedSpawn, cell_sandbox_of
+from anton.core.backends.sandbox import (
+    CellSandbox,
+    SandboxedSpawn,
+    agent_env,
+    cell_sandbox_of,
+    inherits_server_env,
+)
 from anton.core.utils.scratchpad import install_call_failed
 from anton.utils.datasources import scrub_output
 
@@ -1166,15 +1172,14 @@ async def _spawn_check(
 ) -> _Check:
     """Start one verifier check, through the sandbox launcher when the pool has a policy.
 
-    With no policy the call is the verifier's original one: no `env` keyword
-    when `env` is None, so the child inherits the server's environment.
+    With no policy the child gets `env` as given; None means the server's own.
     """
     if policy is None:
         return _Check(await asyncio.create_subprocess_exec(
             *argv,
             cwd=str(cwd),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            **({} if env is None else {"env": env}),
+            env=env,
         ))
     launch = policy.launch(argv, env=policy.child_env(env or {}))
     try:
@@ -1226,7 +1231,11 @@ def _sandboxed_check_env(ds_env: dict[str, str] | None) -> dict[str, str]:
 
 
 async def _check_backend_syntax(
-    venv_python: str, artifact_path: Path, *, policy: CellSandbox | None = None
+    venv_python: str,
+    artifact_path: Path,
+    *,
+    policy: CellSandbox | None = None,
+    inherit_server_env: bool = False,
 ) -> str | None:
     """Compile `backend.py` with the backend's own interpreter.
 
@@ -1236,12 +1245,20 @@ async def _check_backend_syntax(
     the stdlib module; `-B` disables bytecode writes regardless of env. `-I`
     also drops an inherited `PYTHONUTF8`, so `-X utf8` keeps stderr in UTF-8,
     which is how it is decoded here.
+
+    The venv's Python still reads its site-packages' `.pth` files, which
+    agent code can write, so with no policy the check gets the allowlist,
+    unless the host keeps the server's environment (`inherit_server_env`).
     """
+    if policy is not None or inherit_server_env:
+        env = None
+    else:
+        env = agent_env(dict(os.environ), ds_env={}, host_basics=True)
     check = await _spawn_check(
         policy=policy,
         argv=[venv_python, "-I", "-B", "-X", "utf8", "-c", _SYNTAX_CHECK_SCRIPT],
         cwd=artifact_path,
-        env=None,
+        env=env,
     )
     finished = await _finish_check(check, timeout=_COMPILE_TIMEOUT if policy is not None else None)
     if finished is None:
@@ -1338,7 +1355,9 @@ async def verify_backend(
     policy = cell_sandbox_of(scratchpad_pool)
 
     try:
-        compile_error = await _check_backend_syntax(venv_python, artifact_path, policy=policy)
+        compile_error = await _check_backend_syntax(
+            venv_python, artifact_path, policy=policy, inherit_server_env=inherits_server_env(pad)
+        )
     except asyncio.TimeoutError:
         return VerifyResult(errors=[f"backend.py compile timed out after {_COMPILE_TIMEOUT:.0f}s."]), \
             _ds_keys(source)
@@ -1356,7 +1375,11 @@ async def verify_backend(
         policy=policy,
         argv=[venv_python, "-B", "-c", _INTROSPECT_SCRIPT],
         cwd=artifact_path,
-        env=build_backend_env(None, ds_env) if policy is None else _sandboxed_check_env(ds_env),
+        env=(
+            build_backend_env(None, ds_env, inherit_server_env=inherits_server_env(pad))
+            if policy is None
+            else _sandboxed_check_env(ds_env)
+        ),
     )
     finished = await _finish_check(check, timeout=import_timeout)
     if finished is None:

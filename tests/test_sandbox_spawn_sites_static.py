@@ -290,6 +290,83 @@ def test_every_site_that_runs_agent_code_calls_the_launcher():
     assert not skipped, f"These sites run agent code without calling CellSandbox.launch(): {skipped}"
 
 
+#: Sites that start agent code when no policy is set. The child must get an
+#: environment built for agent code, passed as `env=`: no keyword, or one read
+#: straight from `os.environ`, hands it every secret the server holds.
+AGENT_CODE_ENV_SITES = frozenset(
+    {(rel, fn) for rel, fn, _label, kind, _reason in ALLOWLIST if kind == LAUNCHER}
+    | {
+        ("core/backends/local.py", "LocalScratchpadRuntime._verify_venv_python"),
+        ("core/artifacts/backend_launcher.py", "launch_artifact_backend"),
+    }
+)
+
+
+class _CallVisitor(_Visitor):
+    """The spawn calls, with the function each sits in."""
+
+    def __init__(self, *args) -> None:
+        super().__init__(*args)
+        self.calls: list[tuple[str, str, ast.Call]] = []
+
+    def visit_Call(self, node: ast.Call) -> None:
+        if _spawn_label(node.func, self._modules, self._callables) is not None:
+            self.calls.append((self.rel, self._enclosing(), node))
+        super().visit_Call(node)
+
+
+def _spawn_calls(source: str, rel: str) -> list[tuple[str, str, ast.Call]]:
+    tree = ast.parse(source)
+    visitor = _CallVisitor(rel, *_aliases(tree))
+    visitor.visit(tree)
+    return visitor.calls
+
+
+def _env_problem(call: ast.Call) -> str | None:
+    """Why ``call``'s environment could be the server's, or None."""
+    env = next((kw.value for kw in call.keywords if kw.arg == "env"), None)
+    if env is None:
+        return "passes no env=, so the child inherits the server's environment"
+    for node in ast.walk(env):
+        if isinstance(node, ast.Attribute) and node.attr == "environ":
+            return "builds env= straight from os.environ"
+    return None
+
+
+def test_agent_code_started_with_no_policy_gets_an_environment_built_for_it():
+    problems: list[str] = []
+    covered: set[tuple[str, str]] = set()
+    for rel, fn in sorted(AGENT_CODE_ENV_SITES):
+        source = (ANTON_ROOT / rel).read_text(encoding="utf-8")
+        for _rel, enclosing, call in _spawn_calls(source, rel):
+            if enclosing != fn:
+                continue
+            covered.add((rel, fn))
+            problem = _env_problem(call)
+            if problem is not None:
+                problems.append(f"  {rel}:{call.lineno}: {fn} {problem}")
+    assert not problems, (
+        "Agent code must start with the allowlisted environment (sandbox.agent_env), "
+        "or the server's only where the host keeps it (inherits_server_env):\n" + "\n".join(problems)
+    )
+    assert covered == AGENT_CODE_ENV_SITES, f"No spawn call found at {sorted(AGENT_CODE_ENV_SITES - covered)}"
+
+
+@pytest.mark.parametrize(
+    ("body", "flagged"),
+    [
+        ("subprocess.run([v])", True),
+        ("subprocess.run([v], env=os.environ)", True),
+        ("subprocess.run([v], env=dict(os.environ))", True),
+        ("subprocess.run([v], env={**os.environ, 'A': '1'})", True),
+        ("subprocess.run([v], env=build(v))", False),
+    ],
+)
+def test_the_env_check_flags_the_servers_environment(body, flagged):
+    (call,) = [c for _r, _f, c in _spawn_calls(f"import os, subprocess\ndef f(v):\n    {body}\n", "x.py")]
+    assert (_env_problem(call) is not None) is flagged
+
+
 def _found(source: str) -> list[tuple[str, str, str]]:
     tree = ast.parse(source)
     visitor = _Visitor("x.py", *_aliases(tree))

@@ -399,6 +399,19 @@ def overlay_key_allowed(key: str) -> bool:
     return key not in _OVERLAY_DENIED_NAMES and not key.startswith(_OVERLAY_DENIED_PREFIXES)
 
 
+def overlay_for_agent_code(overlay: Mapping[str, str], *, windows: bool) -> dict[str, str]:
+    """The workspace ``.env`` keys agent code may get, before they are laid over the env.
+
+    A key that could repoint the interpreter, the loader or the folders of
+    agent code is dropped (``overlay_key_allowed``). On Windows, where
+    ``os.environ`` names are uppercase, keys are uppercased first, because
+    every later rule compares names exactly.
+    """
+    if windows:
+        overlay = {key.upper(): value for key, value in overlay.items()}
+    return {key: value for key, value in overlay.items() if overlay_key_allowed(key)}
+
+
 def parent_value_passes(key: str, *, host_basics: bool) -> bool:
     """Whether ``agent_env`` keeps the value the parent itself holds for ``key``."""
     return _env_key_allowed(key, frozenset(), host_basics=host_basics)
@@ -777,6 +790,16 @@ def cell_sandbox_of(pool: object) -> CellSandbox | None:
     if policy is None or isinstance(policy, CellSandbox):
         return policy
     raise TypeError(f"cell_sandbox is {type(policy).__name__}, not a CellSandbox")
+
+
+def inherits_server_env(pad: object) -> bool:
+    """Whether ``pad``'s host keeps the server's environment for its agent code.
+
+    Only the CLI does (``inherit_server_env=True``). A pad that doesn't say,
+    or says anything but True, gets the allowlist, so a new runtime or a
+    host's own pool wrapper can't hand the server's secrets on by omission.
+    """
+    return getattr(pad, "inherit_server_env", False) is True
 
 
 def _require_normal_absolute(path: Path) -> None:

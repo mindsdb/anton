@@ -3,8 +3,8 @@
 Each test captures one real spawn site's argv, environment, cwd and keyword
 arguments under a fixed parent environment, and compares them with literal
 expectations. Every spawn is the call it was before the sandbox existed,
-except the cell's environment: it is the allowlisted one unless the pad is
-built for the CLI, which keeps the server's.
+except its environment: a spawn of agent code gets the allowlisted one,
+unless the pad is built for the CLI, which keeps the server's.
 """
 
 from __future__ import annotations
@@ -53,6 +53,16 @@ def parent_env(monkeypatch) -> dict[str, str]:
 def _environ() -> dict[str, str]:
     """The parent environment as the spawn saw it (pytest adds its own marker)."""
     return dict(os.environ)
+
+
+# What the allowlist keeps of _PARENT_ENV: no server secret, no inherited
+# DS_*, no loader variable, and the mirror's URL without its password.
+_ALLOWLISTED = {
+    "PATH": "/usr/bin:/bin",
+    "HOME": "/home/anton",
+    "ANTON_OPENAI_API_KEY": "anton-openai-key",
+    "PIP_INDEX_URL": "https://mirror.internal/simple",
+}
 
 
 class _Proc:
@@ -174,10 +184,11 @@ async def test_a_cli_cell_spawn_keeps_the_servers_environment(tmp_path, monkeypa
     }
 
 
-def test_the_venv_health_check_is_unchanged(tmp_path, monkeypatch, parent_env):
+@pytest.mark.parametrize("cli", [False, True], ids=["cowork", "cli"])
+def test_the_venv_health_check_gets_the_agent_code_environment(tmp_path, monkeypatch, parent_env, cli):
     import subprocess
 
-    pad = _pad(tmp_path)
+    pad = _pad(tmp_path, inherit_server_env=cli)
     calls: list[tuple[tuple, dict]] = []
 
     def capture(*args, **kwargs):
@@ -186,7 +197,10 @@ def test_the_venv_health_check_is_unchanged(tmp_path, monkeypatch, parent_env):
 
     monkeypatch.setattr(subprocess, "run", capture)
     assert pad._verify_venv_python() is True
-    assert calls == [(([pad._venv_python, "-c", "print('ok')"],), {"capture_output": True, "timeout": 5})]
+    env = {**(_environ() if cli else _ALLOWLISTED), "PYTHONUTF8": "1"}
+    assert calls == [
+        (([pad._venv_python, "-c", "print('ok')"],), {"capture_output": True, "timeout": 5, "env": env})
+    ]
 
 
 @pytest.mark.parametrize(
@@ -196,9 +210,12 @@ def test_the_venv_health_check_is_unchanged(tmp_path, monkeypatch, parent_env):
         ("/fake/uv", lambda py: ("/fake/uv", "pip", "install", "--python", py, "pandas")),
     ],
 )
-async def test_the_package_install_is_unchanged(tmp_path, monkeypatch, parent_env, uv, expected_argv):
+@pytest.mark.parametrize("cli", [False, True], ids=["cowork", "cli"])
+async def test_the_package_install_gets_the_agent_code_environment(
+    tmp_path, monkeypatch, parent_env, uv, expected_argv, cli
+):
     monkeypatch.setattr(LocalScratchpadRuntime, "_find_uv", staticmethod(lambda: uv))
-    pad = _pad(tmp_path)
+    pad = _pad(tmp_path, inherit_server_env=cli)
     monkeypatch.setattr(pad, "_verify_venv_python", lambda: True)
     calls: list[tuple[tuple, dict]] = []
 
@@ -214,7 +231,7 @@ async def test_the_package_install_is_unchanged(tmp_path, monkeypatch, parent_en
             {
                 "stdout": asyncio.subprocess.PIPE,
                 "stderr": asyncio.subprocess.STDOUT,
-                "env": {**_environ(), "PYTHONUTF8": "1"},
+                "env": {**(_environ() if cli else _ALLOWLISTED), "PYTHONUTF8": "1"},
             },
         )
     ]
@@ -223,17 +240,19 @@ async def test_the_package_install_is_unchanged(tmp_path, monkeypatch, parent_en
 class _VerifierPool:
     """A pool as the verifier sees one: no sandbox policy attribute."""
 
-    def __init__(self, python: str) -> None:
+    def __init__(self, python: str, *, cli: bool = False) -> None:
         self._python = python
+        self._cli = cli
 
     async def get_or_create(self, name):
-        return SimpleNamespace(install_packages=None)
+        return SimpleNamespace(install_packages=None, inherit_server_env=self._cli)
 
     async def venv_python(self, name):
         return self._python
 
 
-async def test_the_verifier_checks_are_unchanged(tmp_path, monkeypatch, parent_env):
+@pytest.mark.parametrize("cli", [False, True], ids=["cowork", "cli"])
+async def test_the_verifier_checks_get_the_agent_code_environment(tmp_path, monkeypatch, parent_env, cli):
     artifact = tmp_path / "artifact"
     artifact.mkdir()
     (artifact / "backend.py").write_text("app = None\n", encoding="utf-8")
@@ -246,7 +265,7 @@ async def test_the_verifier_checks_are_unchanged(tmp_path, monkeypatch, parent_e
 
     monkeypatch.setattr(verifiers.asyncio, "create_subprocess_exec", capture)
     await verifiers.verify_backend(
-        scratchpad_pool=_VerifierPool("/venv/bin/python"), slug="x", artifact_path=artifact
+        scratchpad_pool=_VerifierPool("/venv/bin/python", cli=cli), slug="x", artifact_path=artifact
     )
 
     pythonpath = str(Path(tempfile.gettempdir()) / "anton_state_pp")
@@ -257,6 +276,7 @@ async def test_the_verifier_checks_are_unchanged(tmp_path, monkeypatch, parent_e
                 "cwd": str(artifact),
                 "stdout": asyncio.subprocess.PIPE,
                 "stderr": asyncio.subprocess.PIPE,
+                "env": None if cli else _ALLOWLISTED,
             },
         ),
         (
@@ -265,13 +285,18 @@ async def test_the_verifier_checks_are_unchanged(tmp_path, monkeypatch, parent_e
                 "cwd": str(artifact),
                 "stdout": asyncio.subprocess.PIPE,
                 "stderr": asyncio.subprocess.PIPE,
-                "env": {**_environ(), "PYTHONPATH": pythonpath, "PYTHONDONTWRITEBYTECODE": "1"},
+                "env": {
+                    **(_environ() if cli else _ALLOWLISTED),
+                    "PYTHONPATH": pythonpath,
+                    "PYTHONDONTWRITEBYTECODE": "1",
+                },
             },
         ),
     ]
 
 
-async def test_the_backend_launch_is_unchanged(tmp_path, monkeypatch, parent_env):
+@pytest.mark.parametrize("cli", [False, True], ids=["cowork", "cli"])
+async def test_the_backend_launch_gets_the_agent_code_environment(tmp_path, monkeypatch, parent_env, cli):
     folder = tmp_path / "artifacts" / "app"
     folder.mkdir(parents=True)
     (folder / "backend.py").write_text("print('hi')\n", encoding="utf-8")
@@ -286,7 +311,7 @@ async def test_the_backend_launch_is_unchanged(tmp_path, monkeypatch, parent_env
     result = await backend_launcher.launch_artifact_backend(
         slug="app",
         artifact_folder=folder,
-        scratchpad_pool=_VerifierPool("/venv/bin/python"),
+        scratchpad_pool=_VerifierPool("/venv/bin/python", cli=cli),
         tracked_backends={},
         extra_args=["--flag"],
         extra_env={"FROM_DOTENV": "1"},
@@ -297,7 +322,7 @@ async def test_the_backend_launch_is_unchanged(tmp_path, monkeypatch, parent_env
     args, kwargs = seen["args"], seen["kwargs"]
     assert args[:3] == ("/venv/bin/python", str((folder / "backend.py").resolve()), "--port")
     assert args[3].isdigit() and args[4:] == ("--flag",)
-    env = {k: v for k, v in _environ().items() if not k.startswith("DS_")}
+    env = {k: v for k, v in (_environ() if cli else _ALLOWLISTED).items() if not k.startswith("DS_")}
     env.update(
         FROM_DOTENV="1",
         DS_PG_MAIN__PASSWORD="artifact-ds",

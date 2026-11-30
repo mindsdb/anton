@@ -24,10 +24,9 @@ import anton.core.backends.local as local
 from anton.core.backends.local import (
     LocalScratchpadRuntime,
     _apply_workspace_overlay,
-    _overlay_for_agent_code,
     _overlay_where_the_filter_drops_the_parent,
 )
-from anton.core.backends.sandbox import agent_env
+from anton.core.backends.sandbox import agent_env, overlay_for_agent_code
 
 _WINDOWS = sys.platform == "win32"
 
@@ -188,7 +187,7 @@ async def test_a_dotenv_never_replaces_a_host_folder_name_the_cell_keeps_from_th
 def _windows_child(parent: dict[str, str], dotenv: dict[str, str]) -> dict[str, str]:
     """The cell's env built the way ``_start_process`` builds it on Windows."""
     env = dict(parent)
-    overlay = _overlay_for_agent_code(dotenv, windows=True)
+    overlay = overlay_for_agent_code(dotenv, windows=True)
     overlaid = _apply_workspace_overlay(env, overlay)
     overlaid += _overlay_where_the_filter_drops_the_parent(env, overlay, overlaid, host_basics=True)
     return agent_env(env, overlay_keys=overlaid, ds_env={}, host_basics=True)
