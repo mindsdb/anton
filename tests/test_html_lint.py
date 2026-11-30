@@ -141,10 +141,6 @@ def test_lint_url_hands_the_runner_the_url_as_target(monkeypatch):
 
 
 def test_browser_starts_without_x11_and_keeps_the_runner_first(monkeypatch, clean_page: Path):
-    import subprocess
-
-    from anton.core.artifacts import html_lint
-
     seen: dict = {}
 
     def fake_run(cmd, env, **kw):
@@ -166,8 +162,9 @@ def _browser_that(monkeypatch, run) -> None:
     monkeypatch.setattr(html_lint.subprocess, "run", run)
 
 
-def _lint_failure_lines(caplog) -> list[dict]:
+def _lint_failure_lines(caplog, monkeypatch) -> list[dict]:
     """Each lint failure warning, as a host's structured formatter writes it."""
+    monkeypatch.setenv("LOG_FORMAT", "json")
     formatter = make_formatter()
     return [json.loads(formatter.format(record)) for record in caplog.records
             if record.name == html_lint.__name__]
@@ -180,7 +177,7 @@ def test_a_browser_that_exits_without_a_result_logs_its_exit_code(
         cmd, returncode, stdout="", stderr=_PRIVATE_STDERR))
     with caplog.at_level(logging.WARNING, logger=html_lint.__name__):
         assert lint_html(clean_page, cell_sandbox=None) is None
-    (line,) = _lint_failure_lines(caplog)
+    (line,) = _lint_failure_lines(caplog, monkeypatch)
     assert line["message"] == f"HTML lint returned no result: browser exit {shown}"
     assert (line["event"], line["reason"]) == ("html_lint_failed", "no_result")
     assert isinstance(line["duration_ms"], int)
@@ -194,7 +191,7 @@ def test_a_browser_that_times_out_logs_a_timeout(monkeypatch, caplog, clean_page
     _browser_that(monkeypatch, timed_out)
     with caplog.at_level(logging.WARNING, logger=html_lint.__name__):
         assert lint_html(clean_page, cell_sandbox=None) is None
-    (line,) = _lint_failure_lines(caplog)
+    (line,) = _lint_failure_lines(caplog, monkeypatch)
     assert (line["event"], line["reason"]) == ("html_lint_failed", "timeout")
     assert "secret-page-text" not in json.dumps(line)
 
@@ -206,7 +203,7 @@ def test_a_browser_that_cannot_start_logs_the_error_class_not_its_path(
     _browser_that(monkeypatch, cannot_start)
     with caplog.at_level(logging.WARNING, logger=html_lint.__name__):
         assert lint_html(clean_page, cell_sandbox=None) is None
-    (line,) = _lint_failure_lines(caplog)
+    (line,) = _lint_failure_lines(caplog, monkeypatch)
     assert (line["reason"], line["error_class"]) == ("spawn_failed", "PermissionError")
     assert "/home/someone" not in json.dumps(line)
 
