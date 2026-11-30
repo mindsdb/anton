@@ -67,6 +67,9 @@ dependencies = [
     # replaced the old in-memory test helper; pin the major version.
     "mcp>=2,<3",
     "structlog==26.1.0",
+    # Finds and stops an artifact backend a previous session launched, with its
+    # child processes, on Linux, macOS and Windows (core/artifacts/backend_record.py).
+    "psutil>=7.0",
 ]
 
 [project.optional-dependencies]
