@@ -225,13 +225,20 @@ async def test_the_package_install_gets_the_agent_code_environment(
 
     monkeypatch.setattr(local.asyncio, "create_subprocess_exec", capture)
     assert await pad.install_packages(["pandas"]) == "installed"
+    argv = list(expected_argv(pad._venv_python))
+    env = {**(_environ() if cli else _ALLOWLISTED), "PYTHONUTF8": "1"}
+    if not cli and uv is None:
+        # pip reads PIP_INDEX_URL, whose URL has a password: it moves to pip's
+        # own command line, and the build code pip starts never inherits it.
+        argv[-1:-1] = ["--index-url", _PARENT_ENV["PIP_INDEX_URL"]]
+        env.pop("PIP_INDEX_URL")
     assert calls == [
         (
-            expected_argv(pad._venv_python),
+            tuple(argv),
             {
                 "stdout": asyncio.subprocess.PIPE,
                 "stderr": asyncio.subprocess.STDOUT,
-                "env": {**(_environ() if cli else _ALLOWLISTED), "PYTHONUTF8": "1"},
+                "env": env,
             },
         )
     ]

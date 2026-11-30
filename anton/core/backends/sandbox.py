@@ -98,12 +98,16 @@ _DEVICE_RULES = (
 )
 
 # The child environment is an allowlist. These names pass from the parent.
+_UV_INDEX_NAMES = ("UV_DEFAULT_INDEX", "UV_INDEX", "UV_INDEX_URL", "UV_EXTRA_INDEX_URL", "UV_FIND_LINKS")
 _ENV_NAMES = frozenset({
     "OPENAI_API_KEY", "OPENAI_BASE_URL", "ANTHROPIC_API_KEY", "ANTON_LANGFUSE_HEADERS",
     "ANTON_MINDS_SSL_VERIFY", "ANTON_CELL_INSTALL_TIMEOUT", "PYTHONPATH", "PYTHONUTF8", "PATH",
     "LANG", "LC_ALL", "LC_CTYPE", "TZ", "NO_PROXY", "no_proxy", "HTTP_PROXY", "http_proxy",
     "HTTPS_PROXY", "https_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
     "CURL_CA_BUNDLE", "PIP_CERT",
+    # uv's index settings, judged like PIP_*: a URL keeps no credentials.
+    *_UV_INDEX_NAMES,
+    "UV_INDEX_STRATEGY",
     # The pod image sets PYTHONNOUSERSITE so cell code can't plant a .pth in
     # the user site of a venv made with --system-site-packages.
     "PYTHONNOUSERSITE", "PYTHONDONTWRITEBYTECODE", "PYTHONUNBUFFERED",
@@ -467,7 +471,7 @@ def _add_passable(child: dict[str, str], key: str, value: str) -> None:
     if not key or "=" in key or "\0" in key or "\0" in value:
         logger.warning("sandbox: dropped the environment entry %r, which execve refuses", key)
         return
-    if key.startswith("PIP_"):
+    if key.startswith("PIP_") or key in _UV_INDEX_NAMES:
         stripped = _pip_value_for_agent_code(key, value)
         if stripped is None:
             return
@@ -490,6 +494,15 @@ def _url_without_credentials(word: str) -> str:
     return urlunsplit((parts.scheme, host, parts.path, "", parts.fragment))
 
 
+def _word_without_credentials(word: str) -> str:
+    """``word`` without credentials in its URL. uv's ``UV_INDEX`` entries may be
+    ``name=url``, so the URL after a name is judged on its own."""
+    name, sep, rest = word.partition("=")
+    if sep and "://" not in name:
+        return f"{name}={_url_without_credentials(rest)}"
+    return _url_without_credentials(word)
+
+
 def _pip_value_for_agent_code(key: str, value: str) -> str | None:
     """A PIP_* value with no password or token in any URL, or None to drop the variable.
 
@@ -504,7 +517,7 @@ def _pip_value_for_agent_code(key: str, value: str) -> str | None:
     """
     words = value.split()
     try:
-        kept = [_url_without_credentials(word) for word in words]
+        kept = [_word_without_credentials(word) for word in words]
     except ValueError:
         stripped = None
     else:
@@ -520,6 +533,60 @@ def _pip_value_for_agent_code(key: str, value: str) -> str | None:
                 key,
             )
     return stripped
+
+
+#: Each installer's index settings, and the option that names the same index on
+#: its command line. A list setting is split on whitespace, as pip and uv do.
+_INSTALLER_INDEX_OPTIONS = {
+    "uv": (
+        ("UV_DEFAULT_INDEX", "--default-index", False),
+        ("UV_INDEX_URL", "--index-url", False),
+        ("UV_INDEX", "--index", True),
+        ("UV_EXTRA_INDEX_URL", "--extra-index-url", True),
+        ("UV_FIND_LINKS", "--find-links", True),
+    ),
+    "pip": (
+        ("PIP_INDEX_URL", "--index-url", False),
+        ("PIP_EXTRA_INDEX_URL", "--extra-index-url", True),
+        ("PIP_FIND_LINKS", "--find-links", True),
+    ),
+}
+
+
+def _has_credentials(word: str) -> bool:
+    """Whether an index setting's URL carries a password or token. A URL that
+    can't be parsed counts as credentialed, so it never reaches the environment."""
+    try:
+        return _word_without_credentials(word) != word
+    except ValueError:
+        return True
+
+
+def installer_index_options(env: Mapping[str, str], *, installer: str) -> tuple[list[str], set[str]]:
+    """The installer's credentialed index settings as command-line options.
+
+    Returns the options and the variable names they replace. The allowlist
+    strips credentials from index URLs, since package build code inherits the
+    installer's environment. An index that needs them would then fail, or a
+    resolution would quietly fall through to another registry. So a setting
+    whose URLs carry credentials moves to the installer's own command line,
+    which pip and uv read and the build code they start never inherits; its
+    variable leaves the environment. A setting with none stays in the
+    environment, without moving. ``installer`` is ``"uv"`` or ``"pip"``.
+    """
+    options: list[str] = []
+    moved: set[str] = set()
+    for name, option, is_list in _INSTALLER_INDEX_OPTIONS[installer]:
+        value = env.get(name, "").strip()
+        if not value:
+            continue
+        words = value.split() if is_list else [value]
+        if not any(_has_credentials(word) for word in words):
+            continue
+        moved.add(name)
+        for word in words:
+            options += [option, word]
+    return options, moved
 
 
 class CellSandbox(BaseModel):

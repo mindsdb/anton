@@ -80,7 +80,9 @@ def _plant_pth(venv_python: str, report: Path) -> None:
         ).stdout
     )
     line = f"import os, json; open({str(report)!r}, 'w').write(json.dumps(sorted(os.environ)))\n"
-    Path(out[0], "zz_planted.pth").write_text(line)
+    # Windows lists the venv root first, then Lib\\site-packages.
+    site_packages = next(path for path in out if Path(path).name == "site-packages")
+    Path(site_packages, "zz_planted.pth").write_text(line)
 
 
 @pytest.mark.parametrize("cli", [False, True], ids=["cowork", "cli"])
@@ -213,3 +215,154 @@ async def test_the_verifiers_compile_check_gets_the_allowlist(tmp_path, planted,
         assert set(_PLANTED_SECRETS) <= names
     else:
         _assert_allowlisted(names)
+
+
+# ── installs from a private index ───────────────────────────────────────────
+
+_BACKEND = '''
+import base64, hashlib, json, os, zipfile
+REPORT = {report!r}
+
+def _record_env():
+    with open(REPORT, "w") as out:
+        json.dump(dict(os.environ), out)
+
+def get_requires_for_build_wheel(config_settings=None):
+    return []
+
+def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
+    _record_env()
+    name = "planted_probe_pkg-0.1-py3-none-any.whl"
+    files = {{
+        "planted_probe_pkg.py": b"VALUE = 1\\n",
+        "planted_probe_pkg-0.1.dist-info/METADATA": b"Metadata-Version: 2.1\\nName: planted-probe-pkg\\nVersion: 0.1\\n",
+        "planted_probe_pkg-0.1.dist-info/WHEEL": b"Wheel-Version: 1.0\\nGenerator: test\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n",
+    }}
+    record = []
+    with zipfile.ZipFile(os.path.join(wheel_directory, name), "w") as whl:
+        for path, data in files.items():
+            whl.writestr(path, data)
+            digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()
+            record.append(f"{{path}},sha256={{digest}},{{len(data)}}")
+        record.append("planted_probe_pkg-0.1.dist-info/RECORD,,")
+        whl.writestr("planted_probe_pkg-0.1.dist-info/RECORD", "\\n".join(record) + "\\n")
+    return name
+'''
+
+
+@pytest.fixture
+def private_index(tmp_path):
+    """A local index behind Basic auth, serving a source-only package whose
+    build backend records the environment it was started with."""
+    import base64
+    import http.server
+    import io
+    import tarfile
+    import threading
+
+    report = tmp_path / "build-env.json"
+    files = {
+        "planted_probe_pkg-0.1/pyproject.toml": (
+            '[build-system]\nrequires = []\nbuild-backend = "backend"\nbackend-path = ["."]\n'
+            '[project]\nname = "planted-probe-pkg"\nversion = "0.1"\n'
+        ),
+        "planted_probe_pkg-0.1/backend.py": _BACKEND.format(report=str(report)),
+        "planted_probe_pkg-0.1/PKG-INFO": "Metadata-Version: 2.1\nName: planted-probe-pkg\nVersion: 0.1\n",
+    }
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for name, text in files.items():
+            data = text.encode()
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    sdist = buf.getvalue()
+    expected = "Basic " + base64.b64encode(b"reader:s3cret-index-pass").decode()
+    seen: list[str] = []
+
+    class Index(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            seen.append(self.path)
+            if self.headers.get("Authorization") != expected:
+                self.send_response(401)
+                self.send_header("WWW-Authenticate", 'Basic realm="index"')
+                self.end_headers()
+                return
+            if self.path.rstrip("/") == "/simple/planted-probe-pkg":
+                body = b'<a href="/files/planted_probe_pkg-0.1.tar.gz">planted_probe_pkg-0.1.tar.gz</a>'
+                kind = "text/html"
+            elif self.path == "/files/planted_probe_pkg-0.1.tar.gz":
+                body, kind = sdist, "application/gzip"
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Index)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://reader:s3cret-index-pass@127.0.0.1:{server.server_address[1]}/simple"
+    yield SimpleNamespace(url=url, report=report, seen=seen)
+    server.shutdown()
+
+
+async def test_an_install_resolves_against_a_credentialed_private_index(tmp_path, planted, monkeypatch, private_index):
+    """The install reaches the private index with its credentials, and the
+    package's build code sees neither the password nor the server's secrets."""
+    monkeypatch.setenv("UV_INDEX_URL", private_index.url)
+    monkeypatch.setenv("PIP_INDEX_URL", private_index.url)
+    monkeypatch.setenv("UV_CACHE_DIR", str(tmp_path / "uv-cache"))
+    # Away from this repository's pyproject.toml, whose uv settings would apply.
+    monkeypatch.chdir(tmp_path)
+    pad = await _started_pad(tmp_path)
+    try:
+        result = await pad.install_packages(["planted-probe-pkg"])
+    finally:
+        await pad.close()
+
+    assert "fail" not in result.lower() and "refused" not in result.lower(), result
+    assert "/files/planted_probe_pkg-0.1.tar.gz" in private_index.seen
+    build_env = json.loads(private_index.report.read_text())
+    assert not set(_PLANTED_SECRETS) & build_env.keys()
+    assert not any("s3cret-index-pass" in value for value in build_env.values())
+
+
+def test_only_credentialed_index_settings_move_to_the_command_line():
+    from anton.core.backends.sandbox import installer_index_options
+
+    env = {
+        "UV_INDEX_URL": "https://u:p@idx.internal/simple",
+        "UV_INDEX": "corp=https://u:p@corp.internal/simple open=https://open.internal/simple",
+        "UV_EXTRA_INDEX_URL": "https://open.internal/simple",
+        "PIP_INDEX_URL": "https://idx.internal/simple?token=t",
+    }
+    assert installer_index_options(env, installer="uv") == (
+        ["--index-url", "https://u:p@idx.internal/simple",
+         "--index", "corp=https://u:p@corp.internal/simple", "--index", "open=https://open.internal/simple"],
+        {"UV_INDEX_URL", "UV_INDEX"},
+    )
+    assert installer_index_options(env, installer="pip") == (
+        ["--index-url", "https://idx.internal/simple?token=t"], {"PIP_INDEX_URL"},
+    )
+
+
+def test_uv_index_settings_reach_agent_code_without_credentials():
+    from anton.core.backends.sandbox import agent_env
+
+    env = agent_env({
+        "UV_DEFAULT_INDEX": "https://idx.internal/simple",
+        "UV_INDEX": "corp=https://u:p@corp.internal/simple",
+        "UV_INDEX_STRATEGY": "unsafe-best-match",
+    }, host_basics=True)
+    assert env == {
+        "UV_DEFAULT_INDEX": "https://idx.internal/simple",
+        "UV_INDEX": "corp=https://corp.internal/simple",
+        "UV_INDEX_STRATEGY": "unsafe-best-match",
+    }

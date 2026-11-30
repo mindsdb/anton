@@ -24,6 +24,7 @@ from anton.core.backends.sandbox import (
     SandboxUnavailable,
     SandboxedSpawn,
     agent_env,
+    installer_index_options,
     overlay_for_agent_code,
     parent_value_passes,
     validate_pad_name,
@@ -2231,22 +2232,30 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         await self._run_venv_work(self._ensure_venv)
 
         uv = self._uv()
+        policy = self._cell_sandbox
+        # With no policy, an index whose URL carries credentials moves from the
+        # environment, which package build code inherits, to the installer's
+        # command line (installer_index_options). Under a policy it stays out.
+        index_options: list[str] = []
+        moved: set[str] = set()
+        if policy is None and not self._inherit_server_env:
+            index_options, moved = installer_index_options(os.environ, installer="uv" if uv else "pip")
         if uv:
-            cmd = [uv, "pip", "install", "--python", self._venv_python, *needed]
+            cmd = [uv, "pip", "install", "--python", self._venv_python, *index_options, *needed]
         else:
-            cmd = [self._venv_python, "-m", "pip", "install", "--no-input", *needed]
+            cmd = [self._venv_python, "-m", "pip", "install", "--no-input", *index_options, *needed]
 
         _install_timeout = CoreSettings().cell_install_timeout
-        policy = self._cell_sandbox
         launch: SandboxedSpawn | None = None
         if policy is None:
+            install_env = {k: v for k, v in self._unsandboxed_check_env().items() if k not in moved}
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
                 # UTF-8 mode, so pip/uv output on a non-UTF-8 host locale
                 # doesn't come back as mojibake (ENG-824).
-                env=self._unsandboxed_check_env(),
+                env=install_env,
             )
         else:
             # pip runs the venv's Python and any build backend it fetches, so
