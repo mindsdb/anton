@@ -568,11 +568,80 @@ def _named_index_credentials(env: Mapping[str, str], name: str) -> tuple[str | N
     return env.get(f"UV_INDEX_{key}_USERNAME"), env.get(f"UV_INDEX_{key}_PASSWORD")
 
 
+def index_transport(env: Mapping[str, str], *, installer: str) -> tuple[str | None, str | None, str | None]:
+    """The CA bundle, client certificate and HTTP proxy the installer would use.
+
+    ``index_proxy.IndexProxy`` reaches the index on the installer's behalf, so
+    it must trust and route as the installer would: pip reads ``PIP_CERT``
+    (or requests' ``REQUESTS_CA_BUNDLE``), ``PIP_CLIENT_CERT`` and
+    ``PIP_PROXY``; uv reads ``SSL_CERT_FILE``/``SSL_CERT_DIR``,
+    ``SSL_CLIENT_CERT`` and ``ALL_PROXY`` besides the ``*_proxy`` variables
+    Python already honours. Returns (ca, client_cert, proxy), None for each
+    unset.
+    """
+    def first(*names: str) -> str | None:
+        return next((env[name] for name in names if env.get(name)), None)
+
+    if installer == "pip":
+        return first("PIP_CERT", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"), first("PIP_CLIENT_CERT"), first("PIP_PROXY")
+    proxy = None if first("HTTPS_PROXY", "https_proxy") else first("ALL_PROXY", "all_proxy")
+    return first("SSL_CERT_FILE", "SSL_CERT_DIR"), first("SSL_CLIENT_CERT"), proxy
+
+
+def _uv_config_files(env: Mapping[str, str], cwd: Path) -> list[Path]:
+    """The config files uv reads, in its order: ``UV_CONFIG_FILE`` alone when
+    set; else the first ``uv.toml`` or ``pyproject.toml`` with ``[tool.uv]``
+    from ``cwd`` up, then the user's and the system's ``uv.toml``."""
+    if env.get("UV_NO_CONFIG"):
+        return []
+    if env.get("UV_CONFIG_FILE"):
+        return [Path(env["UV_CONFIG_FILE"])]
+    files: list[Path] = []
+    for folder in (cwd, *cwd.parents):
+        if (folder / "uv.toml").is_file():
+            files.append(folder / "uv.toml")
+            break
+        if "uv" in _toml(folder / "pyproject.toml").get("tool", {}):
+            files.append(folder / "pyproject.toml")
+            break
+    if sys.platform == "win32":
+        files.append(Path(env.get("APPDATA", "")) / "uv" / "uv.toml")
+        files.append(Path(env.get("PROGRAMDATA", "")) / "uv" / "uv.toml")
+    else:
+        files.append(Path(env.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "uv" / "uv.toml")
+        files += [Path(d) / "uv" / "uv.toml" for d in (env.get("XDG_CONFIG_DIRS") or "/etc/xdg").split(":") if d]
+        files.append(Path("/etc/uv/uv.toml"))
+    return files
+
+
+def _toml(path: Path) -> dict:
+    try:
+        import tomllib
+
+        with open(path, "rb") as handle:
+            return tomllib.load(handle)
+    except (OSError, ValueError):
+        return {}
+
+
+def _uv_config_indexes(env: Mapping[str, str], cwd: Path) -> list[tuple[str, str, bool]]:
+    """(name, url, default) for each named index uv's config files define."""
+    found: list[tuple[str, str, bool]] = []
+    for path in _uv_config_files(env, cwd):
+        data = _toml(path)
+        table = data.get("tool", {}).get("uv", {}) if path.name == "pyproject.toml" else data
+        for index in table.get("index", []) if isinstance(table.get("index"), list) else []:
+            if isinstance(index, dict) and index.get("name") and index.get("url"):
+                found.append((str(index["name"]), str(index["url"]), bool(index.get("default"))))
+    return found
+
+
 def routed_index_options(
     env: Mapping[str, str],
     *,
     installer: str,
     route: Callable[..., str],
+    cwd: Path | None = None,
 ) -> tuple[list[str], set[str]]:
     """The installer's credentialed index settings, as options naming ``route``'s URLs.
 
@@ -611,6 +680,25 @@ def routed_index_options(
         moved.add(name)
         for word in routed:
             options += [option, word]
+    if installer == "uv":
+        # A named index uv's config files define, whose credentials come from
+        # the environment: routed under the same name on uv's command line,
+        # which uv prefers to its config's definition.
+        named_here = {
+            word.partition("=")[0]
+            for name, _option, _is_list in _INDEX_OPTIONS["uv"]
+            for word in env.get(name, "").split()
+            if "=" in word and "://" not in word.partition("=")[0]
+        }
+        for index_name, url, default in _uv_config_indexes(env, cwd or Path.cwd()):
+            if index_name in named_here:
+                continue
+            username, password = _named_index_credentials(env, index_name)
+            if username is None and password is None and not _has_credentials(url):
+                continue
+            named_here.add(index_name)
+            option = "--default-index" if default else "--index"
+            options += [option, f"{index_name}={route(url, username=username, password=password)}"]
     return options, moved
 
 

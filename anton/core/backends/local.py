@@ -20,12 +20,13 @@ from pathlib import Path
 from typing import TypeVar
 
 from anton.core.backends.base import ApiKeySupplier, Cell, ScratchpadRuntime, scrub_cell, stopped_line
-from anton.core.backends.index_proxy import IndexProxy
+from anton.core.backends.index_proxy import IndexProxy, Transport
 from anton.core.backends.sandbox import (
     CellSandbox,
     SandboxUnavailable,
     SandboxedSpawn,
     agent_env,
+    index_transport,
     routed_index_options,
     overlay_for_agent_code,
     parent_value_passes,
@@ -2247,7 +2248,9 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         def route(url: str, *, username: str | None, password: str | None) -> str:
             nonlocal proxy
             if proxy is None:
-                proxy = proxies.enter_context(IndexProxy())
+                ca, client_cert, http_proxy = index_transport(os.environ, installer="uv" if uv else "pip")
+                transport = Transport(ca=ca, client_cert=client_cert, proxy=http_proxy)
+                proxy = proxies.enter_context(IndexProxy(transport))
             return proxy.route(url, username=username, password=password)
 
         if policy is None and not self._inherit_server_env:

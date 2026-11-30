@@ -280,6 +280,7 @@ def private_index(tmp_path):
     sdist = buf.getvalue()
     expected = "Basic " + base64.b64encode(b"reader:s3cret-index-pass").decode()
     seen: list[str] = []
+    state = SimpleNamespace(redirect=False)
 
     class Index(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -292,7 +293,13 @@ def private_index(tmp_path):
                 self.send_header("WWW-Authenticate", 'Basic realm="index"')
                 self.end_headers()
                 return
-            if self.path.rstrip("/") == "/simple/planted-probe-pkg":
+            if state.redirect and self.path.rstrip("/") == "/simple/planted-probe-pkg":
+                # Its canonical URL, on the same origin, which also needs the credentials.
+                self.send_response(301)
+                self.send_header("Location", "/canonical/simple/planted-probe-pkg/")
+                self.end_headers()
+                return
+            if self.path.rstrip("/") in ("/simple/planted-probe-pkg", "/canonical/simple/planted-probe-pkg"):
                 body = b'<a href="/files/planted_probe_pkg-0.1.tar.gz">planted_probe_pkg-0.1.tar.gz</a>'
                 kind = "text/html"
             elif self.path == "/files/planted_probe_pkg-0.1.tar.gz":
@@ -310,7 +317,7 @@ def private_index(tmp_path):
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Index)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     url = f"http://reader:s3cret-index-pass@127.0.0.1:{server.server_address[1]}/simple"
-    yield SimpleNamespace(url=url, report=report, seen=seen)
+    yield SimpleNamespace(url=url, report=report, seen=seen, state=state)
     server.shutdown()
 
 
@@ -330,17 +337,28 @@ async def _install_recording_argv(pad, monkeypatch) -> tuple[str, list[str]]:
         monkeypatch.setattr(asyncio, "create_subprocess_exec", real_exec)
 
 
-@pytest.mark.parametrize("form", ["url", "named"])
+@pytest.mark.parametrize("form", ["url", "named", "named-in-uv-toml", "same-origin-redirect"])
 async def test_an_install_resolves_against_a_credentialed_private_index(
     tmp_path, planted, monkeypatch, private_index, form
 ):
     """The install reaches the private index with its credentials, given in the
     URL or as uv's named-index variables, and neither the installer's arguments
     nor the package's build code holds the password or the server's secrets."""
+    bare = private_index.url.replace("reader:s3cret-index-pass@", "")
     if form == "url":
         monkeypatch.setenv("UV_INDEX_URL", private_index.url)
+    elif form == "same-origin-redirect":
+        private_index.state.redirect = True
+        monkeypatch.setenv("UV_INDEX_URL", private_index.url)
+    elif form == "named-in-uv-toml":
+        # The index is defined in the project's uv.toml; only its credentials
+        # are in the environment.
+        (tmp_path / "uv.toml").write_text(
+            f'[[index]]\nname = "private"\nurl = "{bare}"\ndefault = true\n'
+        )
+        monkeypatch.setenv("UV_INDEX_PRIVATE_USERNAME", "reader")
+        monkeypatch.setenv("UV_INDEX_PRIVATE_PASSWORD", "s3cret-index-pass")
     else:
-        bare = private_index.url.replace("reader:s3cret-index-pass@", "")
         monkeypatch.setenv("UV_INDEX", f"private={bare}")
         monkeypatch.setenv("UV_INDEX_PRIVATE_USERNAME", "reader")
         monkeypatch.setenv("UV_INDEX_PRIVATE_PASSWORD", "s3cret-index-pass")
@@ -448,3 +466,155 @@ def test_pip_authenticates_through_the_index_proxy(tmp_path, private_index):
     assert not any("s3cret-index-pass" in arg for arg in argv)
     build_env = json.loads(private_index.report.read_text())
     assert not any("s3cret-index-pass" in value for value in build_env.values())
+
+
+
+def _recording_server(handler_body):
+    """A local HTTP server whose GET runs ``handler_body(handler)``; returns it and its requests."""
+    import http.server
+    import threading
+
+    requests: list[dict] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            requests.append({"path": self.path, "authorization": self.headers.get("Authorization")})
+            handler_body(self)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, requests
+
+
+def _reply(handler, status=200, body=b"ok", headers=()):
+    handler.send_response(status)
+    for name, value in headers:
+        handler.send_header(name, value)
+    handler.send_header("Content-Length", str(len(body)))
+    handler.end_headers()
+    handler.wfile.write(body)
+
+
+def test_a_redirect_off_the_index_carries_no_credentials():
+    import urllib.request
+
+    from anton.core.backends.index_proxy import IndexProxy
+
+    other, other_requests = _recording_server(lambda h: _reply(h, body=b"file"))
+    index, _ = _recording_server(lambda h: _reply(
+        h, 302, b"", [("Location", f"http://127.0.0.1:{other.server_address[1]}/files/x.whl")]
+    ))
+    try:
+        with IndexProxy() as proxy:
+            routed = proxy.route(f"http://reader:pw@127.0.0.1:{index.server_address[1]}/simple")
+            assert urllib.request.urlopen(routed + "/x/", timeout=10).read() == b"file"
+        assert other_requests and other_requests[0]["authorization"] is None
+    finally:
+        other.shutdown()
+        index.shutdown()
+
+
+def test_a_request_path_cannot_change_the_host_the_credentials_go_to():
+    """A path such as `/@other-host/x` stays a path on the index's own host."""
+    import urllib.error
+    import urllib.request
+
+    from anton.core.backends.index_proxy import IndexProxy
+
+    other, other_requests = _recording_server(lambda h: _reply(h))
+    index, index_requests = _recording_server(lambda h: _reply(h, 404, b""))
+    try:
+        with IndexProxy() as proxy:
+            routed = proxy.route(f"http://reader:pw@127.0.0.1:{index.server_address[1]}/simple")
+            prefix = routed[: -len("/simple")]
+            with pytest.raises(urllib.error.HTTPError):
+                urllib.request.urlopen(f"{prefix}/@127.0.0.1:{other.server_address[1]}/steal", timeout=10)
+        assert other_requests == []
+        assert index_requests and index_requests[0]["path"].startswith("/@127.0.0.1")
+    finally:
+        other.shutdown()
+        index.shutdown()
+
+
+def test_the_proxy_goes_through_the_installers_http_proxy(private_index):
+    """PIP_PROXY (or uv's proxy variables) reaches the index the way the installer would."""
+    import http.client
+    import urllib.request
+
+    from anton.core.backends.index_proxy import IndexProxy, Transport
+
+    def forward(handler):
+        target = urllib.parse.urlsplit(handler.path)
+        conn = http.client.HTTPConnection(target.hostname, target.port, timeout=10)
+        headers = {k: v for k, v in handler.headers.items() if k.lower() != "host"}
+        conn.request("GET", target.path + ("?" + target.query if target.query else ""), headers=headers)
+        upstream = conn.getresponse()
+        _reply(handler, upstream.status, upstream.read(), [("Content-Type", upstream.getheader("Content-Type", ""))])
+
+    import urllib.parse
+
+    forward_proxy, proxied = _recording_server(forward)
+    try:
+        transport = Transport(proxy=f"http://127.0.0.1:{forward_proxy.server_address[1]}")
+        with IndexProxy(transport) as proxy:
+            page = urllib.request.urlopen(proxy.route(private_index.url) + "/planted-probe-pkg/", timeout=10).read()
+        assert b"planted_probe_pkg-0.1.tar.gz" in page
+        assert proxied and proxied[0]["path"].startswith("http://127.0.0.1:")
+    finally:
+        forward_proxy.shutdown()
+
+
+@pytest.mark.skipif(not __import__("shutil").which("openssl"), reason="needs the openssl command")
+def test_the_proxy_trusts_the_installers_ca_bundle(tmp_path):
+    """An index behind a private CA: reached with the installer's CA file, refused without it."""
+    import http.server
+    import ssl
+    import subprocess
+    import threading
+    import urllib.error
+    import urllib.request
+
+    from anton.core.backends.index_proxy import IndexProxy, Transport
+
+    cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
+    subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=127.0.0.1",
+         "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", str(key), "-out", str(cert)],
+        check=True, capture_output=True,
+    )
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            _reply(self, body=b"private page", headers=[("Content-Type", "text/html")])
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+    context.load_cert_chain(cert, key)
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    index = f"https://reader:pw@127.0.0.1:{server.server_address[1]}/simple"
+    try:
+        with IndexProxy(Transport(ca=str(cert))) as proxy:
+            assert urllib.request.urlopen(proxy.route(index) + "/p/", timeout=10).read() == b"private page"
+        with IndexProxy() as proxy, pytest.raises(urllib.error.HTTPError):
+            urllib.request.urlopen(proxy.route(index) + "/p/", timeout=10)
+    finally:
+        server.shutdown()
+
+
+def test_the_index_transport_follows_each_installers_settings():
+    from anton.core.backends.sandbox import index_transport
+
+    env = {
+        "PIP_CERT": "/ca/pip.pem", "PIP_CLIENT_CERT": "/ca/client.pem", "PIP_PROXY": "http://proxy:3128",
+        "SSL_CERT_FILE": "/ca/system.pem", "SSL_CLIENT_CERT": "/ca/uv-client.pem", "ALL_PROXY": "http://all:3128",
+    }
+    assert index_transport(env, installer="pip") == ("/ca/pip.pem", "/ca/client.pem", "http://proxy:3128")
+    assert index_transport(env, installer="uv") == ("/ca/system.pem", "/ca/uv-client.pem", "http://all:3128")
+    assert index_transport({**env, "HTTPS_PROXY": "http://https:3128"}, installer="uv")[2] is None
