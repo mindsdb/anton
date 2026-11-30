@@ -133,6 +133,22 @@ def _require_lone_regular_file(fd: int, *, shown: Path | str) -> None:
         raise OSError(errno.EMLINK, "refused a file with another hard link", str(shown))
 
 
+def open_append_nofollow(root: Path | str, path: Path | str) -> int:
+    """A descriptor for appending to ``path`` below ``root``, created if missing.
+
+    Refuses a symlink at ``path`` or any folder above it below ``root``, and
+    anything but a regular file with no other hard link, so a link agent code
+    planted can't send the write outside ``root``.
+    """
+    fd = open_nofollow(root, path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    try:
+        _require_lone_regular_file(fd, shown=path)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 def read_text_nofollow(root: Path | str, path: Path | str) -> str:
     """Read ``path`` as UTF-8, refusing a symlink at it or any folder above it below ``root``.
 

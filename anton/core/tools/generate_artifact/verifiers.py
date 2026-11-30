@@ -25,6 +25,7 @@ from anton.core.artifacts.report_tools import shown_markup
 from anton.core.backends.seatbelt import SeatbeltSandbox, seatbelt_of
 from anton.core.backends.sandbox import (
     CellSandbox,
+    ReadPolicy,
     SandboxedSpawn,
     agent_env,
     cell_sandbox_of,
@@ -576,7 +577,12 @@ def verify_frontend(
 
 
 def verify_frontend_live(
-    entry: Path, *, cell_sandbox: CellSandbox | None, screenshot: bool = True, previous_html: str | None = None
+    entry: Path,
+    *,
+    cell_sandbox: CellSandbox | None,
+    screenshot: bool = True,
+    previous_html: str | None = None,
+    read_policy: ReadPolicy | None = None,
 ) -> BrowserCheck:
     """Load the written page once in a browser.
 
@@ -618,8 +624,12 @@ def verify_frontend_live(
     app directory, not the cwd.
     """
     if render_check.configured_url() is not None:
+        # The page is read in this process: held to the session's read policy
+        # (Landlock's, else the desktop's Seatbelt). `cell_sandbox` alone
+        # decides whether a local browser may load it.
         outcome = render_check.check_file(
-            entry.resolve(), cell_sandbox=cell_sandbox, screenshot=screenshot, previous_html=previous_html
+            entry.resolve(), cell_sandbox=read_policy if read_policy is not None else cell_sandbox,
+            screenshot=screenshot, previous_html=previous_html,
         )
         if outcome.status == "unverified":
             found = render_check.unverified_findings(outcome)

@@ -15,7 +15,7 @@ from anton.core.artifacts import geography_pages
 from anton.core.artifacts.page_copies import FULLSTACK_TYPES as _FULLSTACK_TYPES
 from anton.core.artifacts.page_copies import display_name as _display_name
 from anton.core.backends.base import Cell
-from anton.core.backends.sandbox import CellSandbox, cell_sandbox_of, read_policy_of
+from anton.core.backends.sandbox import CellSandbox, ReadPolicy, cell_sandbox_of, read_policy_of
 from anton.core.tools.registry import ToolOutcome
 from anton.core.tools.side_effect import SideEffectResult, now_iso
 from anton.core.utils.scratchpad import (
@@ -567,6 +567,7 @@ def _check_pages(
     *,
     cell_sandbox: CellSandbox | None,
     screenshot: bool,
+    read_policy: "ReadPolicy | None" = None,
     findings_listed_earlier: frozenset[PageKey] = frozenset(),
     failing: frozenset[PageKey] = frozenset(),
     repairs_used: "dict[PageKey, int] | None" = None,
@@ -818,8 +819,11 @@ def _check_pages(
                 # would cost the page its own verdict, not just the comparison.
                 _log.debug("comparison skipped: %.0f s left", remaining)
                 previous_html = None
+            # Read in this process, so held to the session's read policy;
+            # `cell_sandbox` alone switches the local browser.
             outcome = render_check.check_file(
-                page.path, cell_sandbox=cell_sandbox, screenshot=screenshot and not shot_failed,
+                page.path, cell_sandbox=read_policy if read_policy is not None else cell_sandbox,
+                screenshot=screenshot and not shot_failed,
                 timeout=min(render_check.TIMEOUT_SECONDS, remaining), previous_html=previous_html,
             )
         left = _repairs_left_after(page)
@@ -924,6 +928,7 @@ def lint_changed_artifact_files(
     before: dict[str, ArtifactFiles],
     *,
     cell_sandbox: CellSandbox | None = None,
+    read_policy: "ReadPolicy | None" = None,
     screenshot: bool = True,
     findings_listed_earlier: frozenset[PageKey] = frozenset(),
     failing: frozenset[PageKey] = frozenset(),
@@ -984,7 +989,7 @@ def lint_changed_artifact_files(
                 messages.append(f"{slug}/{path.name} — {message}")
 
     checked = _check_pages(
-        store, pages, cell_sandbox=cell_sandbox, screenshot=screenshot,
+        store, pages, cell_sandbox=cell_sandbox, read_policy=read_policy, screenshot=screenshot,
         findings_listed_earlier=findings_listed_earlier,
         failing=failing, repairs_used=repairs_used, failed_views=failed_views, turn_pages=turn_pages,
         geography_request=geography_request, geography_requirements=geography_requirements, held_back=held_back,
@@ -1258,7 +1263,8 @@ async def check_cell_artifacts(
         # The checkers take seconds; run them off the event loop.
         lint = await asyncio.to_thread(
             lint_changed_artifact_files, store, before,
-            cell_sandbox=cell_sandbox_of(getattr(session, "_scratchpads", None)), screenshot=not refused,
+            cell_sandbox=cell_sandbox_of(getattr(session, "_scratchpads", None)),
+            read_policy=read_policy_of(getattr(session, "_scratchpads", None)), screenshot=not refused,
             findings_listed_earlier=findings_listed_earlier,
             failing=failing, repairs_used=repairs_used, failed_views=failed_views, turn_pages=turn_pages,
             geography_request=getattr(session, "_artifact_geography_request", ""),
@@ -3717,6 +3723,7 @@ def _read_text_file(
 
     base, owned_roots = _read_roots(session)
     policy = cell_sandbox_of(getattr(session, "_scratchpads", None))
+    reader = read_policy_of(getattr(session, "_scratchpads", None))
     try:
         path = _expand_home(raw, policy)
         if not path.is_absolute():
@@ -3730,7 +3737,7 @@ def _read_text_file(
 
     refusal = file_access.under_policy(
         file_access.read_refusal(resolved, workspace=base, owned_roots=owned_roots),
-        resolved, policy, outside=file_access.REFUSED_OUTSIDE,
+        resolved, reader, outside=file_access.REFUSED_OUTSIDE,
     )
     if refusal is not None:
         _log.debug("read_text_file refused %s: %s", resolved, refusal)

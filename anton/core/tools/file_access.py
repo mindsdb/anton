@@ -64,8 +64,13 @@ def under_policy(
     """
     if policy is None:
         return reason
+    from anton.core.backends.sandbox import CellSandbox
+
     allowed = policy.allows_read(resolved)
-    if reason == outside and allowed:
+    # Only the Landlock policy names the person's exact grants, so only it can
+    # admit a file the tool's own rules call outside. The desktop's Seatbelt
+    # sandbox allows most of the disk: it narrows the tool, never widens it.
+    if reason == outside and allowed and isinstance(policy, CellSandbox):
         return None
     if reason is None and not allowed:
         return outside

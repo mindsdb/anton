@@ -39,6 +39,7 @@ from anton.core.backends.sandbox import (
     overlay_for_agent_code,
 )
 from anton.utils.datasources import scrub_output
+from anton.utils.nofollow import open_append_nofollow
 
 
 _log = logging.getLogger(__name__)
@@ -187,6 +188,23 @@ def build_backend_env(
     return env
 
 
+def _open_backend_log(folder: Path, *, sandboxed: bool):
+    """The artifact's backend log, opened for append in this process.
+
+    Agent code can write the artifact folder, so the open follows no link at
+    the log itself and accepts only a regular file with no other hard link.
+    Under the desktop's Seatbelt sandbox a linked artifact folder is refused
+    too; without one the host follows it as it always has.
+    """
+    if sandboxed:
+        root, log = folder.parent, folder / BACKEND_LOG_FILENAME
+    else:
+        root = Path(os.path.realpath(folder))
+        log = root / BACKEND_LOG_FILENAME
+    fd = open_append_nofollow(root, log)
+    return os.fdopen(fd, "ab", buffering=0)
+
+
 def parse_requirements(text: str) -> list[str]:
     """The installable lines of a requirements.txt.
 
@@ -320,10 +338,13 @@ async def launch_artifact_backend(
                 f"\n=== requirements.txt install "
                 f"({datetime.now(timezone.utc).isoformat(timespec='seconds')}) ===\n"
             )
-            with open(folder / BACKEND_LOG_FILENAME, "ab", buffering=0) as install_log:
-                install_log.write(banner.encode("utf-8"))
-                install_log.write(install_result.encode("utf-8"))
-                install_log.write(b"\n")
+            try:
+                with _open_backend_log(folder, sandboxed=seatbelt_of(scratchpad_pool) is not None) as install_log:
+                    install_log.write(banner.encode("utf-8"))
+                    install_log.write(install_result.encode("utf-8"))
+                    install_log.write(b"\n")
+            except OSError as exc:
+                return f"Error: could not open the backend log: {exc}"
             if install_result.startswith(
                 ("Install failed", "Install timed out", "Install refused")
             ):
@@ -362,7 +383,10 @@ async def launch_artifact_backend(
         seatbelt.prepare()
         cmd, env = seatbelt.wrap(cmd), seatbelt.child_env(env)
     log_path = folder / BACKEND_LOG_FILENAME
-    log_fd = open(log_path, "ab", buffering=0)
+    try:
+        log_fd = _open_backend_log(folder, sandboxed=seatbelt is not None)
+    except OSError as exc:
+        return f"Error: could not open the backend log: {exc}"
 
     # PR_SET_PDEATHSIG so the backend dies with the parent on Linux. macOS
     # has no equivalent; we rely on caller-side reap there.

@@ -13,6 +13,7 @@ import re
 
 from anton.core.artifacts.geography_guidance import GEOGRAPHY_GUIDANCE
 from anton.core.artifacts.geography_pages import generated_requirement
+from anton.core.backends.sandbox import read_policy_of
 from anton.core.llm.structured import looks_truncated
 from anton.utils.datasources import scrub_output
 from anton.utils.nofollow import read_bytes_nofollow
@@ -382,6 +383,7 @@ async def run(state):
             state.step_started("browser_check", attempt=attempt)
         live = await asyncio.to_thread(
             verifiers.verify_frontend_live, previous, cell_sandbox=policy,
+            read_policy=read_policy_of(getattr(session, "_scratchpads", None)),
             screenshot=not render_screenshots_refused(session),
             previous_html=state.previous_page[1] if state.previous_page is not None else None,
         )

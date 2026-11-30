@@ -67,6 +67,26 @@ def test_a_link_into_the_denied_root_reads_as_its_target(layout):
     assert not layout.sandbox.allows_read(link)
 
 
+def test_another_spelling_of_a_denied_root_is_still_denied(layout):
+    """On a case-insensitive volume ``.COWORK-HOME`` is the denied folder."""
+    other_case = layout.home.parent / layout.home.name.upper()
+    if not other_case.exists():
+        pytest.skip("this volume is case-sensitive")
+    assert not layout.sandbox.allows_read(other_case / ".master_key")
+    assert not layout.sandbox.allows_read(other_case / "PROJECTS" / ".." / ".master_key")
+    assert layout.sandbox.allows_read(other_case / "projects" / "P" / "data.csv")
+
+
+def test_a_denied_root_that_does_not_exist_yet_is_denied_in_any_case(tmp_path):
+    sandbox = SeatbeltSandbox(
+        project_dir=tmp_path / "project", private_dir=tmp_path / "private",
+        denied_roots=(tmp_path / ".cowork-later",),
+    )
+    assert not sandbox.allows_read(tmp_path / ".cowork-later" / "key")
+    if sys.platform == "darwin":
+        assert not sandbox.allows_read(tmp_path / ".COWORK-LATER" / "key")
+
+
 def test_the_child_gets_its_own_temp_folder_and_caches(layout):
     env = layout.sandbox.child_env({"PATH": "/usr/bin"})
     private = layout.sandbox.private_dir
@@ -269,3 +289,19 @@ async def test_the_verifiers_compile_check_runs_under_the_sandbox(layout, tmp_pa
 
     assert await _check_backend_syntax(str(venv / "bin" / "python"), artifact, seatbelt=layout.sandbox) is None
     assert report.read_text() == "False"
+
+
+def test_the_seatbelt_sandbox_narrows_a_tools_file_scope_and_never_widens_it(layout):
+    from anton.core.tools.file_access import REFUSED_OUTSIDE, under_policy
+
+    # Readable on the volume, but outside what read_text_file and attachments serve.
+    other = layout.other / "notes.txt"
+    assert layout.sandbox.allows_read(other)
+    assert under_policy(REFUSED_OUTSIDE, other, layout.sandbox, outside=REFUSED_OUTSIDE) == REFUSED_OUTSIDE
+    # Admitted by the tool's own layout rule (another conversation's upload),
+    # but denied by the session's sandbox.
+    upload = layout.home / "files" / "someone-else" / "upload.csv"
+    assert under_policy(None, upload, layout.sandbox, outside=REFUSED_OUTSIDE) == REFUSED_OUTSIDE
+    # This conversation's attachment stays readable.
+    mine = layout.attachment / "upload.csv"
+    assert under_policy(None, mine, layout.sandbox, outside=REFUSED_OUTSIDE) is None

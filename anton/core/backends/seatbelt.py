@@ -96,7 +96,29 @@ def _real(path: Path | str) -> Path:
     return Path(os.path.realpath(path))
 
 
+def _identity(path: Path) -> tuple[int, int] | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
 def _inside(path: Path, root: Path) -> bool:
+    """Whether ``path`` is ``root`` or below it, as the volume sees names.
+
+    A macOS volume is usually case-insensitive, so ``~/.COWORK`` names the
+    folder ``~/.cowork`` does while comparing unequal as strings. A root that
+    exists is matched by its device and inode against each folder above
+    ``path``. One that doesn't exist yet is matched by name, case-folded on
+    macOS, where folding can only widen a denial.
+    """
+    root_id = _identity(root)
+    if root_id is not None:
+        return any(_identity(ancestor) == root_id for ancestor in (path, *path.parents))
+    if sys.platform == "darwin":
+        folded = str(root).casefold()
+        return any(str(ancestor).casefold() == folded for ancestor in (path, *path.parents))
     return path == root or root in path.parents
 
 
