@@ -584,9 +584,14 @@ def index_transport(env: Mapping[str, str], *, installer: str) -> tuple[str | No
 
     def http_only(proxy: str | None) -> str | None:
         # The index proxy speaks HTTP through urllib, which cannot use a SOCKS
-        # proxy; such a value is left out and the connection goes direct.
+        # proxy; such a value is left out and the connection goes direct. A
+        # value with no scheme (``host:8080``) is an HTTP proxy, as pip reads it.
+        if not proxy:
+            return None
+        if "://" not in proxy:
+            proxy = f"http://{proxy}"
         try:
-            return proxy if proxy and urlsplit(proxy).scheme.lower() in ("http", "https") else None
+            return proxy if urlsplit(proxy).scheme.lower() in ("http", "https") else None
         except ValueError:
             return None
 

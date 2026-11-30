@@ -235,8 +235,8 @@ async def test_the_package_install_gets_the_agent_code_environment(
         argv = (*argv[:-1], "--index-url", args[-2], argv[-1])
         env.pop("PIP_INDEX_URL")
         # ... and reaches that proxy directly, never through a corporate one.
-        for name in ("NO_PROXY", "no_proxy"):
-            env[name] = ",".join(filter(None, [env.get(name), "127.0.0.1"]))
+        hosts = [h for name in ("NO_PROXY", "no_proxy") for h in env.get(name, "").split(",") if h.strip()]
+        env["NO_PROXY"] = env["no_proxy"] = ",".join(dict.fromkeys([*hosts, "127.0.0.1"]))
     assert calls == [
         (
             argv,

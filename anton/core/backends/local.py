@@ -15,7 +15,7 @@ import sys
 import tempfile
 import threading
 import venv
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TypeVar
 
@@ -626,18 +626,29 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         with only this pad's own ``DS_*``. A host that keeps the server's
         environment (the CLI) keeps it here too.
         """
-        env = _utf8_env(os.environ)
+        env, applied = self._unsandboxed_parent_env()
         if self._inherit_server_env:
             return env
-        # The project .env, judged as a cell's is, so a setting a person puts
-        # there (UV_NATIVE_TLS, a proxy) reaches the install as it reaches a cell.
+        return agent_env(env, overlay_keys=applied, ds_env=self._scratchpad_ds_env or {}, host_basics=True)
+
+    def _unsandboxed_parent_env(self) -> tuple[dict[str, str], list[str]]:
+        """The server's environment with the project .env laid over it, before the allowlist.
+
+        The .env is judged as a cell's is, so a setting a person puts there
+        (UV_NATIVE_TLS, a proxy, a private index) reaches the install as it
+        reaches a cell. Returns the environment and the keys the .env set. A host that keeps the server's environment (the CLI)
+        gets it as it is.
+        """
+        env = _utf8_env(os.environ)
+        if self._inherit_server_env:
+            return env, []
         overlay = overlay_for_agent_code(
             {k: v for k, v in (self._workspace_env_overlay or {}).items() if not k.startswith("ANTON_CLOUD_")},
             windows=_WINDOWS,
         )
         applied = _apply_workspace_overlay(env, overlay)
         applied += _overlay_where_the_filter_drops_the_parent(env, overlay, applied, host_basics=True)
-        return agent_env(env, overlay_keys=applied, ds_env=self._scratchpad_ds_env or {}, host_basics=True)
+        return env, applied
 
     def _sandboxed_check_env(self) -> dict[str, str]:
         """The server's environment for a sandboxed health check or install, before the allowlist.
@@ -2252,11 +2263,18 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         moved: set[str] = set()
         proxies = contextlib.ExitStack()
         proxy: IndexProxy | None = None
+        # The environment as the install will see it before the allowlist: a
+        # credentialed index (or proxy, or CA) the project .env sets is routed
+        # like one the server holds, not left to lose its credentials at the
+        # filter.
+        routing_env: Mapping[str, str] = os.environ
+        if policy is None and not self._inherit_server_env:
+            routing_env, _ = self._unsandboxed_parent_env()
 
         def route(url: str, *, username: str | None, password: str | None) -> str:
             nonlocal proxy
             if proxy is None:
-                ca, client_cert, http_proxy = index_transport(os.environ, installer="uv" if uv else "pip")
+                ca, client_cert, http_proxy = index_transport(routing_env, installer="uv" if uv else "pip")
                 transport = Transport(ca=ca, client_cert=client_cert, proxy=http_proxy)
                 proxy = proxies.enter_context(IndexProxy(transport))
             return proxy.route(url, username=username, password=password)
@@ -2264,7 +2282,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         if policy is None and not self._inherit_server_env:
             try:
                 index_options, moved = routed_index_options(
-                    os.environ, installer="uv" if uv else "pip", route=route
+                    routing_env, installer="uv" if uv else "pip", route=route
                 )
             except BaseException:
                 proxies.close()
@@ -2286,13 +2304,19 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                     # ignores NO_PROXY for its own PIP_PROXY, so that setting
                     # becomes the plain proxy variables, which honour it; the
                     # index proxy uses it for its own leg (index_transport).
-                    pip_proxy = install_env.pop("PIP_PROXY", None)
-                    if pip_proxy:
-                        for name in ("HTTP_PROXY", "HTTPS_PROXY"):
-                            install_env[name] = pip_proxy
+                    if not uv:
+                        pip_proxy = install_env.pop("PIP_PROXY", None)
+                        if pip_proxy:
+                            for name in ("HTTP_PROXY", "HTTPS_PROXY"):
+                                install_env[name] = pip_proxy
+                    # uv reads NO_PROXY before no_proxy and pip the other way
+                    # round, so both carry every host of either, once.
+                    bypass: list[str] = []
                     for name in ("NO_PROXY", "no_proxy"):
-                        held = [h for h in install_env.get(name, "").split(",") if h.strip()]
-                        install_env[name] = ",".join([*held, "127.0.0.1"] if "127.0.0.1" not in held else held)
+                        bypass += [h.strip() for h in install_env.get(name, "").split(",") if h.strip()]
+                    bypass.append("127.0.0.1")
+                    merged = ",".join(dict.fromkeys(bypass))
+                    install_env["NO_PROXY"] = install_env["no_proxy"] = merged
                 proc = await asyncio.create_subprocess_exec(
                     *cmd,
                     stdout=asyncio.subprocess.PIPE,
