@@ -439,12 +439,18 @@ def test_an_upload_granted_for_this_turn_is_admitted_after_an_account_switch(tmp
         folder.mkdir(parents=True)
     (granted / "upload.csv").write_text("a\n")
     (other / "upload.csv").write_text("b\n")
+    runtime = tmp_path / ".cowork-stable" / "uv" / "tools" / "cowork-server"
+    runtime.mkdir(parents=True)
+    (runtime / "settings.py").write_text("x = 1\n")
     sandbox = SeatbeltSandbox(
         project_dir=account / "projects" / "p", private_dir=tmp_path / "private",
-        denied_roots=(tmp_path / ".cowork-stable",), read_only_dirs=(granted,),
+        denied_roots=(tmp_path / ".cowork-stable",), read_only_dirs=(runtime,), attachment_dirs=(granted,),
     )
     assert under_policy(REFUSED_OUTSIDE, granted / "upload.csv", sandbox, outside=REFUSED_OUTSIDE) is None
     assert under_policy(REFUSED_OUTSIDE, other / "upload.csv", sandbox, outside=REFUSED_OUTSIDE) == REFUSED_OUTSIDE
+    # The server's runtime is readable so processes can run, but it is no attachment.
+    assert sandbox.allows_read(runtime / "settings.py")
+    assert under_policy(REFUSED_OUTSIDE, runtime / "settings.py", sandbox, outside=REFUSED_OUTSIDE) == REFUSED_OUTSIDE
 
 
 def test_the_failure_tail_reads_without_pread(tmp_path, monkeypatch):
@@ -509,3 +515,27 @@ print(attempt(lambda: open({str(layout.home / 'projects' / 'uv.toml')!r})),
         capture_output=True, text=True, env=layout.sandbox.child_env(os.environ),
     )
     assert out.stdout.split() == ["FileNotFoundError", "PermissionError", "PermissionError"], out.stderr
+
+
+def test_the_attachment_resolver_takes_this_turns_upload_and_not_the_servers_runtime(tmp_path):
+    from anton.core.tools.generate_artifact.attachments import resolve_attachments
+
+    account = tmp_path / ".cowork-stable" / "accounts" / "second"
+    uploads = account / "files" / "conv-1"
+    project = account / "projects" / "p"
+    runtime = tmp_path / ".cowork-stable" / "uv" / "tools" / "cowork-server"
+    for folder in (uploads, project, runtime):
+        folder.mkdir(parents=True)
+    (uploads / "report.csv").write_text("a\n1\n")
+    (runtime / "settings.py").write_text("x = 1\n")
+    sandbox = SeatbeltSandbox(
+        project_dir=project, private_dir=tmp_path / "private", denied_roots=(tmp_path / ".cowork-stable",),
+        read_only_dirs=(runtime,), attachment_dirs=(uploads,),
+    )
+
+    kept, dropped = resolve_attachments(
+        [str(uploads / "report.csv"), str(runtime / "settings.py")], workspace=project, policy=sandbox,
+    )
+
+    assert [Path(att.path).name for att in kept] == ["report.csv"]
+    assert any("settings.py" in reason for reason in dropped)

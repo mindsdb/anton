@@ -23,8 +23,10 @@ What the profile allows, measured on macOS 15 (ENG-4907):
   its content;
 - read, write and execute in ``project_dir`` and ``private_dir`` (the
   person's temp folder and package caches);
-- read only in ``read_only_dirs`` (attachments, skills, and on a non-prod
-  build the ``uv`` folder inside the data home that holds the server);
+- read only in ``attachment_dirs`` (the turn's attachments) and
+  ``read_only_dirs`` (skills, and the folders the server's own runtime and
+  uv live in). Only ``attachment_dirs`` let a host tool take in a file its
+  own rules call outside (``admits_attachment``);
 - the network, and only the Mach services libc, TLS and DNS need.
 
 It denies by default. An allow-by-default profile let a cell ``open`` an app
@@ -143,6 +145,7 @@ class SeatbeltSandbox:
     private_dir: Path
     denied_roots: tuple[Path, ...]
     read_only_dirs: tuple[Path, ...] = ()
+    attachment_dirs: tuple[Path, ...] = ()
     _writable: tuple[Path, ...] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -150,12 +153,13 @@ class SeatbeltSandbox:
         object.__setattr__(self, "private_dir", _real(self.private_dir))
         object.__setattr__(self, "denied_roots", tuple(_real(p) for p in self.denied_roots))
         object.__setattr__(self, "read_only_dirs", tuple(_real(p) for p in self.read_only_dirs))
+        object.__setattr__(self, "attachment_dirs", tuple(_real(p) for p in self.attachment_dirs))
         object.__setattr__(self, "_writable", (self.project_dir, self.private_dir))
         if not self.denied_roots:
             raise ValueError("a Seatbelt sandbox needs at least one denied root")
         # A grant that holds a denied root would allow it back: the profile's
         # later allow wins over its deny.
-        for grant in (*self._writable, *self.read_only_dirs):
+        for grant in (*self._writable, *self.read_only_dirs, *self.attachment_dirs):
             for root in self.denied_roots:
                 if _inside(root, grant):
                     raise ValueError(f"the grant {grant} holds the denied root {root}")
@@ -166,20 +170,23 @@ class SeatbeltSandbox:
         A server-side helper that reads a file for a cell asks this first, so
         it never reads what the cell itself could not.
         """
-        if self.grants_read(path):
-            return True
         real = Path(os.path.realpath(path))
+        if any(_inside(real, grant) for grant in self._read_grants()):
+            return True
         return not any(_inside(real, root) for root in self.denied_roots)
 
-    def grants_read(self, path: Path | str) -> bool:
-        """Whether ``path`` lies in a folder this sandbox names: the project, the
-        private folder, or a read-only grant (the turn's attachments and skills).
+    def _read_grants(self) -> tuple[Path, ...]:
+        return (*self._writable, *self.read_only_dirs, *self.attachment_dirs)
 
-        Narrower than ``allows_read``, which also covers the rest of the disk. A
-        host tool may admit a file its own rules call outside only on this.
+    def admits_attachment(self, path: Path | str) -> bool:
+        """Whether ``path`` lies in one of the turn's attachment folders.
+
+        The only grant on which a host tool may take in a file its own rules
+        call outside. The other grants let processes run (the server's
+        runtime, uv, caches) and are no reason to import a file from them.
         """
         real = Path(os.path.realpath(path))
-        return any(_inside(real, grant) for grant in (*self._writable, *self.read_only_dirs))
+        return any(_inside(real, grant) for grant in self.attachment_dirs)
 
     def child_env(self, env: Mapping[str, str]) -> dict[str, str]:
         """``env`` with the person's own temp folder and package caches."""
@@ -230,8 +237,8 @@ class SeatbeltSandbox:
             '(allow file-read* file-test-existence file-map-executable (subpath "/"))',
             f"(deny file-read-data file-read-xattr file-map-executable {denied})",
         ]
-        if self.read_only_dirs:
-            read_only = " ".join(f"(subpath {_literal(p)})" for p in self.read_only_dirs)
+        if self.read_only_dirs or self.attachment_dirs:
+            read_only = " ".join(f"(subpath {_literal(p)})" for p in (*self.read_only_dirs, *self.attachment_dirs))
             lines.append(f"(allow file-read* file-read-data file-read-xattr file-test-existence file-map-executable {read_only})")
         lines += [
             # Named operation by operation: a deny of file-read-data above outranks

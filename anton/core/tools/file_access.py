@@ -70,13 +70,12 @@ def under_policy(
     allowed = policy.allows_read(resolved)
     # A file the tool's own rules call outside is admitted only by a grant
     # naming it: the Landlock policy's reads are the person's exact grants;
-    # the desktop's Seatbelt sandbox allows most of the disk, so only its
-    # named folders count (the turn's attachments, wherever an account
-    # switch put them).
+    # the desktop's Seatbelt sandbox allows most of the disk, so only the
+    # turn's attachment folders count, wherever an account switch put them.
     if reason == outside:
         if isinstance(policy, CellSandbox) and allowed:
             return None
-        if isinstance(policy, SeatbeltSandbox) and policy.grants_read(resolved):
+        if isinstance(policy, SeatbeltSandbox) and policy.admits_attachment(resolved):
             return None
     if reason is None and not allowed:
         return outside
