@@ -371,7 +371,7 @@ UPDATE_ARTIFACT_METADATA_TOOL = ToolDef(
         "existing vault connections (see `Connected Data Sources` in the system "
         "prompt). Pass `[]` to clear.\n"
         "- `display`: `\"inline\"` or `\"widget\"` shows an html-app live inside "
-        "the chat reply; empty string goes back to the usual card. When the user "
+        "the chat reply; `\"card\"` goes back to the usual card. When the user "
         "asks to keep or share a widget, set `\"inline\"`: same slug and files."
     ),
     input_schema={
@@ -403,11 +403,11 @@ UPDATE_ARTIFACT_METADATA_TOOL = ToolDef(
             },
             "display": {
                 "type": "string",
-                "enum": ["inline", "widget", ""],
+                "enum": ["inline", "widget", "card"],
                 "description": (
                     "\"inline\" (worth keeping or sharing) or \"widget\" (the user's "
                     "input in this conversation) to show an html-app inside the chat "
-                    "reply; empty string for the usual card."
+                    "reply; \"card\" for the usual card."
                 ),
             },
         },

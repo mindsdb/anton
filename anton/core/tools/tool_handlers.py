@@ -1456,12 +1456,15 @@ async def handle_create_artifact(session: "ChatSession", tc_input: dict) -> Tool
     ).to_outcome()
 
 
-def _artifact_display(tc_input: dict, artifact_type: str) -> tuple[str | None, str | None]:
+def _artifact_display(
+    tc_input: dict, artifact_type: str, *, accepts_card: bool = False
+) -> tuple[str | None, str | None]:
     """`display` from a create/update call as (value, error).
 
-    Absent, None or "" is the usual card (None). "inline" and "widget" are
-    the other values, and only an html-app can be shown live inside the chat
-    reply.
+    Absent, None or "" is the usual card (None), and so is "card" when
+    `accepts_card` (update, whose schema offers it). "inline" and "widget"
+    are the other values, and only an html-app can be shown live inside the
+    chat reply.
     """
     from anton.core.artifacts.models import ARTIFACT_DISPLAYS
 
@@ -1469,9 +1472,12 @@ def _artifact_display(tc_input: dict, artifact_type: str) -> tuple[str | None, s
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return None, None
     value = raw.strip().lower() if isinstance(raw, str) else raw
+    if accepts_card and value == "card":
+        return None, None
     if value not in ARTIFACT_DISPLAYS:
+        usual = '"card"' if accepts_card else "omitted"
         return None, (
-            f"Error: `display` must be one of {ARTIFACT_DISPLAYS}, or omitted for the usual card. "
+            f"Error: `display` must be one of {ARTIFACT_DISPLAYS}, or {usual} for the usual card. "
             f"Got: {raw!r}."
         )
     if artifact_type != "html-app":
@@ -1486,12 +1492,12 @@ async def handle_update_artifact_metadata(session: "ChatSession", tc_input: dict
     """Update mutable metadata fields on an existing artifact.
 
     Only fields present in the input are modified. Supports:
-    - `primary`: entry-point file path (empty string to clear)
+    - `primary`: entry-point file path (empty string to clear; not an enum)
     - `port`: backend port number (fullstack apps only)
     - `datasources`: list of vault-connection slugs the backend reads from.
       `engine`, `name`, and `env_prefix` are derived from the vault.
     - `display`: "inline" or "widget" to show an html-app live in the chat
-      reply, empty string to go back to the usual card.
+      reply, "card" to go back to the usual card.
     """
     store = resolve_artifact_store(session)
     if store is None:
@@ -1559,7 +1565,8 @@ async def handle_update_artifact_metadata(session: "ChatSession", tc_input: dict
             return SideEffectResult.failed(
                 f"Error: no artifact found for slug `{slug}`.", reason="artifact_not_found"
             )
-        display, display_error = _artifact_display(tc_input, current.type)
+        # Gemini rejects an empty enum value, so update offers "card" (ENG-4916).
+        display, display_error = _artifact_display(tc_input, current.type, accepts_card=True)
         if display_error:
             return SideEffectResult.failed(display_error, reason="invalid_display")
         kwargs["display"] = display
