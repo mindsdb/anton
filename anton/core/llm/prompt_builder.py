@@ -318,9 +318,14 @@ class ChatSystemPromptBuilder:
         # system prompt — each message carries its send time as a bracketed
         # prefix, so the model reads "now" from the latest message. Keeping the
         # clock out of the prefix lets it stay byte-identical across turns.
+        # The stamp carries no zone label, and a model reads a bare time as
+        # the user's own: in the evening in the Americas, "today" became
+        # tomorrow. The label lives here, once, rather than on each stamp,
+        # whose bytes must match cowork-server's replayed history stamp.
         prompt += (
-            "\n\n(Messages are prefixed with the time they were sent; that "
-            "bracketed timestamp is metadata, not part of the message text.)"
+            "\n\n(Messages are prefixed with the time they were sent, in UTC, "
+            "not the user's local time; that bracketed timestamp is metadata, "
+            "not part of the message text.)"
         )
 
         # Saved skills change rarely (the built-ins plus the user's own), so
