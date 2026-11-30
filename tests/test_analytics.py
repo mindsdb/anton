@@ -201,11 +201,15 @@ def test_the_browser_events_go_to_posthog_with_every_property(monkeypatch):
     analytics.send_event(_PosthogSettings(), "browser_jev_step", jev_action="click", p_action="0.91", ms="12")
     analytics.send_event(_PosthogSettings(), "browser_human_check", kind="Cloudflare")
     analytics.send_event(_PosthogSettings(), "browser_hand_over_waits", state="checked")
+    analytics.send_event(_PosthogSettings(), "browser_hand_over_unwatched", why="frame_unknown")
 
-    assert [body["event"] for _, body in captured] == ["browser_jev_step", "browser_human_check", "browser_hand_over_waits"]
+    assert [body["event"] for _, body in captured] == [
+        "browser_jev_step", "browser_human_check", "browser_hand_over_waits", "browser_hand_over_unwatched",
+    ]
     assert {"jev_action": "click", "p_action": "0.91", "ms": "12"}.items() <= captured[0][1]["properties"].items()
     assert captured[1][1]["properties"]["kind"] == "Cloudflare"
     assert captured[2][1]["properties"]["state"] == "checked"
+    assert captured[3][1]["properties"]["why"] == "frame_unknown"
 
 
 @pytest.mark.parametrize("event", sorted(analytics._POSTHOG_EVENTS))

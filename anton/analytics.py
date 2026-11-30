@@ -281,6 +281,16 @@ _pending_lock = threading.Lock()
 #                    a checkbox or toggle to be checked or a field to be
 #                    filled (anton/core/browser/tool.py::_do_hand_to_user)
 #
+#   browser_hand_over_unwatched why ("secret_field", "cut_short",
+#                    "secret_frame", "payment_frame", "frame_unknown",
+#                    "unlisted_frame" or "unread"): the model named wait_for,
+#                    and the tool handed the browser over without it, so the
+#                    user's Done ends the hand-over. The tool checks in this
+#                    order, and against a host that predates the frame flags
+#                    it drops every watch, as frame_unknown or unlisted_frame
+#                    unless an earlier why applies
+#                    (anton/core/browser/tool.py::_do_hand_to_user)
+#
 # Every event listed here also carries `environment`: the deployment that sent
 # it, from ANTON_DEPLOYMENT_ENV (`prod`, `staging`, `dev`, ...). It is "" wherever
 # no host set it, such as the CLI, so "" means unknown, not production. Absent
@@ -297,6 +307,7 @@ _POSTHOG_EVENTS = frozenset(
         "browser_jev_step",
         "browser_human_check",
         "browser_hand_over_waits",
+        "browser_hand_over_unwatched",
     }
 )
 
