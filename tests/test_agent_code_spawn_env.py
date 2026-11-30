@@ -784,3 +784,32 @@ def test_pip_reaches_the_relay_directly_behind_a_corporate_proxy(tmp_path, priva
         assert not any(f":{relay_port}/" in req["path"] for req in seen)
     finally:
         corporate.shutdown()
+
+
+async def test_uv_never_consults_an_explicit_index_for_a_package_named_on_the_command_line(
+    tmp_path, monkeypatch, private_index
+):
+    """Why routed_index_options leaves `explicit = true` indexes in the config:
+    anton installs packages by name, and uv uses an explicit index only for a
+    project's own sources, never for such an install, even with the package
+    pinned to it and the credentials in its URL."""
+    import shutil
+    import subprocess
+
+    uv = shutil.which("uv")
+    if uv is None:
+        pytest.skip("needs uv")
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "pyproject.toml").write_text(
+        '[project]\nname = "p"\nversion = "0"\n'
+        f'[[tool.uv.index]]\nname = "private"\nurl = "{private_index.url}"\nexplicit = true\n'
+        '[tool.uv.sources]\nplanted-probe-pkg = { index = "private" }\n'
+    )
+    subprocess.run([uv, "venv", "-q", str(tmp_path / "venv")], check=True)
+    python = tmp_path / "venv" / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    subprocess.run(
+        [uv, "pip", "install", "--python", str(python), "planted-probe-pkg"],
+        cwd=project, capture_output=True, env={**os.environ, "UV_CACHE_DIR": str(tmp_path / "cache")},
+    )
+    assert private_index.seen == []
