@@ -96,7 +96,7 @@ CLOUD_TOOL_ALLOWLIST = frozenset(
         # unknown-name check when it withholds the tool.
         "generate_image",
         # Read-only over one artifact folder's state.json / snapshot.json.
-        # Core registers it only on a Cowork surface (web for a pod), so the
+        # Core registers it only where the host declared `inline_visuals`, so the
         # session exempts it from the unknown-name check when withheld.
         "inspect_artifact",
     }
@@ -1241,6 +1241,9 @@ def build_cloud_chat_session(
         # Whether cowork renders a tool's message to the user (UI turns do,
         # channel turns do not); only the request can say.
         tool_messages=request.tool_messages,
+        # Whether the client draws chart blocks, inline artifacts and widgets
+        # (ENG-4684); off, none of it reaches the session.
+        inline_visuals=request.inline_visuals,
         # The user's UI language (ENG-4149); the session drops a bad value.
         ui_locale=request.ui_locale,
         cortex=cortex,                      # org memory; writes are reported, not stored
