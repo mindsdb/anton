@@ -119,7 +119,7 @@ def _runs_from(process: psutil.Process, folder: Path, *, script: str, port: int)
             return True
     try:
         Path(script).resolve().relative_to(folder.resolve())
-    except (OSError, ValueError):
+    except (OSError, ValueError, RuntimeError):
         return False
     args = process.cmdline()
     return script in args and any(

@@ -140,6 +140,21 @@ def test_a_reused_pid_is_not_matched(folder, spawn, caplog):
     assert any(r.levelno == logging.INFO and str(proc.pid) in r.getMessage() for r in caplog.records)
 
 
+def test_a_symlink_loop_in_the_recorded_script_matches_nothing(folder, spawn, tmp_path, monkeypatch):
+    script = (folder / "backend.py").resolve()
+    proc = spawn(script, cwd=tmp_path, port=4321)
+    write_record(folder, pid=proc.pid, port=4321, script=script)
+    original = Path.resolve
+
+    def resolve(self, *args, **kwargs):
+        if self == script:
+            raise RuntimeError("Symlink loop")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    assert find_recorded_process(folder) is None
+
+
 def test_a_script_outside_the_folder_is_not_matched(folder, spawn, tmp_path):
     outside = tmp_path / "other.py"
     outside.write_text(_SLEEPER)
@@ -207,9 +222,12 @@ def test_a_process_that_ignores_sigterm_is_killed():
          "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('ready', flush=True); time.sleep(300)"],
         stdout=subprocess.PIPE, text=True,
     )
-    assert proc.stdout.readline().strip() == "ready"
-    assert stop_process_tree(psutil.Process(proc.pid), timeout=0.5) is True
-    assert proc.wait(timeout=5) == -signal.SIGKILL
+    try:
+        assert proc.stdout.readline().strip() == "ready"
+        assert stop_process_tree(psutil.Process(proc.pid), timeout=0.5) is True
+        assert proc.wait(timeout=5) == -signal.SIGKILL
+    finally:
+        proc.stdout.close()
 
 
 def test_descendants_are_stopped_with_the_process(tmp_path):

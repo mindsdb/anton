@@ -1,8 +1,8 @@
 import asyncio
 import json
 import logging
-import os
 import shutil
+import subprocess
 import sys
 import time
 import urllib.request
@@ -275,5 +275,35 @@ def test_folder_locks_are_per_event_loop(artifact):
 
         await asyncio.gather(hold(), hold())
 
-    asyncio.run(contend())
-    asyncio.run(contend())
+    for _ in range(2):
+        loop = asyncio.new_event_loop()
+        try:
+            loop.run_until_complete(contend())
+        finally:
+            loop.close()
+
+
+async def test_an_unexpected_lookup_error_does_not_fail_the_launch(artifact, leftovers, monkeypatch):
+    record_path(artifact).write_text("junk")
+
+    def boom(folder):
+        raise RuntimeError("lookup failed")
+
+    monkeypatch.setattr(backend_launcher.backend_record, "find_recorded_process", boom)
+    result = await _launch(artifact, "v1", leftovers)
+
+    assert isinstance(result, dict)
+    assert _recorded_pid(artifact) == result["pid"]
+
+
+async def test_a_foreign_tracked_entry_is_not_awaited(artifact, leftovers):
+    sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"])
+    try:
+        tracked = {artifact.name: {"proc": sleeper, "port": 1}}
+        result = await _launch(artifact, "v1", leftovers, tracked=tracked)
+
+        assert isinstance(result, dict)
+        assert sleeper.wait(timeout=5) is not None
+    finally:
+        sleeper.kill()
+        sleeper.wait()
