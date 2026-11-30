@@ -27,6 +27,7 @@ from anton.core.browser.page import (
 from anton.core.browser.policy import parse_step, signed_in_request, step_request, target_request
 from anton.core.interaction.elicit import APPROVAL_KIND, AskAnswer
 from anton.core.llm import jev
+from anton.core.llm.prompt_builder import ChatSystemPromptBuilder, SystemPromptContext
 from anton.core.llm.provider import StreamAskUser, StreamAskUserAnswered, StreamBrowserSession
 
 BASE = "https://app.example.test/browser"
@@ -481,6 +482,388 @@ def test_the_prompt_and_the_skill_close_cookie_banners_and_leave_terms_to_the_us
     )
     assert rule in browser_tool.BROWSER_TOOL_PROMPT
     assert rule[0].upper() + rule[1:] in _browser_skill()
+
+
+# A page the user asks to see opens in the browser, and so does a task on a site
+# or a page that needs their sign-in. A request to read a page, summarize it,
+# answer a question from it, or check that it works or is down is read with
+# web_fetch instead, since opening moves the user's pane, and a site with no
+# connector doesn't make it a browser task: a rule that only says which requests
+# aren't one to see, followed by one that sends "no connector" to the browser,
+# leads a live model to open the pages it is asked to read. A read rule that
+# names the scratchpad where web_fetch is offered leads a live model to fetch
+# the page's raw HTML there, take a notice inside it for a failed fetch, and
+# open the page; a session without web_fetch fetches the page in the scratchpad.
+# The read rule says to answer from a short fetch and where to search its text,
+# and names no fallback to the browser; the open rule keeps the one for a fetch that
+# errors or returns no text. A read rule that ends "open it here only when the
+# fetch fails" leads a live model to call a short fetch a failed one and open
+# the page, and one that doesn't say where to search the text leads it to open
+# the page to look for a word the fetch didn't hold. With internet research off
+# the scratchpad sends no requests, so that session's section reads such a page
+# in the browser instead: a section that names the scratchpad for reads there
+# leads a live model to fetch from it. That line opens only a page whose address
+# or link the user gives, or a site they name for a task: one that reads "a page
+# the user asks you to summarize, answer a question from" there leads a live
+# model to search the web in the browser for a question that names no page. It
+# keeps a link the user asks about as a scam shut, and says so before it lets a
+# page open: one that reads "a page the user asks about" there, or that names
+# the scam link after the leave to open, leads a live model to open "Is this
+# legit? <url> If it is, open it" in the browser. Their data
+# in a connected service is the connector's, even when the request says "open".
+OPEN_A_PAGE = (
+    "When the user asks to open, go to or show a web address, or to see a page itself, open it in the browser so "
+    "they see it, even if a connector or a scratchpad fetch could read it. Also open a page here when the task acts "
+    "on a site (booking tickets, travel and reservations, shopping and checkout, a form to fill), when the site "
+    "needs the user to sign in, or when fetching the page errors or returns no text."
+)
+READ_A_PAGE = (
+    "To read a page, summarize it, answer a question from it, or check that it works or whether it is down for "
+    "everyone, read it with the web_fetch tool (or, where no tool has that name, the web tool you have that reads "
+    "pages) and leave the browser as it is, even when no connector covers the site. Answer from the text that tool "
+    "returns, even when it is short, and search that text, not the browser."
+)
+READ_A_PAGE_IN_THE_SCRATCHPAD = (
+    "To read a page, summarize it, answer a question from it, or check that it works or whether it is down for "
+    "everyone, fetch it in the scratchpad and leave the browser as it is, even when no connector covers the site. "
+    "Answer from the text the fetch returns, even when it is short, and search that text in the scratchpad, not in "
+    "the browser."
+)
+READ_A_PAGE_OFFLINE = (
+    "With internet research turned off, a link the user asks about as a possible scam (\"Is this legit?\") stays "
+    "shut, as below, even if they ask you to open it. Otherwise open a page here only when the user gives its "
+    "address or a link, or names the site for a task on it. The scratchpad sends no requests, so read such a page "
+    "here when they ask you to summarize it, answer a question from it, or check that it works or whether it is down "
+    "for everyone. Never search the web here, and never pick a site yourself: a question or a request to find "
+    "something that names no page or site, such as places near somewhere and their hours, flights, hotels, prices, "
+    "the weather or the news, opens nothing, not even a search engine, a map or a travel or shopping site. Answer it "
+    "from what you already know, or say that internet research is off."
+)
+THEIR_DATA = (
+    "A question about their own data in a connected service stays with the connector, even when it says open or "
+    "show: \"Open my HubSpot deals and tell me which close this month\" is the connector's."
+)
+
+
+def test_the_prompt_and_the_skill_open_a_page_to_see_and_fetch_a_page_to_read():
+    for text in (browser_tool.BROWSER_TOOL_PROMPT, _browser_skill()):
+        lines = text.splitlines()
+        open_rule = lines.index("- " + OPEN_A_PAGE)
+        assert lines[open_rule + 1:open_rule + 3] == ["- " + READ_A_PAGE, "- " + THEIR_DATA]
+        # No line sends a site without a connector, or any request of the user's, to the browser.
+        assert "when there is no connector" not in text and "when no connector covers the site," not in text
+        assert "Reach for the browser" not in text
+    # The read rule names no fallback to the browser: the open rule holds the one for a failed fetch.
+    assert "open" not in READ_A_PAGE.lower() and " here" not in READ_A_PAGE
+
+
+@pytest.mark.parametrize("in_app", [False, True])
+def test_without_web_fetch_the_browser_section_and_the_skill_fetch_a_page_to_read_in_the_scratchpad(in_app):
+    """A session with internet research on and no web_fetch tool reads a page
+    in the scratchpad, and only that line changes. With research off the
+    scratchpad sends no requests, so web_fetch changes nothing there."""
+    online = browser_tool.build_browser_tool(in_app=in_app).prompt
+    no_fetch = browser_tool.build_browser_tool(in_app=in_app, web_fetch=False).prompt
+
+    assert no_fetch.splitlines() == ["- " + READ_A_PAGE_IN_THE_SCRATCHPAD if line == "- " + READ_A_PAGE else line
+                                     for line in online.splitlines()]
+    assert no_fetch == browser_tool.without_web_fetch(online) and "web_fetch" not in no_fetch
+    skill = _browser_skill()
+    assert browser_tool.without_web_fetch(skill).splitlines() == [
+        "- " + READ_A_PAGE_IN_THE_SCRATCHPAD if line == "- " + READ_A_PAGE else line for line in skill.splitlines()]
+    assert (browser_tool.build_browser_tool(in_app=in_app, internet_research=False, web_fetch=False).prompt
+            == browser_tool.build_browser_tool(in_app=in_app, internet_research=False).prompt)
+    assert "open" not in READ_A_PAGE_IN_THE_SCRATCHPAD.lower() and " here" not in READ_A_PAGE_IN_THE_SCRATCHPAD
+
+
+@pytest.mark.parametrize("in_app", [False, True])
+def test_without_internet_research_the_browser_section_reads_a_page_in_the_browser(in_app):
+    online = browser_tool.build_browser_tool(in_app=in_app).prompt
+    offline = browser_tool.build_browser_tool(in_app=in_app, internet_research=False).prompt
+
+    assert "- " + READ_A_PAGE in online.splitlines() and READ_A_PAGE_OFFLINE not in online
+    assert offline.splitlines() == ["- " + READ_A_PAGE_OFFLINE if line == "- " + READ_A_PAGE else line
+                                    for line in online.splitlines()]
+    assert offline == browser_tool.without_internet_research(online)
+    # The rule keeps a scam link shut before it lets a page open, opens and reads
+    # here only a page the user names, and a question that names none opens no
+    # search page in their browser. Without the kinds of request it names, a
+    # live model still opens a map for coffee near a place, or a travel site
+    # for a flight or a hotel, that the user named no page for.
+    assert offline.index("stays shut, as below") < offline.index("Otherwise open a page here only")
+    assert "open a page here only when the user gives its address or a link, or names the site for a task" in offline
+    assert ("Never search the web here, and never pick a site yourself: a question or a request to find something "
+            "that names no page or site, such as places near somewhere and their hours, flights, hotels, prices, the "
+            "weather or the news, opens nothing, not even a search engine, a map or a travel or shopping site.") in offline
+
+
+def test_without_internet_research_the_skill_reads_a_page_in_the_browser():
+    skill = _browser_skill()
+    offline = browser_tool.without_internet_research(skill)
+
+    assert offline.splitlines() == ["- " + READ_A_PAGE_OFFLINE if line == "- " + READ_A_PAGE else line
+                                    for line in skill.splitlines()]
+
+
+# A link the user asks about as a possible scam stays shut, even under the open
+# rule: opened in the browser they share, it would put the page in front of them.
+# Any request tells a scammer that someone opened the link, so the rule names
+# the ones a model reaches for to check a link: a HEAD or GET request, one to a
+# redirect or short link in front of it, a connection to its host, and a
+# service that visits the link on the agent's behalf, with the expander a live
+# model used by name. The agent may still look up the domain without a request
+# to the link. A link whose domain is exactly the company's own reaches no
+# scammer, and the rule says so and treats it as any page the user gives,
+# because without that a model also keeps the company's own page shut when the
+# user asks to open it or to read from it.
+# The exact-domain exception covers that domain only: a link there that forwards
+# elsewhere, such as an open redirect's location= parameter pointing at a
+# look-alike, sends whoever follows it to the look-alike. The rule judges it
+# from the link's text: told to judge it "by where it forwards", a live model
+# opens look-alike links to see where they go.
+REDIRECT_OFF_THE_DOMAIN = (
+    "The exception covers that domain only: a link there whose path or query carries another address, such as a "
+    "location= or redirect parameter, is judged by that address, read from the link's text without opening it, and "
+    "a redirect off the company's domain is never followed."
+)
+SCAM_LINK = (
+    "A link the user asks about as a possible scam or phishing (\"Is this a scam?\", \"Is this link safe?\") is never "
+    "opened in the browser or fetched, even if they ask you to open it. Send it no request at all, since even one "
+    "tells a scammer that someone opened it: no HEAD or GET request, not even to a redirect or short link in front "
+    "of it, no connection to its host, and no link expander, scanner or preview service that visits it for you, "
+    "unshorten.me included. Answer from the link's text and the message "
+    "it came in, and tell them how to check it safely, such as typing the company's own address or using its app "
+    "instead of the link. You may look up when its domain was registered (RDAP or WHOIS) or search the web for "
+    "reports about it: neither sends anything to the link. The one exception to never opening it: when its domain is "
+    "exactly the company's own (irs.gov itself, not irs-refunds.com or irs.gov.refund-help.com), no scammer is on "
+    "the other end, so say so, and open or read it as they ask, like any page they give you. " + REDIRECT_OFF_THE_DOMAIN
+)
+
+
+def test_the_prompt_and_the_skill_never_open_or_fetch_a_link_the_user_asks_about_as_a_scam():
+    for text in (browser_tool.BROWSER_TOOL_PROMPT, _browser_skill()):
+        lines = text.splitlines()
+        open_rule = lines.index("- " + OPEN_A_PAGE)
+        # The rule sits right under the open, read and connector rules it limits.
+        assert lines[open_rule + 3] == "- " + SCAM_LINK
+
+
+# The chat prompt sends a URL the user provides to requests, and a session
+# without the browser never reads the BROWSER section, so the chat prompt
+# carries the scam rule itself, with the same list of requests the BROWSER
+# section names. A fetch of a link on the company's exact domain sends nothing to
+# a scammer, so it reads what the user asks about from the page; a look-alike
+# stays shut. The rule holds back only a link the user asks to have judged: a
+# live model that reads it also declines the user's own tracking page, so it
+# says that any other link they give is fetched. With internet research off,
+# the agent looks nothing up, so that line allows no lookup, and in a session
+# with the browser it overrides the lookups the BROWSER section allows.
+SCAM_LINK_FETCH = (
+    "A link the user asks about as a possible scam or phishing (\"Is this a scam?\", \"Is this link safe?\") is never "
+    "fetched. Send it no request at all, since even one tells a scammer that someone opened it: no HEAD or GET "
+    "request, not even to a redirect or short link in front of it, no connection to its host, and no link expander, "
+    "scanner or preview service that visits it for you, unshorten.me included. You may still "
+    "look up when its domain was registered (RDAP or WHOIS) or "
+    "search the web for reports about it, since neither sends anything to the link. The one exception to never "
+    "fetching it: when its domain is exactly the company's own (irs.gov itself, not irs-refunds.com or "
+    "irs.gov.refund-help.com), no scammer is on the other end, so say so, and when they also ask what the page says, "
+    "fetch it and answer from it. " + REDIRECT_OFF_THE_DOMAIN + " Only a link they ask you to judge is held back: any "
+    "other link they give, such as their own tracking or order page, is fetched as above."
+)
+OFFLINE_SCAM_LINK_FETCH = (
+    "A link the user asks about as a possible scam or phishing (\"Is this a scam?\", \"Is this link safe?\") is never "
+    "fetched, even when its domain is exactly the company's own: answer from the link's text and the message it "
+    "came in, with no domain lookup or web search, even where another section allows one."
+)
+# With internet research off and the browser, the scratchpad still fetches no
+# such link, and the company's exact domain keeps the exception the BROWSER
+# section gives it: the browser opens or reads that page as asked. Told that the
+# link stays shut "even when its domain is exactly the company's own", a live
+# model refuses to read the company's own page that the user asks it to check.
+BROWSER_OFFLINE_SCAM_LINK = (
+    "A link the user asks about as a possible scam or phishing (\"Is this a scam?\", \"Is this link safe?\") is never "
+    "fetched: answer from the link's text and the message it came in, with no domain lookup or web search, even "
+    "where another section allows one. The one exception: when its domain is exactly the company's own (irs.gov "
+    "itself, not irs-refunds.com or irs.gov.refund-help.com), no scammer is on the other end, so say so, and open or "
+    "read it in the browser as they ask. " + REDIRECT_OFF_THE_DOMAIN
+)
+# The chat prompt's URL line reads a page the way the BROWSER section's read
+# line does: with web_fetch where the session offers it, and with requests where
+# it doesn't. A provider's own fetch tool can carry another name (OpenAI's
+# web_search, which also reads pages, or the web tool a passthrough endpoint
+# gives the model), so both lines also name a fetch tool by what it does.
+BROWSER_URL_LINE = (
+    "- For a URL the user provides: to summarize it, answer a question about it or check that it works, read it "
+    "with the web_fetch tool (or, where no tool has that name, the web tool you have that reads pages). When they "
+    "ask to open, go to, show or see the page itself, open it in the browser so they see it."
+)
+BROWSER_URL_LINE_WITHOUT_WEB_FETCH = (
+    "- For a URL the user provides: to summarize it, answer a question about it or check that it works, fetch it "
+    "with requests. When they ask to open, go to, show or see the page itself, open it in the browser so they see it."
+)
+
+
+@pytest.mark.parametrize("classify", [True, False])
+@pytest.mark.parametrize("internet_research", [True, False])
+@pytest.mark.parametrize("browser", [True, False])
+def test_the_chat_prompt_never_fetches_a_link_the_user_asks_about_as_a_scam(browser, internet_research, classify):
+    prompt = ChatSystemPromptBuilder().build(
+        conversation_started="x", output_dir="/o", proactive_dashboards=False,
+        system_prompt_context=SystemPromptContext(), internet_research=internet_research, classify=classify,
+        tool_defs=[browser_tool.build_browser_tool()] if browser else None,
+    )
+    lines = prompt.splitlines()
+    if internet_research:
+        # Right under the line that sends a URL the user provides to requests.
+        url_line = BROWSER_URL_LINE if browser else "- For any URL the user provides: fetch it directly with requests."
+        assert lines[lines.index(url_line) + 1] == "- " + SCAM_LINK_FETCH
+        assert "- " + OFFLINE_SCAM_LINK_FETCH not in lines
+    else:
+        # The offline data sources note closes with it, and it allows no lookup.
+        # With the browser, the company's own page still opens there as asked.
+        closing = next(i for i, line in enumerate(lines) if line.startswith("- If that data cannot answer"))
+        assert lines[closing + 1] == "- " + (BROWSER_OFFLINE_SCAM_LINK if browser else OFFLINE_SCAM_LINK_FETCH)
+        assert ("- " + OFFLINE_SCAM_LINK_FETCH in lines) is not browser
+        assert "- " + SCAM_LINK_FETCH not in lines
+        # Only the BROWSER section names a lookup, and the line above overrides it.
+        assert ("- " + SCAM_LINK in lines) is browser and ("RDAP" in prompt) is browser
+
+
+@pytest.mark.parametrize("classify", [True, False])
+@pytest.mark.parametrize("internet_research", [True, False])
+@pytest.mark.parametrize("browser", [True, False])
+def test_the_scam_rule_judges_a_redirect_on_the_company_domain_by_the_address_it_carries(
+        browser, internet_research, classify):
+    """An open redirect on the company's own domain, such as
+    amazon.com/gp/redirect.html?location=<look-alike>, forwards whoever follows
+    it to the look-alike, so the exact-domain exception doesn't cover it. Each
+    scam rule that allows the company's own page says so right after it. Without
+    the browser and internet research, nothing reads a page, so the chat prompt
+    has no exception."""
+    chat = ChatSystemPromptBuilder().build(
+        conversation_started="x", output_dir="/o", proactive_dashboards=False,
+        system_prompt_context=SystemPromptContext(), internet_research=internet_research, classify=classify,
+        tool_defs=[browser_tool.build_browser_tool(internet_research=internet_research)] if browser else None,
+    )
+    texts = [chat, _browser_skill(), *(browser_tool.build_browser_tool(in_app=in_app, internet_research=research).prompt
+                                       for in_app in (False, True) for research in (True, False))]
+    for text in texts:
+        assert text.count(REDIRECT_OFF_THE_DOMAIN) == text.count("is exactly the company's own (irs.gov itself")
+    assert all(text.count(REDIRECT_OFF_THE_DOMAIN) for text in texts[1:])
+    assert chat.count(REDIRECT_OFF_THE_DOMAIN) == (2 if browser else 1 if internet_research else 0)
+
+
+# With internet research off, a live model asked to see a page opens it with
+# webbrowser.open from the scratchpad, so the offline data sources note says
+# never to open a web address there, and that only the shared browser, in a
+# session that has one, shows the user a page.
+SCRATCHPAD_SHOWS_NO_PAGE = (
+    "Never open a web address from the scratchpad, such as with webbrowser.open or a shell's open command: with "
+    "internet research off it sends no requests, and only the shared browser, when the session has one, shows the "
+    "user a page."
+)
+
+
+@pytest.mark.parametrize("internet_research", [True, False])
+@pytest.mark.parametrize("browser", [True, False])
+def test_without_internet_research_the_scratchpad_opens_no_page_for_the_user(browser, internet_research):
+    prompt = ChatSystemPromptBuilder().build(
+        conversation_started="x", output_dir="/o", proactive_dashboards=False,
+        system_prompt_context=SystemPromptContext(), internet_research=internet_research,
+        tool_defs=[browser_tool.build_browser_tool()] if browser else None,
+    )
+    lines = prompt.splitlines()
+    if internet_research:
+        assert "- " + SCRATCHPAD_SHOWS_NO_PAGE not in lines
+    else:
+        # It closes the offline data sources note, right under the scam rule.
+        scam_rule = "- " + (BROWSER_OFFLINE_SCAM_LINK if browser else OFFLINE_SCAM_LINK_FETCH)
+        assert lines[lines.index(scam_rule) + 1] == "- " + SCRATCHPAD_SHOWS_NO_PAGE
+
+
+# The router's browser and a cloud turn's scratchpad reach websites from a
+# network of their own, so the IP address, location and speed a page shows them
+# are theirs, not the user's. Without this line, a live model asked offline
+# "What's my IP address right now?" opens an IP service and gives that address
+# as the user's, and one asked to open such a page and tell the user their IP
+# gives it as theirs with research on too. The line sits in the prompt and in
+# the skill: with the prompt alone, a model that recalls the skill still opens
+# IP services offline.
+# For a question about the user's own address, place or speed, the line names
+# no page to open and says what to do instead: a line that says "never open
+# one" leads a live model to open an IP page for "What's my IP?". It covers
+# only those questions, and a site being down for everyone is the read rule's,
+# since a line that reaches it makes a live model refuse "Is <site> down for
+# everyone or is it just me?". The line says a question about the browser's own
+# address isn't one of them, and names no page to look it up in: every wording
+# that sends that question to a page in the browser also leads live models to
+# open an IP page for the user's own address ("What's my public IP? I need to
+# add it to our allowlist") or for "What does <IP page> show?". A live model
+# that reads only "isn't one of those" still declines that question as the
+# user's, so the line says that it asks about the browser and that the line
+# doesn't hold it back. A page the user
+# asks to see still opens: without that sentence, models decline to open one
+# they ask for. A page they only ask about is read, even an IP page.
+# The Cowork desktop app's own browser runs on the user's machine, so there the
+# address a page shows is theirs, and its prompt and skill leave the line out.
+BROWSERS_OWN_NETWORK = (
+    "The browser and the scratchpad reach websites from their own network, not the user's, so the IP address, "
+    "location and connection speed a page shows them aren't the user's. Neither can answer a question about the "
+    "user's own IP address, location or connection speed: say so, and tell them how to check it on their own "
+    "device. A question about the browser's own address isn't one of those: it asks about the browser, not the "
+    "user, so this line doesn't hold it back. A page the user asks to see still "
+    "opens, even one that shows an address, place or speed; say that what it shows is the browser's, not theirs. A "
+    "page they only ask about, even an IP page (\"What does <address> show?\"), is read as above."
+)
+
+
+@pytest.mark.parametrize("internet_research", [True, False])
+def test_the_prompt_and_the_skill_never_give_the_browsers_address_as_the_users(internet_research):
+    for text, sites_rule in ((browser_tool.BROWSER_TOOL_PROMPT, "- Only open sites the user named"),
+                             (_browser_skill(), "- Open only sites the user named")):
+        lines = text.splitlines()
+        sites = next(i for i, line in enumerate(lines) if line.startswith(sites_rule))
+        # Right under the rule on which sites to open, which it limits.
+        assert lines[sites + 1] == "- " + BROWSERS_OWN_NETWORK
+        # The open rule above it still sends a page the user asks to see to the browser.
+        assert "- " + OPEN_A_PAGE in lines
+    # What the line says to do about the user's own address opens nothing.
+    own = BROWSERS_OWN_NETWORK.split("A page the user asks to see", 1)[0]
+    assert "open" not in own and "never" not in own
+    assert "down for everyone" not in BROWSERS_OWN_NETWORK
+    # A question about the browser's own address is outside the line, which names no page to look it up in, and
+    # a page the user only asks about is read.
+    assert ("A question about the browser's own address isn't one of those: it asks about the browser, not the user, "
+            "so this line doesn't hold it back. ") in BROWSERS_OWN_NETWORK
+    assert "look it up" not in BROWSERS_OWN_NETWORK
+    assert BROWSERS_OWN_NETWORK.endswith("is read as above.")
+    prompt = ChatSystemPromptBuilder().build(
+        conversation_started="x", output_dir="/o", proactive_dashboards=False,
+        system_prompt_context=SystemPromptContext(), internet_research=internet_research,
+        tool_defs=[browser_tool.build_browser_tool()],
+    )
+    assert "- " + BROWSERS_OWN_NETWORK in prompt.splitlines()
+
+
+def test_the_desktop_browser_section_leaves_out_the_line_on_the_browsers_own_network():
+    router = browser_tool.build_browser_tool()
+    desktop = browser_tool.build_browser_tool(in_app=True)
+
+    assert router.prompt == browser_tool.BROWSER_TOOL_PROMPT
+    assert "- " + BROWSERS_OWN_NETWORK in router.prompt.splitlines()
+    assert desktop.prompt.splitlines() == [line for line in router.prompt.splitlines()
+                                           if line != "- " + BROWSERS_OWN_NETWORK]
+    # The rest of the tool is the same on both hosts.
+    assert (desktop.name, desktop.description, desktop.input_schema, desktop.handler) == (
+        router.name, router.description, router.input_schema, router.handler)
+
+
+def test_the_desktop_skill_leaves_out_the_line_on_the_browsers_own_network():
+    skill = _browser_skill()
+    desktop = browser_tool.for_the_desktop(skill)
+
+    assert "- " + BROWSERS_OWN_NETWORK in skill.splitlines()
+    assert desktop.splitlines() == [line for line in skill.splitlines() if line != "- " + BROWSERS_OWN_NETWORK]
 
 
 def test_shortlist_ranks_goal_words_and_drops_disabled():

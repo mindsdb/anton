@@ -322,6 +322,47 @@ def _write_skill_md(store_root: Path, label: str, frontmatter: str) -> None:
     )
 
 
+class TestIsBuiltin:
+    """`is_builtin` answers whether a label loads anton's own file, which code
+    that rewrites or hides that file relies on. A user's copy of a built-in,
+    or a host's skill, can declare provenance builtin in its own SKILL.md."""
+
+    LABEL = "browser"
+
+    @pytest.fixture()
+    def builtins(self, tmp_path: Path) -> Path:
+        root = tmp_path / "builtins"
+        _write_skill_md(root, self.LABEL, "metadata:\n  provenance: builtin\n")
+        return root
+
+    def test_antons_own_file_is_builtin(self, tmp_path: Path, builtins: Path):
+        store = SkillStore(root=tmp_path / "skills", builtin_root=builtins, extra_roots=[tmp_path / "host"])
+
+        assert store.is_builtin(self.LABEL)
+
+    @pytest.mark.parametrize("where", ["user", "host"])
+    def test_a_skill_that_shadows_it_is_not_builtin_whatever_it_declares(
+        self, tmp_path: Path, builtins: Path, where: str,
+    ):
+        user, host = tmp_path / "skills", tmp_path / "host"
+        _write_skill_md(user if where == "user" else host, self.LABEL, "metadata:\n  provenance: builtin\n")
+        store = SkillStore(root=user, builtin_root=builtins, extra_roots=[host])
+
+        assert store.load(self.LABEL).provenance == "builtin"
+        assert not store.is_builtin(self.LABEL)
+
+    def test_an_unreadable_user_copy_falls_back_to_the_builtin(self, tmp_path: Path, builtins: Path):
+        user = tmp_path / "skills"
+        (user / self.LABEL).mkdir(parents=True)
+        (user / self.LABEL / "SKILL.md").write_text("not a skill", encoding="utf-8")
+        store = SkillStore(root=user, builtin_root=builtins)
+
+        assert store.is_builtin(self.LABEL)
+
+    def test_an_unknown_label_is_not_builtin(self, tmp_path: Path, builtins: Path):
+        assert not SkillStore(root=tmp_path / "skills", builtin_root=builtins).is_builtin("nope")
+
+
 class TestAppliesTo:
     @pytest.mark.parametrize(
         "frontmatter",

@@ -712,6 +712,14 @@ class TestToolDefShapes:
     def test_fetch_tool_schema_requires_url(self):
         assert "url" in WEB_FETCH_FALLBACK_TOOL.input_schema["required"]
 
+    def test_fetch_tool_fetches_any_url_the_user_provides(self):
+        """The description names no purpose a fetch must serve, so a model
+        fetches any page the task needs, such as one the user asks to open in a
+        session without the browser. Which requests open the shared browser
+        instead is the BROWSER section's to say."""
+        assert WEB_FETCH_FALLBACK_TOOL.description.endswith("or directly when the user provides a URL.")
+        assert "to read" not in WEB_FETCH_FALLBACK_TOOL.description
+
     def test_tool_names_match_native_capability_strings(self):
         # The fallback names MUST match the native capability strings so that
         # provider-side execution and handler-side execution feel identical to

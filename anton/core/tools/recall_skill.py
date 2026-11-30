@@ -14,6 +14,7 @@ relying on the LLM to emit a marker or follow any convention.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from anton.core.llm.identity import DEPLOYMENT_PRODUCT_SKILL_PREFACE
@@ -55,13 +56,23 @@ _INPUT_SCHEMA = {
 
 def _hidden_labels(session) -> frozenset[str]:
     """Skills this session must not load: `reading-files` where its libraries
-    aren't installed (`ChatSession._reading_files_offered`). Hiding it from the
+    aren't installed (`ChatSession._reading_files_offered`), and the built-in
+    `browser` where the tool registry has no browser tool, the same test the
+    prompt's skill list uses (`ChatSystemPromptBuilder.build`). A user's own
+    skill named `browser` shadows the built-in and stays. Hiding one from the
     prompt's list alone isn't enough: a recall by name, or a near-miss that
-    resolves to it, would still steer the agent to imports that fail here."""
+    resolves to it, would still steer the agent to imports that fail here or
+    to a tool it doesn't have."""
+    hidden: set[str] = set()
     offered = getattr(session, "_reading_files_offered", None)
     if callable(offered) and not offered():
-        return frozenset({"reading-files"})
-    return frozenset()
+        hidden.add("reading-files")
+    registry = getattr(session, "tool_registry", None)
+    store = getattr(session, "_skill_store", None)
+    if (registry is not None and not any(tool.name == "browser" for tool in registry.get_tool_defs())
+            and store is not None and store.is_builtin("browser")):
+        hidden.add("browser")
+    return frozenset(hidden)
 
 
 def _recall_marker(label: str) -> str:
@@ -251,6 +262,23 @@ async def handle_recall_skill(
     # Increment the recommended counter for the *resolved* label, not the
     # input. If the LLM typo'd 'csv-sumary', we credit 'csv-summary'.
     store.increment_recommended(skill.label, stage=1)
+
+    # The desktop app's own browser runs on the user's machine, a session with
+    # internet research off reads a page in the browser, and one without
+    # web_fetch fetches it in the scratchpad, so each reads the built-in
+    # browser skill the way its BROWSER section reads. Only anton's own file
+    # holds the lines these rewrite; a user's or host's skill named `browser`
+    # is recalled as written.
+    if skill.label == "browser" and store.is_builtin(skill.label):
+        from anton.core.browser.tool import for_the_desktop, without_internet_research, without_web_fetch
+
+        browser_config = getattr(session, "_browser_config", None)
+        if browser_config is not None and browser_config.in_app:
+            skill = replace(skill, declarative_md=for_the_desktop(skill.declarative_md))
+        if not getattr(session, "_internet_research_enabled", True):
+            skill = replace(skill, declarative_md=without_internet_research(skill.declarative_md))
+        elif not getattr(session, "_offers_web_fetch", True):
+            skill = replace(skill, declarative_md=without_web_fetch(skill.declarative_md))
 
     # A session with a deployment identity reads its precedence rules ahead of
     # the product skill's default facts. Every other session gets the file as is.
