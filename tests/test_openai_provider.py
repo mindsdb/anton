@@ -1025,7 +1025,9 @@ class TestSessionAffinityAndStreamedSummarize:
         assert events
         assert captured["messages"] == msgs  # no ephemeral cache_control injected on router call
 
-    async def test_llm_client_summarize_uses_stream_and_raises_on_truncated_stream(self):
+    async def test_llm_client_summarize_uses_stream_and_raises_on_truncated_stream(self, monkeypatch):
+        from anton.core.llm import client as client_mod
+        monkeypatch.setattr(client_mod, "_SUMMARIZE_STREAM_BACKOFF_S", 0.0)
         from anton.core.llm.provider import LLMResponse, StreamComplete, TransientProviderError, Usage
 
         class _StreamProvider(LLMProvider):
@@ -1055,8 +1057,77 @@ class TestSessionAffinityAndStreamedSummarize:
         res = await client.summarize(system="s", messages=[{"role": "user", "content": "hi"}], max_tokens=256)
         assert res.content == "## Goal\ndone"
 
+        # Every attempt truncated: the retries are spent, then it raises.
+        prov._responses = iter([None, None, None])
         with pytest.raises(TransientProviderError, match="without a completion response"):
             await client.summarize(system="s", messages=[{"role": "user", "content": "hi"}], max_tokens=256)
+
+    async def test_streamed_summarize_retries_a_transient_failure(self, monkeypatch):
+        from anton.core.llm import client as client_mod
+        from anton.core.llm.provider import LLMResponse, StreamComplete, TransientProviderError, Usage
+
+        monkeypatch.setattr(client_mod, "_SUMMARIZE_STREAM_BACKOFF_S", 0.0)
+
+        ok = LLMResponse(content="## Goal\ndone", usage=Usage(input_tokens=5, output_tokens=5))
+
+        class _FlakyProvider(LLMProvider):
+            name = "fake"
+            calls = 0
+
+            @property
+            def supports_streamed_summarize(self) -> bool:
+                return True
+
+            async def complete(self, **kwargs):
+                raise AssertionError("complete() should not be called")
+
+            async def stream(self, **kwargs):
+                type(self).calls += 1
+                if type(self).calls == 1:
+                    # A mid-stream overload event, after the 200.
+                    raise TransientProviderError("overloaded", code="overloaded_error", session_backoff=True)
+                if type(self).calls == 2:
+                    return  # a truncated stream
+                yield StreamComplete(response=ok)
+
+        prov = _FlakyProvider()
+        client = LLMClient(
+            planning_provider=prov, planning_model="m",
+            coding_provider=prov, coding_model="m",
+        )
+        res = await client.summarize(system="s", messages=[{"role": "user", "content": "hi"}], max_tokens=256)
+        assert res.content == "## Goal\ndone"
+        assert _FlakyProvider.calls == 3
+
+    async def test_streamed_summarize_does_not_retry_a_permanent_failure(self, monkeypatch):
+        from anton.core.llm import client as client_mod
+
+        monkeypatch.setattr(client_mod, "_SUMMARIZE_STREAM_BACKOFF_S", 0.0)
+
+        class _BrokenProvider(LLMProvider):
+            name = "fake"
+            calls = 0
+
+            @property
+            def supports_streamed_summarize(self) -> bool:
+                return True
+
+            async def complete(self, **kwargs):
+                raise AssertionError("complete() should not be called")
+
+            async def stream(self, **kwargs):
+                type(self).calls += 1
+                raise ValueError("bad request")
+                yield  # pragma: no cover
+
+        prov = _BrokenProvider()
+        client = LLMClient(
+            planning_provider=prov, planning_model="m",
+            coding_provider=prov, coding_model="m",
+        )
+        with pytest.raises(ValueError):
+            await client.summarize(system="s", messages=[{"role": "user", "content": "hi"}], max_tokens=256)
+        assert _BrokenProvider.calls == 1
 
 
 class TestStrictEndpointFieldRefusals:

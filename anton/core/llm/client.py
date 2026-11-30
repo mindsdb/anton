@@ -169,6 +169,13 @@ def _resolve_openai_compatible_flavor(settings: AntonSettings) -> str:
     return OpenAIProvider.FLAVOR_OPENAI_COMPATIBLE_GENERIC
 
 
+# Streamed history compaction is retried on a transient provider failure
+# (the SDK does not retry one that drops after the 200).
+_SUMMARIZE_STREAM_RETRIES = 2
+_SUMMARIZE_STREAM_BACKOFF_S = 1.0
+_SUMMARIZE_STREAM_MAX_DELAY_S = 10.0
+
+
 class LLMClient:
     def __init__(
         self,
@@ -773,6 +780,39 @@ class LLMClient:
                     self._notify_usage("coding", model, event.response.usage, listener)
                 yield event
 
+    async def _summarize_streamed(
+        self, *, system: str, messages: list[dict], budget: int
+    ) -> LLMResponse:
+        """One streamed history-compaction attempt (no retry)."""
+        events = self._guarded_stream(
+            make_stream=lambda: _stream_with_auth_confirmation(
+                lambda: self._router_provider.stream(
+                    model=self._router_model,
+                    system=system,
+                    messages=messages,
+                    max_tokens=budget,
+                ),
+                role=self._router_auth_role,
+            ),
+            role="router",
+            model=self._router_model,
+            max_tokens=budget,
+        )
+        response: LLMResponse | None = None
+        async with contextlib.aclosing(events):
+            async for event in events:
+                if isinstance(event, StreamComplete):
+                    response = event.response
+        if response is None:
+            raise TransientProviderError(
+                "Model stream ended without a completion response during history summarization.",
+                provider="The model provider",
+                code="truncated_stream",
+                session_backoff=False,
+                model=self._router_model,
+            )
+        return response
+
     async def summarize(
         self,
         *,
@@ -794,33 +834,26 @@ class LLMClient:
         listener = self.usage_listener
         budget = max_tokens or self._max_tokens
         if getattr(self._router_provider, "supports_streamed_summarize", False) is True:
-            events = self._guarded_stream(
-                make_stream=lambda: _stream_with_auth_confirmation(
-                    lambda: self._router_provider.stream(
-                        model=self._router_model,
-                        system=system,
-                        messages=messages,
-                        max_tokens=budget,
-                    ),
-                    role=self._router_auth_role,
-                ),
-                role="router",
-                model=self._router_model,
-                max_tokens=budget,
-            )
-            response: LLMResponse | None = None
-            async with contextlib.aclosing(events):
-                async for event in events:
-                    if isinstance(event, StreamComplete):
-                        response = event.response
-            if response is None:
-                raise TransientProviderError(
-                    "Model stream ended without a completion response during history summarization.",
-                    provider="The model provider",
-                    code="truncated_stream",
-                    session_backoff=False,
-                    model=self._router_model,
-                )
+            # The SDK retries a failed request, but not one that drops after
+            # the 200 (a mid-stream overload event, a dropped connection, a
+            # truncated stream), so retry those here: a failed compaction
+            # otherwise falls through to a hard truncate of the history. A
+            # summary has no side effects until it completes, so a retry is
+            # safe.
+            for attempt in range(_SUMMARIZE_STREAM_RETRIES + 1):
+                try:
+                    response = await self._summarize_streamed(
+                        system=system, messages=messages, budget=budget
+                    )
+                    break
+                except TransientProviderError as exc:
+                    if attempt >= _SUMMARIZE_STREAM_RETRIES:
+                        raise
+                    delay = min(
+                        exc.retry_after if exc.retry_after is not None else _SUMMARIZE_STREAM_BACKOFF_S * (attempt + 1),
+                        _SUMMARIZE_STREAM_MAX_DELAY_S,
+                    )
+                    await asyncio.sleep(delay)
             self._notify_usage("router", self._router_model, response.usage, listener)
             return response
 
