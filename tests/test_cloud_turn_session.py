@@ -763,6 +763,15 @@ async def test_the_clock_is_only_the_fallback(tmp_path, monkeypatch):
     assert pinned_today in fallback
 
 
+async def test_the_start_date_is_the_utc_date_and_says_so(tmp_path, monkeypatch):
+    """4:49 PM Pacific is already tomorrow in UTC. Unlabelled, that date read
+    as the user's today, and an evening report covered a day not yet over."""
+    pacific = await _real_cloud_session(
+        tmp_path, monkeypatch, started_at="2026-11-30T16:49:00-08:00",
+    )._build_system_prompt()
+    assert "Conversation started: Tuesday, December 01, 2026 (UTC)" in pacific
+
+
 def test_final_tool_set_equals_allowlist_after_real_build(tmp_path, monkeypatch):
     """The registry is built LAZILY at turn time, so the allowlist must be
     enforced by the real _build_tools() - assert the EXACT final tool set."""
@@ -1932,10 +1941,30 @@ def test_a_minds_cloud_turn_does_not_import_the_anthropic_sdk(tmp_path):
     assert result.returncode == 0, result.stderr
 
 
-# ── ENG-4684: inspect_artifact only on a Cowork surface ──────────────────────
+# ── ENG-4684: inspect_artifact only where the request sets inline_visuals ─────
 
-def test_a_web_turn_registers_inspect_artifact(tmp_path, monkeypatch):
-    session = _real_cloud_session(tmp_path, monkeypatch, trace={"surface": "web"})
+def test_an_inline_visuals_turn_registers_inspect_artifact(tmp_path, monkeypatch):
+    session = _real_cloud_session(tmp_path, monkeypatch, trace={"surface": "web"}, inline_visuals=True)
     session._build_tools()
     names = {t.name for t in session.tool_registry.get_tool_defs()}
     assert names == set(CLOUD_TOOL_ALLOWLIST) - {"generate_image"}
+
+
+def test_a_web_turn_without_inline_visuals_has_none_of_it(tmp_path, monkeypatch):
+    session = _real_cloud_session(tmp_path, monkeypatch, trace={"surface": "web"})
+    session._build_tools()
+    tools = {t.name: t for t in session.tool_registry.get_tool_defs()}
+    assert "inspect_artifact" not in tools
+    assert "display" not in tools["create_artifact"].input_schema["properties"]
+
+
+def test_the_contract_reads_inline_visuals_only_as_a_json_true():
+    base = dict(protocol_version=1, conversation_id="c", input="hi")
+
+    def parse(**extra):
+        return TurnRequestV1.from_json(json.dumps({**base, **extra})).inline_visuals
+
+    assert parse(inline_visuals=True) is True
+    for value in (False, "true", 1, None):
+        assert parse(inline_visuals=value) is False
+    assert parse() is False
