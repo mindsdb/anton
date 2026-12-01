@@ -942,21 +942,26 @@ class _RootEntry(Enum):
     PASSED_OVER = "passed-over"
 
 
-def _users_access(st: os.stat_result) -> int:
+def _user_groups() -> frozenset[int]:
+    """The groups this process is in: its own group and each supplementary one."""
+    return frozenset({os.getgid(), *os.getgroups()})
+
+
+def _users_access(st: os.stat_result, *, groups: frozenset[int]) -> int:
     """The read, write and search bits the user gets on an entry another account owns, as POSIX grants them.
 
-    The group's bits when the user is in the entry's group, and the other
-    bits when not. Access lists, such as macOS's, are not read here:
-    `_Owners.root_entry` asks the kernel before it takes an entry these
-    bits let the user use.
+    The group's bits when the user is in the entry's group, one of
+    ``groups`` (`_user_groups`), and the other bits when not. Access lists,
+    such as macOS's, are not read here: `_Owners.root_entry` asks the kernel
+    before it takes an entry these bits let the user use.
     """
-    if st.st_gid == os.getgid() or st.st_gid in os.getgroups():
+    if st.st_gid in groups:
         return (st.st_mode & stat.S_IRWXG) >> 3
     return st.st_mode & stat.S_IRWXO
 
 
-def _root_made(st: os.stat_result) -> _RootEntry:
-    """`_Owners.root_entry` for an entry root owns, in ``~/.anton``, by its lstat ``st``.
+def _root_made(st: os.stat_result, *, groups: frozenset[int]) -> _RootEntry:
+    """`_Owners.root_entry` for an entry root owns, in ``~/.anton``, by its lstat ``st``, for a user in ``groups``.
 
     Only root can have made a folder at its name in the user's folder, or a
     link or a file with one name there. On macOS any account can give root's
@@ -974,7 +979,7 @@ def _root_made(st: os.stat_result) -> _RootEntry:
         need = stat.S_IROTH
     else:
         return _RootEntry.NOT_ROOT_MADE
-    if _users_access(st) & need == need:
+    if _users_access(st, groups=groups) & need == need:
         return _RootEntry.KEPT
     # Such as a folder the user can search but not list, whose entries the
     # walk can't see: it isn't entered, and nothing reads what it holds.
@@ -1151,6 +1156,7 @@ class _Owners:
         self._recorded: bool | None = None
         self._modes_kept: bool | None = None
         self._user_sid: str | None = None
+        self._groups: frozenset[int] | None = None
         self._at_home = not _IS_WINDOWS and _anton_dir_key(folder) == _anton_dir_key(Path.home() / ".anton")
 
     def take(self, *, path: Path, st: os.stat_result, shown: str, dir_fd: int | None = None) -> _Taken:
@@ -1183,7 +1189,7 @@ class _Owners:
         """
         if not (self._at_home and st.st_uid == 0 and os.getuid() != 0 and self.recorded()):
             return _RootEntry.NOT_ROOT_MADE
-        made = _root_made(st)
+        made = _root_made(st, groups=self._user_groups())
         if made is _RootEntry.KEPT and not stat.S_ISLNK(st.st_mode):
             need = os.R_OK | os.X_OK if stat.S_ISDIR(st.st_mode) else os.R_OK
             if not os.access(entry, need, dir_fd=dir_fd, follow_symlinks=False):
@@ -1246,6 +1252,12 @@ class _Owners:
                 except OSError:
                     self._modes_kept = True
         return self._modes_kept
+
+    def _user_groups(self) -> frozenset[int]:
+        """`_user_groups`, read once: a walk of a sudo-made venv asks for each of its entries."""
+        if self._groups is None:
+            self._groups = _user_groups()
+        return self._groups
 
     def _volume_keeps_acls(self) -> bool:
         if self._acls_kept is None:

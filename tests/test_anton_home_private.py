@@ -3665,12 +3665,36 @@ def _other_group() -> int:
 )
 def test_the_users_access_to_roots_entry_is_read_as_posix_grants_it(mode, in_group, taken):
     """A member of the entry's group gets the group's bits, and anyone else the other bits, never both: the read would fail otherwise."""
-    from anton.utils.private_dir import _root_made
+    from anton.utils.private_dir import _root_made, _user_groups
 
     gid = os.getgid() if in_group else _other_group()
     st = os.stat_result((mode, 1, 1, 1, 0, gid, 0, 0, 0, 0))
 
-    assert _root_made(st).value == taken
+    assert _root_made(st, groups=_user_groups()).value == taken
+
+
+def test_a_walk_reads_the_users_groups_once_however_many_entries_root_left(home, seen_with, monkeypatch):
+    """A venv `sudo anton` made holds tens of thousands of entries, and the walk runs at every start while one goes unread."""
+    folder = home / ".anton" / "scratchpad-venvs" / "pad"
+    folder.mkdir(parents=True)
+    os.chmod(home / ".anton", 0o700)
+    seen_with(folder, st_uid=0)
+    for number in range(40):
+        module = folder / f"module_{number}.py"
+        module.write_text("pass\n")
+        seen_with(module, st_uid=0)
+    asked: list[int] = []
+    real_getgroups = os.getgroups
+
+    def getgroups() -> list[int]:
+        asked.append(1)
+        return real_getgroups()
+
+    monkeypatch.setattr(os, "getgroups", getgroups)
+
+    _walk_home_once(home)
+
+    assert len(asked) == 1
 
 
 # ── Setup into a ~/.anton the start refused ─────────────────────────────────
