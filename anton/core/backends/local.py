@@ -27,6 +27,7 @@ from anton.core.backends.sandbox import (
     SandboxedSpawn,
     agent_env,
     index_insecure_hosts,
+    server_index_urls,
     index_transport,
     routed_index_options,
     overlay_for_agent_code,
@@ -2271,8 +2272,10 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         # credentialed index the project .env sets is routed like one the
         # server holds, not left to lose its credentials at the filter.
         routing_env: Mapping[str, str] = os.environ
+        stored_password_urls: set[str] = set()
         if policy is None and not self._inherit_server_env:
             routing_env, _ = self._unsandboxed_parent_env()
+            stored_password_urls = server_index_urls(os.environ, "uv" if uv else "pip")
 
         def route(url: str, *, username: str | None, password: str | None) -> str:
             nonlocal proxy, installer_http_proxy
@@ -2293,7 +2296,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                     insecure_hosts=index_insecure_hosts(os.environ, installer=installer),
                 )
                 proxy = proxies.enter_context(IndexProxy(transport))
-            return proxy.route(url, username=username, password=password)
+            return proxy.route(url, username=username, password=password, use_stored_password=url in stored_password_urls)
 
         if policy is None and not self._inherit_server_env:
             try:
