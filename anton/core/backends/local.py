@@ -82,6 +82,7 @@ from anton.utils.datasources import (
 from anton.core.backends.utils import compute_timeouts
 from anton.utils.nofollow import (
     make_dirs_nofollow,
+    read_text_nofollow,
     replace_text_nofollow,
     rmtree_nofollow,
     unlink_matching_nofollow,
@@ -1195,6 +1196,25 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         except Exception:
             return False
 
+    def _read_venv_text(self, path: str) -> str | None:
+        """Read a file in the venv folder, or None when it is missing or refused.
+
+        Under a sandbox policy a cell can write the venv folder, so the host
+        reads it without following links: a link planted at the file would
+        otherwise pull a denied file into the saved requirements. A refused
+        read counts as no saved file.
+        """
+        if self._confined_host_writes():
+            try:
+                return read_text_nofollow(self._host_write_root(), path)
+            except (OSError, ValueError):
+                return None
+        try:
+            with open(path, encoding="utf-8") as f:
+                return f.read()
+        except FileNotFoundError:
+            return None
+
     def _save_requirements(self) -> None:
         if not self._venv_dir or not self._installed_packages:
             return
@@ -1212,14 +1232,13 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         if not self._venv_dir:
             return
         req_path = os.path.join(self._venv_dir, "requirements.txt")
-        try:
-            with open(req_path, encoding="utf-8") as f:
-                for line in f:
-                    pkg = line.strip()
-                    if pkg:
-                        self._installed_packages.add(pkg)
-        except FileNotFoundError:
-            pass
+        text = self._read_venv_text(req_path)
+        if text is None:
+            return
+        for line in text.splitlines():
+            pkg = line.strip()
+            if pkg:
+                self._installed_packages.add(pkg)
 
     def _save_python_version(self) -> None:
         if not self._venv_dir:
@@ -1238,13 +1257,10 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         if not self._venv_dir:
             return False
         ver_path = os.path.join(self._venv_dir, ".python_version")
-        try:
-            with open(ver_path, encoding="utf-8") as f:
-                saved = f.read().strip()
-            expected = f"{sys.version_info.major}.{sys.version_info.minor}"
-            return saved == expected
-        except FileNotFoundError:
+        saved = self._read_venv_text(ver_path)
+        if saved is None:
             return False
+        return saved.strip() == f"{sys.version_info.major}.{sys.version_info.minor}"
 
     async def _refresh_credential(self) -> None:
         """Write the supplier's current key to the pad's credential file if it changed.

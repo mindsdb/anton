@@ -814,3 +814,40 @@ def test_a_seatbelt_pad_roots_the_hosts_venv_writes_at_the_workspace(tmp_path):
     assert runtime._host_write_root() == workspace
     runtime._seatbelt_sandbox = None
     assert runtime._host_write_root() == runtime._venvs_base
+
+
+def test_a_seatbelt_pad_reads_venv_files_without_following_links(tmp_path):
+    """A cell can relink `requirements.txt`; the host must not pull a denied file in through it."""
+    from anton.core.backends import local
+
+    workspace = tmp_path / "ws"
+    venv = workspace / ".anton" / "scratchpad-venvs" / "pad"
+    venv.mkdir(parents=True)
+    denied = tmp_path / "denied.txt"
+    denied.write_text("secret-token\n")
+    runtime = object.__new__(local.LocalScratchpadRuntime)
+    runtime._explicit_workspace_path = workspace
+    runtime._venvs_base = workspace / ".anton" / "scratchpad-venvs"
+    runtime._cell_sandbox = None
+    runtime._seatbelt_sandbox = object()
+    runtime._venv_dir = str(venv)
+    runtime._installed_packages = set()
+
+    (venv / "requirements.txt").symlink_to(denied)
+    (venv / ".python_version").symlink_to(denied)
+    runtime._load_requirements()
+    assert runtime._installed_packages == set()
+    assert runtime._check_python_version() is False
+
+    (venv / "requirements.txt").unlink()
+    (venv / ".python_version").unlink()
+    (venv / "requirements.txt").write_text("somepkg\n")
+    (venv / ".python_version").write_text(f"{sys.version_info.major}.{sys.version_info.minor}\n")
+    runtime._load_requirements()
+    assert runtime._installed_packages == {"somepkg"}
+    assert runtime._check_python_version() is True
+
+    runtime._seatbelt_sandbox = None
+    runtime._installed_packages = set()
+    runtime._load_requirements()
+    assert runtime._installed_packages == {"somepkg"}
