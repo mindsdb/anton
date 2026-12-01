@@ -416,9 +416,14 @@ server environment or in a user, system or explicitly selected uv config
 before the server starts. Restart the server after changing a trusted index
 URL or the transport settings in pip's config. For pip, the relay also
 reads host index URLs, CA and client certificates, and trusted hosts from
-the system pip configuration or the host-selected `PIP_CONFIG_FILE` at startup.
+the host-selected `PIP_CONFIG_FILE` at startup. On macOS and Linux it also reads
+system pip configuration. On Windows, explicitly select a protected pip.ini
+when its settings should authorize host credentials.
 Choose a configuration file that workspace code cannot edit. The relay ignores
-implicit per-user pip configuration. It presents a client certificate
+implicit per-user pip configuration for its own connections. The installer
+reads its index and proxy settings for each install. When a relay is in use,
+the build environment receives the proxy address without its login. Restart
+Anton after changing the relay’s trusted configuration. The relay presents a client certificate
 only for host-configured HTTPS indexes. Filesystem wheel sources stay local.
 When an explicit CA bundle is configured, include every root the relay needs.
 Landlock pads run pip without a host credential relay. Package sources for

@@ -678,7 +678,8 @@ async def test_the_install_reaches_its_own_index_proxy_past_a_corporate_proxy(tm
     NO_PROXY for PIP_PROXY itself) and 127.0.0.1 is exempt from the proxy; the
     project .env's settings reach the installer."""
     monkeypatch.setenv("PIP_INDEX_URL", private_index.url)
-    monkeypatch.setenv("PIP_PROXY", "http://corp-proxy.internal:3128")
+    monkeypatch.setenv("PIP_PROXY", "user:password@corp-proxy.internal:3128")
+    monkeypatch.setenv("https_proxy", "http://old.example:8080")
     monkeypatch.delenv("NO_PROXY", raising=False)
     monkeypatch.setenv("no_proxy", "internal.example")
     monkeypatch.setattr("anton.core.backends.local.LocalScratchpadRuntime._uv", lambda self: None)
@@ -704,7 +705,7 @@ async def test_the_install_reaches_its_own_index_proxy_past_a_corporate_proxy(tm
         await pad.close()
     env = seen["env"]
     assert "PIP_PROXY" not in env and "PIP_INDEX_URL" not in env
-    assert env["HTTP_PROXY"] == env["HTTPS_PROXY"] == "http://corp-proxy.internal:3128"
+    assert {env[k] for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")} == {"http://corp-proxy.internal:3128"}
     # Whichever spelling the user set, both carry the hosts, so uv and pip agree.
     assert env["NO_PROXY"] == env["no_proxy"] == "internal.example,127.0.0.1"
     assert env["UV_NATIVE_TLS"] == "1"
@@ -997,6 +998,7 @@ def test_user_pip_config_does_not_choose_the_host_relays_transport(tmp_path, mon
     monkeypatch.setattr(sandbox.Path, "home", classmethod(lambda cls: tmp_path))
     monkeypatch.setattr(sandbox.sys, "platform", "darwin")
     assert sandbox._pip_config_settings({}).get("PIP_PROXY") is None
+    assert sandbox._pip_config_settings({}, installer=True)["PIP_PROXY"] == "http://mac.corp:8080"
     monkeypatch.setattr(sandbox.sys, "platform", "linux")
     assert sandbox._pip_config_settings({}).get("PIP_PROXY") is None
     legacy = tmp_path / "pip"
@@ -1319,6 +1321,7 @@ async def test_only_host_https_sources_use_the_installers_certificate(tmp_path, 
         config = tmp_path / "pip.conf"
         config.write_text(f"[global]\nindex_url={index}\nextra_index_url=https://extra.example/simple\n--client_cert=~/host.pem\ncert=~/corp-ca.pem\ntrusted-host=mirror.example\n")
         monkeypatch.setattr(sandbox, "_STARTUP_PIP_SETTINGS", sandbox._pip_config_settings({"PIP_CONFIG_FILE": str(config)}))
+        monkeypatch.setenv("PIP_CONFIG_FILE", str(config))
         monkeypatch.delenv(certificate)
         monkeypatch.delenv("PIP_INDEX_URL")
         monkeypatch.delenv("PIP_EXTRA_INDEX_URL", raising=False)
@@ -1374,3 +1377,28 @@ async def test_only_host_https_sources_use_the_installers_certificate(tmp_path, 
     assert child[prefix + "_FIND_LINKS"] == local_wheels
     assert certificate not in child
     assert certificate not in agent_env({certificate: "host.pem"}, overlay_keys=[certificate])
+
+def test_windows_pip_config_can_select_sources_without_authorizing_a_certificate(tmp_path, monkeypatch):
+    from anton.core.backends import sandbox
+
+    system = tmp_path / "system" / "pip" / "pip.ini"
+    user = tmp_path / "user" / "pip" / "pip.ini"
+    system.parent.mkdir(parents=True)
+    user.parent.mkdir(parents=True)
+    system.write_text("[global]\nindex-url=https://system.example/simple\nclient-cert=system.pem\n")
+    user.write_text("[global]\nindex-url=https://user.example/simple\nproxy=http://user.example:8080\n")
+    env = {"PROGRAMDATA": str(system.parents[1]), "APPDATA": str(user.parents[1])}
+    monkeypatch.setattr(sandbox.sys, "platform", "win32")
+    monkeypatch.setattr(sandbox.Path, "home", classmethod(lambda cls: tmp_path / "home"))
+    assert sandbox._pip_config_settings(env) == {}
+    explicit = sandbox._pip_config_settings({**env, "PIP_CONFIG_FILE": str(system)})
+    assert explicit["PIP_CLIENT_CERT"] == "system.pem"
+    choices = sandbox._pip_config_settings(env, installer=True)
+    assert choices["PIP_INDEX_URL"] == "https://user.example/simple"
+    monkeypatch.setattr(sandbox, "_STARTUP_PIP_SETTINGS", {"PIP_INDEX_URL": "https://system.example/simple"})
+    assert sandbox.pip_proxy_setting(env) is None
+    assert choices["PIP_PROXY"] == "http://user.example:8080"
+    assert sandbox.routed_index_options(
+        env, installer="pip", route=lambda *a, **k: pytest.fail("unused host index"),
+        server_env=env, always_route={"https://system.example/simple"}, pip_settings=choices,
+    ) == ([], set())
