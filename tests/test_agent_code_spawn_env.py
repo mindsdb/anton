@@ -949,16 +949,59 @@ def test_uv_find_links_is_split_on_commas_as_uv_reads_it():
     )[0] == ["--find-links", "https://files.example/w/", "--find-links", "proxy(https://u:pw@corp.example/w/)"]
 
 
-def test_an_index_url_with_only_a_user_name_is_left_for_the_installer_to_authenticate():
-    """The password comes from the installer's keyring or .netrc, which needs the user name."""
+def test_an_index_url_with_only_a_user_name_is_routed_through_the_index_proxy():
+    """A user name alone may be the token (pip's single-token form), so it never reaches the installer."""
     from anton.core.backends.sandbox import routed_index_options
 
+    seen = []
+
     def route(url, *, username, password):
-        raise AssertionError("a user name alone is no credential to hold")
+        seen.append(url)
+        return f"proxy({url})"
 
     url = "https://oauth2accesstoken@region-python.pkg.dev/proj/repo/simple/"
-    assert routed_index_options({"UV_INDEX_URL": url}, installer="uv", route=route) == (["--index-url", url], {"UV_INDEX_URL"})
-    assert routed_index_options({"PIP_INDEX_URL": url}, installer="pip", route=route) == (["--index-url", url], {"PIP_INDEX_URL"})
+    assert routed_index_options({"PIP_INDEX_URL": url}, installer="pip", route=route) == (
+        ["--index-url", f"proxy({url})"],
+        {"PIP_INDEX_URL"},
+    )
+    assert seen == [url]
+
+
+def test_the_index_proxy_takes_the_password_for_a_bare_user_name_from_netrc(tmp_path, monkeypatch):
+    import base64
+
+    from anton.core.backends.index_proxy import IndexProxy
+
+    (tmp_path / ".netrc").write_text("machine pkg.example login robot password from-netrc\n")
+    (tmp_path / ".netrc").chmod(0o600)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    with IndexProxy() as proxy:
+        proxy.route("https://robot@pkg.example/simple/", use_stored_password=True)
+        proxy.route("https://token-only@other.example/simple/")
+        proxy.route("https://robot:given@pkg.example/simple/")
+        proxy.route("https://robot@pkg.example/untrusted/")
+        auth = [u.authorization for u in proxy._upstreams.values()]
+    decode = lambda value: base64.b64decode(value.removeprefix("Basic ")).decode()
+    assert [decode(a) for a in auth] == ["robot:from-netrc", "token-only:", "robot:given", "robot:"]
+
+
+def test_pip_config_proxy_is_read_from_the_files_pip_reads_on_each_platform(tmp_path, monkeypatch):
+    from anton.core.backends import sandbox
+
+    support = tmp_path / "Library" / "Application Support" / "pip"
+    support.mkdir(parents=True)
+    (support / "pip.conf").write_text("[global]\nproxy = http://mac.corp:8080\n")
+    monkeypatch.setattr(sandbox.Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr(sandbox.sys, "platform", "darwin")
+    assert sandbox._pip_config_proxy({}) == "http://mac.corp:8080"
+    monkeypatch.setattr(sandbox.sys, "platform", "linux")
+    assert sandbox._pip_config_proxy({}) is None
+    legacy = tmp_path / "pip"
+    legacy.mkdir()
+    (legacy / "pip.ini").write_text("[global]\nproxy = http://win.corp:3128\n")
+    monkeypatch.setattr(sandbox.sys, "platform", "win32")
+    assert sandbox._pip_config_proxy({"APPDATA": str(tmp_path / "none")}) == "http://win.corp:3128"
 
 
 def test_the_index_proxy_uses_the_proxy_pip_reads_from_its_config_file(tmp_path, monkeypatch):
