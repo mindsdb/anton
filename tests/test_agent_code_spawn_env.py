@@ -1008,3 +1008,62 @@ def test_routed_config_preserves_priority_and_startup_credential_binding(tmp_pat
         config.write_text(revised)
         assert routed_index_options(env, installer="uv", route=route, cwd=tmp_path) == ([], set())
         assert not routes
+
+
+def test_uv_find_links_is_split_on_commas_as_uv_reads_it():
+    """A password in a later entry of the comma-separated list is found, not hidden by the first."""
+    from anton.core.backends.sandbox import agent_env, routed_index_options
+
+    value = "https://files.example/wheels/,https://u:pw@corp.example/wheels/"
+    child = agent_env({"UV_FIND_LINKS": value}, host_basics=True)
+    assert child == {"UV_FIND_LINKS": "https://files.example/wheels/,https://corp.example/wheels/"}
+
+    def route(url, *, username, password):
+        return f"proxy({url})"
+
+    assert routed_index_options({"UV_FIND_LINKS": value}, installer="uv", route=route) == (
+        ["--find-links", "https://files.example/wheels/", "--find-links", "proxy(https://u:pw@corp.example/wheels/)"],
+        {"UV_FIND_LINKS"},
+    )
+    # pip reads PIP_FIND_LINKS on whitespace.
+    assert routed_index_options(
+        {"PIP_FIND_LINKS": "https://files.example/w/ https://u:pw@corp.example/w/"}, installer="pip", route=route
+    )[0] == ["--find-links", "https://files.example/w/", "--find-links", "proxy(https://u:pw@corp.example/w/)"]
+
+
+def test_an_index_url_with_only_a_user_name_is_left_for_the_installer_to_authenticate():
+    """The password comes from the installer's keyring or .netrc, which needs the user name."""
+    from anton.core.backends.sandbox import routed_index_options
+
+    def route(url, *, username, password):
+        raise AssertionError("a user name alone is no credential to hold")
+
+    url = "https://oauth2accesstoken@region-python.pkg.dev/proj/repo/simple/"
+    assert routed_index_options({"UV_INDEX_URL": url}, installer="uv", route=route) == (["--index-url", url], {"UV_INDEX_URL"})
+    assert routed_index_options({"PIP_INDEX_URL": url}, installer="pip", route=route) == (["--index-url", url], {"PIP_INDEX_URL"})
+
+
+def test_the_index_proxy_uses_the_proxy_pip_reads_from_its_config_file(tmp_path):
+    from anton.core.backends.sandbox import index_transport
+
+    config = tmp_path / "pip.conf"
+    config.write_text("[global]\nproxy = proxy.corp:8080\n")
+    assert index_transport({"PIP_CONFIG_FILE": str(config)}, installer="pip")[2] == "http://proxy.corp:8080"
+    assert index_transport({"PIP_CONFIG_FILE": str(config), "PIP_PROXY": "http://env.corp:1"}, installer="pip")[2] == "http://env.corp:1"
+
+
+def test_the_index_proxy_skips_tls_verification_only_for_hosts_the_installer_trusts_unverified():
+    from anton.core.backends.index_proxy import IndexProxy, Transport, _is_insecure_host
+    from anton.core.backends.sandbox import index_insecure_hosts
+
+    assert index_insecure_hosts({"PIP_TRUSTED_HOST": "nexus.corp   other.corp:8443"}, installer="pip") == ("nexus.corp", "other.corp:8443")
+    assert index_insecure_hosts({"UV_INSECURE_HOST": "nexus.corp"}, installer="uv") == ("nexus.corp",)
+    hosts = ("nexus.corp", "other.corp:8443", "https://third.corp")
+    assert _is_insecure_host("https://nexus.corp/simple/", hosts)
+    assert _is_insecure_host("https://nexus.corp:8444/simple/", hosts)
+    assert _is_insecure_host("https://other.corp:8443/x", hosts)
+    assert not _is_insecure_host("https://other.corp/x", hosts)
+    assert not _is_insecure_host("https://elsewhere.corp/x", hosts)
+    proxy = IndexProxy(Transport(insecure_hosts=hosts))
+    assert proxy.opener_for("https://nexus.corp/x", own_origin=True) is not proxy.opener_for("https://elsewhere.corp/x", own_origin=True)
+    assert proxy.opener_for("https://elsewhere.corp/x", own_origin=True) is proxy._opener
