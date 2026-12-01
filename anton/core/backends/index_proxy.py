@@ -138,29 +138,51 @@ class IndexProxy:
 _ROOT_RELATIVE = re.compile(rb'''((?:href|src)\s*=\s*["']|"url"\s*:\s*")/(?!/)''')
 
 
+#: An absolute (or scheme-relative) URL in a page.
+_ABSOLUTE_LINK = re.compile(rb"(?:https?:)?//[^\s\"'<>]+")
+
+
 def _rewritten(body: bytes, origin: str, prefix: str, held_query: str = "") -> bytes:
     """An index page whose links to ``origin`` lead back through the proxy.
 
     Absolute links to the index's host take the proxy's prefix. Links relative
     to the host's root (``/files/...``) would resolve outside the prefix, so
     they take its path. Relative links already resolve under it. A query
-    token the index takes (``held_query``) is removed from every link, as from
-    a redirect: the proxy adds it to each request it forwards, and the
-    installer must never see it.
+    token the index takes (``held_query``) is removed from every link that
+    leads through the proxy, as from a redirect: the proxy adds it to each
+    request it forwards, and the installer must never see it. A link to
+    another host keeps what the index wrote, since the installer follows it
+    directly.
     """
     body = body.replace(origin.encode(), prefix.encode())
     prefix_path = urlsplit(prefix).path.encode()
     body = _ROOT_RELATIVE.sub(lambda m: m.group(1) + prefix_path + b"/", body)
-    for key, value in parse_qsl(held_query, keep_blank_values=True):
-        for pair in _spellings(key, value):
+    pairs = [pair for key, value in parse_qsl(held_query, keep_blank_values=True) for pair in _spellings(key, value)]
+    if not pairs:
+        return body
+
+    def stripped(text: bytes) -> bytes:
+        for pair in pairs:
             # The pair as a query parameter: first in the query (with the
             # separator after it), after another one, or alone.
             end = rb"(?=[\s\"'<>#&]|$)"
             pattern = re.escape(pair)
-            body = re.sub(rb"(?<=\?)" + pattern + rb"(?:&amp;|&)(?!amp;)", b"", body)
-            body = re.sub(rb"(?:&amp;|&)" + pattern + end, b"", body)
-            body = re.sub(rb"(?<=\?)" + pattern + end, b"", body)
-    return body
+            text = re.sub(rb"(?<=\?)" + pattern + rb"(?:&amp;|&)(?!amp;)", b"", text)
+            text = re.sub(rb"(?:&amp;|&)" + pattern + end, b"", text)
+            text = re.sub(rb"(?<=\?)" + pattern + end, b"", text)
+        return text
+
+    # An absolute link to another host is the installer's own request, which
+    # the proxy never sees or completes: it keeps the token the index put in it.
+    out: list[bytes] = []
+    position = 0
+    for link in _ABSOLUTE_LINK.finditer(body):
+        out.append(stripped(body[position:link.start()]))
+        url = link.group(0)
+        out.append(stripped(url) if url.startswith(prefix.encode()) else url)
+        position = link.end()
+    out.append(stripped(body[position:]))
+    return b"".join(out)
 
 
 def _spellings(key: str, value: str) -> set[bytes]:

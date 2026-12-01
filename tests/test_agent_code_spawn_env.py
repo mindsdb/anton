@@ -977,3 +977,29 @@ def test_an_index_that_echoes_its_token_in_links_never_shows_it_to_the_installer
         assert all("token=s3cret-tok" in req["path"] for req in requests)
     finally:
         server.shutdown()
+
+
+def test_a_link_to_another_host_keeps_the_token_the_index_wrote_in_it():
+    """The installer follows such a link itself, never through the proxy, so
+    stripping its token would make the download fail."""
+    import urllib.request
+
+    from anton.core.backends.index_proxy import IndexProxy
+
+    def index(handler):
+        if "token=s3cret-tok" not in handler.path:
+            _reply(handler, 403, b"")
+        else:
+            page = (b'<a href="https://files.example/x.whl?token=s3cret-tok">x</a>'
+                    b'<a href="/files/y.whl?token=s3cret-tok">y</a>')
+            _reply(handler, body=page, headers=[("Content-Type", "text/html")])
+
+    server, _requests = _recording_server(index)
+    try:
+        with IndexProxy() as proxy:
+            routed = proxy.route(f"http://127.0.0.1:{server.server_address[1]}/simple?token=s3cret-tok")
+            page = urllib.request.urlopen(routed + "/pkg/", timeout=10).read().decode()
+    finally:
+        server.shutdown()
+    assert 'href="https://files.example/x.whl?token=s3cret-tok"' in page
+    assert page.count("s3cret-tok") == 1
