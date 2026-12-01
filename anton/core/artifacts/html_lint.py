@@ -71,8 +71,8 @@ def lint_html(path: Path, *, cell_sandbox: ReadPolicy | None) -> list[HtmlFindin
         # itself as ERR_FILE_NOT_FOUND — which the runner then returns as an
         # empty page plus a failed request for the target.
         if isinstance(cell_sandbox, SeatbeltSandbox):
-            with _page_origin(Path(path), cell_sandbox) as url:
-                return _lint_target(url, policy=cell_sandbox)
+            with _page_origin(Path(path), cell_sandbox) as (url, scope):
+                return _lint_target(url, policy=cell_sandbox, scope=scope)
         return _lint_target(str(Path(path).resolve()), policy=cell_sandbox)
     except Exception:
         return None
@@ -100,8 +100,16 @@ def lint_url(url: str, *, cell_sandbox: ReadPolicy | None) -> list[HtmlFinding] 
 
 @contextmanager
 def _page_origin(page: Path, policy: SeatbeltSandbox):
-    """Serve this artifact to one browser check using policy-checked, no-follow reads."""
+    """Serve the project to one browser check using policy-checked, no-follow reads.
+
+    The page sits at its own relative path under the prefix, so a `../style.css`
+    from a nested page still resolves inside what is served. Yields the page's
+    URL and the URL of its directory: the scope the runner counts failures in,
+    as the page's own directory was under file://.
+    """
     root, folder = artifact_io_paths(page.parent, policy)
+    base = policy.project_dir
+    page_dir = folder.relative_to(base)
     prefix = "/" + secrets.token_urlsafe(24) + "/"
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -117,7 +125,7 @@ def _page_origin(page: Path, policy: SeatbeltSandbox):
             if not path.startswith(prefix) or relative.is_absolute() or ".." in relative.parts or not relative.parts:
                 self.send_error(404)
                 return
-            target = folder / relative
+            target = base / relative
             try:
                 if not policy.allows_read(target):
                     raise PermissionError
@@ -138,14 +146,21 @@ def _page_origin(page: Path, policy: SeatbeltSandbox):
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         thread.start()
         try:
-            yield f"http://127.0.0.1:{server.server_port}{prefix}{quote(page.name)}"
+            origin = f"http://127.0.0.1:{server.server_port}{prefix}"
+            scope = origin + (quote(page_dir.as_posix()) + "/" if page_dir.parts else "")
+            yield origin + quote((page_dir / page.name).as_posix()), scope
         finally:
             server.shutdown()
             thread.join()
 
 
-def _lint_target(target: str, *, policy: ReadPolicy | None) -> list[HtmlFinding] | None:
-    """Run the Electron runner on `target` (an absolute path or a URL)."""
+def _lint_target(
+    target: str, *, policy: ReadPolicy | None, scope: str | None = None
+) -> list[HtmlFinding] | None:
+    """Run the Electron runner on `target` (an absolute path or a URL).
+
+    `scope` is the URL prefix the runner counts failures under, when it is not
+    the target's whole origin."""
     if policy is not None and not isinstance(policy, SeatbeltSandbox):
         return None
     browser = discover_browser()
@@ -161,6 +176,7 @@ def _lint_target(target: str, *, policy: ReadPolicy | None) -> list[HtmlFinding]
         **env,
         "ANTON_HTML_LINT_HTTP_ONLY": "1" if policy is not None else "0",
         "ANTON_HTML_LINT_TARGET": target,
+        **({"ANTON_HTML_LINT_SCOPE": scope} if scope else {}),
         "ANTON_HTML_LINT_RUNNER": str(_RUNNER_SCRIPT),
     }
     try:
