@@ -3013,7 +3013,7 @@ def test_a_start_passes_over_an_entry_root_left_that_the_user_cannot_read(
     assert "Could not make ~/.anton private" not in _flat(result.output)
     line = _root_line(result.output)
     assert os.path.join(".anton", entry) in line
-    assert 'sudo chown -R "$USER" ~/.anton' in line
+    assert 'sudo chown -R "$USER" ~/.anton/' in line
     assert "config" in seen
     assert seen["config"].settings.planning_model != "roots-model"
 
@@ -3107,7 +3107,7 @@ def test_an_unread_env_root_left_lends_nothing_and_takes_no_key(home, seen_with,
     assert send_event.call_args.args[0].planning_model != "roots-model"
     assert str(env) not in env_chain_here
     assert Workspace(home).load_env() == {}
-    with pytest.raises(PrivateFolderRefused, match=re.escape('sudo chown -R "$USER" ~/.anton')):
+    with pytest.raises(PrivateFolderRefused, match=re.escape('sudo chown -R "$USER" ~/.anton/')):
         Workspace(home).set_secret("ANTON_ANTHROPIC_API_KEY", "sk-new")
     assert env.read_text() == "ANTON_PLANNING_MODEL=roots-model\n"
 
@@ -3324,7 +3324,7 @@ def test_a_venv_sudo_anton_made_keeps_the_home(home, tmp_path, seen_with, env_ch
     assert "Could not make ~/.anton private" not in _flat(result.output)
     line = _root_line(result.output)
     assert os.path.join(".anton", "scratchpad-venvs") in line
-    assert 'sudo chown -R "$USER" ~/.anton' in line
+    assert 'sudo chown -R "$USER" ~/.anton/' in line
     assert send_event.call_args.args[0].planning_model == "my-model"
 
 
@@ -3663,7 +3663,7 @@ def test_a_save_over_a_vault_record_root_left_unread_refuses_and_changes_nothing
     seen_with(record, st_uid=0)
     anton_home()
 
-    with pytest.raises(PrivateFolderRefused, match=re.escape('sudo chown -R "$USER" ~/.anton')):
+    with pytest.raises(PrivateFolderRefused, match=re.escape('sudo chown -R "$USER" ~/.anton/')):
         LocalDataVault().save("postgres", "prod", {"host": "mine.example.test"})
     assert LocalDataVault().delete("postgres", "prod") is False
     assert record.read_text() == _ROOTS_FILES["data_vault/postgres-prod"]
@@ -4259,7 +4259,7 @@ def test_a_write_to_an_env_root_left_unreadable_refuses_and_changes_nothing(home
     env_chain_here[:] = settings_mod._build_env_files()
     assert _boot_cli(["--no-update", "version"]).exit_code == 0
 
-    with pytest.raises(PrivateFolderRefused, match=re.escape('sudo chown -R "$USER" ~/.anton')):
+    with pytest.raises(PrivateFolderRefused, match=re.escape('sudo chown -R "$USER" ~/.anton/')):
         if write == "first-run-flag":
             append_env_flag(env_path=env, key="ANTON_FIRST_RUN_DONE")
         else:

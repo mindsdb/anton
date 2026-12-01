@@ -1148,7 +1148,7 @@ def root_leftover_refused(*, path: Path) -> PrivateFolderRefused:
     return PrivateFolderRefused(
         errno.EACCES,
         f"{shown} belongs to root, as running anton with sudo can leave it, and you can't read it, so anton won't "
-        'change it. To make it yours, run: sudo chown -R "$USER" ~/.anton',
+        f"change it. To make it yours, run: {CHOWN_COMMAND}",
         str(path),
     )
 
