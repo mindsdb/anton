@@ -421,8 +421,8 @@ system pip configuration. On Windows, explicitly select a protected pip.ini
 when its settings should authorize host credentials.
 Choose a configuration file that workspace code cannot edit. The relay ignores
 implicit per-user pip configuration for its own connections. The installer
-reads its index and proxy settings for each install. When a relay is in use,
-the build environment receives the proxy address without its login. Restart
+reads its index and proxy settings for each install. The installer can use a proxy login from a configuration file it can read.
+Proxy credentials supplied in the server environment stay with the relay. Restart
 Anton after changing the relay’s trusted configuration. The relay presents a client certificate
 only for host-configured HTTPS indexes. Filesystem wheel sources stay local.
 When an explicit CA bundle is configured, include every root the relay needs.
