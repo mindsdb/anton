@@ -955,9 +955,8 @@ class _RootEntry(Enum):
     #: Root made it, and the user can use it: a folder the user can list and
     #: search, a link with one name, or a file with one name the user can
     #: read and that no group or other account can write. It counts as the
-    #: user's. A link of root's, or of an
-    #: administrator's, is first judged by where it leads
-    #: (`_resolve_roots_link`), and counts only while that is
+    #: user's. A link of root's, or of an administrator's, is first judged by
+    #: where it leads (`_resolve_roots_link`), and counts only while that is
     #: `_RootLink.KEPT`.
     KEPT = "kept"
     #: Root made it, and the user can't read it: a folder the user can't
@@ -1611,9 +1610,9 @@ class OwnEntryCheck:
 
         A link `require` passed leads to the user's own file, or, for a link
         of root's or an administrator's, to an entry `_resolve_roots_link`
-        kept, so it is followed, as ``is_dir`` follows it. Nothing at the name, or a link
-        that leads nowhere, is no folder, and neither is a folder `require`
-        passed over, or one inside it. Any other error, such as EIO, which
+        kept, so it is followed, as ``is_dir`` follows it. Nothing at the
+        name, or a link that leads nowhere, is no folder, and neither is a
+        folder `require` passed over, or one inside it. Any other error, such as EIO, which
         ``is_dir`` raises as it is, refuses the folder with a message that
         says to try again (`_owner_check_unfinished`): its entries would go
         unchecked.
@@ -3688,16 +3687,17 @@ def _apply_owner_only_acl(*, path: Path, user_sid: str) -> None:
     ``icacls /save`` writes the folder's list to a file first, for the plain
     deny entries it keeps. A list that can't be read, or can't be read whole
     (`_read_sddl`), such as one whose entry never closes, refuses the
-    folder, since the list that replaced it would drop them. Only the list in that file
-    changes: the folder's name stays as icacls wrote it, byte for byte. One
-    ``icacls /restore`` call then sets the new list from the file
-    (`icacls_restore_command`), and Windows passes its grants to every file
-    and folder below. The list is then read back: icacls can exit 0 and
-    leave a list as it was, so a list that still isn't owner-only, or that
-    can't be read back, refuses the folder, and `_protect_windows_dir`,
-    which removed the marker before the apply, leaves none. A grant placed on an entry below stays: this replaces
-    only the folder's own list. `_protect_windows_dir` calls it only for a
-    folder whose list isn't owner-only yet.
+    folder, since the list that replaced it would drop them. Only the list
+    in that file changes: the folder's name stays as icacls wrote it, byte
+    for byte. One ``icacls /restore`` call then sets the new list from the
+    file (`icacls_restore_command`), and Windows passes its grants to every
+    file and folder below. The list is then read back: icacls can exit 0
+    and leave a list as it was, so a list that still isn't owner-only, or
+    that can't be read back, refuses the folder, and `_protect_windows_dir`,
+    which removed the marker before the apply, leaves none. A grant placed
+    on an entry below stays: this replaces only the folder's own list.
+    `_protect_windows_dir` calls it only for a folder whose list isn't
+    owner-only yet.
     """
     try:
         with _list_file() as saved:

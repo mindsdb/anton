@@ -3632,8 +3632,8 @@ def test_a_project_walk_removes_scratchpad_folders_only_on_proven_exposure(
     with caplog.at_level(logging.WARNING, logger=_HELPER):
         Workspace(tmp_path).initialize(private=True)
 
-    assert not os.path.lexists(anton_dir / "scratchpad-sessions") is removed
-    assert not os.path.lexists(anton_dir / "scratchpad-venvs") is removed
+    assert os.path.lexists(anton_dir / "scratchpad-sessions") is not removed
+    assert os.path.lexists(anton_dir / "scratchpad-venvs") is not removed
     assert len(_scratchpad_removals(caplog)) == (1 if removed else 0)
     assert not _scratchpad_kept_unproven(caplog)
     if not removed:
