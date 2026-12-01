@@ -1402,3 +1402,15 @@ def test_windows_pip_config_can_select_sources_without_authorizing_a_certificate
         env, installer="pip", route=lambda *a, **k: pytest.fail("unused host index"),
         server_env=env, always_route={"https://system.example/simple"}, pip_settings=choices,
     ) == ([], set())
+
+
+def test_workspace_pip_config_overrides_the_venv_without_granting_transport(tmp_path):
+    from anton.core.backends import sandbox
+
+    site = tmp_path / "pip.conf"
+    site.write_text("[global]\nindex-url=https://site.example/simple\n")
+    config = tmp_path / "project.conf"
+    config.write_text("[global]\nindex-url=https://project.example/simple\n")
+    kwargs = dict(installer=True, site_file=site, site_root=tmp_path, workspace_config_root=tmp_path)
+    assert sandbox._pip_config_settings({"PIP_CONFIG_FILE": os.devnull}, **kwargs) == {}
+    assert sandbox._pip_config_settings({"PIP_CONFIG_FILE": str(config)}, **kwargs)["PIP_INDEX_URL"] == "https://project.example/simple"
