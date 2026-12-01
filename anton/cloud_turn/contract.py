@@ -275,10 +275,18 @@ _CUSTOM_MCP_MARK_OUT_OF_PLACE = re.compile(
     rf"|[{_CUSTOM_MCP_JOINERS}{_CUSTOM_MCP_OTHER_MARKS}][{_CUSTOM_MCP_MARKS}]"
     rf"|[{_CUSTOM_MCP_SELECTORS}][{_CUSTOM_MCP_SELECTORS}{_CUSTOM_MCP_OTHER_MARKS}]"
 )
-# A supplementary variation selector names a form of a CJK ideograph and must follow one.
-_CUSTOM_MCP_STRAY_IDEOGRAPH_SELECTOR = re.compile(
-    r"(?<![\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0002fffd\U00030000-\U0003fffd])"
-    r"[\U000e0100-\U000e01ef]"
+# A supplementary variation selector names a form of a unified CJK ideograph and must follow one:
+# Unicode 18.0's Unified_Ideograph code points, so an unassigned or compatibility character is no base.
+_CUSTOM_MCP_UNIFIED_IDEOGRAPHS = (
+    r"\u3400-\u4dbf\u4e00-\u9fff\ufa0e\ufa0f\ufa11\ufa13\ufa14\ufa1f\ufa21\ufa23\ufa24\ufa27-\ufa29"
+    r"\U00020000-\U0002a6df\U0002a700-\U0002b81e\U0002b820-\U0002cead\U0002ceb0-\U0002ebe0"
+    r"\U0002ebf0-\U0002ee5d\U00030000-\U0003134a\U00031350-\U00033479"
+)
+_CUSTOM_MCP_STRAY_IDEOGRAPH_SELECTOR = re.compile(rf"(?<![{_CUSTOM_MCP_UNIFIED_IDEOGRAPHS}])[\U000e0100-\U000e01ef]")
+# A Korean filler standing for the missing part of a syllable that shows a letter reads as that letter:
+# U+115F before a vowel jamo, and U+115F U+1160 before a final consonant jamo.
+_CUSTOM_MCP_HANGUL_FILLED = re.compile(
+    r"\u115f(?=[\u1161-\u11a7\ud7b0-\ud7c6])|\u115f\u1160(?=[\u11a8-\u11ff\ud7cb-\ud7fb])"
 )
 _JSON_SCHEMA_TYPES = frozenset({"array", "boolean", "integer", "null", "number", "object", "string"})
 
@@ -528,7 +536,9 @@ def _holds_unclean_text(value: object) -> bool:
     if isinstance(value, str):
         if "\x00" in value or _CUSTOM_MCP_INVISIBLE.search(value):
             return True
-        if _CUSTOM_MCP_MARK_OUT_OF_PLACE.search(value) or _CUSTOM_MCP_STRAY_IDEOGRAPH_SELECTOR.search(value):
+        if _CUSTOM_MCP_MARK_OUT_OF_PLACE.search(_CUSTOM_MCP_HANGUL_FILLED.sub("\u1100", value)):
+            return True
+        if _CUSTOM_MCP_STRAY_IDEOGRAPH_SELECTOR.search(value):
             return True
         try:
             value.encode("utf-8")

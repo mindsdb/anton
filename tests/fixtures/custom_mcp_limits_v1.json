@@ -399,14 +399,68 @@
       "reason": null
     },
     {
-      "name": "ideograph_uf900",
-      "text": "{\"description\":\"\uf900\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"ideograph_uf900\"}",
+      "name": "ideograph_ufa0e",
+      "text": "{\"description\":\"\ufa0e\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"ideograph_ufa0e\"}",
       "usable": true,
       "reason": null
     },
     {
-      "name": "ideograph_ufaff",
-      "text": "{\"description\":\"\ufaff\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"ideograph_ufaff\"}",
+      "name": "ideograph_ufa0f",
+      "text": "{\"description\":\"\ufa0f\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"ideograph_ufa0f\"}",
+      "usable": true,
+      "reason": null
+    },
+    {
+      "name": "ideograph_ufa11",
+      "text": "{\"description\":\"\ufa11\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"ideograph_ufa11\"}",
+      "usable": true,
+      "reason": null
+    },
+    {
+      "name": "ideograph_ufa13",
+      "text": "{\"description\":\"\ufa13\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"ideograph_ufa13\"}",
+      "usable": true,
+      "reason": null
+    },
+    {
+      "name": "ideograph_ufa14",
+      "text": "{\"description\":\"\ufa14\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"ideograph_ufa14\"}",
+      "usable": true,
+      "reason": null
+    },
+    {
+      "name": "ideograph_ufa1f",
+      "text": "{\"description\":\"\ufa1f\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"ideograph_ufa1f\"}",
+      "usable": true,
+      "reason": null
+    },
+    {
+      "name": "ideograph_ufa21",
+      "text": "{\"description\":\"\ufa21\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"ideograph_ufa21\"}",
+      "usable": true,
+      "reason": null
+    },
+    {
+      "name": "ideograph_ufa23",
+      "text": "{\"description\":\"\ufa23\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"ideograph_ufa23\"}",
+      "usable": true,
+      "reason": null
+    },
+    {
+      "name": "ideograph_ufa24",
+      "text": "{\"description\":\"\ufa24\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"ideograph_ufa24\"}",
+      "usable": true,
+      "reason": null
+    },
+    {
+      "name": "ideograph_ufa27",
+      "text": "{\"description\":\"\ufa27\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"ideograph_ufa27\"}",
+      "usable": true,
+      "reason": null
+    },
+    {
+      "name": "ideograph_ufa29",
+      "text": "{\"description\":\"\ufa29\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"ideograph_ufa29\"}",
       "usable": true,
       "reason": null
     },
@@ -417,8 +471,56 @@
       "reason": null
     },
     {
-      "name": "ideograph_u2fffd",
-      "text": "{\"description\":\"\ud87f\udffd\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"ideograph_u2fffd\"}",
+      "name": "ideograph_u2a6df",
+      "text": "{\"description\":\"\ud869\udedf\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"ideograph_u2a6df\"}",
+      "usable": true,
+      "reason": null
+    },
+    {
+      "name": "ideograph_u2a700",
+      "text": "{\"description\":\"\ud869\udf00\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"ideograph_u2a700\"}",
+      "usable": true,
+      "reason": null
+    },
+    {
+      "name": "ideograph_u2b81e",
+      "text": "{\"description\":\"\ud86e\udc1e\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"ideograph_u2b81e\"}",
+      "usable": true,
+      "reason": null
+    },
+    {
+      "name": "ideograph_u2b820",
+      "text": "{\"description\":\"\ud86e\udc20\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"ideograph_u2b820\"}",
+      "usable": true,
+      "reason": null
+    },
+    {
+      "name": "ideograph_u2cead",
+      "text": "{\"description\":\"\ud873\udead\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"ideograph_u2cead\"}",
+      "usable": true,
+      "reason": null
+    },
+    {
+      "name": "ideograph_u2ceb0",
+      "text": "{\"description\":\"\ud873\udeb0\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"ideograph_u2ceb0\"}",
+      "usable": true,
+      "reason": null
+    },
+    {
+      "name": "ideograph_u2ebe0",
+      "text": "{\"description\":\"\ud87a\udfe0\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"ideograph_u2ebe0\"}",
+      "usable": true,
+      "reason": null
+    },
+    {
+      "name": "ideograph_u2ebf0",
+      "text": "{\"description\":\"\ud87a\udff0\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"ideograph_u2ebf0\"}",
+      "usable": true,
+      "reason": null
+    },
+    {
+      "name": "ideograph_u2ee5d",
+      "text": "{\"description\":\"\ud87b\ude5d\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"ideograph_u2ee5d\"}",
       "usable": true,
       "reason": null
     },
@@ -429,8 +531,20 @@
       "reason": null
     },
     {
-      "name": "ideograph_u3fffd",
-      "text": "{\"description\":\"\ud8bf\udffd\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"ideograph_u3fffd\"}",
+      "name": "ideograph_u3134a",
+      "text": "{\"description\":\"\ud884\udf4a\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"ideograph_u3134a\"}",
+      "usable": true,
+      "reason": null
+    },
+    {
+      "name": "ideograph_u31350",
+      "text": "{\"description\":\"\ud884\udf50\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"ideograph_u31350\"}",
+      "usable": true,
+      "reason": null
+    },
+    {
+      "name": "ideograph_u33479",
+      "text": "{\"description\":\"\ud88d\udc79\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"ideograph_u33479\"}",
       "usable": true,
       "reason": null
     },
@@ -503,6 +617,54 @@
     {
       "name": "ideograph_variation_selector",
       "text": "{\"description\":\"\u845b\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"ideograph_variation_selector\"}",
+      "usable": true,
+      "reason": null
+    },
+    {
+      "name": "hangul_vowel_u1161",
+      "text": "{\"description\":\"\u115f\u1161\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"hangul_vowel_u1161\"}",
+      "usable": true,
+      "reason": null
+    },
+    {
+      "name": "hangul_vowel_u11a7",
+      "text": "{\"description\":\"\u115f\u11a7\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"hangul_vowel_u11a7\"}",
+      "usable": true,
+      "reason": null
+    },
+    {
+      "name": "hangul_vowel_ud7b0",
+      "text": "{\"description\":\"\u115f\ud7b0\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"hangul_vowel_ud7b0\"}",
+      "usable": true,
+      "reason": null
+    },
+    {
+      "name": "hangul_vowel_ud7c6",
+      "text": "{\"description\":\"\u115f\ud7c6\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"hangul_vowel_ud7c6\"}",
+      "usable": true,
+      "reason": null
+    },
+    {
+      "name": "hangul_final_u11a8",
+      "text": "{\"description\":\"\u115f\u1160\u11a8\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"hangul_final_u11a8\"}",
+      "usable": true,
+      "reason": null
+    },
+    {
+      "name": "hangul_final_u11ff",
+      "text": "{\"description\":\"\u115f\u1160\u11ff\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"hangul_final_u11ff\"}",
+      "usable": true,
+      "reason": null
+    },
+    {
+      "name": "hangul_final_ud7cb",
+      "text": "{\"description\":\"\u115f\u1160\ud7cb\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"hangul_final_ud7cb\"}",
+      "usable": true,
+      "reason": null
+    },
+    {
+      "name": "hangul_final_ud7fb",
+      "text": "{\"description\":\"\u115f\u1160\ud7fb\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"hangul_final_ud7fb\"}",
       "usable": true,
       "reason": null
     },
@@ -627,6 +789,78 @@
       "reason": "text"
     },
     {
+      "name": "selector_after_uf900",
+      "text": "{\"description\":\"\uf900\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"text\"}",
+      "usable": false,
+      "reason": "text"
+    },
+    {
+      "name": "selector_after_ufa0d",
+      "text": "{\"description\":\"\ufa0d\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"text\"}",
+      "usable": false,
+      "reason": "text"
+    },
+    {
+      "name": "selector_after_ufa10",
+      "text": "{\"description\":\"\ufa10\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"text\"}",
+      "usable": false,
+      "reason": "text"
+    },
+    {
+      "name": "selector_after_ufa12",
+      "text": "{\"description\":\"\ufa12\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"text\"}",
+      "usable": false,
+      "reason": "text"
+    },
+    {
+      "name": "selector_after_ufa15",
+      "text": "{\"description\":\"\ufa15\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"text\"}",
+      "usable": false,
+      "reason": "text"
+    },
+    {
+      "name": "selector_after_ufa1e",
+      "text": "{\"description\":\"\ufa1e\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"text\"}",
+      "usable": false,
+      "reason": "text"
+    },
+    {
+      "name": "selector_after_ufa20",
+      "text": "{\"description\":\"\ufa20\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"text\"}",
+      "usable": false,
+      "reason": "text"
+    },
+    {
+      "name": "selector_after_ufa22",
+      "text": "{\"description\":\"\ufa22\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"text\"}",
+      "usable": false,
+      "reason": "text"
+    },
+    {
+      "name": "selector_after_ufa25",
+      "text": "{\"description\":\"\ufa25\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"text\"}",
+      "usable": false,
+      "reason": "text"
+    },
+    {
+      "name": "selector_after_ufa26",
+      "text": "{\"description\":\"\ufa26\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"text\"}",
+      "usable": false,
+      "reason": "text"
+    },
+    {
+      "name": "selector_after_ufa2a",
+      "text": "{\"description\":\"\ufa2a\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"text\"}",
+      "usable": false,
+      "reason": "text"
+    },
+    {
+      "name": "selector_after_ufaff",
+      "text": "{\"description\":\"\ufaff\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"text\"}",
+      "usable": false,
+      "reason": "text"
+    },
+    {
       "name": "selector_after_ufb00",
       "text": "{\"description\":\"\ufb00\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"text\"}",
       "usable": false,
@@ -639,6 +873,66 @@
       "reason": "text"
     },
     {
+      "name": "selector_after_u2a6e0",
+      "text": "{\"description\":\"\ud869\udee0\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"text\"}",
+      "usable": false,
+      "reason": "text"
+    },
+    {
+      "name": "selector_after_u2a6ff",
+      "text": "{\"description\":\"\ud869\udeff\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"text\"}",
+      "usable": false,
+      "reason": "text"
+    },
+    {
+      "name": "selector_after_u2b81f",
+      "text": "{\"description\":\"\ud86e\udc1f\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"text\"}",
+      "usable": false,
+      "reason": "text"
+    },
+    {
+      "name": "selector_after_u2ceae",
+      "text": "{\"description\":\"\ud873\udeae\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"text\"}",
+      "usable": false,
+      "reason": "text"
+    },
+    {
+      "name": "selector_after_u2ceaf",
+      "text": "{\"description\":\"\ud873\udeaf\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"text\"}",
+      "usable": false,
+      "reason": "text"
+    },
+    {
+      "name": "selector_after_u2ebe1",
+      "text": "{\"description\":\"\ud87a\udfe1\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"text\"}",
+      "usable": false,
+      "reason": "text"
+    },
+    {
+      "name": "selector_after_u2ebef",
+      "text": "{\"description\":\"\ud87a\udfef\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"text\"}",
+      "usable": false,
+      "reason": "text"
+    },
+    {
+      "name": "selector_after_u2ee5e",
+      "text": "{\"description\":\"\ud87b\ude5e\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"text\"}",
+      "usable": false,
+      "reason": "text"
+    },
+    {
+      "name": "selector_after_u2f800",
+      "text": "{\"description\":\"\ud87e\udc00\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"text\"}",
+      "usable": false,
+      "reason": "text"
+    },
+    {
+      "name": "selector_after_u2fffd",
+      "text": "{\"description\":\"\ud87f\udffd\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"text\"}",
+      "usable": false,
+      "reason": "text"
+    },
+    {
       "name": "selector_after_u2fffe",
       "text": "{\"description\":\"\ud87f\udffe\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"text\"}",
       "usable": false,
@@ -647,6 +941,36 @@
     {
       "name": "selector_after_u2ffff",
       "text": "{\"description\":\"\ud87f\udfff\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"text\"}",
+      "usable": false,
+      "reason": "text"
+    },
+    {
+      "name": "selector_after_u3134b",
+      "text": "{\"description\":\"\ud884\udf4b\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"text\"}",
+      "usable": false,
+      "reason": "text"
+    },
+    {
+      "name": "selector_after_u3134f",
+      "text": "{\"description\":\"\ud884\udf4f\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"text\"}",
+      "usable": false,
+      "reason": "text"
+    },
+    {
+      "name": "selector_after_u3347a",
+      "text": "{\"description\":\"\ud88d\udc7a\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"text\"}",
+      "usable": false,
+      "reason": "text"
+    },
+    {
+      "name": "selector_after_u3d000",
+      "text": "{\"description\":\"\ud8b4\udc00\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"text\"}",
+      "usable": false,
+      "reason": "text"
+    },
+    {
+      "name": "selector_after_u3fffd",
+      "text": "{\"description\":\"\ud8bf\udffd\udb40\udd00\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"text\"}",
       "usable": false,
       "reason": "text"
     },
@@ -743,6 +1067,66 @@
     {
       "name": "ideograph_selector_then_soft_hyphen_ue01ef",
       "text": "{\"description\":\"\u845b\udb40\uddef\u00ad\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"text\"}",
+      "usable": false,
+      "reason": "text"
+    },
+    {
+      "name": "hangul_filler_before_u11a8",
+      "text": "{\"description\":\"\u115f\u11a8\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"text\"}",
+      "usable": false,
+      "reason": "text"
+    },
+    {
+      "name": "hangul_filler_before_ud7af",
+      "text": "{\"description\":\"\u115f\ud7af\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"text\"}",
+      "usable": false,
+      "reason": "text"
+    },
+    {
+      "name": "hangul_filler_before_ud7c7",
+      "text": "{\"description\":\"\u115f\ud7c7\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"text\"}",
+      "usable": false,
+      "reason": "text"
+    },
+    {
+      "name": "hangul_fillers_before_u11a7",
+      "text": "{\"description\":\"\u115f\u1160\u11a7\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"text\"}",
+      "usable": false,
+      "reason": "text"
+    },
+    {
+      "name": "hangul_fillers_before_u1200",
+      "text": "{\"description\":\"\u115f\u1160\u1200\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"text\"}",
+      "usable": false,
+      "reason": "text"
+    },
+    {
+      "name": "hangul_fillers_before_ud7ca",
+      "text": "{\"description\":\"\u115f\u1160\ud7ca\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"text\"}",
+      "usable": false,
+      "reason": "text"
+    },
+    {
+      "name": "hangul_fillers_before_ud7fc",
+      "text": "{\"description\":\"\u115f\u1160\ud7fc\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"text\"}",
+      "usable": false,
+      "reason": "text"
+    },
+    {
+      "name": "hangul_fillers_alone",
+      "text": "{\"description\":\"\u115f\u1160\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"text\"}",
+      "usable": false,
+      "reason": "text"
+    },
+    {
+      "name": "hangul_fillers_before_space",
+      "text": "{\"description\":\"\u115f\u1160 \",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"text\"}",
+      "usable": false,
+      "reason": "text"
+    },
+    {
+      "name": "hangul_filler_before_latin",
+      "text": "{\"description\":\"\u115fa\",\"input_schema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"text\"}",
       "usable": false,
       "reason": "text"
     },
