@@ -27,6 +27,7 @@ from anton.core.backends.sandbox import (
     SandboxedSpawn,
     agent_env,
     index_insecure_hosts,
+    _pip_config_proxy,
     index_transport,
     routed_index_options,
     overlay_for_agent_code,
@@ -2324,7 +2325,9 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                     # becomes the plain proxy variables, which honour it; the
                     # index proxy uses it for its own leg (index_transport).
                     if not uv:
-                        pip_proxy = install_env.pop("PIP_PROXY", None)
+                        # A proxy from a pip config file counts too: the empty
+                        # --proxy above would otherwise drop it for every host.
+                        pip_proxy = install_env.pop("PIP_PROXY", None) or _pip_config_proxy(os.environ)
                         if pip_proxy:
                             for name in ("HTTP_PROXY", "HTTPS_PROXY"):
                                 install_env[name] = pip_proxy

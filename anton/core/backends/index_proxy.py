@@ -137,6 +137,10 @@ class IndexProxy:
         if parts.username is not None:
             username = unquote(parts.username)
             password = unquote(parts.password or "")
+        if username and not password:
+            # A user name alone: the installer would ask its .netrc or keyring
+            # for the password, which only this side may hold.
+            password = _stored_password(url, username)
         authorization = None
         if username is not None or password is not None:
             token = base64.b64encode(f"{username or ''}:{password or ''}".encode()).decode()
@@ -253,6 +257,34 @@ def _rewritten(body: bytes, kind: str, base: str, link: Callable[..., str]) -> b
         end = stop
     chunks.append(source[end:])
     return "".join(chunks).encode()
+
+
+def _stored_password(url: str, username: str) -> str:
+    """The password the server's own ``.netrc`` or keyring holds for ``username``
+    at the index ``url``, as an installer given a bare user name would look it up;
+    empty when there is none (the user name then goes with an empty password, as
+    pip sends it, which is how a token used as the user name is read)."""
+    import netrc
+
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    try:
+        entry = netrc.netrc().authenticators(host)
+    except (OSError, netrc.NetrcParseError):
+        entry = None
+    if entry and entry[0] == username and entry[2]:
+        return entry[2]
+    try:
+        import keyring
+
+        bare = parts._replace(netloc=parts.netloc.rpartition("@")[2]).geturl()
+        for service in (bare, parts.netloc.rpartition("@")[2]):
+            password = keyring.get_password(service, username)
+            if password:
+                return password
+    except Exception:  # noqa: BLE001 - no keyring, or no usable backend
+        pass
+    return ""
 
 
 def _is_insecure_host(url: str, hosts: tuple[str, ...]) -> bool:
