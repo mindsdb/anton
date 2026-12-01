@@ -163,28 +163,45 @@ class PrivateFolderRefused(PermissionError):
     """
 
 
-def _another_account(shown: object, *, uid: int | None = None) -> str:
+def _another_account(shown: object, *, uid: int | None = None, at_home: bool = False) -> str:
     """Why an entry another account owns is refused, and what to do about it.
 
     ``uid`` 0 is root, which owns what ``sudo anton`` left behind, so the
-    message names that case. A followed link's target gets the link's message
-    instead (`make_private_dir`).
+    message names that case. In ``~/.anton`` (``at_home``), root's entry
+    that the checks still refuse, such as root's file with a second name,
+    gets the command that makes everything there the user's
+    (`CHOWN_COMMAND`): the user can't remove an entry from a folder of
+    root's. Anywhere else, such as in a project's ``.anton``, where that
+    command would be wrong, the message says to remove the entry or make it
+    the user's. A followed link's target gets the link's message instead
+    (`make_private_dir`).
     """
+    if uid == 0 and at_home:
+        return (
+            f"{shown} belongs to root, as running anton with sudo can leave it, so anton won't use it. "
+            f"Run {CHOWN_COMMAND} to make it yours, then try again"
+        )
     owner = "root, as running anton with sudo can leave it," if uid == 0 else "another account,"
     return f"{shown} belongs to {owner} so anton won't use it. Remove it, or make it yours, then try again"
+
+
+def _is_home_anton(path: Path) -> bool:
+    """Whether ``path`` is the user's ``~/.anton``, on macOS or Linux, as `_anton_dir_key` compares folders."""
+    return not _IS_WINDOWS and _anton_dir_key(path) == _anton_dir_key(Path.home() / ".anton")
 
 
 class _OwnedByAnotherAccount(PrivateFolderRefused):
     """PrivateFolderRefused for a folder another account owns.
 
     ``uid`` is that account's uid, or None on Windows, where the owner is a
-    SID. `make_private_dir` turns it into a message about the link when the
-    folder is a followed link's target: that target, such as a system
-    folder, is not the user's to remove or take.
+    SID. ``at_home`` says the folder is ``~/.anton`` or one in it
+    (`_another_account`). `make_private_dir` turns it into a message about
+    the link when the folder is a followed link's target: that target, such
+    as a system folder, is not the user's to remove or take.
     """
 
-    def __init__(self, *, path: Path, shown: object, uid: int | None) -> None:
-        super().__init__(errno.EACCES, _another_account(shown, uid=uid), str(path))
+    def __init__(self, *, path: Path, shown: object, uid: int | None, at_home: bool = False) -> None:
+        super().__init__(errno.EACCES, _another_account(shown, uid=uid, at_home=at_home), str(path))
         self.uid = uid
 
 
@@ -527,7 +544,7 @@ def _pin_private_dir(*, path: Path, windows_acl: bool, follow_link: bool, marker
         if _keeps_no_owner(path=path, st=st):
             _warn_modes_not_kept(path=path, cause="owner_not_kept")
             return _UNCHANGED
-        raise _OwnedByAnotherAccount(path=path, shown=path, uid=st.st_uid)
+        raise _OwnedByAnotherAccount(path=path, shown=path, uid=st.st_uid, at_home=_is_home_anton(path))
     if stat.S_IMODE(st.st_mode) == PRIVATE_DIR_MODE:
         return _UNCHANGED
     try:
@@ -1037,33 +1054,45 @@ _ROOT_LEFTOVERS: dict[str, RootLeftover] = {}
 
 
 def _keep_root_leftover(*, path: Path, shown: str, unread: bool) -> None:
-    """Record an entry of root's that a check of ``~/.anton`` left as it is (`root_leftovers`), with one warning per process."""
-    if not _ROOT_LEFTOVERS:
+    """Record an entry of root's that a check of ``~/.anton`` left as it is (`root_leftovers`).
+
+    A warning names each entry the first time it is recorded, with the
+    command that makes it the user's, unless a folder above it is recorded
+    already, as `root_leftovers` lists them. The CLI's start names them on
+    the screen (`anton.cli._say_what_root_left`); the warning is what names
+    them for a host that uses anton as a library, such as cowork-server, in
+    whose log the entry shows. anton's own log keeps the message's template,
+    as it does for every value it doesn't list (`anton.diagnostics`).
+    """
+    key = _anton_dir_key(path)
+    leftover = RootLeftover(path=path, shown=shown, unread=unread)
+    if _ROOT_LEFTOVERS.get(key) != leftover and not _below_a_root_leftover(key):
         _log.warning(
-            "Left entries root owns in ~/.anton as they are; sudo chown -R gives them to the user",
+            "Left an entry root owns in ~/.anton as it is: %s. To make it yours, run: " + CHOWN_COMMAND,
+            shown,
             extra={"event": "root_entries_kept", "reason": "unreadable" if unread else "root_owned"},
         )
-    _ROOT_LEFTOVERS[_anton_dir_key(path)] = RootLeftover(path=path, shown=shown, unread=unread)
+    _ROOT_LEFTOVERS[key] = leftover
+
+
+def _below_a_root_leftover(key: str) -> bool:
+    """Whether a folder above the entry ``key`` (`_anton_dir_key`) is recorded in `_ROOT_LEFTOVERS`."""
+    parent = os.path.dirname(key)
+    while parent and parent != os.path.dirname(parent):
+        if parent in _ROOT_LEFTOVERS:
+            return True
+        parent = os.path.dirname(parent)
+    return False
 
 
 def root_leftovers() -> list[RootLeftover]:
     """The entries of root's that this process's checks of ``~/.anton`` left as they are, each below no other one.
 
-    `sudo chown -R "$USER" ~/.anton` gives them all to the user, so an
-    entry inside a folder already listed is not listed again. The CLI's
-    start names them (`anton.cli._say_what_root_left`).
+    `CHOWN_COMMAND` gives them all to the user, so an entry inside a folder
+    already listed is not listed again. The CLI's start names them
+    (`anton.cli._say_what_root_left`).
     """
-    kept = set(_ROOT_LEFTOVERS)
-
-    def below_another(key: str) -> bool:
-        parent = os.path.dirname(key)
-        while parent and parent != os.path.dirname(parent):
-            if parent in kept:
-                return True
-            parent = os.path.dirname(parent)
-        return False
-
-    return [leftover for key, leftover in sorted(_ROOT_LEFTOVERS.items()) if not below_another(key)]
+    return [leftover for key, leftover in sorted(_ROOT_LEFTOVERS.items()) if not _below_a_root_leftover(key)]
 
 
 def left_unread(path: Path) -> bool:
@@ -1213,7 +1242,12 @@ class _Owners:
         self._modes_kept: bool | None = None
         self._user_sid: str | None = None
         self._groups: frozenset[int] | None = None
-        self._at_home = not _IS_WINDOWS and _anton_dir_key(folder) == _anton_dir_key(Path.home() / ".anton")
+        self._at_home = _is_home_anton(folder)
+
+    @property
+    def at_home(self) -> bool:
+        """Whether the folder is the user's ``~/.anton``, on macOS or Linux, where root's entries count as the user's (`root_entry`)."""
+        return self._at_home
 
     def take(self, *, path: Path, st: os.stat_result, shown: str, dir_fd: int | None = None) -> _Taken:
         """How the checks take the entry at ``path``, whose lstat is ``st``.
@@ -1452,7 +1486,9 @@ class OwnEntryCheck:
         if not owned:
             # A Windows lstat reports uid 0 for every file; the owner there is a SID.
             uid = None if _IS_WINDOWS else st.st_uid
-            raise PrivateFolderRefused(errno.EACCES, _another_account(shown, uid=uid), str(path))
+            raise PrivateFolderRefused(
+                errno.EACCES, _another_account(shown, uid=uid, at_home=self._owners.at_home), str(path)
+            )
         if root_entry is _RootEntry.KEPT:
             if self._through_roots_link(path) and not self._inside_folder(path.parent):
                 # Outside the folder, where the chown of ~/.anton doesn't reach.
@@ -1682,7 +1718,9 @@ def check_private_tree_once(
         owners = _Owners(folder=folder, opened=root)
         # The folder the walk opened, past any link: make_private_dir checked it by its name.
         if root.fd is not None and root.st.st_uid != os.getuid() and owners.recorded():
-            raise _OwnedByAnotherAccount(path=folder, shown=os.path.relpath(folder, shown_from), uid=root.st.st_uid)
+            raise _OwnedByAnotherAccount(
+                path=folder, shown=os.path.relpath(folder, shown_from), uid=root.st.st_uid, at_home=owners.at_home
+            )
         names = _marker_names(marker)
         walked = _anton_dir_key(folder)
         if closed_this_run:
@@ -1983,7 +2021,9 @@ class _TreeWalk:
                     continue
                 # A Windows lstat reports uid 0 for every file; the owner there is a SID.
                 uid = None if _IS_WINDOWS else st.st_uid
-                raise PrivateFolderRefused(errno.EACCES, _another_account(shown, uid=uid), str(path))
+                raise PrivateFolderRefused(
+                    errno.EACCES, _another_account(shown, uid=uid, at_home=self._owners.at_home), str(path)
+                )
             roots = root_entry is _RootEntry.KEPT
             if stat.S_ISLNK(st.st_mode) or _is_name_surrogate(st):
                 # Never followed. A link of root's or an administrator's was

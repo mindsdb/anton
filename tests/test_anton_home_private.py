@@ -3692,6 +3692,70 @@ def test_a_second_name_of_a_file_root_owns_stays_refused(home, seen_with, hard_l
     assert os.lstat(planted).st_ino == inode
 
 
+@pytest.mark.parametrize("folder", ["home", "project"])
+def test_a_refusal_of_roots_file_names_the_chown_only_in_the_home(home, tmp_path, seen_with, hard_links_unprotected, folder):
+    """Root's file with a second name still refuses its folder; in ~/.anton the message gives the command that makes it the user's.
+
+    The user can't remove an entry from a folder of root's, so "Remove it"
+    alone would leave them stuck. In a project's .anton the command would
+    be wrong, so that message stays as it was.
+    """
+    base = home if folder == "home" else tmp_path / "project"
+    anton_dir = base / ".anton"
+    (anton_dir / "memory").mkdir(parents=True)
+    os.chmod(anton_dir, 0o700)
+    if folder == "project":
+        (anton_dir / "anton.md").write_text("# mine\n")
+    planted = anton_dir / "memory" / "lessons.md"
+    planted.write_text("- PLANTED\n")
+    os.chmod(planted, 0o644)
+    os.link(planted, tmp_path / f"elsewhere-{folder}.md")
+    seen_with(planted, st_uid=0)
+
+    result = _boot_cli(["--no-update", "--folder", str(base), "version"])
+
+    flat = _flat(result.output)
+    shown = os.path.join(".anton", "memory", "lessons.md")
+    assert f"{shown} belongs to root, as running anton with sudo can leave it, so anton won't use it." in flat
+    if folder == "home":
+        assert 'Run sudo chown -R "$USER" ~/.anton/ to make it yours, then try again' in flat
+        assert "Remove it, or make it yours" not in flat
+    else:
+        assert "Remove it, or make it yours, then try again" in flat
+        assert "sudo chown" not in flat
+
+
+def test_a_host_logs_each_entry_root_left_with_the_command(home, seen_with, private_host, caplog):
+    """A host such as cowork-server shows no start line, so the warning names each entry root left and the command, once."""
+    from anton.utils.private_dir import anton_home
+
+    anton_dir = home / ".anton"
+    (anton_dir / "artifacts" / "report").mkdir(parents=True)
+    os.chmod(anton_dir, 0o700)
+    env = anton_dir / ".env"
+    env.write_text("ANTON_PLANNING_MODEL=roots-model\n")
+    os.chmod(env, 0o600)
+    seen_with(env, st_uid=0)
+    report = anton_dir / "artifacts" / "report"
+    (report / "index.html").write_text("<p>report</p>\n")
+    seen_with(report, st_uid=0)
+    seen_with(report / "index.html", st_uid=0)
+
+    with caplog.at_level(logging.WARNING, logger="anton.utils.private_dir"):
+        anton_home()
+        anton_home()
+
+    kept = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "anton.utils.private_dir" and getattr(record, "event", None) == "root_entries_kept"
+    ]
+    assert kept == [
+        f'Left an entry root owns in ~/.anton as it is: {shown}. To make it yours, run: sudo chown -R "$USER" ~/.anton/'
+        for shown in (os.path.join(".anton", ".env"), os.path.join(".anton", "artifacts", "report"))
+    ]
+
+
 def test_a_second_name_of_roots_hosts_file_stays_refused(home):
     """The same, with root's real /etc/hosts, where the system lets any account link it, as macOS does."""
     from anton import cli
