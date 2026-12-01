@@ -152,7 +152,7 @@ def _rejects_prompt_cache_key(exc: "openai.APIStatusError") -> bool:
 
 # The bare request field ``user``, quoted or backticked or not, and not the
 # message role ("user message", "user role").
-_USER_FIELD_TOKEN = re.compile(r"(?<![\w-])[`'\"]?user[`'\"]?(?![\w-])(?!\s+(?:message|role|turn|content))")
+_USER_FIELD_TOKEN = re.compile(r"(?<![\w-])[`'\"]?user(?![`'\"]?\s+(?:message|role|turn|content))[`'\"]?(?![\w-])")
 _ROLE_ORDERING_WORDS = ("role", "consecutive", "alternat")
 
 

@@ -119,6 +119,23 @@ def test_unsupported_cowork_section_types_are_rejected_without_lexer_false_posit
     assert component_page.existing_program(component_page.document(good)) == good.strip()
 
 
+def test_section_type_check_leaves_domain_data_and_expressions_to_runtime():
+    # `sections` inside plain data, and a type chosen by an expression, are not CoworkPage section
+    # literals: the static check must not reject them (the runtime still validates what renders).
+    for ok in (
+        "const data = {sections:[{type:'retail', title:'West'}]}; await CoworkPage({title:'T', sections:[]});",
+        "const sections = [{type:'retail', title:'West'}]; await CoworkPage({title:'T', sections:[]});",
+        "await CoworkPage({title:'T', sections:[{type: 'weekly' === view ? 'chart' : 'table', title:'X', option:{}}]});",
+    ):
+        assert component_page.existing_program(component_page.document(ok)) == ok
+
+    # A returned section list is still checked.
+    with pytest.raises(ValueError, match="Unsupported CoworkPage section type"):
+        component_page.document(
+            "await CoworkPage({title:'T', controls:[], render: ({view}) => ({sections:[{type:'kpi', title:'X'}]})});"
+        )
+
+
 async def test_the_component_writer_is_told_how_render_receives_controls(tmp_path, monkeypatch):
     (tmp_path / "observed-data.json").write_text(json.dumps({"revenue": 42}))
     systems = []

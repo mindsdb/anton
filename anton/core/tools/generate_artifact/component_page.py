@@ -236,9 +236,13 @@ def _check_section_obj(tokens: list[tuple[str, str]], start_brace: int, invalid:
             if prev in (("punc", "{"), ("punc", ",")) and i + 1 < n:
                 nxt = tokens[i + 1]
                 if val == "type" and nxt == ("punc", ":") and i + 2 < n and tokens[i + 2][0] == "str":
-                    sec_type = tokens[i + 2][1]
-                    if sec_type not in _COWORK_SECTION_TYPES:
-                        bad_types.append(sec_type)
+                    # A string is the section type only when it is the entire property value;
+                    # in `type: 'a' === view ? 'chart' : 'table'` it is part of an expression.
+                    after = tokens[i + 3] if i + 3 < n else ("punc", "}")
+                    if after in (("punc", ","), ("punc", "}")):
+                        sec_type = tokens[i + 2][1]
+                        if sec_type not in _COWORK_SECTION_TYPES:
+                            bad_types.append(sec_type)
                     i += 3
                     continue
                 if val in _COWORK_SECTION_SIBLING_KEYS and (
@@ -251,12 +255,53 @@ def _check_section_obj(tokens: list[tuple[str, str]], start_brace: int, invalid:
     return i
 
 
+def _enclosing_brace(tokens: list[tuple[str, str]], i: int) -> int | None:
+    """Index of the `{` whose body directly holds token `i`, or None."""
+    depth = 0
+    for k in range(i - 1, -1, -1):
+        val = tokens[k][1] if tokens[k][0] == "punc" else ""
+        if val in ("}", "]", ")"):
+            depth += 1
+        elif val in ("{", "[", "("):
+            if depth == 0:
+                return k if val == "{" else None
+            depth -= 1
+    return None
+
+
+def _is_cowork_config_object(tokens: list[tuple[str, str]], brace: int) -> bool:
+    """True for an object literal that is passed to `CoworkPage(`, returned, or
+    returned from an arrow function, i.e. one the page itself consumes. Domain data
+    such as `const data = {sections: [...]}` is left to the runtime check."""
+    prev = tokens[brace - 1] if brace > 0 else ("", "")
+    before = tokens[brace - 2] if brace > 1 else ("", "")
+    if prev == ("punc", "("):
+        return before == ("id", "CoworkPage") or before == ("op", ">")  # `=>` lexes as `=` `>`
+    return prev == ("id", "return") or prev == ("op", "?")
+
+
+def _sections_passed_by_name(tokens: list[tuple[str, str]]) -> bool:
+    """True when a variable named `sections` is handed on as a property value
+    (`{sections}`, `{title, sections}` or `sections: sections`)."""
+    n = len(tokens)
+    for i, tok in enumerate(tokens):
+        if tok != ("id", "sections") or i == 0:
+            continue
+        nxt = tokens[i + 1] if i + 1 < n else ("punc", "}")
+        if nxt not in (("punc", ","), ("punc", "}")):
+            continue
+        if tokens[i - 1] in (("punc", "{"), ("punc", ","), ("punc", ":")):
+            return True
+    return False
+
+
 def _invalid_cowork_section_types(program: str) -> list[str]:
     """Find unsupported literal `type` values on direct CoworkPage section objects in
     `sections: [...]`, `sections = [...]`, or `sections.push({...})`."""
     tokens, _ = _scan_js_range(program, 0, stop_on_rbrace=False)
     n = len(tokens)
     invalid: list[str] = []
+    passed_by_name = _sections_passed_by_name(tokens)
     i = 0
     while i < n:
         is_member = i > 0 and tokens[i - 1] == ("punc", ".")
@@ -267,6 +312,11 @@ def _invalid_cowork_section_types(program: str) -> list[str]:
             and i + 2 < n
             and tokens[i + 1] in (("punc", ":"), ("op", "="))
             and tokens[i + 2] == ("punc", "[")
+            and (
+                passed_by_name
+                if tokens[i + 1] == ("op", "=")
+                else (lambda b: b is not None and _is_cowork_config_object(tokens, b))(_enclosing_brace(tokens, i))
+            )
         ):
             j = i + 3
             arr_depth = 1
@@ -289,6 +339,7 @@ def _invalid_cowork_section_types(program: str) -> list[str]:
         # Pattern B: `sections.push({ ... }, ...)` (not `obj.sections.push(...)`)
         if (
             not is_member
+            and passed_by_name
             and tokens[i] == ("id", "sections")
             and i + 3 < n
             and tokens[i + 1] == ("punc", ".")

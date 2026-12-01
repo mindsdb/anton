@@ -849,11 +849,15 @@ class LLMClient:
                 except TransientProviderError as exc:
                     if attempt >= _SUMMARIZE_STREAM_RETRIES:
                         raise
-                    delay = min(
-                        exc.retry_after if exc.retry_after is not None else _SUMMARIZE_STREAM_BACKOFF_S * (attempt + 1),
-                        _SUMMARIZE_STREAM_MAX_DELAY_S,
-                    )
-                    await asyncio.sleep(delay)
+                    hint = exc.retry_after
+                    # A hint longer than we will wait: retrying sooner only spends
+                    # the attempts inside a window that is still closed, so fail
+                    # now (the caller falls back) instead of clamping the hint.
+                    if hint is not None and hint > _SUMMARIZE_STREAM_MAX_DELAY_S:
+                        raise
+                    curve = _SUMMARIZE_STREAM_BACKOFF_S * (attempt + 1)
+                    # A hint is a floor on the wait, never a replacement for the curve.
+                    await asyncio.sleep(max(float(hint), curve) if hint and hint > 0 else curve)
             self._notify_usage("router", self._router_model, response.usage, listener)
             return response
 

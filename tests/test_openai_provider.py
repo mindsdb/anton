@@ -1129,8 +1129,53 @@ class TestSessionAffinityAndStreamedSummarize:
             await client.summarize(system="s", messages=[{"role": "user", "content": "hi"}], max_tokens=256)
         assert _BrokenProvider.calls == 1
 
+    async def test_streamed_summarize_does_not_retry_a_rate_limit_longer_than_it_will_wait(self, monkeypatch):
+        from anton.core.llm import client as client_mod
+        from anton.core.llm.provider import TransientProviderError
+
+        monkeypatch.setattr(client_mod, "_SUMMARIZE_STREAM_BACKOFF_S", 0.0)
+
+        class _LimitedProvider(LLMProvider):
+            name = "fake"
+            calls = 0
+
+            @property
+            def supports_streamed_summarize(self) -> bool:
+                return True
+
+            async def complete(self, **kwargs):
+                raise AssertionError("complete() should not be called")
+
+            async def stream(self, **kwargs):
+                type(self).calls += 1
+                raise TransientProviderError("slow down", code="rate_limited", retry_after=60.0)
+                yield  # pragma: no cover
+
+        prov = _LimitedProvider()
+        client = LLMClient(
+            planning_provider=prov, planning_model="m",
+            coding_provider=prov, coding_model="m",
+        )
+        with pytest.raises(TransientProviderError):
+            await client.summarize(system="s", messages=[{"role": "user", "content": "hi"}], max_tokens=256)
+        assert _LimitedProvider.calls == 1
+
 
 class TestStrictEndpointFieldRefusals:
+    def test_quoted_role_names_are_not_the_user_field(self):
+        from anton.core.llm.openai import _rejects_chat_user_field
+
+        def err(message):
+            return SimpleNamespace(body={"error": {"message": message}})
+
+        for message in (
+            "Unexpected 'user' message at position 0",
+            "Unexpected \"user\" role at position 0",
+            "Unexpected `user` content at position 0",
+        ):
+            assert _rejects_chat_user_field(err(message)) is False, message
+        assert _rejects_chat_user_field(err("unknown field `user`")) is True
+
     def test_chat_user_field_refusals_in_other_wordings(self):
         from anton.core.llm.openai import _rejects_chat_user_field
 
