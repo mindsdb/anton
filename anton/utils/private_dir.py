@@ -2000,13 +2000,21 @@ class _TreeWalk:
     With ``close_folders`` each folder loses its group and other bits before
     it is listed (`_close_to_other_accounts`). ``marker_names`` are the
     names the walk's marker may take in ``root`` (`_marker_names`).
+
+    An error reading the root's mount ID other than the "unknown" cases
+    `_mount_id` names, such as EMFILE, refuses the folder with the walk's
+    message that says to try again (`_walk_unfinished`), as an error reading
+    any folder's mount ID below it does.
     """
 
     def __init__(
         self, *, root: _TreeFolder, shown_from: Path, owners: _Owners, close_folders: bool, marker_names: tuple[str, ...]
     ) -> None:
         self._root = root
-        self._mount = _mount_id(root.fd)
+        try:
+            self._mount = _mount_id(root.fd)
+        except OSError as exc:
+            raise _walk_unfinished(path=root.path, shown_from=shown_from, cause=exc) from exc
         self._shown_from = shown_from
         self._owners = owners
         self._close_folders = close_folders

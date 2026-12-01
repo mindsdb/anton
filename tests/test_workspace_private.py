@@ -3843,7 +3843,14 @@ def test_a_walk_where_linux_gives_no_mount_id_finishes_by_devices_alone(tmp_path
 @_linux_only
 @pytest.mark.parametrize("scratchpad", [False, True], ids=["walk", "scratchpad-check"])
 def test_a_walk_whose_fdinfo_read_fails_otherwise_is_refused_and_leaves_no_marker(tmp_path, monkeypatch, umask_022, scratchpad):
-    """Any other error is no "unknown": an ID missing for one folder beside another's would read as a mount, and the walk would pass it unchecked."""
+    """Any other error is no "unknown": an ID missing for one folder beside another's would read as a mount, and the walk would pass it unchecked.
+
+    The folder is refused with the walk's own message, which says to try
+    again, whether the read fails at the walk's start or in the scratchpad's
+    check before it.
+    """
+    from anton.utils.private_dir import PrivateFolderRefused
+
     anton_dir = tmp_path / ".anton"
     notes = anton_dir / "context" / "notes"
     notes.mkdir(parents=True)
@@ -3857,7 +3864,7 @@ def test_a_walk_whose_fdinfo_read_fails_otherwise_is_refused_and_leaves_no_marke
 
     _fdinfo_reads(monkeypatch, too_many_files)
 
-    with pytest.raises(OSError, match="Too many open files"):
+    with pytest.raises(PrivateFolderRefused, match=r"Too many open files\), so it won't use it yet\. Try again"):
         Workspace(tmp_path).initialize(private=True)
 
     assert not (anton_dir / _TREE_MARKER).exists()
