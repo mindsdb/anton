@@ -44,6 +44,7 @@ import asyncio
 import json
 import logging
 import re
+import threading
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -320,6 +321,8 @@ class ArtifactEditor:
         self._snapshots: list[Snapshot] = []
         self._snapshotted: set[str] = set()
         self._restored = False
+        self._fs_lock = threading.Lock()
+        self._abandoned = False
 
     # ── the run ──────────────────────────────────────────────────────
 
@@ -438,7 +441,8 @@ class ArtifactEditor:
                 return await self._rewrite_instead(task)
             raise _GiveUp(f"the model did not finish after {MAX_ROUNDS} rounds") from None
         out_of_edits = (
-            (not self.applied or self.unplaced) and self.used.get(prompts.APPLY_DIFF, 0) >= QUOTA[prompts.APPLY_DIFF]
+            (not self.applied or (self.unplaced and not self.complete))
+            and self.used.get(prompts.APPLY_DIFF, 0) >= QUOTA[prompts.APPLY_DIFF]
         )
         if self.attempted and out_of_edits:
             return await self._rewrite_instead(task)
@@ -802,20 +806,25 @@ class ArtifactEditor:
         self._snapshotted.update(wanted)
 
     def _restore(self) -> None:
-        if self._restored or not self._snapshots:
+        with self._fs_lock:
+            self._abandoned = True
+            if self._restored or not self._snapshots:
+                self._restored = True
+                return
             self._restored = True
-            return
-        self._restored = True
-        for snapshot in reversed(self._snapshots):
-            try:
-                snapshot.restore()
-            except Exception:  # noqa: BLE001 — keep restoring the rest
-                _log.error("could not restore %s after a failed edit", snapshot.paths, exc_info=True)
+            for snapshot in reversed(self._snapshots):
+                try:
+                    snapshot.restore()
+                except Exception:  # noqa: BLE001 — keep restoring the rest
+                    _log.error("could not restore %s after a failed edit", snapshot.paths, exc_info=True)
         self.progress.log("put every file back as it was before this edit")
 
     def _write(self, files: dict[str, str]) -> None:
-        self._snapshot(list(files))
-        self.ws.write(files)
+        with self._fs_lock:
+            if self._abandoned:
+                raise WorkspaceError("edit was cancelled or restored")
+            self._snapshot(list(files))
+            self.ws.write(files)
 
     def _landed(self, paths: Sequence[str]) -> None:
         for path in paths:

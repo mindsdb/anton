@@ -681,3 +681,17 @@ async def test_a_header_glued_to_a_separator_is_read_as_the_header(tmp_path):
     llm = ScriptedLLM([reply(diff(patch))])
     outcome = await editor(folder, llm, kind="fullstack-stateless-app").edit("navy")
     assert outcome.status == "applied" and outcome.model_calls == 1
+
+
+async def test_restore_blocks_late_worker_write(tmp_path):
+    from types import SimpleNamespace
+    from anton.core.artifact_editor.editor import ArtifactEditor
+    from anton.core.artifact_editor.workspace import ArtifactWorkspace, WorkspaceError
+
+    (tmp_path / "index.html").write_text("<h1>Original</h1>\n", encoding="utf-8")
+    ws = ArtifactWorkspace(tmp_path, kind="html-app")
+    ed = ArtifactEditor(llm=SimpleNamespace(), workspace=ws, checker=SimpleNamespace())
+    ed._restore()
+    with pytest.raises(WorkspaceError, match="cancelled"):
+        ed._write({"index.html": "<h1>Stale</h1>\n"})
+    assert (tmp_path / "index.html").read_text(encoding="utf-8") == "<h1>Original</h1>\n"
