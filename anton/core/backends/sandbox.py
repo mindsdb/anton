@@ -526,6 +526,8 @@ def _pip_value_for_agent_code(key: str, value: str) -> str | None:
     ``urlsplit`` rejects could hide either part, so its variable is dropped.
     ``UV_FIND_LINKS`` is split on commas, as uv reads it (``_setting_words``).
     """
+    if key == "PIP_PROXY" and value:
+        return installer_proxy_url(value)
     words = _setting_words(key, value)
     try:
         kept = [_word_without_credentials(word) for word in words]
@@ -636,13 +638,22 @@ def index_insecure_hosts(env: Mapping[str, str], *, installer: str) -> tuple[str
     return tuple(value.split())
 
 
-def _pip_config_settings(env: Mapping[str, str], *, installer: bool = False, site_file: Path | None = None, site_root: Path | None = None) -> dict[str, str]:
+def _pip_config_settings(
+    env: Mapping[str, str], *, installer: bool = False, site_file: Path | None = None,
+    site_root: Path | None = None, workspace_config_root: Path | None = None,
+) -> dict[str, str]:
     """Snapshot pip config in precedence order; only the installer uses user settings."""
     import configparser
 
     explicit = env.get("PIP_CONFIG_FILE")
     if explicit == os.devnull:
         return {}
+    if workspace_config_root is not None and explicit:
+        # Relative PIP_CONFIG_FILE is interpreted from the installer process cwd.
+        selected = Path(os.path.abspath(explicit))
+        if not selected.is_relative_to(workspace_config_root):
+            return {}  # let pip handle this file within its own confinement
+        explicit = str(selected)
     # A user's implicit pip.conf is writable by desktop code. It cannot
     # authorize transport settings for requests carrying host credentials.
     if sys.platform == "win32":
@@ -681,15 +692,22 @@ def _pip_config_settings(env: Mapping[str, str], *, installer: bool = False, sit
     for path in files:
         parser = configparser.RawConfigParser()
         try:
-            if path == site_file or (path in implicit_files and str(path) != explicit):
+            workspace_selected = workspace_config_root is not None and str(path) == explicit
+            if workspace_selected or path == site_file or (path in implicit_files and str(path) != explicit):
                 from anton.utils.nofollow import read_bytes_nofollow
 
                 root = site_root if path == site_file else path.parent.parent
+                if workspace_selected:
+                    root = workspace_config_root
                 data = read_bytes_nofollow(root or path.parent, path, limit=1024 * 1024)
                 parser.read_string(data.decode("utf-8"))
             else:
                 parser.read(path, encoding="utf-8")
+        except FileNotFoundError:
+            continue
         except (OSError, ValueError, configparser.Error):
+            if installer:
+                return {}  # an unreadable override must not force a lower-priority source
             continue
         for section in settings:
             if not parser.has_section(section):
