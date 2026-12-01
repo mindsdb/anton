@@ -333,11 +333,12 @@ class McpSession:
                     self._raise_if_refused(exc)
                     self._raise_if_rejected(exc)
                     last_error = exc
-                if attempt == 2 or not retry_on_transport_error:
+                if attempt == 2:
                     break
                 logger.info(
-                    "MCP tool %s: transport failure, reconnecting and retrying once: %s",
+                    "MCP tool %s: transport failure, reconnecting%s: %s",
                     name,
+                    " and retrying once" if retry_on_transport_error else " without replaying the call",
                     type(last_error).__name__ if self.guarded else last_error,
                 )
                 try:
@@ -348,6 +349,10 @@ class McpSession:
                     self._raise_if_refused(reconnect_exc)
                     self._raise_if_rejected(reconnect_exc)
                     log_session_failure(logger, self, "MCP tool %s: reconnect failed after a transport failure", name)
+                    break
+                if not retry_on_transport_error:
+                    # The call may already have had side effects, so it is not
+                    # replayed; the session is reconnected so later calls work.
                     break
         assert last_error is not None
         raise last_error

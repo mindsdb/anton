@@ -250,3 +250,29 @@ async def test_reconnect_preserves_egress_blocked_and_permanent_errors():
         session._reconnect = _fail_reconnect  # type: ignore[method-assign]
         with pytest.raises(type(expected)):
             await session.call_tool("search", {})
+
+
+async def test_write_call_is_not_replayed_but_session_reconnects(stub_mcp_server, monkeypatch):
+    """With retries off, a transport failure surfaces without replaying the call,
+    but the dead client is replaced so the next call works."""
+    calls = {"n": 0}
+    real_call_tool = mcp.Client.call_tool
+
+    async def flaky(self, name, arguments):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise ConnectionError("socket reset")
+        return await real_call_tool(self, name, arguments)
+
+    monkeypatch.setattr(mcp.Client, "call_tool", flaky)
+    async with McpSession(server=stub_mcp_server) as session:
+        dead_client = session._client
+        with pytest.raises(McpTransientError):
+            await session.call_tool("add", {"a": 1, "b": 1}, retry_on_transport_error=False)
+        assert calls["n"] == 1
+        assert session._client is not dead_client
+        content, is_error = await session.call_tool("add", {"a": 2, "b": 2}, retry_on_transport_error=False)
+
+    assert calls["n"] == 2
+    assert content == "4"
+    assert is_error is False

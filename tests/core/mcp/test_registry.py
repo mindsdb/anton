@@ -401,12 +401,15 @@ async def test_write_tool_does_not_retry_on_transport_error():
                 calls += 1
                 raise RuntimeError("socket reset after POST")
 
+            async def __aexit__(self, *exc_info):
+                # The session reconnects (without replaying the write); closing
+                # the dead client closes the real one it stood in for.
+                await real_client.__aexit__(*exc_info)
+
         real_client = session._client
         session._client = _FlakyClient()  # type: ignore[assignment]
-        try:
-            outcome = await handler(None, {"amount": 50})
-        finally:
-            session._client = real_client
+        outcome = await handler(None, {"amount": 50})
+        assert session._client is not real_client
         assert outcome.ok is False
         assert outcome.reason == "mcp_transient_error"
         assert calls == 1
