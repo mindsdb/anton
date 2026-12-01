@@ -17,6 +17,7 @@ import logging
 import os
 import re
 import stat
+import subprocess
 import sys
 import uuid
 from collections.abc import Callable
@@ -2869,15 +2870,21 @@ def _root_line(output: str) -> str:
 
 
 @pytest.fixture
-def unreadable() -> Callable[[Path], None]:
-    """Take every permission off a path the test made, so the user can't read or list it, and give it back afterwards."""
+def unreadable() -> Callable[..., None]:
+    """Take the user's permissions off a path the test made, so the user can't read or list it, and give them back afterwards.
+
+    ``unreadable(path)`` leaves the path mode 0. ``unreadable(path, mode=0o044)``
+    leaves read bits for the group and others only: the test owns the path,
+    so the kernel still keeps the user out.
+    """
     if os.geteuid() == 0:
         pytest.skip("root reads past every mode")
     taken: list[tuple[Path, int]] = []
 
-    def take(path: Path) -> None:
+    def take(path: Path, *, mode: int = 0) -> None:
+        assert not mode & stat.S_IRWXU, "the user owns the path, so the owner's bits are the user's"
         taken.append((path, stat.S_IMODE(os.lstat(path).st_mode)))
-        os.chmod(path, 0)
+        os.chmod(path, mode)
 
     yield take
     for path, mode in reversed(taken):
@@ -3009,6 +3016,72 @@ def test_a_start_passes_over_an_entry_root_left_that_the_user_cannot_read(
     assert 'sudo chown -R "$USER" ~/.anton' in line
     assert "config" in seen
     assert seen["config"].settings.planning_model != "roots-model"
+
+
+@pytest.mark.parametrize(
+    ("entry", "folder", "mode"), [(".env", False, 0o044), ("data_vault", True, 0o055)], ids=["env", "data-vault"]
+)
+def test_an_entry_root_left_that_the_kernel_keeps_the_user_out_of_is_passed_over_whatever_its_mode_says(
+    home, seen_with, unreadable, env_chain_here, entry, folder, mode
+):
+    """The bits root's entry gives the group and others say the user may read it, and the kernel still says no.
+
+    A macOS access list does that to root's real file. Here the entry is the
+    test's own, seen as root's, with no bits for its owner, so the kernel
+    keeps the user out the same way on Linux CI. Taken as readable, the .env
+    would end the start in a PermissionError from the settings, and the
+    data_vault would refuse the home.
+    """
+    from anton.config import settings as settings_mod
+    from anton.core.datasources.data_vault import LocalDataVault
+
+    anton_dir = home / ".anton"
+    anton_dir.mkdir(mode=0o700)
+    path = anton_dir / entry
+    if folder:
+        (anton_dir / ".env").write_text("ANTON_PLANNING_MODEL=my-model\n")
+        path.mkdir()
+        (path / "postgres-prod").write_text('{"engine": "postgres", "name": "prod", "fields": {}}\n')
+    else:
+        path.write_text("ANTON_PLANNING_MODEL=roots-model\n")
+    seen_with(path, st_uid=0)
+    unreadable(path, mode=mode)
+    env_chain_here[:] = settings_mod._build_env_files()
+
+    result = _boot_cli(["--no-update", "version"])
+
+    assert result.exit_code == 0, (result.output, repr(result.exception))
+    assert "Could not make ~/.anton private" not in _flat(result.output)
+    assert os.path.join(".anton", entry) in _root_line(result.output)
+    assert settings_mod.AntonSettings().planning_model != "roots-model"
+    assert LocalDataVault().list_connections() == []
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="an access list that denies the owner a read is macOS's")
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads past every access list")
+def test_an_env_root_left_that_an_access_list_keeps_the_user_out_of_is_passed_over(home, seen_with, env_chain_here):
+    """The same with a real macOS access list on a 0644 .env, as a deny entry for the user leaves it."""
+    import pwd
+
+    from anton.config import settings as settings_mod
+
+    anton_dir = home / ".anton"
+    anton_dir.mkdir(mode=0o700)
+    env = anton_dir / ".env"
+    env.write_text("ANTON_PLANNING_MODEL=roots-model\n")
+    os.chmod(env, 0o644)
+    user = pwd.getpwuid(os.getuid()).pw_name
+    subprocess.run(["/bin/chmod", "+a", f"user:{user} deny read", str(env)], check=True)
+    seen_with(env, st_uid=0)
+    env_chain_here[:] = settings_mod._build_env_files()
+    try:
+        result = _boot_cli(["--no-update", "version"])
+
+        assert result.exit_code == 0, (result.output, repr(result.exception))
+        assert os.path.join(".anton", ".env") in _root_line(result.output)
+        assert settings_mod.AntonSettings().planning_model != "roots-model"
+    finally:
+        subprocess.run(["/bin/chmod", "-N", str(env)], check=True)
 
 
 def test_an_unread_env_root_left_lends_nothing_and_takes_no_key(home, seen_with, env_chain_here):

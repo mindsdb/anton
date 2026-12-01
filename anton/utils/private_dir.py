@@ -945,7 +945,9 @@ def _users_access(st: os.stat_result) -> int:
     """The read, write and search bits the user gets on an entry another account owns, as POSIX grants them.
 
     The group's bits when the user is in the entry's group, and the other
-    bits when not. Access lists, such as macOS's, are not read.
+    bits when not. Access lists, such as macOS's, are not read here:
+    `_Owners.root_entry` asks the kernel before it takes an entry these
+    bits let the user use.
     """
     if st.st_gid == os.getgid() or st.st_gid in os.getgroups():
         return (st.st_mode & stat.S_IRWXG) >> 3
@@ -1109,6 +1111,17 @@ def _keep_roots_entry(
     _keep_root_leftover(path=path, shown=shown, unread=False)
 
 
+class _Taken(NamedTuple):
+    """How the checks take one entry, by its own lstat (`_Owners.take`)."""
+
+    #: Whether it counts as the user's: the user's own, or root's that the
+    #: user can use (`_RootEntry.KEPT`).
+    owned: bool
+    #: How the checks take it as root's (`_Owners.root_entry`);
+    #: `_RootEntry.NOT_ROOT_MADE` for the user's own entry.
+    root: _RootEntry
+
+
 class _Owners:
     """Whether the entries in one folder count as the user's, by anton's owner rule.
 
@@ -1142,28 +1155,42 @@ class _Owners:
         self._user_sid: str | None = None
         self._at_home = not _IS_WINDOWS and _anton_dir_key(folder) == _anton_dir_key(Path.home() / ".anton")
 
-    def owns(self, *, path: Path, st: os.stat_result, shown: str, follow: bool) -> bool:
-        """Whether the entry at ``path``, whose lstat, or stat with ``follow``, is ``st``, counts as the user's.
+    def take(self, *, path: Path, st: os.stat_result, shown: str, dir_fd: int | None = None) -> _Taken:
+        """How the checks take the entry at ``path``, whose lstat is ``st``.
 
-        The user's own entry does (`is_users`), and so, by its own lstat,
-        does one root made in ``~/.anton`` that the user can use
-        (`root_entry`). A link's target, read with ``follow``, counts only
-        when it is the user's own.
+        The user's own entry counts as the user's (`is_users`), and so does
+        one root made in ``~/.anton`` that the user can use (`root_entry`),
+        by its own lstat only. With ``dir_fd``, the folder that holds the
+        entry, `root_entry` reads it by its name there.
         """
-        if self.is_users(path=path, st=st, shown=shown, follow=follow):
-            return True
-        return not follow and self.root_entry(st) is _RootEntry.KEPT
+        if self.is_users(path=path, st=st, shown=shown, follow=False):
+            return _Taken(owned=True, root=_RootEntry.NOT_ROOT_MADE)
+        root = self.root_entry(st, entry=path if dir_fd is None else path.name, dir_fd=dir_fd)
+        return _Taken(owned=root is _RootEntry.KEPT, root=root)
 
-    def root_entry(self, st: os.stat_result) -> _RootEntry:
+    def root_entry(self, st: os.stat_result, *, entry: Path | str, dir_fd: int | None = None) -> _RootEntry:
         """How the checks take the entry whose lstat is ``st`` when root owns it, in ``~/.anton`` on macOS and Linux (`_RootEntry`).
 
         `_RootEntry.NOT_ROOT_MADE` anywhere else, for a process that runs as
         root, which owns every such entry already, and where the folder's
         filesystem records no owner, where a uid of 0 says nothing.
+
+        `_root_made` reads the mode bits. A file or folder they let the user
+        use is passed over all the same when the kernel won't let the user
+        read it, as an access list on macOS, or a group list other than the
+        one `os.getgroups` gives, can make it: ``os.access`` asks the
+        kernel, by ``entry``, a path, or a name in the folder ``dir_fd``.
+        ``os.access`` answers no for an error too, such as an entry gone
+        since its lstat, and passing it over reads nothing from it.
         """
         if not (self._at_home and st.st_uid == 0 and os.getuid() != 0 and self.recorded()):
             return _RootEntry.NOT_ROOT_MADE
-        return _root_made(st)
+        made = _root_made(st)
+        if made is _RootEntry.KEPT and not stat.S_ISLNK(st.st_mode):
+            need = os.R_OK | os.X_OK if stat.S_ISDIR(st.st_mode) else os.R_OK
+            if not os.access(entry, need, dir_fd=dir_fd, follow_symlinks=False):
+                return _RootEntry.PASSED_OVER
+        return made
 
     def is_users(self, *, path: Path, st: os.stat_result, shown: str, follow: bool) -> bool:
         """Whether the entry at ``path``, whose lstat, or stat with ``follow``, is ``st``, is the user's own.
@@ -1289,7 +1316,7 @@ class OwnEntryCheck:
         except OSError as exc:
             raise _owner_check_unfinished(path=path, what=shown, cause=exc) from exc
         try:
-            owned = self._owners.owns(path=path, st=st, shown=shown, follow=False)
+            owned, root_entry = self._owners.take(path=path, st=st, shown=shown)
         except FileNotFoundError:
             # Gone since the lstat, as Windows' owner read can find.
             return True
@@ -1301,7 +1328,6 @@ class OwnEntryCheck:
             if not (owned and self._owns_target(path=path, shown=shown)):
                 raise _link_not_confirmed(path=path, shown=shown)
             return True
-        root_entry = self._owners.root_entry(st)
         if not owned:
             if root_entry is _RootEntry.PASSED_OVER:
                 _keep_root_leftover(path=path, shown=shown, unread=True)
@@ -1392,7 +1418,7 @@ class OwnEntryCheck:
         """
         what = f"the file {shown} links to"
         try:
-            return self._owners.owns(path=path, st=os.stat(path), shown=shown, follow=True)
+            return self._owners.is_users(path=path, st=os.stat(path), shown=shown, follow=True)
         except (FileNotFoundError, NotADirectoryError, _OwnerUnreadable):
             return False
         except PrivateFolderRefused:
@@ -1789,7 +1815,7 @@ class _TreeWalk:
             except OSError as exc:
                 raise self._unfinished(exc) from exc
             try:
-                owned = self._owners.owns(path=folder.entry(name), st=st, shown=shown, follow=False)
+                owned, root_entry = self._owners.take(path=folder.entry(name), st=st, shown=shown, dir_fd=folder.fd)
             except FileNotFoundError:
                 self._saw_every_entry = False
                 continue
@@ -1797,7 +1823,6 @@ class _TreeWalk:
                 raise
             except OSError as exc:
                 raise self._unfinished(exc) from exc
-            root_entry = self._owners.root_entry(st)
             if (
                 root_entry is not _RootEntry.NOT_ROOT_MADE
                 and stat.S_ISREG(st.st_mode)
@@ -1999,7 +2024,7 @@ def _remove_folders_others_could_write(*, root: _TreeFolder, names: tuple[str, .
             continue
         except OSError as exc:
             raise _walk_unfinished(path=root.path, shown_from=shown_from, cause=exc) from exc
-        if owners.root_entry(st) is _RootEntry.PASSED_OVER:
+        if owners.root_entry(st, entry=name, dir_fd=root.fd) is _RootEntry.PASSED_OVER:
             path = root.path / name
             _keep_root_leftover(path=path, shown=os.path.relpath(path, shown_from), unread=True)
             continue
