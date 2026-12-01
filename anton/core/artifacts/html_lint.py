@@ -98,6 +98,26 @@ def lint_url(url: str, *, cell_sandbox: ReadPolicy | None) -> list[HtmlFinding] 
         return None
 
 
+def _listed_entry(base: Path, relative: Path) -> Path | None:
+    """Find `relative` under `base`, taking each name from its directory's own listing.
+
+    The returned path is built only from names the filesystem reports, never
+    from the request string, so a request can name only a file that already
+    exists under the served directory. `None` means no such entry.
+    """
+    current = base
+    for name in relative.parts:
+        try:
+            entries = os.listdir(current)
+        except OSError:
+            return None
+        listed = next((entry for entry in entries if entry == name), None)
+        if listed is None:
+            return None
+        current = current / listed
+    return current
+
+
 @contextmanager
 def _page_origin(page: Path, policy: SeatbeltSandbox):
     """Serve the project to one browser check using policy-checked, no-follow reads.
@@ -125,7 +145,10 @@ def _page_origin(page: Path, policy: SeatbeltSandbox):
             if not path.startswith(prefix) or relative.is_absolute() or ".." in relative.parts or not relative.parts:
                 self.send_error(404)
                 return
-            target = base / relative
+            target = _listed_entry(base, relative)
+            if target is None:
+                self.send_error(404)
+                return
             try:
                 if not policy.allows_read(target):
                     raise PermissionError
