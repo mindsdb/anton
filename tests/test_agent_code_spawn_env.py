@@ -1320,7 +1320,7 @@ async def test_only_host_https_sources_use_the_installers_certificate(tmp_path, 
         from anton.core.backends import sandbox
 
         config = tmp_path / "pip.conf"
-        config.write_text(f"[global]\nindex_url={index}\nextra_index_url=https://extra.example/simple\n--client_cert=~/host.pem\ncert=~/corp-ca.pem\ntrusted-host=mirror.example\n")
+        config.write_text(f"[global]\nindex_url={index}\nextra_index_url=https://extra.example/simple\n--client_cert=~/host.pem\ncert=~/corp-ca.pem\ntrusted-host=mirror.example\nproxy=http://user:pw@cfg.example:3128\n")
         monkeypatch.setattr(sandbox, "_STARTUP_PIP_SETTINGS", sandbox._pip_config_settings({"PIP_CONFIG_FILE": str(config)}))
         monkeypatch.setenv("PIP_CONFIG_FILE", str(config))
         monkeypatch.delenv(certificate)
@@ -1358,6 +1358,7 @@ async def test_only_host_https_sources_use_the_installers_certificate(tmp_path, 
         if installer == "pip":
             assert argv[argv.index("--client-cert") + 1] == ""
             if from_config:
+                assert env["https_proxy"] == "http://user:pw@cfg.example:3128"
                 assert "--extra-index-url" not in argv
                 assert env["PIP_EXTRA_INDEX_URL"] == "http://localhost/fixture"
         child.update(env)
@@ -1412,6 +1413,8 @@ def test_workspace_pip_config_overrides_the_venv_without_granting_transport(tmp_
     site.write_text("[global]\nindex-url=https://site.example/simple\n")
     config = tmp_path / "project.conf"
     config.write_text("[global]\nindex-url=https://project.example/simple\n")
-    kwargs = dict(installer=True, site_file=site, site_root=tmp_path, workspace_config_root=tmp_path)
+    linked = tmp_path / "chosen.conf"
+    linked.symlink_to(config)
+    kwargs = dict(installer=True, site_file=site)
     assert sandbox._pip_config_settings({"PIP_CONFIG_FILE": os.devnull}, **kwargs) == {}
-    assert sandbox._pip_config_settings({"PIP_CONFIG_FILE": str(config)}, **kwargs)["PIP_INDEX_URL"] == "https://project.example/simple"
+    assert sandbox._pip_config_settings({"PIP_CONFIG_FILE": str(linked)}, **kwargs)["PIP_INDEX_URL"] == "https://project.example/simple"
