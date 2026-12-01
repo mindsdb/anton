@@ -74,6 +74,8 @@ class _Upstream:
     authorization: str | None
     query: str  # a token the index takes in its query string, or ""
 
+    host_index: bool = False  # This endpoint may use host-held installer credentials.
+
     @property
     def origin(self) -> str:
         return f"{self.scheme}://{self.netloc}"
@@ -161,18 +163,19 @@ class IndexProxy:
         self._links.clear()
         self._port = None
 
-    def opener_for(self, url: str, *, own_origin: bool) -> urllib.request.OpenerDirector:
+    def opener_for(self, url: str, upstream: _Upstream) -> urllib.request.OpenerDirector:
         """The opener for ``url``: one that skips TLS verification only for a host
         the installer itself is told to trust unverified."""
+        use_client_cert = upstream.host_index and _same_origin(url, upstream)
         if not _is_insecure_host(url, self._transport.insecure_hosts):
-            return self._opener if own_origin else self._download_opener
-        if own_origin not in self._lax_openers:
-            transport = self._transport if own_origin else replace(self._transport, client_cert=None)
-            self._lax_openers[own_origin] = _opener(transport, verify=False)
-        return self._lax_openers[own_origin]
+            return self._opener if use_client_cert else self._download_opener
+        if use_client_cert not in self._lax_openers:
+            transport = self._transport if use_client_cert else replace(self._transport, client_cert=None)
+            self._lax_openers[use_client_cert] = _opener(transport, verify=False)
+        return self._lax_openers[use_client_cert]
 
     def route(
-        self, url: str, *, username: str | None = None, password: str | None = None, use_stored_password: bool = False
+        self, url: str, *, username: str | None = None, password: str | None = None, host_index: bool = False
     ) -> str:
         """The local URL for ``url``, with only a one-install relay password.
 
@@ -187,15 +190,15 @@ class IndexProxy:
             username = unquote(parts.username)
             if parts.password is not None:
                 password = unquote(parts.password)
-        if use_stored_password and username and password is None:
+        if host_index and username and password is None:
             password = _stored_password(url, username)
         authorization = None
         if username is not None or password is not None:
             token = base64.b64encode(f"{username or ''}:{password or ''}".encode()).decode()
             authorization = f"Basic {token}"
         assert self._port is not None, "use IndexProxy in a with block"
-        key = _cache_id(url, authorization or "", repr(self._transport))
-        self._upstreams[key] = _Upstream(parts.scheme, host, authorization, parts.query)
+        key = _cache_id(url, authorization or "", repr(self._transport), str(host_index))
+        self._upstreams[key] = _Upstream(parts.scheme, host, authorization, parts.query, host_index)
         return f"http://installer:{self._secret}@127.0.0.1:{self._port}/{key}{parts.path}"
 
     def _link(
@@ -422,7 +425,7 @@ def _opener(transport: Transport, *, verify: bool = True) -> urllib.request.Open
     # With no CA configured, the OS trust store, as minds_client does: a
     # corporate CA installed there (and in no file) verifies as it does for
     # pip's truststore and uv's native TLS. A configured CA is the installer's
-    # only trust, so it is loaded into the default context instead.
+    # only trust, so supply it when constructing the context.
     context: ssl.SSLContext | None = None
     if not transport.ca:
         try:
@@ -433,13 +436,13 @@ def _opener(transport: Transport, *, verify: bool = True) -> urllib.request.Open
             pass
     if not verify:
         context = ssl._create_unverified_context()
+    if context is None and transport.ca:
+        if Path(transport.ca).is_dir():
+            context = ssl.create_default_context(capath=transport.ca)
+        else:
+            context = ssl.create_default_context(cafile=transport.ca)
     if context is None:
         context = ssl.create_default_context()
-    if transport.ca and verify:
-        if Path(transport.ca).is_dir():
-            context.load_verify_locations(capath=transport.ca)
-        else:
-            context.load_verify_locations(cafile=transport.ca)
     if transport.client_cert:
         context.load_cert_chain(transport.client_cert)
     handlers: list[urllib.request.BaseHandler] = [_NoRedirect(), urllib.request.HTTPSHandler(context=context)]
@@ -539,9 +542,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         for name in ("Accept", "User-Agent", "Range", "If-None-Match", "If-Modified-Since"):
             if self.headers.get(name):
                 request.add_header(name, self.headers[name])
-        own_origin = _same_origin(url, upstream)
-        opener = self.owner.opener_for(url, own_origin=own_origin)
-        if own_origin and upstream.authorization is not None:
+        opener = self.owner.opener_for(url, upstream)
+        if _same_origin(url, upstream) and upstream.authorization is not None:
             request.add_header("Authorization", upstream.authorization)
         try:
             return opener.open(request, timeout=60)
