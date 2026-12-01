@@ -209,6 +209,18 @@ def test_a_browser_that_cannot_start_logs_the_error_class_not_its_path(
     assert "/home/someone" not in json.dumps(line)
 
 
+def test_a_result_with_the_wrong_shape_logs_the_error_class(monkeypatch, caplog, clean_page: Path):
+    _browser_that(monkeypatch, lambda cmd, **kw: subprocess.CompletedProcess(
+        cmd, 0, stdout='RESULT_JSON_START\n{"consoleErrors": ["not an object"]}\nRESULT_JSON_END\n',
+        stderr=""))
+    with caplog.at_level(logging.WARNING, logger=html_lint.__name__):
+        assert lint_html(clean_page, cell_sandbox=None) is None
+    (line,) = _lint_failure_lines(caplog, monkeypatch)
+    assert (line["event"], line["reason"]) == ("html_lint_failed", "malformed_result")
+    assert line["error_class"] == "AttributeError"
+    assert "not an object" not in json.dumps(line)
+
+
 def test_a_clean_run_logs_nothing(monkeypatch, caplog, clean_page: Path):
     _browser_that(monkeypatch, lambda cmd, **kw: subprocess.CompletedProcess(
         cmd, 0, stdout="RESULT_JSON_START\n{}\nRESULT_JSON_END\n", stderr=""))

@@ -109,8 +109,6 @@ def _lint_target(target: str) -> list[HtmlFinding] | None:
     # - a bare `electron` binary loads argv[1] as the app to run;
     # - a packaged app ignores argv[1] (it always loads its own app.asar) and
     #   picks the runner up from the env instead, in its lint-mode entry point.
-    # --ozone-platform=headless keeps Electron off X11, whose cursor code
-    # segfaults on a long HOME; Chromium outside Linux ignores the switch.
     env = {
         **os.environ,
         "ANTON_HTML_LINT_TARGET": target,
@@ -124,6 +122,8 @@ def _lint_target(target: str) -> list[HtmlFinding] | None:
                 str(_RUNNER_SCRIPT),
                 "--headless=new",
                 "--disable-gpu",
+                # Keeps Electron off X11, whose cursor code segfaults on a
+                # long HOME; Chromium outside Linux ignores the switch.
                 "--ozone-platform=headless",
             ],
             env=env,
@@ -144,7 +144,13 @@ def _lint_target(target: str) -> list[HtmlFinding] | None:
     if result is None:
         _warn_no_result("no_result", started, returncode=proc.returncode)
         return None
-    return _findings_from_result(result)
+    try:
+        return _findings_from_result(result)
+    except Exception as exc:
+        # A result block with the wrong shape (say a string where an entry
+        # should be an object): log it instead of returning None silently.
+        _warn_no_result("malformed_result", started, error_class=type(exc).__name__)
+        return None
 
 
 def _warn_no_result(
