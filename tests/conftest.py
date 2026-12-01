@@ -678,6 +678,10 @@ def seen_with(monkeypatch) -> Callable[..., None]:
     is a callable gets the real value and returns the new one. Only
     ``st_uid`` and ``st_dev`` can change, the fields an owner or a mount
     shows in.
+
+    The values stay with the inode after its last name goes. Linux
+    filesystems such as ext4 give a freed inode to the next new file, so a
+    test moves such an entry out of the folder instead of removing it.
     """
     import stat
 

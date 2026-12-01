@@ -1755,7 +1755,8 @@ def test_a_reopened_home_whose_entry_check_refuses_keeps_no_marker_for_the_next_
 
     assert _mode(home / ".anton") == 0o700
     assert not marker.exists()
-    env.unlink()
+    # Moved out, not removed, so no file the start makes takes its inode (seen_with).
+    os.replace(env, home.parent / "theirs.env")
     result = _boot_cli(["--no-update", "version"])
     assert result.exit_code == 0, result.output
     shown = os.path.join(".anton", "scratchpad-venvs", "pad", "sitecustomize.py")
@@ -3400,7 +3401,10 @@ def test_a_readable_marker_root_left_stays_roots_until_a_walk_finishes(home, see
     assert os.lstat(marker).st_ino == roots_inode
 
     # Once the walk finishes, its marker takes the other name, and it counts.
-    theirs.unlink()
+    # The planted file moves out rather than going: ext4 hands a freed inode
+    # to the next new file, the marker here, which seen_with would then show
+    # as the other account's.
+    os.replace(theirs, home.parent / "theirs-moved.py")
     _walk_home_once(home)
     _walk_home_once(home)
     assert os.lstat(marker).st_ino == roots_inode
