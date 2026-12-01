@@ -224,14 +224,19 @@ def _scrubbed_log_tail(log_path: Path) -> str:
 
 # One lock per artifact folder and event loop. On the desktop the agent's turn
 # and the preview's auto-launch share one loop, and without the lock both could
-# stop nothing (no record yet) and start a backend each. asyncio.Lock binds to
-# the loop that first waits on it, hence one table per loop.
+# stop nothing (no record yet) and start a backend each, or run two installs
+# into the same venv. asyncio.Lock binds to the loop that first waits on it,
+# hence one table per loop.
 _FOLDER_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]]" = (
     weakref.WeakKeyDictionary()
 )
 
 
 def _folder_lock(folder: Path) -> asyncio.Lock:
+    # A lock that was waited on keeps a reference to its loop, so the weak key
+    # alone never drops a closed loop's table.
+    for loop in [loop for loop in _FOLDER_LOCKS if loop.is_closed()]:
+        _FOLDER_LOCKS.pop(loop, None)
     locks = _FOLDER_LOCKS.setdefault(asyncio.get_running_loop(), {})
     return locks.setdefault(str(folder.resolve()), asyncio.Lock())
 
@@ -369,31 +374,10 @@ async def launch_artifact_backend(
             "has run yet to provision the venv."
         )
 
-    req_path = folder / "requirements.txt"
-    if req_path.is_file():
-        packages = parse_requirements(req_path.read_text(encoding="utf-8"))
-        if packages:
-            from datetime import datetime, timezone
-
-            pad = await scratchpad_pool.get_or_create(slug)
-            install_result = await pad.install_packages(packages)
-            banner = (
-                f"\n=== requirements.txt install "
-                f"({datetime.now(timezone.utc).isoformat(timespec='seconds')}) ===\n"
-            )
-            with open(folder / BACKEND_LOG_FILENAME, "ab", buffering=0) as install_log:
-                install_log.write(banner.encode("utf-8"))
-                install_log.write(install_result.encode("utf-8"))
-                install_log.write(b"\n")
-            if install_result.startswith(
-                ("Install failed", "Install timed out", "Install refused")
-            ):
-                return (
-                    "Error: dependency install failed for `requirements.txt`.\n"
-                    + install_result
-                )
-
     async with _folder_lock(folder):
+        install_error = await _install_requirements(slug, folder, scratchpad_pool)
+        if install_error is not None:
+            return install_error
         return await _relaunch_locked(
             slug=slug,
             folder=folder,
@@ -406,6 +390,33 @@ async def launch_artifact_backend(
             health_timeout=health_timeout,
             tracked_backends=tracked_backends,
         )
+
+
+async def _install_requirements(
+    slug: str, folder: Path, scratchpad_pool: ScratchpadPoolLike
+) -> str | None:
+    """Install the folder's requirements.txt into the venv; the error to return, if any."""
+    req_path = folder / "requirements.txt"
+    if not req_path.is_file():
+        return None
+    packages = parse_requirements(req_path.read_text(encoding="utf-8"))
+    if not packages:
+        return None
+    from datetime import datetime, timezone
+
+    pad = await scratchpad_pool.get_or_create(slug)
+    install_result = await pad.install_packages(packages)
+    banner = (
+        f"\n=== requirements.txt install "
+        f"({datetime.now(timezone.utc).isoformat(timespec='seconds')}) ===\n"
+    )
+    with open(folder / BACKEND_LOG_FILENAME, "ab", buffering=0) as install_log:
+        install_log.write(banner.encode("utf-8"))
+        install_log.write(install_result.encode("utf-8"))
+        install_log.write(b"\n")
+    if install_result.startswith(("Install failed", "Install timed out", "Install refused")):
+        return "Error: dependency install failed for `requirements.txt`.\n" + install_result
+    return None
 
 
 async def _relaunch_locked(
@@ -489,6 +500,8 @@ async def _relaunch_locked(
     last_err: str | None = None
     while loop.time() < deadline:
         if proc.returncode is not None:
+            # Children it started are no longer its children, so nothing here
+            # can find or stop them.
             backend_record.remove_record(folder)
             tail = ""
             try:

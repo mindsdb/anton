@@ -17,6 +17,7 @@ import contextlib
 import json
 import logging
 import os
+import sys
 import time
 from pathlib import Path
 from typing import NamedTuple
@@ -29,9 +30,8 @@ from anton.utils.nofollow import read_bytes_nofollow, replace_text_nofollow
 _log = logging.getLogger(__name__)
 
 _RECORD_LIMIT = 4096
-# psutil derives the start time from the boot time on Linux, which moves when
-# the wall clock is stepped. A reused pid would also need this folder as its
-# cwd, or the recorded script and port in its cmdline, to be mistaken for ours.
+# A reused pid would also need this folder as its cwd, or the recorded script
+# and port in its cmdline, to be mistaken for ours.
 _CREATE_TIME_TOLERANCE = 1.0
 
 
@@ -47,7 +47,7 @@ def record_path(folder: Path) -> Path:
 def write_record(folder: Path, *, pid: int, port: int, script: Path) -> None:
     """Record ``pid`` as the folder's backend. Raises OSError or psutil.Error."""
     try:
-        create_time = psutil.Process(pid).create_time()
+        create_time = _start_time(psutil.Process(pid))
     except psutil.NoSuchProcess:
         # The backend died at once; the health check reports why.
         _log.debug("backend pid %s exited before it was recorded", pid)
@@ -82,7 +82,7 @@ def find_recorded_process(folder: Path) -> RecordedBackend | None:
         process = psutil.Process(pid)
         if process.status() == psutil.STATUS_ZOMBIE:
             return None
-        if abs(process.create_time() - create_time) >= _CREATE_TIME_TOLERANCE:
+        if abs(_start_time(process) - create_time) >= _CREATE_TIME_TOLERANCE:
             _log.info("backend record of %s names pid %s, now another process", slug, pid)
             return None
         if not _runs_from(process, folder, script=script, port=port):
@@ -93,7 +93,30 @@ def find_recorded_process(folder: Path) -> RecordedBackend | None:
     except psutil.AccessDenied:
         _log.warning("cannot inspect pid %s recorded for backend %s: access denied", pid, slug)
         return None
+    except (psutil.Error, OSError) as exc:
+        _log.warning("cannot inspect pid %s recorded for backend %s: %s", pid, slug, exc)
+        return None
     return RecordedBackend(process, port)
+
+
+def _start_time(process: psutil.Process) -> float:
+    """When ``process`` started, stable for the life of the process.
+
+    psutil's create_time() on Linux adds the boot time it re-reads from
+    /proc/stat each call, a whole-second value that moves when the wall clock
+    is stepped, so a recorded value could stop matching its own process. On
+    Linux this is the start in seconds since boot instead.
+    """
+    if sys.platform.startswith("linux"):
+        try:
+            with open(f"/proc/{process.pid}/stat", "rb") as stat:
+                fields = stat.read().rpartition(b")")[2].split()
+        except (FileNotFoundError, ProcessLookupError):
+            raise psutil.NoSuchProcess(process.pid) from None
+        # Field 22 of proc_pid_stat(5); the split starts at field 3.
+        with contextlib.suppress(ValueError, IndexError):
+            return int(fields[19]) / os.sysconf("SC_CLK_TCK")
+    return process.create_time()
 
 
 def _parse(raw: bytes) -> tuple[int, float, int, str] | None:

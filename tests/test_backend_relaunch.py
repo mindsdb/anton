@@ -62,8 +62,9 @@ def artifact(tmp_path):
 
 @pytest.fixture
 async def leftovers():
-    """Backends (asyncio processes) and plain pids to stop after the test,
-    whatever it asserted. Async so asyncio reaps the backends it launched."""
+    """Backends (asyncio processes) and other processes (psutil.Process, see
+    _track_pid) to stop after the test, whatever it asserted. Async so asyncio
+    reaps the backends it launched."""
     items: list = []
     yield items
     for item in items:
@@ -71,13 +72,22 @@ async def leftovers():
         if is_backend and item.returncode is not None:
             continue  # already reaped; its pid may belong to something else now
         try:
-            target = psutil.Process(item.pid if is_backend else item)
+            target = psutil.Process(item.pid) if is_backend else item
         except psutil.NoSuchProcess:
             target = None
         if target is not None:
             await asyncio.to_thread(stop_process_tree, target, timeout=1)
         if is_backend:
             await item.wait()
+
+
+def _track_pid(leftovers: list, pid: int) -> None:
+    """Pin ``pid`` to its process now, so teardown never signals a later
+    process that reused the pid."""
+    try:
+        leftovers.append(psutil.Process(pid))
+    except psutil.NoSuchProcess:
+        pass
 
 
 async def _launch(folder: Path, version: str, leftovers: list, *, tracked=None, **kwargs):
@@ -201,10 +211,10 @@ async def test_the_previous_backends_children_are_stopped(artifact, leftovers):
     (artifact / "spawn_child").touch()
     first = await _launch(artifact, "v1", leftovers)
     child_pid = int((artifact / "child-v1.pid").read_text())
-    leftovers.append(child_pid)
+    _track_pid(leftovers, child_pid)
 
     second = await _launch(artifact, "v2", leftovers)
-    leftovers.append(int((artifact / "child-v2.pid").read_text()))
+    _track_pid(leftovers, int((artifact / "child-v2.pid").read_text()))
 
     assert _gone_soon(first["pid"])
     assert _gone_soon(child_pid)
@@ -230,7 +240,7 @@ async def test_a_launch_that_never_gets_ready_leaves_nothing_running(artifact, l
     assert isinstance(result, str) and "did not become ready" in result
     assert _gone_soon(first["pid"])
     child_pid = int((artifact / "child-v2.pid").read_text())
-    leftovers.append(child_pid)
+    _track_pid(leftovers, child_pid)
     assert _gone_soon(child_pid)
     assert not record_path(artifact).exists()
 
@@ -281,6 +291,67 @@ def test_folder_locks_are_per_event_loop(artifact):
             loop.run_until_complete(contend())
         finally:
             loop.close()
+
+
+def test_closed_loops_do_not_keep_their_folder_locks(artifact):
+    """A lock that was waited on references its loop, which would keep the
+    loop's table alive under the weak key forever."""
+    async def contend():
+        async def hold():
+            async with backend_launcher._folder_lock(artifact):
+                await asyncio.sleep(0.01)
+
+        await asyncio.gather(hold(), hold())
+
+    for _ in range(3):
+        loop = asyncio.new_event_loop()
+        try:
+            loop.run_until_complete(contend())
+        finally:
+            loop.close()
+
+    last = asyncio.new_event_loop()
+    try:
+        last.run_until_complete(contend())
+    finally:
+        last.close()
+    # Taking a lock in `last` dropped every loop closed before it.
+    assert [loop for loop in backend_launcher._FOLDER_LOCKS if loop.is_closed()] == [last]
+
+
+class _PoolCountingInstalls(_PoolWithHostPython):
+    """Installs take a while and record how many ran at once."""
+
+    def __init__(self, stats: dict):
+        self.stats = stats
+
+    async def get_or_create(self, slug):
+        return self
+
+    async def install_packages(self, packages):
+        self.stats["active"] += 1
+        self.stats["peak"] = max(self.stats["peak"], self.stats["active"])
+        await asyncio.sleep(0.2)
+        self.stats["active"] -= 1
+        return "Installed " + " ".join(packages)
+
+
+async def test_requirements_installs_of_one_folder_do_not_overlap(artifact, leftovers):
+    """The agent's and the preview's pools install into the same venv."""
+    (artifact / "version.txt").write_text("v")
+    (artifact / "requirements.txt").write_text("requests\n")
+    stats = {"active": 0, "peak": 0}
+
+    results = await asyncio.gather(*(
+        launch_artifact_backend(
+            slug=artifact.name, artifact_folder=artifact,
+            scratchpad_pool=_PoolCountingInstalls(stats), tracked_backends={},
+        )
+        for _ in range(2)
+    ))
+    leftovers.extend(r["proc"] for r in results)
+
+    assert stats["peak"] == 1
 
 
 async def test_an_unexpected_lookup_error_does_not_fail_the_launch(artifact, leftovers, monkeypatch):

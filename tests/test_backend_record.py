@@ -13,6 +13,7 @@ import pytest
 
 from anton.core.artifacts import backend_record
 from anton.core.artifacts.backend_record import (
+    _start_time,
     find_recorded_process,
     record_path,
     remove_record,
@@ -63,10 +64,25 @@ def test_write_record_stores_the_process_identity(folder, spawn):
     data = json.loads(record_path(folder).read_text())
     assert data == {
         "pid": proc.pid,
-        "create_time": psutil.Process(proc.pid).create_time(),
+        "create_time": _start_time(psutil.Process(proc.pid)),
         "port": 4321,
         "script": str(script),
     }
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="psutil derives create_time from /proc/stat btime on Linux only")
+def test_a_wall_clock_step_does_not_hide_the_recorded_backend(folder, spawn, monkeypatch):
+    """psutil re-reads the boot time on every create_time() call; a clock
+    step moves it, and the record must still match its own process."""
+    script = (folder / "backend.py").resolve()
+    proc = spawn(script, cwd=folder)
+    write_record(folder, pid=proc.pid, port=4321, script=script)
+    real_boot_time = psutil._pslinux.boot_time
+    monkeypatch.setattr(psutil._pslinux, "boot_time", lambda: real_boot_time() + 5)
+
+    found = find_recorded_process(folder)
+
+    assert found is not None and found.process.pid == proc.pid
 
 
 def test_write_record_for_an_exited_process_writes_nothing(folder, caplog):
@@ -134,7 +150,7 @@ def test_a_reused_pid_is_not_matched(folder, spawn, caplog):
     caplog.set_level(logging.INFO, logger=backend_record.__name__)
     script = (folder / "backend.py").resolve()
     proc = spawn(script, cwd=folder)
-    _record(folder, pid=proc.pid, create_time=psutil.Process(proc.pid).create_time() - 10,
+    _record(folder, pid=proc.pid, create_time=_start_time(psutil.Process(proc.pid)) - 10,
             port=4321, script=str(script))
     assert find_recorded_process(folder) is None
     assert any(r.levelno == logging.INFO and str(proc.pid) in r.getMessage() for r in caplog.records)
@@ -152,6 +168,19 @@ def test_a_symlink_loop_in_the_recorded_script_matches_nothing(folder, spawn, tm
         return original(self, *args, **kwargs)
 
     monkeypatch.setattr(Path, "resolve", resolve)
+    assert find_recorded_process(folder) is None
+
+
+@pytest.mark.parametrize("error", [psutil.Error("partial read"), OSError("partial read")])
+def test_an_unreadable_cmdline_matches_nothing(folder, spawn, tmp_path, monkeypatch, error):
+    script = (folder / "backend.py").resolve()
+    proc = spawn(script, cwd=tmp_path, port=4321)
+    write_record(folder, pid=proc.pid, port=4321, script=script)
+
+    def cmdline(self):
+        raise error
+
+    monkeypatch.setattr(psutil.Process, "cmdline", cmdline)
     assert find_recorded_process(folder) is None
 
 
@@ -189,7 +218,7 @@ def test_a_symlinked_record_is_not_read(folder, spawn, tmp_path):
     proc = spawn(script, cwd=folder)
     elsewhere = tmp_path / "elsewhere.json"
     elsewhere.write_text(json.dumps({
-        "pid": proc.pid, "create_time": psutil.Process(proc.pid).create_time(),
+        "pid": proc.pid, "create_time": _start_time(psutil.Process(proc.pid)),
         "port": 4321, "script": str(script),
     }))
     record_path(folder).symlink_to(elsewhere)
