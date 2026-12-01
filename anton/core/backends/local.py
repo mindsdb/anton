@@ -28,7 +28,8 @@ from anton.core.backends.sandbox import (
     SandboxedSpawn,
     agent_env,
     index_insecure_hosts,
-    pip_proxy_setting,
+    _pip_config_settings,
+    installer_proxy_url,
     server_index_urls,
     index_transport,
     routed_index_options,
@@ -2364,22 +2365,12 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                 cert_indexes = {url for url in host_indexes if url.lower().startswith("https://")}
 
         def route(url: str, *, username: str | None, password: str | None) -> str:
-            nonlocal proxy, installer_http_proxy
+            nonlocal proxy
             if proxy is None:
                 # The proxy sends the server's credentials upstream, so it
                 # reaches the index as the server would: a proxy or client
                 # certificate the project .env names never joins that leg.
                 ca, client_cert, http_proxy = index_transport(os.environ, installer=installer)
-                if installer == "pip" and http_proxy:
-                    # Other hosts in this install still use the configured proxy.
-                    # Only the relay receives its upstream credentials.
-                    # A login in the PIP_PROXY variable stays out of the install,
-                    # as it does for agent code. One in a pip config file is
-                    # kept: that file is readable by agent code anyway.
-                    configured = pip_proxy_setting(os.environ)
-                    installer_http_proxy = (
-                        agent_env({"PIP_PROXY": configured}).get("PIP_PROXY") if os.environ.get("PIP_PROXY") else configured
-                    )
                 transport = Transport(
                     ca=ca,
                     client_cert=client_cert,
@@ -2390,9 +2381,15 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
             return proxy.route(url, username=username, password=password, host_index=url in host_indexes)
 
         def build_routes() -> tuple[list[str], set[str], str | None]:
+            nonlocal installer_http_proxy
+            pip_settings = {}
+            if installer == "pip":
+                site = Path(self._venv_dir) / ("pip.ini" if os.name == "nt" else "pip.conf")
+                pip_settings = _pip_config_settings(os.environ, installer=True, site_file=site, site_root=self._host_write_root())
+                installer_http_proxy = routing_env.get("PIP_PROXY") or pip_settings.get("PIP_PROXY")
             options, replaced = routed_index_options(
                 routing_env, installer="uv" if uv else "pip", route=route, server_env=os.environ,
-                always_route=cert_indexes,
+                always_route=cert_indexes, pip_settings=pip_settings,
             )
             if installer == "pip":
                 # pip appends CLI list options to its config-file list. An
@@ -2460,12 +2457,10 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                     # becomes the plain proxy variables, which honour it; the
                     # index proxy uses it for its own leg (index_transport).
                     if not uv:
-                        env_proxy = install_env.pop("PIP_PROXY", None)
-                        if routing_env.get("PIP_PROXY") == os.environ.get("PIP_PROXY"):
-                            env_proxy = None  # the server's own: used below with its login
-                        pip_proxy = env_proxy or installer_http_proxy
+                        install_env.pop("PIP_PROXY", None)
+                        pip_proxy = installer_proxy_url(installer_http_proxy) if installer_http_proxy else None
                         if pip_proxy:
-                            for name in ("HTTP_PROXY", "HTTPS_PROXY"):
+                            for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
                                 install_env[name] = pip_proxy
                     # uv reads NO_PROXY before no_proxy and pip the other way
                     # round, so both carry every host of either, once.
