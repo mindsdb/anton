@@ -106,6 +106,33 @@ def _prepare(preload: Callable[[], None]) -> bool:
     return True
 
 
+def _descendants(pid: int) -> list[int]:
+    """Every live process below ``pid``, whatever session or group it moved to (Linux /proc)."""
+    parents: dict[int, list[int]] = {}
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return []
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/stat") as stat:
+                # The command name may hold spaces and parentheses; the fields
+                # that matter follow its last closing parenthesis: state, ppid.
+                fields = stat.read().rpartition(")")[2].split()
+            parents.setdefault(int(fields[1]), []).append(int(name))
+        except (OSError, ValueError, IndexError):
+            continue
+    found: list[int] = []
+    pending = [pid]
+    while pending:
+        for child in parents.get(pending.pop(), []):
+            found.append(child)
+            pending.append(child)
+    return found
+
+
 def _exit_code(status: object) -> int:
     if status is None:
         return 0
@@ -281,6 +308,12 @@ class _Resident:
             pass
         if pid in self._turns:
             logger.info("launcher of turn %d closed connection; signalling turn process", pid)
+            # The turn's scratchpad runs in its own session and the turn's default
+            # SIGTERM skips its cleanup, so stop the descendants here or a running
+            # cell would outlive the launcher.
+            for child in _descendants(pid):
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.kill(child, signal.SIGKILL)
             try:
                 os.kill(pid, signal.SIGTERM)
             except ProcessLookupError:

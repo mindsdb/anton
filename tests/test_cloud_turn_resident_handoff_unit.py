@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import errno
+import os
 import selectors
 import signal
 import socket
@@ -159,3 +160,60 @@ def test_launcher_connect_to_resident_rejects_expired_deadline_before_recv(monke
     assert "not ready" in reason
     assert fake_sock.closed is True
     assert fake_sock.recv_called is False
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+def test_descendants_finds_children_in_other_sessions_and_kills_them_on_eof(monkeypatch) -> None:
+    import subprocess
+
+    from anton.cloud_turn import resident as mod
+    from anton.cloud_turn.resident import _descendants, _Resident
+
+    shell = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import subprocess, sys, time\n"
+                "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],"
+                " start_new_session=True)\n"
+                "time.sleep(60)"
+            ),
+        ],
+    )
+    try:
+        deadline = time.monotonic() + 10
+        found: list[int] = []
+        while not found and time.monotonic() < deadline:
+            found = _descendants(shell.pid)
+            time.sleep(0.05)
+        assert len(found) == 1
+        grandchild = found[0]
+
+        class _Sel:
+            def unregister(self, fileobj: object) -> None:
+                pass
+
+        class _Closed:
+            def recv(self, n: int) -> bytes:
+                return b""
+
+        real_kill = os.kill
+        sent: list[tuple[int, int]] = []
+
+        def spy(pid: int, sig: int) -> None:
+            sent.append((pid, sig))
+            real_kill(pid, sig)
+
+        monkeypatch.setattr(mod.os, "kill", spy)
+        conn = _Closed()
+        res = _Resident.__new__(_Resident)
+        res._selector = _Sel()  # type: ignore[assignment]
+        res._turns = {shell.pid: conn}  # type: ignore[dict-item]
+        res._check_turn_launcher(conn, shell.pid)  # type: ignore[arg-type]
+        assert (grandchild, signal.SIGKILL) in sent
+        assert (shell.pid, signal.SIGTERM) in sent
+        shell.wait(timeout=10)
+    finally:
+        shell.kill()
+        shell.wait()
