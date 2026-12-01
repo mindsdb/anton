@@ -1180,3 +1180,28 @@ def test_the_keyring_command_gets_non_secret_cloud_settings(tmp_path, monkeypatc
         monkeypatch.setenv(name, value)
     monkeypatch.setitem(sys.modules, "keyring", None)
     assert _stored_password("https://t@pkg.example/simple/", "t") == "/ca|arn|/wi|t|c|/py|none|none|none"
+
+
+def test_the_keyring_command_gets_only_named_settings_whatever_a_secret_is_called(tmp_path, monkeypatch):
+    import stat
+    import sys
+
+    from anton.core.backends.index_proxy import _stored_password
+
+    if sys.platform == "win32":
+        pytest.skip("shell script stand-in")
+    script = tmp_path / "keyring"
+    script.write_text(
+        '#!/bin/sh\necho "${AZURE_OPENAI_API_KEY:-none}|${AZURE_STORAGE_KEY:-none}|${AZURE_STORAGE_CONNECTION_STRING:-none}'
+        '|${AWS_SOMETHING_NEW_KEY:-none}|${CLOUDSDK_SOME_CREDENTIAL:-none}|${AZURE_TENANT_ID:-none}"\n'
+    )
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for name, value in {
+        "AZURE_OPENAI_API_KEY": "k1", "AZURE_STORAGE_KEY": "k2", "AZURE_STORAGE_CONNECTION_STRING": "AccountKey=k3",
+        "AWS_SOMETHING_NEW_KEY": "k4", "CLOUDSDK_SOME_CREDENTIAL": "k5", "AZURE_TENANT_ID": "tenant",
+    }.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setitem(sys.modules, "keyring", None)
+    assert _stored_password("https://t@pkg.example/simple/", "t") == "none|none|none|none|none|tenant"
