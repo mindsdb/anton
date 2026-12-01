@@ -173,7 +173,8 @@ class AntonSettings(CoreSettings):
 
     # True sends the lean system prompt and short tool descriptions: general
     # guidance cut to a short header, the artifact sections and every tool kept.
-    lean_prompt: bool = False
+    # ANTON_LEAN_PROMPT=false restores the full prompt.
+    lean_prompt: bool = True
 
     disable_autoupdates: bool = False
 

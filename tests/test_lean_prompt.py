@@ -22,16 +22,16 @@ def _build(**over) -> str:
     return ChatSystemPromptBuilder().build(**{**kwargs, **over})
 
 
-def test_the_setting_is_off_unless_the_env_turns_it_on(monkeypatch):
+def test_the_setting_is_on_unless_the_env_turns_it_off(monkeypatch):
     monkeypatch.delenv("ANTON_LEAN_PROMPT", raising=False)
-    assert AntonSettings(_env_file=None).lean_prompt is False
-    monkeypatch.setenv("ANTON_LEAN_PROMPT", "true")
     assert AntonSettings(_env_file=None).lean_prompt is True
+    monkeypatch.setenv("ANTON_LEAN_PROMPT", "false")
+    assert AntonSettings(_env_file=None).lean_prompt is False
 
 
 @pytest.mark.asyncio
 async def test_a_lean_session_keeps_every_tool_and_schema_with_shorter_texts(make_session):
-    full = make_session(settings=_settings())
+    full = make_session(settings=_settings(lean_prompt=False))
     lean = make_session(settings=_settings(lean_prompt=True))
     full_tools = {t["name"]: t for t in full._build_tools()}
     lean_tools = {t["name"]: t for t in lean._build_tools()}
