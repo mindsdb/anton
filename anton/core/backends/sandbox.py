@@ -25,7 +25,7 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from typing import Protocol
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -798,6 +798,7 @@ def routed_index_options(
     route: Callable[..., str],
     cwd: Path | None = None,
     server_env: Mapping[str, str] | None = None,
+    always_route: Collection[str] = (),
 ) -> tuple[list[str], set[str]]:
     """The installer's credentialed index settings, as options naming ``route``'s URLs.
 
@@ -819,6 +820,10 @@ def routed_index_options(
     server set or its own uv config file names; a URL the ``.env`` supplied
     gets only credentials the ``.env`` supplied too, so agent code cannot
     send a server-held password to a host it picks.
+
+    ``always_route`` are index URLs routed even with no credentials: the
+    host's own indexes when it holds a TLS client certificate, which only the
+    relay presents.
     """
     options: list[str] = []
     moved: set[str] = set()
@@ -851,7 +856,7 @@ def routed_index_options(
                 except ValueError:
                     pass
                 continue
-            if username is None and password is None and not _has_credentials(url):
+            if username is None and password is None and not _has_credentials(url) and url not in always_route:
                 routed.append(word)
                 continue
             try:

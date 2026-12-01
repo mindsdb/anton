@@ -2331,9 +2331,15 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         # server holds, not left to lose its credentials at the filter.
         routing_env: Mapping[str, str] = os.environ
         host_indexes: set[str] = set()
+        # uv reads its client certificate from SSL_CLIENT_CERT, which agent
+        # code never gets, so only the relay can present it: the host's own
+        # indexes are routed even when they carry no other credential.
+        cert_indexes: set[str] = set()
         if policy is None and not self._inherit_server_env:
             routing_env, _ = self._unsandboxed_parent_env()
             host_indexes = server_index_urls(os.environ, "uv" if uv else "pip")
+            if uv and index_transport(os.environ, installer="uv")[1]:
+                cert_indexes = host_indexes
 
         def route(url: str, *, username: str | None, password: str | None) -> str:
             nonlocal proxy, installer_http_proxy
@@ -2364,9 +2370,13 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
 
         def build_routes() -> tuple[list[str], set[str], str | None]:
             options, replaced = routed_index_options(
-                routing_env, installer="uv" if uv else "pip", route=route, server_env=os.environ
+                routing_env, installer="uv" if uv else "pip", route=route, server_env=os.environ,
+                always_route=cert_indexes,
             )
-            override = proxies.enter_context(routed_uv_config(routing_env, os.environ, route)) if uv else None
+            override = (
+                proxies.enter_context(routed_uv_config(routing_env, os.environ, route, always_route=cert_indexes))
+                if uv else None
+            )
             return options, replaced, override
 
         if policy is None and not self._inherit_server_env:

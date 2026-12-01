@@ -75,6 +75,7 @@ class _Upstream:
     query: str  # a token the index takes in its query string, or ""
 
     host_index: bool = False  # This endpoint may use host-held installer credentials.
+    path: str = ""  # the routed index's own path; requests stay at or below it
 
     @property
     def origin(self) -> str:
@@ -198,7 +199,7 @@ class IndexProxy:
             authorization = f"Basic {token}"
         assert self._port is not None, "use IndexProxy in a with block"
         key = _cache_id(url, authorization or "", repr(self._transport), str(host_index))
-        self._upstreams[key] = _Upstream(parts.scheme, host, authorization, parts.query, host_index)
+        self._upstreams[key] = _Upstream(parts.scheme, host, authorization, parts.query, host_index, parts.path.rstrip("/"))
         return f"http://installer:{self._secret}@127.0.0.1:{self._port}/{key}{parts.path}"
 
     def _link(
@@ -249,8 +250,17 @@ class IndexProxy:
         if upstream is None:
             return None
         resource, _, query = rest.partition("?")
+        resource = "/" + resource.lstrip("/")
+        # The credentials are for the index, not for everything its host
+        # serves: a path outside it, or one a server could normalise to
+        # outside it, is not forwarded. Files the index links to elsewhere on
+        # the host arrive as registered links above.
+        segments = unquote(resource).replace("\\", "/").split("/")
+        inside = resource == upstream.path or resource.startswith(upstream.path + "/")
+        if not inside or ".." in segments or "." in segments:
+            return None
         query = "&".join(part for part in (query, upstream.query) if part)
-        return upstream, urlunsplit((upstream.scheme, upstream.netloc, "/" + resource.lstrip("/"), query, ""))
+        return upstream, urlunsplit((upstream.scheme, upstream.netloc, resource, query, ""))
 
 
 class _IndexHTML(HTMLParser):
