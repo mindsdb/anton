@@ -374,7 +374,9 @@ async def approve_held_write(
         else:
             uncertain_ids.discard(pending_id)
         return outcome
-    return await _await_send(relay, held, poll_interval_s=poll_interval_s, poll_limit_s=poll_limit_s)
+    return await _await_send(
+        relay, held, poll_interval_s=poll_interval_s, poll_limit_s=poll_limit_s, uncertain_ids=uncertain_ids,
+    )
 
 
 def _answer_window(session: ChatSession, poll_limit_s: float) -> float:
@@ -462,6 +464,7 @@ def _uncancelled(held: HeldRequest, cause: RefusalCause) -> ToolOutcome:
 
 async def _await_send(
     relay: WriteRelay, held: HeldRequest, *, poll_interval_s: float, poll_limit_s: float,
+    uncertain_ids: set[str] | None = None,
 ) -> ToolOutcome:
     """After Approve: read the held request until the relay is done with it,
     or the limit passes. A request still pending then is cancelled, since no
@@ -483,7 +486,8 @@ async def _await_send(
             # cancel a still-pending request so a late signed approval does
             # not send the write after Stop.
             if last.state == "pending":
-                await _finish_cancel(relay, held.pending_id)
+                if await _finish_cancel(relay, held.pending_id) == _UNCONFIRMED and uncertain_ids is not None:
+                    uncertain_ids.add(held.pending_id)
             raise
         if current is None:
             return _unconfirmed(held, approved)
@@ -494,11 +498,14 @@ async def _await_send(
             break
     if last.state == "sending":
         return _approved_outcome(last, approved)
-    return await _cancel_unapproved(relay, held, approved=approved, poll_limit_s=poll_limit_s)
+    return await _cancel_unapproved(
+        relay, held, approved=approved, poll_limit_s=poll_limit_s, uncertain_ids=uncertain_ids,
+    )
 
 
 async def _cancel_unapproved(
     relay: WriteRelay, held: HeldRequest, *, approved: str, poll_limit_s: float,
+    uncertain_ids: set[str] | None = None,
 ) -> ToolOutcome:
     """Cancel a request no approval reached within the limit, and report it.
     An approval that lands just before the cancel wins: the relay answers
@@ -507,6 +514,8 @@ async def _cancel_unapproved(
         state = await relay.cancel(held.pending_id)
     except RelayUnavailable:
         _log(held.pending_id, "approved, not sent in time, the cancel failed")
+        if uncertain_ids is not None:
+            uncertain_ids.add(held.pending_id)
         return _outcome(
             f"{approved} But the write relay didn't report it sent within {poll_limit_s:g} seconds, and "
             "anton couldn't cancel it. The write records show whether it was sent; the relay drops a held "
