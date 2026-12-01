@@ -407,7 +407,8 @@ async def test_under_the_seatbelt_sandbox_a_linked_artifact_folder_is_not_writte
         slug="app", artifact_folder=folder, scratchpad_pool=pool, tracked_backends={},
     )
 
-    assert isinstance(result, str) and result.startswith("Error: could not open the backend log")
+    assert isinstance(result, str) and result.startswith("Error: could not read `requirements.txt`")
+    assert "refused to follow a symlink" in result
     assert not (real / "backend.log").exists()
 
 

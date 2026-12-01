@@ -165,7 +165,10 @@ def test_the_agent_pads_record_never_writes_through_a_link(project, victim, kind
     manager.record_agent_pad("main")
     assert _unchanged(victim)
     assert json.loads((record / "_agent_pads.json").read_text()) == ["main"]
-    assert not (record / "_agent_pads.json.tmp").exists()
+    # Each writer owns a unique temporary file. A pre-existing sibling is untouched.
+    if name.endswith(".tmp"):
+        assert (record / name).samefile(victim / "private.txt")
+    assert not list(record.glob(".anton-*.tmp"))
 
 
 def test_a_refused_link_is_named_with_its_full_path(project, victim):
