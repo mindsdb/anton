@@ -176,3 +176,36 @@ def test_reconsolidator_tolerates_a_malformed_learnings_index(tmp_path):
 
     assert needs_reconsolidation(tmp_path) is False
     assert "Prefer Postgres" in (tmp_path / "memory" / "lessons.md").read_text(encoding="utf-8")
+
+
+def test_reconsolidator_gives_up_after_bounded_attempts(tmp_path, monkeypatch):
+    ctx = tmp_path / "context"
+    ctx.mkdir()
+    flaky = ctx / "prefs.md"
+    flaky.write_text("- Prefer Postgres over CSV exports\n", encoding="utf-8")
+    orig_read_text = Path.read_text
+
+    def failing_read_text(self, *a, **kw):
+        if self == flaky:
+            raise OSError("always failing")
+        return orig_read_text(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "read_text", failing_read_text)
+    for _ in range(3):
+        assert needs_reconsolidation(tmp_path) is True
+        reconsolidate(tmp_path)
+    # Marker is committed on the next run instead of retrying forever.
+    assert needs_reconsolidation(tmp_path) is True
+    reconsolidate(tmp_path)
+    assert needs_reconsolidation(tmp_path) is False
+
+
+def test_reconsolidator_skips_permanently_unreadable_file(tmp_path):
+    ctx = tmp_path / "context"
+    ctx.mkdir()
+    (ctx / "gone.md").symlink_to(tmp_path / "missing-target")
+    (ctx / "prefs.md").write_text("- Prefer Postgres over CSV exports\n", encoding="utf-8")
+
+    reconsolidate(tmp_path)
+
+    assert needs_reconsolidation(tmp_path) is False

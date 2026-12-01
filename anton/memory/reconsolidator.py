@@ -17,14 +17,15 @@ Hippocampus format. Like biological reconsolidation, this process:
 from __future__ import annotations
 
 import json
-import os
-import tempfile
 from pathlib import Path
 
-from anton.core.memory.hippocampus import Hippocampus
+from anton.core.memory.hippocampus import Hippocampus, write_text_atomic
 
 _IN_PROGRESS_MARKER = ".reconsolidating"
 _COMPLETE_MARKER = ".reconsolidated"
+# Attempts before an unfinished migration is committed anyway, so a legacy
+# file that can never be migrated does not re-run the migration forever.
+_MAX_ATTEMPTS = 3
 
 
 def needs_reconsolidation(project_dir: Path) -> bool:
@@ -64,22 +65,18 @@ def needs_reconsolidation(project_dir: Path) -> bool:
 
 
 def _write_marker_atomic(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f"{path.name}.", suffix=".tmp")
+    write_text_atomic(path, text, prefix=f"{path.name}.")
+
+
+def _read_attempts(marker: Path) -> int:
+    """Attempts recorded in the in-progress marker (0 when absent or unreadable)."""
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(text)
-            f.flush()
-        um = os.umask(0)
-        os.umask(um)
-        os.chmod(tmp_name, 0o666 & ~um)
-        os.replace(tmp_name, path)
-    except BaseException:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+        for line in marker.read_text(encoding="utf-8").splitlines():
+            if line.startswith("attempts="):
+                return max(0, int(line.split("=", 1)[1]))
+    except (OSError, ValueError):
+        pass
+    return 0
 
 
 def reconsolidate(project_dir: Path) -> list[str]:
@@ -109,7 +106,16 @@ def reconsolidate(project_dir: Path) -> list[str]:
 
     in_progress = memory_dir / _IN_PROGRESS_MARKER
     complete = memory_dir / _COMPLETE_MARKER
-    _write_marker_atomic(in_progress, "in_progress\n")
+    attempts = _read_attempts(in_progress)
+    if attempts >= _MAX_ATTEMPTS:
+        # Give up on what cannot be migrated rather than re-run it every launch.
+        _write_marker_atomic(complete, "complete\n")
+        try:
+            in_progress.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return actions
+    _write_marker_atomic(in_progress, f"in_progress\nattempts={attempts + 1}\n")
 
     hc = Hippocampus(memory_dir)
     read_failed = False
@@ -124,12 +130,12 @@ def reconsolidate(project_dir: Path) -> list[str]:
 
             try:
                 content = path.read_text(encoding="utf-8").strip()
+            except (FileNotFoundError, PermissionError, IsADirectoryError, UnicodeDecodeError):
+                continue  # will not heal by retrying
             except OSError:
                 # Possibly transient: leave the migration incomplete so the
-                # next startup retries this file instead of dropping it.
+                # next startup retries this file (bounded by _MAX_ATTEMPTS).
                 read_failed = True
-                continue
-            except UnicodeDecodeError:
                 continue
 
             if not content:
@@ -180,12 +186,12 @@ def reconsolidate(project_dir: Path) -> list[str]:
 
             try:
                 content = path.read_text(encoding="utf-8").strip()
+            except (FileNotFoundError, PermissionError, IsADirectoryError, UnicodeDecodeError):
+                continue  # will not heal by retrying
             except OSError:
                 # Possibly transient: leave the migration incomplete so the
-                # next startup retries this file instead of dropping it.
+                # next startup retries this file (bounded by _MAX_ATTEMPTS).
                 read_failed = True
-                continue
-            except UnicodeDecodeError:
                 continue
 
             if not content:

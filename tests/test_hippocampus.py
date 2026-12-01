@@ -787,3 +787,16 @@ def test_atomic_rewrite_keeps_the_umask_file_mode(tmp_path):
     finally:
         os.umask(um)
     assert stat.S_IMODE((tmp_path / "memory" / "profile.md").stat().st_mode) == 0o644
+
+
+def test_atomic_write_survives_a_filesystem_that_rejects_chmod(tmp_path, monkeypatch):
+    import os
+
+    def no_chmod(*a, **kw):
+        raise PermissionError("chmod not supported")
+
+    monkeypatch.setattr(os, "chmod", no_chmod)
+    hc = Hippocampus(tmp_path / "memory")
+    hc.rewrite_identity(["Name: Alice"])
+    hc.rewrite_identity(["Team: Data"])
+    assert "Team: Data" in (tmp_path / "memory" / "profile.md").read_text(encoding="utf-8")

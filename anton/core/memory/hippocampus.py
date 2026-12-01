@@ -184,6 +184,37 @@ def writer_lock_name(file_name: str) -> str:
     return file_name + ".lock"
 
 
+def write_text_atomic(path: Path, text: str, prefix: str) -> None:
+    """Write `text` to `path` via a unique temp file and an atomic rename.
+
+    The temp file is created with mode 0666 so the kernel applies the umask
+    (no process-wide umask change, which is not thread-safe). An existing
+    file's mode is carried over on a best-effort basis: a filesystem that
+    rejects chmod must not fail the write.
+    """
+    import os
+    import uuid
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name = str(path.parent / f"{prefix}{uuid.uuid4().hex}.tmp")
+    fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+        try:
+            os.chmod(tmp_name, os.stat(path).st_mode & 0o777)
+        except OSError:
+            pass
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 class Hippocampus:
     """Reads and writes memory traces at a single scope (global OR project).
 
@@ -789,32 +820,7 @@ class Hippocampus:
         """Replace the file atomically (unique temp file + rename) or append;
         the caller holds the writer lock."""
         if mode == "write":
-            import os
-            import tempfile
-
-            fd, tmp_name = tempfile.mkstemp(
-                dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
-            )
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    f.write(text)
-                    f.flush()
-                # mkstemp creates 0600; keep the file's existing mode, or the
-                # umask default for a new file, as a plain open() would.
-                try:
-                    mode = os.stat(path).st_mode & 0o777
-                except OSError:
-                    um = os.umask(0)
-                    os.umask(um)
-                    mode = 0o666 & ~um
-                os.chmod(tmp_name, mode)
-                os.replace(tmp_name, path)
-            except BaseException:
-                try:
-                    os.unlink(tmp_name)
-                except OSError:
-                    pass
-                raise
+            write_text_atomic(path, text, prefix=f".{path.name}.")
         else:
             with open(path, "a", encoding="utf-8") as f:
                 f.write(text)
