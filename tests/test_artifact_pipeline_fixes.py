@@ -111,3 +111,36 @@ async def test_artifact_backend_retry_stops_when_winding_down(tmp_path: Path, mo
     res = await orchestrator._gen_verify_backend(state)
     assert res is orchestrator.OVER_BUDGET
     assert calls == 1
+
+
+async def test_artifact_frontend_over_budget_adopts_failed_browser_page(tmp_path: Path, monkeypatch) -> None:
+    from anton.core.tools.generate_artifact import engine, orchestrator
+    from anton.core.tools.generate_artifact.spend import SpendGuard
+    from anton.core.tools.generate_artifact.state import BrowserCheck, GenState, VerifyResult
+
+    async def fake_run_loop(**kw):
+        (tmp_path / "report.html").write_text("<html>v1</html>", encoding="utf-8")
+        return {"files_written": ["report.html"], "rounds_used": 1, "summary": "ok", "finished": True}
+
+    monkeypatch.setattr(engine, "_run_loop", fake_run_loop)
+    monkeypatch.setattr(orchestrator.verifiers, "verify_frontend", lambda *a, **kw: VerifyResult())
+    monkeypatch.setattr(orchestrator.verifiers, "browser_can_load", lambda **kw: True)
+    monkeypatch.setattr(
+        orchestrator.verifiers,
+        "verify_frontend_live",
+        lambda *a, **kw: BrowserCheck(status="failed", verdict=VerifyResult(errors=["blank page"])),
+    )
+    sess = SimpleNamespace(spend_ceiling_reached=lambda: True, history=[], _scratchpads=None)
+    state = GenState(
+        session=sess,
+        artifact_type="html-app",
+        artifact_path=tmp_path,
+        slug="sales",
+        user_request="chart",
+        spend=SpendGuard(sess),
+    )
+    res = await orchestrator._gen_verify_frontend(state)
+    assert res is orchestrator.OVER_BUDGET
+    assert (tmp_path / "report.html").exists()
+    assert state.primary == "report.html"
+    assert state.browser_page == "report.html"

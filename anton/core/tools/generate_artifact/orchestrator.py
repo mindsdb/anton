@@ -1267,6 +1267,15 @@ async def _gen_verify_frontend(
         if verify_failures > GEN_VERIFY_MAX_RETRIES:
             break
         if state.winding_down():
+            if (
+                not state.is_fullstack
+                and last_check is not None
+                and last_check.entry == entry_file
+                and last_check.check.status == "failed"
+            ):
+                # The retry won't run, so this page stays on disk: record it
+                # as the primary, as the terminal path below does.
+                _adopt_entry_as_primary(state, last_check.entry)
             state.record("generate_frontend", "stopped_over_budget",
                          "stopped before retrying frontend after reaching spend ceiling")
             return OVER_BUDGET
