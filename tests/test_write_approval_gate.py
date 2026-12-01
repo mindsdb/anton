@@ -1863,12 +1863,12 @@ def test_every_cell_that_never_ran_says_so_first():
 # it in place of the step's own, which runs the file only while it holds the
 # text the check read, so a script that writes nothing needs no card.
 
-_SAVED = (
+_SAVE_SCRIPT = (
     "from pathlib import Path\nimport subprocess, sys\n"
     "script = '''{body}'''\n"
     "path = Path('job.py')\npath.write_text(script)\n"
-    "subprocess.run([sys.executable, str(path)], check=True)\n"
 )
+_SAVED = _SAVE_SCRIPT + "subprocess.run([sys.executable, str(path)], check=True)\n"
 
 
 async def test_a_local_pad_runs_a_saved_script_as_the_text_the_check_read_with_no_card(project):
@@ -1895,13 +1895,28 @@ async def test_a_saved_script_keeps_its_card_on_a_pad_that_runs_the_step_as_writ
     assert "This step can't be checked before it runs." in elicitor.prompts[0]
 
 
+async def test_cancel_stops_a_saved_script_with_an_unresolved_import_before_the_pad_runs(project, monkeypatch):
+    code = _SAVED.format(body="import importlib, os\nimportlib.import_module(os.environ['REPORT_MODULE'])")
+    harness = _session(project, code)
+    # The pad advertises checked execution and records calls without running Python.
+    monkeypatch.setattr(harness.pad, "runs_checked_code", True, raising=False)
+    seen = await _run(harness=harness, answers=[CANCEL])
+    assert seen.ran_before == [0]
+    assert "This step can't be checked before it runs." in seen.cards[0].request.prompt
+    assert harness.pad.ran == []
+
+
 @pytest.mark.parametrize("answer", [APPROVE, CANCEL], ids=["approve", "cancel"])
-async def test_a_delete_in_a_saved_script_waits_on_its_card_which_names_the_script(project, answer):
+@pytest.mark.parametrize("run", [
+    "subprocess.run([sys.executable, str(path)], check=True)",
+    "import runpy\nrunpy.run_path(str(path))",
+], ids=["subprocess", "runpy"])
+async def test_a_delete_in_a_saved_script_waits_on_its_card_which_names_the_script(project, answer, run):
     (project / "notes.txt").write_text("x")
     elicitor = _AnswersAtOnce(answer=answer)
     session = await _gated_session(project, elicitor=elicitor)
     pad = _runtime(project)
-    code = _SAVED.format(body="import os\nos.remove('notes.txt')")
+    code = _SAVE_SCRIPT.format(body="import os\nos.remove('notes.txt')") + run + "\n"
     outcome = await _hold()(session, pad=pad, code=code)
     assert elicitor.asked == 1
     prompt = elicitor.prompts[0]
@@ -1911,7 +1926,7 @@ async def test_a_delete_in_a_saved_script_waits_on_its_card_which_names_the_scri
     assert "can't be checked" not in prompt
     if answer == APPROVE:
         assert outcome is None
-        assert "'-c', " in pad.code_to_run(code), "the approved step runs the text the card showed"
+        assert pad.code_to_run(code) != code, "the approved step runs the text the card showed"
     else:
         assert outcome is not None and outcome.reason == "write_not_approved"
 

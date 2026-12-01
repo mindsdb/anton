@@ -4762,6 +4762,387 @@ def test_a_script_python_runs_that_reads_its_own_file_stays_unread(tmp_path, mon
         assert writes.unchecked and writes.run_code is None, body
 
 
+_SAVED_FILE_RUNS = [
+    "subprocess.run([sys.executable, str(path)])",
+    "exec(compile(path.read_text(), str(path), 'exec'))",
+    "import runpy\nrunpy.run_path(str(path))",
+]
+
+
+@pytest.mark.parametrize("member", ["_run_code", "_run_module_code", "report_label", "run_path.report_label"])
+@pytest.mark.parametrize("binding, holder", [("", "runpy"), ("module = runpy\n", "module")],
+                         ids=["direct", "module-alias"])
+def test_checked_run_path_requires_the_original_module_state(tmp_path, monkeypatch, member, binding, holder):
+    earlier = [f"import runpy\n{binding}{holder}.{member} = None"]
+    code = _SAVED_SCRIPT.format(body="print(42)", run="import runpy\nrunpy.run_path(str(path))")
+    writes = _script_writes(tmp_path, monkeypatch, code, earlier=earlier)
+    assert writes.unchecked
+    assert writes.run_code is None
+
+
+@pytest.mark.parametrize("store", ["record.label = None", "make_record().label = None", "vars(record)['label'] = None"])
+def test_checked_run_path_requires_an_identified_store_holder(tmp_path, monkeypatch, store):
+    earlier = ["from types import SimpleNamespace\ndef make_record():\n    return SimpleNamespace()\n"
+               f"record = make_record()\n{store}"]
+    code = _SAVED_SCRIPT.format(body="print(42)", run="import runpy\nrunpy.run_path(str(path))")
+    writes = _script_writes(tmp_path, monkeypatch, code, earlier=earlier)
+    assert writes.unchecked
+    assert writes.run_code is None
+
+
+@pytest.mark.parametrize("body,unchecked", [
+    ("import importlib\nimportlib.import_module('math')", False),
+    ("from concurrent import futures", True),
+    ("import importlib, os\nimportlib.import_module(os.environ['REPORT_MODULE'])", True),
+], ids=["known-standard-module", "process-module", "module-chosen-at-runtime"])
+@pytest.mark.parametrize("run", _SAVED_FILE_RUNS, ids=["subprocess", "exec", "runpy"])
+def test_saved_script_imports_must_be_resolved_before_checked_execution(tmp_path, monkeypatch, body, unchecked, run):
+    writes = _script_writes(tmp_path, monkeypatch, _SAVED_SCRIPT.format(body=body, run=run))
+    assert writes.unchecked is unchecked
+    assert writes.needs_approval() is unchecked
+    assert (writes.run_code is None) is unchecked
+
+
+@pytest.mark.parametrize("module", ["multiprocessing", "concurrent.futures", "_multiprocessing", "_ctypes"])
+def test_saved_script_import_policy_uses_the_resolved_module(tmp_path, monkeypatch, module):
+    from anton.core.utils import write_check
+
+    literal_texts = write_check._literal_texts
+
+    def resolved_module(node, reader, *, depth=0):
+        if isinstance(node, ast.Name) and node.id == "module_name":
+            return [module]
+        return literal_texts(node, reader, depth=depth)
+
+    monkeypatch.setattr(write_check, "_literal_texts", resolved_module)
+    code = _SAVED_SCRIPT.format(body="import importlib\nmodule_name = 'math'\nimportlib.import_module(module_name)",
+                                run="subprocess.run([sys.executable, str(path)])")
+    writes = _script_writes(tmp_path, monkeypatch, code)
+    assert writes.unchecked
+    assert writes.run_code is None
+
+
+@pytest.mark.parametrize("checked_script", [False, True], ids=["pad", "script"])
+@pytest.mark.parametrize("via_callback", [False, True], ids=["direct", "callback"])
+@pytest.mark.parametrize("scan", [False, True], ids=["read", "depth-limited-scan"])
+def test_saved_script_import_policy_follows_helper_calls(tmp_path, monkeypatch, checked_script, via_callback, scan):
+    from anton.core.utils import write_check
+
+    monkeypatch.setattr(write_check, "_SCRIPT_UNREAD_MODULES", write_check._SCRIPT_UNREAD_MODULES | {"math"})
+    if scan:
+        monkeypatch.setattr(write_check, "_CALL_DEPTH", 0)
+    helper = "def report(value):\n    import math\n    return math.ceil(value)"
+    call = "list(map(report, [1]))" if via_callback else "report(1)"
+    run = "exec(compile(path.read_text(), str(path), 'exec'))"
+    code = _SAVED_SCRIPT.format(body=call, run=run) if checked_script else call
+    writes = _script_writes(tmp_path, monkeypatch, code, earlier=[helper])
+    assert writes.unchecked is checked_script
+    assert writes.needs_approval() is checked_script
+
+
+@pytest.mark.parametrize("body,relative", [
+    ("from . import statistics", True),
+    ("from .statistics import mean", True),
+    ("__import__('statistics', level=1)", True),
+    ("__import__('statistics', {}, {}, (), 1)", True),
+    ("__import__('statistics', level=0)", False),
+], ids=["from-package", "from-submodule", "keyword-level", "positional-level", "absolute-level"])
+@pytest.mark.parametrize("checked_script", [False, True], ids=["pad", "script"])
+def test_checked_script_relative_imports(tmp_path, monkeypatch, body, relative, checked_script):
+    run = "subprocess.run([sys.executable, str(path)])"
+    code = _SAVED_SCRIPT.format(body=body, run=run) if checked_script else body
+    writes = _script_writes(tmp_path, monkeypatch, code)
+    assert writes.unchecked is (checked_script and relative)
+    assert writes.needs_approval() is (checked_script and relative)
+
+
+@pytest.mark.parametrize("body", [
+    "from pathlib import Path\nPath('output.txt').write_text('report')",
+    "with open('output.txt', 'w') as output:\n    output.write('report')",
+], ids=["write-text", "open"])
+@pytest.mark.parametrize("target,unchecked", [
+    ("job.py", True),
+    ("report.txt", False),
+    ("reports/job.py", False),
+], ids=["running-file", "other-file", "same-name-in-another-folder"])
+@pytest.mark.parametrize("run", _SAVED_FILE_RUNS, ids=["subprocess", "exec", "runpy"])
+def test_saved_script_writes_compare_the_resolved_target_to_the_running_file(
+    tmp_path, monkeypatch, body, target, unchecked, run,
+):
+    from anton.core.utils import write_check
+
+    # Give the same output operation three resolved targets. The classifier only
+    # reads the cell, and the turn starts with no files for it to hold by ownership.
+    paths = write_check._Reader.paths
+
+    def resolved_output(reader, node, *, cell, depth=0):
+        if isinstance(node, ast.Constant) and node.value == "output.txt":
+            return [target]
+        return paths(reader, node, cell=cell, depth=depth)
+
+    monkeypatch.setattr(write_check._Reader, "paths", resolved_output)
+    monkeypatch.chdir(tmp_path)
+    snapshot = snapshot_project_files(root=tmp_path, label="project", taken_at=time.time() + 60)
+    code = _SAVED_SCRIPT.format(body=body, run=run)
+    writes = find_cell_writes(code=code, earlier=(), snapshots=(snapshot,), swaps=True)
+    assert writes.unchecked is unchecked
+    assert writes.needs_approval() is unchecked
+    assert (writes.run_code is None) is unchecked
+
+
+@pytest.mark.parametrize("link,unchecked", [("output.txt", True), ("other.txt", False)])
+def test_saved_script_checks_links_recorded_by_the_host_in_an_empty_turn(tmp_path, monkeypatch, link, unchecked):
+    from anton.core.utils import write_check
+
+    change = write_check._FileFinder.call_change
+
+    def record_host_link(finder, node, database_writes):
+        if finder.cell is finder.reader.current and isinstance(node.func, ast.Name) and node.func.id == "print":
+            finder.note_link(node, at=[link])
+        return change(finder, node, database_writes)
+
+    monkeypatch.setattr(write_check._FileFinder, "call_change", record_host_link)
+    monkeypatch.chdir(tmp_path)
+    snapshot = snapshot_project_files(root=tmp_path, label="project", taken_at=time.time() + 60)
+    code = _SAVED_SCRIPT.format(
+        body="from pathlib import Path\nPath('output.txt').write_text('report')",
+        run="print('ready')\nsubprocess.run([sys.executable, str(path)])",
+    )
+    writes = find_cell_writes(code=code, earlier=(), snapshots=(snapshot,), swaps=True)
+    assert writes.unchecked is unchecked
+    assert (writes.run_code is None) is unchecked
+
+
+@pytest.mark.parametrize("action", ["delete", "move"])
+@pytest.mark.parametrize("directory,unchecked", [(".", True), ("other", False), (None, True)])
+def test_saved_script_checks_shell_directory_operands(tmp_path, monkeypatch, action, directory, unchecked):
+    from anton.core.utils import write_check
+
+    steps = write_check._shell_steps
+
+    def directory_step(call, reader, *, cwds):
+        if reader.cell_of(call).script_paths:
+            target = directory if directory is not None else write_check._NOT_LITERAL
+            return [write_check._ShellStep(action=action, operands=(target,), cwds=cwds, files_only=False)]
+        return steps(call, reader, cwds=cwds)
+
+    monkeypatch.setattr(write_check, "_shell_steps", directory_step)
+    monkeypatch.chdir(tmp_path)
+    snapshot = snapshot_project_files(root=tmp_path, label="project", taken_at=time.time() + 60)
+    code = _SAVED_SCRIPT.format(body="import subprocess\nsubprocess.run(['echo', 'report'])",
+                                run="subprocess.run([sys.executable, str(path)])")
+    writes = find_cell_writes(code=code, earlier=(), snapshots=(snapshot,), swaps=True)
+    assert writes.unchecked is unchecked
+    assert (writes.run_code is None) is unchecked
+
+
+@pytest.mark.parametrize("target,unchecked", [("job.py", True), ("report.txt", False)])
+def test_saved_script_checks_paths_left_by_an_errored_cell(tmp_path, monkeypatch, target, unchecked):
+    from anton.core.utils import write_check
+
+    paths = write_check._Reader.paths
+
+    def earlier_output(reader, node, *, cell, depth=0):
+        if reader.wide and isinstance(node, ast.Constant) and node.value == "output.txt":
+            return [target]
+        return paths(reader, node, cell=cell, depth=depth)
+
+    monkeypatch.setattr(write_check._Reader, "paths", earlier_output)
+    monkeypatch.chdir(tmp_path)
+    snapshot = snapshot_project_files(root=tmp_path, label="project", taken_at=time.time() + 60)
+    code = _SAVED_SCRIPT.format(body="from pathlib import Path\nPath('output.txt').write_text('report')",
+                                run="print(status)\nsubprocess.run([sys.executable, str(path)])")
+    earlier = EarlierCell(code="status = 'ready'\nraise ValueError()", errored=True)
+    writes = find_cell_writes(code=code, earlier=(earlier,), snapshots=(snapshot,), swaps=True)
+    assert writes.unchecked is unchecked
+    assert (writes.run_code is None) is unchecked
+
+
+@pytest.mark.parametrize("value", ["str.upper", "format"])
+def test_saved_script_requires_the_original_run_for_a_delete_passed_as_a_value(tmp_path, monkeypatch, value):
+    from anton.core.utils import write_check
+
+    dotted = write_check._Reader.dotted
+
+    def resolved_callable(reader, node):
+        if reader.cell_of(node).script_paths and (
+            isinstance(node, ast.Attribute) and node.attr == "upper"
+            or isinstance(node, ast.Name) and node.id == "format"
+        ):
+            return "os.remove"
+        return dotted(reader, node)
+
+    monkeypatch.setattr(write_check._Reader, "dotted", resolved_callable)
+    body = f"print({value})"
+    writes = _script_writes(tmp_path, monkeypatch, _SAVED_SCRIPT.format(
+        body=body, run="subprocess.run([sys.executable, str(path)])",
+    ))
+    assert writes.unchecked
+    assert writes.run_code is None
+
+
+@pytest.mark.parametrize("directory,unchecked", [(".", True), ("other", False)])
+def test_saved_script_checks_a_removed_directory_before_the_next_write(tmp_path, monkeypatch, directory, unchecked):
+    from anton.core.utils import write_check
+
+    paths = write_check._Reader.paths
+
+    def output_directory(reader, node, *, cell, depth=0):
+        if isinstance(node, ast.Constant) and node.value == "old-output":
+            return [directory]
+        return paths(reader, node, cell=cell, depth=depth)
+
+    monkeypatch.setattr(write_check._Reader, "paths", output_directory)
+    body = ("import shutil\nfrom pathlib import Path\nshutil.rmtree('old-output')\n"
+            "Path('old-output').write_text('report')")
+    writes = _script_writes(tmp_path, monkeypatch, _SAVED_SCRIPT.format(
+        body=body, run="subprocess.run([sys.executable, str(path)])",
+    ))
+    assert writes.unchecked is unchecked
+    assert (writes.run_code is None) is unchecked
+
+
+@pytest.mark.parametrize("source,unchecked", [("report[1]_20260101.txt", True), ("report1_20260101.txt", False)])
+def test_saved_script_dated_outputs_match_literal_brackets(tmp_path, monkeypatch, source, unchecked):
+    from anton.core.utils import write_check
+
+    source_path = write_check._FileFinder.source_path
+
+    def resolved_source(finder, path):
+        return str(tmp_path / source) if path == "job.py" else source_path(finder, path)
+
+    monkeypatch.setattr(write_check._FileFinder, "source_path", resolved_source)
+    body = ("from pathlib import Path\nfrom datetime import date\n"
+            "out = Path('.') / f'report[1]_{date.today():%Y%m%d}.txt'\nout.write_text('report')")
+    writes = _script_writes(tmp_path, monkeypatch, _SAVED_SCRIPT.format(body=body, run="exec(path.read_text())"))
+    assert writes.unchecked is unchecked
+    assert (writes.run_code is None) is unchecked
+
+
+@pytest.mark.parametrize("body", [
+    "import shutil\nshutil.copy('inputs/report.txt', 'reports')",
+    "import shutil\nshutil.copy2('inputs/report.txt', 'reports')",
+    "import shutil\nshutil.move('inputs/report.txt', 'reports')",
+    "import subprocess\nsubprocess.run(['cp', 'inputs/report.txt', 'reports'])",
+    "import subprocess\nsubprocess.run(['mv', 'inputs/report.txt', 'reports'])",
+], ids=["copy", "copy2", "move", "shell-copy", "shell-move"])
+@pytest.mark.parametrize("source,unchecked", [("reports/report.txt", True), ("reports/other.txt", False)])
+def test_saved_script_checks_implicit_filenames_in_new_folders(tmp_path, monkeypatch, body, source, unchecked):
+    from anton.core.utils import write_check
+
+    source_path = write_check._FileFinder.source_path
+
+    def resolved_source(finder, path):
+        return str(tmp_path / source) if path == "job.py" else source_path(finder, path)
+
+    monkeypatch.setattr(write_check._FileFinder, "source_path", resolved_source)
+    writes = _script_writes(tmp_path, monkeypatch, _SAVED_SCRIPT.format(
+        body=body, run="subprocess.run([sys.executable, str(path)])",
+    ))
+    assert not (tmp_path / "reports").exists()
+    assert writes.unchecked is unchecked
+    assert (writes.run_code is None) is unchecked
+
+
+@pytest.mark.parametrize("operation,unchecked", [
+    ("os.open('report.txt', os.O_RDONLY, dir_fd=3)", False),
+    ("os.open('report.txt', **{'flags': os.O_RDONLY, 'dir_fd': 3})", False),
+    ("os.open('report.txt', os.O_WRONLY, dir_fd=3)", True),
+    ("os.unlink('report.txt', dir_fd=3)", True),
+    ("os.rename('draft.txt', 'report.txt', src_dir_fd=3)", True),
+    ("os.replace('draft.txt', 'report.txt', dst_dir_fd=3)", True),
+    ("os.remove('report.txt', **options)", True),
+    ("os.unlink('report.txt', **{'dir_fd': None})", False),
+    ("os.unlink('/absolute/report.txt', dir_fd=3)", False),
+])
+def test_saved_script_checks_relative_mutations_with_directory_descriptors(tmp_path, monkeypatch, operation, unchecked):
+    body = "import os\n" + operation
+    writes = _script_writes(tmp_path, monkeypatch, _SAVED_SCRIPT.format(
+        body=body, run="subprocess.run([sys.executable, str(path)])",
+    ))
+    assert writes.unchecked is unchecked
+    assert (writes.run_code is None) is unchecked
+
+
+@pytest.mark.parametrize("source,unchecked", [("reports/job.py", True), ("other/job.py", False)])
+def test_saved_script_checks_a_new_folder_when_the_copied_name_is_unknown(tmp_path, monkeypatch, source, unchecked):
+    from anton.core.utils import write_check
+
+    source_path = write_check._FileFinder.source_path
+    paths = write_check._Reader.paths
+
+    def resolved_source(finder, path):
+        return str(tmp_path / source) if path == "job.py" else source_path(finder, path)
+
+    def unresolved_input(reader, node, *, cell, depth=0):
+        if isinstance(node, ast.Constant) and node.value == "incoming.txt":
+            return write_check._UNKNOWN
+        return paths(reader, node, cell=cell, depth=depth)
+
+    monkeypatch.setattr(write_check._FileFinder, "source_path", resolved_source)
+    monkeypatch.setattr(write_check._Reader, "paths", unresolved_input)
+    writes = _script_writes(tmp_path, monkeypatch, _SAVED_SCRIPT.format(
+        body="import shutil\nshutil.copy('incoming.txt', 'reports')", run="subprocess.run([sys.executable, str(path)])",
+    ))
+    assert writes.unchecked is unchecked
+    assert (writes.run_code is None) is unchecked
+
+
+@pytest.mark.parametrize("body,merges", [
+    ("import subprocess\nsubprocess.run(['cp', '-R', 'drafts/.', 'reports'])", True),
+    ("import subprocess\nsubprocess.run(['rsync', '-a', 'drafts/', 'reports'])", True),
+    ("import shutil\nshutil.copytree('drafts', 'reports', dirs_exist_ok=True)", True),
+    ("import shutil\nshutil.copytree('drafts', 'reports')", False),
+], ids=["recursive-copy", "archive-transfer", "merged-directory", "exclusive-directory"])
+@pytest.mark.parametrize("source", ["reports/quarter/file.txt", "other/quarter/file.txt"])
+def test_saved_script_compares_directory_contents_transfers_with_the_source_tree(
+    tmp_path, monkeypatch, body, merges, source,
+):
+    from anton.core.utils import write_check
+
+    source_path = write_check._FileFinder.source_path
+
+    def resolved_source(finder, path):
+        return str(tmp_path / source) if path == "job.py" else source_path(finder, path)
+
+    monkeypatch.setattr(write_check._FileFinder, "source_path", resolved_source)
+    writes = _script_writes(tmp_path, monkeypatch, _SAVED_SCRIPT.format(
+        body=body, run="subprocess.run([sys.executable, str(path)])",
+    ))
+    unchecked = merges and source.startswith("reports/")
+    assert writes.unchecked is unchecked
+    assert (writes.run_code is None) is unchecked
+
+
+@pytest.mark.parametrize("api,body,unchecked", [
+    ("open", "operator.add('/absolute/report.txt', 'r', opener=str)", True),
+    ("io.open", "operator.add('report.txt', **options)", True),
+    ("open", "operator.add('report.txt', 'r', -1, None, None, None, True, str)", True),
+    ("io.FileIO", "operator.add('report.txt', 'r', True, str)", True),
+    ("open", "operator.add('report.txt', **{'opener': None})", False),
+    ("open", "operator.add('report.txt', **{'encoding': 'utf-8'})", False),
+    ("io.open", "cb = partial(operator.add, opener=str)\nprint(cb)", True),
+    ("os.open", "cb = partial(operator.add, dir_fd=3)\nlist(map(cb, ['report.txt']))", True),
+    ("os.open", "cb = partial(operator.add, dir_fd=None)\nprint(cb)", False),
+])
+def test_saved_script_checks_custom_openers_and_file_callbacks(tmp_path, monkeypatch, api, body, unchecked):
+    from anton.core.utils import write_check
+
+    dotted = write_check._Reader.dotted
+
+    def resolved_api(reader, node):
+        name = dotted(reader, node)
+        return api if name == "operator.add" else name
+
+    monkeypatch.setattr(write_check._Reader, "dotted", resolved_api)
+    writes = _script_writes(tmp_path, monkeypatch, _SAVED_SCRIPT.format(
+        body="import operator\nfrom functools import partial\n" + body,
+        run="subprocess.run([sys.executable, str(path)])",
+    ))
+    assert writes.unchecked is unchecked
+    assert (writes.run_code is None) is unchecked
+
+
 # What a swapped run prints when the prelude stops it because the file
 # changed after the check read it (`_SCRIPT_PRELUDE`).
 _CHANGED = "did not run: it changed after the write check read it"
@@ -5339,8 +5720,7 @@ _TWO_SCRIPTS = (
 @pytest.mark.parametrize("body,block", [
     ("import os\nos.remove('notes.txt')",
      "This step would delete:\n\n```\nnotes.txt\n```\n\nIt's this line in {b}:\n\n```\nos.remove('notes.txt')\n```"),
-    ("import os\nos.remove(os.environ['TARGET'])",
-     "in this code:\n\n```\nos.remove(os.environ['TARGET'])\n```\n\nIt's in {b}."),
+    ("import os\nos.remove(os.environ['TARGET'])", None),
     (PG + "cur.execute('DELETE FROM orders WHERE id = 5')",
      "This step would change data in a connected source:\n\n```\nDELETE FROM orders WHERE id = 5\n```\n\nIt's in {b}."),
     ("import sqlite3\nc = sqlite3.connect('data.db')\nc.execute('DELETE FROM t')\nc.commit()",
@@ -5359,6 +5739,11 @@ def test_the_card_names_the_script_that_holds_each_write_of_a_two_script_step(
     (tmp_path / "data.db").write_text("x")
     code = _TWO_SCRIPTS.format(a="print('a')", b=body, b_name=b_name)
     writes = _script_writes(tmp_path, monkeypatch, code)
+    if block is None:
+        # The target could be the saved source. Approval covers the original step.
+        assert writes.unchecked and writes.run_code is None
+        assert "This step can't be checked before it runs." in _card_prompt(writes, code)
+        return
     assert writes.scripts == ("a.py", b_name) and not writes.unchecked
     card = _card_prompt(writes, code)
     assert f"This step saves the scripts `a.py` and {b_span} and runs them." in card
@@ -5466,10 +5851,12 @@ def test_a_saved_script_whose_own_folder_or_file_is_another_spelling_stays_unrea
 
 def test_a_script_reads_no_name_only_the_step_binds(tmp_path, monkeypatch):
     """A script runs in a process of its own, so a name only the step binds
-    holds nothing in it: the card for a delete of that name names no file
-    of the step's, as one the script picks when it runs."""
+    holds nothing in it. The checker cannot place its delete target, so
+    approval covers the original step and names no file from the caller."""
     code = "victim = 'notes.txt'\n" + _SAVED_SCRIPT.format(
         body="import os\nos.remove(victim)", run="subprocess.run([sys.executable, str(path)])")
     writes = _script_writes(tmp_path, monkeypatch, code)
-    assert [(f.action, f.paths) for f in writes.files] == [("delete", ())]
+    assert writes.unchecked and writes.run_code is None
+    assert [(f.action, f.paths) for f in writes.held_files] == [("delete", ())]
+    assert not scratchpad._unchecked_hold_dropped(writes, "off")
     assert "notes.txt" not in _card_prompt(writes)

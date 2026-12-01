@@ -20362,16 +20362,100 @@ cases:
       subprocess.run(args)
     card: unchecked
 
-  - name: a written script run with runpy
+  - name: a written print-only script run with runpy
     swaps: true
     code: |-
       from pathlib import Path
-      import subprocess, sys
+      import runpy
       script = '''print(1)'''
       path = Path('job.py')
       path.write_text(script)
-      import runpy
       runpy.run_path(str(path))
+    card: none
+
+  - name: a written script run with runpy that overwrites a project file
+    swaps: true
+    code: |-
+      from pathlib import Path
+      import runpy
+      script = """from pathlib import Path
+      Path('stock.csv').write_text('name,count')"""
+      Path('job.py').write_text(script)
+      runpy.run_path('job.py')
+    card: read
+    kinds: [overwrite]
+
+  - name: runpy with an explicit run name
+    swaps: true
+    code: |-
+      from pathlib import Path
+      import runpy
+      Path('job.py').write_text("print(1)")
+      runpy.run_path('job.py', run_name='custom')
+    card: unchecked
+
+  - name: calling a function from an earlier checked runpy result
+    swaps: true
+    earlier:
+      - code: |-
+          from pathlib import Path
+          import runpy
+          Path('job.py').write_text("def answer():\n    return 42")
+          result = runpy.run_path('job.py')
+        ran_checked: true
+    code: |-
+      result['answer']()
+    card: unchecked
+
+  - name: reading a number from an earlier checked runpy result
+    swaps: true
+    earlier:
+      - code: |-
+          from pathlib import Path
+          import runpy
+          Path('job.py').write_text("answer = 42")
+          result = runpy.run_path('job.py')
+        ran_checked: true
+    code: |-
+      answer = result['answer']
+    card: none
+
+  - name: a nested runpy call in a step that saves its script
+    swaps: true
+    code: |-
+      from pathlib import Path
+      import runpy
+      Path('job.py').write_text("answer = 42")
+      print(runpy.run_path('job.py')['answer'])
+    card: unchecked
+
+  - name: a renamed runpy function in a step that saves its script
+    swaps: true
+    code: |-
+      from pathlib import Path
+      from runpy import run_path as run_job
+      Path('job.py').write_text("print(42)")
+      run_job('job.py')
+    card: unchecked
+
+  - name: runpy with a bytecode path
+    swaps: true
+    code: |-
+      from pathlib import Path
+      import runpy
+      Path('job.pyc').write_text("print(1)")
+      runpy.run_path('job.pyc')
+    card: unchecked
+
+  - name: runpy with a script saved by an earlier step
+    swaps: true
+    earlier:
+      - |-
+        from pathlib import Path
+        Path('job.py').write_text("print(1)")
+    code: |-
+      import runpy
+      runpy.run_path('job.py')
     card: unchecked
 
   - name: a script an earlier step wrote
@@ -21981,7 +22065,9 @@ cases:
       path = Path('cleanup.py')
       path.write_text(job)
       exec(compile(job, str(path), 'exec'), settings)
-    card: read
+    # The named namespace supplies the list at runtime. Its delete operand
+    # may name the saved source, so approval runs the original step.
+    card: unchecked
     kinds: [delete]
 
   - name: exec of a script in a named dict whose list a method bound before the dict grows
@@ -23755,7 +23841,9 @@ cases:
       path = Path('job.py')
       path.write_text(script)
       subprocess.run([sys.executable, str(path)])
-    card: read
+    # The namespace store leaves the deletion target unresolved. A saved
+    # source requires the original run in that case.
+    card: unchecked
     kinds: [delete]
 
   - name: python -c of text that deletes a name it rebinds where the step binds a missing file

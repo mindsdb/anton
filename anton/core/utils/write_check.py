@@ -219,6 +219,7 @@ import codecs
 import copy
 import errno
 import fnmatch
+import glob
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -2049,6 +2050,17 @@ _LINK_NAMES = frozenset({*(name.rpartition(".")[2] for name in _LINK_FUNCS), *_L
 # (`_copied_module_stems`); `copyfile` needs a file destination, so it keeps
 # no name.
 _COPY_INTO_FOLDER = (_COPY_FUNCS - {"shutil.copyfile"}) | {"shutil.move"}
+# These mutations can resolve a relative operand from a directory descriptor.
+_DIR_FD_PATH_MUTATORS = frozenset({
+    "os.open", "os.remove", "os.unlink", "os.rmdir", "os.chmod", "os.chown", "os.utime", "shutil.rmtree",
+})
+_DIR_FD_PAIR_MUTATORS = frozenset({"os.rename", "os.replace", "os.link"})
+_DIR_FD_KEYWORDS = frozenset({"dir_fd", "src_dir_fd", "dst_dir_fd"})
+# The optional opener controls which file descriptor the file object uses.
+_OPENER_POSITIONS = {"open": 7, "builtins.open": 7, "io.open": 7, "_io.open": 7,
+                     "io.FileIO": 3, "_io.FileIO": 3}
+_FILE_OPTION_APIS = _DIR_FD_PATH_MUTATORS | _DIR_FD_PAIR_MUTATORS | {"os.symlink", *_OPENER_POSITIONS}
+_FILE_OPTION_BUILTINS = _PAD_BUILTINS | {"open"}
 # Modules and classes that hold a delete, a move, a copy or a shell call, for
 # a lookup by a name the check computes (`_FileFinder.lookup`).
 _LOOKUP_MODULES = frozenset({
@@ -2591,14 +2603,16 @@ class _Visit:
     parameter it passes on read as what the call being read gave it, so a
     recursive call that passes other literals is read again with them; and
     the other code it passes, by the node that gives each value (`passed`),
-    so two calls that pass different names are two reads."""
+    so two calls that pass different names are two reads. A call inside a
+    saved script is also read for writes to that script's source paths."""
 
     func: int
     literals: tuple[_Literal, ...]
     passed: tuple[_Passed, ...] = ()
+    script_paths: tuple[str, ...] | None = None
 
     @classmethod
-    def of(cls, callee: _Callee, reader: _Reader) -> _Visit:
+    def of(cls, callee: _Callee, reader: _Reader, script_paths: tuple[str, ...] | None) -> _Visit:
         """The visit `callee` makes: its function, and what its call passes
         for each parameter, a literal by its repr, other code by its node."""
         literals: list[_Literal] = []
@@ -2614,7 +2628,8 @@ class _Visit:
                     literals.append(_Literal(name, repr(node.value)))
                 else:
                     others.append(_Passed(name, id(node)))
-        return cls(func=id(callee.func), literals=tuple(sorted(literals)), passed=tuple(sorted(others)))
+        return cls(func=id(callee.func), literals=tuple(sorted(literals)), passed=tuple(sorted(others)),
+                   script_paths=script_paths)
 
 
 class _ParamValues(NamedTuple):
@@ -2776,6 +2791,7 @@ class _Cell:
         order: tuple[int, ...] | None = None, inherits: bool = False, surely_run: bool = True,
         parent_order: tuple[int, ...] | None = None, folder: str | None = None, search: tuple[str, ...] = (),
         script: str = "", given: tuple[str, ...] = (), apart: bool = False, own_file: bool = False,
+        script_paths: tuple[str, ...] | None = None,
     ) -> None:
         # Literal getattr and import lookups read as plain names, and the
         # plain names that now stand for a literal import (`_read_lookups_plainly`).
@@ -2819,6 +2835,9 @@ class _Cell:
         self.folder = folder
         self.search = search
         self.script = script
+        # Unscrubbed source paths for the saved script this code runs in.
+        # A bound text that was never saved has no paths; ordinary cells have None.
+        self.script_paths = script_paths
         # For a script a step saves and runs (`_Script`), and the code it
         # runs: whether its code may find where the script's file lies, as
         # `sys.argv[0]` or `sys.path[0]` does in a script Python runs as a
@@ -3607,6 +3626,7 @@ class _Cell:
             # A script the cell writes and runs (`_same_step_script`).
             or _last_name(c.func) in _SCRIPT_RUN_NAMES and bool(c.args)
             and isinstance(c.args[0], (ast.List, ast.Tuple))
+            or _last_name(c.func) == "run_path"
             for c in self.calls
         )
 
@@ -4537,13 +4557,13 @@ class _Reader:
         self.cuts = 0
         self.stopped = False
         self._past: set[tuple[str, int]] | None = None
-        # Whether a script the checked step saves and runs may write a path
-        # the check can't place (`_FileFinder.unplaced`): the step is then
+        # Whether a script the checked step saves and runs may change its
+        # source or write a path the check can't place: the step is then
         # read as without the swap (`find_cell_writes`). A write to such a
         # path in code exec() runs in a dict that gives names whose values
         # the check doesn't read (`_Cell.given`) holds the step unchecked
         # (`unplaced_given_writes`).
-        self.unplaced_script_write = False
+        self.unsafe_script_write = False
         self.unplaced_given_writes: list[ast.AST] = []
         # The links the checked step makes, each with where it lands; where
         # the step writes, deletes or moves, each with whether it writes
@@ -4648,6 +4668,7 @@ class _Reader:
         # for one it can't read; and the call its return value goes to.
         self.param_args: dict[tuple[int, str], _Arg | None] = {}
         self.returns_to: dict[int, ast.AST] = {}
+        self.called_from_script = False
         # How many times a read asked what the call being read passes, or
         # where its return value goes (`given`, `returned_to`): a scan that
         # asked nothing reads alike at any call. While such a scan counts its
@@ -4748,6 +4769,12 @@ class _Reader:
             )
             for cell in self.cells if not cell.launched
         )
+
+    @cached_property
+    def protects_script_source(self) -> bool:
+        """An empty turn still needs to follow links between the host and
+        its scripts when the checked step runs a saved file."""
+        return any(cell.host == self.current.index and cell.script_paths for cell in self.cells)
 
     @cached_property
     def pad_script_line(self) -> int | None:
@@ -5157,21 +5184,25 @@ class _Reader:
         return None
 
     @contextmanager
-    def calling(self, func: Function, call: ast.Call | None, *, bound: ast.AST | None = None) -> Iterator[None]:
+    def calling(
+        self, func: Function, call: ast.Call | None, *, bound: ast.AST | None = None, from_script: bool = False,
+    ) -> Iterator[None]:
         """Read `func`'s parameters as the arguments `call` passes, after
         `bound` for a method's first, and its return value as going to `call`.
         With no call (the function passed on as a value), every other
-        parameter is one the check can't read."""
+        parameter is one the check can't read. A helper reached from a
+        checked script inherits its import restrictions, even as a callback."""
         passed = _call_arguments(func, call, call_cell=self.cell_of(call) if call else self.current,
                                  func_cell=self.cell_of(func), bound=bound)
-        saved = (dict(self.param_args), dict(self.returns_to))
+        saved = (dict(self.param_args), dict(self.returns_to), self.called_from_script)
         self.param_args.update({(id(func), name): arg for name, arg in passed.items()})
+        self.called_from_script = self.called_from_script or from_script
         if call is not None:
             self.returns_to[id(func)] = call
         try:
             yield
         finally:
-            self.param_args, self.returns_to = saved
+            self.param_args, self.returns_to, self.called_from_script = saved
 
     def argument_of(self, node: ast.Name) -> _Arg | None:
         """What the call being read passes for the parameter `node` reads."""
@@ -6218,7 +6249,7 @@ class _Reader:
             return self.dotted(parent.func) not in ("vars", "getattr")
         return True
 
-    def module_member(self, node: ast.AST) -> str | None:
+    def module_member(self, node: ast.AST, *, builtins: AbstractSet[str] = _PAD_BUILTINS) -> str | None:
         """The dotted name `node` reads, as `dotted` spells it, when its root
         name holds a module the code imports: by an import, as the plain name
         a literal `importlib.import_module("x")` or `__import__("x")` reads
@@ -6270,7 +6301,7 @@ class _Reader:
             seen.add(id(node))
             head = self.import_of(node)
             if head is None and (node in self.cell_of(node).looked_up
-                                 or node.id in _PAD_BUILTINS and not self.binds(node)):
+                                 or node.id in builtins and not self.binds(node)):
                 head = node.id
             if head is not None:
                 return ".".join([head, *rest])
@@ -8867,6 +8898,7 @@ class _Report:
     call: str
     script: str = ""
     script_may_call: bool = False
+    script_paths: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -8963,7 +8995,9 @@ def _card_paths(
     return [prefix + p for p in found if not (files_only and snap.is_dir(rel=p))]
 
 
-def _through_links(pattern: str, project: ProjectSnapshot | None, *, whole: bool = False) -> list[str]:
+def _through_links(
+    pattern: str, project: ProjectSnapshot | None, *, whole: bool = False, require_complete: bool = False,
+) -> list[str]:
     """`pattern`, and the patterns it reaches through a link on disk now:
     its folder, or with `whole`, for a write that follows a link to a file,
     the path itself, resolved through `os.path.realpath`, from the project's
@@ -8976,7 +9010,8 @@ def _through_links(pattern: str, project: ProjectSnapshot | None, *, whole: bool
     link points. The walk records a link but not what is under it, so a
     path through one names the file it reaches by a second spelling; the
     link itself is its own entry by the first. Past `_SCAN_LIMIT` entries,
-    a pattern is read as written."""
+    a pattern is read as written. With `require_complete`, a scan that
+    stops short includes `_NOT_LITERAL` so source comparisons stay held."""
     if project is None and not os.path.isabs(pattern):
         return [pattern]
     out = [pattern]
@@ -8990,6 +9025,8 @@ def _through_links(pattern: str, project: ProjectSnapshot | None, *, whole: bool
         cut = next((i for i in range(end) if any(ch in parts[i] for ch in "*?[")), end)
         head = "/".join(parts[:cut]) or "/"
         real = _real_path(head)
+        if require_complete and real is None:
+            return [_NOT_LITERAL]
         if real is not None and real != posixpath.normpath(head):
             out.append(posixpath.join(real, *parts[cut:]))
         if cut == end:
@@ -8999,23 +9036,32 @@ def _through_links(pattern: str, project: ProjectSnapshot | None, *, whole: bool
             place = (real or head, *parts[cut:])
             if place not in walked:
                 walked.add(place)
-                found, listed = _links_under(head, parts[cut:], key, limit=_SCAN_LIMIT - seen)
+                found, listed = _links_under(head, parts[cut:], key, limit=_SCAN_LIMIT - seen,
+                                             require_complete=require_complete)
+                if _NOT_LITERAL in found:
+                    return [_NOT_LITERAL]
                 todo += found
                 seen += listed
             continue
         try:
             with os.scandir(head) as listing:
                 entries = list(listing)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
         except (OSError, ValueError):
+            if require_complete:
+                return [_NOT_LITERAL]
             continue
         names = [e.name for e in entries if _entry_kind(e)[0 if cut == len(parts) - 1 else 1]]
         seen += len(entries)
         todo += ["/".join([head.rstrip("/"), name, *parts[cut + 1:]]) for name in names
                  if glob_match(name, parts[cut]) or glob_match(key(name), key(parts[cut]))]
-    return list(dict.fromkeys(out))
+    return [_NOT_LITERAL] if require_complete and seen > _SCAN_LIMIT else list(dict.fromkeys(out))
 
 
-def _links_under(head: str, tail: list[str], key: Callable[[str], str], *, limit: int) -> tuple[list[str], int]:
+def _links_under(
+    head: str, tail: list[str], key: Callable[[str], str], *, limit: int, require_complete: bool = False,
+) -> tuple[list[str], int]:
     """The patterns a glob whose parts from a `**` on are `tail` reaches
     through the links below the folder `head`, found by a walk that doesn't
     follow one: for each link the glob's parts can pass, its path followed
@@ -9032,7 +9078,11 @@ def _links_under(head: str, tail: list[str], key: Callable[[str], str], *, limit
         try:
             with os.scandir(folder) as listing:
                 entries = list(listing)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
         except (OSError, ValueError):
+            if require_complete:
+                return [_NOT_LITERAL], listed
             continue
         listed += len(entries)
         for entry in entries:
@@ -9045,6 +9095,8 @@ def _links_under(head: str, tail: list[str], key: Callable[[str], str], *, limit
                 out += [posixpath.join(path, *tail[i:]) for i in at if i == len(tail) or is_folder]
             elif entry.name not in _UNWALKED and is_folder:
                 folders.append((path, (*names, entry.name)))
+            elif require_complete and is_folder:
+                return [_NOT_LITERAL], listed
     return out, listed
 
 
@@ -9602,14 +9654,17 @@ def _reads_apart(node: ast.AST, reader: _Reader, *, start: int, depth: int = 0) 
     return True
 
 
-def _patches_a_module(cell: _Cell, reader: _Reader) -> bool:
+def _patches_a_module(cell: _Cell, reader: _Reader, *, run_path: bool = False) -> bool:
     """Whether `cell`'s code may change a module's member, which a path
     built from imports alone reads (`_reads_apart`): a store to a member or
     an item of a name an import binds, as `uuid.uuid4 = ...` and
-    `sys.argv[0] = ...` are, or a `setattr()`."""
+    `sys.argv[0] = ...` are, or a `setattr()`. A checked run_path also
+    relies on runpy's module state. A member or item store may reach it
+    through the holder, except an item store directly in a fresh literal."""
     return any(
         isinstance(node, (ast.Attribute, ast.Subscript)) and not isinstance(node.ctx, ast.Load)
-        and isinstance(root := _root_of(node), ast.Name) and reader.import_of(root) is not None
+        and (isinstance(root := _root_of(node), ast.Name) and reader.import_of(root) is not None
+             or run_path and not (isinstance(node, ast.Subscript) and isinstance(node.value, (ast.Dict, ast.List))))
         or isinstance(node, ast.Call) and _last_name(node.func) == "setattr"
         for node in cell.walked
     )
@@ -10099,6 +10154,12 @@ class _FileFinder:
         self.cell = cell
         self.report = report
         self.owned = owned
+        paths = (cell.script_paths or ()) if cell.host == reader.current.index else ()
+        if report is not None and report.script_paths:
+            paths = (*paths, *report.script_paths)
+        self.project = next((s for s in snapshots if s.label == "project"), None) if paths else None
+        self.path_key = self.project.key if self.project is not None else _folded
+        self.sources = tuple(self.source_path(path) for path in dict.fromkeys(paths)) if owned is not None else ()
         self.out: list[FileChange] = []
         # Files already reported as overwritten, so a delete and the write
         # that follows it name a file once. A database write keeps its own
@@ -10108,11 +10169,162 @@ class _FileFinder:
     def paths(self, node: ast.AST) -> list[str] | _Unknown:
         return self.reader.paths(node, cell=self.cell)
 
+    def source_path(self, path: str) -> str | None:
+        """The resolved spelling of a concrete path. A saved filename may
+        itself contain glob characters, which are part of its name here."""
+        if any(marker in path for marker in (_RUN_TIME_PART, _HOLE, _NOT_LITERAL)):
+            return None
+        root = self.reader.project_root
+        if root is None and not os.path.isabs(path):
+            return posixpath.normpath(path)
+        return _real_path(_join(str(root or ""), path))
+
+    def check_source(self, paths: Iterable[str], folders: Sequence[str] | _Unknown, *, tree: bool = False) -> None:
+        """Keep the original run when a mutation can reach the saved source,
+        including a move or removal of a directory that contains it."""
+        if not self.sources:
+            return
+        for path in paths:
+            if _TEMP_PATH in path:
+                continue
+            bases = ("",) if os.path.isabs(path) else folders
+            if isinstance(bases, _Unknown):
+                self.reader.unsafe_script_write = True
+                return
+            for base in bases:
+                placed = _join(base, path)
+                real = self.source_path(placed)
+                if (real is None or any(self.reaches_source(real, source, tree=tree) for source in self.sources)
+                        or any(ch in placed for ch in "*?[") and self.glob_reaches_source(placed, tree=tree)):
+                    self.reader.unsafe_script_write = True
+                    return
+
+    def glob_reaches_source(self, pattern: str, *, tree: bool) -> bool:
+        """Whether a listing may select a source (or its parent for a
+        directory operation), even if the script does not exist yet.
+        Match both disk and normalized spellings, including patterns a
+        link in the listing can reach."""
+        project = self.project
+        if project is None:
+            return True
+        candidates = _through_links(pattern, project, whole=True, require_complete=True)
+        if _NOT_LITERAL in candidates:
+            return True
+        for source in self.sources:
+            if source is None:
+                return True
+            # Other hard links can lie outside the project snapshot and need
+            # not share any part of the source's name.
+            try:
+                if os.stat(source).st_nlink > 1:
+                    return True
+            except (FileNotFoundError, NotADirectoryError):
+                pass
+            except (OSError, ValueError):
+                return True
+            for candidate in candidates:
+                # _through_links supplies the resolved spellings too. Keep
+                # each pattern's wildcards intact for the lexical match.
+                placed = posixpath.normpath(_join(project.roots()[0], candidate))
+                for name, glob in zip(project._forms(source), project._forms(placed)):
+                    if glob_match(name, glob) or tree and glob_match(name, _join(glob, "**")):
+                        return True
+        return False
+
+    def reaches_source(self, path: str, source: str | None, *, tree: bool) -> bool:
+        if source is None or _unlike(source, path):
+            return True
+        name, target = self.path_key(source), self.path_key(path)
+        if name == target or tree and name.startswith(target.rstrip("/") + "/"):
+            return True
+        if not os.path.isabs(path):
+            return False
+        try:
+            # Existing names may be hard links to the same file.
+            return os.path.samefile(path, source)
+        except (FileNotFoundError, NotADirectoryError):
+            # A newly saved script or new output may not exist at check time.
+            return False
+        except (OSError, ValueError):
+            return True
+
+    def dated_output_name(self, target: ast.AST | None) -> bool:
+        """Whether a filename's variable fields are dates formatted without
+        separators. An arbitrary string field can introduce more path parts."""
+        for _ in range(_CALL_DEPTH):
+            if isinstance(target, ast.Name):
+                bindings = self.reader.bindings_of(target.id, node=target)
+                if len(bindings) != 1 or bindings[0].how != "value":
+                    return False
+                target = bindings[0].value
+            elif isinstance(target, ast.BinOp) and isinstance(target.op, ast.Div):
+                parents = self.reader.paths(target.left, cell=self.reader.cell_of(target.left))
+                if isinstance(parents, _Unknown) or any(_unreadable_text(path) for path in parents):
+                    return False
+                target = target.right
+            else:
+                break
+        if not isinstance(target, ast.JoinedStr) or any(_patches_a_module(c, self.reader) for c in self.reader.cells):
+            return False
+        for field in (v for v in target.values if isinstance(v, ast.FormattedValue)):
+            call, spec = field.value, field.format_spec
+            if not (isinstance(call, ast.Call) and not call.args and not call.keywords
+                    and self.reader.dotted(call.func) == "datetime.date.today" and field.conversion == -1):
+                return False
+            if spec is not None and not (isinstance(spec, ast.JoinedStr) and all(
+                isinstance(v, ast.Constant) and isinstance(v.value, str)
+                and re.fullmatch(r"(?:%[Yymd]|[-_.0-9])*", v.value)
+                for v in spec.values
+            )):
+                return False
+        return True
+
+    def may_write_source(
+        self, paths: list[str] | _Unknown, folders: Sequence[str] | _Unknown, target: ast.AST | None,
+    ) -> bool:
+        """Unresolved writes may reach the source. For a dated name with
+        known shape and directory, compare its pattern and check for links
+        among the matching entries already on disk."""
+        if isinstance(paths, _Unknown) or isinstance(folders, _Unknown) or not self.dated_output_name(target):
+            return True
+        for path in paths:
+            if _TEMP_PATH in path:
+                continue
+            for base in folders:
+                folder, name = posixpath.split(_join(base, path))
+                if _unreadable_text(folder):
+                    return True
+                parent = self.source_path(folder or ".")
+                if parent is None or not os.path.isabs(parent):
+                    return True
+                pattern = glob.escape(self.path_key(name)).replace(_RUN_TIME_PART, "*")
+                if any(source is None or not os.path.isabs(source) or (
+                    self.path_key(posixpath.dirname(source)) == self.path_key(parent)
+                    and glob_match(self.path_key(posixpath.basename(source)), pattern)
+                ) for source in self.sources):
+                    return True
+                try:
+                    with os.scandir(parent) as entries:
+                        for count, entry in enumerate(entries):
+                            if count >= _SCAN_LIMIT:
+                                return True
+                            if glob_match(self.path_key(entry.name), pattern):
+                                real = self.source_path(entry.path)
+                                if real is None or any(
+                                    self.reaches_source(real, source, tree=False) for source in self.sources
+                                ):
+                                    return True
+                except (FileNotFoundError, NotADirectoryError):
+                    continue
+                except (OSError, ValueError):
+                    return True
+        return False
+
     def unplaced(
         self, got: list[str] | _Unknown, *, node: ast.AST | None, cwds: Sequence[str] | _Unknown | None = None,
         unread: bool = True, target: ast.AST | None = None,
     ) -> None:
-        """Notes on the reader (`_Reader.unplaced_script_write`) a write at
+        """Notes on the reader (`_Reader.unsafe_script_write`) a write at
         `node` to paths `got` the check can't place, in the checked step: in
         the text of a script whose code may find where its file lies
         (`_Cell.own_file`); or, where the step runs the text of such a
@@ -10166,13 +10378,13 @@ class _FileFinder:
         ))
         script = self.cell.own_file or after or target is not None and _from_script_names(
             target, self.reader, unknown=isinstance(got, _Unknown),
-        )
+        ) or self.sources and self.may_write_source(got, folders, target)
         if not (script or self.cell.given) or target is not None and (
             _not_a_path(target, self.reader) or _reads_unset_file(target, self.reader)
         ):
             return
         if script:
-            self.reader.unplaced_script_write = True
+            self.reader.unsafe_script_write = True
         elif node is not None:
             self.reader.unplaced_given_writes.append(node)
 
@@ -10180,11 +10392,14 @@ class _FileFinder:
         self, got: list[str] | _Unknown, *, node: ast.AST, cwds: Sequence[str] | _Unknown | None = None,
         files_only: bool = False, existing_files: bool = False,
     ) -> _Targets:
-        # A delete or move at `node` of a path the check can't read is held
-        # as one picked when it runs.
+        # An unknown operand is carried in _Targets; add() applies the saved-source
+        # rule to it as it does for value-style calls and shell operands.
         self.unplaced(got, node=node, cwds=cwds, unread=False)
+        folders = _cwds_of(self.cell, self.reader) if cwds is None else cwds
+        if self.sources and not isinstance(got, _Unknown):
+            self.check_source(got, folders, tree=not (files_only or existing_files))
         self.note_write(got, cwds=cwds, into=False)
-        return _locate(got, self.snapshots, cwds=_cwds_of(self.cell, self.reader) if cwds is None else cwds,
+        return _locate(got, self.snapshots, cwds=folders,
                        files_only=files_only,
                        existing_files=existing_files, made=self.reader.made, disk=self.reader.disk)
 
@@ -10196,6 +10411,8 @@ class _FileFinder:
         self, action: Literal["delete", "rename", "move", "overwrite", "append"], targets: _Targets, node: ast.AST,
         *, held: bool = True, statements: tuple[SqlWrite, ...] = (),
     ) -> None:
+        if self.sources and targets.unknown:
+            self.reader.unsafe_script_write = True
         if not targets.found():
             return
         call = self.report.call if self.report is not None else scrub_output(self.cell.source(node))
@@ -10211,7 +10428,19 @@ class _FileFinder:
         # in source order: the card quotes a file's statements as they run.
         database_writes: list[ast.Call] = []
         for node in ast.walk(root) if self.owned is not None else _nodes_that_run(root):
-            if isinstance(node, ast.Attribute) and reader.dotted(node) in (*_DELETE_FUNCS, *_MOVE_FUNCS, *_LINK_FUNCS):
+            if self.sources and (
+                isinstance(node, ast.Call) and reader.dotted(node.func) == "functools.partial"
+                or isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+                and not (isinstance(parent := cell.parents.get(node), ast.Call) and parent.func is node)
+            ):
+                # A caller can invoke a bound partial without a direct call
+                # at this site. Inspect the file options it already carries.
+                for partial in reader.partials_of(node=node):
+                    self.check_file_partial(node, partial)
+            if (isinstance(node, ast.Attribute) or self.sources and isinstance(node, ast.Name)
+                    and isinstance(node.ctx, ast.Load)) and reader.dotted(node) in (
+                *_DELETE_FUNCS, *_MOVE_FUNCS, *_LINK_FUNCS,
+            ):
                 parent = cell.parents.get(node)
                 if not (isinstance(parent, ast.Call) and parent.func is node):
                     # Passed as a value, as in map(os.remove, ...): the target is
@@ -10250,6 +10479,8 @@ class _FileFinder:
         once the walk is done."""
         reader, cell = self.reader, self.cell
         name = reader.dotted(node.func)
+        if self.sources:
+            self.check_file_options(node, name)
         method = node.func.attr if isinstance(node.func, ast.Attribute) else ""
         if method in _LINK_METHODS:
             self.note_link(node, at=self.paths(node.func.value))
@@ -10275,9 +10506,11 @@ class _FileFinder:
             source = _target_arg(node, keywords=("src", "self"))
             if source is not None:
                 self.add(_MOVE_FUNCS[name], self.locate(self.paths(source), node=node), node)
-            self.note_overwrite(node)
+            self.note_overwrite(node, name)
         elif name in _COPY_FUNCS:
-            self.note_overwrite(node)
+            self.note_overwrite(node, name)
+        elif self.sources and name == "shutil.copytree":
+            self.check_copytree(node)
         elif name in _SHELL_FUNCS or name in _SPREAD_ARGV_FUNCS or name in _LIST_ARGV_FUNCS:
             self.shell(node)
         elif method == "unlink" and not node.args:
@@ -10299,6 +10532,91 @@ class _FileFinder:
             write = _file_write(node, reader)
             if write is not None and write.kind != "create":
                 self.overwrite(self.paths(write.target), node, append=write.kind == "append", target=write.target)
+            elif self.sources and write is None:
+                target = _opened_by_unread_mode(node, reader) or _made_file(node, reader)
+                if target is not None:
+                    got = self.paths(target)
+                    self.unplaced(got, node=node, target=target)
+                    if not isinstance(got, _Unknown):
+                        self.check_source(got, _cwds_of(cell, reader))
+
+    def file_option_name(self, func: ast.AST, name: str) -> str:
+        name = _os_name(name)
+        if name in _FILE_OPTION_APIS:
+            return name
+        return _os_name(self.reader.module_member(func, builtins=_FILE_OPTION_BUILTINS) or "")
+
+    def check_file_partial(self, node: ast.AST, partial: ast.Call) -> None:
+        head = partial.args[0]
+        name = self.file_option_name(head, self.reader.dotted(head))
+        if name not in _FILE_OPTION_APIS:
+            return
+        bound = ast.Call(func=head, args=partial.args[1:], keywords=partial.keywords)
+        self.check_file_options(bound, name, callback=True)
+        holder = _value_holder(node, self.cell)
+        if isinstance(holder, ast.Call) and self.reader.dotted(holder.func) == "functools.partial":
+            return
+        passed = _value_call_args(node, holder, self.reader)
+        if isinstance(passed, _Unknown):
+            self.reader.unsafe_script_write = True
+            return
+        for args in passed:
+            call = ast.Call(func=head, args=[*bound.args, *args.args], keywords=[*bound.keywords, *args.keywords])
+            self.check_file_options(call, name)
+
+    def check_file_options(self, call: ast.Call, name: str, *, callback: bool = False) -> None:
+        """A custom opener controls the selected file. A directory descriptor
+        controls a mutation's relative operand. For a partial passed on as a
+        callback even the eventual operands and flags may come from the caller."""
+        starred = any(isinstance(arg, ast.Starred) for arg in call.args)
+        if not (call.keywords or starred or len(call.args) >= 4):
+            return
+        name = self.file_option_name(call.func, name)
+        if name not in _FILE_OPTION_APIS:
+            return
+        options: dict[str, ast.AST] = {}
+        spread = False
+        for keyword in call.keywords:
+            if keyword.arg is not None:
+                options[keyword.arg] = keyword.value
+            elif isinstance(keyword.value, ast.Dict) and all(
+                isinstance(key, ast.Constant) and isinstance(key.value, str) for key in keyword.value.keys
+            ):
+                options.update((key.value, value) for key, value in zip(keyword.value.keys, keyword.value.values))
+            else:
+                spread = True
+        if name in _OPENER_POSITIONS:
+            index = _OPENER_POSITIONS[name]
+            positional = call.args[index] if len(call.args) > index and not starred else None
+            opener = options.get("opener", positional)
+            if opener is None:
+                self.reader.unsafe_script_write |= spread or starred
+            elif not (isinstance(opener, ast.Constant) and opener.value is None):
+                self.reader.unsafe_script_write = True
+            return
+        if not spread and _DIR_FD_KEYWORDS.isdisjoint(options):
+            return
+        if name in _DIR_FD_PAIR_MUTATORS:
+            operands = (("src_dir_fd", _ArgPlace(0, "src")), ("dst_dir_fd", _ArgPlace(1, "dst")))
+        elif name == "os.symlink":
+            operands = (("dir_fd", _ArgPlace(1, "dst")),)
+        else:
+            operands = (("dir_fd", _ArgPlace(0, "path")),)
+        if name == "os.open" and not callback:
+            flags = _ArgPlace(1, "flags").given(call) or options.get("flags")
+            if flags is not None and _flags_kind(flags, self.reader) not in ("append", "replace"):
+                return
+        for descriptor, place in operands:
+            value = options.get(descriptor)
+            if not (isinstance(value, ast.Constant) and value.value is None) and (value is not None or spread):
+                if callback:
+                    self.reader.unsafe_script_write = True
+                    return
+                target = place.given(call) or options.get(place.keyword)
+                paths = self.paths(target) if target is not None and not isinstance(target, ast.Starred) else _UNKNOWN
+                if isinstance(paths, _Unknown) or any(not os.path.isabs(path) for path in paths):
+                    self.reader.unsafe_script_write = True
+                    return
 
     def note_write(
         self, got: list[str] | _Unknown, *, cwds: Sequence[str] | _Unknown | None = None, into: bool,
@@ -10363,12 +10681,20 @@ class _FileFinder:
         given = _keyword(call, "input")
         stdin = None if given is None else _sql_text(given, reader)
         links = any(_runs_a_link_maker(command, depth=0, stdin=stdin) for command in commands)
-        modes: tuple[_WriteMode, ...] = ("files", "sources", "moved", *(("links",) if links else ()))
+        modes: tuple[_WriteMode, ...] = ("files", "sources", "moved", *(("links",) if links else ()),
+                                         *(("trees",) if self.sources else ()))
         # Command by command, so a move is read apart from the link it moves.
         for words, folders in (step for command in commands for step in (
             [(command, cwds)] if isinstance(command, list) else _commands_in_folders(command, cwds)
         )):
             found = {mode: _command_hook_write(words, cwds=folders, depth=0, mode=mode) for mode in modes}
+            if self.sources:
+                for write in (found["files"], found["moved"]):
+                    if write.unplaced:
+                        reader.unsafe_script_write = True
+                    self.check_source(write.paths, (".",))
+                tree = found["trees"]
+                self.check_tree_transfer(_UNKNOWN if tree.unplaced else tree.paths, (".",))
             placed = {mode: _UNKNOWN if f.unplaced else frozenset(map(_folded, f.paths)) for mode, f in found.items()}
             reader.step_writes.append((placed["files"], True))
             if found["files"].any or found["moved"].any:
@@ -10378,6 +10704,12 @@ class _FileFinder:
                 reader.step_moves.append((placed["sources"], placed["moved"], True))
             if links and found["links"].any:
                 reader.step_links.append((call, placed["links"]))
+                if self.sources:
+                    # A program that replaces the destination of a link can
+                    # replace the saved path itself without writing through it.
+                    if found["links"].unplaced:
+                        reader.unsafe_script_write = True
+                    self.check_source(found["links"].paths, (".",))
 
     def lookup(self, *, node: ast.AST) -> bool:
         """Whether `node` is a lookup `_plain_lookup` can't read, on a module,
@@ -10413,6 +10745,8 @@ class _FileFinder:
             return True
         for name in names:
             full = f"pathlib.Path.{name}" if on_path else f"{module}.{name}"
+            if self.sources and call is not None:
+                self.check_file_options(call, full)
             if call is None:
                 if full in _DELETE_FUNCS or full in _MOVE_FUNCS or full in _SHELL_FUNCS:
                     self.add("delete" if full not in _MOVE_FUNCS else _MOVE_FUNCS[full], _Targets(unknown=True), node)
@@ -10430,9 +10764,11 @@ class _FileFinder:
                     self.note_move(self.paths(receiver), self.paths(dest), follows=False)
                     self.overwrite(self.paths(dest), call, into=None)
                 elif not on_path:
-                    self.note_overwrite(call)
+                    self.note_overwrite(call, full)
             elif full in _COPY_FUNCS:
-                self.note_overwrite(call)
+                self.note_overwrite(call, full)
+            elif self.sources and full == "shutil.copytree":
+                self.check_copytree(call)
             elif full in _SHELL_FUNCS:
                 self.shell(call)
         return True
@@ -10440,8 +10776,9 @@ class _FileFinder:
     def delete(self, target: ast.AST, call: ast.Call, *, files_only: bool) -> None:
         """A delete; an overwrite when a write to the same path follows it."""
         got = self.paths(target)
-        rewritten = not isinstance(got, _Unknown) and bool(got) and set(got) <= self.written_after(call)
-        if rewritten:
+        if not isinstance(got, _Unknown) and got and set(got) <= self.written_after(call):
+            if self.sources and not files_only:
+                self.check_source(got, _cwds_of(self.cell, self.reader), tree=True)
             self.overwrite(got, call, into=False)
         else:
             self.add("delete", self.locate(got, node=call, files_only=files_only), call)
@@ -10473,7 +10810,7 @@ class _FileFinder:
         `into` None, the caller notes it as a move or copy (`note_move`)."""
         if into is not None:
             self.note_write(got, into=into)
-        if not append:
+        if self.sources or not append:
             self.unplaced(got, node=call, target=target)
         if isinstance(got, _Unknown):
             return
@@ -10566,7 +10903,29 @@ class _FileFinder:
             node = parent
         return written
 
-    def note_overwrite(self, call: ast.Call) -> None:
+    def check_tree_transfer(self, destinations: Iterable[str] | _Unknown, folders: Sequence[str] | _Unknown) -> None:
+        """A merged directory can write any descendant, including through
+        existing links or links the checked step creates."""
+        if isinstance(destinations, _Unknown):
+            self.reader.unsafe_script_write = True
+            return
+        contents = [_join(path, "**") for path in destinations]
+        if contents:
+            self.check_source(contents, folders, tree=True)
+            self.note_write(contents, cwds=folders, into=True)
+
+    def check_copytree(self, call: ast.Call) -> None:
+        starred = any(isinstance(arg, ast.Starred) for arg in call.args)
+        merge = _keyword(call, "dirs_exist_ok") if starred else _ArgPlace(6, "dirs_exist_ok").given(call)
+        spread = starred or any(k.arg is None for k in call.keywords)
+        if isinstance(merge, ast.Constant) and not merge.value or merge is None and not spread:
+            # The default exclusive directory creation fails at an existing destination.
+            return
+        dest = (_keyword(call, "dst") if any(isinstance(arg, ast.Starred) for arg in call.args[:2])
+                else _TREE_DESTINATIONS["copytree"].given(call))
+        self.check_tree_transfer(self.paths(dest) if dest is not None else _UNKNOWN, _cwds_of(self.cell, self.reader))
+
+    def note_overwrite(self, call: ast.Call, name: str) -> None:
         """A move or copy onto an existing file, an overwrite of it. A folder
         destination, one the walk recorded or a folder on disk now, as a link
         an earlier cell made to one, takes the source's name, and in the
@@ -10580,10 +10939,23 @@ class _FileFinder:
         # What a copy or `shutil.move` lands at a link to a folder lands in
         # the folder it points at, and a link moved or copied as a link lands
         # there; a rename replaces a link at its destination.
-        self.note_move(names, got, follows=_MOVE_FUNCS.get(self.reader.dotted(call.func)) != "rename")
+        self.note_move(names, got, follows=_MOVE_FUNCS.get(name) != "rename")
         if isinstance(got, _Unknown):
             self.unplaced(got, node=call, target=dest)
             return
+        if self.sources and name in _COPY_INTO_FOLDER:
+            # A folder made earlier in this step may not be on disk yet. These
+            # calls keep the input basename when they land inside such a folder.
+            # An unknown basename may select any immediate child of that folder.
+            leaves = {"*"} if isinstance(names, _Unknown) else {
+                os.path.basename(n.rstrip("/" + os.sep)) for n in names
+            }
+            leaves = {"*" if any(m in leaf for m in (_RUN_TIME_PART, _TEMP_PATH, _HOLE, _NOT_LITERAL))
+                      else leaf for leaf in leaves}
+            folders = _cwds_of(self.cell, self.reader)
+            landings = [_join(destination, leaf) for destination in got for leaf in leaves]
+            self.check_source(landings, folders)
+            self.note_write(landings, cwds=folders, into=True)
         expanded = []
         for d in got:
             for snap in self.snapshots:
@@ -10605,6 +10977,8 @@ class _FileFinder:
         the check can't read, or that reads them from its input, is held as
         picked when it runs."""
         cwds = _run_folders(call, self.reader, self.cell)
+        # note_program covers destinations. The steps below cover removal
+        # and move sources, including their whole tree for directory operands.
         self.note_program(call, cwds)
         for step in _shell_steps(call, self.reader, cwds=cwds):
             if _NOT_LITERAL in step.operands:
@@ -10627,11 +11001,14 @@ def _file_findings(
     that cell makes, reported at `report`, the call in the checked cell.
     `owned` is None for an earlier cell read for what it overwrote, as
     `_FileFinder` says."""
-    if not snapshots or all(s.is_empty() for s in snapshots):
+    empty = all(s.is_empty() for s in snapshots)
+    if empty and (owned is None or not reader.protects_script_source):
         return []
     finder = _FileFinder(reader, snapshots, cell=cell, report=report, owned=owned)
     finder.walk(cell.tree if root is None else root)
-    return finder.out
+    # In an empty turn the host is walked for links that may affect the
+    # saved source. Its ordinary file findings still have no snapshot to name.
+    return [] if empty and not finder.sources else finder.out
 
 
 # ── Shell commands ────────────────────────────────────────────────────────
@@ -12038,6 +12415,9 @@ _SCRIPT_STATEMENTS = (ast.Expr, ast.Assign, ast.AnnAssign, ast.AugAssign)
 # file. The text stays out of the run's words (`_SCRIPT_PRELUDE`), so this
 # only bounds how much the check reads.
 _SCRIPT_TEXT_LIMIT = 24_000
+# Restricted module names also go through _Modules.unread when an import's
+# target is resolved. Keep the textual guard for names used without an import.
+_SCRIPT_UNREAD_MODULES = frozenset({"multiprocessing", "_multiprocessing", "concurrent", "ctypes", "_ctypes", "_winapi"})
 # The words that keep a script unread when its text, or a string literal in
 # it, holds one. The literal is read as Python joins it, so `"multi"
 # "processing"` holds one. `multiprocessing` and `concurrent` may start a
@@ -12171,6 +12551,25 @@ _SCRIPT_PRELUDE = (
     "exec(_anton_run())\n"
 )
 
+# Executed in a private dict with the path argument and the receipt as globals.
+# A direct source file leaves sys.path alone. The standard runpy helper sets
+# the temporary module and argv[0], restores both, and returns a globals copy.
+_RUN_PATH_PRELUDE = (
+    "import os, runpy, sys\n"
+    "if original is not runpy.run_path:\n"
+    "    raise RuntimeError('anton: runpy.run_path changed after the write check read it')\n"
+    "name = os.fsdecode(path)\n"
+    "if os.path.normcase(os.path.realpath(os.getcwd())) != folder "
+    "or os.path.normcase(os.path.realpath(name)) != source or not os.path.isfile(name):\n"
+    "    raise RuntimeError(f'anton: {name!r} did not run: its location changed after the write check read it')\n"
+    "with open(name, encoding='utf-8', errors='surrogateescape') as file:\n"
+    "    if file.read(len(text) + 1) != text:\n"
+    "        raise RuntimeError(f'anton: {name!r} did not run: it changed after the write check read it')\n"
+    "code = compile(text, name, 'exec', dont_inherit=True)\n"
+    "result = runpy._run_module_code(code, mod_name='<run_path>', pkg_name='', "
+    "script_name=name if sys.version_info >= (3, 12) else path)\n"
+)
+
 
 @dataclass(frozen=True)
 class _Script:
@@ -12179,23 +12578,26 @@ class _Script:
     `_exec_script`): its `text`; the folder a `cwd=` runs it in
     (`_Cell.folder`); the folders under the project an import in it may
     reach (`_Cell.search`); the script as the card names it, "" for a
-    name's text, which the step doesn't save (`_exec_script`); and how the
+    name's text (`_exec_script`); the actual saved paths its code must not
+    change (`paths`); and how the
     pad runs the text: through `-c` and the prelude, with the real folder
     the check read the run in (`real_folder`), the real folder it read the
     script in (`real_own`) and the text's SHA-256, after
     the program's word in the run's words `node` (`argv`), or as the text
-    in place of the code `node` (`source`); and whether its code may find
-    where its file lies (`_Cell.own_file`)."""
+    in place of the code `node` (`source`), or through a direct runpy call
+    whose source file and working folder are verified before its text runs
+    (`run_path`). Its code may find its file where `own_file` is set."""
 
     text: str
     folder: str | None
     search: tuple[str, ...]
     name: str
     node: ast.AST
-    kind: Literal["argv", "source"]
+    kind: Literal["argv", "source", "run_path"]
     real_folder: str = ""
     real_own: str = ""
     own_file: bool = False
+    paths: tuple[str, ...] = ()
 
 
 def _same_step_script(call: ast.Call, name: str, reader: _Reader) -> _Script | None:
@@ -12283,7 +12685,54 @@ def _same_step_script(call: ast.Call, name: str, reader: _Reader) -> _Script | N
         return None
     search = tuple(dict.fromkeys(f for f in (own, runs_in) if f))
     return _checked_script(text, folder=folder, search=search, name=_script_name(path, reader), node=call.args[0],
-                           kind="argv", real_folder=real_folder, real_own=real_own, apart=own != runs_in)
+                           kind="argv", real_folder=real_folder, real_own=real_own, apart=own != runs_in, paths=(path,))
+
+
+def _run_path_script(call: ast.Call, reader: _Reader) -> _Script | None:
+    """A direct runpy call on one source file the step writes from a literal.
+
+    A standalone call discards the fresh module's globals. A final assignment
+    may return them to the pad. Later steps treat that dictionary like any
+    other runpy result, including the callables it may contain.
+    """
+    func = call.func
+    if not (reader.swaps and isinstance(func, ast.Attribute) and func.attr == "run_path"
+            and isinstance(func.value, ast.Name) and reader.import_of(func.value) == "runpy"
+            and len(call.args) == 1 and not isinstance(call.args[0], ast.Starred) and not call.keywords):
+        return None
+    cell = reader.cell_of(call)
+    at = _top_index(call, cell) if _conversation_cell(cell) else None
+    if at is None or reader.cwds != ["."] or reader.project_root is None or reader.points_python:
+        return None
+    statement = cell.tree.body[at]
+    discarded = isinstance(statement, ast.Expr) and statement.value is call
+    captured = (isinstance(statement, ast.Assign) and statement.value is call and len(statement.targets) == 1
+                and isinstance(statement.targets[0], ast.Name) and at == len(cell.tree.body) - 1)
+    if not (discarded or captured and cell is reader.current):
+        return None
+    if (reader.runners_rebound or _bound_aside_before(func.value.id, at, cell=cell, reader=reader)
+            or any(_patches_a_module(c, reader, run_path=True) for c in reader.cells if not c.launched)):
+        return None
+    paths = reader.paths(call.args[0], cell=cell)
+    if isinstance(paths, _Unknown) or len(paths) != 1:
+        return None
+    raw = paths[0]
+    if (not raw.endswith(".py") or _unplaced_script(raw) or ".." in raw.split("/") or "\\" in raw
+            or ntpath.splitdrive(raw)[0]):
+        return None
+    path = posixpath.normpath(raw)
+    own = _in_project(posixpath.dirname(path) or ".", reader)
+    if own is None or not _plain_folder(own or ".", reader):
+        return None
+    actual = os.path.join(reader.project_root, own, posixpath.basename(path))
+    if os.path.islink(actual) or cell is reader.current and os.path.lexists(actual):
+        return None
+    folder, real_own = _real_folder(reader.project_root, ""), _real_folder(reader.project_root, own)
+    if folder is None or real_own is None:
+        return None
+    return _checked_script(_written_text(path, before=at, cell=cell, reader=reader), folder=None, search=(),
+                           name=_script_name(path, reader), node=call, kind="run_path", real_folder=folder,
+                           real_own=real_own, own_file=True, paths=(path,))
 
 
 def _bound_aside_before(name: str, at: int, *, cell: _Cell, reader: _Reader, member: bool = False) -> bool:
@@ -12398,8 +12847,8 @@ def _exec_script(source: ast.AST, reader: _Reader) -> _Script | None:
     counts too. None for any other code, and for a read of a path
     `_unplaced_script` names, or of any path once a cell changes folder
     (`_Reader.cwds`) or sets a Python start-up setting
-    (`_Reader.points_python`). A name's text is no script the step saves,
-    so the card names none for it, whatever file name compile() is given."""
+    (`_Reader.points_python`). For a name's text the card shows no filename.
+    Any matching save in the step still counts as a source for its writes."""
     if not reader.swaps or reader.runners_rebound:
         return None
     cell = reader.cell_of(source)
@@ -12415,6 +12864,17 @@ def _exec_script(source: ast.AST, reader: _Reader) -> _Script | None:
         return None
     if isinstance(source, ast.Name):
         text, name = _bound_text(source, cell=cell, reader=reader), ""
+        if text is None:
+            return None
+        # A bound string can be saved and handed straight to exec/compile.
+        # Protect each matching save even though this form doesn't read a file.
+        saved_text = _read_back(text, None)
+        saved = tuple(dict.fromkeys(
+            write[0] for statement in cell.tree.body[:at]
+            if (write := _literal_write(statement, cell=cell, reader=reader)) is not None and write[1] == saved_text
+        ))
+        if saved and reader.cwds != ["."]:
+            return None
     else:
         read = _read_path(source, reader)
         if read is None or reader.cwds != ["."] or reader.points_python:
@@ -12424,6 +12884,7 @@ def _exec_script(source: ast.AST, reader: _Reader) -> _Script | None:
             return None
         path = posixpath.normpath(paths[0])
         text, name = _written_text(path, before=at, cell=cell, reader=reader), _script_name(path, reader)
+        saved = (path,)
     # Its code may find where its file lies through the file name compile()
     # is handed, which its code's frames give (`co_filename`), a `__file__`
     # the namespace gives it, or, when its text reads a way to one
@@ -12432,7 +12893,8 @@ def _exec_script(source: ast.AST, reader: _Reader) -> _Script | None:
     own_file = runs.args[0] is not source or any(
         isinstance(key, ast.Constant) and key.value == "__file__" for given in named for key in given.keys
     ) or text is not None and _SELF_LOCATION_SIGNS.search(text) is not None
-    return _checked_script(text, folder=None, search=(), name=name, node=source, kind="source", own_file=own_file)
+    return _checked_script(text, folder=None, search=(), name=name, node=source, kind="source",
+                           own_file=own_file, paths=saved)
 
 
 def _exec_call_of(source: ast.AST, cell: _Cell, reader: _Reader) -> ast.Call | None:
@@ -12940,8 +13402,8 @@ def _code_names(tree: ast.AST, *, depth: int = 0) -> set[str]:
 
 def _checked_script(
     text: str | None, *, folder: str | None, search: tuple[str, ...], name: str, node: ast.AST,
-    kind: Literal["argv", "source"], real_folder: str = "", real_own: str = "", apart: bool = False,
-    own_file: bool = False,
+    kind: Literal["argv", "source", "run_path"], real_folder: str = "", real_own: str = "", apart: bool = False,
+    own_file: bool = False, paths: tuple[str, ...] = (),
 ) -> _Script | None:
     """The script of `text`, when the check reads it in place of its file:
     one that parses, with no NUL, within `_SCRIPT_TEXT_LIMIT` bytes, with
@@ -12954,7 +13416,7 @@ def _checked_script(
     other text, or none. Its code may find where its file lies
     (`_Script.own_file`) when Python runs it as a file, or as `own_file`
     says for text exec() runs (`_exec_script`)."""
-    pattern = _SCRIPT_UNREAD_SIGNS[kind]
+    pattern = _SCRIPT_UNREAD_SIGNS["source" if kind == "run_path" else kind]
 
     def signs(found: str) -> bool:
         return bool(pattern.search(found) or apart and _SYS_PATH_SIGNS.search(found))
@@ -12973,7 +13435,7 @@ def _checked_script(
     if any(map(signs, strings)):
         return None
     return _Script(text=text, folder=folder, search=search, name=name, node=node, kind=kind,
-                   real_folder=real_folder, real_own=real_own, own_file=own_file or kind == "argv")
+                   real_folder=real_folder, real_own=real_own, own_file=own_file or kind == "argv", paths=paths)
 
 
 def _defines_class(tree: ast.AST, *, depth: int = 0) -> bool:
@@ -13235,7 +13697,9 @@ def _step_scripts(cell: _Cell, reader: _Reader) -> list[_Script]:
     as `_python_launch` reads it."""
     out: list[_Script] = []
     for call in cell.calls:
-        if _last_name(call.func) in _SCRIPT_RUN_NAMES or _last_name(call.func) in reader.runner_aliases:
+        if _last_name(call.func) == "run_path":
+            script = _run_path_script(call, reader)
+        elif _last_name(call.func) in _SCRIPT_RUN_NAMES or _last_name(call.func) in reader.runner_aliases:
             name = reader.dotted(call.func)
             if name not in _SCRIPT_LAUNCHERS:
                 name = reader.module_member(call.func) or ""
@@ -13256,7 +13720,8 @@ def _run_code(code: str, scripts: Sequence[_Script]) -> str | None:
     SHA-256, all literals, right after the comma that ends the program's
     word, so a path word in brackets of its own stays one word. A read or a
     name (`source`) becomes the text in brackets, with the line breaks the
-    code it replaces spanned. None when the result doesn't parse."""
+    code it replaces spanned. A runpy call verifies the file and runs its
+    checked text in a temporary module. None when the result doesn't parse."""
     data = heal_surrogate_source(code).encode("utf-8")
     starts = [0]
     for line in data.splitlines(keepends=True):
@@ -13268,6 +13733,22 @@ def _run_code(code: str, scripts: Sequence[_Script]) -> str | None:
     edits: list[tuple[int, int, str]] = []
     for script in scripts:
         node = script.node
+        if script.kind == "run_path":
+            # Replace only the callable. Python still evaluates its original
+            # path argument once in the caller, including across line breaks.
+            func = node.func
+            start, end = offset(func.lineno, func.col_offset), offset(func.end_lineno, func.end_col_offset)
+            original = data[start:end].decode("utf-8")
+            source = os.path.normcase(os.path.join(script.real_own, posixpath.basename(script.paths[0])))
+            # _run_code executes the prelude with ordinary builtins in this
+            # private dict and returns it. No helper name enters the pad.
+            runner = (
+                f"(lambda module, original: lambda path: module._run_code({_RUN_PATH_PRELUDE!r}, "
+                f"{{'original': original, 'path': path, 'folder': {script.real_folder!r}, "
+                f"'source': {source!r}, 'text': {script.text!r}}})['result'])({func.value.id}, {original})"
+            )
+            edits.append((start, end, runner))
+            continue
         if script.kind == "source":
             breaks = "\n" * (node.end_lineno - node.lineno)
             edits.append((offset(node.lineno, node.col_offset), offset(node.end_lineno, node.end_col_offset),
@@ -14565,6 +15046,7 @@ class _ExecCellKey(NamedTuple):
     given: tuple[str, ...] = ()
     apart: bool = False
     own_file: bool = False
+    script_paths: tuple[str, ...] | None = None
 
 
 class _ExecCells:
@@ -14842,6 +15324,9 @@ class _ExecReading:
                 elif source is not None and not texts:
                     script = _exec_script(source, reader)
                     texts = [] if script is None else [script.text]
+                elif not builtin and _last_name(node.func) == "run_path":
+                    script = _run_path_script(node, reader)
+                    texts = [] if script is None else [script.text]
                 elif not builtin and len(texts) > 1:
                     # A runner's setup and statement run in one namespace.
                     texts = ["\n".join(texts)]
@@ -14855,7 +15340,13 @@ class _ExecReading:
                 if script is not None:
                     read.scripts.append(script)
                 place = _exec_place(node, code.cell, reader) if builtin else _ExecPlace(shared=False)
+                if script is not None and script.kind == "run_path":
+                    place = _ExecPlace(shared=False, given=("__file__", "__name__", "__package__", "__spec__",
+                                                            "__cached__", "__loader__", "__doc__"))
                 own_file = code.cell.own_file or script is not None and script.own_file
+                script_paths = code.cell.script_paths
+                if script is not None:
+                    script_paths = tuple(dict.fromkeys((*(script_paths or ()), *script.paths)))
                 # A call inside a def runs when the def is called.
                 runs_at = (node.lineno, node.col_offset)
                 if code.root is code.cell.tree and code.cell.scope_of(node) is not None:
@@ -14873,7 +15364,8 @@ class _ExecReading:
                         folder=script.folder if script is not None and script.kind == "argv" else code.cell.folder,
                         search=script.search if script is not None and script.kind == "argv" else code.cell.search,
                         script=script.name if script is not None else code.cell.script, given=place.given,
-                        apart=place.apart, own_file=own_file)
+                        apart=place.apart, own_file=own_file,
+                        script_paths=script_paths)
                     # Literal code an earlier cell runs doesn't change, so its
                     # parsed cell is kept across checks; the checked cell's own
                     # changes each cell, so it is built fresh.
@@ -15021,7 +15513,8 @@ def _exec_cell(key: _ExecCellKey) -> _Cell | None:
     return _Cell(tree, key.text, next(_EXEC_INDEXES), host_line=key.host_line, launched=key.launched,
                  host=key.host, shared=key.shared, namespace=key.namespace, order=key.order, inherits=key.inherits,
                  surely_run=key.surely_run, parent_order=key.parent_order, folder=key.folder, search=key.search,
-                 script=key.script, given=key.given, apart=key.apart, own_file=key.own_file)
+                 script=key.script, given=key.given, apart=key.apart, own_file=key.own_file,
+                 script_paths=key.script_paths)
 
 
 def _unread_exec_at(node: ast.AST, reader: _Reader, cell: _Cell, *, read: _ExecRead) -> ast.AST | None:
@@ -15699,20 +16192,27 @@ def _copied_tree_into(words: list[str]) -> str | None:
     return dest if folder or tree else None
 
 
-def _copied_contents_into(words: list[str]) -> str | None:
+def _copied_contents_into(words: list[str], *, include_recursive: bool = False) -> str | None:
     """The folder a copy command, by its words (`_TREE_COPY_PROGRAMS`), puts
     a folder's own files into, under names the check can't read: its last
     operand, where a source is a listing's wildcard or ends with `/` or `/.`,
     as `cp hooks/* lib/`, `cp -r hooks/. lib/` and `rsync -a hooks/ lib/`
-    do. None for any other command."""
+    do. With `include_recursive`, also include explicit recursive and
+    archive transfers, whose source can be a directory. None for any other command."""
     bare, _ = _command_words(words)
     if len(bare) < 3 or _program_name(bare[0]) not in _TREE_COPY_PROGRAMS:
         return None
-    operands = [w for w in bare[1:] if not w.startswith("-")]
-    if len(operands) < 2:
-        return None
-    contents = any(s.endswith(("/", "/.")) or s == "." or "*" in s or "?" in s or "[" in s for s in operands[:-1])
-    return operands[-1] if contents else None
+    flags, operands, dest = _split_flags(bare[1:], takes_target=_program_name(bare[0]) != "rsync")
+    if dest is None:
+        if len(operands) < 2:
+            return None
+        *operands, dest = operands
+    recursive = include_recursive and any(
+        flag in ("--recursive", "--archive", "--files-from") or flag.startswith("--files-from=")
+        or not flag.startswith("--") and any(ch in flag for ch in "rRa") for flag in flags
+    )
+    contents = any(s.endswith(("/", "/.")) or s == "." or "*" in s or "?" in s or "[" in s for s in operands)
+    return dest if recursive or contents else None
 
 
 def _cloned_into(words: list[str]) -> str | None:
@@ -15924,6 +16424,15 @@ class _Modules:
             self._reach = (self.stored, _StoredReach.of(self.stored))
         return self._reach[1]
 
+    def in_script(self, cell: _Cell) -> bool:
+        return cell.script_paths is not None or self._reader.called_from_script
+
+    def from_unread(self, node: ast.ImportFrom, *, cell: _Cell) -> bool:
+        if node.level:
+            # A checked script or its helper may supply a package namespace.
+            return self.in_script(cell)
+        return bool(node.module) and self.unread(node.module, cell=cell)
+
     def unread(self, module: str, *, cell: _Cell) -> bool:
         """Whether importing `module` in `cell` may run code the check can't
         read. A relative name counts, since the check can't place its
@@ -15941,6 +16450,10 @@ class _Modules:
         if self.stored and self._stored_reach().reaches(module, cell.order):
             return True
         top = module.partition(".")[0]
+        # Imports in a script and its helper calls share the restriction,
+        # including targets computed by _imports_unread.
+        if top in _SCRIPT_UNREAD_MODULES and self.in_script(cell):
+            return True
         if not top:
             return False
         if cell.launched and self.shadows_python(cell):
@@ -16048,7 +16561,7 @@ class _Modules:
         importer (`_Cell.looked_up`), loads a module the check can't read."""
         return any(
             any(self.unread(a.name, cell=cell) for a in node.names) if isinstance(node, ast.Import)
-            else not node.level and bool(node.module) and self.unread(node.module, cell=cell)
+            else self.from_unread(node, cell=cell)
             for cell in cells for node in cell.signs.imports
         ) or any(self.unread(node.id, cell=cell) for cell in cells for node in cell.looked_up)
 
@@ -16686,12 +17199,19 @@ def _imports_unread(call: ast.Call, reader: _Reader, cell: _Cell, *, modules: _M
     `pkgutil.resolve_name` or `pydoc.locate` target names the module before
     its colon. A name read as no text at all imports nothing only where it
     is a parameter of a function nothing calls (`_never_given`), and so
-    does a relative name given no package. A call given no name but a
+    does a relative name given no package in an ordinary pad cell. Checked
+    scripts keep unresolved package-relative imports unread. A call given no name but a
     `**` mapping takes its name from that mapping, which the check doesn't
     read."""
     member = reader.module_member(call.func)
     if member == "pkgutil.walk_packages":
         return _walk_packages_unread(call, reader, cell, modules=modules)
+    if modules.in_script(cell) and member is not None and member.endswith("__import__"):
+        # The fifth argument selects the package-relative import level.
+        level = call.args[4] if len(call.args) > 4 else _keyword(call, "level")
+        if (level is not None and not (isinstance(level, ast.Constant) and level.value == 0)
+                or any(isinstance(arg, ast.Starred) for arg in call.args) or any(k.arg is None for k in call.keywords)):
+            return True
     target = _target_arg(call, keywords=("name", "path"))
     if target is None:
         return any(k.arg is None for k in call.keywords)
@@ -16703,9 +17223,8 @@ def _imports_unread(call: ast.Call, reader: _Reader, cell: _Cell, *, modules: _M
     if texts == []:
         return not _never_given(target, reader)
     if texts and all(text.startswith(".") for text in texts) and len(call.args) < 2 and not call.keywords:
-        # A relative name with no package to read it in: the import fails
-        # before it loads anything.
-        return False
+        # An ordinary pad cell has no package. A script can supply one.
+        return modules.in_script(cell)
     return texts is None or any(modules.unread(text.partition(":")[0], cell=cell) for text in texts)
 
 
@@ -16737,6 +17256,8 @@ def _runs_unread(call: ast.Call, reader: _Reader, cell: _Cell, *, read: _ExecRea
     if reader.module_member(func) in _APP_RUNNERS:
         return _app_runner_unread(call, reader)
     name = reader.module_member(func) if _runner_named(func, reader) else None
+    if name == "runpy.run_path" and id(call) in read.tried:
+        return False
     if name == _SITE_DIR_ADDER:
         return _adds_unread_site(call, reader, cell, modules=modules)
     if name in _CODE_RUNNERS or name is not None and name.startswith(_PYAPI_FUNCS):
@@ -17534,8 +18055,7 @@ def _unread_run_at(node: ast.AST, reader: _Reader, cell: _Cell, *, read: _ExecRe
     if isinstance(node, ast.Import):
         return any(modules.unread(a.name, cell=cell) for a in node.names)
     if isinstance(node, ast.ImportFrom):
-        # A relative import fails in the pad's cells: they are no package's.
-        return not node.level and bool(node.module) and modules.unread(node.module, cell=cell)
+        return modules.from_unread(node, cell=cell)
     if isinstance(node, (ast.Name, ast.Attribute, ast.Subscript)):
         if node in cell.looked_up and modules.unread(node.id, cell=cell):
             return True
@@ -17809,7 +18329,7 @@ def _commands_in_folders(
 # write; every other file it may write but one a link, copy or move lands;
 # what a `cp` or `mv` copies or moves, or where it lands it; or the links an
 # `ln` or a `mklink` makes (`_FileFinder.note_program`).
-_WriteMode = Literal["hooks", "files", "sources", "moved", "links"]
+_WriteMode = Literal["hooks", "files", "sources", "moved", "links", "trees"]
 
 
 def _command_hook_write(
@@ -17844,12 +18364,15 @@ def _command_hook_write(
             out = out.joined(_command_hook_write(command.words, cwds=folders, depth=depth, mode=mode))
     if mode == "links":
         targets = [] if verb not in _LINK_PROGRAMS else _copy_landings(bare[1:]) if verb == "ln" else [_NOT_LITERAL]
+    elif mode == "trees":
+        tree = _copied_contents_into(bare, include_recursive=True)
+        targets = [tree] if tree is not None else []
     elif mode in ("sources", "moved"):
         targets = ([] if verb not in _TREE_COPY_PROGRAMS
                    else _copy_sources(bare[1:]) if mode == "sources" else _copy_landings(bare[1:]))
     else:
         targets = ([] if mode == "files" and verb in (*_LINK_PROGRAMS, *_COPYING_PROGRAMS)
-                   else _copy_landings(bare[1:]) if verb in _COPYING_PROGRAMS
+                   else _copy_landings(bare[1:], hooks=mode == "hooks") if verb in _COPYING_PROGRAMS
                    else _download_landings(verb, bare[1:]) if verb in _DOWNLOAD_FOLDER_FLAGS
                    else [w.removeprefix("of=") for w in bare[1:] if verb != "dd" or w.startswith("of=")]
                    if verb in _FILE_WRITING_PROGRAMS else [])
@@ -17891,12 +18414,12 @@ def _copy_sources(args: list[str]) -> list[str]:
     return operands if into is not None else operands[:-1]
 
 
-def _copy_landings(args: list[str]) -> list[str]:
+def _copy_landings(args: list[str], *, hooks: bool = False) -> list[str]:
     """Where a copy, move or link command (`_COPYING_PROGRAMS`), by its
     words past the program, may land a file: its destination, the folder
     its `-t` or `--target-directory` names or else its last operand; and,
     as that may be a folder, each source under it by its own name, unless
-    the destination names a startup hook (`_is_startup_hook`), as a file
+    a hook check's destination names a startup hook (`_is_startup_hook`), as a file
     does. Given one operand, `ln` makes its link in the working folder
     under the operand's last name, where `cp` and `mv` fail. A source the
     check can't read stays as it is, since it may land under any name."""
@@ -17905,7 +18428,7 @@ def _copy_landings(args: list[str]) -> list[str]:
         if len(operands) < 2:
             return [word if _unreadable_word(word) else ntpath.basename(word.rstrip("/\\")) for word in operands]
         *operands, into = operands
-        if _is_startup_hook(into) and not _unreadable_word(into):
+        if hooks and _is_startup_hook(into) and not _unreadable_word(into):
             return [into]
     return [into, *(
         word if _unreadable_word(word) else f"{into.rstrip('/')}/{ntpath.basename(word)}" for word in operands
@@ -18989,9 +19512,7 @@ def _filled_names(node: ast.AST, at: _Unread) -> set[str]:
     if isinstance(node, ast.Import):
         return {a.asname or a.name.partition(".")[0] for a in node.names if at.modules.unread(a.name, cell=at.cell)}
     if isinstance(node, ast.ImportFrom):
-        if node.level or not node.module or not at.modules.unread(node.module, cell=at.cell):
-            return set()
-        return set(_import_names(node))
+        return set(_import_names(node)) if at.modules.from_unread(node, cell=at.cell) else set()
     if isinstance(node, ast.Call):
         if _sets_code(node):
             target = node.args[0]
@@ -19038,7 +19559,8 @@ def _build_defined(
     tainting = [c for c in cells if start is not None and c.order >= start]
     bound = frozenset(name for cell in cells if cell.host not in errored for name in cell.signs.bound_aside)
     surely = [_StarImport(cell=cell, node=n) for cell in cells if cell.host not in errored for n in cell.signs.imports
-              if isinstance(n, ast.ImportFrom) and n.module and any(a.name == "*" for a in n.names)
+              if isinstance(n, ast.ImportFrom) and n.module and not (n.level and modules.in_script(cell))
+              and any(a.name == "*" for a in n.names)
               and _star_runs_surely(n, cell)]
     rebound: dict[str, ast.AST] = {}
     for cell in sorted(cells, key=lambda c: c.order):
@@ -19631,7 +20153,7 @@ class _CellRead:
         # What each scan past a limit found (`past_the_limit`): by the
         # function's id where the scan asked nothing of the call, else by
         # the visit, so a body is scanned once per set of arguments at most.
-        self._scanned: dict[int, _Scan] = {}
+        self._scanned: dict[tuple[int, tuple[str, ...] | None], _Scan] = {}
         self._scanned_at: dict[_Visit, _Scan] = {}
 
     def run(self) -> None:
@@ -19653,7 +20175,8 @@ class _CellRead:
             for callee in (*_earlier_function_uses(reader, cell.tree, cell), *uses.callees):
                 use = callee.use
                 report = _Report(line=cell.host_line or use.lineno, call=scrub_output(cell.source(use)),
-                                 script=cell.script, script_may_call=_script_may_call(use, cell, reader))
+                                 script=cell.script, script_may_call=_script_may_call(use, cell, reader),
+                                 script_paths=cell.script_paths)
                 self.read_function(callee, report=report, chain=())
 
     def skips(self, visit: _Visit, chain: tuple[_Visit, ...], *, guessed: bool = False) -> bool:
@@ -19680,7 +20203,7 @@ class _CellRead:
         already."""
         func = callee.func
         reader, inputs = self.reader, self.inputs
-        visit = _Visit.of(callee, reader)
+        visit = _Visit.of(callee, reader, report.script_paths)
         guessed = guessed or callee.guessed
         again = any(v.func == visit.func for v in chain)
         if self.skips(visit, chain, guessed=guessed) or callee.past and again:
@@ -19699,7 +20222,7 @@ class _CellRead:
         if again:
             self._reread[visit.func] = self._reread.get(visit.func, 0) + 1
         home = reader.cell_of(func)
-        with reader.calling(func, callee.call, bound=callee.bound):
+        with reader.calling(func, callee.call, bound=callee.bound, from_script=report.script_paths is not None):
             # The function's own code, then each cell of literal code it
             # passes to exec(), read whole.
             for code in inputs.literal_code.with_ran(home, func):
@@ -19729,24 +20252,25 @@ class _CellRead:
         such a chain may be none the cell runs."""
         func = callee.func
         reader = self.reader
-        visit = _Visit.of(callee, reader)
+        visit = _Visit.of(callee, reader, report.script_paths)
         # The chain an inner call would be read at.
         inner_chain = (*chain, visit)
-        with reader.calling(func, callee.call, bound=callee.bound):
-            scan = self._scanned.get(id(func)) or self._scanned_at.get(visit)
+        with reader.calling(func, callee.call, bound=callee.bound, from_script=report.script_paths is not None):
+            scope = (id(func), report.script_paths)
+            scan = self._scanned.get(scope) or self._scanned_at.get(visit)
             if scan is None:
                 asks = reader.call_asks
                 with reader.afresh():
                     scan = self.scan(callee, report=report)
                 # A scan that asked nothing of the call reads alike at any call.
                 if reader.call_asks == asks:
-                    self._scanned[id(func)] = scan
+                    self._scanned[scope] = scan
                 else:
                     self._scanned_at[visit] = scan
             if scan.writes:
                 return True
             return not guessed and any(
-                c.func is not func and not self.skips(inner := _Visit.of(c, reader), inner_chain)
+                c.func is not func and not self.skips(inner := _Visit.of(c, reader, report.script_paths), inner_chain)
                 and not self.reread_out(inner, inner_chain) for c in scan.calls
             )
 
@@ -19995,12 +20519,8 @@ def find_cell_writes(
     )
     read = _CellRead(reader, inputs=inputs, files_only=False)
     read.run()
-    if reader.unplaced_script_write:
-        # A script the step saves and runs may write a path the check
-        # can't place (`_FileFinder.unplaced`): the step is read as without
-        # the swap, so on its Approve it runs as written, and the run picks
-        # the path.
-        return find_cell_writes(code=code, earlier=earlier, snapshots=snapshots, http_rules=http_rules)
+
+    unsafe_script_write = reader.unsafe_script_write
     link = _write_through_link(reader)
     if link is not None:
         # A change of the step may pass, through a link it makes, to a file
@@ -20027,7 +20547,10 @@ def find_cell_writes(
         wide.made = reader.made
         maybe = _CellRead(wide, inputs=inputs, files_only=True)
         maybe.run()
-        if not wide.past_limit:
+        if wide.unsafe_script_write or (wide.protects_script_source and _write_through_link(wide) is not None):
+            # The errored cell may have left a binding or link that reaches the source.
+            unsafe_script_write = True
+        if not wide.past_limit or unsafe_script_write:
             files += _added_holds(found=files, maybe=maybe.files)
             unread += maybe.past_cap
             stops += maybe.past_cap
@@ -20059,6 +20582,19 @@ def find_cell_writes(
         ),
         scripts=tuple(dict.fromkeys(script.name for script in scripts if script.name)),
     )
+    if unsafe_script_write:
+        # Approval covers the original step. A policy that waives unread-only
+        # cards must still hold the operations the saved-source analysis found.
+        plain = find_cell_writes(code=code, earlier=earlier, snapshots=snapshots, http_rules=http_rules)
+        return plain.model_copy(update={
+            "unchecked": True,
+            "files": (*plain.files, *_added_holds(found=list(plain.files), maybe=files)),
+            "sql": tuple(dict.fromkeys((*plain.sql, *writes.sql))),
+            "calls": tuple(dict.fromkeys((*plain.calls, *writes.calls))),
+            "http": tuple(dict.fromkeys((*plain.http, *writes.http))),
+            "stopped": plain.stopped or writes.stopped,
+            "writes_startup_hook": plain.writes_startup_hook or writes.writes_startup_hook,
+        })
     if not writes.unchecked:
         # A step the check read whole runs the text it read. One it couldn't
         # runs as written: on the Approve that showed its code, or with no
