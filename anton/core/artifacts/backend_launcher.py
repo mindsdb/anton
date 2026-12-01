@@ -315,14 +315,23 @@ async def launch_artifact_backend(
     ds_env: dict[str, str] | None = None,
     health_path: str = "/",
     health_timeout: float = 10.0,
+    reuse_running: bool = False,
 ) -> dict | str:
     """Launch the artifact's backend script in its scratchpad venv.
 
-    Returns a dict `{slug, port, pid, url, log_path, proc}` on success
+    Returns a dict `{slug, port, pid, url, log_path, proc, reused}` on success
     (caller is responsible for persisting `port` to artifact metadata if
     needed). Returns an error string on failure — the prefix tells the
     caller whether the failure is in script resolution, dependency
     install, or runtime readiness.
+
+    `reuse_running` is for a caller that only needs the folder's backend up,
+    such as a preview, rather than a fresh start after a code change: when
+    the folder's recorded backend is still its own and answers on its port,
+    that backend is returned (`reused` True, `proc` None) and nothing is
+    stopped, installed or spawned. Without it, a preview that waited on the
+    folder lock behind the agent's launch would stop the backend the agent
+    has just started.
 
     `tracked_backends` is a dict the caller owns; the launcher stores the
     spawned `asyncio.subprocess.Process` under `slug` and reaps any
@@ -375,6 +384,10 @@ async def launch_artifact_backend(
         )
 
     async with _folder_lock(folder):
+        if reuse_running:
+            running = await _running_recorded_backend(slug, folder)
+            if running is not None:
+                return running
         install_error = await _install_requirements(slug, folder, scratchpad_pool)
         if install_error is not None:
             return install_error
@@ -390,6 +403,35 @@ async def launch_artifact_backend(
             health_timeout=health_timeout,
             tracked_backends=tracked_backends,
         )
+
+
+async def _running_recorded_backend(slug: str, folder: Path) -> dict | None:
+    """The folder's recorded backend as a launch result, if it is the folder's
+    own and accepts connections on its recorded port."""
+    try:
+        recorded = await asyncio.to_thread(backend_record.find_recorded_process, folder)
+    except Exception as exc:
+        _log.warning("could not look up the running backend of %s: %s", slug, exc)
+        return None
+    if recorded is None or not await asyncio.to_thread(_port_accepts, recorded.port):
+        return None
+    return {
+        "slug": slug,
+        "port": recorded.port,
+        "pid": recorded.process.pid,
+        "url": f"http://127.0.0.1:{recorded.port}",
+        "log_path": str(folder / BACKEND_LOG_FILENAME),
+        "proc": None,
+        "reused": True,
+    }
+
+
+def _port_accepts(port: int) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+            return True
+    except OSError:
+        return False
 
 
 async def _install_requirements(
@@ -565,4 +607,5 @@ async def _relaunch_locked(
         "url": f"http://127.0.0.1:{port}",
         "log_path": str(log_path),
         "proc": proc,
+        "reused": False,
     }

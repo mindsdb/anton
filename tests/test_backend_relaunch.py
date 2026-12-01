@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -11,7 +12,7 @@ from pathlib import Path
 import psutil
 import pytest
 
-from anton.core.artifacts import backend_launcher
+from anton.core.artifacts import backend_launcher, backend_record
 from anton.core.artifacts.backend_launcher import launch_artifact_backend
 from anton.core.artifacts.backend_record import record_path, stop_process_tree
 
@@ -378,3 +379,68 @@ async def test_a_foreign_tracked_entry_is_not_awaited(artifact, leftovers):
     finally:
         sleeper.kill()
         sleeper.wait()
+
+
+async def test_a_preview_reuses_the_folders_running_backend(artifact, leftovers):
+    first = await _launch(artifact, "v1", leftovers)
+
+    preview = await _launch(artifact, "v2", leftovers, reuse_running=True)
+
+    assert preview["reused"] is True and preview["proc"] is None
+    assert preview["pid"] == first["pid"] and preview["port"] == first["port"]
+    assert _answer(first["port"]).startswith("v1 ")
+    assert _recorded_pid(artifact) == first["pid"]
+
+
+async def test_a_preview_starts_a_backend_when_none_is_recorded(artifact, leftovers):
+    result = await _launch(artifact, "v1", leftovers, reuse_running=True)
+
+    assert result["reused"] is False
+    assert _answer(result["port"]).startswith("v1 ")
+    assert _recorded_pid(artifact) == result["pid"]
+
+
+async def test_a_preview_restarts_a_recorded_backend_that_does_not_answer(artifact, leftovers):
+    silent = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", "import time; time.sleep(300)", cwd=str(artifact)
+    )
+    leftovers.append(silent)
+    await asyncio.sleep(0.2)
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        closed_port = probe.getsockname()[1]
+    backend_record.write_record(
+        artifact, pid=silent.pid, port=closed_port, script=(artifact / "backend.py").resolve()
+    )
+
+    result = await _launch(artifact, "v1", leftovers, reuse_running=True)
+
+    assert result["reused"] is False
+    assert _gone_soon(silent.pid)
+    assert _answer(result["port"]).startswith("v1 ")
+
+
+async def test_a_preview_waiting_behind_the_agent_keeps_the_agents_backend(artifact, leftovers):
+    """The agent's launch holds the folder lock through its health check; a
+    preview that waited on it must not stop the backend the agent returns."""
+    (artifact / "version.txt").write_text("agent")
+
+    async def agent():
+        return await launch_artifact_backend(
+            slug=artifact.name, artifact_folder=artifact,
+            scratchpad_pool=_PoolWithHostPython(), tracked_backends={},
+        )
+
+    async def preview():
+        await asyncio.sleep(0.05)  # starts while the agent's launch holds the lock
+        return await launch_artifact_backend(
+            slug=artifact.name, artifact_folder=artifact,
+            scratchpad_pool=_PoolWithHostPython(), tracked_backends={}, reuse_running=True,
+        )
+
+    agent_result, preview_result = await asyncio.gather(agent(), preview())
+    leftovers.append(agent_result["proc"])
+
+    assert preview_result["reused"] is True
+    assert preview_result["pid"] == agent_result["pid"]
+    assert _answer(agent_result["port"]).startswith("agent ")
