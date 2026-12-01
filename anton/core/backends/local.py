@@ -1632,7 +1632,11 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         if self._proc is None or self._proc.returncode is not None:
             self._last_resume_error = "process not running after resume"
             return False
-        self._consecutive_deaths = 0
+        # Do not clear `_consecutive_deaths` here: `create_subprocess_exec` returns
+        # before the child finishes booting / loading its snapshot. The counter is
+        # cleared once the resumed process proves alive by completing a cell (or
+        # running until a cell-level timeout/cancel), so a boot crash loop hits the
+        # cap and falls back to `reset()`.
         return True
 
     async def close(self) -> None:
@@ -1648,11 +1652,12 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
 
     async def cancel(self) -> None:
         """Kill the current cell and restart the runtime."""
-        if self._proc is None or self._proc.returncode is not None:
+        proc = self._proc
+        if proc is None or proc.returncode is not None:
             return
         self._kill_tree()
         try:
-            await asyncio.wait_for(self._proc.wait(), timeout=5)
+            await asyncio.wait_for(proc.wait(), timeout=5)
         except asyncio.TimeoutError:
             pass
         running, self._running_code = self._running_code, None
@@ -1671,7 +1676,8 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                 ended_process=True,
             )
         )
-        self._proc = None
+        if self._proc is proc:
+            self._proc = None
         await self.start()
 
     async def cleanup(self) -> None:
@@ -1781,6 +1787,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
             return
 
         total_timeout, inactivity_timeout = compute_timeouts(estimated_seconds)
+        proc = self._proc
 
         try:
             result_data: dict | None = None
@@ -1793,12 +1800,28 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                     yield item
                 else:
                     result_data = item
+        except GeneratorExit:
+            # Consumer closed the async generator mid-cell (e.g. break / aclose()):
+            # stop the process still owned by this cell so it cannot leak or desync.
+            self._running_code = None
+            if proc is not None and self._proc is proc and proc.returncode is None:
+                self._kill_tree()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=5)
+                except BaseException:
+                    pass
+            raise
         except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
-            self._kill_tree()
-            try:
-                await asyncio.wait_for(self._proc.wait(), timeout=5)
-            except asyncio.TimeoutError:
-                pass
+            if proc is not None and self._proc is proc:
+                if proc.returncode is None:
+                    # The resumed child booted and was running until the cell
+                    # itself timed out or was cancelled; clear any prior death streak.
+                    self._consecutive_deaths = 0
+                self._kill_tree()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=5)
+                except asyncio.TimeoutError:
+                    pass
             if self._snapshot_configured():
                 state_note = (
                     "This cell's own progress is lost, but the scratchpad's "
@@ -1920,24 +1943,21 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         )
         self._running_code = None
         cell = self._record_cell(cell)
-        if cell.ended_process and self._proc is not None and self._proc.returncode is None:
+        if cell.ended_process and proc is not None and self._proc is proc and proc.returncode is None:
             # The exit can be reaped after the result arrives; until then the
             # next cell sees a live process and writes to its closed pipe.
             try:
-                await asyncio.wait_for(self._proc.wait(), timeout=5)
+                await asyncio.wait_for(proc.wait(), timeout=5)
             except asyncio.TimeoutError:
                 logger.debug(
                     "scratchpad %s: cell reported its process ended, but pid %s had not exited after 5s",
-                    self.name, self._proc.pid,
+                    self.name, proc.pid,
                 )
-                await self._stop_process()
+                if self._proc is proc:
+                    await self._stop_process()
         # The process proved itself alive by completing this round trip —
-        # whatever earlier death streak led here (if any) is over. This is
-        # in addition to (not instead of) the reset inside _auto_resume()
-        # when a resume succeeds — that one covers a cell that gets killed
-        # right after a successful resume; this one covers the steady-state
-        # case where the pad was never dead to begin with.
-        if self._proc is not None and self._proc.returncode is None:
+        # whatever earlier death streak led here (if any) is over.
+        if proc is not None and self._proc is proc and proc.returncode is None:
             self._consecutive_deaths = 0
         yield cell
 
@@ -2284,6 +2304,17 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
             proc.kill()
             await proc.wait()
             return f"Install timed out after {_install_timeout}s."
+        except BaseException:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await asyncio.shield(proc.wait())
+                except BaseException:
+                    pass
+            raise
         finally:
             if launch is not None:
                 # Closes the refusal pipe; the launcher's stderr line in the

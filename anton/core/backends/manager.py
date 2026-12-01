@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import logging
@@ -88,6 +89,7 @@ class ScratchpadManager:
         image_model: str | None = None,
     ) -> None:
         self._pads: dict[str, ScratchpadRuntime] = {}
+        self._create_locks: dict[str, asyncio.Lock] = {}
         self._runtime_factory = runtime_factory
         self._coding_provider = coding_provider
         self._coding_model = coding_model
@@ -354,60 +356,63 @@ class ScratchpadManager:
     ) -> ScratchpadRuntime:
         """Return existing pad or create one; ds_env_override overrides its DS_* env for the next restart."""
         if name not in self._pads:
-            pad = self._runtime_factory(
-                name=name,
-                cells=self._cells,
-                coding_provider=self._coding_provider,
-                coding_model=self._coding_model,
-                coding_api_key=self._coding_api_key,
-                coding_base_url=self._coding_base_url,
-                workspace_path=self._workspace_path,
-                **({"session_id": self._session_id} if self._factory_takes_session_id else {}),
-                **(
-                    {"scratchpad_ds_env": self._derive_ds_env()}
-                    if self._factory_takes_scratchpad_ds_env
-                    else {}
-                ),
-                **(
-                    {"workspace_env_overlay": self._workspace_env_overlay}
-                    if self._factory_takes_workspace_env_overlay
-                    else {}
-                ),
-                **(
-                    {"coding_api_key_supplier": self._coding_api_key_supplier}
-                    if self._factory_takes_api_key_supplier and self._coding_api_key_supplier is not None
-                    else {}
-                ),
-                **(
-                    {"coding_flavor": self._coding_flavor}
-                    if self._factory_takes_coding_flavor and self._coding_flavor is not None
-                    else {}
-                ),
-                **({"cell_sandbox": self._cell_sandbox} if self._cell_sandbox is not None else {}),
-                # Passed only when off, so a factory that predates it keeps working.
-                **(
-                    {"internet_research_enabled": False}
-                    if not self._internet_research_enabled and self._factory_takes_internet_research
-                    else {}
-                ),
-                **(
-                    {"classify_enabled": False}
-                    if not self._classify_enabled and self._factory_takes_classify
-                    else {}
-                ),
-                **(
-                    {"image_model": self._image_model}
-                    if self._factory_takes_image_model and self._image_model is not None
-                    else {}
-                ),
-            )
-            if self._cell_sandbox is not None and getattr(pad, "cell_sandbox", None) != self._cell_sandbox:
-                raise TypeError(
-                    f"the scratchpad runtime built for {name!r} does not run under the session's "
-                    "sandbox policy, so it was not started"
-                )
-            await pad.start()
-            self._pads[name] = pad
+            lock = self._create_locks.setdefault(name, asyncio.Lock())
+            async with lock:
+                if name not in self._pads:
+                    pad = self._runtime_factory(
+                        name=name,
+                        cells=self._cells,
+                        coding_provider=self._coding_provider,
+                        coding_model=self._coding_model,
+                        coding_api_key=self._coding_api_key,
+                        coding_base_url=self._coding_base_url,
+                        workspace_path=self._workspace_path,
+                        **({"session_id": self._session_id} if self._factory_takes_session_id else {}),
+                        **(
+                            {"scratchpad_ds_env": self._derive_ds_env()}
+                            if self._factory_takes_scratchpad_ds_env
+                            else {}
+                        ),
+                        **(
+                            {"workspace_env_overlay": self._workspace_env_overlay}
+                            if self._factory_takes_workspace_env_overlay
+                            else {}
+                        ),
+                        **(
+                            {"coding_api_key_supplier": self._coding_api_key_supplier}
+                            if self._factory_takes_api_key_supplier and self._coding_api_key_supplier is not None
+                            else {}
+                        ),
+                        **(
+                            {"coding_flavor": self._coding_flavor}
+                            if self._factory_takes_coding_flavor and self._coding_flavor is not None
+                            else {}
+                        ),
+                        **({"cell_sandbox": self._cell_sandbox} if self._cell_sandbox is not None else {}),
+                        # Passed only when off, so a factory that predates it keeps working.
+                        **(
+                            {"internet_research_enabled": False}
+                            if not self._internet_research_enabled and self._factory_takes_internet_research
+                            else {}
+                        ),
+                        **(
+                            {"classify_enabled": False}
+                            if not self._classify_enabled and self._factory_takes_classify
+                            else {}
+                        ),
+                        **(
+                            {"image_model": self._image_model}
+                            if self._factory_takes_image_model and self._image_model is not None
+                            else {}
+                        ),
+                    )
+                    if self._cell_sandbox is not None and getattr(pad, "cell_sandbox", None) != self._cell_sandbox:
+                        raise TypeError(
+                            f"the scratchpad runtime built for {name!r} does not run under the session's "
+                            "sandbox policy, so it was not started"
+                        )
+                    await pad.start()
+                    self._pads[name] = pad
         if ds_env_override is not None:
             self._pads[name].set_scratchpad_ds_env(ds_env_override)
         return self._pads[name]
@@ -425,9 +430,19 @@ class ScratchpadManager:
 
     async def close_all(self) -> None:
         """Cleanup all scratchpads on session end."""
-        for pad in self._pads.values():
-            await pad.close()
+        pads = list(self._pads.values())
         self._pads.clear()
+        first_err: BaseException | None = None
+        for pad in pads:
+            try:
+                await pad.close()
+            except BaseException as exc:
+                if first_err is None:
+                    first_err = exc
+                else:
+                    logger.debug("Error closing scratchpad %s", getattr(pad, "name", "?"), exc_info=True)
+        if first_err is not None:
+            raise first_err
 
     async def venv_python(self, name: str = "main") -> str | None:
         """Return the Python interpreter path of the named scratchpad.

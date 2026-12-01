@@ -522,7 +522,8 @@ async def generate(
     try:
         from . import fast_static
 
-        if (state.act_first
+        if (entry == cp.ENTRY_FULL
+                and state.act_first
                 and all(attachment.kind == KIND_DATA for attachment in state.attachments)
                 and fast_static.fits(state) and await fast_static.prepare(state)):
             result = await fast_static.run(state)
@@ -1165,8 +1166,12 @@ async def _run_loop(
             )
 
         result_blocks: list[dict] = []
+        write_failed_in_batch = False
+        finish_result_entries: list[tuple[int, str]] = []
         for tc in response.tool_calls:
             if tc.parse_error:
+                if tc.name == "write_file":
+                    write_failed_in_batch = True
                 result_blocks.append(sub_tools.malformed_input_result(tc))
                 continue
 
@@ -1176,17 +1181,21 @@ async def _run_loop(
             if name == "finish":
                 summary = str(inp.get("summary") or "").strip()
                 finished_summary = summary or "(no summary)"
+                finish_result_entries.append((len(result_blocks), tc.id))
                 result_blocks.append(sub_tools.tool_result(tc.id, "ok"))
             elif name == "write_file":
                 if len(write_calls) > 1:
                     # One reply carries one body, so a second call has nothing
                     # to write. Refuse both rather than guess which one meant it.
+                    write_failed_in_batch = True
                     result_blocks.append(sub_tools.tool_result(tc.id, _ONE_WRITE_PER_REPLY_MSG))
                     continue
                 if "content" in inp:
+                    write_failed_in_batch = True
                     result_blocks.append(sub_tools.tool_result(tc.id, _CONTENT_ARG_MSG))
                     continue
                 if body is None:
+                    write_failed_in_batch = True
                     result_blocks.append(sub_tools.tool_result(tc.id, body_error))
                     continue
                 res = sub_tools.write_file(
@@ -1206,6 +1215,8 @@ async def _run_loop(
                         if written == trigger and inject_msg not in injected:
                             injected.add(inject_msg)
                             msg = f"{msg}\n\n{inject_msg}"
+                else:
+                    write_failed_in_batch = True
                 result_blocks.append(sub_tools.tool_result(tc.id, msg))
             elif name == "read_text_file":
                 outcome = await _read_for_generator(session, artifact_path, inp)
@@ -1249,6 +1260,17 @@ async def _run_loop(
                     f"Error: unknown sub-tool `{name}`. "
                     "Use write_file, read_text_file, or finish.",
                 ))
+
+        if write_failed_in_batch and finish_result_entries:
+            # Never accept `finish` in the same reply as a failed `write_file`:
+            # the model declared completion before seeing the write failure.
+            finished_summary = None
+            for idx, tc_id in finish_result_entries:
+                result_blocks[idx] = sub_tools.tool_result(
+                    tc_id,
+                    "Error: finish refused because write_file failed in this reply. "
+                    "Fix the write_file error before calling finish.",
+                )
 
         # Round accounting rides on the same user message as the tool results.
         # The model has no other way to see the budget, and without it the
