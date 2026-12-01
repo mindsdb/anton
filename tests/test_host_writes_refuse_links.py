@@ -475,3 +475,57 @@ async def test_a_linked_artifact_folder_still_launches_its_backend(tmp_path):
     )
     assert isinstance(result, str) and "exited early" in result and "backend output" in result
     assert "backend output" in (real / "backend.log").read_text()
+
+
+def _seatbelt(tmp_path):
+    from anton.core.backends.seatbelt import SeatbeltSandbox
+
+    project = tmp_path / "project"
+    (project / "artifacts" / "page").mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    return SeatbeltSandbox(project, tmp_path / "cache", (tmp_path / "private",)), project / "artifacts" / "page", outside
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX links")
+@pytest.mark.parametrize("mode", ["w", "a"])
+def test_the_generators_write_file_never_follows_a_swapped_artifact_folder(tmp_path, mode):
+    """A cell can replace the artifact folder with a link; the host's write must not land behind it."""
+    from anton.core.tools.generate_artifact import sub_tools
+
+    policy, folder, outside = _seatbelt(tmp_path)
+    folder.rmdir()
+    folder.symlink_to(outside, target_is_directory=True)
+
+    result = sub_tools.write_file(folder, "agent.plist", "planted", mode=mode, policy=policy)
+
+    assert result["ok"] is False
+    assert list(outside.iterdir()) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX links")
+@pytest.mark.parametrize("mode", ["w", "a"])
+def test_the_generators_write_file_never_writes_through_a_linked_file(tmp_path, mode):
+    from anton.core.tools.generate_artifact import sub_tools
+
+    policy, folder, outside = _seatbelt(tmp_path)
+    victim = outside / "victim.txt"
+    victim.write_text("original")
+    os.link(victim, folder / "hard.html")
+
+    result = sub_tools.write_file(folder, "hard.html", "planted", mode=mode, policy=policy)
+
+    assert result["ok"] is False
+    assert victim.read_text() == "original"
+
+
+def test_the_generators_write_file_still_writes_and_appends_under_a_policy(tmp_path):
+    from anton.core.tools.generate_artifact import sub_tools
+
+    policy, folder, _ = _seatbelt(tmp_path)
+    first = sub_tools.write_file(folder, "static/app.js", "one\n", policy=policy)
+    second = sub_tools.write_file(folder, "static/app.js", "two\n", mode="a", policy=policy)
+
+    assert first["ok"] and second["ok"] and second["written"] == "static/app.js"
+    assert (folder / "static" / "app.js").read_text() == "one\ntwo\n"
+    assert "lines 2-2" in second["message"]

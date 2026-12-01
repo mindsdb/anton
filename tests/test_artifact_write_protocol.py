@@ -47,6 +47,8 @@ async def _drive(tmp_path: Path, responses, **kw):
     """Run the loop over a fixed sequence of replies."""
     it = iter(responses)
     session = AsyncMock()
+    session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     session._llm.plan_stream = Mock(side_effect=lambda **k: _one(next(it)))
     session._llm.code_stream = Mock(side_effect=lambda **k: _one(next(it)))
     kw.setdefault("require_files", False)

@@ -1198,6 +1198,7 @@ async def _run_loop(
                     inp.get("path", ""),
                     body,
                     mode=inp.get("mode", "w"),
+                    policy=read_policy_of(getattr(session, "_scratchpads", None)),
                 )
                 msg = res["message"]
                 if res.get("ok"):

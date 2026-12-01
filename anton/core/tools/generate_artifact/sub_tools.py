@@ -17,8 +17,13 @@ block. The path sandbox lives here so the engine doesn't have to repeat the
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+from anton.core.artifacts.file_io import artifact_io_paths
+from anton.core.backends.sandbox import ReadPolicy
+from anton.utils import nofollow
 
 from anton.core.tools.text_file import (
     DEFAULT_LINE_COUNT,
@@ -396,8 +401,54 @@ def _sandboxed_path(root: Path, rel: str) -> Path | None:
     return candidate
 
 
-def write_file(root: Path, rel_path: str, content: str, *, mode: str = "w") -> dict:
+class _Target:
+    """Where one `write_file` call reads and writes.
+
+    With no policy, plain paths. Under a policy (`read_policy_of`), agent code
+    can write the artifact folder, so it could swap the folder or a file in it
+    for a link between this call's path check and its write. Every open then
+    starts at the policy's own root and refuses a link at any level.
+    """
+
+    def __init__(self, root: Path, target: Path, policy: ReadPolicy | None) -> None:
+        self.policy = policy
+        if policy is None:
+            self.path = target
+            return
+        self.io_root, folder = artifact_io_paths(root, policy)
+        # `target` was resolved, so a link moved it; the name below the folder
+        # is what is opened, with no link followed.
+        self.path = folder / target.relative_to(root.resolve())
+        self._made = len(nofollow.relative_parts(self.io_root, folder)) - 1
+
+    def read(self) -> str:
+        if self.policy is None:
+            return self.path.read_text(encoding="utf-8")
+        return nofollow.read_text_nofollow(self.io_root, self.path)
+
+    def write(self, content: str, mode: str) -> None:
+        if self.policy is None:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with open(self.path, mode, encoding="utf-8") as f:
+                f.write(content)
+            return
+        parents = nofollow.relative_parts(self.io_root, self.path)[:-1]
+        with nofollow.opened_dir_nofollow(self.io_root, parents, create=True, create_after=self._made):
+            pass
+        if mode == "w":
+            nofollow.write_text_nofollow(self.io_root, self.path, content)
+            return
+        with os.fdopen(nofollow.open_append_nofollow(self.io_root, self.path), "a", encoding="utf-8") as f:
+            f.write(content)
+
+
+def write_file(
+    root: Path, rel_path: str, content: str, *, mode: str = "w", policy: ReadPolicy | None = None
+) -> dict:
     """Write ``content`` into ``<root>/<rel_path>``.
+
+    ``policy`` is the session's read policy (``sandbox.read_policy_of``); under
+    one the write never follows a link out of the artifact folder (`_Target`).
 
     ``mode="a"`` appends (creating the file when absent) so the sub-generator can
     build a large file in several small calls — a single call carrying a whole
@@ -420,15 +471,23 @@ def write_file(root: Path, rel_path: str, content: str, *, mode: str = "w") -> d
         }
     if not isinstance(content, str):
         return {"ok": False, "message": "Error: `content` must be a string."}
-    target.parent.mkdir(parents=True, exist_ok=True)
+    refused = {"ok": False, "message": f"Error: `{rel_path}` could not be written inside the artifact folder."}
+    try:
+        file = _Target(root, target, policy)
+    except (OSError, ValueError):
+        return refused
     before = ""
     if mode == "a":
         try:
-            before = target.read_text(encoding="utf-8")
+            before = file.read()
         except (OSError, UnicodeDecodeError):
             before = ""
-    with open(target, mode, encoding="utf-8") as f:
-        f.write(content)
+    try:
+        file.write(content, mode)
+    except OSError:
+        if policy is None:
+            raise
+        return refused
     rel_written = str(target.relative_to(root.resolve()))
     verb = "Appended to" if mode == "a" else "Wrote"
     # The model's next question after a part lands is "where did it land, and
@@ -440,7 +499,7 @@ def write_file(root: Path, rel_path: str, content: str, *, mode: str = "w") -> d
     # byte count from stat() once disagreed with the character delta by the
     # UTF-8 overhead alone, implying text had been there before.
     try:
-        whole = target.read_text(encoding="utf-8")
+        whole = file.read()
     except (OSError, UnicodeDecodeError):
         # The write succeeded; only the read-back is unavailable. Reporting the
         # write as failed here would be a lie about what is on disk.

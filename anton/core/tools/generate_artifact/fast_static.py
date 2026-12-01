@@ -366,13 +366,16 @@ async def run(state):
                          {"role": "user", "content": "Repair these existing static checks: " + "; ".join(verdict.errors)}]
             attempt += 1
             continue
-        written = sub_tools.write_file(state.artifact_path, primary, html)
+        policy = read_policy_of(getattr(state.session, "_scratchpads", None))
+        written = sub_tools.write_file(state.artifact_path, primary, html, policy=policy)
         if not written.get("ok"):
             return written["message"]
         state.verify_warnings = [*initial_warnings, *verdict.warnings]
         state.files_written = [written["written"]]
         if components:
-            recovery = sub_tools.write_file(state.artifact_path, "presentation-program.js", response.content)
+            recovery = sub_tools.write_file(
+                state.artifact_path, "presentation-program.js", response.content, policy=policy,
+            )
             if recovery.get("ok"):
                 if "presentation-program.js" not in state.internal_files:
                     state.internal_files.append("presentation-program.js")

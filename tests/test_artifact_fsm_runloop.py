@@ -465,6 +465,8 @@ async def test_run_loop_ignores_unknown_token_cap(tmp_path: Path):
     AsyncMock session and must not suddenly start getting write rejections.
     """
     session = AsyncMock()  # max_tokens will be a mock, not a number
+    session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     session._llm.plan_stream = _stream_mock(
         _resp([ToolCall(id="1", name="write_file", input={"path": "index.html"})],
               body=_body("<html></html>"))
