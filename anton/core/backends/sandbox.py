@@ -605,7 +605,7 @@ def index_transport(env: Mapping[str, str], *, installer: str) -> tuple[str | No
     return first("SSL_CERT_FILE", "SSL_CERT_DIR"), first("SSL_CLIENT_CERT"), http_only(proxy)
 
 
-def _uv_config_files(env: Mapping[str, str], cwd: Path) -> list[Path]:
+def _uv_config_files(env: Mapping[str, str], cwd: Path | None) -> list[Path]:
     """The config files uv reads, in its order: ``UV_CONFIG_FILE`` alone when
     set; else the first ``uv.toml`` or ``pyproject.toml`` with ``[tool.uv]``
     from ``cwd`` up, then the user's and the system's ``uv.toml``."""
@@ -614,7 +614,7 @@ def _uv_config_files(env: Mapping[str, str], cwd: Path) -> list[Path]:
     if env.get("UV_CONFIG_FILE"):
         return [Path(env["UV_CONFIG_FILE"])]
     files: list[Path] = []
-    for folder in (cwd, *cwd.parents):
+    for folder in ((cwd, *cwd.parents) if cwd is not None else ()):
         if (folder / "uv.toml").is_file():
             files.append(folder / "uv.toml")
             break
@@ -641,30 +641,30 @@ def _toml(path: Path) -> dict:
         return {}
 
 
-#: Index settings that lose their meaning once the index is reached through the
-#: index proxy: ``authenticate`` says when uv sends credentials, and the proxy
-#: now adds them itself; ``publish-url`` is used only by ``uv publish``.
-_MOOT_WHEN_ROUTED = frozenset({"authenticate", "publish-url"})
-_ROUTABLE_INDEX_KEYS = frozenset({"name", "url", "default"}) | _MOOT_WHEN_ROUTED
-
-
-def _uv_config_indexes(env: Mapping[str, str], cwd: Path) -> list[tuple[str, str, bool]]:
-    """(name, url, default) for each named index uv's config files define.
-
-    An index with settings the command line cannot carry (``format``,
-    ``explicit``, ...) is left out: re-declaring it there would replace the
-    config's entry and drop them, so uv keeps reading it from the config.
-    Two settings don't count, since routing makes them moot for an install
-    (``_MOOT_WHEN_ROUTED``).
-    """
-    found: list[tuple[str, str, bool]] = []
+def _uv_config_indexes(env: Mapping[str, str], cwd: Path | None) -> list[dict]:
+    """Named indexes in configuration precedence order, keeping the first definition."""
+    found = {}
     for path in _uv_config_files(env, cwd):
         data = _toml(path)
         table = data.get("tool", {}).get("uv", {}) if path.name == "pyproject.toml" else data
-        for index in table.get("index", []) if isinstance(table.get("index"), list) else []:
-            if isinstance(index, dict) and index.get("name") and index.get("url") and not set(index) - _ROUTABLE_INDEX_KEYS:
-                found.append((str(index["name"]), str(index["url"]), bool(index.get("default"))))
-    return found
+        indexes = table.get("index") if isinstance(table, dict) else None
+        if isinstance(indexes, list):
+            for index in indexes:
+                if isinstance(index, dict) and isinstance(index.get("name"), str) and isinstance(index.get("url"), str):
+                    found.setdefault(index["name"], index)
+    return list(found.values())
+
+
+def _trusted_index_urls(env: Mapping[str, str]) -> frozenset[tuple[str, str]]:
+    """Bind host credentials at startup using explicitly selected, user or system config."""
+    return frozenset(
+        (index["name"], index["url"]) for index in _uv_config_indexes(env, None)
+        if index.get("authenticate") != "never"
+    )
+
+
+_TRUSTED_INDEX_URLS = _trusted_index_urls(os.environ)
+_ROUTABLE_INDEX_KEYS = {"name", "url", "default", "authenticate", "publish-url"}
 
 
 def routed_index_options(
@@ -703,6 +703,8 @@ def routed_index_options(
         from_dotenv: Mapping[str, str] = {}
     else:
         from_dotenv = {k: v for k, v in env.items() if server_env.get(k) != v}
+    indexes = _uv_config_indexes(server_env, cwd or Path.cwd()) if installer == "uv" else []
+    anonymous = {index["name"] for index in indexes if index.get("authenticate") == "never"}
     for name, option, is_list in _INDEX_OPTIONS[installer]:
         value = env.get(name, "").strip()
         if not value:
@@ -719,6 +721,12 @@ def routed_index_options(
             # server named, and only from the .env's own for one it did not.
             source = env if word in server_words else from_dotenv
             username, password = _named_index_credentials(source, index_name) if index_name and installer == "uv" else (None, None)
+            if index_name in anonymous:
+                try:
+                    routed.append(f"{index_name}={_url_without_credentials(url)}")
+                except ValueError:
+                    pass
+                continue
             if username is None and password is None and not _has_credentials(url):
                 routed.append(word)
                 continue
@@ -743,21 +751,32 @@ def routed_index_options(
             for word in env.get(name, "").split()
             if "=" in word and "://" not in word.partition("=")[0]
         }
-        # uv's config files are the server's: the .env cannot point uv at
-        # another one, so they are found and read with the server's variables.
-        for index_name, url, default in _uv_config_indexes(server_env, cwd or Path.cwd()):
-            if index_name in named_here:
+        preceding = []
+        can_promote = True
+        for index in indexes:
+            index_name, url = index["name"], index["url"]
+            default = index.get("default", False)
+            if index_name in named_here or (default and (env.get("UV_DEFAULT_INDEX") or "--default-index" in options)):
                 continue
-            username, password = _named_index_credentials(server_env, index_name)
+            if index.get("explicit"):
+                continue
+            if index.keys() - _ROUTABLE_INDEX_KEYS or index_name in anonymous:
+                # Keep settings uv can express only in TOML. Moving a later
+                # ordinary index above this one would change first-index resolution.
+                if not default:
+                    can_promote = False
+                continue
+            username, password = (None, None)
+            if (index_name, url) in _TRUSTED_INDEX_URLS:
+                username, password = _named_index_credentials(server_env, index_name)
+            if not default and not can_promote:
+                continue
             if username is None and password is None and not _has_credentials(url):
+                if not default:
+                    preceding.append(f"{index_name}={url}")
                 continue
             named_here.add(index_name)
             option = "--default-index" if default else "--index"
-            if option == "--default-index" and (env.get("UV_DEFAULT_INDEX", "").strip() or "--default-index" in options):
-                # uv takes --default-index once. One set already (the
-                # environment's, which replaces the config's default anyway)
-                # stands, and this one becomes an ordinary index.
-                option = "--index"
             # uv reads UV_INDEX / UV_DEFAULT_INDEX only while its option is
             # absent from the command line, so the setting moves there too.
             for name, env_option, is_list in _INDEX_OPTIONS["uv"]:
@@ -766,6 +785,10 @@ def routed_index_options(
                     for word in held.split() if is_list else [held]:
                         options += [option, word]
                     moved.add(name)
+            if not default:
+                for word in preceding:
+                    options += [option, word]
+                preceding.clear()
             options += [option, f"{index_name}={route(url, username=username, password=password)}"]
     return options, moved
 
