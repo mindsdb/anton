@@ -764,3 +764,13 @@ class TestWriterLock:
         ):
             hc.encode_lesson("first", topic="t")
         assert {e.text for e in hc.get_lessons()} == {"first", "from the other process"}
+
+
+def test_merge_missing_identity_preserves_existing_global_key(tmp_path):
+    hc = Hippocampus(tmp_path / "global")
+    hc.rewrite_identity(["Name: Alice (Global)", "Role: Engineer"])
+    hc.merge_missing_identity(["Name: Alice (Stale Project)", "Team: Data"])
+    texts = [e.text for e in hc.get_identities()]
+    assert "Name: Alice (Global)" in texts
+    assert "Name: Alice (Stale Project)" not in texts
+    assert "Team: Data" in texts

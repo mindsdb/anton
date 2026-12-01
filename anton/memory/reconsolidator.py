@@ -17,15 +17,24 @@ Hippocampus format. Like biological reconsolidation, this process:
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from pathlib import Path
 
 from anton.core.memory.hippocampus import Hippocampus
+
+_IN_PROGRESS_MARKER = ".reconsolidating"
+_COMPLETE_MARKER = ".reconsolidated"
 
 
 def needs_reconsolidation(project_dir: Path) -> bool:
     """Check if legacy memory formats exist and need migration.
 
-    Returns True if old-format files exist AND new-format files don't.
+    Returns True if old-format files exist AND either:
+      - an earlier migration crashed mid-way (`.reconsolidating` present without
+        `.reconsolidated`), OR
+      - no completion marker and no new-format files exist yet (preserving
+        backwards compatibility with pre-marker migrated repos).
     """
     # Legacy directories
     legacy_context = project_dir / "context"
@@ -38,13 +47,36 @@ def needs_reconsolidation(project_dir: Path) -> bool:
         (legacy_context.is_dir() and any(legacy_context.iterdir()))
         or (legacy_learnings.is_dir() and any(legacy_learnings.iterdir()))
     )
+    if not has_legacy:
+        return False
+
+    if (new_memory / _COMPLETE_MARKER).is_file():
+        return False
+    if (new_memory / _IN_PROGRESS_MARKER).is_file():
+        return True
 
     has_new = new_memory.is_dir() and any(
         f for f in new_memory.iterdir()
         if f.name in ("rules.md", "lessons.md", "profile.md")
     )
 
-    return has_legacy and not has_new
+    return not has_new
+
+
+def _write_marker_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f"{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def reconsolidate(project_dir: Path) -> list[str]:
@@ -54,15 +86,31 @@ def reconsolidate(project_dir: Path) -> list[str]:
       .anton/context/*.md → project memory/rules.md + memory/lessons.md
       .anton/learnings/*.md → project memory/lessons.md + memory/topics/
 
+    Writes an in-progress marker before encoding and atomically commits a
+    completion marker only after all legacy files finish, so a mid-migration
+    crash is safely resumed on the next startup.
+
     Returns list of actions taken for logging.
     """
     actions: list[str] = []
 
     memory_dir = project_dir / "memory"
+    context_dir = project_dir / "context"
+    learnings_dir = project_dir / "learnings"
+    has_legacy = (
+        (context_dir.is_dir() and any(context_dir.iterdir()))
+        or (learnings_dir.is_dir() and any(learnings_dir.iterdir()))
+    )
+    if not has_legacy:
+        return actions
+
+    in_progress = memory_dir / _IN_PROGRESS_MARKER
+    complete = memory_dir / _COMPLETE_MARKER
+    _write_marker_atomic(in_progress, "in_progress\n")
+
     hc = Hippocampus(memory_dir)
 
     # --- Migrate .anton/context/*.md (SelfAwarenessContext files) ---
-    context_dir = project_dir / "context"
     if context_dir.is_dir():
         for path in sorted(context_dir.iterdir()):
             if path.name.startswith(".") or path.is_dir():
@@ -101,7 +149,6 @@ def reconsolidate(project_dir: Path) -> list[str]:
             actions.append(f"Migrated context/{path.name} → memory/lessons.md + topics/{slug}.md")
 
     # --- Migrate .anton/learnings/*.md (LearningStore files) ---
-    learnings_dir = project_dir / "learnings"
     if learnings_dir.is_dir():
         # Read index for topic metadata
         index_path = learnings_dir / "index.json"
@@ -145,6 +192,12 @@ def reconsolidate(project_dir: Path) -> list[str]:
                     hc.encode_lesson(line, topic=slug, source="consolidation")
 
             actions.append(f"Migrated learnings/{path.name} → memory/lessons.md + topics/{slug}.md")
+
+    _write_marker_atomic(complete, "complete\n")
+    try:
+        in_progress.unlink(missing_ok=True)
+    except OSError:
+        pass
 
     if actions:
         actions.insert(0, f"Reconsolidated {len(actions)} legacy memory files into new format")

@@ -111,3 +111,33 @@ class TestReconsolidate:
         assert "secret" not in content
         assert "nested" not in content
         assert "visible content" in content
+
+
+def test_reconsolidator_resumes_after_mid_migration_crash(tmp_path, monkeypatch):
+    from anton.core.memory.hippocampus import Hippocampus
+
+    ctx = tmp_path / "context"
+    ctx.mkdir()
+    (ctx / "prefs.md").write_text("- Prefer Postgres over CSV exports\n- Keep charts monochrome\n", encoding="utf-8")
+    orig_encode = Hippocampus.encode_lesson
+    calls = 0
+
+    def crash_on_second(self, *a, **kw):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("simulated mid-migration crash")
+        return orig_encode(self, *a, **kw)
+
+    assert needs_reconsolidation(tmp_path) is True
+    monkeypatch.setattr(Hippocampus, "encode_lesson", crash_on_second)
+    with pytest.raises(RuntimeError, match="simulated mid-migration crash"):
+        reconsolidate(tmp_path)
+    assert needs_reconsolidation(tmp_path) is True
+
+    monkeypatch.setattr(Hippocampus, "encode_lesson", orig_encode)
+    reconsolidate(tmp_path)
+    assert needs_reconsolidation(tmp_path) is False
+    lessons_text = (tmp_path / "memory" / "lessons.md").read_text(encoding="utf-8")
+    assert "Prefer Postgres over CSV exports" in lessons_text
+    assert "Keep charts monochrome" in lessons_text
