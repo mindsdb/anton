@@ -1104,3 +1104,27 @@ def test_the_keyring_command_gets_no_server_secrets(tmp_path, monkeypatch):
     assert _stored_password("https://t@pkg.example/simple/", "t") == "none|noproxy"
     monkeypatch.setenv("HTTPS_PROXY", "http://proxy.corp:3128")
     assert _stored_password("https://t@pkg.example/simple/", "t") == "none|http://proxy.corp:3128"
+
+
+def test_the_keyring_command_gets_the_settings_cloud_keyring_plugins_read(tmp_path, monkeypatch):
+    import stat
+    import sys
+
+    from anton.core.backends.index_proxy import _stored_password
+
+    if sys.platform == "win32":
+        pytest.skip("shell script stand-in")
+    script = tmp_path / "keyring"
+    script.write_text(
+        '#!/bin/sh\necho "${AWS_PROFILE:-x}|${ARTIFACTS_KEYRING_NONINTERACTIVE_MODE:-x}|${VSS_NUGET_URI_PREFIXES:-x}|${AZURE_CONFIG_DIR:-x}|${ANTON_TEST_SECRET:-none}"\n'
+    )
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("AWS_PROFILE", "corp")
+    monkeypatch.setenv("ARTIFACTS_KEYRING_NONINTERACTIVE_MODE", "true")
+    monkeypatch.setenv("VSS_NUGET_URI_PREFIXES", "pkgs.dev.azure.com")
+    monkeypatch.setenv("AZURE_CONFIG_DIR", "/cfg")
+    monkeypatch.setenv("ANTON_TEST_SECRET", "hunter2")
+    monkeypatch.setitem(sys.modules, "keyring", None)
+    assert _stored_password("https://t@pkg.example/simple/", "t") == "corp|true|pkgs.dev.azure.com|/cfg|none"

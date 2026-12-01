@@ -332,7 +332,8 @@ _KEYRING_ENV = {
 }
 # A proxy joins only when it carries no login of its own.
 _KEYRING_PROXY_ENV = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
-_KEYRING_ENV_PREFIXES = ("KEYRING_", "CLOUDSDK_")
+# Settings the common cloud keyring plugins read (CodeArtifact, Azure Artifacts, gcloud).
+_KEYRING_ENV_PREFIXES = ("KEYRING_", "CLOUDSDK_", "AWS_", "AZURE_", "ARTIFACTS_KEYRING_", "VSS_")
 
 
 def _keyring_cli_password(service: str, username: str) -> str:
