@@ -97,11 +97,13 @@ def test_seatbelt_lint_serves_authorized_page_and_assets_over_http(tmp_path, mon
             assert response.read() == page.read_bytes()
         with urlopen(urljoin(target, "app.js"), timeout=2) as response:
             assert response.read() == b"console.log('ready')"
-        with pytest.raises(HTTPError) as error:
-            urlopen(urljoin(target, "/index.html"), timeout=2)
-        assert error.value.code == 404
+        for outside in ("/index.html", "missing.js", "%2e%2e/outside.txt", "project/index.html"):
+            with pytest.raises(HTTPError) as error:
+                urlopen(urljoin(target, outside), timeout=2)
+            assert error.value.code == 404, outside
         return subprocess.CompletedProcess(cmd, 0, stdout="RESULT_JSON_START\n{}\nRESULT_JSON_END\n")
 
+    (tmp_path / "outside.txt").write_text("secret")
     monkeypatch.setenv("COWORK_AUTH_TOKEN", "test-value")
     monkeypatch.setattr(html_lint, "discover_browser", lambda: "/test/electron")
     monkeypatch.setattr(html_lint.subprocess, "run", inspect)
