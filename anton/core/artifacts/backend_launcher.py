@@ -26,6 +26,8 @@ import sys
 import tempfile
 import urllib.error
 import urllib.request
+import uuid
+import weakref
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -35,6 +37,22 @@ from anton.utils.datasources import scrub_output
 
 
 _log = logging.getLogger(__name__)
+_LAUNCH_LOCKS_BY_LOOP: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _slug_launch_lock(slug: str) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    locks = _LAUNCH_LOCKS_BY_LOOP.get(loop)
+    if locks is None:
+        locks = {}
+        _LAUNCH_LOCKS_BY_LOOP[loop] = locks
+    lock = locks.get(slug)
+    if lock is None:
+        lock = asyncio.Lock()
+        locks[slug] = lock
+    return lock
 
 # What this launcher answers on a sandboxed deployment with live apps on.
 SLOT_ONLY_MESSAGE = (
@@ -121,16 +139,33 @@ def _anton_state_pythonpath_dir() -> str:
     root = Path(tempfile.gettempdir()) / "anton_state_pp"
     link = root / "anton_state"
     root.mkdir(parents=True, exist_ok=True)
-    # Always reset the entry, then (re)link — keeps it fresh and simple.
-    if link.is_symlink() or link.exists():
-        if link.is_dir() and not link.is_symlink():
-            shutil.rmtree(link)
-        else:
-            link.unlink()
+    # Atomic symlink swap so concurrent backend launches never see a missing link.
+    if link.is_symlink():
+        try:
+            if link.resolve() == pkg:
+                return str(root)
+        except OSError:
+            pass
+    tmp_link = root / f".anton_state.{os.getpid()}.{uuid.uuid4().hex[:8]}"
     try:
-        link.symlink_to(pkg, target_is_directory=True)
+        tmp_link.symlink_to(pkg, target_is_directory=True)
+        if link.is_dir() and not link.is_symlink():
+            shutil.rmtree(link, ignore_errors=True)
+        os.replace(tmp_link, link)
     except OSError:
-        shutil.copytree(pkg, link)
+        try:
+            tmp_link.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if not link.exists():
+            tmp_dir = root / f".anton_state_copy.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+            try:
+                shutil.copytree(pkg, tmp_dir)
+                os.replace(tmp_dir, link)
+            except OSError:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                if not link.exists():
+                    raise
     return str(root)
 
 
@@ -310,143 +345,161 @@ async def launch_artifact_backend(
                     + install_result
                 )
 
-    # Reap any previously-tracked backend for this slug before launching
-    # the new one — keeps the call idempotent across hot reloads.
-    prev = tracked_backends.pop(slug, None)
-    if prev is not None:
-        prev_proc = prev.get("proc")
-        if prev_proc is not None and prev_proc.returncode is None:
-            try:
-                prev_proc.terminate()
+    # Serialize launches per slug so concurrent callers never race and orphan
+    # a second subprocess, and terminate `proc` if cancelled during readiness.
+    async with _slug_launch_lock(slug):
+        # Reap any previously-tracked backend for this slug before launching
+        # the new one — keeps the call idempotent across hot reloads.
+        prev = tracked_backends.pop(slug, None)
+        if prev is not None:
+            prev_proc = prev.get("proc")
+            if prev_proc is not None and prev_proc.returncode is None:
                 try:
-                    await asyncio.wait_for(prev_proc.wait(), timeout=3)
-                except asyncio.TimeoutError:
-                    prev_proc.kill()
-                    await prev_proc.wait()
-            except ProcessLookupError:
-                pass
+                    prev_proc.terminate()
+                    try:
+                        await asyncio.wait_for(prev_proc.wait(), timeout=3)
+                    except asyncio.TimeoutError:
+                        prev_proc.kill()
+                        await prev_proc.wait()
+                except ProcessLookupError:
+                    pass
 
-    # Bind-and-close to discover a free port. There is a TOCTOU window
-    # before the backend picks it up — acceptable in single-user dev.
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+        # Bind-and-close to discover a free port. There is a TOCTOU window
+        # before the backend picks it up — acceptable in single-user dev.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
 
-    cmd = [venv_python, str(script), "--port", str(port), *extra_args]
-    log_path = folder / BACKEND_LOG_FILENAME
-    log_fd = open(log_path, "ab", buffering=0)
+        cmd = [venv_python, str(script), "--port", str(port), *extra_args]
+        log_path = folder / BACKEND_LOG_FILENAME
+        log_fd = open(log_path, "ab", buffering=0)
 
-    # PR_SET_PDEATHSIG so the backend dies with the parent on Linux. macOS
-    # has no equivalent; we rely on caller-side reap there.
-    preexec_fn = None
-    if sys.platform.startswith("linux"):
-        def _set_pdeathsig() -> None:
-            try:
-                import ctypes
+        # PR_SET_PDEATHSIG so the backend dies with the parent on Linux. macOS
+        # has no equivalent; we rely on caller-side reap there.
+        preexec_fn = None
+        if sys.platform.startswith("linux"):
+            def _set_pdeathsig() -> None:
+                try:
+                    import ctypes
 
-                libc = ctypes.CDLL("libc.so.6", use_errno=True)
-                PR_SET_PDEATHSIG = 1
-                libc.prctl(PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)
-            except Exception:
-                pass
+                    libc = ctypes.CDLL("libc.so.6", use_errno=True)
+                    PR_SET_PDEATHSIG = 1
+                    libc.prctl(PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)
+                except Exception:
+                    pass
 
-        preexec_fn = _set_pdeathsig
+            preexec_fn = _set_pdeathsig
 
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            cwd=str(folder),
-            stdout=log_fd,
-            stderr=log_fd,
-            stdin=asyncio.subprocess.DEVNULL,
-            preexec_fn=preexec_fn,
-            env=build_backend_env(extra_env, ds_env),
-        )
-    except OSError as exc:
-        log_fd.close()
-        return f"Error: failed to spawn backend: {exc}"
-    finally:
         try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                cwd=str(folder),
+                stdout=log_fd,
+                stderr=log_fd,
+                stdin=asyncio.subprocess.DEVNULL,
+                preexec_fn=preexec_fn,
+                env=build_backend_env(extra_env, ds_env),
+            )
+        except OSError as exc:
             log_fd.close()
-        except OSError:
-            pass
+            return f"Error: failed to spawn backend: {exc}"
+        finally:
+            try:
+                log_fd.close()
+            except OSError:
+                pass
 
-    # Readiness — try HTTP first, fall back to TCP-connect. HTTP 4xx
-    # still counts as "process is alive and answering" → ready.
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + health_timeout
-    ready = False
-    last_err: str | None = None
-    while loop.time() < deadline:
-        if proc.returncode is not None:
+        # Readiness — try HTTP first (bypassing any ambient proxy for 127.0.0.1),
+        # fall back to TCP-connect. HTTP 4xx still counts as "process is alive
+        # and answering" → ready.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + health_timeout
+        ready = False
+        last_err: str | None = None
+        direct_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            while loop.time() < deadline:
+                if proc.returncode is not None:
+                    tail = ""
+                    try:
+                        tail = await asyncio.to_thread(_scrubbed_log_tail, log_path)
+                    except OSError:
+                        pass
+                    return (
+                        f"Error: backend exited early (rc={proc.returncode}) before "
+                        f"binding to :{port}.\nLog tail:\n{tail}"
+                    )
+                url = f"http://127.0.0.1:{port}{health_path}"
+                try:
+                    await asyncio.wait_for(
+                        loop.run_in_executor(
+                            None, lambda: direct_opener.open(url, timeout=1).close()
+                        ),
+                        timeout=1.5,
+                    )
+                    ready = True
+                    break
+                except urllib.error.HTTPError:
+                    ready = True
+                    break
+                except Exception as exc:
+                    last_err = str(exc)
+                    try:
+                        await loop.run_in_executor(
+                            None,
+                            lambda: socket.create_connection(
+                                ("127.0.0.1", port), timeout=0.5
+                            ).close(),
+                        )
+                        ready = True
+                        break
+                    except OSError:
+                        await asyncio.sleep(0.2)
+        except BaseException:
+            await _reap_proc(proc)
+            raise
+
+        if not ready:
+            await _reap_proc(proc)
             tail = ""
             try:
                 tail = await asyncio.to_thread(_scrubbed_log_tail, log_path)
             except OSError:
                 pass
             return (
-                f"Error: backend exited early (rc={proc.returncode}) before "
-                f"binding to :{port}.\nLog tail:\n{tail}"
+                f"Error: backend did not become ready on :{port} within "
+                f"{health_timeout}s (last error: {last_err}).\nLog tail:\n{tail}"
             )
-        url = f"http://127.0.0.1:{port}{health_path}"
-        try:
-            await asyncio.wait_for(
-                loop.run_in_executor(
-                    None, lambda: urllib.request.urlopen(url, timeout=1).close()
-                ),
-                timeout=1.5,
-            )
-            ready = True
-            break
-        except urllib.error.HTTPError:
-            ready = True
-            break
-        except Exception as exc:
-            last_err = str(exc)
-            try:
-                await loop.run_in_executor(
-                    None,
-                    lambda: socket.create_connection(
-                        ("127.0.0.1", port), timeout=0.5
-                    ).close(),
-                )
-                ready = True
-                break
-            except OSError:
-                await asyncio.sleep(0.2)
 
-    if not ready:
+        tracked_backends[slug] = {
+            "proc": proc,
+            "port": port,
+            "pid": proc.pid,
+            "log_path": str(log_path),
+        }
+
+        return {
+            "slug": slug,
+            "port": port,
+            "pid": proc.pid,
+            "url": f"http://127.0.0.1:{port}",
+            "log_path": str(log_path),
+            "proc": proc,
+        }
+
+
+async def _reap_proc(proc: asyncio.subprocess.Process) -> None:
+    if proc.returncode is not None:
+        return
+    try:
+        proc.terminate()
         try:
-            proc.terminate()
+            await asyncio.wait_for(proc.wait(), timeout=2)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            proc.kill()
             try:
                 await asyncio.wait_for(proc.wait(), timeout=2)
-            except asyncio.TimeoutError:
-                proc.kill()
-                await proc.wait()
-        except ProcessLookupError:
-            pass
-        tail = ""
-        try:
-            tail = await asyncio.to_thread(_scrubbed_log_tail, log_path)
-        except OSError:
-            pass
-        return (
-            f"Error: backend did not become ready on :{port} within "
-            f"{health_timeout}s (last error: {last_err}).\nLog tail:\n{tail}"
-        )
-
-    tracked_backends[slug] = {
-        "proc": proc,
-        "port": port,
-        "pid": proc.pid,
-        "log_path": str(log_path),
-    }
-
-    return {
-        "slug": slug,
-        "port": port,
-        "pid": proc.pid,
-        "url": f"http://127.0.0.1:{port}",
-        "log_path": str(log_path),
-        "proc": proc,
-    }
+            except BaseException:
+                pass
+    except ProcessLookupError:
+        pass

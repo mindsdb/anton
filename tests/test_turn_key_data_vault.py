@@ -350,3 +350,24 @@ def test_an_mcp_connections_token_never_reaches_the_env(monkeypatch, engine):
         f"{prefix}__AUTH_TYPE": "oauth",
     }
     assert vault.env_for(engine, "acme", flat=True) == {"DS_ACCOUNT_EMAIL": "a@b.com", "DS_AUTH_TYPE": "oauth"}
+
+
+def test_transient_5xx_is_not_permanently_negative_cached(monkeypatch):
+    import json
+    import urllib.error
+
+    vault = TurnKeyDataVault({"turn_key": "tk-1", "connections": [{"engine": "hubspot", "name": "main"}]})
+    server_up = [False]
+
+    def fake_minds_request(url, key, **kw):
+        if not server_up[0]:
+            raise urllib.error.HTTPError(url, 503, "Service Unavailable", hdrs=None, fp=None)  # type: ignore[arg-type]
+        return json.dumps({"access_token": "tok-live"}).encode()
+
+    monkeypatch.setattr("anton.minds_client.minds_request", fake_minds_request)
+    assert vault.load("hubspot", "main") is None
+    assert ("hubspot", "main") not in vault._cache
+
+    server_up[0] = True
+    res = vault.load("hubspot", "main")
+    assert res is not None and res["access_token"] == "tok-live"

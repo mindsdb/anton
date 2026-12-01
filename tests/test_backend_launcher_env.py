@@ -344,3 +344,64 @@ async def test_a_launched_backend_leaves_no_bytecode_in_the_artifact_folder(tmp_
     assert isinstance(result, str) and "exited early" in result
     assert list(tmp_path.rglob("__pycache__")) == []
     assert list(tmp_path.rglob("*.pyc")) == []
+
+
+async def test_backend_launcher_reaps_proc_on_cancel_during_readiness(tmp_path, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    import pytest
+
+    folder = tmp_path / "my-app"
+    folder.mkdir()
+    (folder / "backend.py").write_text("import time; time.sleep(60)\n", encoding="utf-8")
+    terminated = False
+    waited = False
+
+    class _FakeProc:
+        pid = 424242
+        returncode: int | None = None
+
+        def terminate(self) -> None:
+            nonlocal terminated
+            terminated = True
+            self.returncode = -15
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+        async def wait(self) -> int:
+            nonlocal waited
+            waited = True
+            return self.returncode or -15
+
+    async def fake_spawn(*a, **kw):
+        return _FakeProc()
+
+    monkeypatch.setattr(backend_launcher.asyncio, "create_subprocess_exec", fake_spawn)
+    monkeypatch.setattr(backend_launcher, "_anton_state_pythonpath_dir", lambda: str(tmp_path))
+
+    class _DummyPool:
+        cell_sandbox = None
+
+        async def venv_python(self, name: str):
+            return "/usr/bin/python3"
+
+        async def get_or_create(self, name: str):
+            return SimpleNamespace(venv_python=lambda: "/usr/bin/python3")
+
+    tracked: dict = {}
+    task = asyncio.create_task(
+        launch_artifact_backend(
+            slug="my-app",
+            artifact_folder=folder,
+            scratchpad_pool=_DummyPool(),  # type: ignore[arg-type]
+            tracked_backends=tracked,
+            health_timeout=10.0,
+        )
+    )
+    await asyncio.sleep(0.1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert terminated is True and waited is True
+    assert "my-app" not in tracked
