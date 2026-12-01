@@ -329,14 +329,25 @@ _KEYRING_ENV = {
     "LANG", "LC_ALL", "DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
     "XDG_CACHE_HOME", "XDG_CURRENT_DESKTOP", "PYTHON_KEYRING_BACKEND", "GOOGLE_APPLICATION_CREDENTIALS",
     "NO_PROXY", "no_proxy",
-    # Where the cloud keyring plugins look for their profile and store: locators, never the secrets themselves.
-    "AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE", "AWS_REGION",
-    "AWS_DEFAULT_REGION", "AZURE_CONFIG_DIR", "CLOUDSDK_CONFIG", "CLOUDSDK_ACTIVE_CONFIG_NAME", "CLOUDSDK_CORE_PROJECT",
-    "VSS_NUGET_URI_PREFIXES",
 }
 # A proxy joins only when it carries no login of its own.
 _KEYRING_PROXY_ENV = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
-_KEYRING_ENV_PREFIXES = ("KEYRING_", "ARTIFACTS_KEYRING_")
+# Settings the cloud keyring plugins read (CodeArtifact, Azure Artifacts, gcloud), minus anything secret-bearing.
+_KEYRING_ENV_PREFIXES = ("KEYRING_", "ARTIFACTS_KEYRING_", "AWS_", "AZURE_", "CLOUDSDK_", "VSS_")
+_KEYRING_SECRET_MARKERS = (
+    "SECRET", "TOKEN", "PASSWORD", "PASSWD", "ACCESS_KEY", "PRIVATE_KEY", "BEARER", "ENDPOINTS", "CLOUDSDK_AUTH_",
+)
+# A path to a web-identity token that the AWS plugin needs; the path is a locator, not the token.
+_KEYRING_SECRET_EXEMPT = {"AWS_WEB_IDENTITY_TOKEN_FILE"}
+
+
+def _keyring_env_name_allowed(name: str) -> bool:
+    if name in _KEYRING_ENV or name in _KEYRING_SECRET_EXEMPT and name.startswith(_KEYRING_ENV_PREFIXES):
+        return True
+    upper = name.upper()
+    if not name.startswith(_KEYRING_ENV_PREFIXES) or upper.endswith("_PAT"):
+        return False
+    return not any(marker in upper for marker in _KEYRING_SECRET_MARKERS)
 
 
 def _keyring_cli_password(service: str, username: str) -> str:
@@ -346,7 +357,7 @@ def _keyring_cli_password(service: str, username: str) -> str:
 
     # The command gets what a keyring backend needs to find its store, never
     # the rest of the server's environment (its tokens and data-source secrets).
-    env = {k: v for k, v in os.environ.items() if k in _KEYRING_ENV or k.startswith(_KEYRING_ENV_PREFIXES)}
+    env = {k: v for k, v in os.environ.items() if _keyring_env_name_allowed(k)}
     env.update({k: os.environ[k] for k in _KEYRING_PROXY_ENV if k in os.environ and "@" not in os.environ[k]})
     exe = shutil.which("keyring", path=env.get("PATH"))
     if not exe:
