@@ -594,11 +594,15 @@ async def _stream_turn(
             failed["required_tier"] = exc.required_tier
         with contextlib.suppress(Exception):
             addons.return_unread()  # before the terminal: cowork stops reading at it
+        if elicitor is not None:
+            # No `ask_user_answered` will follow now; cowork stops reading at the terminal.
+            with contextlib.suppress(Exception):
+                elicitor.flush_deferred_rejections()
         wire(failed)
         terminal_emitted = True
     finally:
         if elicitor is not None:
-            elicitor.close()  # wakes any open question and flushes deferred rejections
+            elicitor.close()  # wakes any open question
         if preview_checks is not None:
             preview_checks.close()  # a check still waiting reads as unanswered
         if host_tools is not None:

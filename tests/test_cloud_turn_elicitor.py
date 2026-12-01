@@ -209,3 +209,19 @@ async def test_elicitor_deferred_already_answered_flushes_after_answered():
     elicitor.flush_deferred_rejections("q1")
     assert [e["kind"] for e in wire] == ["ask_user_answered", "ask_user_answer_rejected"]
     assert wire[1]["answer_id"] == "a2" and wire[1]["reason"] == "already_answered"
+
+
+async def test_elicitor_close_keeps_deferred_rejections_until_answered_event():
+    from anton.core.interaction.elicit import AskOption, AskRequest
+
+    wire: list[dict] = []
+    elicitor = CloudElicitor(wire.append, defer_already_answered=True)
+    req = AskRequest(prompt="Pick?", options=(AskOption(value="a", label="A"), AskOption(value="b", label="B")))
+    await elicitor.begin("q1", req)
+    elicitor.deliver({"question_id": "q1", "answer_id": "a1", "values": ["a"], "text": "", "skipped": False})
+    elicitor.deliver({"question_id": "q1", "answer_id": "a2", "values": ["b"], "text": "", "skipped": False})
+    elicitor.close()  # stdin EOF right behind the duplicate
+    assert wire == []
+    wire.append({"kind": "ask_user_answered", "id": "q1", "answer_id": "a1"})
+    elicitor.flush_deferred_rejections("q1")
+    assert [e["kind"] for e in wire] == ["ask_user_answered", "ask_user_answer_rejected"]

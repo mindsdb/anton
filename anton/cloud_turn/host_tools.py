@@ -123,6 +123,7 @@ class CloudHostTools:
                         # A line that landed as the timer fired still counts.
                         lines = self._drain(queue)
                         timed_out = True
+                recovering = False
                 while True:
                     closed_seen = False
                     for line in lines:
@@ -130,21 +131,23 @@ class CloudHostTools:
                             closed_seen = True
                             break
                         if line["kind"] == PROGRESS_KIND:
-                            yield ToolProgress(text=line["text"])
+                            # Past the deadline only the first batch may report progress; the
+                            # recovery pass below never suspends, so it cannot extend the call.
+                            if not recovering:
+                                yield ToolProgress(text=line["text"])
                             continue
                         outcome = parts.add(line)
                         if outcome is not None:
                             yield outcome
                             return
-                    if closed_seen:
+                    if closed_seen or not timed_out or recovering:
                         break
-                    if timed_out:
-                        # A final result part may have landed while suspended at `yield ToolProgress`:
-                        # drain once more before giving up.
-                        lines = self._drain(queue)
-                        if lines:
-                            continue
-                    break
+                    # A final result part may have landed while suspended at `yield ToolProgress`:
+                    # take one last snapshot before giving up.
+                    recovering = True
+                    lines = self._drain(queue)
+                    if not lines:
+                        break
                 if closed_seen or timed_out:
                     break
             # The name passed the contract's name rule, so the formatter may keep it.

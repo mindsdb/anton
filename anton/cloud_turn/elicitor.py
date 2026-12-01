@@ -100,7 +100,9 @@ class CloudElicitor:
             question.closed = True
             if not question.future.done():
                 question.future.set_result(AskAnswer(status="cancelled"))
-        self.flush_deferred_rejections()
+        # Deferred rejections stay queued: each one follows an accepted answer
+        # whose `ask_user_answered` has not reached the wire yet, and the stream
+        # flushes it right after that event (see `flush_deferred_rejections`).
 
     def flush_deferred_rejections(self, question_id: str | None = None) -> None:
         """Emit buffered `already_answered` rejections after `ask_user_answered` reaches the wire."""
