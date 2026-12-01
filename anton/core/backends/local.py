@@ -1808,13 +1808,27 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         except GeneratorExit:
             # Consumer closed the async generator mid-cell (e.g. break / aclose()):
             # stop the process still owned by this cell so it cannot leak or desync.
-            self._running_code = None
+            running, self._running_code = self._running_code, None
             if proc is not None and self._proc is proc and proc.returncode is None:
                 self._kill_tree()
                 try:
                     await asyncio.wait_for(proc.wait(), timeout=5)
                 except BaseException:
                     pass
+                # Record the stopped cell the way cancel() does, so the write
+                # check and history know it ran and that its process is gone.
+                self._record_cell(
+                    Cell(
+                        code=running if running is not None else code,
+                        stdout="",
+                        stderr="",
+                        error="Cancelled: the turn was closed mid-cell.",
+                        description=description,
+                        estimated_time=estimated_time,
+                        stopped_at=NOTHING_KEPT,
+                        ended_process=True,
+                    )
+                )
             raise
         except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
             if proc is not None and self._proc is proc:

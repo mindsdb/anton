@@ -191,6 +191,11 @@ async def test_scratchpad_execute_streaming_generator_exit_kills_proc(tmp_path: 
     await gen.aclose()
     assert killed is True
     assert pad._running_code is None
+    # The stopped cell is recorded like cancel() does, so the write check
+    # learns the process (and its names) is gone.
+    stopped = pad.cells[-1]
+    assert stopped.code == "print(1)"
+    assert stopped.ended_process is True
 
 
 def _make_pad(tmp_path: Path, name: str):
