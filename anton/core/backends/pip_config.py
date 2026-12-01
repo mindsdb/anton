@@ -53,13 +53,10 @@ def _pip_config_settings(
         parser = configparser.RawConfigParser()
         try:
             fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
-            with os.fdopen(fd, "rb") as handle:
+            with os.fdopen(fd, "r", encoding="utf-8") as handle:
                 if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
                     continue
-                data = handle.read(1024 * 1024 + 1)
-                if len(data) > 1024 * 1024:
-                    continue
-                parser.read_string(data.decode("utf-8"))
+                parser.read_file(handle)
         except (OSError, UnicodeError, configparser.Error):
             continue
         for section in settings:
