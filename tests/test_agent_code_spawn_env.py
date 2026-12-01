@@ -977,7 +977,7 @@ def test_the_index_proxy_takes_the_password_for_a_bare_user_name_from_netrc(tmp_
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     with IndexProxy() as proxy:
-        proxy.route("https://robot@pkg.example/simple/", use_stored_password=True)
+        proxy.route("https://robot@pkg.example/simple/", host_index=True)
         proxy.route("https://token-only@other.example/simple/")
         proxy.route("https://robot:given@pkg.example/simple/")
         proxy.route("https://robot@pkg.example/untrusted/")
@@ -1017,7 +1017,7 @@ def test_the_index_proxy_uses_the_proxy_pip_reads_from_its_config_file(tmp_path,
 
 
 def test_the_index_proxy_skips_tls_verification_only_for_hosts_the_installer_trusts_unverified():
-    from anton.core.backends.index_proxy import IndexProxy, Transport, _is_insecure_host
+    from anton.core.backends.index_proxy import IndexProxy, Transport, _Upstream, _is_insecure_host
     from anton.core.backends.sandbox import index_insecure_hosts
 
     assert index_insecure_hosts({"PIP_TRUSTED_HOST": "nexus.corp   other.corp:8443"}, installer="pip") == ("nexus.corp", "other.corp:8443")
@@ -1029,8 +1029,9 @@ def test_the_index_proxy_skips_tls_verification_only_for_hosts_the_installer_tru
     assert not _is_insecure_host("https://other.corp/x", hosts)
     assert not _is_insecure_host("https://elsewhere.corp/x", hosts)
     proxy = IndexProxy(Transport(insecure_hosts=hosts))
-    assert proxy.opener_for("https://nexus.corp/x", own_origin=True) is not proxy.opener_for("https://elsewhere.corp/x", own_origin=True)
-    assert proxy.opener_for("https://elsewhere.corp/x", own_origin=True) is proxy._opener
+    upstream = _Upstream("https", "nexus.corp", None, "", True)
+    assert proxy.opener_for("https://nexus.corp/x", upstream) is not proxy.opener_for("https://elsewhere.corp/x", upstream)
+    assert proxy.opener_for("https://elsewhere.corp/x", upstream) is proxy._opener
 
 
 def test_the_relay_keeps_the_file_name_of_every_archive_type_the_installers_read():
@@ -1239,3 +1240,60 @@ def test_the_keyring_command_gets_backend_properties_and_endpoint_overrides(tmp_
     assert _stored_password("https://t@pkg.example/simple/", "t") == (
         "/store|https://vpce.example|true|login|work|wallet|none|none|none|none|none"
     )
+
+
+def test_client_certificate_is_scoped_to_the_hosts_index(monkeypatch):
+    from anton.core.backends import index_proxy
+
+    monkeypatch.setattr(index_proxy, "_opener", lambda transport: transport)
+    relay = index_proxy.IndexProxy(index_proxy.Transport(client_cert="client.pem"))
+    host = index_proxy._Upstream("https", "registry.example", None, "", host_index=True)
+    project = index_proxy._Upstream("https", "project.example", None, "")
+    assert relay.opener_for(host.origin, host).client_cert == "client.pem"
+    assert relay.opener_for(project.origin, project).client_cert is None
+    assert relay.opener_for(project.origin, host).client_cert is None
+
+
+def test_configured_ca_directory_is_the_only_trust_source(tmp_path):
+    import urllib.request
+    from anton.core.backends.index_proxy import Transport, _opener
+
+    opener = _opener(Transport(ca=str(tmp_path)))
+    https = next(handler for handler in opener.handlers if isinstance(handler, urllib.request.HTTPSHandler))
+    assert https._context.cert_store_stats()["x509_ca"] == 0
+
+
+async def test_cancelled_install_drains_route_setup_before_cleanup(tmp_path, monkeypatch):
+    import threading
+    from contextlib import contextmanager
+    from anton.core.backends import local
+
+    started = asyncio.Event()
+    release = threading.Event()
+    cleaned = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    @contextmanager
+    def config(*args):
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(10)
+        try:
+            yield None
+        finally:
+            cleaned.set()
+
+    pad = await _started_pad(tmp_path)
+    monkeypatch.setattr(pad, "_uv", lambda: "uv")
+    monkeypatch.setattr(local, "routed_uv_config", config)
+    task = asyncio.create_task(pad.install_packages(["example-test-package"]))
+    try:
+        await asyncio.wait_for(started.wait(), 10)
+        task.cancel()
+        await asyncio.sleep(0)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert cleaned.is_set()
+    finally:
+        release.set()
+        await pad.close()
