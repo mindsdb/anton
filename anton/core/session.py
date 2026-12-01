@@ -9284,7 +9284,12 @@ class ChatSession:
         for pad in self._scratchpads.pads.values():
             cells = list(pad.cells)
             if consolidator.should_replay(cells):
-                self._spawn_background(self._consolidate(cells), get_trace_context())
+                # Keep the turn's trace context (session attribution), but disarm
+                # the active turn's ModelCallTracker so background consolidation
+                # can never keep a wait line alive or latch a turn deadline.
+                ctx = contextvars.copy_context()
+                ctx.run(arm_turn_tracker, None)
+                asyncio.create_task(self._consolidate(cells), context=ctx)
 
     async def _consolidate(self, cells: list) -> None:
         """Run offline consolidation on a completed scratchpad session."""
