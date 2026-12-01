@@ -1083,3 +1083,24 @@ def test_pip_gets_its_proxy_login_back_when_the_relay_takes_over(monkeypatch):
     assert sandbox.pip_proxy_setting({"PIP_PROXY": "http://u:pw@proxy.corp:3128"}) == "http://u:pw@proxy.corp:3128"
     monkeypatch.setattr(sandbox, "_STARTUP_PIP_PROXY", "http://u:pw@conf.corp:3128")
     assert sandbox.pip_proxy_setting({}) == "http://u:pw@conf.corp:3128"
+
+
+def test_the_keyring_command_gets_no_server_secrets(tmp_path, monkeypatch):
+    import stat
+    import sys
+
+    from anton.core.backends.index_proxy import _stored_password
+
+    if sys.platform == "win32":
+        pytest.skip("shell script stand-in")
+    script = tmp_path / "keyring"
+    script.write_text('#!/bin/sh\necho "${ANTON_TEST_SECRET:-none}|${HTTPS_PROXY:-noproxy}"\n')
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("ANTON_TEST_SECRET", "hunter2")
+    monkeypatch.setenv("HTTPS_PROXY", "http://u:pw@proxy.corp:3128")
+    monkeypatch.setitem(sys.modules, "keyring", None)
+    assert _stored_password("https://t@pkg.example/simple/", "t") == "none|noproxy"
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.corp:3128")
+    assert _stored_password("https://t@pkg.example/simple/", "t") == "none|http://proxy.corp:3128"
