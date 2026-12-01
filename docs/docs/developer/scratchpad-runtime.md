@@ -416,9 +416,13 @@ server environment or in a user, system or explicitly selected uv config
 before the server starts. Restart the server after changing a trusted index
 URL or the transport settings in pip's config. For pip, the relay also
 reads host index URLs, CA and client certificates, and trusted hosts from
-the host's pip configuration at startup. It presents a client certificate
+the system pip configuration or the host-selected `PIP_CONFIG_FILE` at startup.
+Choose a configuration file that workspace code cannot edit. The relay ignores
+implicit per-user pip configuration. It presents a client certificate
 only for host-configured HTTPS indexes. Filesystem wheel sources stay local.
 When an explicit CA bundle is configured, include every root the relay needs.
+Landlock pads run pip without a host credential relay. Package sources for
+those pads must be reachable without the host’s TLS client identity.
 
 Repeated installs against the same private index can reuse downloaded and
 built wheels while the server is running. Restarting the server, changing
