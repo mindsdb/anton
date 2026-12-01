@@ -3563,6 +3563,42 @@ def test_a_file_root_left_where_the_user_linked_a_named_folder_outside_the_home_
     assert [leftover.shown for leftover in root_leftovers()] == [os.path.join(".anton", "memory", "lessons.md")]
 
 
+@pytest.mark.parametrize("memory", ["linked-outside-the-home", "in-the-home"])
+def test_the_users_file_with_a_second_name_keeps_its_mode_only_where_the_user_linked_a_named_folder_outside_the_home(
+    home, tmp_path, hard_links_unprotected, private_host, memory
+):
+    """Link targets outside a home keep their mode: the start leaves a file there as it is, second name and all.
+
+    In ~/.anton itself, the file still gets a single name of its own, so
+    another account that holds the other name sees nothing written later.
+    """
+    from anton.utils.private_dir import anton_home
+
+    anton_dir = home / ".anton"
+    anton_dir.mkdir(mode=0o700)
+    if memory == "in-the-home":
+        folder = anton_dir / "memory"
+        folder.mkdir()
+    else:
+        folder = tmp_path / "notes" / "anton-memory"
+        folder.mkdir(parents=True)
+        (anton_dir / "memory").symlink_to(folder, target_is_directory=True)
+    lessons = folder / "lessons.md"
+    lessons.write_text("# Lessons\n")
+    os.chmod(lessons, 0o644)
+    os.link(lessons, tmp_path / "other-name.md")
+    inode = os.lstat(lessons).st_ino
+
+    anton_home()
+
+    st = os.lstat(lessons)
+    if memory == "in-the-home":
+        assert (st.st_ino != inode, st.st_nlink, stat.S_IMODE(st.st_mode)) == (True, 1, 0o600)
+    else:
+        assert (st.st_ino, st.st_nlink, stat.S_IMODE(st.st_mode)) == (inode, 2, 0o644)
+    assert lessons.read_text() == "# Lessons\n"
+
+
 @pytest.mark.parametrize("cwd", ["home", "elsewhere"])
 def test_a_chain_rebuilt_after_the_start_keeps_an_env_root_left_unreadable_out(
     home, tmp_path, monkeypatch, seen_with, unreadable, env_chain_here, cwd

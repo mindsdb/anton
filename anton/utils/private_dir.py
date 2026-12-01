@@ -1283,6 +1283,9 @@ class OwnEntryCheck:
     - a regular file of the user's with a second name is rewritten under one
       name (`cut_extra_names`), unless only the user can have made that name
       (`is_own_hard_link`), and refused (`SecondNameKept`) when it can't be.
+      A file in a folder that a link of the user's leads to outside the
+      checked folder, such as ``~/.anton/memory -> ~/notes``, is left as it
+      is: a link's target outside the folder keeps its inode and mode.
 
     Who counts as the user is `_Owners`' rule: on a filesystem that records no
     owner, the owner comparisons are skipped, for the reason `make_private_dir`
@@ -1354,7 +1357,13 @@ class OwnEntryCheck:
                     raise _owner_check_unfinished(path=path, what=shown, cause=exc) from exc
                 _keep_roots_entry(path=path, st=st, shown=shown, in_users_folder=in_users_folder)
             return True
-        if self._cut_names and stat.S_ISREG(st.st_mode) and st.st_nlink > 1 and not is_own_hard_link(st):
+        if (
+            self._cut_names
+            and stat.S_ISREG(st.st_mode)
+            and st.st_nlink > 1
+            and not is_own_hard_link(st)
+            and self._inside_folder(path.parent)
+        ):
             _give_single_name(path=path, st=st, shown=shown)
         return True
 
