@@ -1,0 +1,466 @@
+{
+  "everystate_version": "0.4.6",
+  "verified_against_commit": "d42f1c9",
+  "specs": [
+    {
+      "name": "LiveAppSlots",
+      "file": "LiveAppSlots.tla",
+      "subsystem": "Live App Slots Admission, Claim/Reset & Stop Protocol",
+      "code_targets": [
+        "anton/core/artifacts/live_app_slots.py"
+      ],
+      "passing_config": "LiveAppSlots.cfg",
+      "mutations": [
+        {
+          "config": "LiveAppSlotsCurrent_OrphanClaim.cfg",
+          "expected_exit": 12,
+          "expected_status": "invariant",
+          "expected_property": "NoOrphanedClaim",
+          "bug_ref": "live_app_slots.py:1431-1466 — 409 slot_busy retry switches slots without calling host.launch_failed(claimed_slot)"
+        },
+        {
+          "config": "LiveAppSlotsCurrent_Clobber.cfg",
+          "expected_exit": 12,
+          "expected_status": "invariant",
+          "expected_property": "NoUnapprovedClobber",
+          "bug_ref": "live_app_slots.py:1336,1411 — Phase 3 guard checks Phase 1 own (None), letting stale cold-start clobber newer v2"
+        },
+        {
+          "config": "LiveAppSlotsCurrent_StopWipe.cfg",
+          "expected_exit": 12,
+          "expected_status": "invariant",
+          "expected_property": "HostSlotAgreement",
+          "bug_ref": "live_app_slots.py:1587-1590,1468 — Stop right as host.launched commits resets slot without calling launch_failed"
+        }
+      ]
+    },
+    {
+      "name": "WriteHold",
+      "file": "WriteHold.tla",
+      "subsystem": "Write Relay Hold-and-Release Approval Protocol",
+      "code_targets": [
+        "anton/core/utils/write_hold.py",
+        "anton/core/utils/scratchpad.py"
+      ],
+      "passing_config": "WriteHold.cfg",
+      "mutations": [
+        {
+          "config": "WriteHoldCurrent_FalseNothingSent.cfg",
+          "expected_exit": 12,
+          "expected_status": "invariant",
+          "expected_property": "NoFalseNothingSent",
+          "bug_ref": "write_hold.py:373-378 + scratchpad.py:557-558 — 2nd call hits unanswered_earlier + _UNCONFIRMED and reports 'Nothing was sent' while proxy approval is in flight"
+        },
+        {
+          "config": "WriteHoldCurrent_PostStopSend.cfg",
+          "expected_exit": 12,
+          "expected_status": "invariant",
+          "expected_property": "NoPostStopSend",
+          "bug_ref": "write_hold.py:414-440 — _await_send lacks CancelledError cancel shield, allowing late proxy approval to send after Stop"
+        }
+      ]
+    },
+    {
+      "name": "CloudAddons",
+      "file": "CloudAddons.tla",
+      "subsystem": "Mid-Turn Cloud Addons State Machine",
+      "code_targets": [
+        "anton/cloud_turn/addons.py",
+        "anton/core/session.py"
+      ],
+      "passing_config": "CloudAddons.cfg",
+      "mutations": [
+        {
+          "config": "CloudAddonsCurrent_WithdrawReturned.cfg",
+          "expected_exit": 12,
+          "expected_status": "invariant",
+          "expected_property": "NoContradictoryDisposition",
+          "bug_ref": "addons.py:144-164 + session.py:6175-6196 — withdraw while in_flight emits already_read, then turn failure emits returned"
+        },
+        {
+          "config": "CloudAddonsCurrent_ApologyRead.cfg",
+          "expected_exit": 12,
+          "expected_status": "invariant",
+          "expected_property": "NoReadWithoutRealCompletion",
+          "bug_ref": "session.py:7080-7128 -> 5885 — retry_exhausted apology StreamComplete marks unread in-flight addons as read"
+        },
+        {
+          "config": "CloudAddonsCurrent_RefusedOrWithdrawn.cfg",
+          "expected_exit": 12,
+          "expected_status": "invariant",
+          "expected_property": "NoAlreadyReadOnRefusedOrWithdrawn",
+          "bug_ref": "addons.py:153-160 — withdrawing a refused or already-withdrawn addon emits already_read"
+        }
+      ]
+    },
+    {
+      "name": "StateStore",
+      "file": "StateStore.tla",
+      "subsystem": "anton_state Optimistic Concurrency & Lazy TTL",
+      "code_targets": [
+        "anton_state/sqlite_driver.py",
+        "anton_state/http_driver.py"
+      ],
+      "passing_config": "StateStore.cfg",
+      "mutations": [
+        {
+          "config": "StateStoreCurrent_ABA.cfg",
+          "expected_exit": 12,
+          "expected_status": "invariant",
+          "expected_property": "NoABALostUpdate",
+          "bug_ref": "sqlite_driver.py:94-100 — same-ms unconditional put reuses epoch-ms _v, letting stale put(if_version) clobber it"
+        },
+        {
+          "config": "StateStoreCurrent_UpdateV0.cfg",
+          "expected_exit": 12,
+          "expected_status": "invariant",
+          "expected_property": "UpdateIfVersionRequiresExisting",
+          "bug_ref": "sqlite_driver.py:204-206,245 — update(if_version=0) creates a new row on absent/expired keys"
+        },
+        {
+          "config": "StateStoreCurrent_ZombieSplit.cfg",
+          "expected_exit": 12,
+          "expected_status": "invariant",
+          "expected_property": "ConsistentZombieConditionals",
+          "bug_ref": "sqlite_driver.py:83-93 vs 204-206 — put(if_version) accepts expired zombie rows that get() and update() treat as absent"
+        }
+      ]
+    },
+    {
+      "name": "ScratchpadLifecycle",
+      "file": "ScratchpadLifecycle.tla",
+      "subsystem": "Scratchpad Runtime Lifecycle, Cancellation & Auto-Resume",
+      "code_targets": [
+        "anton/core/backends/local.py",
+        "anton/core/backends/manager.py"
+      ],
+      "passing_config": "ScratchpadLifecycle.cfg",
+      "mutations": [
+        {
+          "config": "ScratchpadLifecycleCurrent_AutoResumeLivelock.cfg",
+          "expected_exit": 13,
+          "expected_status": "liveness",
+          "expected_property": "CrashLoopEventuallyResets",
+          "bug_ref": "local.py:1627-1630 — _auto_resume resets _consecutive_deaths to 0 immediately after exec before snapshot finishes loading"
+        },
+        {
+          "config": "ScratchpadLifecycleCurrent_CancelKillsNewProc.cfg",
+          "expected_exit": 12,
+          "expected_status": "invariant",
+          "expected_property": "CancelNeverKillsNewProc",
+          "bug_ref": "local.py:1644-1670 vs 1913-1923 — execute_streaming EOF on killed old pipe stops the newly restarted self._proc"
+        },
+        {
+          "config": "ScratchpadLifecycleCurrent_GeneratorExitLeak.cfg",
+          "expected_exit": 12,
+          "expected_status": "invariant",
+          "expected_property": "NoLeakedSubprocess",
+          "bug_ref": "local.py:1786-1855 — execute_streaming does not catch GeneratorExit or use finally, leaking the live child on aclose()"
+        },
+        {
+          "config": "ScratchpadLifecycleCurrent_GetOrCreateLeak.cfg",
+          "expected_exit": 12,
+          "expected_status": "invariant",
+          "expected_property": "NoLeakedSubprocess",
+          "bug_ref": "manager.py:356-410 — concurrent get_or_create(name) starts two runtimes and overwrites _pads[name], leaking the first"
+        }
+      ]
+    },
+    {
+      "name": "ArtifactPipeline",
+      "file": "ArtifactPipeline.tla",
+      "subsystem": "Artifact Discovery Checkpointing, fast_static & SpendGuard",
+      "code_targets": [
+        "anton/core/tools/generate_artifact/engine.py",
+        "anton/core/tools/generate_artifact/fast_static.py",
+        "anton/core/tools/generate_artifact/orchestrator.py",
+        "anton/core/tools/generate_artifact/spend.py"
+      ],
+      "passing_config": "ArtifactPipeline.cfg",
+      "mutations": [
+        {
+          "config": "ArtifactPipelineCurrent_FastStaticWipe.cfg",
+          "expected_exit": 12,
+          "expected_status": "invariant",
+          "expected_property": "ResumePreservesCheckpoint",
+          "bug_ref": "engine.py:525-531 + fast_static.py:39-48 — act_first resume enters fast_static without checking entry == ENTRY_FULL and wipes restored checkpoint"
+        },
+        {
+          "config": "ArtifactPipelineCurrent_RetryOverspend.cfg",
+          "expected_exit": 12,
+          "expected_status": "invariant",
+          "expected_property": "PostCeilingBounded",
+          "bug_ref": "orchestrator.py:903-996,1116-1253 — retry loops ignore state.winding_down() and allocate fresh WIND_DOWN_ROUNDS per attempt"
+        },
+        {
+          "config": "ArtifactPipelineCurrent_FinishFailedWrite.cfg",
+          "expected_exit": 12,
+          "expected_status": "invariant",
+          "expected_property": "FinishRequiresValidWrite",
+          "bug_ref": "engine.py:1168-1209,1271 — finish accepted in same tool batch as a failed write_file"
+        }
+      ]
+    },
+    {
+      "name": "ArtifactEditor",
+      "file": "ArtifactEditor.tla",
+      "subsystem": "ArtifactEditor & 2PC ArtifactWorkspace Commit/Rollback",
+      "code_targets": [
+        "anton/core/artifact_editor/editor.py",
+        "anton/core/artifact_editor/workspace.py"
+      ],
+      "passing_config": "ArtifactEditor.cfg",
+      "mutations": [
+        {
+          "config": "ArtifactEditorCurrent_CancelThreadRace.cfg",
+          "expected_exit": 12,
+          "expected_status": "invariant",
+          "expected_property": "CancelledEditLeavesDiskClean",
+          "bug_ref": "editor.py:337-340,704 — CancelledError runs _restore() on event loop while asyncio.to_thread(_apply_diff) keeps writing"
+        },
+        {
+          "config": "ArtifactEditorCurrent_OutOfEditsClobber.cfg",
+          "expected_exit": 12,
+          "expected_status": "invariant",
+          "expected_property": "OutcomeNotOverridden",
+          "bug_ref": "editor.py:440-445 — out_of_edits overrides Outcome('answered') and passed Outcome('applied') with _rewrite_instead"
+        },
+        {
+          "config": "ArtifactEditorCurrent_SwallowedRollback.cfg",
+          "expected_exit": 12,
+          "expected_status": "invariant",
+          "expected_property": "RollbackTruthful",
+          "bug_ref": "workspace.py:1495-1506 — phase-2 rollback swallows errors under _quiet() while claiming every file was put back"
+        }
+      ]
+    },
+    {
+      "name": "McpSession",
+      "file": "McpSession.tla",
+      "subsystem": "MCP Session Reconnect, Loop Affinity & SSRF Egress Guard",
+      "code_targets": [
+        "anton/core/mcp/client.py",
+        "anton/core/mcp/egress.py",
+        "anton/core/mcp/wiring.py"
+      ],
+      "passing_config": "McpSession.cfg",
+      "mutations": [
+        {
+          "config": "McpSessionCurrent_ReconnectSwallowsRefusal.cfg",
+          "expected_exit": 12,
+          "expected_status": "invariant",
+          "expected_property": "PermanentErrorPreserved",
+          "bug_ref": "client.py:302-308 — _reconnect() catches Exception and masks McpEgressBlocked/McpTokenRejected as McpTransientError"
+        },
+        {
+          "config": "McpSessionCurrent_DialAfterRefusal.cfg",
+          "expected_exit": 12,
+          "expected_status": "invariant",
+          "expected_property": "NoDialAfterEgressRefusal",
+          "bug_ref": "egress.py:258-286 — PinnedHostTransport.handle_async_request does not short-circuit when guard.refused is set"
+        },
+        {
+          "config": "McpSessionCurrent_WriteDoubleExec.cfg",
+          "expected_exit": 12,
+          "expected_status": "invariant",
+          "expected_property": "WriteToolAtMostOnce",
+          "bug_ref": "client.py:273-306 — unconditional attempt-2 retry double-executes non-idempotent write-tier MCP tools"
+        },
+        {
+          "config": "McpSessionCurrent_ClosedLoop.cfg",
+          "expected_exit": 12,
+          "expected_status": "invariant",
+          "expected_property": "SessionLoopAlive",
+          "bug_ref": "wiring.py:247-255 — discover_mcp_tools opens McpSession inside asyncio.run(), closing its event loop before return"
+        }
+      ]
+    },
+    {
+      "name": "ResidentHandoff",
+      "file": "ResidentHandoff.tla",
+      "subsystem": "PID 1 Resident <-> Launcher FD-Handoff & Shutdown Protocol",
+      "code_targets": [
+        "anton/cloud_turn/resident.py",
+        "anton/cloud_turn/launcher.py"
+      ],
+      "passing_config": "ResidentHandoff.cfg",
+      "mutations": [
+        {
+          "config": "ResidentHandoffCurrent_SigtermDropsPending.cfg",
+          "expected_exit": 12,
+          "expected_status": "invariant",
+          "expected_property": "NoPendingCrashOnSigterm",
+          "bug_ref": "resident.py:179-182 + launcher.py:102 — SIGTERM with empty _turns exits immediately while _pending launchers were told READY"
+        },
+        {
+          "config": "ResidentHandoffCurrent_OrphanedFork.cfg",
+          "expected_exit": 12,
+          "expected_status": "invariant",
+          "expected_property": "NoOrphanedFork",
+          "bug_ref": "resident.py:259,288-307 — resident never monitors _turns sockets for HUP, orphaning forked turn when launcher is killed"
+        }
+      ]
+    },
+    {
+      "name": "CloudInteractive",
+      "file": "CloudInteractive.tla",
+      "subsystem": "Interactive Stdin Bridges (CloudElicitor & CloudHostTools)",
+      "code_targets": [
+        "anton/cloud_turn/elicitor.py",
+        "anton/cloud_turn/host_tools.py",
+        "anton/cloud_turn/__main__.py"
+      ],
+      "passing_config": "CloudInteractive.cfg",
+      "mutations": [
+        {
+          "config": "CloudInteractiveCurrent_EofHangsElicitor.cfg",
+          "expected_exit": 13,
+          "expected_status": "liveness",
+          "expected_property": "EofEventuallyWakesQuestion",
+          "bug_ref": "cloud_turn/__main__.py:356-367 — CloudElicitor omitted from stdin on_close closers, hanging 300s on EOF"
+        },
+        {
+          "config": "CloudInteractiveCurrent_HostToolDrop.cfg",
+          "expected_exit": 12,
+          "expected_status": "invariant",
+          "expected_property": "NoDroppedHostToolResult",
+          "bug_ref": "host_tools.py:124-138 — result arriving during timed-out ToolProgress yield is dropped when loop hits `if timed_out: break`"
+        },
+        {
+          "config": "CloudInteractiveCurrent_RejectBeforeAnswered.cfg",
+          "expected_exit": 12,
+          "expected_status": "invariant",
+          "expected_property": "WireOrderConsistent",
+          "bug_ref": "elicitor.py:119 vs elicit.py:349 — synchronous reject writes stdout ahead of queued StreamAskUserAnswered"
+        }
+      ]
+    },
+    {
+      "name": "MemoryMigrationAndCompaction",
+      "file": "MemoryMigrationAndCompaction.tla",
+      "subsystem": "Legacy Memory Migration (Reconsolidator) & Identity Migration",
+      "code_targets": [
+        "anton/memory/reconsolidator.py",
+        "anton/core/memory/cortex.py",
+        "anton/core/memory/hippocampus.py"
+      ],
+      "passing_config": "MemoryMigrationAndCompaction.cfg",
+      "mutations": [
+        {
+          "config": "MemoryMigrationCurrent_CrashAbandonsLegacy.cfg",
+          "expected_exit": 12,
+          "expected_status": "invariant",
+          "expected_property": "MigrationCrashSafe",
+          "bug_ref": "reconsolidator.py:42-47,99 — crash after line 1 creates lessons.md, causing needs_reconsolidation() to return False forever"
+        },
+        {
+          "config": "MemoryMigrationCurrent_IdentityTOCTOU.cfg",
+          "expected_exit": 12,
+          "expected_status": "invariant",
+          "expected_property": "GlobalIdentityWins",
+          "bug_ref": "cortex.py:521-540 — unlocked _move_project_identity overwrites concurrently written global identity key"
+        }
+      ]
+    },
+    {
+      "name": "SessionAndEpisodeStore",
+      "file": "SessionAndEpisodeStore.tla",
+      "subsystem": "EpisodicMemory Locking & SessionStore Index Concurrency",
+      "code_targets": [
+        "anton/core/memory/episodes.py",
+        "anton/memory/store.py"
+      ],
+      "passing_config": "SessionAndEpisodeStore.cfg",
+      "mutations": [
+        {
+          "config": "SessionAndEpisodeCurrent_UnlockBeforeFlush.cfg",
+          "expected_exit": 12,
+          "expected_status": "invariant",
+          "expected_property": "EpisodeFlushUnderLock",
+          "bug_ref": "episodes.py:77-84 — flock(LOCK_UN) runs before buffered TextIOWrapper flushes on close()"
+        },
+        {
+          "config": "SessionAndEpisodeCurrent_IndexLostUpdate.cfg",
+          "expected_exit": 12,
+          "expected_status": "invariant",
+          "expected_property": "SessionIndexNoLostUpdate",
+          "bug_ref": "store.py:17-54 — unlocked read-modify-write on index.json loses concurrent sessions"
+        }
+      ]
+    },
+    {
+      "name": "TurnLivenessAndHandback",
+      "file": "TurnLivenessAndHandback.tla",
+      "subsystem": "Turn Liveness Tracker, Handback Boundary, Late Finalizers & VerifierLatch",
+      "code_targets": [
+        "anton/core/llm/liveness.py",
+        "anton/core/session.py",
+        "anton/core/turn_cost.py"
+      ],
+      "passing_config": "TurnLivenessAndHandback.cfg",
+      "mutations": [
+        {
+          "config": "TurnLivenessCurrent_MissingHandback.cfg",
+          "expected_exit": 12,
+          "expected_status": "invariant",
+          "expected_property": "HandbackBeforeApology",
+          "bug_ref": "session.py:7080-7128 — retry_exhausted apology omits phase='handback' when _replacement_pending is True"
+        },
+        {
+          "config": "TurnLivenessCurrent_ConsolidateLeak.cfg",
+          "expected_exit": 12,
+          "expected_status": "invariant",
+          "expected_property": "BackgroundDetachedFromTurn",
+          "bug_ref": "session.py:9176-9188 — _maybe_consolidate_scratchpads spawns task before turn finally closes ModelCallTracker"
+        },
+        {
+          "config": "TurnLivenessCurrent_LateFinalizerClobber.cfg",
+          "expected_exit": 12,
+          "expected_status": "invariant",
+          "expected_property": "LateFinalizerIsolated",
+          "bug_ref": "session.py:7216-7222 — abandoned Turn 1 late finally clears active Turn 2 browser.used without checking is_owner"
+        },
+        {
+          "config": "TurnLivenessCurrent_VerifierLatchRace.cfg",
+          "expected_exit": 12,
+          "expected_status": "invariant",
+          "expected_property": "VerifierLatchCleanReprobe",
+          "bug_ref": "session.py:8686,8895 — concurrent _VerifierLatch re-probe falls through to handback diagnosis when another re-probe clears latch"
+        }
+      ]
+    },
+    {
+      "name": "LocalBackendAndVault",
+      "file": "LocalBackendAndVault.tla",
+      "subsystem": "Local Subprocess Backend Launcher & Credential Vault",
+      "code_targets": [
+        "anton/core/artifacts/backend_launcher.py",
+        "anton/core/datasources/data_vault.py"
+      ],
+      "passing_config": "LocalBackendAndVault.cfg",
+      "mutations": [
+        {
+          "config": "LocalBackendAndVaultCurrent_CancelOrphan.cfg",
+          "expected_exit": 12,
+          "expected_status": "invariant",
+          "expected_property": "NoOrphanLocalBackend",
+          "bug_ref": "backend_launcher.py:356-443 — CancelledError during readiness loop or concurrent relaunch leaks untracked subprocess"
+        },
+        {
+          "config": "LocalBackendAndVaultCurrent_VaultTmpRace.cfg",
+          "expected_exit": 12,
+          "expected_status": "invariant",
+          "expected_property": "VaultNoTempCollision",
+          "bug_ref": "data_vault.py:272-275 — concurrent LocalDataVault.save() calls write the same deterministic .tmp path"
+        },
+        {
+          "config": "LocalBackendAndVaultCurrent_PermNegCache.cfg",
+          "expected_exit": 12,
+          "expected_status": "invariant",
+          "expected_property": "TurnKeyNoPermNegCache",
+          "bug_ref": "data_vault.py:532-538 — TurnKeyDataVault permanently caches None on transient fetch failures"
+        }
+      ]
+    }
+  ]
+}
