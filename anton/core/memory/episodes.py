@@ -13,6 +13,8 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from anton.utils.filelock import exclusive_lock
+
 
 @dataclass
 class Episode:
@@ -72,24 +74,7 @@ class EpisodicMemory:
 
     @staticmethod
     def _locked(lock_path: Path):
-        from contextlib import contextmanager
-        import sys
-
-        @contextmanager
-        def _cm():
-            lock_path.parent.mkdir(parents=True, exist_ok=True)
-            with lock_path.open("a+b") as lf:
-                if sys.platform != "win32":
-                    import fcntl
-
-                    fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
-                try:
-                    yield
-                finally:
-                    if sys.platform != "win32":
-                        fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
-
-        return _cm()
+        return exclusive_lock(lock_path)
 
     def log(self, episode: Episode) -> None:
         """Append an episode to the current session file.  Never raises."""

@@ -1,28 +1,15 @@
 from __future__ import annotations
 
-from collections.abc import Callable
-from contextlib import contextmanager
 import json
 import os
 import sys
 import tempfile
-import threading
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 
-_PROCESS_LOCKS_GUARD = threading.Lock()
-_PROCESS_LOCKS: dict[Path, threading.Lock] = {}
-
-
-def _process_lock_for(path: Path) -> threading.Lock:
-    key = path.resolve()
-    with _PROCESS_LOCKS_GUARD:
-        lock = _PROCESS_LOCKS.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _PROCESS_LOCKS[key] = lock
-        return lock
+from anton.utils.filelock import exclusive_lock
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -50,20 +37,8 @@ class SessionStore:
         self._index_path = self._sessions_dir / "index.json"
         self._index_lock_path = self._sessions_dir / ".index.lock"
 
-    @contextmanager
     def _index_lock(self):
-        self._sessions_dir.mkdir(parents=True, exist_ok=True)
-        with _process_lock_for(self._index_lock_path):
-            with self._index_lock_path.open("a+b") as lf:
-                if sys.platform != "win32":
-                    import fcntl
-
-                    fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
-                try:
-                    yield
-                finally:
-                    if sys.platform != "win32":
-                        fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+        return exclusive_lock(self._index_lock_path)
 
     def _read_index(self) -> list[dict]:
         if self._index_path.exists():
