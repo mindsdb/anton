@@ -926,18 +926,19 @@ def _give_single_name(*, path: Path, st: os.stat_result, shown: str, folder: _Tr
 class _RootEntry(Enum):
     """How the checks of ``~/.anton`` take an entry root owns there (`_Owners.root_entry`)."""
 
-    #: Not root's, outside ``~/.anton``, or one the user can use only in
-    #: part, or whose other name another account may have made: the usual
-    #: owner rule decides, which refuses root's entry, naming root.
+    #: Not root's, outside ``~/.anton``, or one whose other name another
+    #: account may have made: the usual owner rule decides, which refuses
+    #: root's entry, naming root.
     NOT_ROOT_MADE = "not-root-made"
     #: Root made it, and the user can use it: a folder the user can list and
     #: search, a link with one name, or a file with one name the user can
     #: read. It counts as the user's, and a link only while it leads to the
     #: user's own entry.
     KEPT = "kept"
-    #: Root made it, and the user can't read it: a folder the user can
-    #: neither list nor search, or a file with one name the user can't read.
-    #: The checks pass over it, and nothing reads it (`left_unread`).
+    #: Root made it, and the user can't read it: a folder the user can't
+    #: both list and search, or a file with one name the user can't read.
+    #: The checks pass over it, and nothing reads it or anything in it
+    #: (`left_unread`).
     PASSED_OVER = "passed-over"
 
 
@@ -973,14 +974,11 @@ def _root_made(st: os.stat_result) -> _RootEntry:
         need = stat.S_IROTH
     else:
         return _RootEntry.NOT_ROOT_MADE
-    granted = _users_access(st) & need
-    if granted == need:
+    if _users_access(st) & need == need:
         return _RootEntry.KEPT
-    if granted == 0:
-        return _RootEntry.PASSED_OVER
-    # Such as a folder the user can search but not list: an entry in it
-    # could be read by its name without the walk having seen it.
-    return _RootEntry.NOT_ROOT_MADE
+    # Such as a folder the user can search but not list, whose entries the
+    # walk can't see: it isn't entered, and nothing reads what it holds.
+    return _RootEntry.PASSED_OVER
 
 
 class RootLeftover(NamedTuple):

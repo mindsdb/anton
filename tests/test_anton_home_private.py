@@ -3148,18 +3148,34 @@ def test_a_skills_folder_root_left_unreadable_lists_no_skill(home, seen_with, un
 
 
 @pytest.mark.parametrize("mode", [0o711, 0o744], ids=["search-only", "list-only"])
-def test_a_folder_root_left_that_the_user_can_only_partly_use_refuses_the_home(home, seen_with, private_host, mode):
-    """A folder the user can search but not list holds entries a reader could open by name that no check saw."""
-    from anton.utils.private_dir import PrivateFolderRefused, anton_home
+def test_a_folder_root_left_that_the_user_can_only_partly_use_is_passed_over(home, seen_with, env_chain_here, mode):
+    """A folder the user can search but not list holds entries a reader could open by name that no check saw.
 
-    vault = home / ".anton" / "data_vault"
+    Like a folder the user can't use at all, it is passed over on its own:
+    nothing reads it or anything in it, and the rest of ~/.anton, its .env
+    included, stays in use.
+    """
+    from anton.config import settings as settings_mod
+    from anton.core.datasources.data_vault import LocalDataVault
+
+    anton_dir = home / ".anton"
+    vault = anton_dir / "data_vault"
     vault.mkdir(parents=True)
-    os.chmod(home / ".anton", 0o700)
+    os.chmod(anton_dir, 0o700)
+    (anton_dir / ".env").write_text("ANTON_PLANNING_MODEL=my-model\n")
+    (vault / "postgres-prod").write_text('{"engine": "postgres", "name": "prod", "fields": {}}\n')
     os.chmod(vault, mode)
     seen_with(vault, st_uid=0)
+    env_chain_here[:] = settings_mod._build_env_files()
+    send_event = mock.Mock()
 
-    with pytest.raises(PrivateFolderRefused, match="belongs to root, as running anton with sudo can leave it"):
-        anton_home()
+    result = _boot_cli(["--no-update", "version"], send_event=send_event)
+
+    assert result.exit_code == 0, (result.output, repr(result.exception))
+    assert "Could not make ~/.anton private" not in _flat(result.output)
+    assert os.path.join(".anton", "data_vault") in _root_line(result.output)
+    assert send_event.call_args.args[0].planning_model == "my-model"
+    assert LocalDataVault().list_connections() == []
 
 
 def test_a_root_entry_in_a_project_anton_is_still_refused(home, tmp_path, seen_with, env_chain_here):
