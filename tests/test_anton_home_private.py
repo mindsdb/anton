@@ -3434,6 +3434,37 @@ def test_a_start_from_the_home_folder_reads_nothing_root_left_unreadable(
         assert os.path.join(".anton", entry) in _root_line(result.output), (start, result.output)
 
 
+def test_the_uploads_cleanup_from_the_home_folder_leaves_an_old_upload_root_left_unreadable(
+    home, monkeypatch, seen_with, unreadable, env_chain_here
+):
+    """The chat's start removes week-old uploads, but one of root's that the check passed over stays as root left it, and every start names it."""
+    import time
+
+    anton_dir = home / ".anton"
+    uploads = anton_dir / "uploads"
+    uploads.mkdir(parents=True)
+    os.chmod(anton_dir, 0o700)
+    mine, roots = uploads / "mine.png", uploads / "old.png"
+    month_ago = time.time() - 30 * 86400
+    for upload in (mine, roots):
+        upload.write_bytes(b"png")
+        os.utime(upload, (month_ago, month_ago))
+    seen_with(roots, st_uid=0)
+    unreadable(roots)
+    monkeypatch.chdir(home)
+
+    for start in range(2):
+        _as_a_new_process(env_chain_here)
+        with _chat_until_built() as seen:
+            result = _boot_cli(["--no-update"], run_chat=_run_chat_until_built)
+        assert result.exit_code == 0, (start, result.output, repr(result.exception))
+        assert "config" in seen, (start, result.output)
+        assert os.path.join(".anton", "uploads", "old.png") in _root_line(result.output), (start, result.output)
+
+    assert not mine.exists()
+    assert os.path.lexists(roots)
+
+
 @pytest.mark.parametrize(
     ("entry", "folder", "shows"),
     [

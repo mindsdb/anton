@@ -380,7 +380,9 @@ def cleanup_old_uploads(uploads_dir: Path, max_age_days: int = 7) -> int:
 
     Nothing is removed from a folder the check of ``~/.anton``, which is the
     project's folder from the home folder, passed over as root's and
-    unreadable (`left_unread`).
+    unreadable (`left_unread`), and no entry it passed over in the folder
+    is removed either: such an entry stays as root left it until the user
+    makes it theirs.
     """
     if not uploads_dir.is_dir() or left_unread(uploads_dir):
         return 0
@@ -389,6 +391,8 @@ def cleanup_old_uploads(uploads_dir: Path, max_age_days: int = 7) -> int:
     removed = 0
 
     for f in list(uploads_dir.iterdir()):
+        if left_unread(f):
+            continue
         try:
             if f.stat().st_mtime < cutoff:
                 f.unlink()
