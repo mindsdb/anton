@@ -1218,7 +1218,8 @@ def test_the_keyring_command_gets_backend_properties_and_endpoint_overrides(tmp_
     script = tmp_path / "keyring"
     script.write_text(
         '#!/bin/sh\necho "${KEYRING_PROPERTY_FILENAME:-x}|${AWS_ENDPOINT_URL_CODEARTIFACT:-x}|${AWS_USE_FIPS_ENDPOINT:-x}'
-        '|${KEYRING_PROPERTY_PASSWORD:-none}|${KEYRING_CRYPTFILE_PASSWORD:-none}|${AWS_ENDPOINT_URL:-none}"\n'
+        '|${KEYRING_PROPERTY_PASSWORD:-none}|${KEYRING_CRYPTFILE_PASSWORD:-none}|${AWS_ENDPOINT_URL:-none}'
+        '|${KEYRING_PROPERTY_KEYRING_KEY:-none}|${KEYRING_PROPERTY_PASSPHRASE:-none}"\n'
     )
     script.chmod(script.stat().st_mode | stat.S_IEXEC)
     monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
@@ -1227,7 +1228,8 @@ def test_the_keyring_command_gets_backend_properties_and_endpoint_overrides(tmp_
         "KEYRING_PROPERTY_FILENAME": "/store", "AWS_ENDPOINT_URL_CODEARTIFACT": "https://vpce.example",
         "AWS_USE_FIPS_ENDPOINT": "true", "KEYRING_PROPERTY_PASSWORD": "p", "KEYRING_CRYPTFILE_PASSWORD": "q",
         "AWS_ENDPOINT_URL": "https://user:pw@vpce.example",
+        "KEYRING_PROPERTY_KEYRING_KEY": "m1", "KEYRING_PROPERTY_PASSPHRASE": "m2",
     }.items():
         monkeypatch.setenv(name, value)
     monkeypatch.setitem(sys.modules, "keyring", None)
-    assert _stored_password("https://t@pkg.example/simple/", "t") == "/store|https://vpce.example|true|none|none|none"
+    assert _stored_password("https://t@pkg.example/simple/", "t") == "/store|https://vpce.example|true|none|none|none|none|none"
