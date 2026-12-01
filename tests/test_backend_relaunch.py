@@ -368,6 +368,18 @@ async def test_an_unexpected_lookup_error_does_not_fail_the_launch(artifact, lef
     assert _recorded_pid(artifact) == result["pid"]
 
 
+async def test_the_record_is_kept_while_the_previous_backend_still_runs(artifact, leftovers, monkeypatch):
+    first = await _launch(artifact, "v1", leftovers)
+    monkeypatch.setattr(backend_launcher.backend_record, "stop_process_tree", lambda *a, **k: False)
+
+    await backend_launcher._stop_previous(artifact.name, artifact, {})
+
+    assert _recorded_pid(artifact) == first["pid"]
+    monkeypatch.undo()
+    await backend_launcher._stop_previous(artifact.name, artifact, {})
+    assert not record_path(artifact).exists()
+
+
 async def test_a_foreign_tracked_entry_is_not_awaited(artifact, leftovers):
     sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"])
     try:

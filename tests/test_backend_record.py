@@ -146,6 +146,16 @@ def test_a_copied_record_does_not_match_the_original_backend(folder, spawn, tmp_
     assert find_recorded_process(copy) is None
 
 
+@pytest.mark.parametrize("start_time", ["NaN", "Infinity"])
+def test_a_non_finite_start_time_is_not_matched(folder, spawn, start_time):
+    script = (folder / "backend.py").resolve()
+    proc = spawn(script, cwd=folder)
+    record_path(folder).write_text(
+        '{"pid": %d, "start_time": %s, "port": 4321, "script": %s}' % (proc.pid, start_time, json.dumps(str(script)))
+    )
+    assert find_recorded_process(folder) is None
+
+
 def test_a_reused_pid_is_not_matched(folder, spawn, caplog):
     caplog.set_level(logging.INFO, logger=backend_record.__name__)
     script = (folder / "backend.py").resolve()
@@ -192,7 +202,7 @@ def test_a_script_outside_the_folder_is_not_matched(folder, spawn, tmp_path):
     assert find_recorded_process(folder) is None
 
 
-@pytest.mark.parametrize("content", ["not json", "[]", '{"pid": "1"}', '{"pid": 0, "start_time": 1, "port": 1, "script": "x"}'])
+@pytest.mark.parametrize("content", ["not json", "[]", '{"pid": "1"}', '{"pid": 1, "start_time": NaN, "port": 1, "script": "x"}', '{"pid": 1, "start_time": Infinity, "port": 1, "script": "x"}', '{"pid": 0, "start_time": 1, "port": 1, "script": "x"}'])
 def test_a_malformed_record_matches_nothing(folder, content):
     record_path(folder).write_text(content)
     assert find_recorded_process(folder) is None

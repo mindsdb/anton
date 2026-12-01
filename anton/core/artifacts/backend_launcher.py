@@ -265,20 +265,25 @@ async def _stop_previous(slug: str, folder: Path, tracked_backends: dict[str, di
         recorded = None
     if recorded is not None and all(recorded.process.pid != p.pid for p, _ in targets):
         targets.append((recorded.process, recorded.port))
+    all_stopped = True
     for process, port in targets:
         try:
             stopped = await asyncio.to_thread(backend_record.stop_process_tree, process)
         except Exception as exc:
             _log.warning("cannot stop the previous backend of %s (pid %s, port %s): %s", slug, process.pid, port, exc)
+            all_stopped = False
             continue
         if not stopped:
             _log.warning(
                 "previous backend of %s is still running (pid %s, port %s)", slug, process.pid, port
             )
+            all_stopped = False
     if isinstance(prev_proc, asyncio.subprocess.Process):
         with contextlib.suppress(TimeoutError, ProcessLookupError):
             await asyncio.wait_for(prev_proc.wait(), timeout=1)
-    backend_record.remove_record(folder)
+    # Kept when a backend is still running, so the next launch tries again.
+    if all_stopped:
+        backend_record.remove_record(folder)
 
 
 async def _discard_failed(slug: str, folder: Path, proc: asyncio.subprocess.Process, port: int) -> None:

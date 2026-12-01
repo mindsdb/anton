@@ -16,6 +16,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import math
 import os
 import sys
 import time
@@ -130,6 +131,8 @@ def _parse(raw: bytes) -> tuple[int, float, int, str] | None:
     if type(pid) is not int or pid <= 0 or type(port) is not int or not isinstance(script, str):
         return None
     if isinstance(start_time, bool) or not isinstance(start_time, (int, float)):
+        return None
+    if not math.isfinite(start_time):
         return None
     return pid, float(start_time), port, script
 
