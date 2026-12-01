@@ -681,7 +681,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         # Use the host interpreter without site initialization or Python env
         # overrides. The helper imports only the standard library.
         argv = [sys.executable, "-I", "-S", str(Path(__file__).with_name("pip_config.py")), self._venv_dir]
-        env = self._unsandboxed_check_env()
+        argv, env = self._confined(argv, self._unsandboxed_check_env())
         result = subprocess.run(argv, env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15)
         return json.loads(result.stdout)
 

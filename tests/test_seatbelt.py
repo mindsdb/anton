@@ -851,3 +851,17 @@ def test_a_seatbelt_pad_reads_venv_files_without_following_links(tmp_path):
     runtime._installed_packages = set()
     runtime._load_requirements()
     assert runtime._installed_packages == {"somepkg"}
+
+
+@darwin
+def test_installer_config_lookup_uses_the_pads_file_permissions(layout, monkeypatch):
+    from anton.core.backends.local import LocalScratchpadRuntime
+
+    runtime = object.__new__(LocalScratchpadRuntime)
+    runtime._seatbelt_sandbox = layout.sandbox
+    runtime._venv_dir = str(layout.project)
+    for directory, allowed in ((layout.project, True), (layout.home, False)):
+        config = directory / "selected.ini"
+        config.write_text("[install]\nproxy=http://fixture.example:3128\n")
+        monkeypatch.setattr(runtime, "_unsandboxed_check_env", lambda: {"PIP_CONFIG_FILE": str(config)})
+        assert (runtime._installer_pip_settings().get("PIP_PROXY") == "http://fixture.example:3128") is allowed
