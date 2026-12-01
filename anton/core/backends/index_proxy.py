@@ -9,11 +9,10 @@ index number; the proxy forwards each request to the real index and adds the
 credentials itself. What the agent's code can learn is that URL, which reaches
 the index only from this computer and only while the install runs.
 
-Index pages are rewritten so their absolute links to the index's own host
-point back at the proxy; links to other hosts are left alone and fetched
-without credentials. A redirect within the index's origin comes back as a
-proxy URL, so the next request carries the credentials again; one that leaves
-the origin is passed on as it is and fetched without them, as pip and uv do.
+Index pages and redirects return local links to specific upstream resources.
+The proxy holds the full URL, including any signed query the index supplies
+for a download on another origin. Only the index origin gets its own
+credentials.
 It reaches the index with the installer's own transport settings
 (``Transport``: its CA bundle, client certificate and HTTP proxy), so a
 corporate network keeps working. Standard library only.
@@ -23,16 +22,20 @@ from __future__ import annotations
 
 import base64
 import hmac
+import html
 import http.server
+import json
 import re
 import secrets
 import ssl
 import threading
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, unquote, urljoin, urlsplit, urlunsplit
 
 #: Response types whose text can carry absolute links to the index's host.
 _PAGE_TYPES = ("text/html", "application/json", "application/vnd.pypi.simple")
@@ -77,7 +80,10 @@ class IndexProxy:
     def __init__(self, transport: Transport | None = None) -> None:
         self._secret = secrets.token_urlsafe(24)
         self._upstreams: list[_Upstream] = []
-        self._opener = _opener(transport or Transport())
+        transport = transport or Transport()
+        self._opener = _opener(transport)
+        self._download_opener = _opener(replace(transport, client_cert=None)) if transport.client_cert else self._opener
+        self._links: dict[str, tuple[_Upstream, str]] = {}
         self._server: http.server.ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -124,30 +130,113 @@ class IndexProxy:
         )
         return self._prefix(len(self._upstreams) - 1) + parts.path
 
-    def _upstream_for(self, path: str) -> tuple[int, _Upstream, str] | None:
+    def _link(
+        self, upstream: _Upstream, base: str, reference: str, *, metadata: bool = False, filename: str | None = None
+    ) -> str:
+        """A local link for exactly the URL the registry announced, for this install."""
+        target = urlsplit(urljoin(base, reference))
+        if target.scheme not in {"http", "https"} or not target.hostname or target.username is not None:
+            return "/unavailable"
+        query = target.query
+        if _same_origin(target.geturl(), upstream) and upstream.query:
+            # Preserve signed URLs byte-for-byte. Only add parameters the index
+            # did not already include when it supplied the link.
+            keys = {key for key, _ in parse_qsl(query, keep_blank_values=True)}
+            for field in upstream.query.split("&"):
+                pairs = parse_qsl(field, keep_blank_values=True)
+                if pairs and pairs[0][0] not in keys:
+                    query = "&".join(filter(None, (query, field)))
+        name = filename or unquote(target.path.rsplit("/", 1)[-1])
+        # The client uses distribution filenames to identify packages. Other
+        # paths, including signed storage object names, can stay entirely local.
+        if "/" in name or not name.lower().endswith((".whl", ".zip", ".tar.gz", ".tar.bz2", ".tar.xz", ".tgz")):
+            name = "resource"
+        name = quote(name, safe="")
+        path = f"/{self._secret}/links/{secrets.token_urlsafe(18)}/{name}"
+        target = target._replace(query=query)
+        fragment = target.fragment
+        target = target._replace(fragment="")
+        self._links[path] = upstream, target.geturl()
+        if metadata:
+            # PEP 658 clients append .metadata to the artifact's path.
+            self._links[path + ".metadata"] = upstream, target._replace(path=target.path + ".metadata").geturl()
+        if re.fullmatch(r"[A-Za-z0-9_-]+=[A-Fa-f0-9]+", fragment):
+            return path + "#" + fragment
+        return path
+
+    def _upstream_for(self, path: str) -> tuple[_Upstream, str] | None:
+        if path in self._links:
+            return self._links[path]
         _, secret, index, rest = (path.split("/", 3) + ["", "", "", ""])[:4]
-        if not hmac.compare_digest(secret, self._secret) or not index.isdigit():
+        if not hmac.compare_digest(secret, self._secret) or not index.isascii() or not index.isdecimal() or len(index) > 9:
             return None
         number = int(index)
         if number >= len(self._upstreams):
             return None
-        return number, self._upstreams[number], "/" + rest
+        upstream = self._upstreams[number]
+        resource, _, query = rest.partition("?")
+        query = "&".join(part for part in (query, upstream.query) if part)
+        return upstream, urlunsplit((upstream.scheme, upstream.netloc, "/" + resource.lstrip("/"), query, ""))
 
 
-#: A link relative to the host's root, in an HTML attribute or a PEP 691 "url".
-_ROOT_RELATIVE = re.compile(rb'''((?:href|src)\s*=\s*["']|"url"\s*:\s*")/(?!/)''')
+class _IndexHTML(HTMLParser):
+    """Locate actual start tags, including quoted, unquoted and entity-encoded attributes."""
+
+    def __init__(self, source: str, base: str) -> None:
+        super().__init__()
+        self.base = base
+        self._base_seen = False
+        self._line_offsets = [0, *(match.end() for match in re.finditer("\n", source))]
+        self.tags: list[tuple[int, int, str, list[tuple[str, str | None]]]] = []
+        self.feed(source)
+        self.close()
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if not any(key in {"href", "src", "data-provenance"} for key, _ in attrs):
+            return
+        if tag == "base" and not self._base_seen:
+            value = dict(attrs).get("href")
+            if value:
+                self.base = urljoin(self.base, value)
+                self._base_seen = True
+        line, column = self.getpos()
+        start = self._line_offsets[line - 1] + column
+        self.tags.append((start, start + len(self.get_starttag_text()), tag, attrs))
 
 
-def _rewritten(body: bytes, origin: str, prefix: str) -> bytes:
-    """An index page whose links to ``origin`` lead back through the proxy.
-
-    Absolute links to the index's host take the proxy's prefix. Links relative
-    to the host's root (``/files/...``) would resolve outside the prefix, so
-    they take its path. Relative links already resolve under it.
-    """
-    body = body.replace(origin.encode(), prefix.encode())
-    prefix_path = urlsplit(prefix).path.encode()
-    return _ROOT_RELATIVE.sub(lambda m: m.group(1) + prefix_path + b"/", body)
+def _rewritten(body: bytes, kind: str, base: str, link: Callable[..., str]) -> bytes:
+    if "json" in kind:
+        page = json.loads(body)
+        if not isinstance(page, dict) or not isinstance(page.get("files"), list):
+            return body
+        for file in page["files"]:
+            if not isinstance(file, dict):
+                raise ValueError("Invalid package index entry")
+            if isinstance(file.get("url"), str):
+                metadata = bool(file.get("core-metadata") or file.get("dist-info-metadata"))
+                filename = file.get("filename")
+                file["url"] = link(base, file["url"], metadata=metadata, filename=filename if isinstance(filename, str) else None)
+            if isinstance(file.get("provenance"), str):
+                file["provenance"] = link(base, file["provenance"])
+        return json.dumps(page).encode()
+    source = body.decode("utf-8")
+    parsed = _IndexHTML(source, base)
+    chunks: list[str] = []
+    end = 0
+    for start, stop, tag, attrs in parsed.tags:
+        chunks.append(source[end:start])
+        chunks.append("<" + tag)
+        metadata = any(key in {"data-core-metadata", "data-dist-info-metadata"} for key, _ in attrs)
+        for key, value in attrs:
+            if value is not None and key in {"href", "src", "data-provenance"}:
+                value = "/" if tag == "base" else link(parsed.base, value, metadata=metadata and key == "href")
+            chunks.append(" " + key)
+            if value is not None:
+                chunks.append('="' + html.escape(value, quote=True) + '"')
+        chunks.append("/>" if source[start:stop].endswith("/>") else ">")
+        end = stop
+    chunks.append(source[end:])
+    return "".join(chunks).encode()
 
 
 def _opener(transport: Transport) -> urllib.request.OpenerDirector:
@@ -200,12 +289,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         if found is None:
             self.send_error(404)
             return
-        number, upstream, rest = found
-        path, _, query = rest.partition("?")
-        query = "&".join(part for part in (query, upstream.query) if part)
-        # Built from fixed parts: whatever the request path holds, the host is
-        # the index's own (a path such as "/@elsewhere/x" stays a path).
-        url = urlunsplit((upstream.scheme, upstream.netloc, "/" + path.lstrip("/"), query, ""))
+        upstream, url = found
         response = self._fetch(url, upstream, head=head)
         if response is None:
             self.send_error(502)
@@ -213,28 +297,35 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         with response:
             location = response.headers.get("Location")
             if response.status in _REDIRECTS and location:
-                target = urljoin(url, location)
-                if _same_origin(target, upstream):
-                    parts = urlsplit(target)
-                    # The index's own token stays here, even if it echoes it.
-                    held = {key for key, _ in parse_qsl(upstream.query, keep_blank_values=True)}
-                    kept = urlencode([(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k not in held])
-                    target = self.owner._prefix(number) + parts.path + ("?" + kept if kept else "")
+                target = self.owner._link(upstream, url, location)
                 self.send_response(response.status)
                 self.send_header("Location", target)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
             kind = response.headers.get("Content-Type", "")
+            if kind.startswith(_PAGE_TYPES) and not head:
+                try:
+                    body = _rewritten(
+                        response.read(), kind, url,
+                        lambda base, ref, **kwargs: self.owner._link(upstream, base, ref, **kwargs),
+                    )
+                except (UnicodeError, ValueError):
+                    self.send_error(502, "Invalid package index page")
+                    return
+            else:
+                body = None
             self.send_response(response.status)
             if kind:
                 self.send_header("Content-Type", kind)
-            if kind.startswith(_PAGE_TYPES) and not head:
-                body = _rewritten(response.read(), upstream.origin, self.owner._prefix(number))
+            if body is not None:
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
                 return
+            for header in ("Accept-Ranges", "Content-Range"):
+                if response.headers.get(header):
+                    self.send_header(header, response.headers[header])
             length = response.headers.get("Content-Length")
             if length:
                 self.send_header("Content-Length", length)
@@ -255,10 +346,14 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         for name in ("Accept", "User-Agent", "Range"):
             if self.headers.get(name):
                 request.add_header(name, self.headers[name])
-        if upstream.authorization is not None:
-            request.add_header("Authorization", upstream.authorization)
+        if _same_origin(url, upstream):
+            opener = self.owner._opener
+            if upstream.authorization is not None:
+                request.add_header("Authorization", upstream.authorization)
+        else:
+            opener = self.owner._download_opener
         try:
-            return self.owner._opener.open(request, timeout=60)
+            return opener.open(request, timeout=60)
         except urllib.error.HTTPError as error:
             return error
         except OSError:
