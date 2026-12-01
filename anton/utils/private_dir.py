@@ -1637,10 +1637,15 @@ def check_private_tree_once(
     ``rebuilt_folders`` names folders directly in ``folder`` that anton makes
     again when they are missing, such as the scratchpad's sessions and
     environments, which hold code the user runs. Before the walk, it removes
-    all of them that exist when one of them, or an entry below it, was
-    writable by the group or others (`_remove_folders_others_could_write`),
-    so nothing another account wrote there runs as the user. That removal
-    changes no mode, so it runs without ``close_folders`` too.
+    all of them that exist when another account can write one of them, or
+    an entry below it (`_remove_folders_others_could_write`), so nothing
+    another account wrote there runs as the user. On macOS and Linux that is
+    proven exposure: another account owns the entry, or can write it by its
+    other-write bit, or by its group-write bit when its group has a member
+    other than the user and the administrators, or members that can't be
+    read. An entry that can't be read is not proven, so the folders stay,
+    after a warning. That removal changes no mode, so it runs without
+    ``close_folders`` too.
 
     An entry or folder gone since it was listed, or a folder whose name
     another entry has taken since, is passed over, and the walk then leaves
@@ -2261,18 +2266,26 @@ _SHARED_WRITE_BITS = stat.S_IWGRP | stat.S_IWOTH
 
 
 def _remove_folders_others_could_write(*, root: _TreeFolder, names: tuple[str, ...], shown_from: Path, owners: _Owners) -> None:
-    """Remove every folder of ``names`` in ``root`` when one of them, or an entry below it, was writable by the group or others.
+    """Remove every folder of ``names`` in ``root`` when another account can write one of them, or an entry below it.
 
     `check_private_tree_once` calls it before its walk. Each name is read by
     lstat: a link, or a folder another device is mounted on, is left to the
     walk, never followed or entered. On macOS and Linux the folders are read
-    and removed through ``root``'s descriptor, and a link below them counts
-    for nothing, since its mode means nothing. Where the filesystem keeps no
-    modes, they say nothing about other accounts either, and nothing is
-    removed. On Windows a mode never says who could write, so the folders are
-    removed when ``root`` sits outside the user's profile, where the list a
-    folder inherits there, such as from ``C:\\``, lets other accounts write;
-    the profile's own list keeps them out of a folder inside it.
+    and removed through ``root``'s descriptor, and only proven exposure
+    removes them (`_proven_exposure_below`): another account owns an entry,
+    its other-write bit is set, or its group-write bit is set and its group
+    has a member other than the user and the administrators, or members that
+    can't be read. So a folder that umask 002 made group-writable for a
+    group only the user is in, as Ubuntu's user-private group is, stays. A
+    link below them counts for nothing, since its mode means nothing. An
+    entry that can't be read is not proven: when no other entry is exposed,
+    the folders stay, after a warning. Where the filesystem keeps no modes,
+    they say nothing about other accounts either, and nothing is removed;
+    where it records no owner, only the mode bits count. On Windows a mode
+    never says who could write, so the folders are removed when ``root``
+    sits outside the user's profile, where the list a folder inherits there,
+    such as from ``C:\\``, lets other accounts write; the profile's own list
+    keeps them out of a folder inside it.
 
     One warning names the removal. A folder that can't be removed, such as
     one holding an entry another account owns, refuses ``root`` with a
@@ -2305,13 +2318,27 @@ def _remove_folders_others_could_write(*, root: _TreeFolder, names: tuple[str, .
         if keeps_profile_list(path=root.path):
             return
     else:
+        proven = _Proven.NOT_EXPOSED
         try:
-            shared = owners.modes_kept() and any(
-                _holds_an_entry_others_could_write(dir_fd=root.fd, name=name, device=root.st.st_dev) for name in present
-            )
+            if owners.modes_kept():
+                for name in present:
+                    found = _proven_exposure_below(
+                        dir_fd=root.fd, name=name, device=root.st.st_dev, compare_owners=owners.recorded()
+                    )
+                    if found is _Proven.EXPOSED:
+                        proven = found
+                        break
+                    if found is _Proven.NOT_PROVEN:
+                        proven = found
         except OSError as exc:
             raise _walk_unfinished(path=root.path, shown_from=shown_from, cause=exc) from exc
-        if not shared:
+        if proven is _Proven.NOT_PROVEN:
+            _log.warning(
+                "Kept the scratchpad's saved sessions and environments in a .anton folder: anton could not read an "
+                "entry in them, so it could not tell whether another account could write them",
+                extra={"event": "scratchpad_folders_not_proven"},
+            )
+        if proven is not _Proven.EXPOSED:
             return
     for name in present:
         path = root.path / name
@@ -2420,44 +2447,69 @@ def _remove_tree_at(*, parent: _TreeFolder, name: str) -> None:
             opened.close()
 
 
-def _holds_an_entry_others_could_write(*, dir_fd: int, name: str, device: int) -> bool:
-    """Whether the folder ``name`` in the folder open at ``dir_fd``, or an entry below it, has a group or other write bit.
+class _Proven(Enum):
+    """Whether another account can write a scratchpad folder or an entry below it (`_proven_exposure_below`)."""
 
-    Nothing is followed: a link's own mode means nothing, so it is passed
-    over, and a folder on another device is not entered. A folder the user
-    can't enter is passed over too, and an entry gone since its folder was
-    listed: the walk that follows refuses the first by name, and leaves no
-    marker for the second. Any other error reading an entry is raised.
+    EXPOSED = "exposed"
+    NOT_EXPOSED = "not-exposed"
+    #: No entry read was exposed, but an entry could not be read, so it is
+    #: not proven either way.
+    NOT_PROVEN = "not-proven"
+
+
+def _proven_exposure_below(*, dir_fd: int, name: str, device: int, compare_owners: bool) -> _Proven:
+    """Whether another account can write the folder ``name`` in the folder open at ``dir_fd``, or an entry below it.
+
+    An entry is exposed as `anton.utils.account_directory.exposure` says:
+    another account owns it, its other-write bit is set, or its group-write
+    bit is set and its group has a member other than the user and the
+    administrators, or members that can't be read. Without
+    ``compare_owners``, for a filesystem that records no owner, only the
+    bits count. Nothing is followed: a link counts for nothing, since its
+    mode means nothing, and a folder on another device or mount is not
+    entered. A folder the user can't open or list, and an entry the user
+    can't read, are not proven either way: the answer is
+    `_Proven.NOT_PROVEN` unless another entry is exposed. An entry gone
+    since its folder was listed is passed over. Any other error reading an
+    entry is raised.
     """
+    unread = False
 
-    def raise_unless_denied(exc: OSError) -> None:
+    def note_denied(exc: OSError) -> None:
+        nonlocal unread
         if not isinstance(exc, PermissionError):
             raise exc
+        unread = True
+
+    def exposed(st: os.stat_result) -> bool:
+        return exposure(st, compare_owner=compare_owners) is not Exposure.NONE
 
     mount = _mount_id(dir_fd)
-    with closing(os.fwalk(name, dir_fd=dir_fd, follow_symlinks=False, onerror=raise_unless_denied)) as walk:
+    with closing(os.fwalk(name, dir_fd=dir_fd, follow_symlinks=False, onerror=note_denied)) as walk:
         for _folder, folders, files, folder_fd in walk:
             opened = os.fstat(folder_fd)
             if opened.st_dev != device or _mount_id(folder_fd) != mount:
                 folders.clear()
                 continue
-            if stat.S_IMODE(opened.st_mode) & _SHARED_WRITE_BITS:
-                return True
+            if exposed(opened):
+                return _Proven.EXPOSED
             entered: list[str] = []
             for entry in (*folders, *files):
                 try:
                     st = os.stat(entry, dir_fd=folder_fd, follow_symlinks=False)
                 except FileNotFoundError:
                     continue
+                except PermissionError:
+                    unread = True
+                    continue
                 if stat.S_ISLNK(st.st_mode) or st.st_dev != device:
                     continue
                 if stat.S_ISDIR(st.st_mode):
                     entered.append(entry)
-                elif stat.S_IMODE(st.st_mode) & _SHARED_WRITE_BITS:
-                    if mount is None or _path_mount(entry, dir_fd=folder_fd) == mount:
-                        return True
+                elif exposed(st) and (mount is None or _path_mount(entry, dir_fd=folder_fd) == mount):
+                    return _Proven.EXPOSED
             folders[:] = entered
-    return False
+    return _Proven.NOT_PROVEN if unread else _Proven.NOT_EXPOSED
 
 
 def _is_own_marker(*, folder: _TreeFolder, name: str, shown_from: Path, owners: _Owners) -> bool:

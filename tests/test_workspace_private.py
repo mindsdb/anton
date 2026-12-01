@@ -3414,6 +3414,89 @@ def test_a_project_walk_keeps_scratchpad_folders_no_other_account_could_write(tm
         assert _mode(folder) == 0o700, folder
 
 
+def _scratchpad_kept_unproven(caplog) -> list[logging.LogRecord]:
+    return [
+        record
+        for record in caplog.records
+        if record.name == _HELPER and getattr(record, "event", None) == "scratchpad_folders_not_proven"
+    ]
+
+
+@_posix_only
+@pytest.mark.parametrize(
+    ("mode", "members", "removed"),
+    [
+        (0o664, {"USER"}, False),
+        (0o664, {"USER", "someone"}, True),
+        (0o664, {"USER", "an-admin"}, False),
+        (0o646, {"USER"}, True),
+        (0o664, None, True),
+    ],
+    ids=["group-of-the-user-alone", "group-with-another-member", "group-of-administrators", "others-can-write", "group-unknown"],
+)
+def test_a_project_walk_removes_scratchpad_folders_only_on_proven_exposure(
+    tmp_path, umask_022, caplog, account_directory, mode, members, removed
+):
+    """Under umask 002 every saved session is 0664; that lets another account in only when the file's group has one.
+
+    Ubuntu gives each user a group of their own, so its scratchpad folders
+    stay. A group with another member, a group whose members can't be read,
+    and the other-write bit each let another account write, so both folders
+    go. Administrators can already act as root, so a group of them lets no
+    other account in.
+    """
+    anton_dir = tmp_path / ".anton"
+    session, venv_file = _scratchpad_folders(anton_dir)
+    session.chmod(mode)
+    if members is not None:
+        account_directory(members={os.lstat(session).st_gid: members}, administrators={"an-admin"})
+
+    with caplog.at_level(logging.WARNING, logger=_HELPER):
+        Workspace(tmp_path).initialize(private=True)
+
+    assert not os.path.lexists(anton_dir / "scratchpad-sessions") is removed
+    assert not os.path.lexists(anton_dir / "scratchpad-venvs") is removed
+    assert len(_scratchpad_removals(caplog)) == (1 if removed else 0)
+    assert not _scratchpad_kept_unproven(caplog)
+    if not removed:
+        assert session.read_bytes() == b"saved namespace"
+
+
+@_posix_only
+def test_a_project_walk_removes_scratchpad_folders_that_hold_another_accounts_file(tmp_path, umask_022, seen_with, caplog):
+    """Another account can write its own file, whatever the file's mode, so the folders go instead of the walk refusing the project."""
+    anton_dir = tmp_path / ".anton"
+    session, _ = _scratchpad_folders(anton_dir)
+    seen_with(session, st_uid=os.getuid() + 1)
+
+    with caplog.at_level(logging.WARNING, logger=_HELPER):
+        Workspace(tmp_path).initialize(private=True)
+
+    assert not os.path.lexists(anton_dir / "scratchpad-sessions")
+    assert len(_scratchpad_removals(caplog)) == 1
+    assert (anton_dir / _TREE_MARKER).is_file()
+
+
+@_posix_only
+@pytest.mark.skipif(os.name != "nt" and os.geteuid() == 0, reason="root reads past every mode")
+def test_a_scratchpad_entry_the_walk_cannot_read_is_not_proven_and_keeps_the_folders(tmp_path, umask_022, caplog):
+    """A folder the user can't open may or may not hold what another account wrote; it is kept, with a warning, and the walk then refuses it by name."""
+    anton_dir = tmp_path / ".anton"
+    session, _ = _scratchpad_folders(anton_dir)
+    locked = session.parent / "locked"
+    locked.mkdir()
+    locked.chmod(0)
+    try:
+        with caplog.at_level(logging.WARNING, logger=_HELPER), pytest.raises(PermissionError, match="anton could not read"):
+            Workspace(tmp_path).initialize(private=True)
+
+        assert session.read_bytes() == b"saved namespace"
+        assert not _scratchpad_removals(caplog)
+        assert len(_scratchpad_kept_unproven(caplog)) == 1
+    finally:
+        locked.chmod(0o700)
+
+
 @_posix_only
 def test_scratchpad_folders_stay_once_the_walk_has_run(tmp_path, umask_022):
     """The scratchpad makes its environments under the user's umask, 0775 under 002, inside a .anton that is 0700 by then.

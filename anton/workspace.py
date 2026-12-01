@@ -236,10 +236,16 @@ def check_anton_dir(*, base: Path, at_home: bool, closed_this_run: bool) -> None
     or writer.
 
     Before either walk, the scratchpad folders (`SCRATCHPAD_FOLDERS`) are
-    removed when an entry in them was writable by the group or others, so a
-    saved session or an environment another account changed never runs as
-    the user; the scratchpad makes them again. In ``~/.anton`` that removal
-    is the walk's one change: it changes no mode there.
+    removed when another account can write an entry in them, so a saved
+    session or an environment another account changed never runs as the
+    user; the scratchpad makes them again. On macOS and Linux that takes
+    proven exposure: another account owns the entry, its other-write bit is
+    set, or its group-write bit is set and its group has a member other than
+    the user and the administrators, or members that can't be read. A group
+    only the user is in, as umask 002 with a user-private group gives, keeps
+    them, and so does an entry that can't be read, after a warning. In
+    ``~/.anton`` that removal is the walk's one change: it changes no mode
+    there.
     """
     anton_dir = base / ".anton"
     walked = not (at_home and keeps_profile_list(path=anton_dir))

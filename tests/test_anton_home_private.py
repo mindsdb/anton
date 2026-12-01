@@ -1709,13 +1709,14 @@ def test_a_reopened_home_another_host_refuses_stays_refused_at_the_next_start(
     from anton.config import settings as settings_mod
     from anton.utils.private_dir import PrivateFolderRefused, anton_home
 
-    planted = home / ".anton" / "scratchpad-venvs" / "pad" / "sitecustomize.py"
+    # Not in a scratchpad folder, which the walk would remove instead of refusing.
+    planted = home / ".anton" / "artifacts" / "report" / "app.py"
     planted.parent.mkdir(parents=True)
     planted.write_text("import os\n")
     (home / ".anton" / ".env").write_text("ANTON_PLANNING_MODEL=from-refused-env\n")
     marker = _reopened_home_with_cowork_s_marker(home)
     seen_with(planted, st_uid=os.getuid() + 1)
-    shown = os.path.join(".anton", "scratchpad-venvs", "pad", "sitecustomize.py")
+    shown = os.path.join(".anton", "artifacts", "report", "app.py")
 
     with pytest.raises(PrivateFolderRefused, match=re.escape(f"{shown} belongs to another account")):
         anton_home()
@@ -1734,15 +1735,14 @@ def test_a_reopened_home_another_host_refuses_stays_refused_at_the_next_start(
 def test_a_reopened_home_whose_entry_check_refuses_keeps_no_marker_for_the_next_start(home, private_host, seen_with):
     """The call that closes a reopened ~/.anton takes cowork's old marker away before it checks the named entries.
 
-    Another account planted .env, which that check refuses, and a file in a
-    scratchpad venv, where only the walk looks. The user removes .env, as
-    the message says, and the next start finds the folder private: with the
-    old marker still there, it would have skipped the walk and passed the
-    file.
+    Another account planted .env, which that check refuses, and a file in
+    an artifact, where only the walk looks. The user removes .env, as the
+    message says, and the next start finds the folder private: with the old
+    marker still there, it would have skipped the walk and passed the file.
     """
     from anton.utils.private_dir import PrivateFolderRefused, anton_home
 
-    planted = home / ".anton" / "scratchpad-venvs" / "pad" / "sitecustomize.py"
+    planted = home / ".anton" / "artifacts" / "report" / "app.py"
     planted.parent.mkdir(parents=True)
     planted.write_text("import os\n")
     env = home / ".anton" / ".env"
@@ -1760,7 +1760,7 @@ def test_a_reopened_home_whose_entry_check_refuses_keeps_no_marker_for_the_next_
     os.replace(env, home.parent / "theirs.env")
     result = _boot_cli(["--no-update", "version"])
     assert result.exit_code == 0, result.output
-    shown = os.path.join(".anton", "scratchpad-venvs", "pad", "sitecustomize.py")
+    shown = os.path.join(".anton", "artifacts", "report", "app.py")
     assert f"{shown} belongs to another account" in " ".join(result.output.split())
 
 

@@ -133,7 +133,7 @@ def is_another_account(uid: int) -> bool:
     return uid != os.getuid() and not is_administrator(uid)
 
 
-def exposure(st: os.stat_result) -> Exposure:
+def exposure(st: os.stat_result, *, compare_owner: bool = True) -> Exposure:
     """Whether another account can write the entry whose lstat is ``st``.
 
     It can when another account owns it (`is_another_account`), when its
@@ -144,8 +144,11 @@ def exposure(st: os.stat_result) -> Exposure:
     own mode means nothing, so a link counts only by its owner. The
     directory is read only for an owner other than the user and root, or
     for a group-writable entry.
+
+    Without ``compare_owner``, for a filesystem that records no owner, where
+    every entry reports the same foreign uid, only the mode bits count.
     """
-    if is_another_account(st.st_uid):
+    if compare_owner and is_another_account(st.st_uid):
         return Exposure.OWNER
     if stat.S_ISLNK(st.st_mode):
         return Exposure.NONE
