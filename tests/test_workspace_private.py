@@ -3357,6 +3357,113 @@ def test_mount_permissions_alone_do_not_trigger_scratchpad_cleanup(tmp_path, mon
     assert stat.S_IMODE(sample.stat().st_mode) == 0o664
 
 
+_linux_only = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux mount IDs from /proc")
+
+#: What gVisor's fdinfo held before it gave a mount ID: no ``mnt_id:`` line.
+_FDINFO_WITHOUT_A_MOUNT_ID = "pos:\t0\nflags:\t02100000\n"
+
+
+def _fdinfo_reads(monkeypatch, read: Callable[[], str]) -> None:
+    """Make each open of ``/proc/self/fdinfo/<fd>`` in private_dir return what ``read()`` returns, or raise what it raises.
+
+    Only those opens: `_mount_id` is the code under test, so the test
+    replaces what Linux gives it, not the function.
+    """
+    import builtins
+    import io
+
+    from anton.utils import private_dir
+
+    real_open = builtins.open
+
+    def fake_open(file, *args, **kwargs):
+        if isinstance(file, str) and file.startswith("/proc/self/fdinfo/"):
+            return io.StringIO(read())
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(private_dir, "open", fake_open, raising=False)
+
+
+def _no_proc() -> str:
+    raise FileNotFoundError(errno.ENOENT, "No such file or directory", "/proc/self/fdinfo/3")
+
+
+@_linux_only
+@pytest.mark.parametrize(
+    ("read", "found"),
+    [
+        (lambda: "pos:\t0\nflags:\t02100000\nmnt_id:\t42\n", "42"),
+        (lambda: _FDINFO_WITHOUT_A_MOUNT_ID, None),
+        (_no_proc, None),
+    ],
+    ids=["a-mount-id", "no-mount-id-line", "no-proc"],
+)
+def test_a_descriptors_mount_id_is_unknown_only_where_linux_gives_none(tmp_path, monkeypatch, read, found):
+    from anton.utils.private_dir import _mount_id
+
+    _fdinfo_reads(monkeypatch, read)
+    fd = os.open(tmp_path, os.O_RDONLY)
+    try:
+        assert _mount_id(fd) == found
+    finally:
+        os.close(fd)
+
+
+@_linux_only
+@pytest.mark.parametrize("read", [lambda: _FDINFO_WITHOUT_A_MOUNT_ID, _no_proc], ids=["no-mount-id-line", "no-proc"])
+def test_a_walk_where_linux_gives_no_mount_id_finishes_by_devices_alone(tmp_path, monkeypatch, umask_022, read):
+    """Linux before 3.15 and older gVisor sandboxes give no mount ID, and a system without /proc gives none either.
+
+    The walk then tells folders apart by their devices, closes, cuts and
+    removes as it does elsewhere, and leaves its marker, rather than
+    refusing the project at every start.
+    """
+    anton_dir = tmp_path / ".anton"
+    notes = anton_dir / "context" / "notes"
+    notes.mkdir(parents=True)
+    notes.chmod(0o775)
+    linked = notes / "linked.md"
+    linked.write_text("kept\n")
+    linked.chmod(0o664)
+    elsewhere = tmp_path / "linked-elsewhere.md"
+    os.link(linked, elsewhere)
+    _, venv_file = _scratchpad_folders(anton_dir)
+    venv_file.chmod(0o664)
+    _fdinfo_reads(monkeypatch, read)
+
+    Workspace(tmp_path).initialize(private=True)
+
+    assert _mode(notes) == 0o700
+    assert os.lstat(linked).st_nlink == 1 and os.lstat(elsewhere).st_nlink == 1
+    assert not os.path.lexists(anton_dir / "scratchpad-venvs")
+    assert (anton_dir / _TREE_MARKER).is_file()
+
+
+@_linux_only
+@pytest.mark.parametrize("scratchpad", [False, True], ids=["walk", "scratchpad-check"])
+def test_a_walk_whose_fdinfo_read_fails_otherwise_is_refused_and_leaves_no_marker(tmp_path, monkeypatch, umask_022, scratchpad):
+    """Any other error is no "unknown": an ID missing for one folder beside another's would read as a mount, and the walk would pass it unchecked."""
+    anton_dir = tmp_path / ".anton"
+    notes = anton_dir / "context" / "notes"
+    notes.mkdir(parents=True)
+    notes.chmod(0o775)
+    if scratchpad:
+        _, venv_file = _scratchpad_folders(anton_dir)
+        venv_file.chmod(0o664)
+
+    def too_many_files() -> str:
+        raise OSError(errno.EMFILE, "Too many open files")
+
+    _fdinfo_reads(monkeypatch, too_many_files)
+
+    with pytest.raises(OSError, match="Too many open files"):
+        Workspace(tmp_path).initialize(private=True)
+
+    assert not (anton_dir / _TREE_MARKER).exists()
+    if scratchpad:
+        assert venv_file.is_file()
+
+
 @_posix_only
 def test_a_scratchpad_folder_the_walk_cannot_remove_refuses_the_folder_and_the_next_start_tries_again(
     tmp_path, umask_022, monkeypatch
