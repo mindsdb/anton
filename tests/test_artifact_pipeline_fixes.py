@@ -144,3 +144,41 @@ async def test_artifact_frontend_over_budget_adopts_failed_browser_page(tmp_path
     assert (tmp_path / "report.html").exists()
     assert state.primary == "report.html"
     assert state.browser_page == "report.html"
+
+
+async def _entry_routing(tmp_path: Path, monkeypatch, entry: str) -> tuple[bool, bool]:
+    from unittest.mock import AsyncMock, Mock
+
+    from anton.core.tools.generate_artifact import engine, fast_static, orchestrator
+    from anton.core.tools.generate_artifact.discovery import checkpoint as cp
+
+    fast_run = AsyncMock(return_value={"status": "generated", "files_written": [], "trace": []})
+    full_run = AsyncMock(return_value={"status": "generated", "files_written": [], "trace": []})
+    monkeypatch.setattr(cp, "decide_entry", lambda *a, **kw: entry)
+    monkeypatch.setattr(fast_static, "fits", lambda state: True)
+    monkeypatch.setattr(fast_static, "prepare", AsyncMock(return_value=True))
+    monkeypatch.setattr(fast_static, "run", fast_run)
+    monkeypatch.setattr(orchestrator, "run", full_run)
+    session = AsyncMock()
+    session._scratchpads.cell_sandbox = None
+    session._scratchpads.agent_pads = Mock(return_value=set())
+    session.act_first = True
+    await engine.generate(
+        session=session, artifact_type="html-app", artifact_path=tmp_path, slug="a",
+        user_request="map the sites", agent_understanding="a map",
+    )
+    return fast_run.await_count == 1, full_run.await_count == 1
+
+
+async def test_fast_static_runs_on_full_and_new_iteration_entries(tmp_path: Path, monkeypatch) -> None:
+    from anton.core.tools.generate_artifact.discovery import checkpoint as cp
+
+    for entry in (cp.ENTRY_FULL, cp.ENTRY_NEW_ITERATION):
+        assert await _entry_routing(tmp_path, monkeypatch, entry) == (True, False), entry
+
+
+async def test_fast_static_is_skipped_on_resume_entries(tmp_path: Path, monkeypatch) -> None:
+    from anton.core.tools.generate_artifact.discovery import checkpoint as cp
+
+    for entry in (cp.ENTRY_CONFIRM, cp.ENTRY_SPEC, cp.ENTRY_GENERATE):
+        assert await _entry_routing(tmp_path, monkeypatch, entry) == (False, True), entry

@@ -522,7 +522,10 @@ async def generate(
     try:
         from . import fast_static
 
-        if (entry == cp.ENTRY_FULL
+        # A resume restores a half-built contract the full pipeline continues;
+        # a new iteration on a finished build is fresh work, which the fast
+        # path handles as it does a first call.
+        if (entry not in (cp.ENTRY_CONFIRM, cp.ENTRY_SPEC, cp.ENTRY_GENERATE)
                 and state.act_first
                 and all(attachment.kind == KIND_DATA for attachment in state.attachments)
                 and fast_static.fits(state) and await fast_static.prepare(state)):
