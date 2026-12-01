@@ -15,7 +15,7 @@ from anton.core.backends.base import ApiKeySupplier, Cell, ScratchpadRuntime, Sc
 from anton.core.backends.sandbox import CellSandbox
 from anton.core.backends.seatbelt import SeatbeltSandbox
 from anton.core.datasources.data_vault import DataVault
-from anton.utils.nofollow import read_text_nofollow, replace_text_nofollow
+from anton.utils.nofollow import opened_dir_nofollow, read_text_nofollow, replace_text_nofollow
 
 logger = logging.getLogger(__name__)
 
@@ -224,12 +224,19 @@ class ScratchpadManager:
         unscoped conversations (bare CLI, tests) would pool their contents. Unscoped
         callers keep the previous in-memory-only behaviour.
         """
-        if not self._session_id:
+        if not self._session_id or not name or Path(name).name != name or name in {".", ".."}:
             return None
         try:
             from anton.core.backends.local import default_venvs_base, snapshot_dir
 
-            base = snapshot_dir(default_venvs_base(self._workspace_path), self._session_id)
+            workspace = self._workspace_path
+            if self._seatbelt_sandbox is not None:
+                from anton.core.artifacts.file_io import artifact_io_paths
+
+                if workspace is None:
+                    return None
+                _, workspace = artifact_io_paths(Path(workspace), self._seatbelt_sandbox)
+            base = snapshot_dir(default_venvs_base(workspace), self._session_id)
             return None if base is None else base / name
         except Exception:
             return None
@@ -245,6 +252,8 @@ class ScratchpadManager:
         if path is None:
             return None
         try:
+            if self._seatbelt_sandbox is not None:
+                return read_text_nofollow(path.anchor, path)
             if self._cell_sandbox is not None and self._workspace_path is not None:
                 return read_text_nofollow(self._workspace_path, path)
             return path.read_text(encoding="utf-8")
@@ -263,6 +272,13 @@ class ScratchpadManager:
             # policy no folder below the workspace may be one either; without
             # one, the sessions folder is opened as before, following a
             # linked `.anton`.
+            if self._seatbelt_sandbox is not None:
+                project = self._seatbelt_sandbox.project_dir
+                parents = path.parent.relative_to(path.anchor).parts
+                prefix = project.relative_to(project.anchor).parts
+                with opened_dir_nofollow(path.anchor, parents, create=True, create_after=len(prefix)):
+                    replace_text_nofollow(path.anchor, path, text)
+                return
             if self._cell_sandbox is not None and self._workspace_path is not None:
                 root = self._workspace_path
             else:

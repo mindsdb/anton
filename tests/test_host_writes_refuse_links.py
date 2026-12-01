@@ -529,3 +529,30 @@ def test_the_generators_write_file_still_writes_and_appends_under_a_policy(tmp_p
     assert first["ok"] and second["ok"] and second["written"] == "static/app.js"
     assert (folder / "static" / "app.js").read_text() == "one\ntwo\n"
     assert "lines 2-2" in second["message"]
+
+
+def test_seatbelt_conversation_records_use_the_project_grant(project, tmp_path):
+    from anton.core.backends.seatbelt import SeatbeltSandbox
+
+    policy = SeatbeltSandbox(project, tmp_path / "cache", (tmp_path / "private",))
+
+    def manager(workspace):
+        return ScratchpadManager(
+            runtime_factory=local.local_scratchpad_runtime_factory,
+            coding_provider="anthropic", coding_model="", coding_api_key="", coding_base_url="",
+            workspace_path=workspace, session_id="conv-1", seatbelt_sandbox=policy,
+        )
+
+    inside = manager(project)
+    inside.write_conversation_text("_pin.json", "first")
+    inside.write_conversation_text("_pin.json", "second")
+    assert inside.read_conversation_text("_pin.json") == "second"
+
+    outside = manager(tmp_path / "elsewhere")
+    outside.write_conversation_text("_pin.json", "unused")
+    assert outside.read_conversation_text("_pin.json") is None
+    assert not (tmp_path / "elsewhere").exists()
+
+    project.rename(tmp_path / "moved-project")
+    inside.write_conversation_text("_pin.json", "unused")
+    assert not project.exists()
