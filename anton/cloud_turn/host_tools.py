@@ -123,21 +123,30 @@ class CloudHostTools:
                         # A line that landed as the timer fired still counts.
                         lines = self._drain(queue)
                         timed_out = True
-                for line in lines:
-                    if line is _CLOSED:
+                while True:
+                    closed_seen = False
+                    for line in lines:
+                        if line is _CLOSED:
+                            closed_seen = True
+                            break
+                        if line["kind"] == PROGRESS_KIND:
+                            yield ToolProgress(text=line["text"])
+                            continue
+                        outcome = parts.add(line)
+                        if outcome is not None:
+                            yield outcome
+                            return
+                    if closed_seen:
                         break
-                    if line["kind"] == PROGRESS_KIND:
-                        yield ToolProgress(text=line["text"])
-                        continue
-                    outcome = parts.add(line)
-                    if outcome is not None:
-                        yield outcome
-                        return
-                else:
                     if timed_out:
-                        break
-                    continue
-                break
+                        # A final result part may have landed while suspended at `yield ToolProgress`:
+                        # drain once more before giving up.
+                        lines = self._drain(queue)
+                        if lines:
+                            continue
+                    break
+                if closed_seen or timed_out:
+                    break
             # The name passed the contract's name rule, so the formatter may keep it.
             logger.info("cloud turn: host tool %s got no complete answer", tool,
                         extra={"event": "host_tool_unanswered", "reason": NO_ANSWER_REASON,

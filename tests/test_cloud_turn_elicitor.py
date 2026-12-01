@@ -178,3 +178,34 @@ async def test_ask_user_answered_event_carries_the_accepted_answer_id():
 def test_ask_user_answered_event_without_an_elicitor_has_no_answer_id():
     event = StreamAskUserAnswered(id="q1", answer=AskAnswer(status="timeout"))
     assert ask_user_answered_event(event, None)["answer_id"] is None
+
+
+async def test_elicitor_close_wakes_open_question_immediately():
+    import asyncio
+    from anton.core.interaction.elicit import AskOption, AskRequest
+
+    elicitor = CloudElicitor(lambda e: None)
+    elicitor.timeout_s = 300
+    req = AskRequest(prompt="Pick?", options=(AskOption(value="a", label="A"),))
+    await elicitor.begin("q1", req)
+    task = asyncio.create_task(elicitor.ask("q1", req))
+    await asyncio.sleep(0)
+    elicitor.close()
+    answer = await asyncio.wait_for(task, timeout=1.0)
+    assert answer == AskAnswer(status="cancelled")
+
+
+async def test_elicitor_deferred_already_answered_flushes_after_answered():
+    from anton.core.interaction.elicit import AskOption, AskRequest
+
+    wire: list[dict] = []
+    elicitor = CloudElicitor(wire.append, defer_already_answered=True)
+    req = AskRequest(prompt="Pick?", options=(AskOption(value="a", label="A"), AskOption(value="b", label="B")))
+    await elicitor.begin("q1", req)
+    elicitor.deliver({"question_id": "q1", "answer_id": "a1", "values": ["a"], "text": "", "skipped": False})
+    elicitor.deliver({"question_id": "q1", "answer_id": "a2", "values": ["b"], "text": "", "skipped": False})
+    assert wire == []
+    wire.append({"kind": "ask_user_answered", "id": "q1", "answer_id": "a1"})
+    elicitor.flush_deferred_rejections("q1")
+    assert [e["kind"] for e in wire] == ["ask_user_answered", "ask_user_answer_rejected"]
+    assert wire[1]["answer_id"] == "a2" and wire[1]["reason"] == "already_answered"

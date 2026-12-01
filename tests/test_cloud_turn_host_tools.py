@@ -599,3 +599,30 @@ def test_a_builder_that_takes_no_bridge_still_runs():
         return _FakeSession()
 
     assert _run_turn(TURN, builder)[-1]["kind"] == "turn_completed"
+
+
+async def test_host_tool_drains_result_arriving_during_timed_out_progress_yield():
+    from anton.cloud_turn.host_tools import RESULT_KIND
+
+    emitted: list[dict] = []
+    ht = CloudHostTools(emitted.append)
+
+    def emit_and_enqueue_progress(ev: dict) -> None:
+        emitted.append(ev)
+        ht.deliver({"kind": PROGRESS_KIND, "call_id": ev["call_id"], "text": "almost done"})
+
+    ht._emit = emit_and_enqueue_progress
+    gen = ht.call("my_tool", {"x": 1}, timeout_s=0.0)
+    item1 = await gen.__anext__()
+    assert isinstance(item1, ToolProgress)
+    ht.deliver({
+        "kind": RESULT_KIND,
+        "call_id": emitted[0]["call_id"],
+        "seq": 0,
+        "last": True,
+        "ok": True,
+        "text": "FINAL_ANSWER",
+    })
+    item2 = await gen.__anext__()
+    assert isinstance(item2, ToolOutcome)
+    assert item2.ok is True and item2.content == "FINAL_ANSWER"
