@@ -32,7 +32,7 @@ _log = logging.getLogger(__name__)
 _RECORD_LIMIT = 4096
 # A reused pid would also need this folder as its cwd, or the recorded script
 # and port in its cmdline, to be mistaken for ours.
-_CREATE_TIME_TOLERANCE = 1.0
+_START_TIME_TOLERANCE = 1.0
 
 
 class RecordedBackend(NamedTuple):
@@ -47,12 +47,12 @@ def record_path(folder: Path) -> Path:
 def write_record(folder: Path, *, pid: int, port: int, script: Path) -> None:
     """Record ``pid`` as the folder's backend. Raises OSError or psutil.Error."""
     try:
-        create_time = _start_time(psutil.Process(pid))
+        start_time = _start_time(psutil.Process(pid))
     except psutil.NoSuchProcess:
         # The backend died at once; the health check reports why.
         _log.debug("backend pid %s exited before it was recorded", pid)
         return
-    text = json.dumps({"pid": pid, "create_time": create_time, "port": port, "script": str(script)})
+    text = json.dumps({"pid": pid, "start_time": start_time, "port": port, "script": str(script)})
     replace_text_nofollow(folder, record_path(folder), text)
 
 
@@ -77,12 +77,12 @@ def find_recorded_process(folder: Path) -> RecordedBackend | None:
     if record is None:
         _log.debug("malformed backend record for %s", slug)
         return None
-    pid, create_time, port, script = record
+    pid, start_time, port, script = record
     try:
         process = psutil.Process(pid)
         if process.status() == psutil.STATUS_ZOMBIE:
             return None
-        if abs(_start_time(process) - create_time) >= _CREATE_TIME_TOLERANCE:
+        if abs(_start_time(process) - start_time) >= _START_TIME_TOLERANCE:
             _log.info("backend record of %s names pid %s, now another process", slug, pid)
             return None
         if not _runs_from(process, folder, script=script, port=port):
@@ -126,12 +126,12 @@ def _parse(raw: bytes) -> tuple[int, float, int, str] | None:
         return None
     if not isinstance(data, dict):
         return None
-    pid, create_time, port, script = (data.get(k) for k in ("pid", "create_time", "port", "script"))
+    pid, start_time, port, script = (data.get(k) for k in ("pid", "start_time", "port", "script"))
     if type(pid) is not int or pid <= 0 or type(port) is not int or not isinstance(script, str):
         return None
-    if isinstance(create_time, bool) or not isinstance(create_time, (int, float)):
+    if isinstance(start_time, bool) or not isinstance(start_time, (int, float)):
         return None
-    return pid, float(create_time), port, script
+    return pid, float(start_time), port, script
 
 
 def _runs_from(process: psutil.Process, folder: Path, *, script: str, port: int) -> bool:

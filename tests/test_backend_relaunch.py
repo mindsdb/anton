@@ -171,7 +171,7 @@ async def test_a_copied_folder_does_not_stop_the_original_backend(artifact, left
 async def test_a_record_with_another_start_time_is_left_alone(artifact, leftovers):
     first = await _launch(artifact, "v1", leftovers)
     data = json.loads(record_path(artifact).read_text())
-    data["create_time"] -= 10
+    data["start_time"] -= 10
     record_path(artifact).write_text(json.dumps(data))
 
     second = await _launch(artifact, "v2", leftovers)
@@ -185,7 +185,7 @@ async def test_a_stale_or_broken_record_does_not_block_a_launch(artifact, leftov
     if content == "dead-pid":
         proc = await asyncio.create_subprocess_exec(sys.executable, "-c", "pass")
         await proc.wait()
-        content = json.dumps({"pid": proc.pid, "create_time": time.time(), "port": 1,
+        content = json.dumps({"pid": proc.pid, "start_time": time.time(), "port": 1,
                               "script": str((artifact / "backend.py").resolve())})
     record_path(artifact).write_text(content)
 

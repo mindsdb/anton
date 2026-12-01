@@ -64,7 +64,7 @@ def test_write_record_stores_the_process_identity(folder, spawn):
     data = json.loads(record_path(folder).read_text())
     assert data == {
         "pid": proc.pid,
-        "create_time": _start_time(psutil.Process(proc.pid)),
+        "start_time": _start_time(psutil.Process(proc.pid)),
         "port": 4321,
         "script": str(script),
     }
@@ -150,7 +150,7 @@ def test_a_reused_pid_is_not_matched(folder, spawn, caplog):
     caplog.set_level(logging.INFO, logger=backend_record.__name__)
     script = (folder / "backend.py").resolve()
     proc = spawn(script, cwd=folder)
-    _record(folder, pid=proc.pid, create_time=_start_time(psutil.Process(proc.pid)) - 10,
+    _record(folder, pid=proc.pid, start_time=_start_time(psutil.Process(proc.pid)) - 10,
             port=4321, script=str(script))
     assert find_recorded_process(folder) is None
     assert any(r.levelno == logging.INFO and str(proc.pid) in r.getMessage() for r in caplog.records)
@@ -192,7 +192,7 @@ def test_a_script_outside_the_folder_is_not_matched(folder, spawn, tmp_path):
     assert find_recorded_process(folder) is None
 
 
-@pytest.mark.parametrize("content", ["not json", "[]", '{"pid": "1"}', '{"pid": 0, "create_time": 1, "port": 1, "script": "x"}'])
+@pytest.mark.parametrize("content", ["not json", "[]", '{"pid": "1"}', '{"pid": 0, "start_time": 1, "port": 1, "script": "x"}'])
 def test_a_malformed_record_matches_nothing(folder, content):
     record_path(folder).write_text(content)
     assert find_recorded_process(folder) is None
@@ -204,7 +204,7 @@ def test_an_oversized_record_matches_nothing(folder):
 
 
 def test_a_dead_pid_matches_nothing(folder):
-    _record(folder, pid=_dead_pid(), create_time=time.time(), port=1, script=str(folder / "backend.py"))
+    _record(folder, pid=_dead_pid(), start_time=time.time(), port=1, script=str(folder / "backend.py"))
     assert find_recorded_process(folder) is None
 
 
@@ -218,7 +218,7 @@ def test_a_symlinked_record_is_not_read(folder, spawn, tmp_path):
     proc = spawn(script, cwd=folder)
     elsewhere = tmp_path / "elsewhere.json"
     elsewhere.write_text(json.dumps({
-        "pid": proc.pid, "create_time": _start_time(psutil.Process(proc.pid)),
+        "pid": proc.pid, "start_time": _start_time(psutil.Process(proc.pid)),
         "port": 4321, "script": str(script),
     }))
     record_path(folder).symlink_to(elsewhere)
