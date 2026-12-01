@@ -27,6 +27,7 @@ from anton.core.backends.sandbox import (
     SandboxedSpawn,
     agent_env,
     index_insecure_hosts,
+    pip_proxy_setting,
     server_index_urls,
     index_transport,
     routed_index_options,
@@ -2288,7 +2289,9 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                 if installer == "pip" and http_proxy:
                     # Other hosts in this install still use the configured proxy.
                     # Only the relay receives its upstream credentials.
-                    installer_http_proxy = agent_env({"PIP_PROXY": http_proxy}).get("PIP_PROXY")
+                    # pip gets it as it would read it, login included; HTTP(S)_PROXY
+                    # keeps its login through the allowlist too.
+                    installer_http_proxy = pip_proxy_setting(os.environ)
                 transport = Transport(
                     ca=ca,
                     client_cert=client_cert,
@@ -2338,7 +2341,10 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                     # becomes the plain proxy variables, which honour it; the
                     # index proxy uses it for its own leg (index_transport).
                     if not uv:
-                        pip_proxy = install_env.pop("PIP_PROXY", None) or installer_http_proxy
+                        env_proxy = install_env.pop("PIP_PROXY", None)
+                        if routing_env.get("PIP_PROXY") == os.environ.get("PIP_PROXY"):
+                            env_proxy = None  # the server's own: used below with its login
+                        pip_proxy = env_proxy or installer_http_proxy
                         if pip_proxy:
                             for name in ("HTTP_PROXY", "HTTPS_PROXY"):
                                 install_env[name] = pip_proxy
