@@ -3434,6 +3434,76 @@ def test_a_start_from_the_home_folder_reads_nothing_root_left_unreadable(
         assert os.path.join(".anton", entry) in _root_line(result.output), (start, result.output)
 
 
+@pytest.mark.parametrize(
+    ("entry", "folder", "shows"),
+    [
+        ("sessions", True, "Session abc not found"),
+        ("sessions/abc", True, "Session abc not found"),
+        ("sessions/abc/meta.json", False, "Session abc not found"),
+        ("sessions/abc/summary.md", False, "Task: a task"),
+    ],
+    ids=["sessions", "session-folder", "session-meta", "session-summary"],
+)
+def test_the_session_command_from_the_home_folder_reads_nothing_root_left_unreadable(
+    home, monkeypatch, seen_with, unreadable, env_chain_here, entry, folder, shows
+):
+    """`anton session <id>` reads one session's files by name, past the index the `sessions` case covers.
+
+    Python's Path.exists raises PermissionError for a file in a folder the
+    user can't search, and a summary the user can't read raises on its read.
+    """
+    anton_dir = home / ".anton"
+    session = anton_dir / "sessions" / "abc"
+    session.mkdir(parents=True)
+    os.chmod(anton_dir, 0o700)
+    (anton_dir / "sessions" / "index.json").write_text('[{"id": "abc", "task": "a task", "status": "completed"}]\n')
+    (session / "meta.json").write_text('{"id": "abc", "task": "a task", "status": "completed"}\n')
+    (session / "summary.md").write_text("root's summary\n")
+    path = anton_dir / entry
+    seen_with(path, st_uid=0)
+    unreadable(path)
+    monkeypatch.chdir(home)
+    _as_a_new_process(env_chain_here)
+
+    result = _boot_cli(["--no-update", "session", "abc"])
+
+    assert result.exit_code == (1 if folder or entry.endswith("meta.json") else 0), (result.output, repr(result.exception))
+    assert result.exception is None or isinstance(result.exception, SystemExit), repr(result.exception)
+    assert shows in _flat(result.output)
+    assert "root's summary" not in result.output
+    assert os.path.join(".anton", entry) in _root_line(result.output)
+
+
+def test_a_transcript_or_a_learning_root_left_unreadable_reads_as_empty(home, monkeypatch, seen_with, unreadable, env_chain_here):
+    """The history stores' other readers keep the same rule, for a caller that reads them from the home folder."""
+    from anton.memory.learnings import LearningStore
+    from anton.memory.store import SessionStore
+
+    anton_dir = home / ".anton"
+    (anton_dir / "sessions" / "abc").mkdir(parents=True)
+    (anton_dir / "learnings").mkdir()
+    os.chmod(anton_dir, 0o700)
+    transcript = anton_dir / "sessions" / "abc" / "transcript.jsonl"
+    transcript.write_text('{"role": "user", "content": "root\'s turn"}\n')
+    (anton_dir / "learnings" / "index.json").write_text(
+        '{"retries": {"topic": "retries", "summary": "retry with backoff", "keywords": ["retry"]}}\n'
+    )
+    learning = anton_dir / "learnings" / "retries.md"
+    learning.write_text("root's learning\n")
+    for path in (transcript, learning):
+        seen_with(path, st_uid=0)
+        unreadable(path)
+    monkeypatch.chdir(home)
+    _as_a_new_process(env_chain_here)
+
+    assert _boot_cli(["--no-update", "version"]).exit_code == 0
+
+    assert SessionStore(anton_dir).get_transcript("abc") == []
+    assert LearningStore(anton_dir).find_relevant("retry with backoff") == [
+        {"topic": "retries", "summary": "retry with backoff", "content": ""}
+    ]
+
+
 def test_a_turn_from_the_home_folder_reads_and_writes_no_explanation_or_context_root_left_unreadable(
     home, monkeypatch, seen_with, unreadable, env_chain_here
 ):
