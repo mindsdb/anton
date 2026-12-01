@@ -867,8 +867,10 @@ def _say_what_root_left() -> None:
     """Name, in one line, the entries of root's that the checks of ``~/.anton`` left as they are, and how to make them the user's.
 
     Running anton with sudo can leave them (`anton.utils.private_dir.root_leftovers`).
-    anton passes over the ones the user can't read, and can't save into a
-    folder of root's, so the line gives the command that fixes both
+    anton passes over the ones the user can't read and the ones another
+    account could have written, such as root's file that its group or others
+    can write, and can't save into a folder of root's, so the line gives the
+    command that fixes both
     (`anton.utils.private_dir.CHOWN_COMMAND`), whose trailing slash makes
     chown follow a ``~/.anton`` that is the user's link. Nothing is said for
     a ``~/.anton`` the start refused, which has its own line.
@@ -883,8 +885,8 @@ def _say_what_root_left() -> None:
         names += f" and {len(leftovers) - _ROOT_ENTRIES_NAMED} more"
     console.print(
         f"[anton.muted]  These entries in ~/.anton belong to root, as running anton with sudo can leave them: "
-        f"{escape(names)}. anton skips the ones you can't read, and it can't save into a folder of root's. "
-        f"To make them yours, run: {escape(CHOWN_COMMAND)}[/]"
+        f"{escape(names)}. anton skips the ones you can't read and the ones another account could have written, "
+        f"and it can't save into a folder of root's. To make them yours, run: {escape(CHOWN_COMMAND)}[/]"
     )
 
 

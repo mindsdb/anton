@@ -3688,7 +3688,9 @@ def test_a_file_root_left_that_its_group_or_others_can_write_is_passed_over_and_
 
     assert result.exit_code == 0, (result.output, repr(result.exception))
     assert "Could not make ~/.anton private" not in _flat(result.output)
-    assert os.path.join(".anton", *entry.split("/")) in _root_line(result.output)
+    line = _root_line(result.output)
+    assert os.path.join(".anton", *entry.split("/")) in line
+    assert "anton skips the ones you can't read and the ones another account could have written" in line
     assert left_unread(path)
     assert not _what_the_chat_read(seen, entry=entry, anton_dir=home / ".anton")
     assert os.lstat(path).st_ino == inode
@@ -3769,7 +3771,12 @@ def test_a_save_over_a_vault_record_root_left_unread_refuses_and_changes_nothing
     seen_with(record, st_uid=0)
     anton_home()
 
-    with pytest.raises(PrivateFolderRefused, match=re.escape('sudo chown -R "$USER" ~/.anton/')):
+    shown = os.path.join(".anton", "data_vault", "postgres-prod")
+    refusal = (
+        f"{shown} belongs to root, as running anton with sudo can leave it, and anton doesn't read it, so it won't "
+        'change it either. To make it yours, run: sudo chown -R "$USER" ~/.anton/'
+    )
+    with pytest.raises(PrivateFolderRefused, match=re.escape(refusal)):
         LocalDataVault().save("postgres", "prod", {"host": "mine.example.test"})
     assert LocalDataVault().delete("postgres", "prod") is False
     assert record.read_text() == _ROOTS_FILES["data_vault/postgres-prod"]

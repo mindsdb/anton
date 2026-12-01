@@ -1048,8 +1048,10 @@ class RootLeftover(NamedTuple):
     path: Path
     #: How messages name it, from the folder that holds ``.anton``, such as ``.anton/data_vault``.
     shown: str
-    #: True for an entry the user can't read, which nothing reads
-    #: (`_RootEntry.PASSED_OVER`). False for a folder of root's, which
+    #: True for an entry the checks passed over, which nothing reads
+    #: (`_RootEntry.PASSED_OVER`): one the user can't read, root's file that
+    #: its group or others can write, or a link of root's that leads where
+    #: the user can't read, or nowhere. False for a folder of root's, which
     #: anton reads but can't save into, and for a file of root's anton
     #: couldn't replace with the user's own copy (`_Owners.root_entry`).
     unread: bool
@@ -1135,7 +1137,11 @@ def root_leftovers() -> list[RootLeftover]:
 
 
 def left_unread(path: Path) -> bool:
-    """Whether a check of ``~/.anton`` passed over the entry at ``path``, or a folder that holds it: root owns it and the user can't read it.
+    """Whether a check of ``~/.anton`` passed over the entry at ``path``, or a folder that holds it (`_RootEntry.PASSED_OVER`).
+
+    That is root's entry the user can't read, root's file that its group or
+    others can write, or a link of root's or an administrator's that leads
+    where the user can't read, or nowhere.
 
     Every reader of such an entry, or of anything in it, treats it as
     absent, such as the settings' ``.env`` chain (`anton.config.settings`)
@@ -1181,13 +1187,18 @@ def holds_left_unread(path: Path) -> bool:
 
 
 def root_leftover_refused(*, path: Path) -> PrivateFolderRefused:
-    """The refusal for a write that would read an entry `left_unread` names first, such as a key saved into root's ``~/.anton/.env``."""
+    """The refusal for a write that would read an entry `left_unread` names first, such as a key saved into root's ``~/.anton/.env``.
+
+    The entry may be one the user can't read, or root's file that its group
+    or others can write, which the user can read but anton doesn't, so the
+    message says anton doesn't read it rather than that the user can't.
+    """
     leftover = _ROOT_LEFTOVERS.get(_anton_dir_key(path))
     shown = str(path) if leftover is None else leftover.shown
     return PrivateFolderRefused(
         errno.EACCES,
-        f"{shown} belongs to root, as running anton with sudo can leave it, and you can't read it, so anton won't "
-        f"change it. To make it yours, run: {CHOWN_COMMAND}",
+        f"{shown} belongs to root, as running anton with sudo can leave it, and anton doesn't read it, so it won't "
+        f"change it either. To make it yours, run: {CHOWN_COMMAND}",
         str(path),
     )
 
