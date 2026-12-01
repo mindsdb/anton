@@ -32,6 +32,8 @@ from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import BaseModel, ConfigDict, model_validator
 
+from anton.core.backends.pip_config import _pip_config_settings
+
 logger = logging.getLogger(__name__)
 
 # The launcher repeats these four values (it runs under -S and cannot import
@@ -638,92 +640,10 @@ def index_insecure_hosts(env: Mapping[str, str], *, installer: str) -> tuple[str
     return tuple(value.split())
 
 
-def _pip_config_settings(
-    env: Mapping[str, str], *, installer: bool = False, site_file: Path | None = None,
-    site_root: Path | None = None, workspace_config_root: Path | None = None,
-) -> dict[str, str]:
-    """Snapshot pip config in precedence order; only the installer uses user settings."""
-    import configparser
-
-    explicit = env.get("PIP_CONFIG_FILE")
-    if explicit == os.devnull:
-        return {}
-    if workspace_config_root is not None and explicit:
-        # Relative PIP_CONFIG_FILE is interpreted from the installer process cwd.
-        selected = Path(os.path.abspath(explicit))
-        if not selected.is_relative_to(workspace_config_root):
-            return {}  # let pip handle this file within its own confinement
-        explicit = str(selected)
-    # A user's implicit pip.conf is writable by desktop code. It cannot
-    # authorize transport settings for requests carrying host credentials.
-    if sys.platform == "win32":
-        # ProgramData can contain directories created by ordinary users.
-        # The host must explicitly designate an administrator-managed pip.ini
-        # to authorize its credentials. pip itself still reads the usual file.
-        files = [Path(env["PROGRAMDATA"]) / "pip/pip.ini"] if installer and env.get("PROGRAMDATA") else []
-    elif sys.platform == "darwin":
-        files = [Path("/Library/Application Support/pip/pip.conf")]
-    else:
-        files = [Path(d) / "pip/pip.conf" for d in (env.get("XDG_CONFIG_DIRS") or "/etc/xdg").split(":") if d]
-        files.append(Path("/etc/pip.conf"))
-    user_files_start = len(files)
-    if installer and not (explicit and Path(explicit).exists()):
-        home = Path.home()
-        if sys.platform == "win32":
-            files.append(home / "pip/pip.ini")
-            if env.get("APPDATA"):
-                files.append(Path(env["APPDATA"]) / "pip/pip.ini")
-        else:
-            files.append(home / ".pip/pip.conf")
-            support = home / "Library/Application Support/pip"
-            if sys.platform == "darwin":
-                files.append((support if support.is_dir() else home / ".config/pip") / "pip.conf")
-            else:
-                files.append(Path(env.get("XDG_CONFIG_HOME") or home / ".config") / "pip/pip.conf")
-    implicit_files = set(files[user_files_start:])
-    if installer and sys.platform == "win32":
-        implicit_files.update(files)
-    if site_file is not None:
-        files.append(site_file)
-    if explicit:
-        files.append(Path(explicit))
-    # pip combines the files first, then prefers [install] over [global].
-    settings: dict[str, dict[str, str]] = {"global": {}, "install": {}}
-    for path in files:
-        parser = configparser.RawConfigParser()
-        try:
-            workspace_selected = workspace_config_root is not None and str(path) == explicit
-            if workspace_selected or path == site_file or (path in implicit_files and str(path) != explicit):
-                from anton.utils.nofollow import read_bytes_nofollow
-
-                root = site_root if path == site_file else path.parent.parent
-                if workspace_selected:
-                    root = workspace_config_root
-                data = read_bytes_nofollow(root or path.parent, path, limit=1024 * 1024)
-                parser.read_string(data.decode("utf-8"))
-            else:
-                parser.read(path, encoding="utf-8")
-        except FileNotFoundError:
-            continue
-        except (OSError, ValueError, configparser.Error):
-            if installer:
-                return {}  # an unreadable override must not force a lower-priority source
-            continue
-        for section in settings:
-            if not parser.has_section(section):
-                continue
-            for raw, value in parser.items(section):
-                option = raw.lower().replace("_", "-").removeprefix("--")
-                if option in ("proxy", "cert", "client-cert", "trusted-host", "index-url", "extra-index-url", "find-links"):
-                    value = value.strip()
-                    if option in ("cert", "client-cert"):
-                        value = os.path.expanduser(value)
-                    settings[section]["PIP_" + option.upper().replace("-", "_")] = value
-    return settings["global"] | settings["install"]
-
-
 # Bind host endpoints and credentials before the workspace runs any code.
 _STARTUP_PIP_SETTINGS = _pip_config_settings(os.environ)
+
+
 def pip_proxy_setting(env: Mapping[str, str]) -> str | None:
     return env.get("PIP_PROXY") or _STARTUP_PIP_SETTINGS.get("PIP_PROXY")
 
@@ -734,7 +654,9 @@ def installer_proxy_url(value: str) -> str | None:
         parts = urlsplit(value if "://" in value else "http://" + value)
         if not parts.hostname:
             return None
-        return urlunsplit((parts.scheme, parts.netloc.rpartition("@")[2], "", "", ""))
+        if "@" not in parts.netloc and not parts.query:
+            return value
+        return urlunsplit((parts.scheme, parts.netloc.rpartition("@")[2], parts.path, "", ""))
     except ValueError:
         return None
 

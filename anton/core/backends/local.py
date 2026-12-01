@@ -27,8 +27,6 @@ from anton.core.backends.sandbox import (
     SandboxedSpawn,
     agent_env,
     index_insecure_hosts,
-    _pip_config_settings,
-    installer_proxy_url,
     server_index_urls,
     index_transport,
     routed_index_options,
@@ -635,6 +633,17 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         if self._inherit_server_env:
             return env
         return agent_env(env, overlay_keys=applied, ds_env=self._scratchpad_ds_env or {}, host_basics=True)
+
+    def _installer_pip_settings(self) -> dict[str, str]:
+        """Read pip files with the same filesystem permissions as the installer."""
+        import subprocess
+
+        # Use the host interpreter without site initialization or Python env
+        # overrides. The helper imports only the standard library.
+        argv = [sys.executable, "-I", "-S", str(Path(__file__).with_name("pip_config.py")), self._venv_dir]
+        env = self._unsandboxed_check_env()
+        result = subprocess.run(argv, env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15)
+        return json.loads(result.stdout)
 
     def _unsandboxed_parent_env(self) -> tuple[dict[str, str], list[str]]:
         """The server's environment with the project .env laid over it, before the allowlist.
@@ -2306,18 +2315,8 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
             nonlocal installer_http_proxy
             pip_settings = {}
             if installer == "pip":
-                site = Path(self._venv_dir) / ("pip.ini" if os.name == "nt" else "pip.conf")
-                selected = routing_env.get("PIP_CONFIG_FILE")
-                config_env = os.environ
-                workspace_root = None
-                if selected is not None and selected != os.environ.get("PIP_CONFIG_FILE"):
-                    config_env = {**os.environ, "PIP_CONFIG_FILE": selected}
-                    workspace_root = Path(self._explicit_workspace_path or self._venvs_base).absolute()
-                pip_settings = _pip_config_settings(
-                    config_env, installer=True, site_file=site, site_root=self._host_write_root(),
-                    workspace_config_root=workspace_root,
-                )
-                installer_http_proxy = routing_env.get("PIP_PROXY") or pip_settings.get("PIP_PROXY")
+                pip_settings = self._installer_pip_settings()
+                installer_http_proxy = self._unsandboxed_check_env().get("PIP_PROXY") or pip_settings.get("PIP_PROXY")
             options, replaced = routed_index_options(
                 routing_env, installer="uv" if uv else "pip", route=route, server_env=os.environ,
                 always_route=cert_indexes, pip_settings=pip_settings,
@@ -2387,10 +2386,10 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                     # index proxy uses it for its own leg (index_transport).
                     if not uv:
                         install_env.pop("PIP_PROXY", None)
-                        pip_proxy = installer_proxy_url(installer_http_proxy) if installer_http_proxy else None
+                        pip_proxy = installer_http_proxy
                         if pip_proxy:
                             for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
-                                install_env[name] = pip_proxy
+                                install_env[name] = pip_proxy if "://" in pip_proxy else "http://" + pip_proxy
                     # uv reads NO_PROXY before no_proxy and pip the other way
                     # round, so both carry every host of either, once.
                     bypass: list[str] = []
