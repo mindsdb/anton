@@ -70,6 +70,8 @@ ALLOWLIST = (
      "netsh on Windows, which has no sandbox"),
     ("utils/private_dir.py", "_run_system_tool", "subprocess.run", HOST,
      "icacls from System32 on Windows, which has no sandbox, reading and setting a private folder's owner-only access list"),
+    ("utils/account_directory.py", "_tool_output", "subprocess.run", HOST,
+     "/usr/bin/dscl on macOS, reading the local accounts and groups that decide who counts as an administrator"),
     ("core/backends/local.py", "LocalScratchpadRuntime._start_process.spawn", "asyncio.create_subprocess_exec", LAUNCHER,
      "the cell, with no policy"),
     ("core/backends/local.py", "LocalScratchpadRuntime._start_process.spawn", "asyncio.create_subprocess_exec", LAUNCHER,
