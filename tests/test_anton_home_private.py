@@ -3212,43 +3212,308 @@ def test_a_link_from_the_home_to_a_folder_root_owns_stays_refused(home, tmp_path
     assert cli._secure_anton_home() is False
 
 
-@pytest.mark.parametrize("target", ["theirs", "roots-shared-folder", "mine"])
-def test_a_link_root_left_below_the_named_entries_counts_only_while_it_leads_to_the_users_own_entry(
-    home, tmp_path, seen_with, target
-):
-    """Only the walk sees what data_vault holds, and it follows no link, so it reads where root's link there leads.
+_RECORD = '{"engine": "postgres", "name": "prod", "fields": {"host": "db.example.test"}}\n'
 
-    The vault reads each record through its link: another account's file
-    would become a connection whose fields reach the chat.
-    """
-    from anton.core.datasources.data_vault import LocalDataVault
 
-    if target == "roots-shared-folder":
-        led_to = _roots(Path("/tmp").resolve())
-    else:
-        led_to = tmp_path / "elsewhere" / "postgres-prod"
-        led_to.parent.mkdir()
-        led_to.write_text('{"engine": "postgres", "name": "prod", "fields": {"host": "db.example.test"}}\n')
-        if target == "theirs":
-            seen_with(led_to, st_uid=os.getuid() + 1)
+def _vault_link_root_left(home: Path, *, to: Path | str, seen_with, uid: int = 0) -> Path:
+    """``~/.anton/data_vault/postgres-prod``, a link of the account ``uid`` (root by default) that leads to ``to``."""
     anton_dir = home / ".anton"
     (anton_dir / "data_vault").mkdir(parents=True)
     os.chmod(anton_dir, 0o700)
     link = anton_dir / "data_vault" / "postgres-prod"
-    link.symlink_to(led_to)
-    seen_with(link, st_uid=0)
+    link.symlink_to(to)
+    seen_with(link, st_uid=uid)
+    return link
+
+
+def _roots_record(path: Path, seen_with, *, mode: int = 0o644, uid: int = 0) -> Path:
+    """A vault record at ``path``, at ``mode``, seen as root's or as the account ``uid``'s, in folders the test made."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(_RECORD)
+    os.chmod(path, mode)
+    seen_with(path, st_uid=uid)
+    return path
+
+
+_ROOTS_VAULT_LINK = os.path.join(".anton", "data_vault", "postgres-prod")
+
+
+@pytest.mark.parametrize("target", ["theirs", "roots-shared-folder", "mine"])
+def test_a_link_root_left_below_the_named_entries_is_taken_by_where_it_leads(home, tmp_path, seen_with, target):
+    """Only the walk sees what data_vault holds, and it follows no link, so it judges where root's link there leads.
+
+    The vault reads each record through its link. Another account's file
+    would become a connection whose fields reach the chat, so that link
+    refuses the home, with the command that lets the user delete it from
+    root's folder. Root's link to /tmp itself, root's folder that every
+    account can write, reads nothing, so it is passed over and named. Root's
+    link to the user's own record is kept.
+    """
+    from anton.core.datasources.data_vault import LocalDataVault
+    from anton.utils.private_dir import left_unread
+
+    if target == "roots-shared-folder":
+        led_to = _roots(Path("/tmp").resolve())
+    else:
+        led_to = _roots_record(tmp_path / "elsewhere" / "postgres-prod", seen_with, uid=os.getuid())
+        if target == "theirs":
+            seen_with(led_to, st_uid=os.getuid() + 1)
+    link = _vault_link_root_left(home, to=led_to, seen_with=seen_with)
 
     if target == "mine":
         _walk_home_once(home)
         assert [record["name"] for record in LocalDataVault().list_connections()] == ["prod"]
         return
-    shown = os.path.join(".anton", "data_vault", "postgres-prod")
-    with pytest.raises(PermissionError, match=re.escape(f"{shown} is a link to a file anton can't confirm is yours")):
+    if target == "roots-shared-folder":
+        result = _boot_cli(["--no-update", "version"])
+        assert result.exit_code == 0, result.output
+        assert "Could not make ~/.anton private" not in _flat(result.output)
+        assert _ROOTS_VAULT_LINK in _root_line(result.output)
+        assert left_unread(link)
+        assert LocalDataVault().list_connections() == []
+        return
+    refusal = f"{_ROOTS_VAULT_LINK} is a link root made in ~/.anton, and another account owns or can change what it leads to"
+    with pytest.raises(PermissionError, match=re.escape(refusal)):
         _walk_home_once(home)
     result = _boot_cli(["--no-update", "version"])
     assert result.exit_code == 0, result.output
-    assert f"{shown} is a link to a file anton can't confirm is yours" in _flat(result.output)
+    flat = _flat(result.output)
+    assert refusal in flat
+    assert f'Run sudo chown -R "$USER" ~/.anton/ to make it yours, then delete {_ROOTS_VAULT_LINK}' in flat
+    assert "Remove the link" not in flat
     assert LocalDataVault().list_connections() == []
+
+
+@pytest.mark.parametrize("layout", ["lib64-and-interpreter", "lib64"], ids=["macos-and-linux", "linux"])
+def test_a_venv_sudo_anton_made_keeps_the_home(home, tmp_path, seen_with, env_chain_here, layout):
+    """A scratchpad cell that `sudo anton` ran leaves a venv root made, whose links lead to root's own entries.
+
+    On 64-bit Linux every venv holds lib64 -> lib, and bin/python leads to
+    the base interpreter, which is root's on a system Python, as on macOS
+    with python.org's build. Neither lets another account change anything,
+    so the home stays in use, its settings with it, and the start names
+    root's venv with the command that makes it the user's.
+    """
+    from anton.config import settings as settings_mod
+
+    anton_dir = home / ".anton"
+    pad = anton_dir / "scratchpad-venvs" / "pad"
+    site = pad / "lib" / "python3.12" / "site-packages"
+    site.mkdir(parents=True)
+    os.chmod(anton_dir, 0o700)
+    (anton_dir / ".env").write_text("ANTON_PLANNING_MODEL=my-model\n")
+    (pad / "pyvenv.cfg").write_text("home = /usr/bin\n")
+    (pad / "lib64").symlink_to("lib")
+    roots = [pad, pad / "lib", site.parent, site, pad / "pyvenv.cfg", pad / "lib64"]
+    if layout == "lib64-and-interpreter":
+        interpreter = tmp_path / "usr" / "bin" / "python3.12"
+        interpreter.parent.mkdir(parents=True)
+        interpreter.write_text("#!/bin/sh\n")
+        os.chmod(interpreter, 0o755)
+        (pad / "bin").mkdir()
+        (pad / "bin" / "python").symlink_to(interpreter)
+        roots += [interpreter.parent.parent, interpreter.parent, interpreter, pad / "bin", pad / "bin" / "python"]
+    for path in roots:
+        seen_with(path, st_uid=0)
+    env_chain_here[:] = settings_mod._build_env_files()
+    send_event = mock.Mock()
+
+    result = _boot_cli(["--no-update", "version"], send_event=send_event)
+
+    assert result.exit_code == 0, result.output
+    assert "Could not make ~/.anton private" not in _flat(result.output)
+    line = _root_line(result.output)
+    assert os.path.join(".anton", "scratchpad-venvs") in line
+    assert 'sudo chown -R "$USER" ~/.anton' in line
+    assert send_event.call_args.args[0].planning_model == "my-model"
+
+
+@pytest.mark.parametrize("owner", ["root", "another-account"])
+def test_a_link_root_left_into_a_sticky_folder_counts_only_for_an_entry_root_or_the_user_owns(
+    home, tmp_path, seen_with, owner
+):
+    """Every account can add to a sticky folder such as /tmp, but only an entry's owner can rename or remove it.
+
+    Root's record there is root's to change, so root's link to it is kept.
+    Another account's record there is that account's to change, so the
+    link refuses the home.
+    """
+    from anton.core.datasources.data_vault import LocalDataVault
+
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    os.chmod(shared, 0o1777)
+    seen_with(shared, st_uid=0)
+    record = _roots_record(shared / "postgres-prod", seen_with, uid=0 if owner == "root" else os.getuid() + 1)
+    _vault_link_root_left(home, to=record, seen_with=seen_with)
+
+    if owner == "root":
+        _walk_home_once(home)
+        assert [record["name"] for record in LocalDataVault().list_connections()] == ["prod"]
+        return
+    with pytest.raises(PermissionError, match=re.escape(f"{_ROOTS_VAULT_LINK} is a link root made in ~/.anton")):
+        _walk_home_once(home)
+
+
+#: A group id no account here is in; the test says who its members are.
+_A_GROUP = 4242
+
+
+@pytest.mark.parametrize(
+    ("members", "kept"), [({"USER", "someone"}, False), ({"USER", "an-admin"}, True)], ids=["another-member", "administrators"]
+)
+def test_a_link_root_left_through_a_group_writable_folder_counts_by_who_is_in_its_group(
+    home, tmp_path, seen_with, account_directory, members, kept
+):
+    """A folder its group can write is open to another account only when that group has a member other than the user and the administrators.
+
+    An administrator can already act as root, so a folder root and the
+    administrators share, as python.org's 0775 framework folders are, lets
+    no other account in.
+    """
+    from anton.core.datasources.data_vault import LocalDataVault
+
+    team = tmp_path / "team"
+    team.mkdir()
+    os.chmod(team, 0o775)
+    seen_with(team, st_uid=0, st_gid=_A_GROUP)
+    record = _roots_record(team / "postgres-prod", seen_with)
+    _vault_link_root_left(home, to=record, seen_with=seen_with)
+    account_directory(members={_A_GROUP: members}, administrators={"an-admin"})
+
+    if kept:
+        _walk_home_once(home)
+        assert [record["name"] for record in LocalDataVault().list_connections()] == ["prod"]
+        return
+    with pytest.raises(PermissionError, match=re.escape(f"{_ROOTS_VAULT_LINK} is a link root made in ~/.anton")):
+        _walk_home_once(home)
+
+
+@pytest.mark.parametrize("target", ["unreadable", "missing"])
+def test_a_link_root_left_that_leads_where_the_user_cannot_read_is_passed_over_and_named(
+    home, tmp_path, seen_with, env_chain_here, target
+):
+    """Root's link to root's 0600 file, or to a name nothing holds behind folders no other account can write, reads nothing.
+
+    It is passed over on its own, like root's unreadable file, and the rest
+    of the home stays in use.
+    """
+    from anton.config import settings as settings_mod
+    from anton.utils.private_dir import left_unread
+
+    if target == "unreadable":
+        led_to = _roots_record(tmp_path / "elsewhere" / "postgres-prod", seen_with, mode=0o600)
+    else:
+        led_to = tmp_path / "elsewhere" / "missing"
+        led_to.parent.mkdir()
+    link = _vault_link_root_left(home, to=led_to, seen_with=seen_with)
+    (home / ".anton" / ".env").write_text("ANTON_PLANNING_MODEL=my-model\n")
+    env_chain_here[:] = settings_mod._build_env_files()
+    send_event = mock.Mock()
+
+    result = _boot_cli(["--no-update", "version"], send_event=send_event)
+
+    assert result.exit_code == 0, result.output
+    assert "Could not make ~/.anton private" not in _flat(result.output)
+    assert _ROOTS_VAULT_LINK in _root_line(result.output)
+    assert left_unread(link)
+    assert send_event.call_args.args[0].planning_model == "my-model"
+
+
+def test_a_link_an_administrator_left_to_roots_file_is_kept(home, tmp_path, seen_with, account_directory):
+    """An administrator can already act as root, so a link one made in ~/.anton is taken as root's link is."""
+    from anton.core.datasources.data_vault import LocalDataVault
+
+    administrator = os.getuid() + 7
+    account_directory(members={}, administrator_uids={administrator})
+    record = _roots_record(tmp_path / "elsewhere" / "postgres-prod", seen_with, mode=0o755)
+    _vault_link_root_left(home, to=record, seen_with=seen_with, uid=administrator)
+
+    _walk_home_once(home)
+
+    assert [record["name"] for record in LocalDataVault().list_connections()] == ["prod"]
+
+
+@pytest.mark.parametrize("mode", [0o644, 0o600])
+def test_an_env_link_root_left_is_read_only_while_it_leads_to_a_file_the_user_can_read(
+    home, tmp_path, seen_with, env_chain_here, mode
+):
+    """Root's ~/.anton/.env link to root's file: read when the user can read that file, and left out of the settings when not."""
+    from anton.config import settings as settings_mod
+    from anton.utils.private_dir import left_unread
+
+    roots_env = tmp_path / "etc" / "anton.env"
+    roots_env.parent.mkdir()
+    roots_env.write_text("ANTON_PLANNING_MODEL=roots-model\n")
+    os.chmod(roots_env, mode)
+    seen_with(roots_env, st_uid=0)
+    anton_dir = home / ".anton"
+    anton_dir.mkdir(mode=0o700)
+    env = anton_dir / ".env"
+    env.symlink_to(roots_env)
+    seen_with(env, st_uid=0)
+    env_chain_here[:] = settings_mod._build_env_files()
+    send_event = mock.Mock()
+
+    result = _boot_cli(["--no-update", "version"], send_event=send_event)
+
+    assert result.exit_code == 0, result.output
+    assert "Could not make ~/.anton private" not in _flat(result.output)
+    model = send_event.call_args.args[0].planning_model
+    if mode == 0o644:
+        assert model == "roots-model"
+        assert not left_unread(env)
+    else:
+        assert model != "roots-model"
+        assert left_unread(env)
+        assert str(env) not in env_chain_here
+        assert os.path.join(".anton", ".env") in _root_line(result.output)
+
+
+def test_a_skills_link_root_left_to_a_library_outside_the_home_loads_its_skills(home, tmp_path, seen_with, env_chain_here):
+    """Root's ~/.anton/skills link to a library an administrator installed, such as under /opt.
+
+    The skills load. The library sits outside ~/.anton, where the chown the
+    start names doesn't reach, so the start names none of it.
+    """
+    from anton.config import settings as settings_mod
+    from anton.core.memory.skills import SkillStore
+
+    library = tmp_path / "opt" / "skills"
+    skill_md = library / "report" / "SKILL.md"
+    skill_md.parent.mkdir(parents=True)
+    skill_md.write_text("---\nname: report\ndescription: Writes the weekly report\n---\nbody\n")
+    for path in (library.parent, library, skill_md.parent, skill_md):
+        seen_with(path, st_uid=0)
+    anton_dir = home / ".anton"
+    anton_dir.mkdir(mode=0o700)
+    (anton_dir / "skills").symlink_to(library, target_is_directory=True)
+    seen_with(anton_dir / "skills", st_uid=0)
+    env_chain_here[:] = settings_mod._build_env_files()
+
+    result = _boot_cli(["--no-update", "version"])
+
+    assert result.exit_code == 0, result.output
+    assert "Could not make ~/.anton private" not in _flat(result.output)
+    assert _root_line(result.output) == ""
+    assert [summary["label"] for summary in SkillStore(root=anton_dir / "skills").list_summaries()] == ["report"]
+
+
+def test_a_link_root_left_that_loops_is_passed_over(home, seen_with):
+    """Past 40 links the resolution stops, as the kernel's does, and reads nothing."""
+    from anton.utils.private_dir import left_unread
+
+    anton_dir = home / ".anton"
+    (anton_dir / "data_vault").mkdir(parents=True)
+    os.chmod(anton_dir, 0o700)
+    (anton_dir / "data_vault" / "a").symlink_to("b")
+    (anton_dir / "data_vault" / "b").symlink_to("a")
+    for name in ("a", "b"):
+        seen_with(anton_dir / "data_vault" / name, st_uid=0)
+
+    _walk_home_once(home)
+
+    assert left_unread(anton_dir / "data_vault" / "a") and left_unread(anton_dir / "data_vault" / "b")
 
 
 def test_a_second_name_of_a_file_root_owns_stays_refused(home, seen_with, hard_links_unprotected):

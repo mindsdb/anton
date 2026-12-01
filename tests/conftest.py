@@ -5,7 +5,7 @@ import hashlib
 import json
 import os
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 
 from unittest.mock import AsyncMock, MagicMock
 
@@ -597,6 +597,62 @@ def _no_private_home_request(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_host_account_directory(monkeypatch) -> Iterator[None]:
+    """Read no account directory from the host: every test starts with one that can't be read.
+
+    The checks of ``.anton`` read the system's groups and accounts to tell an
+    administrator from another account (`anton.utils.account_directory`),
+    and a host's own accounts would make a case pass on one machine and fail
+    on another. With no directory only uid 0 counts as root, and every
+    group-writable entry counts as open to another account. A case that
+    needs a directory sets one (`account_directory`).
+    """
+    from anton.utils import account_directory
+
+    monkeypatch.setattr(account_directory, "_read_directory", lambda: None)
+    account_directory.directory.cache_clear()
+    yield
+    account_directory.directory.cache_clear()
+
+
+@pytest.fixture
+def account_directory(monkeypatch) -> Callable[..., None]:
+    """Set the account directory the checks of ``.anton`` read for the rest of the test.
+
+    ``account_directory(members={gid: {"name", ...}}, administrators={"name"},
+    administrator_uids={uid})`` builds one in which the user is the current
+    account's name, root and each name in ``administrators`` are the
+    administrators, and only the groups in ``members`` can be listed, with
+    those members. A member named ``USER`` is the current account.
+    """
+    import pwd
+
+    from anton.utils import account_directory as module
+
+    user = pwd.getpwuid(os.getuid()).pw_name
+
+    def use(
+        *,
+        members: dict[int, set[str] | None],
+        administrators: Iterable[str] = (),
+        administrator_uids: Iterable[int] = (),
+    ) -> None:
+        def named(names: set[str] | None) -> frozenset[str] | None:
+            return None if names is None else frozenset(user if name == "USER" else name for name in names)
+
+        directory = module.AccountDirectory(
+            user=user,
+            members={gid: named(names) for gid, names in members.items()},
+            administrators=frozenset({"root", *administrators}),
+            administrator_uids=frozenset({0, *administrator_uids}),
+        )
+        monkeypatch.setattr(module, "_read_directory", lambda: directory)
+        module.directory.cache_clear()
+
+    return use
+
+
+@pytest.fixture(autouse=True)
 def _no_refused_anton_dirs() -> Iterator[None]:
     """Undo a `.anton` refusal a test made, and the `.env` chain it rebuilt.
 
@@ -676,8 +732,9 @@ def seen_with(monkeypatch) -> Callable[..., None]:
     in a folder descriptor, as the one-time walk reads entries on macOS and
     Linux. The entry is told by its device and inode, read now. A value that
     is a callable gets the real value and returns the new one. Only
-    ``st_uid`` and ``st_dev`` can change, the fields an owner or a mount
-    shows in.
+    ``st_uid``, ``st_gid`` and ``st_dev`` can change, the fields an owner, a
+    group or a mount shows in. ``seen_with(path)`` with no values shows the
+    entry as it is again.
 
     The values stay with the inode after its last name goes. Linux
     filesystems such as ext4 give a freed inode to the next new file, so a
@@ -687,7 +744,7 @@ def seen_with(monkeypatch) -> Callable[..., None]:
 
     fields_by_entry: dict[tuple[int, int], dict[str, object]] = {}
     real_lstat, real_stat = os.lstat, os.stat
-    indexes = {"st_uid": stat.ST_UID, "st_dev": stat.ST_DEV}
+    indexes = {"st_uid": stat.ST_UID, "st_gid": stat.ST_GID, "st_dev": stat.ST_DEV}
 
     def changed(st: os.stat_result) -> os.stat_result:
         fields = fields_by_entry.get((st.st_dev, st.st_ino))
