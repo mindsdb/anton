@@ -75,7 +75,11 @@ def connect_to_resident(name: str, resident_pid: int, timeout: float) -> tuple[s
     if pid != resident_pid or uid != os.getuid():
         sock.close()
         return None, f"socket is held by pid {pid} uid {uid}, not the resident process"
-    sock.settimeout(max(0.0, deadline - time.monotonic()))
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        sock.close()
+        return None, f"resident process not ready after {timeout:.0f}s"
+    sock.settimeout(remaining)
     try:
         answer = sock.recv(1)
     except TimeoutError:
@@ -99,7 +103,11 @@ def hand_off(sock: socket.socket) -> int:
     Once the descriptors are sent there is no fallback: the turn may already be
     reading stdin, and a second run would read the same stream.
     """
-    socket.send_fds(sock, [HANDOFF], [0, 1, 2])
+    try:
+        socket.send_fds(sock, [HANDOFF], [0, 1, 2])
+    except OSError as exc:
+        print(f"cloud-turn launcher: hand-off to resident failed ({exc.strerror or exc})", file=sys.stderr, flush=True)
+        return 1
     status = b""
     while not status.endswith(b"\n"):
         try:
