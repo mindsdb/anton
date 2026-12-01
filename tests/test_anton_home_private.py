@@ -3084,6 +3084,79 @@ def test_an_env_root_left_that_an_access_list_keeps_the_user_out_of_is_passed_ov
         subprocess.run(["/bin/chmod", "-N", str(env)], check=True)
 
 
+def test_the_kernel_check_of_roots_file_works_where_faccessat_refuses_the_no_follow_flag(
+    home, seen_with, env_chain_here, monkeypatch
+):
+    """glibc before 2.33 fails faccessat's no-follow flag with EINVAL, so os.access answers no for every file.
+
+    The entry's lstat already said it is a regular file, so the check asks
+    without that flag, and root's readable .env is copied to the user and
+    read, as on a newer system.
+    """
+    from anton.config import settings as settings_mod
+
+    real_access = os.access
+
+    def access(path, mode, *, dir_fd=None, effective_ids=False, follow_symlinks=True):
+        if not follow_symlinks:
+            return False
+        return real_access(path, mode, dir_fd=dir_fd, effective_ids=effective_ids)
+
+    monkeypatch.setattr(os, "access", access)
+    anton_dir = home / ".anton"
+    anton_dir.mkdir(mode=0o700)
+    env = anton_dir / ".env"
+    env.write_text("ANTON_PLANNING_MODEL=roots-model\n")
+    os.chmod(env, 0o644)
+    seen_with(env, st_uid=0)
+    env_chain_here[:] = settings_mod._build_env_files()
+    send_event = mock.Mock()
+
+    result = _boot_cli(["--no-update", "version"], send_event=send_event)
+
+    assert result.exit_code == 0, result.output
+    assert _root_line(result.output) == ""
+    assert send_event.call_args.args[0].planning_model == "roots-model"
+    assert os.lstat(env).st_uid == os.getuid()
+
+
+def test_roots_file_whose_copy_the_kernel_refuses_is_passed_over(home, seen_with, env_chain_here, monkeypatch):
+    """The mode bits and the kernel said the user can read root's .env, and the copy still fails with EACCES.
+
+    The user can't read it after all, so it leaves the settings' chain and
+    the start names it, rather than a later read failing at every start.
+    """
+    from anton.config import settings as settings_mod
+    from anton.utils import private_dir
+
+    anton_dir = home / ".anton"
+    real_access = os.access
+
+    def access(path, mode, **options):
+        inside = os.path.realpath(path if options.get("dir_fd") is None else anton_dir / path)
+        return True if inside.startswith(os.path.realpath(anton_dir)) else real_access(path, mode, **options)
+
+    def copy_refused(**_options):
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES))
+
+    monkeypatch.setattr(os, "access", access)
+    monkeypatch.setattr(private_dir, "_copy_same_file", copy_refused)
+    anton_dir.mkdir(mode=0o700)
+    env = anton_dir / ".env"
+    env.write_text("ANTON_PLANNING_MODEL=roots-model\n")
+    os.chmod(env, 0o644)
+    seen_with(env, st_uid=0)
+    env_chain_here[:] = settings_mod._build_env_files()
+    send_event = mock.Mock()
+
+    result = _boot_cli(["--no-update", "version"], send_event=send_event)
+
+    assert result.exit_code == 0, (result.output, repr(result.exception))
+    assert send_event.call_args.args[0].planning_model != "roots-model"
+    assert str(env) not in settings_mod._ENV_FILES
+    assert os.path.join(".anton", ".env") in _root_line(result.output)
+
+
 def test_an_unread_env_root_left_lends_nothing_and_takes_no_key(home, seen_with, env_chain_here):
     """The user can't read it, so a key saved there would drop what it holds; the save refuses and names the fix."""
     from anton.utils.private_dir import PrivateFolderRefused

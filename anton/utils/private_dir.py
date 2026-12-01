@@ -1174,11 +1174,15 @@ def _keep_roots_entry(
     ``~/.anton``, such as ``~/.anton/memory -> ~/notes``, whose files keep
     their inode and mode. They are recorded (`root_leftovers`), and so is a
     file whose copy couldn't be made, such as on a full disk, after a
-    warning. A link of root's is used as it is: the checks take it only
+    warning. A copy that fails with EACCES or EPERM says the user can't
+    read the file after all, whatever its mode and the kernel's first answer
+    said, so that file is recorded as unread (`left_unread`), and no reader
+    takes it. A link of root's is used as it is: the checks take it only
     while where it leads is `_RootLink.KEPT` (`_resolve_roots_link`).
     """
     if stat.S_ISLNK(st.st_mode):
         return
+    unread = False
     if stat.S_ISREG(st.st_mode) and in_users_folder:
         try:
             if folder is None:
@@ -1193,7 +1197,8 @@ def _keep_roots_entry(
                 "Could not give a file root owns in ~/.anton to the user; it stays root's",
                 extra={"event": "root_file_kept", "reason": errno.errorcode.get(exc.errno or 0, "unknown")},
             )
-    _keep_root_leftover(path=path, shown=shown, unread=False)
+            unread = exc.errno in (errno.EACCES, errno.EPERM)
+    _keep_root_leftover(path=path, shown=shown, unread=unread)
 
 
 class _Taken(NamedTuple):
@@ -1295,14 +1300,20 @@ class _Owners:
         one `os.getgroups` gives, can make it: ``os.access`` asks the
         kernel, by ``entry``, a path, or a name in the folder ``dir_fd``.
         ``os.access`` answers no for an error too, such as an entry gone
-        since its lstat, and passing it over reads nothing from it.
+        since its lstat, and passing it over reads nothing from it. It
+        follows a link at the name: glibc before 2.33 fails faccessat's
+        no-follow flag with EINVAL, which would pass over every entry root
+        left, and the lstat already said the entry is a regular file or a
+        folder. A link swapped in since then is caught by the copy, which
+        opens the file without following a link and compares it with that
+        lstat (`_copy_same_file`).
         """
         if not (self._at_home and os.getuid() != 0 and self._made_by_root(st) and self.recorded()):
             return _RootEntry.NOT_ROOT_MADE
         made = _root_made(st, groups=self._user_groups())
         if made is _RootEntry.KEPT and not stat.S_ISLNK(st.st_mode):
             need = os.R_OK | os.X_OK if stat.S_ISDIR(st.st_mode) else os.R_OK
-            if not os.access(entry, need, dir_fd=dir_fd, follow_symlinks=False):
+            if not os.access(entry, need, dir_fd=dir_fd):
                 return _RootEntry.PASSED_OVER
         return made
 
