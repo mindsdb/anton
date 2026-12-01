@@ -1153,3 +1153,30 @@ def test_the_keyring_command_never_gets_cloud_secrets(tmp_path, monkeypatch):
     monkeypatch.setenv("VSS_NUGET_EXTERNAL_FEED_ENDPOINTS", "{}")
     monkeypatch.setitem(sys.modules, "keyring", None)
     assert _stored_password("https://t@pkg.example/simple/", "t") == "none|none|none|none|none"
+
+
+def test_the_keyring_command_gets_non_secret_cloud_settings(tmp_path, monkeypatch):
+    import stat
+    import sys
+
+    from anton.core.backends.index_proxy import _stored_password
+
+    if sys.platform == "win32":
+        pytest.skip("shell script stand-in")
+    script = tmp_path / "keyring"
+    script.write_text(
+        '#!/bin/sh\necho "${AWS_CA_BUNDLE:-x}|${AWS_ROLE_ARN:-x}|${AWS_WEB_IDENTITY_TOKEN_FILE:-x}'
+        '|${AZURE_TENANT_ID:-x}|${AZURE_CLIENT_ID:-x}|${CLOUDSDK_PYTHON:-x}|${AZURE_CLIENT_SECRET:-none}'
+        '|${AZURE_DEVOPS_EXT_PAT:-none}|${AWS_BEARER_TOKEN_BEDROCK:-none}"\n'
+    )
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for name, value in {
+        "AWS_CA_BUNDLE": "/ca", "AWS_ROLE_ARN": "arn", "AWS_WEB_IDENTITY_TOKEN_FILE": "/wi",
+        "AZURE_TENANT_ID": "t", "AZURE_CLIENT_ID": "c", "CLOUDSDK_PYTHON": "/py",
+        "AZURE_CLIENT_SECRET": "s", "AZURE_DEVOPS_EXT_PAT": "p", "AWS_BEARER_TOKEN_BEDROCK": "b",
+    }.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setitem(sys.modules, "keyring", None)
+    assert _stored_password("https://t@pkg.example/simple/", "t") == "/ca|arn|/wi|t|c|/py|none|none|none"
