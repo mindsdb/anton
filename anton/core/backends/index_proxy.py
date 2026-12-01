@@ -337,9 +337,25 @@ _KEYRING_ENV = {
     "AZURE_CONFIG_DIR", "AZURE_TENANT_ID", "AZURE_CLIENT_ID", "AZURE_AUTHORITY_HOST",
     "CLOUDSDK_CONFIG", "CLOUDSDK_ACTIVE_CONFIG_NAME", "CLOUDSDK_CORE_PROJECT", "CLOUDSDK_PYTHON",
     "VSS_NUGET_URI_PREFIXES", "ARTIFACTS_KEYRING_NONINTERACTIVE_MODE",
+    "AWS_USE_FIPS_ENDPOINT", "AWS_USE_DUALSTACK_ENDPOINT",
 }
-# A proxy joins only when it carries no login of its own.
-_KEYRING_PROXY_ENV = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
+
+
+def _keyring_env_name_allowed(name: str) -> bool:
+    if name in _KEYRING_ENV:
+        return True
+    upper = name.upper()
+    return name.startswith(_KEYRING_PROPERTY_PREFIX) and not any(w in upper for w in _KEYRING_PROPERTY_SECRET_WORDS)
+
+# URL-valued settings join only when the URL carries no login of its own: a proxy, or an AWS endpoint override
+# (a VPC endpoint for the CodeArtifact plugin).
+_KEYRING_PROXY_ENV = (
+    "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy",
+    "AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_CODEARTIFACT", "AWS_ENDPOINT_URL_STS",
+)
+# Keyring core applies KEYRING_PROPERTY_<NAME> to the backend as a setting; a name that says it is a secret stays out.
+_KEYRING_PROPERTY_PREFIX = "KEYRING_PROPERTY_"
+_KEYRING_PROPERTY_SECRET_WORDS = ("SECRET", "TOKEN", "PASSWORD", "PASSWD", "PRIVATE")
 
 
 def _keyring_cli_password(service: str, username: str) -> str:
@@ -349,7 +365,7 @@ def _keyring_cli_password(service: str, username: str) -> str:
 
     # The command gets what a keyring backend needs to find its store, never
     # the rest of the server's environment (its tokens and data-source secrets).
-    env = {k: v for k, v in os.environ.items() if k in _KEYRING_ENV}
+    env = {k: v for k, v in os.environ.items() if _keyring_env_name_allowed(k)}
     env.update({k: os.environ[k] for k in _KEYRING_PROXY_ENV if k in os.environ and "@" not in os.environ[k]})
     exe = shutil.which("keyring", path=env.get("PATH"))
     if not exe:
