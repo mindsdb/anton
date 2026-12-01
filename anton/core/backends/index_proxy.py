@@ -341,6 +341,7 @@ _KEYRING_ENV = {
     # Keyring backend properties that only say where its store is (keyring core reads KEYRING_PROPERTY_<NAME>).
     # Named one by one: a master password can sit under a name no word list would catch.
     "KEYRING_PROPERTY_FILENAME", "KEYRING_PROPERTY_FILE_PATH", "KEYRING_PROPERTY_KEYRING_PATH",
+    "KEYRING_PROPERTY_KEYCHAIN", "KEYRING_PROPERTY_PREFERRED_COLLECTION", "KEYRING_PROPERTY_APPID",
 }
 # URL-valued settings join only when the URL carries no login of its own: a proxy, or an AWS endpoint override
 # (a VPC endpoint for the CodeArtifact plugin).
