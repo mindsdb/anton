@@ -25,7 +25,9 @@ from anton.utils.private_dir import (
     drop_tree_markers,
     give_private_file_mode,
     keeps_profile_list,
+    left_unread,
     require_private_dir,
+    root_leftover_refused,
     write_private_text,
 )
 
@@ -101,8 +103,11 @@ def append_env_flag(*, env_path: Path, key: str) -> None:
     The file is made 0600 before the flag is written (`give_private_file_mode`).
     On a filesystem that keeps no modes, or records no owner, the file keeps
     its mode after a warning, and the flag is written. Any other chmod error
-    raises PrivateFolderRefused, naming the file, and nothing is written.
+    raises PrivateFolderRefused, naming the file, and nothing is written, as
+    it is for a file of root's the user can't read (`left_unread`).
     """
+    if left_unread(env_path):
+        raise root_leftover_refused(path=env_path)
     existing = env_path.read_text(encoding="utf-8") if env_path.is_file() else ""
     if key in existing:
         return
@@ -263,7 +268,9 @@ def check_anton_entries(*, base: Path, cut_names: bool = True) -> None:
     PrivateFolderRefused, naming the entry, when one is refused, and
     `SecondNameKept` for a file it couldn't give a single name. A folder it
     can't read or list, such as on EIO, is refused with a message that says
-    to try again. It changes no mode. Without ``cut_names`` it also leaves a
+    to try again, except an entry of root's in ``~/.anton`` the user can't
+    read, which it passes over and doesn't list (`OwnEntryCheck`). It
+    changes no mode. Without ``cut_names`` it also leaves a
     file with a second name as it is, so a folder anton couldn't make
     private, such as one on a read-only filesystem, can still be checked.
     """
@@ -280,8 +287,9 @@ def check_anton_entries(*, base: Path, cut_names: bool = True) -> None:
     skills = anton_dir / "skills"
     if check.is_folder(skills):
         for dirpath, dirnames, filenames in os.walk(skills, onerror=check.refuse_unlisted):
-            for name in sorted([*dirnames, *filenames]):
-                check.require(Path(dirpath, name))
+            readable = [name for name in sorted([*dirnames, *filenames]) if check.require(Path(dirpath, name))]
+            # A folder the check passed over, root's and unreadable, is not listed.
+            dirnames[:] = [name for name in dirnames if name in readable]
 
 
 class Workspace:
@@ -471,8 +479,12 @@ class Workspace:
         After ``initialize(refuse_links=True)``, a link at the file or at
         ``.anton``, a hard link, or anything but a regular file raises
         OSError: a host that runs unlocked would otherwise read another
-        person's file through a link left in the project.
+        person's file through a link left in the project. A file of root's
+        in ``~/.anton`` that the user can't read, which the check of the
+        folder passed over (`left_unread`), reads as missing.
         """
+        if left_unread(path):
+            return None
         if not self._refuse_links:
             if not path.is_file():
                 return None
@@ -528,7 +540,8 @@ class Workspace:
 
         A ``.anton`` the CLI's start refused (`refuse_anton_dir_env`), such as
         one another account owns, lends nothing: its ``.env`` is not read, so
-        `apply_env_to_process` promotes nothing from it.
+        `apply_env_to_process` promotes nothing from it. Nor does a ``.env``
+        of root's the user can't read (`_read_own_file`).
         """
         result: dict[str, str] = {}
         if anton_dir_refused(self._anton_dir):
@@ -582,6 +595,9 @@ class Workspace:
             self.make_anton_dir_private()
         else:
             self._anton_dir.mkdir(parents=True, exist_ok=True)
+        if left_unread(self._env_file):
+            # Root's, and the user can't read it: rewriting it would drop what it holds.
+            raise root_leftover_refused(path=self._env_file)
 
         # Read existing lines
         lines: list[str] = []
@@ -616,6 +632,8 @@ class Workspace:
             return False
         if self._private_writes:
             self.make_anton_dir_private()
+        if left_unread(self._env_file):
+            raise root_leftover_refused(path=self._env_file)
 
         lines: list[str] = []
         found = False

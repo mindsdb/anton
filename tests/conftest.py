@@ -603,15 +603,18 @@ def _no_refused_anton_dirs() -> Iterator[None]:
     The CLI's start records a refused `.anton` in process state
     (`refuse_anton_dir_env`), which keeps that folder's `.env` out of every
     later settings read, and ``~/.anton`` out of every later use, in
-    whichever test runs next.
+    whichever test runs next. The entries of root's it left in ``~/.anton``
+    (`root_leftovers`) are process state too, and an unreadable one keeps
+    its readers away from it (`left_unread`).
     """
     from anton.config import settings
     from anton.utils import private_dir
 
     files = list(settings._ENV_FILES)
     yield
-    if private_dir._REFUSED_ANTON_DIRS:
+    if private_dir._REFUSED_ANTON_DIRS or private_dir._ROOT_LEFTOVERS:
         private_dir._REFUSED_ANTON_DIRS.clear()
+        private_dir._ROOT_LEFTOVERS.clear()
         settings._ENV_FILES[:] = files
 
 

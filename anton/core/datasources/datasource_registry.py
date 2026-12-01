@@ -8,7 +8,7 @@ from typing import Union
 import yaml
 
 from anton.core.utils.yaml_cache import safe_load_cached
-from anton.utils.private_dir import anton_dir_refused
+from anton.utils.private_dir import anton_dir_refused, left_unread
 
 
 @dataclass
@@ -166,8 +166,9 @@ class DatasourceRegistry:
     def _load(self) -> None:
         self._engines = _parse_file(self._BUILTIN_PATH)
         # A ~/.anton the CLI refused may be another account's, and an engine
-        # there names packages to install and code to run as the user.
-        if anton_dir_refused(self._USER_PATH.parent):
+        # there names packages to install and code to run as the user. A file
+        # of root's the user can't read was passed over, and lends nothing.
+        if anton_dir_refused(self._USER_PATH.parent) or left_unread(self._USER_PATH):
             return
         for slug, engine in _parse_file(
             self._USER_PATH, custom=True

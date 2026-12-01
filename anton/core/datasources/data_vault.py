@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-from anton.utils.private_dir import anton_dir_refused, host_anton_home, require_private_dir, write_private_text
+from anton.utils.private_dir import anton_dir_refused, host_anton_home, left_unread, require_private_dir, write_private_text
 
 logger = logging.getLogger(__name__)
 
@@ -238,12 +238,15 @@ class LocalDataVault:
         return self._dir / f"{_sanitize(engine)}-{_sanitize(name)}"
 
     def _lends_nothing(self) -> bool:
-        """Whether the default folder sits in a ~/.anton the CLI refused.
+        """Whether the default folder sits in a ~/.anton the CLI refused, or is root's and unreadable.
 
-        Such a folder may be another account's, so it lends no record and
-        loses none; a save there refuses (`host_anton_home`).
+        A folder in a refused ~/.anton may be another account's, so it lends
+        no record and loses none; a save there refuses (`host_anton_home`).
+        One of root's that the user can't read, as running anton with sudo
+        can leave it, was passed over (`left_unread`), so it lends nothing
+        either; a save there refuses, naming root (`require_private_dir`).
         """
-        return self._in_anton_home and anton_dir_refused(self._dir.parent)
+        return self._in_anton_home and (anton_dir_refused(self._dir.parent) or left_unread(self._dir))
 
     def _ensure_dir(self) -> None:
         if self._in_anton_home:

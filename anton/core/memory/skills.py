@@ -53,6 +53,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from anton.core.tools.skill_format import AgentSkill, dump_skill, parse_skill_dir, normalize_name, DESC_MAX
+from anton.utils.private_dir import left_unread
 
 logger = logging.getLogger(__name__)
 
@@ -396,7 +397,7 @@ class SkillStore:
         least visible. A user dir that exists but cannot be parsed falls back
         to the built-in rather than dead-ending the label.
         """
-        if self.root.is_dir():
+        if self._root_listed():
             d = self._find_dir(label)
             if d is not None:
                 try:
@@ -524,7 +525,7 @@ class SkillStore:
         built-ins.
         """
         candidates: list[Path] = []
-        if self.root.is_dir():
+        if self._root_listed():
             own = self._find_dir(label)
             if own is not None:
                 candidates.append(own)
@@ -593,7 +594,7 @@ class SkillStore:
         """
         dirs: list[Path] = []
         seen: set[str] = set()
-        if self.root.is_dir():
+        if self._root_listed():
             for child in sorted(self.root.iterdir()):
                 if not child.is_dir():
                     continue
@@ -607,6 +608,15 @@ class SkillStore:
                 seen.add(child.name)
         dirs.extend(d for d in self._readonly_dirs() if d.name not in seen)
         return dirs
+
+    def _root_listed(self) -> bool:
+        """Whether `root` is a folder the store reads.
+
+        A ``~/.anton/skills`` of root's that the user can't read, as running
+        anton with sudo can leave it, was passed over by the check of
+        ``~/.anton`` (`left_unread`), so it holds no skill here.
+        """
+        return self.root.is_dir() and not left_unread(self.root)
 
     # ── writing ─────────────────────────────────────────────────────
 

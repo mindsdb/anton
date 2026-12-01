@@ -43,6 +43,7 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timezone
+from enum import Enum
 from pathlib import Path
 from typing import Any, BinaryIO, NamedTuple
 
@@ -922,6 +923,176 @@ def _give_single_name(*, path: Path, st: os.stat_result, shown: str, folder: _Tr
         raise SecondNameKept(path=path, shown=shown, cause=exc) from exc
 
 
+class _RootEntry(Enum):
+    """How the checks of ``~/.anton`` take an entry root owns there (`_Owners.root_entry`)."""
+
+    #: Not root's, outside ``~/.anton``, or one the user can use only in
+    #: part, or whose other name another account may have made: the usual
+    #: owner rule decides, which refuses root's entry, naming root.
+    NOT_ROOT_MADE = "not-root-made"
+    #: Root made it, and the user can use it: a folder the user can list and
+    #: search, a link with one name, or a file with one name the user can
+    #: read. It counts as the user's.
+    KEPT = "kept"
+    #: Root made it, and the user can't read it: a folder the user can
+    #: neither list nor search, or a file with one name the user can't read.
+    #: The checks pass over it, and nothing reads it (`left_unread`).
+    PASSED_OVER = "passed-over"
+
+
+def _users_access(st: os.stat_result) -> int:
+    """The read, write and search bits the user gets on an entry another account owns, as POSIX grants them.
+
+    The group's bits when the user is in the entry's group, and the other
+    bits when not. Access lists, such as macOS's, are not read.
+    """
+    if st.st_gid == os.getgid() or st.st_gid in os.getgroups():
+        return (st.st_mode & stat.S_IRWXG) >> 3
+    return st.st_mode & stat.S_IRWXO
+
+
+def _root_made(st: os.stat_result) -> _RootEntry:
+    """`_Owners.root_entry` for an entry root owns, in ``~/.anton``, by its lstat ``st``.
+
+    Only root can have made a folder at its name in the user's folder, or a
+    link or a file with one name there. On macOS any account can give root's
+    file or link another name in a folder it can write, as ``~/.anton`` was
+    before anton made it private, so a file with more names counts only
+    where `is_own_hard_link` says no other account can have made them, and
+    a link never does.
+    """
+    if stat.S_ISLNK(st.st_mode):
+        # Its target is checked on its own, and must be the user's.
+        return _RootEntry.KEPT if st.st_nlink == 1 else _RootEntry.NOT_ROOT_MADE
+    if stat.S_ISDIR(st.st_mode):
+        need = stat.S_IROTH | stat.S_IXOTH
+    elif stat.S_ISREG(st.st_mode) and (st.st_nlink == 1 or is_own_hard_link(st)):
+        need = stat.S_IROTH
+    else:
+        return _RootEntry.NOT_ROOT_MADE
+    granted = _users_access(st) & need
+    if granted == need:
+        return _RootEntry.KEPT
+    if granted == 0:
+        return _RootEntry.PASSED_OVER
+    # Such as a folder the user can search but not list: an entry in it
+    # could be read by its name without the walk having seen it.
+    return _RootEntry.NOT_ROOT_MADE
+
+
+class RootLeftover(NamedTuple):
+    """An entry in ``~/.anton`` that root owns and the checks left as it is (`root_leftovers`)."""
+
+    path: Path
+    #: How messages name it, from the folder that holds ``.anton``, such as ``.anton/data_vault``.
+    shown: str
+    #: True for an entry the user can't read, which nothing reads
+    #: (`_RootEntry.PASSED_OVER`). False for a folder of root's, which
+    #: anton reads but can't save into, and for a file of root's anton
+    #: couldn't replace with the user's own copy (`_Owners.root_entry`).
+    unread: bool
+
+
+#: The entries the checks of ``~/.anton`` left to root, by `_anton_dir_key`.
+_ROOT_LEFTOVERS: dict[str, RootLeftover] = {}
+
+
+def _keep_root_leftover(*, path: Path, shown: str, unread: bool) -> None:
+    """Record an entry of root's that a check of ``~/.anton`` left as it is (`root_leftovers`), with one warning per process."""
+    if not _ROOT_LEFTOVERS:
+        _log.warning(
+            "Left entries root owns in ~/.anton as they are; sudo chown -R gives them to the user",
+            extra={"event": "root_entries_kept", "reason": "unreadable" if unread else "root_owned"},
+        )
+    _ROOT_LEFTOVERS[_anton_dir_key(path)] = RootLeftover(path=path, shown=shown, unread=unread)
+
+
+def root_leftovers() -> list[RootLeftover]:
+    """The entries of root's that this process's checks of ``~/.anton`` left as they are, each below no other one.
+
+    `sudo chown -R "$USER" ~/.anton` gives them all to the user, so an
+    entry inside a folder already listed is not listed again. The CLI's
+    start names them (`anton.cli._say_what_root_left`).
+    """
+    kept = set(_ROOT_LEFTOVERS)
+
+    def below_another(key: str) -> bool:
+        parent = os.path.dirname(key)
+        while parent and parent != os.path.dirname(parent):
+            if parent in kept:
+                return True
+            parent = os.path.dirname(parent)
+        return False
+
+    return [leftover for key, leftover in sorted(_ROOT_LEFTOVERS.items()) if not below_another(key)]
+
+
+def left_unread(path: Path) -> bool:
+    """Whether a check of ``~/.anton`` passed over the entry at ``path``: root owns it and the user can't read it.
+
+    Every reader of such an entry treats it as absent, such as the
+    settings' ``.env`` chain (`anton.config.settings`), and every writer
+    that would read it first refuses (`root_leftover_refused`). The entry
+    is compared as `anton_dir_refused` compares a folder, by its parent's
+    real path plus its own name.
+    """
+    leftover = _ROOT_LEFTOVERS.get(_anton_dir_key(path))
+    return leftover is not None and leftover.unread
+
+
+def root_leftover_refused(*, path: Path) -> PrivateFolderRefused:
+    """The refusal for a write that would read an entry `left_unread` names first, such as a key saved into root's ``~/.anton/.env``."""
+    leftover = _ROOT_LEFTOVERS.get(_anton_dir_key(path))
+    shown = str(path) if leftover is None else leftover.shown
+    return PrivateFolderRefused(
+        errno.EACCES,
+        f"{shown} belongs to root, as running anton with sudo can leave it, and you can't read it, so anton won't "
+        'change it. To make it yours, run: sudo chown -R "$USER" ~/.anton',
+        str(path),
+    )
+
+
+def _keep_roots_entry(
+    *, path: Path, st: os.stat_result, shown: str, in_users_folder: bool, folder: _TreeFolder | None = None
+) -> None:
+    """Take an entry root made in ``~/.anton`` that the user can use (`_RootEntry.KEPT`), whose lstat is ``st``.
+
+    A file of root's in a folder the user owns (``in_users_folder``) is
+    replaced with the user's own copy of the same bytes, with the owner's
+    bits and at least 0600 (`cut_extra_names`), through the walk's
+    ``folder`` when there is one. The user owns that folder, so anton can
+    replace the file, and a writer that adds to it in place, such as the
+    first-run flag (`anton.workspace.append_env_flag`) or a memory file's
+    lock, then writes to the user's own file instead of failing at every
+    start. A file swapped in since ``st`` was read is refused
+    (PrivateFolderRefused).
+
+    A folder of root's, and a file in one, are left as they are, since the
+    user can't replace them: anton reads them but can't save into them.
+    They are recorded (`root_leftovers`), and so is a file whose copy
+    couldn't be made, such as on a full disk, after a warning. A link of
+    root's leads to the user's own file (`OwnEntryCheck`), or is never
+    followed (`check_private_tree_once`), so it is used as it is.
+    """
+    if stat.S_ISLNK(st.st_mode):
+        return
+    if stat.S_ISREG(st.st_mode) and in_users_folder:
+        try:
+            if folder is None:
+                cut_extra_names(path=path, st=st)
+            else:
+                folder.cut_extra_names(path.name, st=st)
+            return
+        except PrivateFolderRefused:
+            raise
+        except OSError as exc:
+            _log.warning(
+                "Could not give a file root owns in ~/.anton to the user; it stays root's",
+                extra={"event": "root_file_kept", "reason": errno.errorcode.get(exc.errno or 0, "unknown")},
+            )
+    _keep_root_leftover(path=path, shown=shown, unread=False)
+
+
 class _Owners:
     """Whether the entries in one folder count as the user's, by anton's owner rule.
 
@@ -932,6 +1103,13 @@ class _Owners:
     every entry counts as the user's, since nothing there tells one account's
     entry from another's. Each fact about the folder is read once, when an
     entry first needs it.
+
+    In ``~/.anton`` on macOS and Linux, an entry root made there counts as
+    the user's too when the user can use it (`root_entry`), as Windows takes
+    an entry Administrators or SYSTEM owns: root can read every file
+    already, and running anton with sudo leaves such entries. That holds
+    only for the entry's own lstat, never for a link's target. A project's
+    ``.anton`` keeps the strict rule, as cowork-server's walk does.
 
     ``opened`` is the folder the one-time walk opened at ``folder``
     (`check_private_tree_once`). On POSIX both facts about the folder are
@@ -946,15 +1124,41 @@ class _Owners:
         self._recorded: bool | None = None
         self._modes_kept: bool | None = None
         self._user_sid: str | None = None
+        self._at_home = not _IS_WINDOWS and _anton_dir_key(folder) == _anton_dir_key(Path.home() / ".anton")
 
     def owns(self, *, path: Path, st: os.stat_result, shown: str, follow: bool) -> bool:
         """Whether the entry at ``path``, whose lstat, or stat with ``follow``, is ``st``, counts as the user's.
+
+        The user's own entry does (`is_users`), and so, by its own lstat,
+        does one root made in ``~/.anton`` that the user can use
+        (`root_entry`). A link's target, read with ``follow``, counts only
+        when it is the user's own.
+        """
+        if self.is_users(path=path, st=st, shown=shown, follow=follow):
+            return True
+        return not follow and self.root_entry(st) is _RootEntry.KEPT
+
+    def root_entry(self, st: os.stat_result) -> _RootEntry:
+        """How the checks take the entry whose lstat is ``st`` when root owns it, in ``~/.anton`` on macOS and Linux (`_RootEntry`).
+
+        `_RootEntry.NOT_ROOT_MADE` anywhere else, for a process that runs as
+        root, which owns every such entry already, and where the folder's
+        filesystem records no owner, where a uid of 0 says nothing.
+        """
+        if not (self._at_home and st.st_uid == 0 and os.getuid() != 0 and self.recorded()):
+            return _RootEntry.NOT_ROOT_MADE
+        return _root_made(st)
+
+    def is_users(self, *, path: Path, st: os.stat_result, shown: str, follow: bool) -> bool:
+        """Whether the entry at ``path``, whose lstat, or stat with ``follow``, is ``st``, is the user's own.
 
         On Windows an owner Windows denies the user reading (ERROR_ACCESS_DENIED)
         raises `_OwnerUnreadable`, naming ``shown``, except where the folder's
         filesystem records no owner, where that entry counts as the user's like
         every other. Any other error reading the owner, such as
         FileNotFoundError for an entry gone since its lstat, is raised as it is.
+        A marker counts only by this rule (`_holds_own_marker`), never by
+        `root_entry`, as cowork's ``isOwnMarker`` reads it.
         """
         if _IS_WINDOWS:
             if not self._volume_keeps_acls():
@@ -1031,10 +1235,15 @@ class OwnEntryCheck:
     owner, the owner comparisons are skipped, for the reason `make_private_dir`
     gives. `check_private_tree_once` applies the same rule to every entry, once.
 
+    In ``~/.anton`` an entry root made there (`_Owners.root_entry`) is taken
+    as `_keep_roots_entry` says when the user can use it, and passed over
+    when the user can't read it: `require` then returns False, records it
+    (`left_unread`), and `is_folder` lists nothing in it.
+
     Without ``cut_names`` a file with a second name is left as it is. That is
     for a folder anton uses as it is because it couldn't make it private, such
     as one on a read-only filesystem: no one can write such a file, so its
-    other name sees nothing new.
+    other name sees nothing new. A file of root's is left as it is too.
     """
 
     def __init__(self, *, folder: Path, shown_from: Path, cut_names: bool = True) -> None:
@@ -1042,9 +1251,15 @@ class OwnEntryCheck:
         self._shown_from = shown_from
         self._cut_names = cut_names
         self._owners = _Owners(folder=folder)
+        #: The entries `require` passed over, as root's the user can't read.
+        self._passed_over: set[Path] = set()
 
-    def require(self, path: Path) -> None:
+    def require(self, path: Path) -> bool:
         """Check the entry at ``path``; nothing at the name passes.
+
+        Returns False when the entry is root's in ``~/.anton`` and the user
+        can't read it (`_RootEntry.PASSED_OVER`): it is passed over, and
+        nothing may read it. True otherwise, nothing at the name included.
 
         Any error reading the entry or its owner other than its being gone,
         such as EIO, refuses the folder with a message that says to try again
@@ -1054,14 +1269,14 @@ class OwnEntryCheck:
         try:
             st = os.lstat(path)
         except FileNotFoundError:
-            return
+            return True
         except OSError as exc:
             raise _owner_check_unfinished(path=path, what=shown, cause=exc) from exc
         try:
             owned = self._owners.owns(path=path, st=st, shown=shown, follow=False)
         except FileNotFoundError:
             # Gone since the lstat, as Windows' owner read can find.
-            return
+            return True
         except PrivateFolderRefused:
             raise
         except OSError as exc:
@@ -1073,24 +1288,41 @@ class OwnEntryCheck:
                     f"{shown} is a link to a file anton can't confirm is yours. Remove the link to let anton use this folder",
                     str(path),
                 )
-            return
+            return True
+        root_entry = self._owners.root_entry(st)
         if not owned:
+            if root_entry is _RootEntry.PASSED_OVER:
+                _keep_root_leftover(path=path, shown=shown, unread=True)
+                self._passed_over.add(path)
+                return False
             # A Windows lstat reports uid 0 for every file; the owner there is a SID.
             uid = None if _IS_WINDOWS else st.st_uid
             raise PrivateFolderRefused(errno.EACCES, _another_account(shown, uid=uid), str(path))
+        if root_entry is _RootEntry.KEPT:
+            if self._cut_names:
+                try:
+                    in_users_folder = os.stat(path.parent).st_uid == os.getuid()
+                except OSError as exc:
+                    raise _owner_check_unfinished(path=path, what=shown, cause=exc) from exc
+                _keep_roots_entry(path=path, st=st, shown=shown, in_users_folder=in_users_folder)
+            return True
         if self._cut_names and stat.S_ISREG(st.st_mode) and st.st_nlink > 1 and not is_own_hard_link(st):
             _give_single_name(path=path, st=st, shown=shown)
+        return True
 
     def is_folder(self, path: Path) -> bool:
         """Whether ``path``, an entry `require` has passed, is a folder to list, as ``Path.is_dir`` says.
 
         A link `require` passed leads to the user's own file, so it is
         followed, as ``is_dir`` follows it. Nothing at the name, or a link
-        that leads nowhere, is no folder. Any other error, such as EIO, which
+        that leads nowhere, is no folder, and neither is a folder `require`
+        passed over, or one inside it. Any other error, such as EIO, which
         ``is_dir`` raises as it is, refuses the folder with a message that
         says to try again (`_owner_check_unfinished`): its entries would go
         unchecked.
         """
+        if any(folder == path or folder in path.parents for folder in self._passed_over):
+            return False
         try:
             return stat.S_ISDIR(os.stat(path).st_mode)
         except (FileNotFoundError, NotADirectoryError):
@@ -1182,6 +1414,12 @@ def check_private_tree_once(
     - one it can't read, as possibly another account's: only an account that
       isn't the owner can be kept from reading an entry's owner on Windows,
       where only that denial (ERROR_ACCESS_DENIED) counts.
+
+    In ``~/.anton`` an entry root made there counts as the user's when the
+    user can use it, and a file of root's in a folder of the user's is
+    replaced with the user's own copy (`_keep_roots_entry`); one the user
+    can't read is passed over, never entered or read, and recorded
+    (`left_unread`), so it refuses nothing (`_Owners.root_entry`).
 
     It gives each regular file of the user's with a second name a single name
     (`cut_extra_names`), unless only the user can have made that name
@@ -1500,20 +1738,34 @@ class _TreeWalk:
                 raise
             except OSError as exc:
                 raise self._unfinished(exc) from exc
+            root_entry = self._owners.root_entry(st)
             if not owned:
+                if root_entry is _RootEntry.PASSED_OVER:
+                    # Root's, in ~/.anton, and the user can't read it: never entered or read.
+                    _keep_root_leftover(path=path, shown=shown, unread=True)
+                    continue
                 # A Windows lstat reports uid 0 for every file; the owner there is a SID.
                 uid = None if _IS_WINDOWS else st.st_uid
                 raise PrivateFolderRefused(errno.EACCES, _another_account(shown, uid=uid), str(path))
             if stat.S_ISLNK(st.st_mode) or _is_name_surrogate(st):
                 continue
+            roots = root_entry is _RootEntry.KEPT
             if stat.S_ISDIR(st.st_mode):
+                if roots:
+                    _keep_roots_entry(path=path, st=st, shown=shown, in_users_folder=False)
                 # After the owner: a mounted folder's top is checked, never entered.
                 if st.st_dev == self._root.st.st_dev:
                     below.append((name, st))
-            elif st.st_dev == self._root.st.st_dev and stat.S_ISREG(st.st_mode) and st.st_nlink > 1 and not is_own_hard_link(st):
+            elif st.st_dev == self._root.st.st_dev and stat.S_ISREG(st.st_mode) and (
+                roots or (st.st_nlink > 1 and not is_own_hard_link(st))
+            ):
                 if self._mount is not None and _path_mount(name, dir_fd=folder.fd) != self._mount:
                     continue
-                _give_single_name(path=folder.entry(name), st=st, shown=shown, folder=folder)
+                if roots:
+                    in_users_folder = folder.st.st_uid == os.getuid()
+                    _keep_roots_entry(path=path, st=st, shown=shown, in_users_folder=in_users_folder, folder=folder)
+                else:
+                    _give_single_name(path=folder.entry(name), st=st, shown=shown, folder=folder)
         below.reverse()
         return below
 
@@ -1789,8 +2041,9 @@ def _holds_an_entry_others_could_write(*, dir_fd: int, name: str, device: int) -
 def _is_own_marker(*, folder: _TreeFolder, name: str, shown_from: Path, owners: _Owners) -> bool:
     """Whether the entry ``name`` in ``folder`` holds the user's own marker.
 
-    That is a regular file with one name, which the user owns (`_Owners`), and
-    which holds a marker's JSON body (`_holds_marker_body`); on POSIX it also
+    That is a regular file with one name, which the user owns
+    (`_Owners.is_users`), and which holds a marker's JSON body
+    (`_holds_marker_body`); on POSIX it also
     has no group or other mode bits. Another account can neither change the
     mode of the user's file nor write into a 0600 one, so a file it planted at
     the name, a second name of one of the user's files, and a file of the
@@ -1818,7 +2071,8 @@ def _holds_own_marker(*, folder: _TreeFolder, name: str, shown_from: Path, owner
     if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
         return False
     shown = os.path.relpath(folder.path / name, shown_from)
-    if not owners.owns(path=folder.entry(name), st=st, shown=shown, follow=False):
+    # The user's own only: a marker root made in ~/.anton is no marker either.
+    if not owners.is_users(path=folder.entry(name), st=st, shown=shown, follow=False):
         return False
     shared_bits = stat.S_IMODE(st.st_mode) & (stat.S_IRWXG | stat.S_IRWXO)
     if not _IS_WINDOWS and shared_bits and owners.recorded() and owners.modes_kept():

@@ -1576,6 +1576,13 @@ async def _chat_loop(
     del dreg
 
     global_memory_dir = home / "memory"
+    from anton.utils.private_dir import left_unread
+
+    if left_unread(global_memory_dir):
+        # Root's, and the user can't read it, so the start passed over it and
+        # named it: this run's global memory starts empty in a folder of its own.
+        global_memory_dir = Path(tempfile.mkdtemp(prefix="anton-memory-"))
+        atexit.register(shutil.rmtree, global_memory_dir, ignore_errors=True)
     project_memory_dir = settings.workspace_path / ".anton" / "memory"
 
     from anton.core.memory.episodes import EpisodicMemory

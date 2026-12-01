@@ -819,6 +819,7 @@ def _private_startup_settings(*, folder: str | None) -> AntonSettings:
             refuse_anton_dir_env(anton_dir)
     for left_out in leave_out_env_files_not_own():
         console.print(f"[anton.muted]  Did not load {escape(str(left_out.path))}: {escape(str(left_out.cause))}[/]")
+    _say_what_root_left()
     settings = AntonSettings()
     settings.resolve_workspace(folder)
     # `--folder` names a project the checks above didn't reach. Its .anton is
@@ -827,6 +828,33 @@ def _private_startup_settings(*, folder: str | None) -> AntonSettings:
     if os.path.realpath(project) != os.path.realpath(Path.cwd()) and not _secure_project_anton(folder=project):
         refuse_anton_dir_env(project / ".anton")
     return settings
+
+
+#: How many entries of root's `_say_what_root_left` names before it counts the rest.
+_ROOT_ENTRIES_NAMED = 5
+
+
+def _say_what_root_left() -> None:
+    """Name, in one line, the entries of root's that the checks of ``~/.anton`` left as they are, and how to make them the user's.
+
+    Running anton with sudo can leave them (`anton.utils.private_dir.root_leftovers`).
+    anton passes over the ones the user can't read, and can't save into a
+    folder of root's, so the line gives the command that fixes both. Nothing
+    is said for a ``~/.anton`` the start refused, which has its own line.
+    """
+    from anton.utils.private_dir import anton_dir_refused, root_leftovers
+
+    leftovers = root_leftovers()
+    if not leftovers or anton_dir_refused(Path.home() / ".anton"):
+        return
+    names = ", ".join(leftover.shown for leftover in leftovers[:_ROOT_ENTRIES_NAMED])
+    if len(leftovers) > _ROOT_ENTRIES_NAMED:
+        names += f" and {len(leftovers) - _ROOT_ENTRIES_NAMED} more"
+    console.print(
+        f"[anton.muted]  These entries in ~/.anton belong to root, as running anton with sudo can leave them: "
+        f"{escape(names)}. anton skips the ones you can't read, and it can't save into a folder of root's. "
+        'To make them yours, run: sudo chown -R "$USER" ~/.anton[/]'
+    )
 
 
 @app.callback(invoke_without_command=True)

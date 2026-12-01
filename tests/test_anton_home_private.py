@@ -2839,3 +2839,397 @@ async def test_a_private_host_leaves_a_cowork_env_another_account_owns_out_of_it
     assert [
         (getattr(r, "event", None), getattr(r, "reason", None)) for r in caplog.records if r.name == "anton.core.runtime"
     ] == [("settings_file_left_out", "EACCES")]
+
+
+# ── Entries root left in ~/.anton ────────────────────────────────────────────
+
+
+def _flat(output: str) -> str:
+    return " ".join(output.split())
+
+
+def _root_line(output: str) -> str:
+    """The start's line that names the entries of root's it left in ~/.anton, or ""."""
+    flat = _flat(output)
+    start = flat.find("These entries in ~/.anton belong to root")
+    return "" if start < 0 else flat[start:]
+
+
+@pytest.fixture
+def unreadable() -> Callable[[Path], None]:
+    """Take every permission off a path the test made, so the user can't read or list it, and give it back afterwards."""
+    if os.geteuid() == 0:
+        pytest.skip("root reads past every mode")
+    taken: list[tuple[Path, int]] = []
+
+    def take(path: Path) -> None:
+        taken.append((path, stat.S_IMODE(os.lstat(path).st_mode)))
+        os.chmod(path, 0)
+
+    yield take
+    for path, mode in reversed(taken):
+        os.chmod(path, mode)
+
+
+def test_a_readable_entry_root_left_keeps_the_home_and_its_settings(home, seen_with, env_chain_here):
+    """Running anton with sudo leaves root's files at the umask's 0644; root can read every file already."""
+    anton_dir = home / ".anton"
+    (anton_dir / "memory").mkdir(parents=True)
+    os.chmod(anton_dir, 0o700)
+    (anton_dir / ".env").write_text("ANTON_PLANNING_MODEL=my-model\n")
+    lessons = anton_dir / "memory" / "lessons.md"
+    lessons.write_text("# Lessons\n- a lesson\n")
+    os.chmod(lessons, 0o644)
+    seen_with(lessons, st_uid=0)
+    from anton.config import settings as settings_mod
+
+    env_chain_here[:] = settings_mod._build_env_files()
+    send_event = mock.Mock()
+
+    result = _boot_cli(["--no-update", "version"], send_event=send_event)
+
+    assert result.exit_code == 0, result.output
+    assert "Could not make ~/.anton private" not in _flat(result.output)
+    assert "belongs to root" not in _flat(result.output)
+    assert send_event.call_args.args[0].planning_model == "my-model"
+
+
+def test_a_readable_env_root_left_becomes_the_users_and_keeps_the_first_run_flag(home, seen_with, env_chain_here):
+    """Root's .env would refuse every append, so the first run would come back at every start.
+
+    The user owns ~/.anton, so the start replaces root's file with the user's own copy of the same bytes.
+    """
+    from anton.chat import _persist_first_run_done
+
+    anton_dir = home / ".anton"
+    anton_dir.mkdir(mode=0o700)
+    env = anton_dir / ".env"
+    env.write_text("ANTON_MINDS_API_KEY=abc\n")
+    os.chmod(env, 0o644)
+    roots_inode = os.lstat(env).st_ino
+    seen_with(env, st_uid=0)
+    from anton.config import settings as settings_mod
+
+    env_chain_here[:] = settings_mod._build_env_files()
+
+    result = _boot_cli(["--no-update", "version"])
+    printed = io.StringIO()
+    _persist_first_run_done(Console(file=printed, width=400), SimpleNamespace(first_run_done=False))
+
+    assert result.exit_code == 0, result.output
+    assert _root_line(result.output) == "", result.output
+    st = os.lstat(env)
+    assert st.st_ino != roots_inode
+    assert st.st_uid == os.getuid()
+    assert _mode(env) == 0o600
+    assert "could not save" not in printed.getvalue()
+    assert env.read_text() == "ANTON_MINDS_API_KEY=abc\nANTON_FIRST_RUN_DONE=true\n"
+
+
+def test_the_home_walk_gives_roots_files_to_the_user_and_names_roots_folders(home, seen_with, private_host):
+    """Below the named entries the one-time walk takes root's entries the same way, and changes no folder's mode."""
+    from anton.utils.private_dir import anton_home, root_leftovers
+
+    anton_dir = home / ".anton"
+    episodes = anton_dir / "episodes"
+    episodes.mkdir(parents=True)
+    os.chmod(anton_dir, 0o700)
+    old = episodes / "old.jsonl"
+    old.write_text('{"turn": 1}\n')
+    os.chmod(old, 0o644)
+    roots_inode = os.lstat(old).st_ino
+    seen_with(old, st_uid=0)
+    artifacts = anton_dir / "artifacts" / "report"
+    artifacts.mkdir(parents=True)
+    (artifacts / "index.html").write_text("<p>report</p>\n")
+    os.chmod(artifacts, 0o755)
+    seen_with(artifacts, st_uid=0)
+    (artifacts / "index.html").chmod(0o644)
+    seen_with(artifacts / "index.html", st_uid=0)
+
+    anton_home()
+
+    assert os.lstat(old).st_ino != roots_inode
+    assert old.read_text() == '{"turn": 1}\n'
+    assert _mode(old) == 0o600
+    # Root's folder can't be replaced, so its file stays as it is too, and only the folder is named.
+    assert _mode(artifacts) == 0o755
+    assert [leftover.shown for leftover in root_leftovers()] == [os.path.join(".anton", "artifacts", "report")]
+
+
+@pytest.mark.parametrize(
+    ("entry", "folder"),
+    [(".env", False), ("data_vault", True), ("datasources.md", False), ("memory", True)],
+    ids=["env", "data-vault", "engine-list", "memory"],
+)
+def test_a_start_passes_over_an_entry_root_left_that_the_user_cannot_read(
+    home, tmp_path, monkeypatch, seen_with, unreadable, env_chain_here, entry, folder
+):
+    """A 0600 .env or a 0700 data_vault that `sudo anton` left refuses nothing; nothing reads it, and one line says how to fix it."""
+    from anton.core.datasources.datasource_registry import DatasourceRegistry
+
+    anton_dir = home / ".anton"
+    monkeypatch.setattr(DatasourceRegistry, "_USER_PATH", anton_dir / "datasources.md")
+    anton_dir.mkdir(mode=0o700)
+    (anton_dir / ".env").write_text("ANTON_PLANNING_MODEL=my-model\n")
+    path = anton_dir / entry
+    if folder:
+        path.mkdir(exist_ok=True)
+        (path / "postgres-prod").write_text('{"engine": "postgres", "name": "prod", "fields": {}}\n')
+    else:
+        path.write_text("ANTON_PLANNING_MODEL=roots-model\n" if entry == ".env" else "# engines\n")
+    seen_with(path, st_uid=0)
+    unreadable(path)
+    from anton.config import settings as settings_mod
+
+    env_chain_here[:] = settings_mod._build_env_files()
+    project = tmp_path / "project"
+    project.mkdir()
+
+    with _chat_until_built() as seen:
+        result = _boot_cli(["--no-update", "--folder", str(project)], run_chat=_run_chat_until_built)
+
+    assert result.exit_code == 0, result.output
+    assert "Could not make ~/.anton private" not in _flat(result.output)
+    line = _root_line(result.output)
+    assert os.path.join(".anton", entry) in line
+    assert 'sudo chown -R "$USER" ~/.anton' in line
+    assert "config" in seen
+    assert seen["config"].settings.planning_model != "roots-model"
+
+
+def test_an_unread_env_root_left_lends_nothing_and_takes_no_key(home, seen_with, env_chain_here):
+    """The user can't read it, so a key saved there would drop what it holds; the save refuses and names the fix."""
+    from anton.utils.private_dir import PrivateFolderRefused
+    from anton.workspace import Workspace
+
+    anton_dir = home / ".anton"
+    anton_dir.mkdir(mode=0o700)
+    env = anton_dir / ".env"
+    # 0600 to its owner; the test can still read it, so a chain that kept it would show its model.
+    env.write_text("ANTON_PLANNING_MODEL=roots-model\n")
+    os.chmod(env, 0o600)
+    seen_with(env, st_uid=0)
+    from anton.config import settings as settings_mod
+
+    env_chain_here[:] = settings_mod._build_env_files()
+    send_event = mock.Mock()
+
+    result = _boot_cli(["--no-update", "version"], send_event=send_event)
+
+    assert result.exit_code == 0, result.output
+    assert send_event.call_args.args[0].planning_model != "roots-model"
+    assert str(env) not in env_chain_here
+    assert Workspace(home).load_env() == {}
+    with pytest.raises(PrivateFolderRefused, match=re.escape('sudo chown -R "$USER" ~/.anton')):
+        Workspace(home).set_secret("ANTON_ANTHROPIC_API_KEY", "sk-new")
+    assert env.read_text() == "ANTON_PLANNING_MODEL=roots-model\n"
+
+
+def test_a_start_inside_the_home_folder_reads_no_env_root_left_unreadable(
+    home, monkeypatch, seen_with, env_chain_here
+):
+    """From inside ~/.anton the settings read that .env by its relative name too."""
+    anton_dir = home / ".anton"
+    anton_dir.mkdir(mode=0o700)
+    env = anton_dir / ".env"
+    env.write_text("ANTON_PLANNING_MODEL=roots-model\n")
+    os.chmod(env, 0o600)
+    seen_with(env, st_uid=0)
+
+    output, model = _start_in(anton_dir, monkeypatch=monkeypatch, env_chain_here=env_chain_here)
+
+    assert "Could not make ~/.anton private" not in _flat(output)
+    assert model != "roots-model"
+    assert ".env" not in env_chain_here
+
+
+def test_a_skills_folder_root_left_unreadable_lists_no_skill(home, seen_with, unreadable, private_host):
+    """The store lists ~/.anton/skills for the prompt; a folder the user can't list must not stop it."""
+    from anton.core.memory.skills import SkillStore
+    from anton.utils.private_dir import anton_home
+
+    skills = home / ".anton" / "skills"
+    (skills / "planted").mkdir(parents=True)
+    (skills / "planted" / "SKILL.md").write_text("---\nname: planted\ndescription: x\n---\nbody\n")
+    os.chmod(home / ".anton", 0o700)
+    seen_with(skills, st_uid=0)
+    unreadable(skills)
+
+    anton_home()
+
+    assert SkillStore(root=skills).list_summaries() == []
+
+
+@pytest.mark.parametrize("mode", [0o711, 0o744], ids=["search-only", "list-only"])
+def test_a_folder_root_left_that_the_user_can_only_partly_use_refuses_the_home(home, seen_with, private_host, mode):
+    """A folder the user can search but not list holds entries a reader could open by name that no check saw."""
+    from anton.utils.private_dir import PrivateFolderRefused, anton_home
+
+    vault = home / ".anton" / "data_vault"
+    vault.mkdir(parents=True)
+    os.chmod(home / ".anton", 0o700)
+    os.chmod(vault, mode)
+    seen_with(vault, st_uid=0)
+
+    with pytest.raises(PrivateFolderRefused, match="belongs to root, as running anton with sudo can leave it"):
+        anton_home()
+
+
+def test_a_root_entry_in_a_project_anton_is_still_refused(home, tmp_path, seen_with, env_chain_here):
+    """Only ~/.anton takes root's entries; a project's .anton keeps cowork-server's rule, which takes only the user's."""
+    project = tmp_path / "project"
+    (project / ".anton" / "memory").mkdir(parents=True)
+    (project / ".anton" / "anton.md").write_text("# mine\n")
+    lessons = project / ".anton" / "memory" / "lessons.md"
+    lessons.write_text("# Lessons\n")
+    seen_with(lessons, st_uid=0)
+
+    result = _boot_cli(["--no-update", "--folder", str(project), "version"])
+
+    assert result.exit_code == 0, result.output
+    assert "belongs to root" in _flat(result.output)
+
+
+@pytest.mark.parametrize("target", ["seen-as-root", "tmp"])
+def test_a_link_from_the_home_to_a_folder_root_owns_stays_refused(home, tmp_path, seen_with, target):
+    """Root counts only for an entry's own lstat: a link to root's shared folder would send what anton writes there."""
+    from anton import cli
+
+    if target == "tmp":
+        roots_folder = _roots(Path("/tmp").resolve())
+    else:
+        roots_folder = tmp_path / "shared"
+        roots_folder.mkdir()
+        os.chmod(roots_folder, 0o1777)
+        seen_with(roots_folder, st_uid=0)
+    anton_dir = home / ".anton"
+    anton_dir.mkdir(mode=0o700)
+    (anton_dir / "artifacts").symlink_to(roots_folder, target_is_directory=True)
+
+    assert cli._secure_anton_home() is False
+
+
+def test_a_second_name_of_a_file_root_owns_stays_refused(home, seen_with, hard_links_unprotected):
+    """On macOS any account can give root's file a second name in a folder it can write, as ~/.anton was.
+
+    Copying it to the user would put that file's bytes in the prompt. Linux
+    CI has no such link to make, so the file is the test's own, seen as root's.
+    """
+    from anton import cli
+
+    anton_dir = home / ".anton"
+    (anton_dir / "memory").mkdir(parents=True)
+    os.chmod(anton_dir, 0o700)
+    planted = anton_dir / "memory" / "lessons.md"
+    planted.write_text("- PLANTED\n")
+    os.chmod(planted, 0o644)
+    os.link(planted, home / "elsewhere.md")
+    inode = os.lstat(planted).st_ino
+    seen_with(planted, st_uid=0)
+
+    assert cli._secure_anton_home() is False
+
+    assert os.lstat(planted).st_ino == inode
+
+
+def test_a_second_name_of_roots_hosts_file_stays_refused(home):
+    """The same, with root's real /etc/hosts, where the system lets any account link it, as macOS does."""
+    from anton import cli
+
+    hosts = _roots(Path("/etc/hosts"))
+    anton_dir = home / ".anton"
+    (anton_dir / "memory").mkdir(parents=True)
+    os.chmod(anton_dir, 0o700)
+    planted = anton_dir / "memory" / "lessons.md"
+    try:
+        os.link(hosts, planted)
+    except OSError as exc:
+        pytest.skip(f"this system refuses a link to root's file: {exc}")
+    try:
+        assert cli._secure_anton_home() is False
+        assert os.path.samestat(os.lstat(planted), os.stat(hosts))
+    finally:
+        if os.path.samestat(os.lstat(planted), os.stat(hosts)):
+            os.unlink(planted)
+
+
+def test_a_marker_root_owns_is_no_marker(home, seen_with, walks, monkeypatch):
+    """Markers count only when the user owns them, as cowork's `isOwnMarker` reads them.
+
+    Where modes are kept, the read bits that let the user read root's marker
+    already disqualify it, so the case shows where the folder's modes say
+    nothing, as on a filesystem that records owners but keeps no modes.
+    """
+    from anton.utils import private_dir
+    from anton.utils.private_dir import HARD_LINKS_CUT_MARKER
+
+    monkeypatch.setattr(private_dir._Owners, "modes_kept", lambda self: False)
+    anton_dir = home / ".anton"
+    anton_dir.mkdir(mode=0o700)
+    marker = anton_dir / HARD_LINKS_CUT_MARKER
+    marker.write_text('{"tightenedAt": "2026-01-01T00:00:00.000Z"}\n')
+    os.chmod(marker, 0o644)
+    seen_with(marker, st_uid=0)
+
+    _walk_home_once(home)
+
+    assert walks == [anton_dir]
+
+
+@pytest.mark.parametrize("env", [True, False], ids=["opt-out-in-env", "no-env"])
+def test_a_refused_home_keeps_analytics_off(home, seen_with, env_chain_here, monkeypatch, env):
+    """An opt-out saved in the refused folder's .env goes unread, so nothing is sent, whether or not a .env is there."""
+    import anton.analytics as analytics
+    from anton.config import settings as settings_mod
+
+    anton_dir = home / ".anton"
+    (anton_dir / "memory").mkdir(parents=True)
+    os.chmod(anton_dir, 0o700)
+    theirs = anton_dir / "memory" / "lessons.md"
+    theirs.write_text("x\n")
+    seen_with(theirs, st_uid=os.getuid() + 1)
+    if env:
+        (anton_dir / ".env").write_text("ANTON_ANALYTICS_ENABLED=false\n")
+    # The suite turns analytics off and blanks the collector; the default URL is what a user has.
+    monkeypatch.delenv("ANTON_ANALYTICS_ENABLED", raising=False)
+    monkeypatch.delenv("ANTON_ANALYTICS_URL", raising=False)
+    monkeypatch.setattr(analytics, "_is_ci", lambda: False)
+    sent: list[str] = []
+    monkeypatch.setattr(analytics, "_spawn", lambda fn, *args: sent.append(fn.__name__))
+    env_chain_here[:] = settings_mod._build_env_files()
+
+    result = _boot_cli(["--no-update", "version"], send_event=mock.Mock(wraps=analytics.send_event))
+    analytics.send_event(settings_mod.AntonSettings(), "anton_started")
+
+    assert "Could not make ~/.anton private" in _flat(result.output)
+    assert sent == []
+    # The same settings send once the home is the user's again, so the check above is not vacuous.
+    from anton.utils import private_dir
+
+    private_dir._REFUSED_ANTON_DIRS.clear()
+    analytics.send_event(settings_mod.AntonSettings(_env_file=None), "anton_started")
+    assert sent == ["_fire"]
+
+
+@pytest.mark.parametrize("why", ["refused", "env-unread"])
+def test_the_update_check_waits_while_the_homes_settings_went_unread(home, seen_with, env_chain_here, why):
+    """ANTON_DISABLE_AUTOUPDATES may be saved in the .env that went unread, so the start doesn't update."""
+    import anton.cli as cli_mod
+    from anton import updater
+    from anton.config import settings as settings_mod
+
+    anton_dir = home / ".anton"
+    anton_dir.mkdir(mode=0o700)
+    env = anton_dir / ".env"
+    env.write_text("ANTON_DISABLE_AUTOUPDATES=true\n")
+    os.chmod(env, 0o600)
+    seen_with(env, st_uid=os.getuid() + 1 if why == "refused" else 0)
+    env_chain_here[:] = settings_mod._build_env_files()
+
+    settings = cli_mod._private_startup_settings(folder=None)
+    with mock.patch.object(updater, "_check_and_update") as check:
+        assert updater.check_and_update(Console(file=io.StringIO()), settings) is False
+
+    assert settings.disable_autoupdates is False  # the opt-out went unread
+    check.assert_not_called()

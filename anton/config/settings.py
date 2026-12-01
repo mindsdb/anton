@@ -8,7 +8,7 @@ from pydantic import PrivateAttr, ValidationInfo, field_validator, model_validat
 
 from anton.core.llm.endpoints import mindshub_url_over_https
 from anton.core.settings import CoreSettings
-from anton.utils.private_dir import OwnEntryCheck, anton_dir_refused, is_anton_dir, refuse_anton_dir
+from anton.utils.private_dir import OwnEntryCheck, anton_dir_refused, is_anton_dir, left_unread, refuse_anton_dir
 
 
 def refuse_anton_dir_env(anton_dir: Path) -> None:
@@ -57,6 +57,12 @@ def leave_out_env_files_not_own() -> list[LeftOutEnvFile]:
     made holds it (`_checks_working_folder_env`). In any other folder it is a
     project's own file, as before. Callers run this before they build
     `AntonSettings`.
+
+    A ``~/.anton/.env`` of root's that the user can't read, as running anton
+    with sudo can leave it, is passed over (`left_unread`): it leaves the
+    chain, under its own name and as the working folder's ``.env``, with no
+    other entry added, and `anton.cli` names it with the other entries root
+    left there. The folder is not refused.
     """
     left_out: list[LeftOutEnvFile] = []
     chain = list(_ENV_FILES)
@@ -71,7 +77,22 @@ def leave_out_env_files_not_own() -> list[LeftOutEnvFile]:
         except OSError as exc:
             refuse_anton_dir_env(env_file.parent)
             left_out.append(LeftOutEnvFile(path=env_file, cause=exc))
+    _ENV_FILES[:] = [name for name in _ENV_FILES if not left_unread(Path.cwd() / name)]
     return left_out
+
+
+def home_settings_unread() -> bool:
+    """Whether this run may have missed settings saved in ``~/.anton/.env``.
+
+    It has when the start refused ``~/.anton`` (`refuse_anton_dir_env`), with
+    or without a ``.env`` there, and when it passed over that ``.env`` as
+    root's and unreadable (`left_unread`). An opt-out saved there, such as
+    ``ANTON_ANALYTICS_ENABLED=false`` or ``ANTON_DISABLE_AUTOUPDATES=true``,
+    went unread with it, so `anton.analytics.send_event` sends nothing and
+    `anton.updater.check_and_update` doesn't check while this holds.
+    """
+    home_anton = Path.home() / ".anton"
+    return anton_dir_refused(home_anton) or left_unread(home_anton / ".env")
 
 
 def _checks_working_folder_env(*, cwd: Path, chain: list[str]) -> bool:
@@ -135,17 +156,19 @@ def _build_env_files() -> list[str]:
     chain until something rebuilds it, and `--folder` does not re-evaluate it.
 
     A `.anton` the CLI refused (`refuse_anton_dir_env`), such as one another
-    account owns, keeps its `.env` out of the chain, and so does a
-    ``~/.cowork/.env`` that is not the user's (`leave_out_env_files_not_own`).
+    account owns, keeps its `.env` out of the chain, and so do a
+    ``~/.cowork/.env`` that is not the user's (`leave_out_env_files_not_own`)
+    and a ``~/.anton/.env`` of root's the user can't read (`left_unread`).
     The working folder's own ``.env``, the relative name, stays out where it
     is such a folder's `.env` (`_working_folder_env_left_out`).
     """
-    files: list[str] = [] if _working_folder_env_left_out(Path.cwd()) else [".env"]
+    left_out_here = _working_folder_env_left_out(Path.cwd()) or left_unread(Path.cwd() / ".env")
+    files: list[str] = [] if left_out_here else [".env"]
     local_env = Path.cwd() / ".anton" / ".env"
     if local_env.is_file() and not anton_dir_refused(local_env.parent):
         files.append(str(local_env))
     user_env = Path("~/.anton/.env").expanduser()
-    if user_env.is_file() and not anton_dir_refused(user_env.parent):
+    if user_env.is_file() and not anton_dir_refused(user_env.parent) and not left_unread(user_env):
         files.append(str(user_env))
     cowork_env = Path("~/.cowork/.env").expanduser()
     if cowork_env.is_file() and not anton_dir_refused(cowork_env.parent):

@@ -665,9 +665,18 @@ def send_event(settings: "AntonSettings", action: str, **extra: str) -> None:
 
     CI/automation traffic (ANTON_IS_CI, or a known CI provider) is dropped
     rather than sent, so it can't pollute the product funnel (no PII either way).
+
+    Nothing is sent while ``~/.anton/.env`` went unread this run, as when the
+    start refused ``~/.anton`` (`anton.config.settings.home_settings_unread`):
+    an opt-out saved there would go unseen. Every sender goes through here,
+    including the ones that build a fresh ``AntonSettings()``.
     """
     try:
         if not settings.analytics_enabled:
+            return
+        from anton.config.settings import home_settings_unread
+
+        if home_settings_unread():
             return
         # Drop CI/automation traffic entirely — no value in product analytics
         # from CI runs, and dropping avoids a per-query exclusion filter.
