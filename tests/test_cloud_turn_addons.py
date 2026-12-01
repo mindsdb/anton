@@ -472,3 +472,72 @@ async def test_the_session_announces_ready_at_turn_start(tmp_path):
             pass
     assert events == [READY]
     assert order[:2] == ["ready", "model call"]
+
+
+def test_duplicate_withdraw_remains_withdrawn():
+    addons, session, events = _running_addons()
+    addons.deliver(_line_for("a1", "check"))
+    addons.deliver({"kind": "addon_withdraw", "addon_id": "a1", "request_id": "r1"})
+    addons.deliver({"kind": "addon_withdraw", "addon_id": "a1", "request_id": "r2"})
+    assert [e["state"] for e in events[-2:]] == ["withdrawn", "withdrawn"]
+
+
+def test_in_flight_withdraw_is_not_returned_as_unread_on_turn_end():
+    import threading
+    from anton.core.session import ChatSession
+
+    session = ChatSession.__new__(ChatSession)
+    session._user_input_lock = threading.Lock()
+    session._user_input_turn_running = True
+    session._history = []
+    session.on_user_input_read = None
+    session.on_user_input_ready = None
+    session._reset_user_inputs()
+
+    events = []
+    addons = CloudAddons(events.append)
+    addons.attach(session)
+    addons.deliver(_line_for("a1", "cancel that"))
+    blk = session._take_user_input_block()
+    assert blk is not None
+    session._history.append({"role": "user", "content": [blk]})
+
+    addons.deliver({"kind": "addon_withdraw", "addon_id": "a1", "request_id": "r1"})
+    assert events[-1]["state"] == "already_read"
+
+    addons.return_unread()
+    assert not any(e["state"] == "returned" for e in events)
+    assert session._history == []
+
+
+async def test_plan_stream_with_recovery_confirm_user_inputs_false_keeps_in_flight(tmp_path):
+    from unittest.mock import MagicMock
+    from tests.conftest import make_mock_llm
+    from anton.core.llm.provider import LLMResponse, StreamComplete, Usage
+    from anton.core.session import ChatSession, ChatSessionConfig
+
+    llm = make_mock_llm()
+    llm.usage_listener = None
+
+    def _plan_stream(**kwargs):
+        async def _gen():
+            yield StreamComplete(response=LLMResponse(
+                content="apology", tool_calls=[], usage=Usage(input_tokens=1, output_tokens=1),
+                stop_reason="end_turn"))
+        return _gen()
+
+    llm.plan_stream = _plan_stream
+    session = ChatSession(ChatSessionConfig(llm_client=llm, workspace=MagicMock(base=tmp_path)))
+    session._user_input_turn_running = True
+    assert session.add_user_input("a1", "keep unread")
+    blk = session._take_user_input_block()
+    assert blk is not None
+    session._history.append({"role": "user", "content": [blk]})
+
+    async for _ in session.plan_stream_with_recovery(
+        system="sys",
+        allow_native_web_tools=False,
+        confirm_user_inputs=False,
+    ):
+        pass
+    assert [u["id"] for u in session.take_unread_user_inputs()] == ["a1"]
