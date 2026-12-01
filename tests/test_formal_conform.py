@@ -77,6 +77,7 @@ def _conform(tmp_path: Path, name: str, rows: list[dict], spec: str, cfg: str) -
 
 
 def _record_sqlite_aba_trace(tmp_path: Path) -> list[dict]:
+    from anton_state.errors import ConditionalCheckFailed
     from anton_state.schema import Attr, StateSchema
     from anton_state.sqlite_driver import SQLiteDriver
 
@@ -94,15 +95,12 @@ def _record_sqlite_aba_trace(tmp_path: Path) -> list[dict]:
         rows.append({"action": "ClientAGet", "state": {"clientHasRead": True, "clientReadVer": seen_a["_v"]}})
         drv.put({"id": "k1", "val": "B2"}, if_not_exists=False, if_version=None)
         it2 = drv.get("k1", None, consistent=True)
-        assert it2 is not None
+        assert it2 is not None and it2["_v"] > it1["_v"]
         rows.append({"action": "ClientBPutUnconditional", "state": {"clock": 1, "rowExists": True, "rowVal": "B", "rowVer": it2["_v"]}})
-        try:
+        with pytest.raises(ConditionalCheckFailed):
             drv.put({"id": "k1", "val": "A"}, if_not_exists=False, if_version=seen_a["_v"])
-            it3 = drv.get("k1", None, consistent=True)
-            assert it3 is not None
-            rows.append({"action": "ClientAPutIfVersion", "state": {"rowExists": True, "rowVal": "A", "rowVer": it3["_v"]}})
-        except Exception:
-            pass
+        it3 = drv.get("k1", None, consistent=True)
+        assert it3 is not None and it3["val"] == "B2"
     return rows
 
 
@@ -127,13 +125,6 @@ def test_conform_sqlite_driver_clean(tmp_path: Path) -> None:
     assert code == 0, out
 
 
-def test_conform_sqlite_driver_aba_matches_current_bug_model(tmp_path: Path) -> None:
-    rows = _record_sqlite_aba_trace(tmp_path)
-    code, out = _conform(tmp_path, "sqlite_aba_cur.jsonl", rows, "StateStore.tla", "StateStoreCurrent_ABA.cfg")
-    assert code == 12 and "NoABALostUpdate" in out, out
-
-
-@pytest.mark.xfail(strict=True, reason="Follow-up fix PR: sqlite_driver.py:94-100 same-ms ABA lost update")
 def test_conform_sqlite_driver_aba_against_target_spec(tmp_path: Path) -> None:
     rows = _record_sqlite_aba_trace(tmp_path)
     code, out = _conform(tmp_path, "sqlite_aba_tgt.jsonl", rows, "StateStore.tla", "StateStore.cfg")
@@ -141,6 +132,7 @@ def test_conform_sqlite_driver_aba_against_target_spec(tmp_path: Path) -> None:
 
 
 def _record_sqlite_v0_trace(tmp_path: Path) -> list[dict]:
+    from anton_state.errors import ConditionalCheckFailed
     from anton_state.schema import Attr, StateSchema
     from anton_state.sqlite_driver import SQLiteDriver
 
@@ -148,21 +140,12 @@ def _record_sqlite_v0_trace(tmp_path: Path) -> list[dict]:
     with mock.patch("anton_state.sqlite_driver.time.time", return_value=0.001):
         drv = SQLiteDriver(str(tmp_path / "v0.db"), schema)
         rows: list[dict] = [{"state": {"clock": 1, "rowExists": False, "rowVer": 0}}]
-        try:
-            res = drv.update("k1", None, set_fields={"val": "A"}, add_fields=None, if_version=0)
-            rows.append({"action": "ClientAUpdateIfVersionZero", "state": {"rowExists": True, "rowVal": "A", "rowVer": res["_v"]}})
-        except Exception:
-            pass
+        with pytest.raises(ConditionalCheckFailed):
+            drv.update("k1", None, set_fields={"val": "A"}, add_fields=None, if_version=0)
+        assert drv.get("k1", None, consistent=True) is None
     return rows
 
 
-def test_conform_sqlite_driver_update_v0_matches_current_bug_model(tmp_path: Path) -> None:
-    rows = _record_sqlite_v0_trace(tmp_path)
-    code, out = _conform(tmp_path, "sqlite_v0_cur.jsonl", rows, "StateStore.tla", "StateStoreCurrent_UpdateV0.cfg")
-    assert code == 12 and "UpdateIfVersionRequiresExisting" in out, out
-
-
-@pytest.mark.xfail(strict=True, reason="Follow-up fix PR: sqlite_driver.py:204-206,245 update(if_version=0) creates absent row")
 def test_conform_sqlite_driver_update_v0_against_target_spec(tmp_path: Path) -> None:
     rows = _record_sqlite_v0_trace(tmp_path)
     code, out = _conform(tmp_path, "sqlite_v0_tgt.jsonl", rows, "StateStore.tla", "StateStore.cfg")
@@ -229,6 +212,7 @@ def _record_addons_withdraw_returned_trace() -> list[dict]:
     addons.deliver({"kind": "addon_withdraw", "addon_id": "a1", "request_id": "r1"})
     rows.append({"action": "DeliverWithdraw", "params": ["a1"], "state": {"emittedAlreadyRead": {"a1": events[-1]["state"] == "already_read", "...": 0}}})
     addons.return_unread()
+    assert not any(e["state"] == "returned" for e in events)
     rows.append({
         "action": "TurnEndReturnUnread",
         "state": {
@@ -239,18 +223,31 @@ def _record_addons_withdraw_returned_trace() -> list[dict]:
     return rows
 
 
-def test_conform_cloud_addons_withdraw_returned_matches_current_bug_model(tmp_path: Path) -> None:
-    rows = _record_addons_withdraw_returned_trace()
-    code, out = _conform(
-        tmp_path, "addons_bug_cur.jsonl", rows, "CloudAddons.tla", "CloudAddonsCurrent_WithdrawReturned.cfg",
-    )
-    assert code == 12 and "NoContradictoryDisposition" in out, out
-
-
-@pytest.mark.xfail(strict=True, reason="Follow-up fix PR: addons.py:144-164 + session.py:6175-6196 already_read -> returned")
 def test_conform_cloud_addons_withdraw_returned_against_target_spec(tmp_path: Path) -> None:
     rows = _record_addons_withdraw_returned_trace()
     code, out = _conform(tmp_path, "addons_bug_tgt.jsonl", rows, "CloudAddons.tla", "CloudAddons.cfg")
+    assert code == 0, out
+
+
+def test_conform_cloud_addons_duplicate_withdraw_idempotent(tmp_path: Path) -> None:
+    from anton.cloud_turn.addons import CloudAddons
+
+    events: list[dict] = []
+    s = _make_addon_session()
+    addons = CloudAddons(events.append)
+    addons.attach(s, announce=True)
+    rows: list[dict] = [{"state": {"turnState": "before"}}]
+    s._user_input_turn_running = True
+    rows.append({"action": "TurnStart", "state": {"turnState": "running"}})
+    addons.deliver({"kind": "addon", "addon_id": "a1", "text": "check", "decided_by": "u1"})
+    rows.append({"action": "DeliverAdd", "params": ["a1"], "state": {"addonState": {"a1": events[-1]["state"], "...": 0}}})
+    addons.deliver({"kind": "addon_withdraw", "addon_id": "a1", "request_id": "r1"})
+    assert events[-1]["state"] == "withdrawn"
+    rows.append({"action": "DeliverWithdraw", "params": ["a1"], "state": {"addonState": {"a1": "withdrawn", "...": 0}}})
+    addons.deliver({"kind": "addon_withdraw", "addon_id": "a1", "request_id": "r2"})
+    assert events[-1]["state"] == "withdrawn"
+    rows.append({"action": "DeliverWithdraw", "params": ["a1"], "state": {"alreadyReadOnWithdrawn": {"a1": events[-1]["state"] == "already_read", "...": 0}}})
+    code, out = _conform(tmp_path, "addons_dup_withdraw.jsonl", rows, "CloudAddons.tla", "CloudAddons.cfg")
     assert code == 0, out
 
 
@@ -387,6 +384,7 @@ async def _record_write_hold_false_nothing_sent() -> list[dict]:
         rows.append({"action": "ElicitTimeoutRacingApprove", "state": {"gateUnanswered": True, "approvalInFlight": True, "dropCause": "timeout"}})
         rows.append({"action": "DropCancelUnconfirmed", "state": {"antonPC": "idle", "reportedNothingSent": out1.reason == "write_not_approved"}})
         out2 = await approve_held_write(sess, client, pending_id=pending_id, poll_interval_s=0.01, poll_limit_s=0.1)
+        assert out2.reason != "write_not_approved"
         rows.append({"action": "StartCall", "state": {"calls": 2, "dropCause": "unanswered_earlier"}})
         rows.append({"action": "DropCancelUnconfirmed", "state": {"antonPC": "idle", "reportedNothingSent": out2.reason == "write_not_approved"}})
         relay.deliver_proxy_approval()
@@ -394,13 +392,6 @@ async def _record_write_hold_false_nothing_sent() -> list[dict]:
     return rows
 
 
-async def test_conform_write_hold_false_nothing_sent_matches_current_bug_model(tmp_path: Path) -> None:
-    rows = await _record_write_hold_false_nothing_sent()
-    code, msg = _conform(tmp_path, "wh_fn_cur.jsonl", rows, "WriteHold.tla", "WriteHoldCurrent_FalseNothingSent.cfg")
-    assert code == 12 and "NoFalseNothingSent" in msg, msg
-
-
-@pytest.mark.xfail(strict=True, reason="Follow-up fix PR: write_hold.py:373-378 false 'Nothing was sent' on unanswered_earlier + _UNCONFIRMED")
 async def test_conform_write_hold_false_nothing_sent_against_target_spec(tmp_path: Path) -> None:
     rows = await _record_write_hold_false_nothing_sent()
     code, msg = _conform(tmp_path, "wh_fn_tgt.jsonl", rows, "WriteHold.tla", "WriteHold.cfg")
@@ -429,20 +420,13 @@ async def _record_write_hold_post_stop_send() -> list[dict]:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
+        assert relay.cancels == 1 and relay.state == "cancelled"
         rows.append({"action": "StopDuringPoll", "state": {"antonPC": "stopped", "relayState": relay.state, "stoppedDuringPoll": True}})
-        if relay.state == "pending":
-            relay.deliver_proxy_approval()
-            rows.append({"action": "ProxyDeliversApproval", "state": {"relayState": relay.state, "sentCount": relay.sent_count, "sentAfterStop": True}})
+        relay.deliver_proxy_approval()
+        assert relay.sent_count == 0
     return rows
 
 
-async def test_conform_write_hold_post_stop_matches_current_bug_model(tmp_path: Path) -> None:
-    rows = await _record_write_hold_post_stop_send()
-    code, msg = _conform(tmp_path, "wh_ps_cur.jsonl", rows, "WriteHold.tla", "WriteHoldCurrent_PostStopSend.cfg")
-    assert code == 12 and "NoPostStopSend" in msg, msg
-
-
-@pytest.mark.xfail(strict=True, reason="Follow-up fix PR: write_hold.py:414-440 _await_send does not cancel on CancelledError")
 async def test_conform_write_hold_post_stop_against_target_spec(tmp_path: Path) -> None:
     rows = await _record_write_hold_post_stop_send()
     code, msg = _conform(tmp_path, "wh_ps_tgt.jsonl", rows, "WriteHold.tla", "WriteHold.cfg")
@@ -534,7 +518,6 @@ def _make_slot_fakes(tmp_path: Path):
             self.records[launch.slot] = "launched"
             if self.cancel_ref[0] is not None:
                 self.cancel_ref[0].cancel()
-                await asyncio.sleep(0)
 
         async def launch_failed(self, slot: int):
             self.records[slot] = "empty"
@@ -598,6 +581,7 @@ async def _record_live_app_orphan_claim(tmp_path: Path) -> list[dict]:
         (app_dir / "backend.py").write_text("print('v2')\n", encoding="utf-8")
         fakes[0].inject_busy_once = True
         await las.launch_live_app(sess, slug="my-app", folder=app_dir, datasources=())
+        assert host.records == {1: "empty", 2: "launched"}
         return [
             {"state": {"slotState": {"s1": "empty", "s2": "empty"}, "hostRecord": {"s1": "empty", "s2": "empty"}}},
             {"action": "Phase1ReadAndCard", "params": ["w1"]},
@@ -614,13 +598,6 @@ async def _record_live_app_orphan_claim(tmp_path: Path) -> list[dict]:
         ]
 
 
-async def test_conform_live_app_orphan_claim_matches_current_bug_model(tmp_path: Path) -> None:
-    rows = await _record_live_app_orphan_claim(tmp_path)
-    code, msg = _conform(tmp_path, "las_oc_cur.jsonl", rows, "LiveAppSlots.tla", "LiveAppSlotsCurrent_OrphanClaim.cfg")
-    assert code == 12 and "NoOrphanedClaim" in msg, msg
-
-
-@pytest.mark.xfail(strict=True, reason="Follow-up fix PR: live_app_slots.py:1431-1466 orphaned claim(1) on 409 slot_busy retry")
 async def test_conform_live_app_orphan_claim_against_target_spec(tmp_path: Path) -> None:
     rows = await _record_live_app_orphan_claim(tmp_path)
     code, msg = _conform(tmp_path, "las_oc_tgt.jsonl", rows, "LiveAppSlots.tla", "LiveAppSlots.cfg")
@@ -645,6 +622,7 @@ async def _record_live_app_stop_wipe(tmp_path: Path) -> list[dict]:
         host.cancel_ref[0] = task
         with pytest.raises(asyncio.CancelledError):
             await task
+        assert fakes[0].state == "empty" and host.records[1] == "empty"
         return [
             {"state": {"slotState": {"s1": "empty", "s2": "empty"}, "hostRecord": {"s1": "empty", "s2": "empty"}}},
             {"action": "Phase1ReadAndCard", "params": ["w1"]},
@@ -654,13 +632,6 @@ async def _record_live_app_stop_wipe(tmp_path: Path) -> list[dict]:
         ]
 
 
-async def test_conform_live_app_stop_wipe_matches_current_bug_model(tmp_path: Path) -> None:
-    rows = await _record_live_app_stop_wipe(tmp_path)
-    code, msg = _conform(tmp_path, "las_sw_cur.jsonl", rows, "LiveAppSlots.tla", "LiveAppSlotsCurrent_StopWipe.cfg")
-    assert code == 12 and "HostSlotAgreement" in msg, msg
-
-
-@pytest.mark.xfail(strict=True, reason="Follow-up fix PR: live_app_slots.py:1587-1590,1468 Stop after host.launched wipes slot")
 async def test_conform_live_app_stop_wipe_against_target_spec(tmp_path: Path) -> None:
     rows = await _record_live_app_stop_wipe(tmp_path)
     code, msg = _conform(tmp_path, "las_sw_tgt.jsonl", rows, "LiveAppSlots.tla", "LiveAppSlots.cfg")
@@ -697,14 +668,11 @@ async def _record_live_app_clobber(tmp_path: Path) -> list[dict]:
         assert r_w2.slot == 1 and fakes[0].app is not None
         v2_hash = fakes[0].app.hashes.backend
         w1_release.set()
-        clobbered = False
-        try:
+        with pytest.raises(las.LiveAppLaunchError) as exc_info:
             await t1
-            assert fakes[0].app is not None
-            clobbered = fakes[0].app.hashes.backend != v2_hash and fakes[0].resets == 1
-        except las.LiveAppLaunchError:
-            clobbered = False
-        rows = [
+        assert exc_info.value.cause == "slots_changed"
+        assert fakes[0].app.hashes.backend == v2_hash and fakes[0].resets == 0
+        return [
             {"state": {"slotState": {"s1": "empty", "s2": "empty"}, "hostRecord": {"s1": "empty", "s2": "empty"}}},
             {"action": "Phase1ReadAndCard", "params": ["w1"]},
             {"action": "Phase1ReadAndCard", "params": ["w2"]},
@@ -713,18 +681,8 @@ async def _record_live_app_clobber(tmp_path: Path) -> list[dict]:
             {"action": "RecordLaunchedSuccess", "params": ["w2"], "state": {"slotBuild": {"s1": 2, "s2": 0}}},
             {"action": "Phase3AcquireAndPlan", "params": ["w1"]},
         ]
-        if clobbered:
-            rows.append({"action": "ClaimRunningSlot", "params": ["w1"], "state": {"clobberedNewer": True}})
-        return rows
 
 
-async def test_conform_live_app_clobber_matches_current_bug_model(tmp_path: Path) -> None:
-    rows = await _record_live_app_clobber(tmp_path)
-    code, msg = _conform(tmp_path, "las_cl_cur.jsonl", rows, "LiveAppSlots.tla", "LiveAppSlotsCurrent_Clobber.cfg")
-    assert code == 12 and "NoUnapprovedClobber" in msg, msg
-
-
-@pytest.mark.xfail(strict=True, reason="Follow-up fix PR: live_app_slots.py:1336,1411 cold-start card clobbers newer v2")
 async def test_conform_live_app_clobber_against_target_spec(tmp_path: Path) -> None:
     rows = await _record_live_app_clobber(tmp_path)
     code, msg = _conform(tmp_path, "las_cl_tgt.jsonl", rows, "LiveAppSlots.tla", "LiveAppSlots.cfg")

@@ -82,7 +82,7 @@ class HTTPDriver:
             except Exception:
                 data = {}
             raise _WireError(e.code, data.get("error", ""), data.get("message", str(e)))
-        except (urllib.error.URLError, TimeoutError, OSError) as e:
+        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, UnicodeDecodeError) as e:
             raise _WireError(503, "unavailable", str(e))
 
     def _call(self, op: str, payload: dict) -> dict:
