@@ -70,6 +70,9 @@ def _write_marker_atomic(path: Path, text: str) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
             f.flush()
+        um = os.umask(0)
+        os.umask(um)
+        os.chmod(tmp_name, 0o666 & ~um)
         os.replace(tmp_name, path)
     except BaseException:
         try:
@@ -109,6 +112,7 @@ def reconsolidate(project_dir: Path) -> list[str]:
     _write_marker_atomic(in_progress, "in_progress\n")
 
     hc = Hippocampus(memory_dir)
+    read_failed = False
 
     # --- Migrate .anton/context/*.md (SelfAwarenessContext files) ---
     if context_dir.is_dir():
@@ -120,7 +124,12 @@ def reconsolidate(project_dir: Path) -> list[str]:
 
             try:
                 content = path.read_text(encoding="utf-8").strip()
-            except (OSError, UnicodeDecodeError):
+            except OSError:
+                # Possibly transient: leave the migration incomplete so the
+                # next startup retries this file instead of dropping it.
+                read_failed = True
+                continue
+            except UnicodeDecodeError:
                 continue
 
             if not content:
@@ -158,6 +167,8 @@ def reconsolidate(project_dir: Path) -> list[str]:
                 index = json.loads(index_path.read_text(encoding="utf-8"))
             except (json.JSONDecodeError, OSError):
                 pass
+        if not isinstance(index, dict):
+            index = {}
 
         for path in sorted(learnings_dir.iterdir()):
             if path.name.startswith(".") or path.is_dir():
@@ -169,14 +180,21 @@ def reconsolidate(project_dir: Path) -> list[str]:
 
             try:
                 content = path.read_text(encoding="utf-8").strip()
-            except (OSError, UnicodeDecodeError):
+            except OSError:
+                # Possibly transient: leave the migration incomplete so the
+                # next startup retries this file instead of dropping it.
+                read_failed = True
+                continue
+            except UnicodeDecodeError:
                 continue
 
             if not content:
                 continue
 
             slug = path.stem
-            topic = index.get(slug, {}).get("topic", slug.replace("_", " "))
+            meta = index.get(slug)
+            topic = meta.get("topic") if isinstance(meta, dict) else None
+            topic = topic or slug.replace("_", " ")
 
             for line in content.splitlines():
                 line = line.strip()
@@ -192,6 +210,10 @@ def reconsolidate(project_dir: Path) -> list[str]:
                     hc.encode_lesson(line, topic=slug, source="consolidation")
 
             actions.append(f"Migrated learnings/{path.name} → memory/lessons.md + topics/{slug}.md")
+
+    if read_failed:
+        # Keep the in-progress marker so needs_reconsolidation() stays True.
+        return actions
 
     _write_marker_atomic(complete, "complete\n")
     try:

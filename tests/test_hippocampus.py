@@ -774,3 +774,16 @@ def test_merge_missing_identity_preserves_existing_global_key(tmp_path):
     assert "Name: Alice (Global)" in texts
     assert "Name: Alice (Stale Project)" not in texts
     assert "Team: Data" in texts
+
+
+def test_atomic_rewrite_keeps_the_umask_file_mode(tmp_path):
+    import os
+    import stat
+
+    um = os.umask(0o022)
+    try:
+        hc = Hippocampus(tmp_path / "memory")
+        hc.rewrite_identity(["Name: Alice"])
+    finally:
+        os.umask(um)
+    assert stat.S_IMODE((tmp_path / "memory" / "profile.md").stat().st_mode) == 0o644

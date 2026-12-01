@@ -141,3 +141,38 @@ def test_reconsolidator_resumes_after_mid_migration_crash(tmp_path, monkeypatch)
     lessons_text = (tmp_path / "memory" / "lessons.md").read_text(encoding="utf-8")
     assert "Prefer Postgres over CSV exports" in lessons_text
     assert "Keep charts monochrome" in lessons_text
+
+
+def test_reconsolidator_stays_incomplete_when_a_legacy_file_cannot_be_read(tmp_path, monkeypatch):
+    ctx = tmp_path / "context"
+    ctx.mkdir()
+    flaky = ctx / "prefs.md"
+    flaky.write_text("- Prefer Postgres over CSV exports\n", encoding="utf-8")
+    orig_read_text = Path.read_text
+
+    def failing_read_text(self, *a, **kw):
+        if self == flaky:
+            raise OSError("transient read failure")
+        return orig_read_text(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "read_text", failing_read_text)
+    reconsolidate(tmp_path)
+    assert needs_reconsolidation(tmp_path) is True
+
+    monkeypatch.setattr(Path, "read_text", orig_read_text)
+    reconsolidate(tmp_path)
+    assert needs_reconsolidation(tmp_path) is False
+    lessons_text = (tmp_path / "memory" / "lessons.md").read_text(encoding="utf-8")
+    assert "Prefer Postgres over CSV exports" in lessons_text
+
+
+def test_reconsolidator_tolerates_a_malformed_learnings_index(tmp_path):
+    learnings = tmp_path / "learnings"
+    learnings.mkdir()
+    (learnings / "index.json").write_text(json.dumps({"prefs": "not a dict"}), encoding="utf-8")
+    (learnings / "prefs.md").write_text("- Prefer Postgres over CSV exports\n", encoding="utf-8")
+
+    reconsolidate(tmp_path)
+
+    assert needs_reconsolidation(tmp_path) is False
+    assert "Prefer Postgres" in (tmp_path / "memory" / "lessons.md").read_text(encoding="utf-8")

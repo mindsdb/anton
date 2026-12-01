@@ -799,6 +799,15 @@ class Hippocampus:
                 with os.fdopen(fd, "w", encoding="utf-8") as f:
                     f.write(text)
                     f.flush()
+                # mkstemp creates 0600; keep the file's existing mode, or the
+                # umask default for a new file, as a plain open() would.
+                try:
+                    mode = os.stat(path).st_mode & 0o777
+                except OSError:
+                    um = os.umask(0)
+                    os.umask(um)
+                    mode = 0o666 & ~um
+                os.chmod(tmp_name, mode)
                 os.replace(tmp_name, path)
             except BaseException:
                 try:
