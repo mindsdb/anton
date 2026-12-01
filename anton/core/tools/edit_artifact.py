@@ -219,11 +219,12 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
 
     folder = store.folder_for(slug)
     sandbox = cell_sandbox_of(getattr(session, "_scratchpads", None))
+    read_policy = read_policy_of(getattr(session, "_scratchpads", None))
     kind = artifact.type
     primary = artifact.primary if artifact.primary and (Path(folder) / artifact.primary).is_file() else None
     try:
-        ws = ArtifactWorkspace(folder, kind=kind, primary=primary, sandbox=sandbox)
-    except ValueError as exc:
+        ws = ArtifactWorkspace(folder, kind=kind, primary=primary, sandbox=read_policy)
+    except (OSError, ValueError) as exc:
         yield ToolOutcome(f"Error: `{slug}` cannot be edited this way: {exc}", ok=False, reason="invalid_type")
         return
 
@@ -244,7 +245,7 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
     screenshots = not render_screenshots_refused(session)
     checker = select_checker(
         kind, slug=slug, cell_sandbox=sandbox, previous_html=previous_html, screenshot=screenshots,
-        read_policy=read_policy_of(getattr(session, "_scratchpads", None)),
+        read_policy=read_policy,
         preview_checker=getattr(session, "_preview_checker", None), live_app_address=live_address,
     )
     settings = getattr(session, "_settings", None)
