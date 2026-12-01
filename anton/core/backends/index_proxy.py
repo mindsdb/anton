@@ -329,11 +329,14 @@ _KEYRING_ENV = {
     "LANG", "LC_ALL", "DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
     "XDG_CACHE_HOME", "XDG_CURRENT_DESKTOP", "PYTHON_KEYRING_BACKEND", "GOOGLE_APPLICATION_CREDENTIALS",
     "NO_PROXY", "no_proxy",
+    # Where the cloud keyring plugins look for their profile and store: locators, never the secrets themselves.
+    "AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE", "AWS_REGION",
+    "AWS_DEFAULT_REGION", "AZURE_CONFIG_DIR", "CLOUDSDK_CONFIG", "CLOUDSDK_ACTIVE_CONFIG_NAME", "CLOUDSDK_CORE_PROJECT",
+    "VSS_NUGET_URI_PREFIXES",
 }
 # A proxy joins only when it carries no login of its own.
 _KEYRING_PROXY_ENV = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
-# Settings the common cloud keyring plugins read (CodeArtifact, Azure Artifacts, gcloud).
-_KEYRING_ENV_PREFIXES = ("KEYRING_", "CLOUDSDK_", "AWS_", "AZURE_", "ARTIFACTS_KEYRING_", "VSS_")
+_KEYRING_ENV_PREFIXES = ("KEYRING_", "ARTIFACTS_KEYRING_")
 
 
 def _keyring_cli_password(service: str, username: str) -> str:

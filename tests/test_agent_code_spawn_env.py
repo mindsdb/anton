@@ -1128,3 +1128,28 @@ def test_the_keyring_command_gets_the_settings_cloud_keyring_plugins_read(tmp_pa
     monkeypatch.setenv("ANTON_TEST_SECRET", "hunter2")
     monkeypatch.setitem(sys.modules, "keyring", None)
     assert _stored_password("https://t@pkg.example/simple/", "t") == "corp|true|pkgs.dev.azure.com|/cfg|none"
+
+
+def test_the_keyring_command_never_gets_cloud_secrets(tmp_path, monkeypatch):
+    import stat
+    import sys
+
+    from anton.core.backends.index_proxy import _stored_password
+
+    if sys.platform == "win32":
+        pytest.skip("shell script stand-in")
+    script = tmp_path / "keyring"
+    script.write_text(
+        '#!/bin/sh\necho "${AWS_SECRET_ACCESS_KEY:-none}|${AWS_SESSION_TOKEN:-none}|${AZURE_CLIENT_SECRET:-none}'
+        '|${CLOUDSDK_AUTH_ACCESS_TOKEN_FILE:-none}|${VSS_NUGET_EXTERNAL_FEED_ENDPOINTS:-none}"\n'
+    )
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "s1")
+    monkeypatch.setenv("AWS_SESSION_TOKEN", "s2")
+    monkeypatch.setenv("AZURE_CLIENT_SECRET", "s3")
+    monkeypatch.setenv("CLOUDSDK_AUTH_ACCESS_TOKEN_FILE", "/tok")
+    monkeypatch.setenv("VSS_NUGET_EXTERNAL_FEED_ENDPOINTS", "{}")
+    monkeypatch.setitem(sys.modules, "keyring", None)
+    assert _stored_password("https://t@pkg.example/simple/", "t") == "none|none|none|none|none"
