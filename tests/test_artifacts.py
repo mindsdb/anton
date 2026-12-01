@@ -10,6 +10,7 @@ the constructor, so coverage is fast and deterministic.
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 from uuid import UUID
 
@@ -63,6 +64,46 @@ def test_create_writes_metadata_and_readme(store: ArtifactStore):
     assert folder.is_dir()
     assert (folder / "metadata.json").is_file()
     assert (folder / "README.md").is_file()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlinks")
+def test_a_save_writes_through_no_link_at_a_temp_name(store: ArtifactStore, tmp_path: Path):
+    """A save went to ``metadata.tmp`` through whatever held that name, then moved that name over metadata.json."""
+    artifact = store.create(name="Planted", description="x", type="html-app")
+    folder = store.folder_for(artifact.slug)
+    elsewhere = tmp_path / "elsewhere.json"
+    elsewhere.write_text("{}\n")
+    (folder / "metadata.tmp").symlink_to(elsewhere)
+
+    store.update(artifact.slug, port=8123)
+
+    metadata = folder / "metadata.json"
+    assert elsewhere.read_text() == "{}\n"
+    assert not metadata.is_symlink()
+    assert json.loads(metadata.read_text())["port"] == 8123
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX modes")
+def test_a_save_keeps_the_mode_a_new_file_gets_under_the_umask(store: ArtifactStore):
+    """metadata.json became 0600 at each save, while README.md beside it keeps the umask's mode.
+
+    A host that leaves its workspace unprivate, under umask 002 in a folder
+    its operator shares with a group, kept the metadata readable to that
+    group until then.
+    """
+    import os
+    import stat
+
+    old = os.umask(0o002)
+    try:
+        artifact = store.create(name="Shared", description="x", type="html-app")
+        store.update(artifact.slug, port=8123)
+    finally:
+        os.umask(old)
+
+    folder = store.folder_for(artifact.slug)
+    assert stat.S_IMODE((folder / "metadata.json").stat().st_mode) == 0o664
+    assert stat.S_IMODE((folder / "README.md").stat().st_mode) == 0o664
 
 
 def test_create_validates_type(store: ArtifactStore):

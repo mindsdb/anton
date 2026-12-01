@@ -1773,6 +1773,28 @@ class TestSessionPersistence:
         await pad.cleanup()
         assert not snapshot.exists()
 
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX symlinks")
+    async def test_a_snapshot_writes_through_no_link_at_a_temp_name(self, tmp_path, monkeypatch):
+        """The pad wrote its snapshot to ``<snapshot>.<pid>.tmp`` through whatever held that name, then moved
+        that name over the snapshot, which the next pad loads as code."""
+        monkeypatch.setenv("ANTON_SCRATCHPAD_PERSIST_SESSION", "true")
+        pad = make_scratchpad(name="planted", _venvs_base=tmp_path / "venvs", session_id="conv")
+        await pad.start()
+        try:
+            snapshot = pad._session_snapshot_path()
+            assert snapshot is not None and pad._proc is not None
+            elsewhere = tmp_path / "elsewhere.pkl"
+            elsewhere.write_bytes(b"not the pad's namespace")
+            snapshot.with_name(f"{snapshot.name}.{pad._proc.pid}.tmp").symlink_to(elsewhere)
+
+            cell = await pad.execute("x = 1")
+
+            assert cell.error is None
+            assert elsewhere.read_bytes() == b"not the pad's namespace"
+            assert not snapshot.is_symlink() and snapshot.is_file()
+        finally:
+            await pad.cleanup()
+
     async def test_agent_variable_shadowing_a_helper_name_survives(self, tmp_path, monkeypatch):
         """Adversarial: `sample` is both an injected helper and a plausible variable.
 

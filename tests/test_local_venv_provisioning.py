@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import os
 import asyncio
+import stat
 import subprocess
 import sys
 import threading
 import time
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -133,6 +135,78 @@ def test_create_venv_does_not_seed_pip(tmp_path, monkeypatch):
     assert args[:2] == ["/fake/uv", "venv"]
     assert "--system-site-packages" in args
     assert "--seed" not in args
+
+
+_RECORDING_UV = r'''
+import json, os, sys
+mask = os.umask(0)
+os.umask(mask)
+with open(os.environ["ANTON_TEST_UV_CALLS"], "a") as handle:
+    handle.write(json.dumps({"args": sys.argv[1:], "umask": mask}) + "\n")
+'''
+
+
+@pytest.fixture
+def recording_uv(tmp_path, monkeypatch):
+    """A ``uv`` that records its arguments and the umask it started with, in a home whose uv data folder exists, as the pad finds it."""
+    import json
+
+    home = tmp_path / "home"
+    (home / ".local" / "share" / "uv").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    uv = tmp_path / "bin" / "uv"
+    uv.parent.mkdir()
+    uv.write_text(f"#!{sys.executable}\n" + _RECORDING_UV)
+    uv.chmod(0o755)
+    calls = tmp_path / "uv-calls.jsonl"
+    monkeypatch.setenv("ANTON_TEST_UV_CALLS", str(calls))
+    monkeypatch.setattr(LocalScratchpadRuntime, "_find_uv", staticmethod(lambda: str(uv)))
+    return SimpleNamespace(
+        path=str(uv),
+        cache=["--cache-dir", str(home / ".local" / "share" / "uv" / ".anton-cache")],
+        calls=lambda: [json.loads(line) for line in calls.read_text().splitlines()],
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX umask")
+def test_the_unsandboxed_uv_venv_reads_anton_s_own_cache_under_umask_077(tmp_path, recording_uv):
+    """uv's shared cache, which also holds what uv read of each interpreter, keeps the modes the user's umask gave it."""
+    pad = make_pad(tmp_path / "venvs")
+    old = os.umask(0o002)
+    try:
+        pad._create_venv()
+    finally:
+        os.umask(old)
+
+    assert recording_uv.calls() == [
+        {
+            "args": ["venv", pad._venv_dir, "--python", sys.executable, "--system-site-packages", "--quiet", *recording_uv.cache],
+            "umask": 0o077,
+        }
+    ]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX umask")
+async def test_the_unsandboxed_uv_install_reads_anton_s_own_cache_under_umask_077(tmp_path, monkeypatch, recording_uv):
+    """On Linux uv links each file it installs to its copy in its cache without hashing it, and the pad then runs it as the user."""
+    pad = make_pad(tmp_path / "venvs")
+    pad._venv_python = str(tmp_path / "venv" / "bin" / "python")
+    monkeypatch.setattr(pad, "_ensure_venv", lambda: None)
+    old = os.umask(0o002)
+    try:
+        await pad.install_packages(["anton-test-not-installed"])
+    finally:
+        os.umask(old)
+
+    assert recording_uv.calls() == [
+        {
+            "args": ["pip", "install", "--python", pad._venv_python, *recording_uv.cache, "anton-test-not-installed"],
+            "umask": 0o077,
+        }
+    ]
+    # anton's own cache, the user's alone.
+    assert stat.S_IMODE(os.lstat(recording_uv.cache[1]).st_mode) == 0o700
 
 
 def _write_fake_python(tmp_path, *, exit_code, stderr_text):

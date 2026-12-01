@@ -49,6 +49,7 @@ from anton.core.artifacts.internal_files import (
     README_FILENAME,
     is_bytecode_name,
 )
+from anton.utils.private_dir import write_text_with_umask_mode
 
 
 logger = logging.getLogger(__name__)
@@ -577,16 +578,20 @@ class ArtifactStore:
     # ── Internals ───────────────────────────────────────────────
 
     def _save(self, artifact: Artifact) -> None:
-        """Atomic write of metadata.json + re-render of README.md."""
+        """Atomic write of metadata.json + re-render of README.md.
+
+        metadata.json is written to a temp file whose name is new for each
+        save (`write_text_with_umask_mode`), so a link at a fixed temp name is
+        never written through or moved over it. It keeps the mode any new
+        file gets under the umask, as README.md beside it does.
+        """
         folder = self.folder_for(artifact.slug)
         folder.mkdir(parents=True, exist_ok=True)
         metadata_path = self.metadata_path(artifact.slug)
         # Pydantic v2: model_dump_json renders the JSON; round-trip
         # through json.loads → dump for indented output (writeable).
         payload = json.loads(artifact.model_dump_json())
-        tmp = metadata_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(metadata_path)
+        write_text_with_umask_mode(metadata_path, json.dumps(payload, indent=2, ensure_ascii=False))
         readme = self._render_readme_text(artifact)
         self.readme_path(artifact.slug).write_text(readme, encoding="utf-8")
 

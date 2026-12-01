@@ -581,3 +581,111 @@ def decline_fast_path(monkeypatch):
     from anton.core.tools.generate_artifact import fast_static
 
     monkeypatch.setattr(fast_static, "prepare", AsyncMock(return_value=False))
+
+
+@pytest.fixture(autouse=True)
+def _no_private_home_request(monkeypatch):
+    """Start every test as a host that asked nothing about ``~/.anton``.
+
+    The CLI's start and `build_chat_session` record the host's choice in
+    process state (`set_private_home`), which a writer into ``~/.anton`` then
+    follows in whichever test runs next.
+    """
+    from anton.utils import private_dir
+
+    monkeypatch.setattr(private_dir, "_private_home_requested", False)
+
+
+@pytest.fixture(autouse=True)
+def _no_refused_anton_dirs() -> Iterator[None]:
+    """Undo a `.anton` refusal a test made, and the `.env` chain it rebuilt.
+
+    The CLI's start records a refused `.anton` in process state
+    (`refuse_anton_dir_env`), which keeps that folder's `.env` out of every
+    later settings read, and ``~/.anton`` out of every later use, in
+    whichever test runs next.
+    """
+    from anton.config import settings
+    from anton.utils import private_dir
+
+    files = list(settings._ENV_FILES)
+    yield
+    if private_dir._REFUSED_ANTON_DIRS:
+        private_dir._REFUSED_ANTON_DIRS.clear()
+        settings._ENV_FILES[:] = files
+
+
+@pytest.fixture
+def give_to_another_account() -> Iterator[Callable[..., int]]:
+    """Hand a path to another account with ``sudo -n chown``, and take it back afterwards.
+
+    A guard that reads an owner needs a real one: a stubbed ``os.getuid``
+    leaves every file the process makes reporting the real uid, which a
+    filesystem that records no owner also does. Returns the function that
+    gives a path away, which returns the account's uid. Skips without
+    passwordless sudo, except where ``CI`` is set, where it fails, so the case
+    can't pass by not running.
+    """
+    import pwd
+    import shutil
+    import subprocess
+
+    if sys.platform == "win32":
+        pytest.skip("POSIX owners")
+    if os.geteuid() == 0:
+        pytest.skip("root owns past every owner check")
+    sudo = shutil.which("sudo")
+    if not sudo or subprocess.run([sudo, "-n", "true"], capture_output=True).returncode != 0:
+        if os.environ.get("CI"):
+            pytest.fail("this case needs passwordless sudo to give a file to another account")
+        pytest.skip("needs passwordless sudo to give a file to another account")
+    other = pwd.getpwnam("nobody").pw_uid
+    given: list[str] = []
+
+    def give(path) -> int:
+        # -h changes a link itself, never the file it leads to.
+        subprocess.run([sudo, "-n", "chown", "-h", str(other), str(path)], check=True)
+        given.append(str(path))
+        return other
+
+    yield give
+    for path in reversed(given):
+        subprocess.run([sudo, "-n", "chown", "-h", str(os.getuid()), path], capture_output=True)
+
+
+@pytest.fixture
+def seen_with(monkeypatch) -> Callable[..., None]:
+    """Make an entry's lstat and stat report other values, however the entry is reached.
+
+    ``seen_with(path, st_uid=1234)`` changes what every ``os.lstat`` and
+    ``os.stat`` of the entry at ``path`` returns: by its path, or by its name
+    in a folder descriptor, as the one-time walk reads entries on macOS and
+    Linux. The entry is told by its device and inode, read now. A value that
+    is a callable gets the real value and returns the new one. Only
+    ``st_uid`` and ``st_dev`` can change, the fields an owner or a mount
+    shows in.
+    """
+    import stat
+
+    fields_by_entry: dict[tuple[int, int], dict[str, object]] = {}
+    real_lstat, real_stat = os.lstat, os.stat
+    indexes = {"st_uid": stat.ST_UID, "st_dev": stat.ST_DEV}
+
+    def changed(st: os.stat_result) -> os.stat_result:
+        fields = fields_by_entry.get((st.st_dev, st.st_ino))
+        if not fields:
+            return st
+        values = list(st[:10])
+        for name, value in fields.items():
+            index = indexes[name]
+            values[index] = value(values[index]) if callable(value) else value
+        return os.stat_result(values)
+
+    monkeypatch.setattr(os, "lstat", lambda *args, **kwargs: changed(real_lstat(*args, **kwargs)))
+    monkeypatch.setattr(os, "stat", lambda *args, **kwargs: changed(real_stat(*args, **kwargs)))
+
+    def seen(path, **fields: object) -> None:
+        st = real_lstat(path)
+        fields_by_entry[(st.st_dev, st.st_ino)] = fields
+
+    return seen

@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import os
+import shutil
+import tempfile
 import urllib.error
 from urllib.parse import quote
 import sys
@@ -1326,18 +1329,21 @@ async def _agent_zero(console: Console, session: "ChatSession", settings) -> str
     return "_AGENT_ZERO_DONE"
 
 
-def _persist_first_run_done(settings) -> None:
-    """Write ANTON_FIRST_RUN_DONE=true to ~/.anton/.env."""
-    from pathlib import Path
+def _persist_first_run_done(console: Console, settings) -> None:
+    """Write ANTON_FIRST_RUN_DONE=true to ~/.anton/.env.
 
-    env_path = Path.home() / ".anton" / ".env"
-    env_path.parent.mkdir(parents=True, exist_ok=True)
-    existing = env_path.read_text(encoding="utf-8") if env_path.is_file() else ""
-    if "ANTON_FIRST_RUN_DONE" not in existing:
-        with env_path.open("a", encoding="utf-8") as f:
-            if existing and not existing.endswith("\n"):
-                f.write("\n")
-            f.write("ANTON_FIRST_RUN_DONE=true\n")
+    A ~/.anton the start refused, or a chmod of the folder or the file that
+    failed with an error such as EIO, writes nothing. One line says why, as
+    the terms step's does, since the first run then comes back at the next
+    start; the flag holds for this run.
+    """
+    from anton.utils.private_dir import anton_home
+    from anton.workspace import append_env_flag
+
+    try:
+        append_env_flag(env_path=anton_home() / ".env", key="ANTON_FIRST_RUN_DONE")
+    except OSError as exc:
+        console.print(f"[anton.muted]  anton could not save that the first run is done, so it runs again next time: {escape(str(exc))}[/]")
     settings.first_run_done = True
 
 
@@ -1434,7 +1440,7 @@ def _desktop_greeting(console: Console, settings) -> None:
 
     console.print()
 
-    _persist_first_run_done(settings)
+    _persist_first_run_done(console, settings)
 
 
 
@@ -1494,6 +1500,40 @@ def run_chat(
     asyncio.run(_main())
 
 
+def _chat_home(console: Console) -> Path | None:
+    """``~/.anton`` for this chat, or None when anton won't use it.
+
+    It is created here, private (`anton_home`), so the global memory and the
+    skills the chat saves never create it at the umask's mode.
+
+    None when ``~/.anton`` is refused (PrivateFolderRefused): a link into
+    another account's folder, or a folder or an entry another account owns.
+    The chat then reads and writes nothing there, and one line says that its
+    global memory, saved connections and skills are off. The start
+    (`anton.cli._secure_anton_home`) has already said why when it refused the
+    folder, so the reason is added only when it didn't.
+
+    Any other OSError says nothing about whose folder it is, as for a uid
+    whose home can't be written, such as `docker run --user 1000` with
+    HOME=/: the chat still starts, the path stays uncreated, and only its
+    writes fail. The start has spoken about a ``~/.anton`` that exists, so a
+    line is printed only for one that doesn't.
+    """
+    from anton.utils.private_dir import PrivateFolderRefused, anton_dir_refused, anton_home
+
+    home = Path.home() / ".anton"
+    try:
+        return anton_home()
+    except PrivateFolderRefused as exc:
+        reason = "" if anton_dir_refused(home) else f" {escape(str(exc))}"
+        console.print(f"[anton.muted]  Global memory, saved connections and skills are off for this chat.{reason}[/]")
+        return None
+    except OSError as exc:
+        if not os.path.lexists(home):
+            console.print(f"[anton.muted]  Could not make ~/.anton private: {escape(str(exc))}[/]")
+        return home
+
+
 async def _chat_loop(
     console: Console, settings: AntonSettings, *, resume: bool = False, first_run: bool = False, desktop_first_run: bool = False
 ) -> None:
@@ -1513,9 +1553,20 @@ async def _chat_loop(
     workspace = Workspace(settings.workspace_path)
     workspace.apply_env_to_process()
 
+    # ~/.anton holds the global memory, the saved connections and the skills,
+    # so it is settled before any of them is read.
+    home = _chat_home(console)
+    if home is None:
+        # A throwaway folder of this run's stands in for it.
+        home = Path(tempfile.mkdtemp(prefix="anton-home-"))
+        atexit.register(shutil.rmtree, home, ignore_errors=True)
+        dv = LocalDataVault(home / "data_vault")
+        settings.skills_root = home / "skills"
+    else:
+        dv = LocalDataVault()
+
     # Inject all Local Vault connections as namespaced DS_* env vars so every
     # scratchpad subprocess inherits them. Must happen before any ChatSession is created.
-    dv = LocalDataVault()
     dreg = DatasourceRegistry()
     for conn in dv.list_connections():
         dv.inject_env(conn["engine"], conn["name"])  # flat=False by default
@@ -1524,7 +1575,7 @@ async def _chat_loop(
             register_secret_vars(edef, engine=conn["engine"], name=conn["name"])
     del dreg
 
-    global_memory_dir = Path.home() / ".anton" / "memory"
+    global_memory_dir = home / "memory"
     project_memory_dir = settings.workspace_path / ".anton" / "memory"
 
     from anton.core.memory.episodes import EpisodicMemory
@@ -1639,7 +1690,7 @@ async def _chat_loop(
                 _agent_zero_query = _agent_zero_result
         except Exception:
             pass
-        _persist_first_run_done(settings)
+        _persist_first_run_done(console, settings)
 
     if not first_run and not desktop_first_run:
         console.print(f"[anton.cyan_dim] {'━' * 40}[/]")
@@ -1926,16 +1977,18 @@ async def _chat_loop(
                     sub_parts = parts[1].strip().split(maxsplit=1) if len(parts) > 1 else []
                     sub = sub_parts[0] if sub_parts else ""
                     rest = sub_parts[1] if len(sub_parts) > 1 else ""
+                    # Each uses the session's store: its root is ~/.anton/skills,
+                    # or this run's stand-in when the start refused ~/.anton.
                     if sub == "save":
                         await handle_skill_save(
                             console, session, name_hint=rest
                         )
                     elif sub == "show":
-                        handle_skill_show(console, rest)
+                        handle_skill_show(console, rest, store=session._skill_store)
                     elif sub == "remove":
-                        handle_skill_remove(console, rest)
+                        handle_skill_remove(console, rest, store=session._skill_store)
                     elif sub == "list" or sub == "":
-                        handle_skills_list(console)
+                        handle_skills_list(console, store=session._skill_store)
                     else:
                         console.print()
 
@@ -1946,7 +1999,7 @@ async def _chat_loop(
                         console.print()
                     continue
                 elif cmd == "/skills":
-                    handle_skills_list(console)
+                    handle_skills_list(console, store=session._skill_store)
                     continue
                 elif cmd == "/share":
                     sub_parts = parts[1].strip().split(maxsplit=1) if len(parts) > 1 else []

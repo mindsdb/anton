@@ -406,10 +406,10 @@ def _encode_values(payload: dict) -> tuple[dict, list]:
     return blobs, dropped
 
 
-def _write_snapshot(blobs: dict, tmp_path: str) -> None:
-    """Serialise the snapshot envelope to `tmp_path`, aborting past the size cap."""
+def _write_snapshot(blobs: dict, fd: int) -> None:
+    """Serialise the snapshot envelope to the temp file open at `fd`, aborting past the size cap."""
     envelope = (_SNAPSHOT_MAGIC, _SNAPSHOT_VERSION, blobs, _DS_ENV_NAMES)
-    with open(tmp_path, "wb") as f:
+    with os.fdopen(fd, "wb") as f:
         # _CappedWriter still guards the envelope overhead on top of the value bytes
         # already counted in `_encode_values`.
         dill.dump(envelope, _CappedWriter(f, SESSION_MAX_BYTES))
@@ -419,11 +419,16 @@ def _dump_namespace(ns: dict) -> str | None:
     if not PERSIST_SESSION or not SESSION_PATH:
         return None
     payload = _snapshot_payload(ns)
-    # Include the pid: a pad can briefly overlap with its own replacement, and two
-    # writers sharing one .tmp would corrupt each other's snapshot.
-    tmp_path = f"{SESSION_PATH}.{os.getpid()}.tmp"
+    # The temp's name is new for each write (`<snapshot>.<random>.tmp`, made
+    # 0600 with O_EXCL and O_NOFOLLOW): a pad can briefly overlap with its own
+    # replacement, and two writers sharing one temp would corrupt each other's
+    # snapshot. Nothing at a fixed name, such as a link, is written through or
+    # moved over the snapshot, which the next pad loads as code.
+    tmp_path: str | None = None
 
     def _discard_tmp() -> None:
+        if tmp_path is None:
+            return
         try:
             os.unlink(tmp_path)
         except OSError:
@@ -435,7 +440,11 @@ def _dump_namespace(ns: dict) -> str | None:
         # by the inactivity watchdog mid-cell), so writing straight to SESSION_PATH
         # would eventually leave a torn pickle that the next process fails to load.
         # os.replace is atomic within a filesystem.
-        _write_snapshot(blobs, tmp_path)
+        candidate = f"{SESSION_PATH}.{os.urandom(8).hex()}.tmp"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        fd = os.open(candidate, flags, 0o600)
+        tmp_path = candidate
+        _write_snapshot(blobs, fd)
         os.replace(tmp_path, SESSION_PATH)
     except _TooBig:
         _discard_tmp()
