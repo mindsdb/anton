@@ -18,6 +18,7 @@ import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -310,6 +311,8 @@ def private_index(tmp_path):
                 return
             self.send_response(200)
             self.send_header("Content-Type", kind)
+            if kind == "application/gzip":
+                self.send_header("Cache-Control", "private, max-age=3600")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -344,7 +347,7 @@ def _capture_host_index_config(path, monkeypatch):
     monkeypatch.setattr(sandbox, "_TRUSTED_INDEX_URLS", trusted)
 
 
-@pytest.mark.parametrize("form", ["url", "named", "named-in-uv-toml", "same-origin-redirect"])
+@pytest.mark.parametrize("form", ["url", "username-netrc", "named", "named-password", "named-in-uv-toml", "same-origin-redirect"])
 async def test_an_install_resolves_against_a_credentialed_private_index(
     tmp_path, planted, monkeypatch, private_index, form
 ):
@@ -354,6 +357,16 @@ async def test_an_install_resolves_against_a_credentialed_private_index(
     bare = private_index.url.replace("reader:s3cret-index-pass@", "")
     if form == "url":
         monkeypatch.setenv("UV_INDEX_URL", private_index.url)
+    elif form == "username-netrc":
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
+        netrc = tmp_path / ".netrc"
+        netrc.write_text("machine 127.0.0.1 login reader password s3cret-index-pass\n")
+        netrc.chmod(0o600)
+        monkeypatch.setenv("UV_INDEX_URL", private_index.url.replace(":s3cret-index-pass@", "@"))
+    elif form == "named-password":
+        monkeypatch.setenv("UV_INDEX", "private=" + private_index.url.replace(":s3cret-index-pass@", "@"))
+        monkeypatch.setenv("UV_INDEX_PRIVATE_PASSWORD", "s3cret-index-pass")
     elif form == "same-origin-redirect":
         private_index.state.redirect = True
         monkeypatch.setenv("UV_INDEX_URL", private_index.url)
@@ -429,6 +442,19 @@ def test_uv_index_settings_reach_agent_code_without_credentials():
 
 
 
+def open_relay_url(url, *, timeout=10):
+    """urllib client that honors Basic credentials embedded in an index URL, like pip/uv."""
+    from urllib.parse import urlsplit
+    from urllib.request import HTTPBasicAuthHandler, HTTPPasswordMgrWithDefaultRealm, build_opener
+
+    parts = urlsplit(url)
+    address = parts._replace(netloc=parts.netloc.rsplit("@", 1)[-1])
+    passwords = HTTPPasswordMgrWithDefaultRealm()
+    if parts.username is not None:
+        passwords.add_password(None, address._replace(path="/", query="", fragment="").geturl(), parts.username, parts.password)
+    return build_opener(HTTPBasicAuthHandler(passwords)).open(address.geturl(), timeout=timeout)
+
+
 def test_the_index_proxy_answers_only_its_own_secret(private_index):
     """What pip and uv are handed: a local URL that reaches the index, with the
     password held here, and nothing for a request that lacks the secret."""
@@ -439,16 +465,16 @@ def test_the_index_proxy_answers_only_its_own_secret(private_index):
 
     with IndexProxy() as proxy:
         routed = proxy.route(private_index.url)
-        assert "s3cret-index-pass" not in routed and routed.startswith("http://127.0.0.1:")
-        page = urllib.request.urlopen(routed + "/planted-probe-pkg/", timeout=10).read().decode()
+        assert "s3cret-index-pass" not in routed and urllib.parse.urlsplit(routed).hostname == "127.0.0.1"
+        page = open_relay_url(routed + "/planted-probe-pkg/", timeout=10).read().decode()
         assert "planted_probe_pkg-0.1.tar.gz" in page
         link = page.split('href="', 1)[1].split('"', 1)[0]
         origin = routed.split("/", 3)
-        sdist = urllib.request.urlopen(f"{origin[0]}//{origin[2]}{link}", timeout=10).read()
+        sdist = open_relay_url(f"{origin[0]}//{origin[2]}{link}", timeout=10).read()
         assert sdist[:2] == b"\x1f\x8b"
-        wrong = routed.replace(routed.split("/")[3], "not-the-secret")
+        wrong = routed.replace(urllib.parse.urlsplit(routed).password, "not-the-secret")
         with pytest.raises(urllib.error.HTTPError):
-            urllib.request.urlopen(wrong + "/planted-probe-pkg/", timeout=10)
+            open_relay_url(wrong + "/planted-probe-pkg/", timeout=10)
 
 
 def test_pip_authenticates_through_the_index_proxy(tmp_path, private_index):
@@ -507,8 +533,6 @@ def _reply(handler, status=200, body=b"ok", headers=()):
 
 
 def test_a_redirect_off_the_index_carries_no_credentials():
-    import urllib.request
-
     from anton.core.backends.index_proxy import IndexProxy
 
     other, other_requests = _recording_server(lambda h: _reply(h, body=b"file"))
@@ -518,7 +542,7 @@ def test_a_redirect_off_the_index_carries_no_credentials():
     try:
         with IndexProxy() as proxy:
             routed = proxy.route(f"http://reader:pw@127.0.0.1:{index.server_address[1]}/simple")
-            assert urllib.request.urlopen(routed + "/x/", timeout=10).read() == b"file"
+            assert open_relay_url(routed + "/x/", timeout=10).read() == b"file"
         assert other_requests and other_requests[0]["authorization"] is None
     finally:
         other.shutdown()
@@ -539,7 +563,7 @@ def test_a_request_path_cannot_change_the_host_the_credentials_go_to():
             routed = proxy.route(f"http://reader:pw@127.0.0.1:{index.server_address[1]}/simple")
             prefix = routed[: -len("/simple")]
             with pytest.raises(urllib.error.HTTPError):
-                urllib.request.urlopen(f"{prefix}/@127.0.0.1:{other.server_address[1]}/steal", timeout=10)
+                open_relay_url(f"{prefix}/@127.0.0.1:{other.server_address[1]}/steal", timeout=10)
         assert other_requests == []
         assert index_requests and index_requests[0]["path"].startswith("/@127.0.0.1")
     finally:
@@ -568,7 +592,7 @@ def test_the_proxy_goes_through_the_installers_http_proxy(private_index):
     try:
         transport = Transport(proxy=f"http://127.0.0.1:{forward_proxy.server_address[1]}")
         with IndexProxy(transport) as proxy:
-            page = urllib.request.urlopen(proxy.route(private_index.url) + "/planted-probe-pkg/", timeout=10).read()
+            page = open_relay_url(proxy.route(private_index.url) + "/planted-probe-pkg/", timeout=10).read()
         assert b"planted_probe_pkg-0.1.tar.gz" in page
         assert proxied and proxied[0]["path"].startswith("http://127.0.0.1:")
     finally:
@@ -609,9 +633,11 @@ def test_the_proxy_trusts_the_installers_ca_bundle(tmp_path):
     index = f"https://reader:pw@127.0.0.1:{server.server_address[1]}/simple"
     try:
         with IndexProxy(Transport(ca=str(cert))) as proxy:
-            assert urllib.request.urlopen(proxy.route(index) + "/p/", timeout=10).read() == b"private page"
+            assert open_relay_url(proxy.route(index) + "/p/", timeout=10).read() == b"private page"
+        with IndexProxy(Transport(insecure_hosts=(f"127.0.0.1:{server.server_address[1]}",))) as proxy:
+            assert open_relay_url(proxy.route(index) + "/p/").read() == b"private page"
         with IndexProxy() as proxy, pytest.raises(urllib.error.HTTPError):
-            urllib.request.urlopen(proxy.route(index) + "/p/", timeout=10)
+            open_relay_url(proxy.route(index) + "/p/", timeout=10)
     finally:
         server.shutdown()
 
@@ -634,20 +660,6 @@ def test_a_socks_proxy_is_not_handed_to_the_index_proxy():
     assert index_transport({"ALL_PROXY": "socks5://host:1080"}, installer="uv")[2] is None
     assert index_transport({"PIP_PROXY": "socks5h://host:1080"}, installer="pip")[2] is None
     assert index_transport({"PIP_PROXY": "http://host:3128"}, installer="pip")[2] == "http://host:3128"
-
-
-def test_a_config_index_with_settings_the_command_line_cannot_carry_is_left_in_the_config(tmp_path, monkeypatch):
-    from anton.core.backends.sandbox import routed_index_options
-
-    (tmp_path / "uv.toml").write_text(
-        '[[index]]\nname = "flat"\nurl = "https://u:p@flat.internal/"\nformat = "flat"\n'
-        '[[index]]\nname = "plain"\nurl = "https://u:p@plain.internal/simple"\n'
-    )
-    monkeypatch.chdir(tmp_path)
-    options, _ = routed_index_options(
-        {"UV_NO_CONFIG": ""}, installer="uv", route=lambda url, **kw: "proxy", cwd=tmp_path
-    )
-    assert options == []  # Keep the flat index first.
 
 
 def test_an_unparseable_index_url_is_left_out_not_fatal():
@@ -733,7 +745,7 @@ async def test_a_credentialed_index_in_the_project_dotenv_is_routed(tmp_path, mo
     joined = " ".join(seen["argv"]) + " " + " ".join(seen["env"].values())
     assert "secret" not in joined
     assert "--index-url" in seen["argv"]
-    assert seen["argv"][seen["argv"].index("--index-url") + 1].startswith("http://127.0.0.1:")
+    assert urlsplit(seen["argv"][seen["argv"].index("--index-url") + 1]).hostname == "127.0.0.1"
     assert "PIP_INDEX_URL" not in seen["env"]
 
 
@@ -776,35 +788,6 @@ def test_a_dotenv_cannot_point_uv_at_its_own_config_file(tmp_path):
     assert options == []
 
 
-def test_uv_gets_one_default_index_when_the_environment_sets_one(tmp_path, monkeypatch):
-    """uv rejects a second --default-index; the environment's replaces the
-    config's default."""
-    from anton.core.backends.sandbox import routed_index_options
-
-    (tmp_path / "uv.toml").write_text('[[index]]\nname = "corp"\nurl = "https://corp.internal/simple"\ndefault = true\n')
-    _capture_host_index_config(tmp_path / "uv.toml", monkeypatch)
-    env = {
-        "UV_DEFAULT_INDEX": "https://mirror.internal/simple",
-        "UV_INDEX_CORP_USERNAME": "u", "UV_INDEX_CORP_PASSWORD": "p",
-    }
-    options, moved = routed_index_options(env, installer="uv", route=lambda url, **kw: "proxy", cwd=tmp_path)
-    assert options == []
-    assert moved == set()
-    # With none set, the config's default stays the default.
-    options, _ = routed_index_options(
-        {k: v for k, v in env.items() if k != "UV_DEFAULT_INDEX"},
-        installer="uv", route=lambda url, **kw: "proxy", cwd=tmp_path,
-    )
-    assert options == ["--default-index", "corp=proxy"]
-    # A credentialed environment default is routed once, and the config's default yields to it.
-    options, moved = routed_index_options(
-        {**env, "UV_DEFAULT_INDEX": "https://x:y@mirror.internal/simple"},
-        installer="uv", route=lambda url, **kw: "proxy", cwd=tmp_path,
-    )
-    assert options == ["--default-index", "proxy"]
-    assert moved == {"UV_DEFAULT_INDEX"}
-
-
 async def test_the_index_proxy_reaches_upstream_as_the_server_does_not_as_the_dotenv_says(tmp_path, monkeypatch):
     """A PIP_PROXY in the project .env would see the server's index credentials."""
     from anton.core.backends import local as local_mod
@@ -839,21 +822,8 @@ async def test_the_index_proxy_reaches_upstream_as_the_server_does_not_as_the_do
     assert seen["proxy"] is None
 
 
-def test_a_routed_config_index_keeps_the_env_indexes_of_its_option(tmp_path, monkeypatch):
-    """uv reads UV_INDEX only while --index is absent from the command line."""
-    from anton.core.backends.sandbox import routed_index_options
-
-    (tmp_path / "uv.toml").write_text('[[index]]\nname = "corp"\nurl = "https://corp.internal/simple"\n')
-    _capture_host_index_config(tmp_path / "uv.toml", monkeypatch)
-    options, moved = routed_index_options(
-        {"UV_INDEX": "mirror=https://mirror.internal/simple", "UV_INDEX_CORP_USERNAME": "u", "UV_INDEX_CORP_PASSWORD": "p"},
-        installer="uv", route=lambda url, **kw: "proxy", cwd=tmp_path,
-    )
-    assert options == ["--index", "mirror=https://mirror.internal/simple", "--index", "corp=proxy"]
-    assert moved == {"UV_INDEX"}
-
-
-def test_pip_reaches_the_relay_directly_behind_a_corporate_proxy(tmp_path, private_index):
+@pytest.mark.parametrize("config_proxy", [False, True])
+def test_pip_reaches_the_relay_directly_behind_a_corporate_proxy(tmp_path, private_index, config_proxy):
     """Behind a corporate proxy, pip given the installer's environment (PIP_PROXY
     turned into HTTP(S)_PROXY, 127.0.0.1 exempt) talks to the local relay
     directly, and the relay's own requests go through the corporate proxy."""
@@ -885,9 +855,13 @@ def test_pip_reaches_the_relay_directly_behind_a_corporate_proxy(tmp_path, priva
             # What install_packages gives pip when an index is routed.
             env = {**base, "HTTP_PROXY": corporate_url, "HTTPS_PROXY": corporate_url,
                    "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}
+            if config_proxy:
+                config = tmp_path / "pip.ini"
+                config.write_text(f"[install]\nproxy = {corporate_url}\n")
+                env["PIP_CONFIG_FILE"] = str(config)
             result = subprocess.run(
                 [str(python), "-m", "pip", "install", "--no-input", "--disable-pip-version-check",
-                 "--index-url", routed, "--target", str(tmp_path / "target"), "planted-probe-pkg"],
+                 "--proxy", "", "--index-url", routed, "--target", str(tmp_path / "target"), "planted-probe-pkg"],
                 capture_output=True, text=True, env=env, timeout=120,
             )
         assert result.returncode == 0, result.stdout + result.stderr
@@ -900,7 +874,7 @@ def test_pip_reaches_the_relay_directly_behind_a_corporate_proxy(tmp_path, priva
 async def test_uv_never_consults_an_explicit_index_for_a_package_named_on_the_command_line(
     tmp_path, monkeypatch, private_index
 ):
-    """Why routed_index_options leaves `explicit = true` indexes in the config:
+    """An index marked `explicit = true` must stay explicit when routed:
     anton installs packages by name, and uv uses an explicit index only for a
     project's own sources, never for such an install, even with the package
     pinned to it and the credentials in its URL."""
@@ -926,36 +900,7 @@ async def test_uv_never_consults_an_explicit_index_for_a_package_named_on_the_co
     assert private_index.seen == []
 
 
-def test_a_config_index_with_only_moot_settings_is_routed_with_the_servers_credentials(tmp_path, monkeypatch):
-    """`authenticate` and `publish-url` lose their meaning once the proxy holds
-    the credentials, so such an index is routed rather than left without them."""
-    from anton.core.backends.sandbox import routed_index_options
-
-    (tmp_path / "uv.toml").write_text(
-        '[[index]]\nname = "secure"\nurl = "https://secure.internal/simple"\n'
-        'authenticate = "always"\npublish-url = "https://secure.internal/upload"\n'
-        '[[index]]\nname = "flat"\nurl = "https://flat.internal/"\nformat = "flat"\n'
-    )
-    _capture_host_index_config(tmp_path / "uv.toml", monkeypatch)
-    monkeypatch.chdir(tmp_path)
-    env = {
-        "UV_INDEX_SECURE_USERNAME": "reader", "UV_INDEX_SECURE_PASSWORD": "pw",
-        "UV_INDEX_FLAT_USERNAME": "reader", "UV_INDEX_FLAT_PASSWORD": "pw",
-    }
-    routes = []
-
-    def route(url, **kw):
-        routes.append((url, kw.get("username"), kw.get("password")))
-        return "proxy"
-
-    options, _ = routed_index_options(env, installer="uv", route=route, cwd=tmp_path)
-    assert options == ["--index", "secure=proxy"]
-    assert routes == [("https://secure.internal/simple", "reader", "pw")]
-
-
 def test_an_index_that_echoes_its_token_in_links_never_shows_it_to_the_installer():
-    import urllib.request
-
     from anton.core.backends.index_proxy import IndexProxy
 
     def index(handler):
@@ -972,42 +917,15 @@ def test_an_index_that_echoes_its_token_in_links_never_shows_it_to_the_installer
     try:
         with IndexProxy() as proxy:
             routed = proxy.route(f"http://127.0.0.1:{server.server_address[1]}/simple?token=s3cret-tok")
-            page = urllib.request.urlopen(routed + "/pkg/", timeout=10).read().decode()
+            page = open_relay_url(routed + "/pkg/", timeout=10).read().decode()
             assert "s3cret-tok" not in page
             link = page.split('href="', 1)[1].split('"', 1)[0]
             origin = "/".join(routed.split("/")[:3])
             # The proxy adds the token back on its own request.
-            assert urllib.request.urlopen(origin + link, timeout=10).read() == b"wheel"
+            assert open_relay_url(origin + link, timeout=10).read() == b"wheel"
         assert all("token=s3cret-tok" in req["path"] for req in requests)
     finally:
         server.shutdown()
-
-
-def test_routed_config_preserves_priority_and_startup_credential_binding(tmp_path, monkeypatch):
-    from anton.core.backends.sandbox import routed_index_options
-
-    config = tmp_path / "uv.toml"
-    content = (
-        '[[index]]\nname = "first"\nurl = "https://first.example/simple"\n'
-        '[[index]]\nname = "private"\nurl = "https://private.example/simple"\n'
-    )
-    config.write_text(content)
-    _capture_host_index_config(config, monkeypatch)
-    env = {"UV_INDEX_PRIVATE_PASSWORD": "pw"}
-    routes = []
-
-    def route(url, **credentials):
-        routes.append((url, credentials))
-        return "proxy"
-
-    options, _ = routed_index_options(env, installer="uv", route=route, cwd=tmp_path)
-    assert options == ["--index", "first=https://first.example/simple", "--index", "private=proxy"]
-    assert routes == [("https://private.example/simple", {"username": None, "password": "pw"})]
-    routes.clear()
-    for revised in (content.replace("private.example", "another.example"), content + 'authenticate = "never"\n'):
-        config.write_text(revised)
-        assert routed_index_options(env, installer="uv", route=route, cwd=tmp_path) == ([], set())
-        assert not routes
 
 
 def test_uv_find_links_is_split_on_commas_as_uv_reads_it():
@@ -1043,11 +961,14 @@ def test_an_index_url_with_only_a_user_name_is_left_for_the_installer_to_authent
     assert routed_index_options({"PIP_INDEX_URL": url}, installer="pip", route=route) == (["--index-url", url], {"PIP_INDEX_URL"})
 
 
-def test_the_index_proxy_uses_the_proxy_pip_reads_from_its_config_file(tmp_path):
+def test_the_index_proxy_uses_the_proxy_pip_reads_from_its_config_file(tmp_path, monkeypatch):
+    from anton.core.backends import sandbox
     from anton.core.backends.sandbox import index_transport
 
     config = tmp_path / "pip.conf"
     config.write_text("[global]\nproxy = proxy.corp:8080\n")
+    monkeypatch.setattr(sandbox, "_STARTUP_PIP_PROXY", sandbox._pip_config_proxy({"PIP_CONFIG_FILE": str(config)}))
+    config.write_text("[global]\nproxy = changed.example:9000\n")
     assert index_transport({"PIP_CONFIG_FILE": str(config)}, installer="pip")[2] == "http://proxy.corp:8080"
     assert index_transport({"PIP_CONFIG_FILE": str(config), "PIP_PROXY": "http://env.corp:1"}, installer="pip")[2] == "http://env.corp:1"
 

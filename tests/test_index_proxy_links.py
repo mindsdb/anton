@@ -7,11 +7,11 @@ from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 from urllib.parse import urljoin, urlsplit
-from urllib.request import urlopen
 
 import pytest
 
 from anton.core.backends.index_proxy import IndexProxy
+from tests.test_agent_code_spawn_env import open_relay_url
 
 
 @contextmanager
@@ -73,7 +73,7 @@ def test_signed_artifact_link_stays_in_the_relay(format):
 
         with _server(index) as registry, IndexProxy() as proxy:
             local = proxy.route(registry + "/simple", username="fixture", password="private")
-            with urlopen(local) as response:
+            with open_relay_url(local) as response:
                 if format == "redirect":
                     link = response.geturl()
                     assert response.read() == wheel
@@ -89,10 +89,10 @@ def test_signed_artifact_link_stays_in_the_relay(format):
                         parser.feed(body)
                         link = parser.href
                     assert urlsplit(link).fragment == f"sha256={digest}"
-                    with urlopen(urljoin(local, link)) as artifact:
+                    with open_relay_url(urljoin(local, link)) as artifact:
                         assert artifact.read() == wheel
                     metadata = urljoin(local, link).partition("#")[0] + ".metadata"
-                    with urlopen(metadata) as metadata_response:
+                    with open_relay_url(metadata) as metadata_response:
                         assert metadata_response.read() == wheel
                 assert "signature" not in link
                 assert cdn not in link

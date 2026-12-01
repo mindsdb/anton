@@ -33,6 +33,7 @@ from anton.core.backends.sandbox import (
     parent_value_passes,
     validate_pad_name,
 )
+from anton.core.backends.uv_config import routed_uv_config
 from anton.core.backends.wire import (
     CELL_DELIM,
     CELL_IMAGES_MARKER,
@@ -2264,6 +2265,8 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         moved: set[str] = set()
         proxies = contextlib.ExitStack()
         proxy: IndexProxy | None = None
+        installer_http_proxy: str | None = None
+        config_override: str | None = None
         # The environment as the install will see it before the allowlist: a
         # credentialed index the project .env sets is routed like one the
         # server holds, not left to lose its credentials at the filter.
@@ -2272,13 +2275,17 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
             routing_env, _ = self._unsandboxed_parent_env()
 
         def route(url: str, *, username: str | None, password: str | None) -> str:
-            nonlocal proxy
+            nonlocal proxy, installer_http_proxy
             if proxy is None:
                 # The proxy sends the server's credentials upstream, so it
                 # reaches the index as the server would: a proxy or client
                 # certificate the project .env names never joins that leg.
                 installer = "uv" if uv else "pip"
                 ca, client_cert, http_proxy = index_transport(os.environ, installer=installer)
+                if installer == "pip" and http_proxy:
+                    # Other hosts in this install still use the configured proxy.
+                    # Only the relay receives its upstream credentials.
+                    installer_http_proxy = agent_env({"PIP_PROXY": http_proxy}).get("PIP_PROXY")
                 transport = Transport(
                     ca=ca,
                     client_cert=client_cert,
@@ -2293,6 +2300,8 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                 index_options, moved = routed_index_options(
                     routing_env, installer="uv" if uv else "pip", route=route, server_env=os.environ
                 )
+                if uv:
+                    config_override = proxies.enter_context(routed_uv_config(routing_env, os.environ, route))
             except BaseException:
                 proxies.close()
                 raise
@@ -2317,6 +2326,8 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                         install_env.pop(name, None)
                         if name in os.environ:
                             install_env[name] = os.environ[name]
+                    if config_override is not None:
+                        install_env["UV_CONFIG_FILE"] = config_override
                 if proxy is not None:
                     # The installer reaches the index proxy on this computer
                     # directly, never through a corporate HTTP proxy. pip
@@ -2324,7 +2335,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                     # becomes the plain proxy variables, which honour it; the
                     # index proxy uses it for its own leg (index_transport).
                     if not uv:
-                        pip_proxy = install_env.pop("PIP_PROXY", None)
+                        pip_proxy = install_env.pop("PIP_PROXY", None) or installer_http_proxy
                         if pip_proxy:
                             for name in ("HTTP_PROXY", "HTTPS_PROXY"):
                                 install_env[name] = pip_proxy

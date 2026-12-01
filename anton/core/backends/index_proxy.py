@@ -4,8 +4,7 @@ A package install runs code the agent can reach: pip runs as the project venv's
 own Python, and both pip and uv start package build backends that inherit
 their environment and can read their arguments. So an index password must not
 travel in either. ``IndexProxy`` listens on 127.0.0.1 for the length of one
-install. The installer gets a URL that names the proxy, a random secret and an
-index number; the proxy forwards each request to the real index and adds the
+install. The installer gets a URL that names the proxy and a short-lived local HTTP password; the proxy forwards each request to the real index and adds the
 credentials itself. What the agent's code can learn is that URL, which reaches
 the index only from this computer and only while the install runs.
 
@@ -21,6 +20,7 @@ corporate network keeps working. Standard library only.
 from __future__ import annotations
 
 import base64
+import errno
 import hmac
 import html
 import http.server
@@ -78,37 +78,87 @@ class _Upstream:
         return f"{self.scheme}://{self.netloc}"
 
 
+# Installer caches key indexes and artifacts by URL without Basic credentials.
+# Keep that identity stable within this host process, even across project venvs.
+# A keyed digest partitions indexes by upstream credentials and transport without
+# disclosing them or providing an offline password-verification oracle.
+_CACHE_KEY = secrets.token_bytes(32)
+
+
+def _cache_id(*parts: str) -> str:
+    message = json.dumps(parts, ensure_ascii=True).encode("ascii")
+    return hmac.digest(_CACHE_KEY, message, "sha256").hex()
+
+
+class _Loopback:
+    """A shared port for active installs. Only their current passwords grant access."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._active: dict[str, IndexProxy] = {}
+        self._port = 0
+        self._server: http.server.ThreadingHTTPServer | None = None
+
+    def register(self, authorization: str, proxy: IndexProxy) -> int:
+        with self._lock:
+            if self._server is None:
+                try:
+                    server = http.server.ThreadingHTTPServer(("127.0.0.1", self._port), _Handler)
+                except OSError as exc:
+                    if exc.errno != errno.EADDRINUSE or not self._port:
+                        raise
+                    # Another process may have taken our last port while idle.
+                    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+                self._server = server
+                self._port = server.server_port
+                threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
+            self._active[authorization] = proxy
+            return self._port
+
+    def lookup(self, authorization: str) -> IndexProxy | None:
+        with self._lock:
+            return self._active.get(authorization)
+
+    def unregister(self, authorization: str) -> None:
+        with self._lock:
+            self._active.pop(authorization)
+            if not self._active and self._server is not None:
+                self._server.shutdown()
+                self._server.server_close()
+                self._server = None
+
+
+_LOOPBACK = _Loopback()
+
+
 class IndexProxy:
     """A credential-holding index proxy on 127.0.0.1, for ``with`` one install."""
 
     def __init__(self, transport: Transport | None = None) -> None:
-        self._secret = secrets.token_urlsafe(24)
-        self._upstreams: list[_Upstream] = []
+        self._secret = ""
+        self._authorization = ""
+        self._upstreams: dict[str, _Upstream] = {}
         transport = transport or Transport()
         self._opener = _opener(transport)
         self._download_opener = _opener(replace(transport, client_cert=None)) if transport.client_cert else self._opener
         self._transport = transport
         self._lax_openers: dict[bool, urllib.request.OpenerDirector] = {}
         self._links: dict[str, tuple[_Upstream, str]] = {}
-        self._server: http.server.ThreadingHTTPServer | None = None
-        self._thread: threading.Thread | None = None
+        self._port: int | None = None
 
     def __enter__(self) -> IndexProxy:
-        proxy = self
-
-        class Handler(_Handler):
-            owner = proxy
-
-        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self._server.daemon_threads = True
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
-        self._thread.start()
+        if self._port is not None:
+            raise RuntimeError("index proxy already active")
+        self._secret = secrets.token_urlsafe(24)
+        self._authorization = "Basic " + base64.b64encode(f"installer:{self._secret}".encode()).decode()
+        self._port = _LOOPBACK.register(self._authorization, self)
         return self
 
     def __exit__(self, *exc: object) -> None:
-        if self._server is not None:
-            self._server.shutdown()
-            self._server.server_close()
+        _LOOPBACK.unregister(self._authorization)
+        self._upstreams.clear()
+        self._links.clear()
+        self._port = None
 
     def opener_for(self, url: str, *, own_origin: bool) -> urllib.request.OpenerDirector:
         """The opener for ``url``: one that skips TLS verification only for a host
@@ -120,12 +170,8 @@ class IndexProxy:
             self._lax_openers[own_origin] = _opener(transport, verify=False)
         return self._lax_openers[own_origin]
 
-    def _prefix(self, index: int) -> str:
-        assert self._server is not None, "use IndexProxy in a with block"
-        return f"http://127.0.0.1:{self._server.server_address[1]}/{self._secret}/{index}"
-
     def route(self, url: str, *, username: str | None = None, password: str | None = None) -> str:
-        """The proxy URL standing for ``url``, with no credentials in it.
+        """The local URL for ``url``, with only a one-install relay password.
 
         Credentials come from the URL's userinfo, or from ``username`` and
         ``password`` (uv's ``UV_INDEX_<NAME>_USERNAME``/``_PASSWORD``). A
@@ -136,18 +182,19 @@ class IndexProxy:
         host = parts.netloc.rpartition("@")[2]
         if parts.username is not None:
             username = unquote(parts.username)
-            password = unquote(parts.password or "")
+            if parts.password is not None:
+                password = unquote(parts.password)
         authorization = None
         if username is not None or password is not None:
             token = base64.b64encode(f"{username or ''}:{password or ''}".encode()).decode()
             authorization = f"Basic {token}"
-        self._upstreams.append(
-            _Upstream(scheme=parts.scheme, netloc=host, authorization=authorization, query=parts.query)
-        )
-        return self._prefix(len(self._upstreams) - 1) + parts.path
+        assert self._port is not None, "use IndexProxy in a with block"
+        key = _cache_id(url, authorization or "", repr(self._transport))
+        self._upstreams[key] = _Upstream(parts.scheme, host, authorization, parts.query)
+        return f"http://installer:{self._secret}@127.0.0.1:{self._port}/{key}{parts.path}"
 
     def _link(
-        self, upstream: _Upstream, base: str, reference: str, *, metadata: bool = False, filename: str | None = None
+        self, upstream: _Upstream, base: str, reference: str, *, metadata: bool = False, filename: str | None = None, sha256: str | None = None
     ) -> str:
         """A local link for exactly the URL the registry announced, for this install."""
         target = urlsplit(urljoin(base, reference))
@@ -168,7 +215,13 @@ class IndexProxy:
         if "/" in name or not name.lower().endswith((".whl", ".zip", ".tar.gz", ".tar.bz2", ".tar.xz", ".tgz")):
             name = "resource"
         name = quote(name, safe="")
-        path = f"/{self._secret}/links/{secrets.token_urlsafe(18)}/{name}"
+        # Signed queries may rotate for the same immutable distribution. A
+        # supplied content digest identifies it across signatures.
+        identity = target.geturl()
+        digest = sha256 or target.fragment.removeprefix("sha256=")
+        if (sha256 or target.fragment.startswith("sha256=")) and re.fullmatch(r"[A-Fa-f0-9]{64}", digest):
+            identity = target._replace(query="", fragment="sha256=" + digest.lower()).geturl()
+        path = f"/links/{_cache_id(repr(upstream), repr(self._transport), identity)}/{name}"
         target = target._replace(query=query)
         fragment = target.fragment
         target = target._replace(fragment="")
@@ -183,13 +236,10 @@ class IndexProxy:
     def _upstream_for(self, path: str) -> tuple[_Upstream, str] | None:
         if path in self._links:
             return self._links[path]
-        _, secret, index, rest = (path.split("/", 3) + ["", "", "", ""])[:4]
-        if not hmac.compare_digest(secret, self._secret) or not index.isascii() or not index.isdecimal() or len(index) > 9:
+        key, _, rest = path.removeprefix("/").partition("/")
+        upstream = self._upstreams.get(key)
+        if upstream is None:
             return None
-        number = int(index)
-        if number >= len(self._upstreams):
-            return None
-        upstream = self._upstreams[number]
         resource, _, query = rest.partition("?")
         query = "&".join(part for part in (query, upstream.query) if part)
         return upstream, urlunsplit((upstream.scheme, upstream.netloc, "/" + resource.lstrip("/"), query, ""))
@@ -231,7 +281,13 @@ def _rewritten(body: bytes, kind: str, base: str, link: Callable[..., str]) -> b
             if isinstance(file.get("url"), str):
                 metadata = bool(file.get("core-metadata") or file.get("dist-info-metadata"))
                 filename = file.get("filename")
-                file["url"] = link(base, file["url"], metadata=metadata, filename=filename if isinstance(filename, str) else None)
+                hashes = file.get("hashes")
+                digest = hashes.get("sha256") if isinstance(hashes, dict) else None
+                file["url"] = link(
+                    base, file["url"], metadata=metadata,
+                    filename=filename if isinstance(filename, str) else None,
+                    sha256=digest if isinstance(digest, str) else None,
+                )
             if isinstance(file.get("provenance"), str):
                 file["provenance"] = link(base, file["provenance"])
         return json.dumps(page).encode()
@@ -319,6 +375,14 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self._forward(head=False)
 
     def _forward(self, *, head: bool) -> None:
+        owner = _LOOPBACK.lookup(self.headers.get("Authorization", ""))
+        if owner is None:
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", 'Basic realm="installer"')
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self.owner = owner
         found = self.owner._upstream_for(self.path)
         if found is None:
             self.send_error(404)
@@ -353,11 +417,15 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             if kind:
                 self.send_header("Content-Type", kind)
             if body is not None:
+                # A cached page could refer to signed links registered in an
+                # earlier install. Refresh pages; the distributions keep their
+                # stable cache keys.
+                self.send_header("Cache-Control", "no-store")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
                 return
-            for header in ("Accept-Ranges", "Content-Range"):
+            for header in ("Accept-Ranges", "Content-Range", "Cache-Control", "ETag", "Last-Modified", "Expires"):
                 if response.headers.get(header):
                     self.send_header(header, response.headers[header])
             length = response.headers.get("Content-Length")
@@ -377,7 +445,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         """
         request = urllib.request.Request(url, method="HEAD" if head else "GET")
         request.add_header("Accept-Encoding", "identity")
-        for name in ("Accept", "User-Agent", "Range"):
+        for name in ("Accept", "User-Agent", "Range", "If-None-Match", "If-Modified-Since"):
             if self.headers.get(name):
                 request.add_header(name, self.headers[name])
         own_origin = _same_origin(url, upstream)
