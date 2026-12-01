@@ -8,7 +8,7 @@ from mcp_types import ToolAnnotations
 
 from anton.core.mcp.access import TOOL_ACCESS
 from anton.core.mcp.client import McpSession
-from anton.core.mcp.errors import McpEgressBlocked, McpPermanentError
+from anton.core.mcp.errors import McpEgressBlocked, McpPermanentError, McpTransientError
 from anton.core.mcp.names import (
     ToolNameParts,
     namespaced_tool_name,
@@ -413,3 +413,19 @@ async def test_write_tool_does_not_retry_on_transport_error():
         assert outcome.ok is False
         assert outcome.reason == "mcp_transient_error"
         assert calls == 1
+
+
+async def test_write_tool_transient_message_warns_the_action_may_have_applied(stub_mcp_server, monkeypatch):
+    async with McpSession(server=stub_mcp_server) as session:
+        defs = await discover_tool_defs(
+            session, engine="custom_mcp", access_mode="write", allowed_tools=frozenset({"add"}), display_name="Acme"
+        )
+
+        async def hiccup(name, arguments):
+            raise McpTransientError("socket reset")
+
+        monkeypatch.setattr(session, "call_tool", hiccup)
+        outcome = await defs[0].handler(None, {"a": 1, "b": 1})
+    assert outcome.reason == "mcp_transient_error"
+    assert "may already have been applied" in outcome.content
+    assert "Try again shortly" not in outcome.content

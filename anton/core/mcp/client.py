@@ -30,7 +30,7 @@ import mcp
 from mcp_types import Tool as McpTool
 
 from anton.core.mcp.egress import EgressGuard, check_server_url
-from anton.core.mcp.errors import McpEgressBlocked, McpPermanentError, McpTokenRejected, classify_mcp_error
+from anton.core.mcp.errors import McpEgressBlocked, McpPermanentError, McpTokenRejected, McpTransientError, classify_mcp_error
 
 logger = logging.getLogger(__name__)
 
@@ -309,11 +309,14 @@ class McpSession:
         cancellation takes precedence over it.
         """
         last_error: BaseException | None = None
+        replay_skipped = False
         for attempt in (1, 2):
             self._raise_if_refused()
             self._rejected_status = None
+            dispatched = False
             try:
                 client = await self._ensure_live_client()
+                dispatched = True
                 result = await client.call_tool(name, arguments)
                 return _flatten_content(result.content), result.is_error
             except (KeyboardInterrupt, SystemExit, GeneratorExit):
@@ -335,10 +338,14 @@ class McpSession:
                     last_error = exc
                 if attempt == 2:
                     break
+                # Only a call that was actually sent may have had side effects; a
+                # failure while (re)opening the session sent nothing and is safe
+                # to retry even for a write.
+                replay = retry_on_transport_error or not dispatched
                 logger.info(
                     "MCP tool %s: transport failure, reconnecting%s: %s",
                     name,
-                    " and retrying once" if retry_on_transport_error else " without replaying the call",
+                    " and retrying once" if replay else " without replaying the call",
                     type(last_error).__name__ if self.guarded else last_error,
                 )
                 try:
@@ -350,11 +357,17 @@ class McpSession:
                     self._raise_if_rejected(reconnect_exc)
                     log_session_failure(logger, self, "MCP tool %s: reconnect failed after a transport failure", name)
                     break
-                if not retry_on_transport_error:
+                if not replay:
                     # The call may already have had side effects, so it is not
                     # replayed; the session is reconnected so later calls work.
+                    replay_skipped = True
                     break
         assert last_error is not None
+        if replay_skipped and not isinstance(last_error, Exception):
+            # A CancelledError/ExceptionGroup leaked from the transport (not a
+            # real cancellation, which was re-raised above) must reach the
+            # caller as a tool failure, not abort the turn.
+            raise McpTransientError(type(last_error).__name__) from last_error
         raise last_error
 
     def _require_client(self) -> mcp.Client:

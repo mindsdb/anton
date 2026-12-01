@@ -221,9 +221,19 @@ def _make_handler(
             )
         except McpTransientError:
             # McpSession.call_tool() already retried once internally before
-            # raising this — a calm message, not an alarming one: this is a
-            # rate limit or transport hiccup, never implying the user broke
-            # something (see ENG-1816 "Decisions made in review").
+            # raising this (a write call that was sent is not replayed) — a
+            # calm message, not an alarming one: this is a rate limit or
+            # transport hiccup, never implying the user broke something (see
+            # ENG-1816 "Decisions made in review").
+            if not is_read_only:
+                return ToolOutcome(
+                    content=(
+                        f"{label} had a connection problem, and this action may already have been "
+                        f"applied. Check before trying it again."
+                    ),
+                    ok=False,
+                    reason="mcp_transient_error",
+                )
             return ToolOutcome(
                 content=f"{label} is temporarily unavailable. Try again shortly.",
                 ok=False,

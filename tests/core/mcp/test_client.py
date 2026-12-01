@@ -276,3 +276,36 @@ async def test_write_call_is_not_replayed_but_session_reconnects(stub_mcp_server
     assert calls["n"] == 2
     assert content == "4"
     assert is_error is False
+
+
+async def test_write_call_leaked_cancellation_becomes_a_transient_error(stub_mcp_server, monkeypatch):
+    """A CancelledError leaked from the transport (not a real cancel) must not
+    escape a non-replayed write call raw."""
+
+    async def leaked(self, name, arguments):
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(mcp.Client, "call_tool", leaked)
+    async with McpSession(server=stub_mcp_server) as session:
+        with pytest.raises(McpTransientError):
+            await session.call_tool("add", {"a": 1, "b": 1}, retry_on_transport_error=False)
+
+
+async def test_write_call_is_retried_when_the_session_failed_to_open_first(stub_mcp_server, monkeypatch):
+    """A failure while (re)opening the session sent nothing, so even a write
+    call may be retried."""
+    async with McpSession(server=stub_mcp_server) as session:
+        real_ensure = session._ensure_live_client
+        opens = {"n": 0}
+
+        async def flaky_open():
+            opens["n"] += 1
+            if opens["n"] == 1:
+                raise ConnectionError("connect hiccup")
+            return await real_ensure()
+
+        monkeypatch.setattr(session, "_ensure_live_client", flaky_open)
+        content, is_error = await session.call_tool("add", {"a": 2, "b": 3}, retry_on_transport_error=False)
+
+    assert content == "5"
+    assert is_error is False
