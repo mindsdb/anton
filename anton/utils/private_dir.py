@@ -3630,8 +3630,16 @@ def _save_own_list(*, path: Path, saved: Path) -> bytes | None:
 
 @contextmanager
 def _list_file() -> Iterator[Path]:
-    """A path for a file icacls saves a list to or restores one from, in a new folder of its own, both removed after."""
-    saved = Path(tempfile.mkdtemp(prefix="anton-acl-")) / "acl"
+    """A path for a file icacls saves a list to or restores one from, in a new folder of its own, both removed after.
+
+    The folder is made in the user's profile, as the backends' import folder
+    is (`anton.core.artifacts.backend_launcher`), never in the configured
+    TEMP, which the environment chooses and which can sit where other
+    accounts read or write: the file holds the list ``icacls /restore``
+    sets, so another account that could change it would choose the
+    folder's list.
+    """
+    saved = Path(tempfile.mkdtemp(prefix=".anton-acl-", dir=Path.home())) / "acl"
     try:
         yield saved
     finally:
@@ -3676,7 +3684,10 @@ def _apply_owner_only_acl(*, path: Path, user_sid: str) -> None:
     changes: the folder's name stays as icacls wrote it, byte for byte. One
     ``icacls /restore`` call then sets the new list from the file
     (`icacls_restore_command`), and Windows passes its grants to every file
-    and folder below. A grant placed on an entry below stays: this replaces
+    and folder below. The list is then read back: icacls can exit 0 and
+    leave a list as it was, so a list that still isn't owner-only, or that
+    can't be read back, refuses the folder, and `_protect_windows_dir`,
+    which removed the marker before the apply, leaves none. A grant placed on an entry below stays: this replaces
     only the folder's own list. `_protect_windows_dir` calls it only for a
     folder whose list isn't owner-only yet.
     """
@@ -3697,6 +3708,13 @@ def _apply_owner_only_acl(*, path: Path, user_sid: str) -> None:
         raise _list_not_applied(path=path, why="icacls did not run") from exc
     if result.returncode:
         raise _list_not_applied(path=path, why=f"icacls exited with status {result.returncode}")
+    # Read back by its own save, as `_acl_is_owner_only` reads it: icacls can
+    # exit 0 for a list it didn't set.
+    after = _read_own_list(path=path)
+    if after is None:
+        raise _list_not_applied(path=path, why="its list could not be read back")
+    if not _sddl_is_owner_only(sddl=after, user_sid=user_sid):
+        raise _list_not_applied(path=path, why="the folder's list did not change")
 
 
 def _list_not_applied(*, path: Path, why: str) -> PrivateFolderRefused:

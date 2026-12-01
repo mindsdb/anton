@@ -478,9 +478,20 @@ def test_windows_leaves_the_home_anton_folder_to_the_profiles_list(tmp_path, mon
 
 
 def _current_list(monkeypatch, sddl: str | None) -> None:
-    """Make ``icacls /save`` give the folder's list as ``sddl``, after the folder's name; None when it can't read it."""
+    """Make the first ``icacls /save`` give the folder's list as ``sddl``, after the folder's name; None when it can't read it.
+
+    Each later save, such as the apply's read-back, reads the list the last
+    ``icacls /restore`` set (`icacls_calls`).
+    """
+    from anton.utils import private_dir
+
+    real_save = private_dir._save_own_list
+    saves: list[Path] = []
 
     def save(*, path, saved):
+        saves.append(path)
+        if len(saves) > 1:
+            return real_save(path=path, saved=saved)
         if sddl is None:
             return None
         saved.write_bytes(f"{path.name}\r\n{sddl}\r\n".encode("utf-16-le"))
@@ -533,11 +544,12 @@ def test_windows_the_owner_only_list_replaces_every_grant_and_keeps_the_folders_
 def test_windows_the_file_icacls_restores_from_keeps_the_folders_name_as_icacls_saved_it(tmp_path, icacls_calls, monkeypatch, mark):
     """Only the list in the saved file changes, so ``/restore`` reads a file in the form icacls itself writes."""
 
-    def save(*, path, saved):
-        saved.write_bytes(mark + f"{path.name}\r\n{_INHERITED_SDDL}\r\n".encode("utf-16-le"))
-        return saved.read_bytes()
-
     restored: list[bytes] = []
+
+    def save(*, path, saved):
+        # The read-back after the apply finds the list the restore set.
+        saved.write_bytes(restored[-1] if restored else mark + f"{path.name}\r\n{_INHERITED_SDDL}\r\n".encode("utf-16-le"))
+        return saved.read_bytes()
 
     def run(argv):
         if "/restore" in argv:
@@ -550,6 +562,53 @@ def test_windows_the_file_icacls_restores_from_keeps_the_folders_name_as_icacls_
     Workspace(tmp_path).make_anton_dir_private()
 
     assert restored == [mark + f".anton\r\n{_OWNER_ONLY_SDDL}\r\n".encode("utf-16-le")]
+
+
+def test_the_file_icacls_restores_a_list_from_sits_in_the_profile_whatever_temp_says(tmp_path, monkeypatch):
+    """TEMP is the environment's to set, and it can sit where another account could change the list file before icacls reads it."""
+    import tempfile
+
+    from anton.utils.private_dir import _list_file
+
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    configured = tmp_path / "configured-temp"
+    configured.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: profile))
+    monkeypatch.setattr(tempfile, "tempdir", str(configured))
+
+    with _list_file() as saved:
+        assert saved.parent.parent == profile
+        assert list(configured.iterdir()) == []
+
+    assert list(profile.iterdir()) == []
+
+
+def test_windows_a_restore_that_exits_0_and_changes_nothing_refuses_the_folder_and_leaves_no_marker(
+    tmp_path, icacls_calls, monkeypatch
+):
+    """icacls can report success for a list it didn't set, so the apply reads the list back before it counts it applied."""
+    calls, _ = icacls_calls
+    anton_dir = tmp_path / ".anton"
+    anton_dir.mkdir()
+    (anton_dir / _TREE_MARKER).write_text(_MARKER_BODY)
+
+    def run(argv, **_kwargs):
+        if "/save" in argv:
+            _save_as_icacls(argv, _INHERITED_SDDL)
+        else:
+            calls.append((argv, {}))
+        return subprocess.CompletedProcess(argv, 0)
+
+    acl_subprocess = SimpleNamespace(**vars(subprocess))
+    acl_subprocess.run = run
+    monkeypatch.setattr(f"{_HELPER}.subprocess", acl_subprocess)
+
+    with pytest.raises(PermissionError, match="the folder's list did not change"):
+        Workspace(tmp_path).make_anton_dir_private()
+
+    assert len(calls) == 1
+    assert not [name for name in os.listdir(anton_dir) if name.startswith(_TREE_MARKER)]
 
 
 def test_windows_a_list_it_cannot_read_refuses_the_folder_before_any_change(tmp_path, icacls_calls, monkeypatch):
@@ -1773,10 +1832,14 @@ def test_windows_an_error_after_the_list_refuses_a_folder_not_known_to_be_open(t
     _deep_file(listed)
     monkeypatch.setattr(f"{_HELPER}._windows_owner_sid", _owner_for("data.csv", _STRANGER))
     applied: list[str] = []
+    saved_after: list[str] = []
 
     def run(argv, **_kwargs):
         if "/save" in argv:
-            if unknown == "list-unreadable" and applied:
+            if applied:
+                saved_after.append(argv[1])
+            # The apply reads its list back once; each read after that fails.
+            if unknown == "list-unreadable" and len(saved_after) > 1:
                 return subprocess.CompletedProcess(argv, 1)
             sddl = _OWNER_ONLY_SDDL if argv[1] in applied else _INHERITED_SDDL
             _save_as_icacls(argv, sddl)
@@ -3866,6 +3929,7 @@ def test_windows_a_project_walk_removes_scratchpad_folders_only_outside_the_prof
     anton_dir = project / ".anton"
     session, venv_file = _scratchpad_folders(anton_dir)
     profile = tmp_path if in_profile else tmp_path / "elsewhere"
+    profile.mkdir(exist_ok=True)
     monkeypatch.setenv("HOME", str(profile))
     monkeypatch.setenv("USERPROFILE", str(profile))
 
