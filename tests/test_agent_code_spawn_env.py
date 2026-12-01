@@ -1205,3 +1205,29 @@ def test_the_keyring_command_gets_only_named_settings_whatever_a_secret_is_calle
         monkeypatch.setenv(name, value)
     monkeypatch.setitem(sys.modules, "keyring", None)
     assert _stored_password("https://t@pkg.example/simple/", "t") == "none|none|none|none|none|tenant"
+
+
+def test_the_keyring_command_gets_backend_properties_and_endpoint_overrides(tmp_path, monkeypatch):
+    import stat
+    import sys
+
+    from anton.core.backends.index_proxy import _stored_password
+
+    if sys.platform == "win32":
+        pytest.skip("shell script stand-in")
+    script = tmp_path / "keyring"
+    script.write_text(
+        '#!/bin/sh\necho "${KEYRING_PROPERTY_FILENAME:-x}|${AWS_ENDPOINT_URL_CODEARTIFACT:-x}|${AWS_USE_FIPS_ENDPOINT:-x}'
+        '|${KEYRING_PROPERTY_PASSWORD:-none}|${KEYRING_CRYPTFILE_PASSWORD:-none}|${AWS_ENDPOINT_URL:-none}"\n'
+    )
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for name, value in {
+        "KEYRING_PROPERTY_FILENAME": "/store", "AWS_ENDPOINT_URL_CODEARTIFACT": "https://vpce.example",
+        "AWS_USE_FIPS_ENDPOINT": "true", "KEYRING_PROPERTY_PASSWORD": "p", "KEYRING_CRYPTFILE_PASSWORD": "q",
+        "AWS_ENDPOINT_URL": "https://user:pw@vpce.example",
+    }.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setitem(sys.modules, "keyring", None)
+    assert _stored_password("https://t@pkg.example/simple/", "t") == "/store|https://vpce.example|true|none|none|none"
