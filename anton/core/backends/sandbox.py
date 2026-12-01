@@ -527,14 +527,15 @@ def _pip_value_for_agent_code(key: str, value: str) -> str | None:
     ``UV_FIND_LINKS`` is split on commas, as uv reads it (``_setting_words``).
     """
     if key == "PIP_PROXY" and value:
-        return installer_proxy_url(value)
-    words = _setting_words(key, value)
-    try:
-        kept = [_word_without_credentials(word) for word in words]
-    except ValueError:
-        stripped = None
+        stripped = installer_proxy_url(value)
     else:
-        stripped = value if kept == words else ("," if key == "UV_FIND_LINKS" else " ").join(kept)
+        words = _setting_words(key, value)
+        try:
+            kept = [_word_without_credentials(word) for word in words]
+        except ValueError:
+            stripped = None
+        else:
+            stripped = value if kept == words else ("," if key == "UV_FIND_LINKS" else " ").join(kept)
     if stripped != value and key not in _LOGGED_PIP_CREDENTIALS:
         _LOGGED_PIP_CREDENTIALS.add(key)
         if stripped is None:
