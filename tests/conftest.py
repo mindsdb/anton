@@ -724,6 +724,39 @@ def give_to_another_account() -> Iterator[Callable[..., int]]:
 
 
 @pytest.fixture
+def bind_mount() -> Iterator[Callable[..., None]]:
+    """Bind-mount a folder onto another with ``sudo -n mount --bind``, and unmount it afterwards.
+
+    A bind mount keeps the device of the filesystem it comes from, so only
+    Linux's mount ID tells it apart, and only root can make one. Linux only.
+    Skips without passwordless sudo, except where ``CI`` is set, where it
+    fails, so the case can't pass by not running, as `give_to_another_account`
+    does.
+    """
+    import shutil
+    import subprocess
+
+    if not sys.platform.startswith("linux"):
+        pytest.skip("Linux bind mounts")
+    if os.geteuid() == 0:
+        pytest.skip("root owns past every owner check")
+    sudo = shutil.which("sudo")
+    if not sudo or subprocess.run([sudo, "-n", "true"], capture_output=True).returncode != 0:
+        if os.environ.get("CI"):
+            pytest.fail("this case needs passwordless sudo to bind-mount a folder")
+        pytest.skip("needs passwordless sudo to bind-mount a folder")
+    mounted: list[str] = []
+
+    def mount(source, target) -> None:
+        subprocess.run([sudo, "-n", "mount", "--bind", str(source), str(target)], check=True)
+        mounted.append(str(target))
+
+    yield mount
+    for target in reversed(mounted):
+        subprocess.run([sudo, "-n", "umount", target], capture_output=True)
+
+
+@pytest.fixture
 def seen_with(monkeypatch) -> Callable[..., None]:
     """Make an entry's lstat and stat report other values, however the entry is reached.
 

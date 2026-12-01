@@ -1212,7 +1212,10 @@ def _keep_roots_entry(
     user can't replace them: anton reads them but can't save into them. So
     is a file in a folder a link of the user's leads to outside
     ``~/.anton``, such as ``~/.anton/memory -> ~/notes``, whose files keep
-    their inode and mode. They are recorded (`root_leftovers`), and so is a
+    their inode and mode, and a file on another filesystem or mount, such as
+    a folder bind-mounted at ``~/.anton/skills``
+    (`OwnEntryCheck._on_the_folders_mount`), whose file has a name outside
+    ``~/.anton`` too. They are recorded (`root_leftovers`), and so is a
     file whose copy couldn't be made, such as on a full disk, after a
     warning. A copy that fails with EACCES or EPERM says the user can't
     read the file after all, whatever its mode and the kernel's first answer
@@ -1457,7 +1460,11 @@ class OwnEntryCheck:
       (`is_own_hard_link`), and refused (`SecondNameKept`) when it can't be.
       A file in a folder that a link of the user's leads to outside the
       checked folder, such as ``~/.anton/memory -> ~/notes``, is left as it
-      is: a link's target outside the folder keeps its inode and mode.
+      is: a link's target outside the folder keeps its inode and mode. So
+      is a file on another filesystem or, on Linux, another mount, such as a
+      folder from elsewhere bind-mounted at ``~/.anton/skills``
+      (`_on_the_folders_mount`), and root's file there is recorded
+      (`root_leftovers`) instead of copied.
 
     Who counts as the user is `_Owners`' rule: on a filesystem that records no
     owner, the owner comparisons are skipped, for the reason `make_private_dir`
@@ -1492,6 +1499,8 @@ class OwnEntryCheck:
         self._passed_over: set[Path] = set()
         #: The links of root's or an administrator's that `require` took (`_RootLink.KEPT`).
         self._roots_links: set[Path] = set()
+        #: The checked folder's device and Linux mount ID (`_on_the_folders_mount`), read once.
+        self._folder_mount: tuple[int, str | None] | None = None
 
     def require(self, path: Path) -> bool:
         """Check the entry at ``path``; nothing at the name passes.
@@ -1546,7 +1555,11 @@ class OwnEntryCheck:
                 return True
             if self._cut_names:
                 try:
-                    in_users_folder = os.stat(path.parent).st_uid == os.getuid() and self._inside_folder(path.parent)
+                    in_users_folder = (
+                        os.stat(path.parent).st_uid == os.getuid()
+                        and self._inside_folder(path.parent)
+                        and self._on_the_folders_mount(path=path, st=st)
+                    )
                 except OSError as exc:
                     raise _owner_check_unfinished(path=path, what=shown, cause=exc) from exc
                 _keep_roots_entry(path=path, st=st, shown=shown, in_users_folder=in_users_folder)
@@ -1558,13 +1571,36 @@ class OwnEntryCheck:
             and not is_own_hard_link(st)
             and self._inside_folder(path.parent)
         ):
-            _give_single_name(path=path, st=st, shown=shown)
+            try:
+                on_the_folders_mount = self._on_the_folders_mount(path=path, st=st)
+            except OSError as exc:
+                raise _owner_check_unfinished(path=path, what=shown, cause=exc) from exc
+            if on_the_folders_mount:
+                _give_single_name(path=path, st=st, shown=shown)
         return True
 
     def _inside_folder(self, path: Path) -> bool:
         """Whether ``path`` is the checked folder or one below it, past every link, as a named folder the user linked elsewhere is not."""
         real = Path(os.path.realpath(path))
         return real.is_relative_to(os.path.realpath(self._folder))
+
+    def _on_the_folders_mount(self, *, path: Path, st: os.stat_result) -> bool:
+        """Whether the entry at ``path``, whose lstat is ``st``, sits on the checked folder's own filesystem and mount.
+
+        A folder another filesystem is mounted on in the checked folder has
+        another device. A bind mount of a folder from elsewhere, such as
+        ``~/.anton/skills``, keeps the device of the filesystem it comes
+        from, so on Linux its mount ID is compared too (`_path_mount`). A
+        file there has a name outside the checked folder, which a copy or a
+        cut would change, so `require` leaves such a file as it is. The
+        folder's device and mount are read once, past a link its own name
+        may be.
+        """
+        if self._folder_mount is None:
+            real = os.path.realpath(self._folder)
+            self._folder_mount = (os.stat(real).st_dev, _path_mount(real))
+        device, mount = self._folder_mount
+        return st.st_dev == device and (mount is None or _path_mount(path) == mount)
 
     def _through_roots_link(self, path: Path) -> bool:
         """Whether ``path`` was reached through a link of root's or an administrator's that `require` took."""

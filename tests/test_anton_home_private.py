@@ -3862,6 +3862,48 @@ def test_a_host_logs_each_entry_root_left_with_the_command(home, seen_with, priv
     ]
 
 
+@pytest.mark.parametrize("owner", ["user", "root"])
+def test_the_named_entry_check_leaves_a_file_on_a_folder_bind_mounted_into_the_home_as_it_is(
+    home, tmp_path, seen_with, hard_links_unprotected, private_host, bind_mount, owner
+):
+    """A folder from elsewhere bind-mounted at ~/.anton/skills keeps its filesystem's device; only its mount ID shows it.
+
+    Its files have names outside the home. A cut of the user's two-name file
+    or a copy of root's file would change what that outside name sees, so
+    the check of the entries anton reads leaves the file as it is, and the
+    start names root's file instead of copying it.
+    """
+    from anton.utils.private_dir import anton_home, left_unread, root_leftovers
+
+    outside = tmp_path / "outside-skills"
+    skill = outside / "report" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("---\nname: report\ndescription: Writes the weekly report\n---\nbody\n")
+    os.chmod(skill, 0o644)
+    if owner == "user":
+        os.link(skill, tmp_path / "other-name.md")
+    anton_dir = home / ".anton"
+    (anton_dir / "skills").mkdir(parents=True)
+    os.chmod(anton_dir, 0o700)
+    bind_mount(outside, anton_dir / "skills")
+    inside = anton_dir / "skills" / "report" / "SKILL.md"
+    before = os.lstat(inside)
+    if owner == "root":
+        seen_with(inside, st_uid=0)
+
+    anton_home()
+
+    after = os.lstat(inside)
+    assert (after.st_ino, after.st_nlink, stat.S_IMODE(after.st_mode)) == (
+        before.st_ino,
+        before.st_nlink,
+        0o644,
+    )
+    if owner == "root":
+        assert [leftover.shown for leftover in root_leftovers()] == [os.path.join(".anton", "skills", "report", "SKILL.md")]
+        assert not left_unread(inside)
+
+
 def test_a_second_name_of_roots_hosts_file_stays_refused(home):
     """The same, with root's real /etc/hosts, where the system lets any account link it, as macOS does."""
     from anton import cli
