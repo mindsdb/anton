@@ -797,6 +797,72 @@ def test_the_owner_only_list_passes_its_own_check(current):
     assert _sddl_is_owner_only(sddl=f".anton\r\n{built}\r\n", user_sid=_USER) is True
 
 
+#: Entries with a condition, as Windows writes them: a grant to Everyone
+#: that holds for members of Administrators, its object form, and a deny;
+#: and a callback deny written without its condition, which is no plain deny.
+_CONDITIONAL_ENTRIES = {
+    "XA": "(XA;OICI;FA;;;WD;(Member_of {SID(BA)}))",
+    "ZA": "(ZA;OICI;FA;bf967aba-0de6-11d0-a285-00aa003049e2;;WD;(Member_of {SID(BA)}))",
+    "XD": "(XD;OICI;0x2;;;S-1-5-21-9-9-9-1500;(Member_of {SID(BU)}))",
+    "XD-without-its-condition": "(XD;OICI;0x2;;;S-1-5-21-9-9-9-1500)",
+}
+
+
+@pytest.mark.parametrize("kind", list(_CONDITIONAL_ENTRIES))
+@pytest.mark.parametrize("where", ["before-the-owners", "after-the-owners"])
+def test_a_list_with_an_entry_that_has_a_condition_is_not_owner_only_until_the_apply_drops_it(kind, where):
+    """An entry with a condition could hold for any account, so the check fails on it wherever it sits.
+
+    The list the apply writes from it holds no such entry, whether it
+    allowed or denied, and passes the check, so the next start doesn't apply
+    it again.
+    """
+    from anton.utils.private_dir import _sddl_is_owner_only, owner_only_sddl
+
+    entry = _CONDITIONAL_ENTRIES[kind]
+    grants = _OWNER_ONLY.removeprefix("D:PAI")
+    sddl = f"D:PAI{entry}{grants}" if where == "before-the-owners" else f"{_OWNER_ONLY}{entry}"
+
+    assert _sddl_is_owner_only(sddl=sddl, user_sid=_USER) is False
+    built = owner_only_sddl(current=sddl, user_sid=_USER)
+    assert built == _OWNER_ONLY
+    assert _sddl_is_owner_only(sddl=f".anton\r\n{built}\r\n", user_sid=_USER) is True
+
+
+@pytest.mark.parametrize("kind", ["XD", "XA"])
+def test_a_plain_deny_entry_after_an_entry_with_a_condition_stays(kind):
+    """The list is read whole, so a plain deny entry after an entry with a condition is kept like any other."""
+    from anton.utils.private_dir import _sddl_is_owner_only, owner_only_sddl
+
+    deny = "(D;OICI;0x2;;;S-1-5-21-9-9-9-1501)"
+    current = f"D:AI{_CONDITIONAL_ENTRIES[kind]}{deny}(A;OICIID;0x1200a9;;;BU)"
+
+    built = owner_only_sddl(current=current, user_sid=_USER)
+
+    assert built == f"D:PAI{deny}(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})"
+    assert _sddl_is_owner_only(sddl=built, user_sid=_USER) is True
+
+
+@pytest.mark.parametrize(
+    "saved",
+    [
+        f"D:PAI(D;OICI;0x2;;;S-1-5-21-9-9-9-1500)(A;OICI;FA;;;{_USER}",
+        f"D:PAI(XA;OICI;FA;;;WD;(Member_of {{SID(BA)}})(D;OICI;0x2;;;S-1-5-21-9-9-9-1500)(A;OICI;FA;;;{_USER})",
+        f"D:PAI(A;OICI;FA;;;{_USER})junk",
+    ],
+    ids=["entry-never-closes", "condition-never-closes", "text-after-the-entries"],
+)
+def test_windows_a_list_it_cannot_read_whole_refuses_the_folder_before_any_change(tmp_path, icacls_calls, monkeypatch, saved):
+    """The apply keeps the folder's plain deny entries, so it never builds a list from one it read only in part."""
+    calls, _ = icacls_calls
+    _current_list(monkeypatch, saved)
+
+    with pytest.raises(PermissionError, match="its current list could not be read whole"):
+        Workspace(tmp_path).make_anton_dir_private()
+
+    assert calls == []
+
+
 @pytest.mark.parametrize(("sid", "alias", "expected"), [
     ("S-1-5-21-1-2-3-500", "LA", True),
     ("S-1-5-21-1-2-3-501", "LG", True),

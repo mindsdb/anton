@@ -3334,15 +3334,25 @@ def _run_system_tool(argv: list[str]) -> subprocess.CompletedProcess:
     )
 
 
-#: A folder's list in SDDL: its flags, such as ``P`` for one protected from
-#: its parent's, and its entries.
-_SDDL_DACL = re.compile(r"D:([A-Z]*)((?:\([^)]*\))*)")
-#: One ACE in SDDL: type, flags, rights, object, inherited object, SID.
-_SDDL_ACE = re.compile(r"\(([A-Z]+);([A-Z]*);([A-Za-z0-9]+);[^;)]*;[^;)]*;([A-Za-z0-9-]+)\)")
+#: The flags a folder's list may carry in SDDL before its first entry, such
+#: as ``P`` for one protected from its parent's. cowork's ``readSddlList``
+#: reads the same ones.
+_SDDL_DACL_FLAGS = re.compile(r"(?:NO_ACCESS_CONTROL|AI|AR|P)*")
+#: One ACE in SDDL: type, flags, rights, object, inherited object, SID. An
+#: entry with a condition carries a seventh field in parentheses of its
+#: own, so it never matches.
+_SDDL_ACE = re.compile(r"\(([A-Z]+);([A-Z]*);([A-Za-z0-9]+);[^;()]*;[^;()]*;([A-Za-z0-9-]+)\)")
 #: The kinds of entry that only take rights away: deny, object deny and
 #: callback deny. Every other kind in a folder's list allows something.
-#: cowork-server's ``_SDDL_DENY_KINDS`` is the same set.
+#: cowork-server's ``_SDDL_DENY_KINDS`` is the same set. A callback entry is
+#: one with a condition, which `_read_sddl` doesn't read, so a callback deny
+#: never reaches a check of this set here.
 _SDDL_DENY_KINDS = frozenset({"D", "OD", "XD"})
+#: The kinds of entry that carry a condition: callback allow, deny and audit,
+#: and their object forms. `_read_sddl` reads none of them, whether or not
+#: the condition is written out, so the check fails on each and the apply
+#: drops each, whether it allows or denies.
+_SDDL_CALLBACK_KINDS = frozenset({"XA", "XD", "XU", "ZA", "ZD", "ZU"})
 
 
 class _SddlEntry(NamedTuple):
@@ -3370,36 +3380,74 @@ class _SddlList(NamedTuple):
 
 
 def _read_sddl(sddl: str) -> _SddlList | None:
-    """The list ``sddl`` holds, as ``icacls /save`` writes it after the folder's name; None when it holds none."""
-    match = _SDDL_DACL.search(sddl)
-    if not match:
+    """The list ``sddl`` holds, alone or as ``icacls /save`` writes it after the folder's name; None when it holds none it reads whole.
+
+    The list is the line that starts with ``D:``: its flags, then its
+    entries, up to the end of the line or an ``S:`` list. Each entry is split
+    from the next by its parentheses, counting their depth, so an entry with
+    a condition, which holds parentheses of its own, is one entry, read as
+    None (`_SddlList.entries`), and so is a callback entry of any kind
+    (`_SDDL_CALLBACK_KINDS`). Every entry after it is still read. None when
+    no line starts with ``D:``, and when the list can't be read whole: an
+    entry never closes, or something other than an ``S:`` list follows the
+    entries. cowork's ``readSddlList`` reads a list the same way.
+    """
+    line = next((text for text in sddl.splitlines() if text.startswith("D:")), None)
+    if line is None:
         return None
+    flags = _SDDL_DACL_FLAGS.match(line, 2)
+    assert flags is not None  # The pattern matches the empty string.
+    at = flags.end()
     entries: list[_SddlEntry | None] = []
-    for text in re.findall(r"\([^)]*\)", match.group(2)):
-        parts = _SDDL_ACE.fullmatch(text)
-        if not parts:
-            entries.append(None)
-            continue
-        kind, flags, rights, sid = parts.groups()
-        # Each SDDL ACE flag is two letters, so "CIOI" holds CI and OI, not IO.
-        flag_set = frozenset(flags[i : i + 2] for i in range(0, len(flags), 2))
-        entries.append(_SddlEntry(text=text, kind=kind, flags=flag_set, rights=rights, sid=sid))
-    return _SddlList(flags=match.group(1), entries=entries)
+    while at < len(line) and line[at] == "(":
+        depth = 0
+        for end in range(at, len(line)):
+            if line[end] == "(":
+                depth += 1
+            elif line[end] == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+        else:
+            return None
+        entries.append(_sddl_entry(line[at : end + 1]))
+        at = end + 1
+    rest = line[at:]
+    if rest and not rest.startswith("S:"):
+        return None
+    return _SddlList(flags=flags.group(0), entries=entries)
+
+
+def _sddl_entry(text: str) -> _SddlEntry | None:
+    """One entry of a list, such as ``(A;OICI;FA;;;SY)``; None for one with a condition, a callback entry, or one this can't read."""
+    parts = _SDDL_ACE.fullmatch(text)
+    if not parts:
+        return None
+    kind, flags, rights, sid = parts.groups()
+    if kind in _SDDL_CALLBACK_KINDS:
+        return None
+    # Each SDDL ACE flag is two letters, so "CIOI" holds CI and OI, not IO.
+    flag_set = frozenset(flags[i : i + 2] for i in range(0, len(flags), 2))
+    return _SddlEntry(text=text, kind=kind, flags=flag_set, rights=rights, sid=sid)
 
 
 def owner_only_sddl(*, current: str, user_sid: str) -> str:
     """The owner-only list, in SDDL, that replaces the folder list ``current`` whole.
 
-    Each explicit deny entry ``current`` holds stays, first, as Windows
-    orders a list: it only takes rights away. Then SYSTEM, Administrators and
-    ``user_sid`` each get full control, which every file and folder below
-    inherits (`_OWNER_ONLY_SDDL_GRANTEES`). Nothing else stays: no inherited
-    entry, since the list is protected from its parent's, and no other allow
-    entry, such as OWNER RIGHTS or a grant to another account, whoever added
-    it. A deny entry of another kind, such as an object or a callback entry,
-    goes too, as in cowork-server's ``_owner_only_entries``: it could take
-    rights only from an account the list no longer grants any.
-    `_sddl_is_owner_only` accepts the result.
+    Each plain explicit deny entry (``D``) ``current`` holds stays, first,
+    as Windows orders a list, wherever it sat, an entry with a condition
+    before it included (`_read_sddl`): it only takes rights away. Then
+    SYSTEM, Administrators and ``user_sid`` each get full control, which
+    every file and folder below inherits (`_OWNER_ONLY_SDDL_GRANTEES`).
+    Nothing else stays: no inherited entry, since the list is protected from
+    its parent's, and no other allow entry, such as OWNER RIGHTS or a grant
+    to another account, whoever added it. An entry with a condition goes,
+    whether it allows or denies, and so does an object deny entry (``OD``):
+    the list grants only SYSTEM, Administrators and the user, so dropping a
+    deny entry only gives one of them more, never another account.
+    `_sddl_is_owner_only` accepts the result. A ``current`` this can't read
+    whole gives the three grants alone; `_apply_owner_only_acl` refuses such
+    a list before it builds anything from it.
     """
     read = _read_sddl(current)
     denials = [
@@ -3434,8 +3482,11 @@ def _sddl_is_owner_only(*, sddl: str, user_sid: str) -> bool:
     only ``SY``, ``BA`` and the user's own forms (`_sddl_forms`) name one of
     the three, so any other alias counts as another account, and the apply
     that follows writes a list that holds none. An entry this can't read
-    fails the check the same way. cowork-server's ``sddl_is_owner_only``
-    reads a list by the same rule.
+    fails the check the same way, wherever it sits: an entry with a
+    condition, such as ``XA``, ``ZA`` or ``XD``, which could hold for any
+    account, and any other callback entry (`_read_sddl`). So does a list
+    that can't be read whole. cowork-server's ``sddl_is_owner_only`` reads a
+    list by the same rule.
     """
     read = _read_sddl(sddl)
     if read is None or "P" not in read.flags:
@@ -3553,9 +3604,10 @@ def _volume_keeps_acls(*, path: Path) -> bool:
 def _apply_owner_only_acl(*, path: Path, user_sid: str) -> None:
     """Replace the folder's list whole with the owner-only one for ``user_sid`` (`owner_only_sddl`), or raise PrivateFolderRefused.
 
-    ``icacls /save`` writes the folder's list to a file first, for the deny
-    entries it keeps. A list that can't be read refuses the folder, since
-    the list that replaced it would drop them. Only the list in that file
+    ``icacls /save`` writes the folder's list to a file first, for the plain
+    deny entries it keeps. A list that can't be read, or can't be read whole
+    (`_read_sddl`), such as one whose entry never closes, refuses the
+    folder, since the list that replaced it would drop them. Only the list in that file
     changes: the folder's name stays as icacls wrote it, byte for byte. One
     ``icacls /restore`` call then sets the new list from the file
     (`icacls_restore_command`), and Windows passes its grants to every file
@@ -3569,6 +3621,8 @@ def _apply_owner_only_acl(*, path: Path, user_sid: str) -> None:
             if raw is None:
                 raise _list_not_applied(path=path, why="its current list could not be read")
             name, _, current = raw.decode("utf-16-le", "replace").partition("\r\n")
+            if _read_sddl(current) is None and any(line.startswith("D:") for line in current.splitlines()):
+                raise _list_not_applied(path=path, why="its current list could not be read whole")
             restored = f"{name}\r\n{owner_only_sddl(current=current, user_sid=user_sid)}\r\n"
             saved.write_bytes(restored.encode("utf-16-le"))
             result = _run_system_tool(icacls_restore_command(path=path, saved=saved))
