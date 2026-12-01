@@ -3123,6 +3123,45 @@ def test_a_link_from_the_home_to_a_folder_root_owns_stays_refused(home, tmp_path
     assert cli._secure_anton_home() is False
 
 
+@pytest.mark.parametrize("target", ["theirs", "roots-shared-folder", "mine"])
+def test_a_link_root_left_below_the_named_entries_counts_only_while_it_leads_to_the_users_own_entry(
+    home, tmp_path, seen_with, target
+):
+    """Only the walk sees what data_vault holds, and it follows no link, so it reads where root's link there leads.
+
+    The vault reads each record through its link: another account's file
+    would become a connection whose fields reach the chat.
+    """
+    from anton.core.datasources.data_vault import LocalDataVault
+
+    if target == "roots-shared-folder":
+        led_to = _roots(Path("/tmp").resolve())
+    else:
+        led_to = tmp_path / "elsewhere" / "postgres-prod"
+        led_to.parent.mkdir()
+        led_to.write_text('{"engine": "postgres", "name": "prod", "fields": {"host": "db.example.test"}}\n')
+        if target == "theirs":
+            seen_with(led_to, st_uid=os.getuid() + 1)
+    anton_dir = home / ".anton"
+    (anton_dir / "data_vault").mkdir(parents=True)
+    os.chmod(anton_dir, 0o700)
+    link = anton_dir / "data_vault" / "postgres-prod"
+    link.symlink_to(led_to)
+    seen_with(link, st_uid=0)
+
+    if target == "mine":
+        _walk_home_once(home)
+        assert [record["name"] for record in LocalDataVault().list_connections()] == ["prod"]
+        return
+    shown = os.path.join(".anton", "data_vault", "postgres-prod")
+    with pytest.raises(PermissionError, match=re.escape(f"{shown} is a link to a file anton can't confirm is yours")):
+        _walk_home_once(home)
+    result = _boot_cli(["--no-update", "version"])
+    assert result.exit_code == 0, result.output
+    assert f"{shown} is a link to a file anton can't confirm is yours" in _flat(result.output)
+    assert LocalDataVault().list_connections() == []
+
+
 def test_a_second_name_of_a_file_root_owns_stays_refused(home, seen_with, hard_links_unprotected):
     """On macOS any account can give root's file a second name in a folder it can write, as ~/.anton was.
 

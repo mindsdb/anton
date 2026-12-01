@@ -932,7 +932,8 @@ class _RootEntry(Enum):
     NOT_ROOT_MADE = "not-root-made"
     #: Root made it, and the user can use it: a folder the user can list and
     #: search, a link with one name, or a file with one name the user can
-    #: read. It counts as the user's.
+    #: read. It counts as the user's, and a link only while it leads to the
+    #: user's own entry.
     KEPT = "kept"
     #: Root made it, and the user can't read it: a folder the user can
     #: neither list nor search, or a file with one name the user can't read.
@@ -962,7 +963,7 @@ def _root_made(st: os.stat_result) -> _RootEntry:
     a link never does.
     """
     if stat.S_ISLNK(st.st_mode):
-        # Its target is checked on its own, and must be the user's.
+        # Its target is read on its own, and must be the user's (`OwnEntryCheck`, `_TreeWalk`).
         return _RootEntry.KEPT if st.st_nlink == 1 else _RootEntry.NOT_ROOT_MADE
     if stat.S_ISDIR(st.st_mode):
         need = stat.S_IROTH | stat.S_IXOTH
@@ -1086,9 +1087,8 @@ def _keep_roots_entry(
     ``~/.anton``, such as ``~/.anton/memory -> ~/notes``, whose files keep
     their inode and mode. They are recorded (`root_leftovers`), and so is a
     file whose copy couldn't be made, such as on a full disk, after a
-    warning. A link of root's leads to the user's own file
-    (`OwnEntryCheck`), or is never followed (`check_private_tree_once`), so
-    it is used as it is.
+    warning. A link of root's is used as it is: the checks take it only
+    when it leads to the user's own entry (`OwnEntryCheck`, `_TreeWalk`).
     """
     if stat.S_ISLNK(st.st_mode):
         return
@@ -1299,11 +1299,7 @@ class OwnEntryCheck:
             raise _owner_check_unfinished(path=path, what=shown, cause=exc) from exc
         if stat.S_ISLNK(st.st_mode) or _is_name_surrogate(st):
             if not (owned and self._owns_target(path=path, shown=shown)):
-                raise PrivateFolderRefused(
-                    errno.EACCES,
-                    f"{shown} is a link to a file anton can't confirm is yours. Remove the link to let anton use this folder",
-                    str(path),
-                )
+                raise _link_not_confirmed(path=path, shown=shown)
             return True
         root_entry = self._owners.root_entry(st)
         if not owned:
@@ -1440,7 +1436,10 @@ def check_private_tree_once(
     user can use it, and a file of root's in a folder of the user's is
     replaced with the user's own copy (`_keep_roots_entry`); one the user
     can't read is passed over, never entered or read, and recorded
-    (`left_unread`), so it refuses nothing (`_Owners.root_entry`).
+    (`left_unread`), so it refuses nothing (`_Owners.root_entry`). A link
+    of root's is never followed either, but its target is read: the walk
+    refuses it, as `OwnEntryCheck` does, unless it leads to the user's own
+    entry.
 
     It gives each regular file of the user's with a second name a single name
     (`cut_extra_names`), unless only the user can have made that name
@@ -1580,6 +1579,12 @@ class _TreeFolder:
         if self._fd is None:
             return os.lstat(self.entry(name))
         return os.stat(name, dir_fd=self._fd, follow_symlinks=False)
+
+    def stat(self, name: str) -> os.stat_result:
+        """The stat of what the entry ``name`` leads to, past every link."""
+        if self._fd is None:
+            return os.stat(self.entry(name))
+        return os.stat(name, dir_fd=self._fd)
 
     def open(self, name: str, flags: int, mode: int = 0o777) -> int:
         if self._fd is None:
@@ -1812,9 +1817,13 @@ class _TreeWalk:
                 # A Windows lstat reports uid 0 for every file; the owner there is a SID.
                 uid = None if _IS_WINDOWS else st.st_uid
                 raise PrivateFolderRefused(errno.EACCES, _another_account(shown, uid=uid), str(path))
-            if stat.S_ISLNK(st.st_mode) or _is_name_surrogate(st):
-                continue
             roots = root_entry is _RootEntry.KEPT
+            if stat.S_ISLNK(st.st_mode) or _is_name_surrogate(st):
+                # Never followed. Root's link counts only when it leads to the
+                # user's own entry, as `OwnEntryCheck` requires of every link.
+                if roots and not self._leads_to_users_own(folder=folder, name=name, shown=shown):
+                    raise _link_not_confirmed(path=path, shown=shown)
+                continue
             if stat.S_ISDIR(st.st_mode):
                 if roots:
                     _keep_roots_entry(path=path, st=st, shown=shown, in_users_folder=False)
@@ -1885,11 +1894,39 @@ class _TreeWalk:
                 raise self._unfinished(exc) from exc
         return child
 
+    def _leads_to_users_own(self, *, folder: _TreeFolder, name: str, shown: str) -> bool:
+        """Whether the link ``name`` in ``folder``, which root owns, leads to the user's own entry.
+
+        The target is read through the folder's descriptor, past every link,
+        as `OwnEntryCheck._owns_target` reads a link it follows. A link that
+        leads nowhere, or where the user can't look, leads to nothing of the
+        user's; any other error stops the walk with a message that says to
+        try again.
+        """
+        try:
+            target = folder.stat(name)
+        except (FileNotFoundError, NotADirectoryError, PermissionError):
+            return False
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                return False
+            raise self._unfinished(exc) from exc
+        return self._owners.is_users(path=folder.entry(name), st=target, shown=shown, follow=True)
+
     def _shown(self, path: Path) -> str:
         return os.path.relpath(path, self._shown_from)
 
     def _unfinished(self, cause: OSError) -> PrivateFolderRefused:
         return _walk_unfinished(path=self._root.path, shown_from=self._shown_from, cause=cause)
+
+
+def _link_not_confirmed(*, path: Path, shown: str) -> PrivateFolderRefused:
+    """Why a folder is refused for a link whose target isn't the user's own (`OwnEntryCheck`, `_TreeWalk`)."""
+    return PrivateFolderRefused(
+        errno.EACCES,
+        f"{shown} is a link to a file anton can't confirm is yours. Remove the link to let anton use this folder",
+        str(path),
+    )
 
 
 def _entry_unreadable(*, path: Path, shown: str) -> PrivateFolderRefused:
