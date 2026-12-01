@@ -284,6 +284,31 @@ async def handle_approve_held_write(session: ChatSession, tc_input: dict) -> Too
         return await approve_held_write(session, relay, pending_id=pending_id)
 
 
+async def _finish_cancel(relay: WriteRelay, pending_id: str) -> str | None:
+    """Keep cancelling a held request through repeated Stops before `WriteRelay.__aexit__`
+    closes the HTTP client underneath it."""
+    pending = asyncio.ensure_future(_cancel(relay, pending_id))
+    while not pending.done():
+        try:
+            await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            continue
+    return pending.result()
+
+
+def _uncertain_held_ids(session: ChatSession) -> set[str]:
+    """Held request ids for which an earlier call may have streamed a card whose
+    cancel was not confirmed, so a later call must never claim 'Nothing was sent'."""
+    ids = getattr(session, "_uncertain_held_write_ids", None)
+    if not isinstance(ids, set):
+        ids = set()
+        try:
+            setattr(session, "_uncertain_held_write_ids", ids)
+        except AttributeError:
+            pass
+    return ids
+
+
 async def approve_held_write(
     session: ChatSession,
     relay: WriteRelay,
@@ -312,8 +337,10 @@ async def approve_held_write(
         return _outcome(
             f"The {_request(held)} isn't waiting for approval any more. {_state_text(held)}",
         )
+    uncertain_ids = _uncertain_held_ids(session)
+    prior_uncertain = pending_id in uncertain_ids
     if held.expires_at < time.time() + _answer_window(session, poll_limit_s):
-        return await _too_late_to_ask(relay, held)
+        return await _too_late_to_ask(relay, held, prior_uncertain=prior_uncertain)
     try:
         choice = await ask_approval_choice(
             session, held.card_text,
@@ -326,11 +353,16 @@ async def approve_held_write(
         # The turn stopped with the card open. Drop the request now rather
         # than let it hold one of the relay's slots until it expires; a late
         # answer reaches no open question, so nothing can approve it.
-        await asyncio.shield(_cancel(relay, pending_id))
+        await _finish_cancel(relay, pending_id)
         raise
     if choice.cause is not None:
         _log(pending_id, choice.cause)
-        return await _drop_unapproved(relay, held, choice.cause)
+        outcome = await _drop_unapproved(relay, held, choice.cause, prior_uncertain=prior_uncertain)
+        if outcome.reason == "":
+            uncertain_ids.add(pending_id)
+        else:
+            uncertain_ids.discard(pending_id)
+        return outcome
     return await _await_send(relay, held, poll_interval_s=poll_interval_s, poll_limit_s=poll_limit_s)
 
 
@@ -342,13 +374,17 @@ def _answer_window(session: ChatSession, poll_limit_s: float) -> float:
     return (timeout if isinstance(timeout, (int, float)) else 0) + poll_limit_s
 
 
-async def _too_late_to_ask(relay: WriteRelay, held: HeldRequest) -> ToolOutcome:
+async def _too_late_to_ask(
+    relay: WriteRelay, held: HeldRequest, *, prior_uncertain: bool = False,
+) -> ToolOutcome:
     """Cancel a held request that would expire before the user could answer
     its card and the relay send it, so an Approve can't come too late."""
     state = await _cancel(relay, held.pending_id)
     if state not in (None, "cancelled", "expired", _UNCONFIRMED):
         return await _moved_on(relay, held, f"The {_request(held)} isn't waiting for approval any more.")
     if state == _UNCONFIRMED:
+        if prior_uncertain:
+            return _uncancelled(held, "timeout")
         # No card was streamed, so no approval exists to send it.
         _log(held.pending_id, "expires before a card could be answered, the cancel failed")
         dropped = ". anton asked the write relay to cancel it and got no answer, so it expires unsent"
@@ -362,7 +398,9 @@ async def _too_late_to_ask(relay: WriteRelay, held: HeldRequest) -> ToolOutcome:
     )
 
 
-async def _drop_unapproved(relay: WriteRelay, held: HeldRequest, cause: RefusalCause) -> ToolOutcome:
+async def _drop_unapproved(
+    relay: WriteRelay, held: HeldRequest, cause: RefusalCause, *, prior_uncertain: bool = False,
+) -> ToolOutcome:
     """Cancel a held request whose card closed with no approval, and report
     it. Cowork may have taken an Approve just before the question failed or
     timed out, so a relay that answers with a later state is reported as it
@@ -371,11 +409,11 @@ async def _drop_unapproved(relay: WriteRelay, held: HeldRequest, cause: RefusalC
     if state in (None, "cancelled", "expired"):
         return _refusal(held, cause)
     if state == _UNCONFIRMED:
-        # A question that failed or timed out can have ended after Cowork
-        # took an Approve: a host's elicitor may report a timeout while the
-        # tester's answer is accepted. On any other cause no approval exists
-        # to send it.
-        return _uncancelled(held, cause) if cause in ("error", "timeout") else _refusal(held, cause)
+        # A question that failed or timed out — or a repeat call for a request
+        # whose earlier card ended uncertain — can have an approval in flight.
+        if cause in ("error", "timeout") or prior_uncertain:
+            return _uncancelled(held, cause)
+        return _refusal(held, cause)
     return await _moved_on(
         relay, held,
         f"anton saw no approval for the {_request(held)} ({refusal_why(cause)}), but the write relay had "
@@ -422,12 +460,20 @@ async def _await_send(
     deadline = loop.time() + poll_limit_s
     last = held
     while True:
-        await asyncio.sleep(poll_interval_s)
         try:
-            current = await relay.held(held.pending_id)
-        except RelayUnavailable:
-            # One missed read; the next may answer.
-            current = last
+            await asyncio.sleep(poll_interval_s)
+            try:
+                current = await relay.held(held.pending_id)
+            except RelayUnavailable:
+                # One missed read; the next may answer.
+                current = last
+        except asyncio.CancelledError:
+            # Turn stopped while waiting for approval to reach the relay:
+            # cancel a still-pending request so a late signed approval does
+            # not send the write after Stop.
+            if last.state == "pending":
+                await _finish_cancel(relay, held.pending_id)
+            raise
         if current is None:
             return _unconfirmed(held, approved)
         last = current
