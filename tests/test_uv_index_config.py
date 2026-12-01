@@ -133,3 +133,33 @@ def test_no_config_matches_uv_boolean_discovery(tmp_path, value, enabled):
     file.write_text('resolution="lowest"\n')
     files = sandbox._uv_config_files({"UV_NO_CONFIG": value}, tmp_path)
     assert (file in files) == enabled
+
+
+def test_a_host_index_that_needs_the_client_certificate_is_routed_without_other_credentials(tmp_path):
+    """uv's SSL_CLIENT_CERT never reaches agent code, so only the relay can present it."""
+    from anton.core.backends.sandbox import routed_index_options
+    from anton.core.backends.uv_config import routed_uv_config
+
+    host, project = "https://idx.corp/simple", "https://project.example/simple"
+    routes = []
+
+    def route(url, *, username, password):
+        routes.append(url)
+        return "http://relay/" + url.split("://")[1]
+
+    env = {"UV_INDEX_URL": host, "UV_EXTRA_INDEX_URL": project}
+    options, moved = routed_index_options(env, installer="uv", route=route, server_env=env, always_route={host}, cwd=tmp_path)
+    assert routes == [host]
+    assert moved == {"UV_INDEX_URL"} and options == ["--index-url", "http://relay/idx.corp/simple"]
+    assert routed_index_options(env, installer="uv", route=route, server_env=env, cwd=tmp_path) == ([], set())
+
+    config = tmp_path / "uv.toml"
+    config.write_text(f'[[index]]\nname = "corp"\nurl = "{host}"\n\n[[index]]\nname = "other"\nurl = "{project}"\n')
+    server_env = {"UV_CONFIG_FILE": str(config)}
+    routes.clear()
+    with routed_uv_config(server_env, server_env, route, cwd=tmp_path, always_route={host}) as override:
+        assert override is not None and routes == [host]
+        text = open(override).read()
+    assert "http://relay/idx.corp/simple" in text and project in text
+    with routed_uv_config(server_env, server_env, route, cwd=tmp_path) as override:
+        assert override is None

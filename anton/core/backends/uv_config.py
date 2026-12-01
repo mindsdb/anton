@@ -6,7 +6,7 @@ import datetime
 import json
 import tempfile
 import tomllib
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -100,8 +100,15 @@ def _literal(value) -> str:
 
 
 @contextmanager
-def routed_uv_config(env: Mapping[str, str], server_env: Mapping[str, str], route: Callable, *, cwd: Path | None = None):
-    """Yield a config override only if uv needs to use the relay for a configured index."""
+def routed_uv_config(
+    env: Mapping[str, str], server_env: Mapping[str, str], route: Callable, *, cwd: Path | None = None,
+    always_route: Collection[str] = (),
+):
+    """Yield a config override only if uv needs to use the relay for a configured index.
+
+    ``always_route`` are index URLs routed even with no credentials
+    (``sandbox.routed_index_options``).
+    """
     settings = _config(server_env, cwd or Path.cwd())
     if not settings:
         yield None
@@ -132,7 +139,7 @@ def routed_uv_config(env: Mapping[str, str], server_env: Mapping[str, str], rout
             user, password = None, None
             if (name, url) in sandbox._TRUSTED_INDEX_URLS:
                 user, password = sandbox._named_index_credentials(server_env, name)
-            if user is None and password is None and not sandbox._has_credentials(url):
+            if user is None and password is None and not sandbox._has_credentials(url) and url not in always_route:
                 continue
             index["url"] = route(url, username=user, password=password)
             # "always" applies to the upstream. The local relay can authenticate
@@ -144,7 +151,7 @@ def routed_uv_config(env: Mapping[str, str], server_env: Mapping[str, str], rout
         # Older uv settings can carry credentials as well, including in [pip].
         def relay_url(url: str) -> str:
             nonlocal changed
-            if sandbox._has_credentials(url):
+            if sandbox._has_credentials(url) or url in always_route:
                 changed = True
                 return route(url, username=None, password=None)
             return url
