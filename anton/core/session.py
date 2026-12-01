@@ -3645,6 +3645,7 @@ class ChatSession:
             scratchpad_tool.description = lean_scratchpad_description(
                 internet_research=getattr(self, "_internet_research_enabled", True),
                 classify=getattr(self, "_classify_enabled", True),
+                web_search=getattr(self, "_scratchpad_web_search_enabled", True),
             )
         pkg_list = self._scratchpads.available_packages
         if pkg_list:

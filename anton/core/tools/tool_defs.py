@@ -286,13 +286,14 @@ def lean_tool_description(tool: dict, tools: dict[str, dict]) -> str | None:
     return LEAN_TOOL_DESCRIPTIONS.get(name)
 
 
-def lean_scratchpad_description(*, internet_research: bool = True, classify: bool = True) -> str:
+def lean_scratchpad_description(*, internet_research: bool = True, classify: bool = True,
+                                web_search: bool = True) -> str:
     """The scratchpad's short description for the lean prompt; it offers only the helpers the session has."""
     helpers = ["get_llm() (llm.complete and llm.generate_object take keyword arguments system= and messages=)",
                "agentic_loop(system=, user_message=, tools=, handle_tool=)"]
     if classify:
         helpers.append("classify(texts, categories) and classify_yes_no(texts, question)")
-    if internet_research:
+    if internet_research and web_search:
         helpers.append("web_search(query)")
     helpers.append("sample(var)")
     text = (
