@@ -987,7 +987,7 @@ def test_the_index_proxy_takes_the_password_for_a_bare_user_name_from_netrc(tmp_
     assert [decode(a) for a in auth] == ["robot:from-netrc", "token-only:", "robot:given", "robot:"]
 
 
-def test_pip_config_proxy_is_read_from_the_files_pip_reads_on_each_platform(tmp_path, monkeypatch):
+def test_user_pip_config_does_not_choose_the_host_relays_transport(tmp_path, monkeypatch):
     from anton.core.backends import sandbox
 
     support = tmp_path / "Library" / "Application Support" / "pip"
@@ -995,14 +995,14 @@ def test_pip_config_proxy_is_read_from_the_files_pip_reads_on_each_platform(tmp_
     (support / "pip.conf").write_text("[global]\nproxy = http://mac.corp:8080\n")
     monkeypatch.setattr(sandbox.Path, "home", classmethod(lambda cls: tmp_path))
     monkeypatch.setattr(sandbox.sys, "platform", "darwin")
-    assert sandbox._pip_config_settings({}).get("PIP_PROXY") == "http://mac.corp:8080"
+    assert sandbox._pip_config_settings({}).get("PIP_PROXY") is None
     monkeypatch.setattr(sandbox.sys, "platform", "linux")
     assert sandbox._pip_config_settings({}).get("PIP_PROXY") is None
     legacy = tmp_path / "pip"
     legacy.mkdir()
     (legacy / "pip.ini").write_text("[global]\nproxy = http://win.corp:3128\n")
     monkeypatch.setattr(sandbox.sys, "platform", "win32")
-    assert sandbox._pip_config_settings({"APPDATA": str(tmp_path / "none")}).get("PIP_PROXY") == "http://win.corp:3128"
+    assert sandbox._pip_config_settings({"APPDATA": str(tmp_path / "none")}).get("PIP_PROXY") is None
 
 
 def test_the_index_proxy_uses_the_proxy_pip_reads_from_its_config_file(tmp_path, monkeypatch):
@@ -1316,10 +1316,11 @@ async def test_only_host_https_sources_use_the_installers_certificate(tmp_path, 
         from anton.core.backends import sandbox
 
         config = tmp_path / "pip.conf"
-        config.write_text(f"[global]\nindex-url={index}\nclient-cert=host.pem\ncert=corp-ca.pem\ntrusted-host=mirror.example\n")
+        config.write_text(f"[global]\nindex_url={index}\nextra_index_url=https://extra.example/simple\n--client_cert=~/host.pem\ncert=~/corp-ca.pem\ntrusted-host=mirror.example\n")
         monkeypatch.setattr(sandbox, "_STARTUP_PIP_SETTINGS", sandbox._pip_config_settings({"PIP_CONFIG_FILE": str(config)}))
         monkeypatch.delenv(certificate)
         monkeypatch.delenv("PIP_INDEX_URL")
+        monkeypatch.delenv("PIP_EXTRA_INDEX_URL", raising=False)
         monkeypatch.delenv("PIP_CERT", raising=False)
         monkeypatch.delenv("PIP_TRUSTED_HOST", raising=False)
     routes = []
@@ -1327,9 +1328,9 @@ async def test_only_host_https_sources_use_the_installers_certificate(tmp_path, 
 
     class Relay:
         def __init__(self, transport):
-            assert transport.client_cert == "host.pem"
+            assert transport.client_cert == (str(Path.home() / "host.pem") if from_config else "host.pem")
             if from_config:
-                assert transport.ca == "corp-ca.pem"
+                assert transport.ca == str(Path.home() / "corp-ca.pem")
                 assert transport.insecure_hosts == ("mirror.example",)
 
         def __enter__(self):
@@ -1351,6 +1352,9 @@ async def test_only_host_https_sources_use_the_installers_certificate(tmp_path, 
     async def record(*argv, env, **kwargs):
         if installer == "pip":
             assert argv[argv.index("--client-cert") + 1] == ""
+            if from_config:
+                assert "--extra-index-url" not in argv
+                assert env["PIP_EXTRA_INDEX_URL"] == "http://localhost/fixture"
         child.update(env)
         return Done()
 
