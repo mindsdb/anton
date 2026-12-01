@@ -613,9 +613,11 @@ def index_transport(env: Mapping[str, str], *, installer: str) -> tuple[str | No
             return None
 
     if installer == "pip":
+        ca = first("PIP_CERT") or _STARTUP_PIP_SETTINGS.get("PIP_CERT")
+        client = first("PIP_CLIENT_CERT") or _STARTUP_PIP_SETTINGS.get("PIP_CLIENT_CERT")
         return (
-            first("PIP_CERT") or _STARTUP_PIP_SETTINGS.get("PIP_CERT") or first("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"),
-            first("PIP_CLIENT_CERT") or _STARTUP_PIP_SETTINGS.get("PIP_CLIENT_CERT"),
+            os.path.expanduser(ca) if ca else first("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"),
+            os.path.expanduser(client) if client else None,
             http_only(pip_proxy_setting(env)),
         )
     proxy = None if first("HTTPS_PROXY", "https_proxy") else first("ALL_PROXY", "all_proxy")
