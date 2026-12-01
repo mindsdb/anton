@@ -564,15 +564,16 @@ _INDEX_OPTIONS = {
 
 
 def _has_credentials(word: str) -> bool:
-    """Whether an index setting's URL carries a password or token. A user name
-    alone is no secret: the installer needs it to ask its keyring or ``.netrc``
-    for the password. A URL that can't be parsed counts as credentialed, so it
-    never reaches the environment."""
+    """Whether an index setting's URL carries a user name, password or token. A
+    user name alone may be the token itself (pip's single-token form), so such a
+    URL is routed too; the index proxy looks the password up as the installer
+    would. A URL that can't be parsed counts as credentialed, so it never
+    reaches the environment."""
     name, sep, rest = word.partition("=")
     url = rest if sep and "://" not in name else word
     try:
         parts = urlsplit(url)
-        return bool(parts.scheme and parts.netloc) and (parts.password is not None or bool(parts.query))
+        return bool(parts.scheme and parts.netloc) and (parts.username is not None or parts.password is not None or bool(parts.query))
     except ValueError:
         return True
 
@@ -637,10 +638,20 @@ def _pip_config_proxy(env: Mapping[str, str]) -> str | None:
 
     home = Path.home()
     if sys.platform == "win32":
-        files = [Path(env.get("PROGRAMDATA", "")) / "pip" / "pip.ini", Path(env.get("APPDATA", "")) / "pip" / "pip.ini"]
+        files = [
+            Path(env.get("PROGRAMDATA", "")) / "pip" / "pip.ini",
+            home / "pip" / "pip.ini",
+            Path(env.get("APPDATA", "")) / "pip" / "pip.ini",
+        ]
     else:
         config_home = Path(env.get("XDG_CONFIG_HOME") or home / ".config")
-        files = [Path("/etc/xdg/pip/pip.conf"), Path("/etc/pip.conf"), home / ".pip" / "pip.conf", config_home / "pip" / "pip.conf"]
+        files = [Path("/etc/xdg/pip/pip.conf"), Path("/etc/pip.conf")]
+        if sys.platform == "darwin":
+            files.append(Path("/Library/Application Support/pip/pip.conf"))
+        files += [home / ".pip" / "pip.conf"]
+        if sys.platform == "darwin":
+            files.append(home / "Library" / "Application Support" / "pip" / "pip.conf")
+        files.append(config_home / "pip" / "pip.conf")
     if env.get("PIP_CONFIG_FILE"):
         files.append(Path(env["PIP_CONFIG_FILE"]))
     proxy = None
@@ -764,7 +775,6 @@ def routed_index_options(
         held_by_server = server_env.get(name, "").strip()
         server_words = _setting_words(name, held_by_server) if is_list else [held_by_server]
         routed: list[str] = []
-        keeps_user_name = False
         for word in words:
             index_name, sep, url = word.partition("=")
             if not (sep and "://" not in index_name):
@@ -781,9 +791,6 @@ def routed_index_options(
                 continue
             if username is None and password is None and not _has_credentials(url):
                 routed.append(word)
-                # The environment filter would strip a user name too, and the
-                # installer needs it; it goes on the command line instead.
-                keeps_user_name = keeps_user_name or _word_without_credentials(word) != word
                 continue
             try:
                 proxied = route(url, username=username, password=password)
@@ -791,7 +798,7 @@ def routed_index_options(
                 # A URL no installer could parse either; leave it out.
                 continue
             routed.append(f"{index_name}={proxied}" if index_name else proxied)
-        if routed == words and not keeps_user_name:
+        if routed == words:
             continue
         moved.add(name)
         for word in routed:
