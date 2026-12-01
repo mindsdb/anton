@@ -155,3 +155,40 @@ def test_malformed_json_response_maps_to_unavailable_and_records(monkeypatch):
     with pytest.raises(StateUnavailable):
         d.put({"pk": "p", "sk": "s"}, if_not_exists=False, if_version=None)
     assert pop_last_state_error() == "StateUnavailable"
+
+
+@pytest.mark.parametrize("payload", [b"null", b"[]", b'"oops"', b"42"])
+def test_non_object_error_json_maps_to_unavailable_and_records(monkeypatch, payload):
+    import io
+    import urllib.error
+    import urllib.request
+
+    def boom(req, timeout=None):
+        raise urllib.error.HTTPError("https://broker/_state", 502, "Bad Gateway", {}, io.BytesIO(payload))
+
+    monkeypatch.setattr(urllib.request, "urlopen", boom)
+    d = HTTPDriver(url="https://broker/_state", token="t.sig", schema=_S)
+    with pytest.raises(StateUnavailable):
+        d.put({"pk": "p", "sk": "s"}, if_not_exists=False, if_version=None)
+    assert pop_last_state_error() == "StateUnavailable"
+
+
+def test_truncated_broker_response_maps_to_unavailable_and_records(monkeypatch):
+    import http.client
+    import urllib.request
+
+    class _Cut:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            raise http.client.IncompleteRead(b"{", 10)
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: _Cut())
+    d = HTTPDriver(url="https://broker/_state", token="t.sig", schema=_S)
+    with pytest.raises(StateUnavailable):
+        d.put({"pk": "p", "sk": "s"}, if_not_exists=False, if_version=None)
+    assert pop_last_state_error() == "StateUnavailable"
