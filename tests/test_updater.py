@@ -67,36 +67,6 @@ def test_different_tag_is_not_suppressed(monkeypatch, tmp_path):
     assert calls["install"] == 1  # newer tag → install attempted
 
 
-def test_an_update_refused_over_anton_s_python_folder_says_why(monkeypatch, tmp_path):
-    """The refusal names the folder and what to do; a bare "Update failed" would leave the user to guess."""
-    from anton.utils.private_dir import PrivateFolderRefused
-
-    _stub_env(monkeypatch, tmp_path, latest_tag="v9.9.9.9.9", local_version="2.0.0")
-    message = "Another account on this computer could have changed /h/.anton-python. Run the installer again"
-
-    def refuse(tag):
-        raise PrivateFolderRefused(13, message, "/h/.anton-python")
-
-    monkeypatch.setattr(updater, "_install_release", refuse)
-    result: dict = {}
-    updater._check_and_update(result, settings=None)
-
-    assert result["messages"][-1] == f"  [dim]Update failed: {message}[/]"
-    assert "new_version" not in result
-
-
-def test_an_update_waits_for_the_rebuild_onto_anton_s_own_python(monkeypatch, tmp_path):
-    """The first start's check makes the environment again on anton's own interpreter, with the time that takes."""
-    calls = _stub_env(monkeypatch, tmp_path, latest_tag="v9.9.9.9.9", local_version="2.0.0")
-    monkeypatch.setattr("anton.tool_environment.waits_for_private_python", lambda: True)
-
-    result: dict = {}
-    updater._check_and_update(result, settings=None)
-
-    assert calls["install"] == 0
-    assert "new_version" not in result
-
-
 def test_skip_marker_written_on_version_mismatch(monkeypatch, tmp_path):
     # Install "succeeds" but the verified version still diverges from the tag →
     # record the tag so the next launch doesn't reinstall it again.

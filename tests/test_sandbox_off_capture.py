@@ -4,9 +4,7 @@ Each test captures one real spawn site's argv, environment, cwd and keyword
 arguments under a fixed parent environment, and compares them with literal
 expectations. Every spawn is the call it was before the sandbox existed,
 except the cell's environment: it is the allowlisted one unless the pad is
-built for the CLI, which keeps the server's. The package install with uv
-also reads anton's own cache under a umask of 077, since uv's shared cache
-may hold a file another account changed.
+built for the CLI, which keeps the server's.
 """
 
 from __future__ import annotations
@@ -191,20 +189,15 @@ def test_the_venv_health_check_is_unchanged(tmp_path, monkeypatch, parent_env):
     assert calls == [(([pad._venv_python, "-c", "print('ok')"],), {"capture_output": True, "timeout": 5})]
 
 
-_PRIVATE_CACHE = ("--cache-dir", "/home/anton/.local/share/uv/.anton-cache")
-
-
 @pytest.mark.parametrize(
-    ("uv", "expected_argv", "umask"),
+    ("uv", "expected_argv"),
     [
-        # Popen's default umask: the child keeps the parent's.
-        (None, lambda py: (py, "-m", "pip", "install", "--no-input", "pandas"), -1),
-        ("/fake/uv", lambda py: ("/fake/uv", "pip", "install", "--python", py, *_PRIVATE_CACHE, "pandas"), 0o077),
+        (None, lambda py: (py, "-m", "pip", "install", "--no-input", "pandas")),
+        ("/fake/uv", lambda py: ("/fake/uv", "pip", "install", "--python", py, "pandas")),
     ],
 )
-async def test_the_package_install_is_unchanged(tmp_path, monkeypatch, parent_env, uv, expected_argv, umask):
+async def test_the_package_install_is_unchanged(tmp_path, monkeypatch, parent_env, uv, expected_argv):
     monkeypatch.setattr(LocalScratchpadRuntime, "_find_uv", staticmethod(lambda: uv))
-    monkeypatch.setattr("anton.tool_environment.private_cache_args", lambda: list(_PRIVATE_CACHE))
     pad = _pad(tmp_path)
     monkeypatch.setattr(pad, "_verify_venv_python", lambda: True)
     calls: list[tuple[tuple, dict]] = []
@@ -222,7 +215,6 @@ async def test_the_package_install_is_unchanged(tmp_path, monkeypatch, parent_en
                 "stdout": asyncio.subprocess.PIPE,
                 "stderr": asyncio.subprocess.STDOUT,
                 "env": {**_environ(), "PYTHONUTF8": "1"},
-                "umask": umask,
             },
         )
     ]

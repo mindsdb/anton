@@ -3337,23 +3337,6 @@ def test_mount_permissions_alone_do_not_trigger_scratchpad_cleanup(tmp_path, mon
 
 
 @_posix_only
-def test_cleanup_stops_at_a_bind_mount_on_the_same_device(tmp_path, monkeypatch):
-    from anton.utils import private_dir
-
-    tree = tmp_path / "cache"
-    mount = tree / "mounted"
-    mount.mkdir(parents=True)
-    data = mount / "keep.txt"
-    data.write_text("keep")
-    mounted = mount.stat()
-    monkeypatch.setattr(private_dir, "_mount_id", lambda fd: "2" if os.path.samestat(os.fstat(fd), mounted) else "1")
-
-    with pytest.raises(OSError, match="mount point"):
-        private_dir.remove_tree_on_parent_mount(tree)
-    assert data.read_text() == "keep"
-
-
-@_posix_only
 def test_a_scratchpad_folder_the_walk_cannot_remove_refuses_the_folder_and_the_next_start_tries_again(
     tmp_path, umask_022, monkeypatch
 ):

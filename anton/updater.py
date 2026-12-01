@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -11,12 +10,8 @@ import threading
 import time
 import urllib.request
 from pathlib import Path
-from typing import NamedTuple
-
-from rich.markup import escape
 
 from anton.utils.private_dir import (
-    PrivateFolderRefused,
     anton_dir_refused,
     require_private_home,
     write_text_with_umask_mode,
@@ -86,12 +81,6 @@ def _check_and_update(result: dict, settings) -> None:
     if shutil.which("uv") is None:
         return
 
-    from anton.tool_environment import waits_for_private_python
-
-    if waits_for_private_python():
-        # The next start's check moves the environment onto anton's own interpreter first.
-        return
-
     latest_tag = _fetch_latest_release_tag()
     if not latest_tag:
         return
@@ -134,10 +123,6 @@ def _check_and_update(result: dict, settings) -> None:
 
     try:
         proc = _install_release(latest_tag)
-    except PrivateFolderRefused as exc:
-        # Such as the folder anton keeps the Python it runs on in: the message says what to do.
-        messages.append(f"  [dim]Update failed: {escape(exc.strerror or str(exc))}[/]")
-        return
     except Exception:
         messages.append("  [dim]Update failed, continuing...[/]")
         return
@@ -185,137 +170,39 @@ def _check_and_update(result: dict, settings) -> None:
     result["new_version"] = remote_version_str
 
 
-_REPOSITORY = "https://github.com/mindsdb/anton.git"
+def _install_release(tag: str) -> subprocess.CompletedProcess:
+    """Install one immutable release and its reviewed dependency selection."""
+    deadline = time.monotonic() + _TOTAL_TIMEOUT
 
-#: What anton's own uv installs run under: what uv writes without a mode of
-#: its own, such as anton's tool environment, its command, the interpreter it
-#: downloads for it and the scratchpad's environments, is then the user's
-#: alone, even under a umask of 002 that lets the group write it.
-PRIVATE_UMASK = 0o077
+    def remaining_timeout() -> float:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Release installation timed out")
+        return remaining
 
-
-class Release(NamedTuple):
-    """One immutable release: the commit its tag names and that commit's dependency contract."""
-
-    commit: str
-    contract: bytes
-
-
-def _remaining(deadline: float) -> float:
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise TimeoutError("Release installation timed out")
-    return remaining
-
-
-def resolve_release(tag: str, *, deadline: float) -> Release:
-    """The commit ``tag`` names and its reviewed dependency selection, read from GitHub by ``deadline``.
-
-    Raises ValueError when the tag names no commit or the contract is empty,
-    and OSError, subprocess errors or TimeoutError when either can't be read.
-    """
+    repository = "https://github.com/mindsdb/anton.git"
     tag_ref = f"refs/tags/{tag}"
     result = subprocess.run(
-        ["git", "ls-remote", _REPOSITORY, tag_ref, tag_ref + "^{}"],
-        capture_output=True, text=True, check=True, timeout=_remaining(deadline),
+        ["git", "ls-remote", repository, tag_ref, tag_ref + "^{}"],
+        capture_output=True, text=True, check=True, timeout=remaining_timeout(),
     )
     refs = {ref: oid for line in result.stdout.splitlines() for oid, ref in [line.split()]}
     commit = refs.get(tag_ref + "^{}", refs.get(tag_ref, ""))
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise ValueError("Could not resolve the selected release commit")
-    url = f"https://raw.githubusercontent.com/mindsdb/anton/{commit}/anton/release-requirements.txt"
-    with urllib.request.urlopen(url, timeout=_remaining(deadline)) as response:
-        contents = response.read()
-    if not contents.strip():
-        raise ValueError("The release dependency contract is empty")
-    return Release(commit=commit, contract=contents)
 
-
-def install_release(
-    release: Release,
-    *,
-    deadline: float,
-    cache: list[str],
-    python_env: dict[str, str],
-    python: str | None = None,
-    refresh: bool = False,
-    stage: Path | None = None,
-) -> subprocess.CompletedProcess:
-    """Run `uv tool install` for ``release``, under a umask of 077 on macOS and Linux, by ``deadline``.
-
-    The umask is set in the child alone, so this process's own umask never
-    changes while another thread writes files. ``cache`` is the cache
-    arguments, `anton.tool_environment.private_cache_args`'s: on Linux uv
-    links each file it installs to its copy in its cache, so the cache the
-    user's own uv projects share, which their umask may have left for the
-    group to change, is never read. ``python_env`` is
-    `anton.tool_environment.private_python_env`'s, added to the child's
-    environment, so the tool environment runs on an interpreter in anton's
-    own folder, which uv downloads when it holds none of a version that
-    fits; ``python`` asks for one version (``--python``). With ``refresh``
-    uv revalidates every package it has cached. A staged tool uses a private bin
-    directory and relocatable entrypoints so it can replace the live tool atomically.
-    """
     with tempfile.TemporaryDirectory(prefix="anton-release-") as directory:
         contract = Path(directory) / "requirements.txt"
-        contract.write_bytes(release.contract)
-        command = [
-            "uv", "tool", "install", f"git+{_REPOSITORY}@{release.commit}", "--force", "--constraints", str(contract),
-            *cache,
-        ]
-        if python is not None:
-            command += ["--python", python]
-        if refresh:
-            command.append("--refresh")
-        child_env = {**os.environ, **python_env}
-        if stage is not None:
-            child_env.update(UV_TOOL_DIR=str(stage / "tools"), UV_TOOL_BIN_DIR=str(stage / "bin"))
-
-        def run(argv: list[str]) -> subprocess.CompletedProcess:
-            return subprocess.run(
-                argv, capture_output=True, timeout=_remaining(deadline), umask=PRIVATE_UMASK, env=child_env
-            )
-
-        done = run(command)
-        if stage is None or done.returncode:
-            return done
-
-        # uv tool install produces the authoritative receipt, but its scripts encode
-        # absolute paths. Regenerate the scripts using uv's relocatable venv support
-        # while the new tree is still offline from the installed launcher.
-        folder = stage / "tools" / "anton-agent"
-        interpreter = folder / "bin" / "python"
-        base_python = interpreter.resolve(strict=True)
-        private = python_env.get("UV_PYTHON_INSTALL_DIR")
-        if private and not base_python.is_relative_to(Path(private).resolve(strict=True)):
-            raise ValueError("The staged environment uses a Python outside anton's private interpreter folder")
-        done = run([
-            "uv", "venv", "--allow-existing", "--relocatable", "--python", str(base_python), *cache, str(folder),
-        ])
-        if done.returncode:
-            return done
-        done = run([
-            "uv", "pip", "install", "--reinstall", "--python", str(interpreter),
-            "--constraints", str(contract), *cache, f"git+{_REPOSITORY}@{release.commit}",
-        ])
-        if done.returncode:
-            return done
-        return run([
-            str(interpreter), "-I", "-c",
-            "from importlib.metadata import distribution\n"
-            "d = distribution('anton-agent')\n"
-            "if not d.entry_points.select(group='console_scripts', name='anton'): raise SystemExit(1)\n"
-            "print(d.version)",
-        ])
-
-
-def _install_release(tag: str) -> subprocess.CompletedProcess:
-    """Install one immutable release and its reviewed dependency selection, from anton's own uv cache, on anton's own interpreter."""
-    from anton.tool_environment import private_cache_args, private_python_env
-
-    deadline = time.monotonic() + _TOTAL_TIMEOUT
-    release = resolve_release(tag, deadline=deadline)
-    return install_release(release, deadline=deadline, cache=private_cache_args(), python_env=private_python_env())
+        url = f"https://raw.githubusercontent.com/mindsdb/anton/{commit}/anton/release-requirements.txt"
+        with urllib.request.urlopen(url, timeout=remaining_timeout()) as response:
+            contents = response.read()
+        if not contents.strip():
+            raise ValueError("The release dependency contract is empty")
+        contract.write_bytes(contents)
+        return subprocess.run(
+            ["uv", "tool", "install", f"git+{repository}@{commit}", "--force", "--constraints", str(contract)],
+            capture_output=True, timeout=remaining_timeout(),
+        )
 
 
 def _fetch_latest_release_tag() -> str:

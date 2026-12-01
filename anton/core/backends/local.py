@@ -869,14 +869,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
 
         uv = self._uv()
         if uv:
-            from anton.tool_environment import private_cache_args
-            from anton.updater import PRIVATE_UMASK
-
             try:
-                # From anton's own cache, under umask 077, as `install_packages`
-                # installs: uv's shared cache, which also holds what uv read of
-                # each interpreter, keeps the modes the user's umask gave it,
-                # so another account may have changed it.
                 _sp.run(
                     [
                         uv,
@@ -886,12 +879,10 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                         sys.executable,
                         "--system-site-packages",
                         "--quiet",
-                        *private_cache_args(),
                     ],
                     check=True,
                     capture_output=True,
                     timeout=30,
-                    umask=PRIVATE_UMASK,
                 )
             except (_sp.CalledProcessError, _sp.TimeoutExpired) as exc:
                 # CalledProcessError/TimeoutExpired.__str__ omits the captured
@@ -2250,24 +2241,8 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         await self._run_venv_work(self._ensure_venv)
 
         uv = self._uv()
-        # Popen's own default: the child keeps this process's umask.
-        umask = -1
         if uv:
-            from anton.tool_environment import private_cache_args
-            from anton.updater import PRIVATE_UMASK
-
-            # On Linux uv links each file it installs to its copy in its
-            # cache without hashing it again, and uv's shared cache keeps the
-            # modes the user's umask gave it, so another account may have
-            # changed a file there that the pad would then run. anton's own
-            # cache is the user's alone, and under umask 077 what uv adds to
-            # it stays so. Only the unsandboxed pad uses uv (`_uv`); under a
-            # sandbox policy pip installs with the cache in the policy's HOME.
-            # Off the event loop: it walks the cache, and touches none of this
-            # runtime's paths, so teardown need not wait for it.
-            cache = await asyncio.to_thread(private_cache_args)
-            cmd = [uv, "pip", "install", "--python", self._venv_python, *cache, *needed]
-            umask = PRIVATE_UMASK
+            cmd = [uv, "pip", "install", "--python", self._venv_python, *needed]
         else:
             cmd = [self._venv_python, "-m", "pip", "install", "--no-input", *needed]
 
@@ -2282,7 +2257,6 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                 # Same UTF-8 mode as the scratchpad process, so pip/uv output on a
                 # non-UTF-8 host locale doesn't come back as mojibake (ENG-824).
                 env=_utf8_env(os.environ),
-                umask=umask,
             )
         else:
             # pip runs the venv's Python and any build backend it fetches, so

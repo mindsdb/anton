@@ -11,7 +11,6 @@ import stat
 import subprocess
 import sys
 import webbrowser
-from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -239,15 +238,9 @@ def _ensure_dependencies(console: Console) -> None:
             console.print(
                 f"[anton.muted]  Running: uv pip install {' '.join(missing)}[/]"
             )
-            # Into anton's own environment, so under a umask of 077 and from
-            # no cache: uv links what it installs to its copy in the cache the
-            # user's own projects share, which their umask may have left for
-            # the group to change. The umask is spelled out, since a module of
-            # anton's may need the very package that is missing.
             result = subprocess.run(
-                [uv, "pip", "install", "--python", sys.executable, "--no-cache", *missing],
+                [uv, "pip", "install", "--python", sys.executable, *missing],
                 capture_output=True,
-                umask=0o077,
             )
             if result.returncode == 0:
                 console.print("[anton.success]  Dependencies installed.[/]")
@@ -853,28 +846,7 @@ def main(
     """Anton — a self-evolving autonomous system."""
     from anton.diagnostics import configure_logging
     configure_logging()
-    from anton.tool_environment import ToolEnvironmentRefused, secure_own_tool_environment
-
-    # Read dotenv settings only after the interpreter check permits it. Both the
-    # migration's network decision and the rest of startup use this same result.
-    @cache
-    def startup_settings() -> AntonSettings:
-        return _private_startup_settings(folder=folder)
-
-    # An install under umask 002 left anton's own files writable by the
-    # group. Once rebuilt, anton starts again from the new files.
-    try:
-        replaced = secure_own_tool_environment(
-            say=lambda line: console.print(f"[anton.muted]  {escape(line)}[/]"),
-            allow_network=lambda: not no_update and not startup_settings().disable_autoupdates,
-        )
-    except ToolEnvironmentRefused:
-        # Exit without importing anything else from the refused installation.
-        sys.stdout.flush()
-        os._exit(1)
-    if replaced:
-        _reexec()
-    settings = startup_settings()
+    settings = _private_startup_settings(folder=folder)
 
     # Must run before anything reads a key off `settings`, and before
     # `_ensure_workspace` promotes the project vault into os.environ.
