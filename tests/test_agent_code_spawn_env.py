@@ -651,6 +651,8 @@ def test_the_index_transport_follows_each_installers_settings():
         "SSL_CERT_FILE": "/ca/system.pem", "SSL_CLIENT_CERT": "/ca/uv-client.pem", "ALL_PROXY": "http://all:3128",
     }
     assert index_transport(env, installer="pip") == ("/ca/pip.pem", "/ca/client.pem", "http://proxy:3128")
+    home_paths = {"PIP_CERT": "~/ca.pem", "PIP_CLIENT_CERT": "~/client.pem"}
+    assert index_transport(home_paths, installer="pip")[:2] == (str(Path.home() / "ca.pem"), str(Path.home() / "client.pem"))
     assert index_transport(env, installer="uv") == ("/ca/system.pem", "/ca/uv-client.pem", "http://all:3128")
     assert index_transport({**env, "HTTPS_PROXY": "http://https:3128"}, installer="uv")[2] is None
 
