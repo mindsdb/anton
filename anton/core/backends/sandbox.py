@@ -656,13 +656,21 @@ def _uv_config_indexes(env: Mapping[str, str], cwd: Path) -> list[tuple[str, str
     config's entry and drop them, so uv keeps reading it from the config.
     Two settings don't count, since routing makes them moot for an install
     (``_MOOT_WHEN_ROUTED``).
+    ``authenticate = "never"`` still counts: routing would send a credential
+    where the config said not to.
     """
     found: list[tuple[str, str, bool]] = []
     for path in _uv_config_files(env, cwd):
         data = _toml(path)
         table = data.get("tool", {}).get("uv", {}) if path.name == "pyproject.toml" else data
         for index in table.get("index", []) if isinstance(table.get("index"), list) else []:
-            if isinstance(index, dict) and index.get("name") and index.get("url") and not set(index) - _ROUTABLE_INDEX_KEYS:
+            if (
+                isinstance(index, dict)
+                and index.get("name")
+                and index.get("url")
+                and not set(index) - _ROUTABLE_INDEX_KEYS
+                and index.get("authenticate", "auto") in ("auto", "always")
+            ):
                 found.append((str(index["name"]), str(index["url"]), bool(index.get("default"))))
     return found
 
@@ -692,9 +700,10 @@ def routed_index_options(
     ``server_env`` is the environment the server itself was started with, when
     ``env`` also holds settings the project's ``.env`` added. A named index's
     ``UV_INDEX_<NAME>_*`` credentials are only paired with an index URL the
-    server set or its own uv config file names; a URL the ``.env`` supplied
-    gets only credentials the ``.env`` supplied too, so agent code cannot
-    send a server-held password to a host it picks.
+    server's environment set; a URL the ``.env`` supplied gets only
+    credentials the ``.env`` supplied too, and one from a uv config file (which
+    agent code can write) only the credentials in its own URL, so agent code
+    cannot send a server-held password to a host it picks.
     """
     options: list[str] = []
     moved: set[str] = set()
@@ -734,9 +743,11 @@ def routed_index_options(
         for word in routed:
             options += [option, word]
     if installer == "uv":
-        # A named index uv's config files define, whose credentials come from
-        # the environment: routed under the same name on uv's command line,
-        # which uv prefers to its config's definition.
+        # A named index uv's config files define whose URL carries credentials:
+        # routed under the same name on uv's command line, which uv prefers to
+        # its config's definition. The file's own credentials only: the
+        # server's UV_INDEX_<NAME>_* are never paired with a URL from a file,
+        # which agent code can write on a desktop.
         named_here = {
             word.partition("=")[0]
             for name, _option, _is_list in _INDEX_OPTIONS["uv"]
@@ -746,18 +757,15 @@ def routed_index_options(
         # uv's config files are the server's: the .env cannot point uv at
         # another one, so they are found and read with the server's variables.
         for index_name, url, default in _uv_config_indexes(server_env, cwd or Path.cwd()):
-            if index_name in named_here:
+            if index_name in named_here or not _has_credentials(url):
                 continue
-            username, password = _named_index_credentials(server_env, index_name)
-            if username is None and password is None and not _has_credentials(url):
+            if default and (env.get("UV_DEFAULT_INDEX", "").strip() or "--default-index" in options):
+                # uv keeps one default index and drops a second: the one the
+                # environment or command line names stands, and the config's
+                # is left out, as uv would leave it.
                 continue
             named_here.add(index_name)
             option = "--default-index" if default else "--index"
-            if option == "--default-index" and (env.get("UV_DEFAULT_INDEX", "").strip() or "--default-index" in options):
-                # uv takes --default-index once. One set already (the
-                # environment's, which replaces the config's default anyway)
-                # stands, and this one becomes an ordinary index.
-                option = "--index"
             # uv reads UV_INDEX / UV_DEFAULT_INDEX only while its option is
             # absent from the command line, so the setting moves there too.
             for name, env_option, is_list in _INDEX_OPTIONS["uv"]:
@@ -766,7 +774,7 @@ def routed_index_options(
                     for word in held.split() if is_list else [held]:
                         options += [option, word]
                     moved.add(name)
-            options += [option, f"{index_name}={route(url, username=username, password=password)}"]
+            options += [option, f"{index_name}={route(url, username=None, password=None)}"]
     return options, moved
 
 
