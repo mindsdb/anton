@@ -958,10 +958,14 @@ def _has_api_key(settings) -> bool:
 
 
 def _onboard(settings) -> None:
-    """First-time onboarding: animated robot talking the intro + LLM provider selection."""
-    from anton.workspace import Workspace
+    """First-time onboarding: animated robot talking the intro + LLM provider selection.
 
-    ws = Workspace(Path.home())
+    What it saves goes to the global vault, or to this run's stand-in while
+    ``~/.anton/.env`` went unread (`anton.chat._global_vault`).
+    """
+    from anton.chat import _global_vault
+
+    ws = _global_vault(console)
 
     _INTRO_LINES = [
         "Hi Boss! I'm Anton, your AI coworker.",
@@ -1998,13 +2002,12 @@ def setup_search(ctx: typer.Context) -> None:
     key is persisted to the global ``~/.anton/.env`` so it survives across
     sessions and workspaces, exactly like LLM provider keys.
     """
-    from pathlib import Path
-    from anton.workspace import Workspace
+    from anton.chat import _global_vault
 
     settings = _get_settings(ctx)
     _ensure_workspace(settings)
     # Search-provider keys live globally — same scope as LLM keys.
-    global_ws = Workspace(Path.home())
+    global_ws = _global_vault(console)
     try:
         _setup_search_provider(settings, global_ws)
     except _SetupRetry:

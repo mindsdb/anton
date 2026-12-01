@@ -605,8 +605,12 @@ def _no_refused_anton_dirs() -> Iterator[None]:
     later settings read, and ``~/.anton`` out of every later use, in
     whichever test runs next. The entries of root's it left in ``~/.anton``
     (`root_leftovers`) are process state too, and an unreadable one keeps
-    its readers away from it (`left_unread`).
+    its readers away from it (`left_unread`). So is the folder that stands
+    in for the home in the chat's vault while ``~/.anton/.env`` went unread
+    (`anton.chat._global_vault`).
     """
+    import shutil
+
     from anton.config import settings
     from anton.utils import private_dir
 
@@ -616,6 +620,10 @@ def _no_refused_anton_dirs() -> Iterator[None]:
         private_dir._REFUSED_ANTON_DIRS.clear()
         private_dir._ROOT_LEFTOVERS.clear()
         settings._ENV_FILES[:] = files
+    chat = sys.modules.get("anton.chat")
+    if chat is not None and chat._HOME_STAND_IN is not None:
+        shutil.rmtree(chat._HOME_STAND_IN, ignore_errors=True)
+        chat._HOME_STAND_IN = None
 
 
 @pytest.fixture

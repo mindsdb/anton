@@ -3233,3 +3233,162 @@ def test_the_update_check_waits_while_the_homes_settings_went_unread(home, seen_
 
     assert settings.disable_autoupdates is False  # the opt-out went unread
     check.assert_not_called()
+
+
+# ── Setup into a ~/.anton the start refused ─────────────────────────────────
+
+#: The settings `Workspace.set_secret` puts in os.environ during setup, besides the credentials conftest clears.
+_SETUP_SETTINGS = (
+    "ANTON_PLANNING_PROVIDER",
+    "ANTON_CODING_PROVIDER",
+    "ANTON_PLANNING_MODEL",
+    "ANTON_CODING_MODEL",
+    "ANTON_BACKEND",
+)
+
+
+@pytest.fixture
+def setup_answers(monkeypatch):
+    """Answer onboarding's prompts with Anthropic and the key ``sk-new``, with the network off, and keep what setup sets out of later tests."""
+    import anton.cli as cli_mod
+
+    for name in _SETUP_SETTINGS:
+        monkeypatch.setenv(name, "__sentinel__")
+        monkeypatch.delenv(name)
+    answers = {"Provider": "1", "API key": "sk-new"}
+    monkeypatch.setattr(cli_mod, "_setup_prompt", lambda label, **_options: answers.get(label, "claude-sonnet-4-6"))
+    monkeypatch.setattr(cli_mod, "_validate_with_spinner", lambda *_args, **_options: None)
+
+    async def onboarding(console, version, lines, *, settings, ws):
+        cli_mod._setup_anthropic(settings, ws)
+
+    monkeypatch.setattr(cli_mod, "_animate_onboard", onboarding)
+
+
+@pytest.fixture(params=["refused", "env-root-left-unreadable"])
+def home_env_unread(request, home, seen_with, env_chain_here) -> Path:
+    """A ``~/.anton`` whose .env holds the old key and goes unread: the start refuses the folder, or passes over the .env as root's."""
+    anton_dir = home / ".anton"
+    anton_dir.mkdir(mode=0o700)
+    env = anton_dir / ".env"
+    env.write_text("ANTON_ANTHROPIC_API_KEY=old\n")
+    os.chmod(env, 0o600)
+    if request.param == "refused":
+        theirs = anton_dir / "skills"
+        theirs.mkdir()
+        seen_with(theirs, st_uid=os.getuid() + 1)
+    else:
+        seen_with(env, st_uid=0)
+    from anton.config import settings as settings_mod
+
+    env_chain_here[:] = settings_mod._build_env_files()
+    return env
+
+
+def _run_only_line(output: str) -> int:
+    return _flat(output).count("so what you set up here holds for this run only")
+
+
+def test_onboarding_into_a_home_whose_env_went_unread_keeps_the_key_for_the_run(home_env_unread, setup_answers, monkeypatch, capsys):
+    """A user whose key lived in that .env goes through onboarding; the key they type must work, and the folder stays as it is."""
+    import tempfile
+
+    import anton.cli as cli_mod
+
+    before = home_env_unread.read_bytes()
+    settings = cli_mod._private_startup_settings(folder=None)
+    capsys.readouterr()
+    monkeypatch.setattr(cli_mod.sys.stdout, "isatty", lambda: True)
+
+    cli_mod._onboard(settings)
+    cli_mod._onboard(settings)
+
+    assert settings.anthropic_api_key == "sk-new"
+    assert os.environ["ANTON_ANTHROPIC_API_KEY"] == "sk-new"
+    assert _run_only_line(capsys.readouterr().out) == 1
+    assert home_env_unread.read_bytes() == before
+    assert not os.path.lexists(Path(tempfile.gettempdir()) / ".anton")
+
+
+def test_llm_setup_into_a_home_whose_env_went_unread_keeps_the_chat(home_env_unread, setup_answers, monkeypatch):
+    """``/llm``, ``/setup`` and the turn-error "setup" choice run outside the turn's own catch, so a refusal there ended the chat."""
+    import anton.cli as cli_mod
+    from anton.commands import setup as setup_cmd
+
+    settings = cli_mod._private_startup_settings(folder=None)
+
+    async def choose_provider(*_args, **_options):
+        return "2"
+
+    monkeypatch.setattr(setup_cmd, "prompt_or_cancel", choose_provider)
+    monkeypatch.setattr("anton.chat_session.rebuild_session", mock.AsyncMock(return_value="rebuilt"))
+    printed = io.StringIO()
+
+    result = asyncio.run(
+        setup_cmd.handle_setup_models(Console(file=printed, width=400), settings, mock.Mock(), {}, None, None, mock.Mock())
+    )
+
+    assert result == "rebuilt"
+    assert settings.anthropic_api_key == "sk-new"
+    assert _run_only_line(printed.getvalue()) == 1
+
+
+def test_remote_setup_into_a_home_whose_env_went_unread_keeps_the_key_for_the_run(home_env_unread, setup_answers, monkeypatch):
+    """``/remote`` saves the MindsHub key through the same vault as ``/connect`` and ``/publish``."""
+    import anton.chat as chat
+    import anton.cli as cli_mod
+
+    settings = cli_mod._private_startup_settings(folder=None)
+    settings.minds_api_key = None
+    answers = iter(["y", "mk-new"])
+
+    async def answer(*_args, **_options):
+        return next(answers)
+
+    monkeypatch.setattr("anton.utils.prompt.prompt_or_cancel", answer)
+    before = home_env_unread.read_bytes()
+
+    asyncio.run(chat._handle_remote(Console(file=io.StringIO()), settings))
+
+    assert os.environ["ANTON_MINDS_API_KEY"] == "mk-new"
+    assert home_env_unread.read_bytes() == before
+
+
+def test_a_first_start_into_a_refused_home_reaches_the_chat(home, seen_with, env_chain_here, setup_answers, monkeypatch):
+    """The real start: the key in ~/.anton/.env went unread, so the user has none, and onboarding runs before the chat."""
+    import anton.cli as cli_mod
+    from typer.testing import CliRunner
+
+    anton_dir = home / ".anton"
+    anton_dir.mkdir(mode=0o700)
+    (anton_dir / ".env").write_text("ANTON_ANTHROPIC_API_KEY=old\n")
+    theirs = anton_dir / "skills"
+    theirs.mkdir()
+    seen_with(theirs, st_uid=os.getuid() + 1)
+    from anton.config import settings as settings_mod
+
+    env_chain_here[:] = settings_mod._build_env_files()
+    real_onboard = cli_mod._onboard
+
+    def onboard_in_a_terminal(settings):
+        # CliRunner replaces stdout, and onboarding saves nothing outside a terminal.
+        with mock.patch.object(cli_mod.sys.stdout, "isatty", lambda: True):
+            return real_onboard(settings)
+
+    monkeypatch.setattr(cli_mod, "_onboard", onboard_in_a_terminal)
+    run_chat = mock.Mock()
+    with (
+        mock.patch.object(cli_mod, "_reconcile_publish_identity", return_value=False),
+        mock.patch.object(cli_mod, "_ensure_terms_consent"),
+        mock.patch("anton.diagnostics.configure_logging"),
+        mock.patch("anton.updater.check_and_update", return_value=False),
+        mock.patch("anton.analytics.send_event", mock.Mock()),
+        mock.patch("anton.channel.branding.render_banner"),
+        mock.patch("anton.chat.run_chat", run_chat),
+    ):
+        result = CliRunner().invoke(cli_mod.app, ["--no-update"])
+
+    assert result.exception is None, repr(result.exception)
+    run_chat.assert_called_once()
+    assert run_chat.call_args.args[1].anthropic_api_key == "sk-new"
+    assert (anton_dir / ".env").read_text() == "ANTON_ANTHROPIC_API_KEY=old\n"

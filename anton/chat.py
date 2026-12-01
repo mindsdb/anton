@@ -125,7 +125,7 @@ async def _handle_connect(
     episodic: EpisodicMemory | None = None,
 ) -> ChatSession:
     """Connect to a Minds server: select a Mind, then optionally a datasource."""
-    global_ws = _global_vault()
+    global_ws = _global_vault(console)
 
     console.print()
 
@@ -389,7 +389,7 @@ async def _handle_remote(
     """Handle /remote command — provision or check status of remote scratchpad."""
     console.print()
 
-    _global_ws = _global_vault()
+    _global_ws = _global_vault(console)
 
     # Ensure minds API key — same flow as /publish
     if not settings.minds_api_key:
@@ -444,21 +444,50 @@ def _vault_key_of(ws):
     return vault_key(ws.env_path)
 
 
-def _global_vault():
+#: The folder that stands in for the home folder in `_global_vault` while
+#: this run missed ``~/.anton/.env``, made at the first call that needs it.
+_HOME_STAND_IN: Path | None = None
+
+
+def _global_vault(console: Console):
     """The global workspace vault (``~/.anton/.env``) — the CLI's identity file.
 
     Every other ``ANTON_MINDS_API_KEY`` writer targets this file: ``cli.py``'s
     ``_setup_minds`` / ``_setup_other_provider`` (via ``_onboard``),
-    ``_handle_connect``, ``_handle_remote``, and ``commands/setup.py`` (``/llm``).
+    ``setup_search``, ``_handle_connect``, ``_handle_remote``, and
+    ``commands/setup.py`` (``/llm``).
     ``/publish`` was the only writer using the PROJECT vault, and
     ``_ensure_workspace`` promotes the project vault into ``os.environ`` *before*
     the global one — so under ``apply_env_to_process``'s only-if-unset rule the
     minority file became the publish identity while everything else kept using
     the global one (ENG-1424).
+
+    While this run missed ``~/.anton/.env`` (`home_settings_unread`), as when
+    the start refused ``~/.anton``, a save there would refuse, so this returns
+    the vault of one folder of this run's instead, made at the first call
+    with ``tempfile.mkdtemp`` and removed at exit. That folder stands in for
+    the home folder itself, so what setup saves lands in its ``.anton/.env``
+    and in ``os.environ``: the key works for this run, and nothing is
+    written to the refused folder or to a shared name in the temp folder.
+    One line on ``console`` says so, once, as the terms and first-run steps
+    say they saved nothing.
     """
+    from anton.config.settings import home_settings_unread
+    from anton.utils.private_dir import anton_dir_refused
     from anton.workspace import Workspace as _W
 
-    return _W(Path.home())
+    global _HOME_STAND_IN
+    if not home_settings_unread():
+        return _W(Path.home())
+    if _HOME_STAND_IN is None:
+        _HOME_STAND_IN = Path(tempfile.mkdtemp(prefix="anton-home-"))
+        atexit.register(shutil.rmtree, _HOME_STAND_IN, ignore_errors=True)
+        if anton_dir_refused(Path.home() / ".anton"):
+            why = "~/.anton was refused when anton started"
+        else:
+            why = "anton can't read ~/.anton/.env, which root owns"
+        console.print(f"[anton.muted]  {why}, so what you set up here holds for this run only.[/]")
+    return _W(_HOME_STAND_IN)
 
 
 def _persist_key_best_effort(console, value: str, *, what: str) -> None:
@@ -477,7 +506,7 @@ def _persist_key_best_effort(console, value: str, *, what: str) -> None:
     """
     try:
         if value:
-            _global_vault().set_secret("ANTON_MINDS_API_KEY", value)
+            _global_vault(console).set_secret("ANTON_MINDS_API_KEY", value)
         else:
             # REMOVE the entry rather than writing `ANTON_MINDS_API_KEY=`. An
             # empty value is still a value: it outranks a real key in a
@@ -485,7 +514,7 @@ def _persist_key_best_effort(console, value: str, *, what: str) -> None:
             # membership rather than truthiness when deriving the scratchpad's
             # OPENAI_API_KEY, so a child would get an empty credential and an
             # auth error instead of falling through.
-            _global_vault().remove_secret("ANTON_MINDS_API_KEY")
+            _global_vault(console).remove_secret("ANTON_MINDS_API_KEY")
     except (OSError, ValueError) as exc:
         console.print(
             f"  [anton.warning]Could not {what} in ~/.anton/.env: {escape(str(exc))}[/]"
@@ -822,7 +851,7 @@ async def _handle_publish(
                     # STRC-987 fix), so there is nothing on disk to clear. The
                     # in-memory reset alone re-prompts on the next /publish.
                     console.print("  [anton.error]Invalid API key — run /publish again to enter a new one.[/]")
-                elif _vault_key_of(_global_vault()) == rejected:
+                elif _vault_key_of(_global_vault(console)) == rejected:
                     _persist_key_best_effort(console, "", what="clear the rejected key")
                     console.print("  [anton.error]Invalid API key — run /publish again to enter a new one.[/]")
                 else:
