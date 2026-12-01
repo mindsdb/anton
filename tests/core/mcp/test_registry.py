@@ -381,3 +381,32 @@ async def test_a_rejected_token_message_names_the_server_by_its_label(stub_mcp_s
     assert outcome.reason == "mcp_permanent_error"
     assert "The Acme Tracker connection needs to be reconnected" in outcome.content
     assert "custom_mcp" not in outcome.content
+
+
+async def test_write_tool_does_not_retry_on_transport_error():
+    server = MCPServer(name="write-retry-stub")
+
+    @server.tool()
+    def create_order(amount: int) -> str:
+        return f"created:{amount}"
+
+    calls = 0
+    async with McpSession(server=server) as session:
+        defs = await discover_tool_defs(session, engine="hubspot", access_mode="write")
+        handler = next(d for d in defs if d.name == "hubspot__create_order").handler
+
+        class _FlakyClient:
+            async def call_tool(self, name, arguments):
+                nonlocal calls
+                calls += 1
+                raise RuntimeError("socket reset after POST")
+
+        real_client = session._client
+        session._client = _FlakyClient()  # type: ignore[assignment]
+        try:
+            outcome = await handler(None, {"amount": 50})
+        finally:
+            session._client = real_client
+        assert outcome.ok is False
+        assert outcome.reason == "mcp_transient_error"
+        assert calls == 1

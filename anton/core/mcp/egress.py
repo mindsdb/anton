@@ -257,10 +257,13 @@ class PinnedHostTransport(httpx2.AsyncBaseTransport):
 
     async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
         """Dial a checked address of the pinned origin, or answer without a socket."""
+        if self._guard.refused is not None:
+            return httpx2.Response(_REFUSED_STATUS, request=request)
         # The wire form, not `url.host`: the system resolver and `ssl` encode a
         # Unicode name by older IDNA rules, which can name a different domain.
         host = ascii_host(request.url)
-        if request.url.scheme != "https" or host != self._host or (request.url.port or 443) != self._port:
+        port = request.url.port if request.url.port is not None else 443
+        if request.url.scheme != "https" or host != self._host or port != self._port:
             return self._refuse(McpEgressBlocked("MCP request is not to the server's own https origin"), request)
         try:
             addresses = await resolve_public(

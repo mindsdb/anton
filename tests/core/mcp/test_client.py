@@ -231,3 +231,22 @@ async def test_list_tools_stops_a_server_that_never_ends_its_pages(stub_mcp_serv
     async with McpSession(server=stub_mcp_server) as session:
         tools = await session.list_tools()
     assert len(tools) == len(cursors_seen) == 20
+
+
+async def test_reconnect_preserves_egress_blocked_and_permanent_errors():
+    from anton.core.mcp.errors import McpEgressBlocked, McpPermanentError
+
+    class _FailingClient:
+        async def call_tool(self, name, arguments):
+            raise RuntimeError("transient socket drop")
+
+    for expected in (McpEgressBlocked("private IP"), McpPermanentError("token revoked")):
+        session = McpSession(url="https://mcp.example.com/mcp", guarded=True)
+        session._client = _FailingClient()  # type: ignore[assignment]
+
+        async def _fail_reconnect(err=expected):
+            raise err
+
+        session._reconnect = _fail_reconnect  # type: ignore[method-assign]
+        with pytest.raises(type(expected)):
+            await session.call_tool("search", {})
