@@ -1031,3 +1031,55 @@ def test_the_index_proxy_skips_tls_verification_only_for_hosts_the_installer_tru
     proxy = IndexProxy(Transport(insecure_hosts=hosts))
     assert proxy.opener_for("https://nexus.corp/x", own_origin=True) is not proxy.opener_for("https://elsewhere.corp/x", own_origin=True)
     assert proxy.opener_for("https://elsewhere.corp/x", own_origin=True) is proxy._opener
+
+
+def test_the_relay_keeps_the_file_name_of_every_archive_type_the_installers_read():
+    from anton.core.backends.index_proxy import IndexProxy, _Upstream
+
+    names = ["a-1.tar", "a-1.tbz", "a-1.txz", "a-1.tlz", "a-1.tar.lz", "a-1.tar.lzma", "a-1.tar.zst", "a-1.tgz"]
+    with IndexProxy() as proxy:
+        upstream = _Upstream("https", "pkg.example", None, "")
+        for name in names:
+            link = proxy._link(upstream, "https://pkg.example/simple/a/", f"https://files.example/x/{name}?sig=1")
+            assert link.endswith("/" + name), link
+        assert proxy._link(upstream, "https://pkg.example/simple/a/", "https://files.example/obj?sig=1").endswith("/resource")
+
+
+def test_a_keyring_password_is_read_with_the_keyring_command_when_the_module_is_missing(tmp_path, monkeypatch):
+    import stat
+    import sys
+
+    from anton.core.backends.index_proxy import _stored_password
+
+    if sys.platform == "win32":
+        pytest.skip("shell script stand-in")
+    script = tmp_path / "keyring"
+    script.write_text('#!/bin/sh\n[ "$1 $3" = "get oauth2accesstoken" ] && echo "token-from-keyring"\n')
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setitem(sys.modules, "keyring", None)
+    assert _stored_password("https://oauth2accesstoken@us-python.pkg.dev/p/r/simple/", "oauth2accesstoken") == "token-from-keyring"
+    assert _stored_password("https://other@us-python.pkg.dev/p/r/simple/", "other") == ""
+
+
+def test_the_servers_own_uv_config_urls_may_use_its_stored_password(tmp_path):
+    from anton.core.backends import sandbox
+
+    config = tmp_path / "uv.toml"
+    config.write_text(
+        '[[index]]\nurl = "https://u@one.example/simple/"\n'
+        '[pip]\nindex-url = "https://u@two.example/simple/"\nextra-index-url = ["https://u@three.example/simple/"]\n'
+        'find-links = ["https://u@four.example/wheels/"]\n'
+        '[[index]]\nname = "quiet"\nurl = "https://u@five.example/simple/"\nauthenticate = "never"\n'
+    )
+    urls = sandbox._trusted_config_urls({"UV_CONFIG_FILE": str(config)})
+    assert urls == {f"https://u@{n}.example/{p}/" for n, p in (("one", "simple"), ("two", "simple"), ("three", "simple"), ("four", "wheels"))}
+
+
+def test_pip_gets_its_proxy_login_back_when_the_relay_takes_over(monkeypatch):
+    from anton.core.backends import sandbox
+
+    assert sandbox.pip_proxy_setting({"PIP_PROXY": "http://u:pw@proxy.corp:3128"}) == "http://u:pw@proxy.corp:3128"
+    monkeypatch.setattr(sandbox, "_STARTUP_PIP_PROXY", "http://u:pw@conf.corp:3128")
+    assert sandbox.pip_proxy_setting({}) == "http://u:pw@conf.corp:3128"

@@ -615,7 +615,7 @@ def index_transport(env: Mapping[str, str], *, installer: str) -> tuple[str | No
         return (
             first("PIP_CERT", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"),
             first("PIP_CLIENT_CERT"),
-            http_only(first("PIP_PROXY") or _STARTUP_PIP_PROXY),
+            http_only(pip_proxy_setting(env)),
         )
     proxy = None if first("HTTPS_PROXY", "https_proxy") else first("ALL_PROXY", "all_proxy")
     return first("SSL_CERT_FILE", "SSL_CERT_DIR"), first("SSL_CLIENT_CERT"), http_only(proxy)
@@ -675,6 +675,12 @@ def _pip_config_proxy(env: Mapping[str, str]) -> str | None:
 # The relay authenticates as the server. Bind its proxy before any agent can
 # change a user- or project-writable pip configuration file.
 _STARTUP_PIP_PROXY = _pip_config_proxy(os.environ)
+
+
+def pip_proxy_setting(env: Mapping[str, str]) -> str | None:
+    """The proxy pip itself would use, as set: ``PIP_PROXY``, else the config
+    file's one bound at startup, with any login it carries."""
+    return env.get("PIP_PROXY") or _STARTUP_PIP_PROXY
 
 
 def _uv_config_files(env: Mapping[str, str], cwd: Path | None) -> list[Path]:
@@ -746,9 +752,36 @@ def _trusted_index_urls(env: Mapping[str, str]) -> frozenset[tuple[str, str]]:
 _TRUSTED_INDEX_URLS = _trusted_index_urls(os.environ)
 
 
+def _trusted_config_urls(env: Mapping[str, str]) -> frozenset[str]:
+    """Every index or links URL the user's, the system's or ``UV_CONFIG_FILE``'s
+    uv config names, read at startup: the project's own config is left out."""
+    urls: set[str] = set()
+    for path in _uv_config_files(env, None):
+        data = _toml(path)
+        tool = data.get("tool")
+        table = tool.get("uv", {}) if path.name == "pyproject.toml" and isinstance(tool, dict) else data
+        if not isinstance(table, dict):
+            continue
+        for section in (table, table.get("pip")):
+            if not isinstance(section, dict):
+                continue
+            for index in section.get("index") or []:
+                if isinstance(index, dict) and isinstance(index.get("url"), str) and index.get("authenticate") != "never":
+                    urls.add(index["url"])
+            if isinstance(section.get("index-url"), str):
+                urls.add(section["index-url"])
+            for key in ("extra-index-url", "find-links"):
+                if isinstance(section.get(key), list):
+                    urls.update(url for url in section[key] if isinstance(url, str))
+    return frozenset(urls)
+
+
+_TRUSTED_CONFIG_URLS = _trusted_config_urls(os.environ)
+
+
 def server_index_urls(server_env: Mapping[str, str], installer: str) -> set[str]:
     """Endpoints allowed to use the server's stored installer credentials."""
-    urls = {url for _, url in _TRUSTED_INDEX_URLS} if installer == "uv" else set()
+    urls = {url for _, url in _TRUSTED_INDEX_URLS} | _TRUSTED_CONFIG_URLS if installer == "uv" else set()
     for key, _, is_list in _INDEX_OPTIONS[installer]:
         value = server_env.get(key, "").strip()
         for word in _setting_words(key, value) if is_list else [value]:

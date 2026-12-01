@@ -216,7 +216,7 @@ class IndexProxy:
         name = filename or unquote(target.path.rsplit("/", 1)[-1])
         # The client uses distribution filenames to identify packages. Other
         # paths, including signed storage object names, can stay entirely local.
-        if "/" in name or not name.lower().endswith((".whl", ".zip", ".tar.gz", ".tar.bz2", ".tar.xz", ".tgz")):
+        if "/" in name or not name.lower().endswith(_ARCHIVE_SUFFIXES):
             name = "resource"
         name = quote(name, safe="")
         # Signed queries may rotate for the same immutable distribution. A
@@ -315,6 +315,31 @@ def _rewritten(body: bytes, kind: str, base: str, link: Callable[..., str]) -> b
     return "".join(chunks).encode()
 
 
+# Every archive type pip and uv take from a link's file name; any other name
+# is replaced, since a signed storage path is not one of them.
+_ARCHIVE_SUFFIXES = (
+    ".whl", ".zip", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz",
+    ".tar.xz", ".txz", ".tlz", ".tar.lz", ".tar.lzma", ".tar.zst",
+)
+
+
+def _keyring_cli_password(service: str, username: str) -> str:
+    """``keyring get SERVICE USERNAME``, as uv's and pip's subprocess providers run it."""
+    import shutil
+    import subprocess
+
+    exe = shutil.which("keyring")
+    if not exe:
+        return ""
+    try:
+        done = subprocess.run(
+            [exe, "get", service, username], capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return done.stdout.rstrip("\r\n") if done.returncode == 0 else ""
+
+
 def _stored_password(url: str, username: str) -> str:
     """The password the server's own ``.netrc`` or keyring holds for ``username``
     at the index ``url``, as an installer given a bare user name would look it up;
@@ -330,16 +355,17 @@ def _stored_password(url: str, username: str) -> str:
         entry = None
     if entry and entry[0] == username and entry[2]:
         return entry[2]
-    try:
-        import keyring
+    bare = parts._replace(netloc=parts.netloc.rpartition("@")[2]).geturl()
+    for service in (bare, parts.netloc.rpartition("@")[2]):
+        try:
+            import keyring
 
-        bare = parts._replace(netloc=parts.netloc.rpartition("@")[2]).geturl()
-        for service in (bare, parts.netloc.rpartition("@")[2]):
             password = keyring.get_password(service, username)
-            if password:
-                return password
-    except Exception:  # noqa: BLE001 - no keyring, or no usable backend
-        pass
+        except Exception:  # noqa: BLE001 - no keyring module, or no usable backend
+            password = None
+        password = password or _keyring_cli_password(service, username)
+        if password:
+            return password
     return ""
 
 
