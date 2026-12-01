@@ -49,12 +49,12 @@ _USER = "S-1-5-21-1-2-3-1001"
 #: An account that is neither the user, Administrators nor SYSTEM.
 _STRANGER = "S-1-5-21-9-9-9-1002"
 
-#: SYSTEM, Administrators and the user, and OWNER RIGHTS removed: os.mkdir(mode=0o700)
-#: gives a folder it creates an OWNER RIGHTS entry, which cowork-server removes too.
-_GRANTS = [
-    "/L", "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", f"*{_USER}:(OI)(CI)F",
-    "/remove:g", "*S-1-3-4",
-]
+#: The owner-only list for the user, as anton writes it and ``icacls /save``
+#: reads it back: protected, with full control for SYSTEM, Administrators and
+#: the user, and nothing else. cowork-server builds the same list.
+_OWNER_ONLY_SDDL = f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})"
+#: A list a folder inherits, as from ``C:\\``, with a read grant for Users.
+_INHERITED_SDDL = f"D:AI(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIID;FA;;;{_USER})(A;OICIID;0x1200a9;;;BU)"
 
 #: Users, Authenticated Users and Everyone: a rule for any of them lets
 #: another local account in.
@@ -354,17 +354,46 @@ def test_posix_never_runs_icacls(tmp_path, monkeypatch):
 # ── Windows, with icacls replaced ───────────────────────────────────────────
 
 
+def _save_as_icacls(argv: list[str], sddl: str) -> None:
+    """Write the file an ``icacls <folder> /save <file>`` call names as icacls does: the folder's name, then ``sddl``, in UTF-16."""
+    Path(argv[3]).write_bytes(f"{Path(argv[1]).name}\r\n{sddl}\r\n".encode("utf-16-le"))
+
+
+def _restored(argv: list[str]) -> tuple[str, str]:
+    """The folder an ``icacls /restore`` call sets the list of, and that list, from the file it reads.
+
+    The file names the folder in the parent the call gives, then holds its
+    list. Read during the call: the apply removes the file once it returns.
+    """
+    name, sddl = Path(argv[3]).read_bytes().decode("utf-16-le").split("\r\n")[:2]
+    return os.path.join(argv[1], name), sddl
+
+
 @pytest.fixture
 def icacls_calls(monkeypatch):
-    """Run the Windows branch, recording each icacls call instead of making it."""
+    """Run the Windows branch, recording each icacls call that sets a list instead of making it.
+
+    ``icacls /save`` writes the list the folder has, as Windows would: the
+    one the last ``/restore`` call gave it, or else one it inherits
+    (`_INHERITED_SDDL`). Those reads are not recorded. A ``/restore`` call is
+    recorded with the folder it sets and the list it gives that folder, as
+    ``folder`` and ``sddl`` beside its keyword arguments (`_restored`).
+    """
     monkeypatch.setattr(f"{_HELPER}._IS_WINDOWS", True)
     calls: list[tuple[list[str], dict]] = []
     result = {"returncode": 0}
+    lists: dict[str, str] = {}
 
     def fake_run(argv, **kwargs):
-        calls.append((argv, kwargs))
+        if "/save" in argv:
+            _save_as_icacls(argv, lists.get(argv[1], _INHERITED_SDDL))
+            return subprocess.CompletedProcess(argv, 0)
+        folder, sddl = _restored(argv) if "/restore" in argv else (None, None)
+        calls.append((argv, {**kwargs, "folder": folder, "sddl": sddl}))
         if isinstance(result["returncode"], BaseException):
             raise result["returncode"]
+        if result["returncode"] == 0 and folder is not None:
+            lists[folder] = sddl
         return subprocess.CompletedProcess(argv, result["returncode"])
 
     # Libraries imported by the CLI use the real subprocess module as well.
@@ -383,9 +412,13 @@ def icacls_calls(monkeypatch):
 
 
 def _assert_owner_only_call(call: tuple[list[str], dict], folder: Path) -> None:
+    """One icacls call replaced ``folder``'s list, whose read held no deny entry, with the owner-only one."""
     argv, kwargs = call
     assert argv[0].lower() == "c:\\windows\\system32\\icacls.exe"
-    assert argv[1:] == [str(folder), *_GRANTS]
+    assert argv[1:3] == [str(folder.parent), "/restore"]
+    assert argv[4:] == ["/L", "/Q"]
+    assert kwargs["folder"] == str(folder)
+    assert kwargs["sddl"] == _OWNER_ONLY_SDDL
     assert not kwargs.get("shell")
 
 
@@ -444,19 +477,90 @@ def test_windows_leaves_the_home_anton_folder_to_the_profiles_list(tmp_path, mon
     assert not (home / ".anton" / _MARKER).exists()
 
 
+def _current_list(monkeypatch, sddl: str | None) -> None:
+    """Make ``icacls /save`` give the folder's list as ``sddl``, after the folder's name; None when it can't read it."""
+
+    def save(*, path, saved):
+        if sddl is None:
+            return None
+        saved.write_bytes(f"{path.name}\r\n{sddl}\r\n".encode("utf-16-le"))
+        return saved.read_bytes()
+
+    monkeypatch.setattr(f"{_HELPER}._save_own_list", save)
+
+
 def test_windows_grants_the_user_by_sid_and_not_owner_rights(tmp_path, icacls_calls, monkeypatch):
     """OWNER RIGHTS means whoever owns the folder. A folder made from an
-    elevated terminal is owned by Administrators; the user keeps access by SID."""
+    elevated terminal is owned by Administrators; the user keeps access by SID.
+
+    os.mkdir(mode=0o700) gives a folder it creates SYSTEM, Administrators and
+    OWNER RIGHTS since Python 3.12.4: the owner-only list replaces that list whole.
+    """
     calls, _ = icacls_calls
     monkeypatch.setattr(f"{_HELPER}._windows_owner_sid", lambda *, path, follow: "S-1-5-32-544")
+    _current_list(monkeypatch, "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)")
 
     Workspace(tmp_path).make_anton_dir_private()
 
-    argv, _ = calls[-1]
-    assert argv[1:] == [str(tmp_path / ".anton"), *_GRANTS]
-    granted = argv[argv.index("/grant:r") + 1 : argv.index("/remove:g")]
-    assert not any("S-1-3-4" in arg for arg in granted)
-    assert argv[argv.index("/remove:g") + 1 :] == ["*S-1-3-4"]
+    _assert_owner_only_call(calls[-1], tmp_path / ".anton")
+    assert "OW" not in calls[-1][1]["sddl"] and "S-1-3-4" not in calls[-1][1]["sddl"]
+
+
+def test_windows_the_owner_only_list_replaces_every_grant_and_keeps_the_folders_deny_entries(tmp_path, icacls_calls, monkeypatch):
+    """A grant to another account goes, whoever added it, and so does OWNER RIGHTS.
+
+    The folder's own deny entries stay, first, since they only take access
+    away; an inherited one goes with the list it came from, and so does a
+    deny entry of another kind, as in cowork-server.
+    """
+    calls, _ = icacls_calls
+    _current_list(
+        monkeypatch,
+        "D:PAI(D;OICI;0x2;;;S-1-5-21-9-9-9-1500)(D;OICIID;0x2;;;S-1-5-21-9-9-9-1501)"
+        "(OD;OICI;0x2;bf967aba-0de6-11d0-a285-00aa003049e2;;S-1-5-21-9-9-9-1502)"
+        f"(A;OICI;FA;;;OW)(A;OICI;0x1200a9;;;LS)(A;OICI;FA;;;{_USER})(A;OICIID;0x1200a9;;;BU)",
+    )
+
+    Workspace(tmp_path).make_anton_dir_private()
+
+    [(_, kwargs)] = calls
+    assert kwargs["sddl"] == (
+        f"D:PAI(D;OICI;0x2;;;S-1-5-21-9-9-9-1500)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})"
+    )
+
+
+@pytest.mark.parametrize("mark", [b"", b"\xff\xfe"], ids=["no-byte-order-mark", "byte-order-mark"])
+def test_windows_the_file_icacls_restores_from_keeps_the_folders_name_as_icacls_saved_it(tmp_path, icacls_calls, monkeypatch, mark):
+    """Only the list in the saved file changes, so ``/restore`` reads a file in the form icacls itself writes."""
+
+    def save(*, path, saved):
+        saved.write_bytes(mark + f"{path.name}\r\n{_INHERITED_SDDL}\r\n".encode("utf-16-le"))
+        return saved.read_bytes()
+
+    restored: list[bytes] = []
+
+    def run(argv):
+        if "/restore" in argv:
+            restored.append(Path(argv[3]).read_bytes())
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(f"{_HELPER}._save_own_list", save)
+    monkeypatch.setattr(f"{_HELPER}._run_system_tool", run)
+
+    Workspace(tmp_path).make_anton_dir_private()
+
+    assert restored == [mark + f".anton\r\n{_OWNER_ONLY_SDDL}\r\n".encode("utf-16-le")]
+
+
+def test_windows_a_list_it_cannot_read_refuses_the_folder_before_any_change(tmp_path, icacls_calls, monkeypatch):
+    """The list that replaces it keeps the folder's deny entries, so it is built only from a list anton read."""
+    calls, _ = icacls_calls
+    _current_list(monkeypatch, None)
+
+    with pytest.raises(PermissionError, match="its current list could not be read"):
+        Workspace(tmp_path).make_anton_dir_private()
+
+    assert calls == []
 
 
 @pytest.mark.parametrize(
@@ -616,11 +720,27 @@ _OWNER_ONLY = f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})"
     (f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})(A;OICIID;0x1200a9;;;BU)", _USER, False),
     ("D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)", _USER, False),
     ("D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;LA)", "S-1-5-21-1-2-3-500", True),
+    # The owner-only list replaces every other grant, whoever added it.
     (
         f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})(A;OICI;0x1200a9;;;S-1-5-21-9-9-9-1500)",
         _USER,
+        False,
+    ),
+    (f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})(A;OICI;FA;;;OW)", _USER, False),
+    (
+        f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})"
+        "(OA;OICI;FA;bf967aba-0de6-11d0-a285-00aa003049e2;;S-1-5-21-9-9-9-1500)",
+        _USER,
+        False,
+    ),
+    # A deny entry only takes rights away, so it may name anyone.
+    (
+        f"D:PAI(D;OICI;FA;;;S-1-5-21-9-9-9-1500)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})",
+        _USER,
         True,
     ),
+    # A lesser grant to one of the three gives no other account anything.
+    (f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})(A;;0x1200a9;;;{_USER})", _USER, True),
     # NP stops the grant one level down, which gives no other account anything.
     (f"D:PAI(A;OICINP;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})", _USER, True),
     # Windows writes full control as FA; a hex mask does not count.
@@ -629,9 +749,8 @@ _OWNER_ONLY = f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})"
     (f"D:PAI(A;OICI;FA;;;S-1-5-18)(A;OICI;FA;;;S-1-5-32-544)(A;OICI;FA;;;{_USER})", _USER, True),
 ])
 def test_an_owner_only_list_is_read_from_its_sddl(sddl, user_sid, expected):
-    """Protected, nothing inherited, and full control for SYSTEM, Administrators
-    and the user. OWNER RIGHTS is not needed, and an explicit grant may stay on a
-    folder whose owner is checked."""
+    """Protected, nothing inherited, full control for SYSTEM, Administrators
+    and the user, and no grant to anyone else, OWNER RIGHTS included."""
     from anton.utils.private_dir import _sddl_is_owner_only
 
     assert _sddl_is_owner_only(sddl=sddl, user_sid=user_sid) is expected
@@ -639,7 +758,8 @@ def test_an_owner_only_list_is_read_from_its_sddl(sddl, user_sid, expected):
 
 @pytest.mark.parametrize(("sddl", "expected"), [
     (f".anton\r\n{_OWNER_ONLY}\r\n", True),
-    (_OWNER_ONLY + "(A;;0x1200a9;;;LS)", True),
+    (_OWNER_ONLY + "(A;;0x1200a9;;;LS)", False),
+    (_OWNER_ONLY.replace("D:PAI", "D:PAI(D;OICI;0x2;;;LS)"), True),
     (_OWNER_ONLY.replace(_USER, _STRANGER), False),
     # Flags are two-letter tokens: "CIOI" grants both and inherits, "OICIIO" is inherit-only.
     (_OWNER_ONLY.replace("(A;OICI;FA;;;SY)", "(A;CIOI;FA;;;SY)"), True),
@@ -650,6 +770,31 @@ def test_an_owner_only_list_is_read_from_what_icacls_saves(sddl, expected):
     from anton.utils.private_dir import _sddl_is_owner_only
 
     assert _sddl_is_owner_only(sddl=sddl, user_sid=_USER) is expected
+
+
+@pytest.mark.parametrize("alias", ["OW", "LS", "NS", "AU", "BU", "WD", "CO", "IU"])
+def test_a_grant_to_any_alias_but_the_three_owners_is_not_owner_only(alias):
+    """SDDL writes these accounts and groups by alias. None is SYSTEM,
+    Administrators or the user, so each leaves the list to the apply, which
+    writes none of them, and the next check passes."""
+    from anton.utils.private_dir import _sddl_is_owner_only
+
+    assert _sddl_is_owner_only(sddl=f"{_OWNER_ONLY}(A;OICI;0x1200a9;;;{alias})", user_sid=_USER) is False
+
+
+@pytest.mark.parametrize("current", [
+    "",
+    _INHERITED_SDDL,
+    "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)",
+    f"D:PAI(D;OICI;0x2;;;LS)(A;OICI;0x1200a9;;;LS)(A;OICI;FA;;;{_USER})(XA;;FA;;;WD;(Member_of {{SID(BA)}}))",
+])
+def test_the_owner_only_list_passes_its_own_check(current):
+    """Otherwise every start would apply it again, and walk .anton again."""
+    from anton.utils.private_dir import _sddl_is_owner_only, owner_only_sddl
+
+    built = owner_only_sddl(current=current, user_sid=_USER)
+
+    assert _sddl_is_owner_only(sddl=f".anton\r\n{built}\r\n", user_sid=_USER) is True
 
 
 @pytest.mark.parametrize(("sid", "alias", "expected"), [
@@ -718,7 +863,7 @@ def test_windows_lists_a_linked_home_only_outside_the_profile(tmp_path, icacls_c
 
     assert make_private_dir(path=profile / ".anton", follow_link=True)
 
-    assert [argv[1] for argv, _ in calls] == ([os.path.realpath(target)] if outside else [])
+    assert [kwargs["folder"] for _, kwargs in calls] == ([os.path.realpath(target)] if outside else [])
 
 
 @_posix_only
@@ -1430,11 +1575,6 @@ def test_windows_an_entry_that_fails_to_read_once_refuses_and_says_to_try_again(
         cli_mod._open_anton_dir(base=tmp_path, shown=str(anton_dir))
 
 
-#: The owner-only list as ``icacls /save`` writes it, and a list a folder inherits.
-_OWNER_ONLY_SDDL = f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})"
-_INHERITED_SDDL = f"D:AI(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIID;FA;;;{_USER})(A;OICIID;0x1200a9;;;BU)"
-
-
 @pytest.mark.parametrize("when", ["before-the-list", "after-the-list"])
 def test_windows_an_error_leaves_the_folder_as_it_is_only_while_its_list_is_open(tmp_path, icacls_calls, monkeypatch, when):
     """A Windows folder has no mode, so the CLI reads its list, as it reads a POSIX folder's mode, before it uses the folder as it is.
@@ -1455,9 +1595,9 @@ def test_windows_an_error_leaves_the_folder_as_it_is_only_while_its_list_is_open
     def run(argv, **_kwargs):
         if "/save" in argv:
             sddl = _OWNER_ONLY_SDDL if applied else _INHERITED_SDDL
-            Path(argv[3]).write_bytes(f"{argv[1]}\r\n{sddl}\r\n".encode("utf-16"))
-        elif "/grant:r" in argv:
-            applied.append(argv[1])
+            _save_as_icacls(argv, sddl)
+        elif "/restore" in argv:
+            applied.append(_restored(argv)[0])
         return subprocess.CompletedProcess(argv, 0)
 
     acl_subprocess = SimpleNamespace(**vars(subprocess))
@@ -1524,9 +1664,9 @@ def test_windows_an_error_after_the_list_refuses_a_folder_not_known_to_be_open(t
             if unknown == "list-unreadable" and applied:
                 return subprocess.CompletedProcess(argv, 1)
             sddl = _OWNER_ONLY_SDDL if argv[1] in applied else _INHERITED_SDDL
-            Path(argv[3]).write_bytes(f"{argv[1]}\r\n{sddl}\r\n".encode("utf-16"))
-        elif "/grant:r" in argv:
-            applied.append(argv[1])
+            _save_as_icacls(argv, sddl)
+        elif "/restore" in argv:
+            applied.append(_restored(argv)[0])
         return subprocess.CompletedProcess(argv, 0)
 
     acl_subprocess = SimpleNamespace(**vars(subprocess))
@@ -1584,9 +1724,9 @@ def _refuse_once_after_the_list(monkeypatch, *, folder: Path, how: str) -> tuple
     def run(argv, **_kwargs):
         if "/save" in argv:
             sddl = _OWNER_ONLY_SDDL if argv[1] in applied else _INHERITED_SDDL
-            Path(argv[3]).write_bytes(f"{argv[1]}\r\n{sddl}\r\n".encode("utf-16"))
-        elif "/grant:r" in argv:
-            applied.append(argv[1])
+            _save_as_icacls(argv, sddl)
+        elif "/restore" in argv:
+            applied.append(_restored(argv)[0])
             if how == "swapped":
                 folder.rename(away)
                 folder.mkdir()
@@ -4123,7 +4263,7 @@ def test_windows_revisiting_project_repairs_reenabled_inheritance(users_readable
     workspace = Workspace(users_readable_project)
     directory = users_readable_project / ".anton"
     workspace.initialize(private=True)
-    # An explicit administrator grant survives the repair of inherited access.
+    # An explicit grant goes with the inherited access: the list is replaced whole.
     service_sid = "S-1-5-19"
     _icacls(directory, "/grant", f"*{service_sid}:RX")
     _icacls(directory, "/inheritance:e")
@@ -4133,7 +4273,7 @@ def test_windows_revisiting_project_repairs_reenabled_inheritance(users_readable
 
     protected, sids = _acl(directory)
     assert protected
-    assert service_sid in sids
+    assert service_sid not in sids
     assert not sids & _BROAD_SIDS
 
 
@@ -4150,18 +4290,14 @@ def test_windows_second_visit_reads_the_list_and_applies_nothing(users_readable_
     workspace.make_anton_dir_private()
 
     assert seen
-    assert not any("/inheritance:r" in argv for argv in seen)
+    assert not any("/restore" in argv for argv in seen)
 
 
 @_windows_only
 def test_windows_owner_only_list_names_the_user(users_readable_project):
     Workspace(users_readable_project).initialize(private=True)
-    whoami = subprocess.run(
-        [_system_tool("whoami.exe"), "/user", "/fo", "csv", "/nh"], capture_output=True, text=True, check=True
-    )
-    sid = re.search(r'"(S-1-[0-9-]+)"', whoami.stdout).group(1)
 
-    assert sid in _acl(users_readable_project / ".anton")[1]
+    assert _windows_user_sid() in _acl(users_readable_project / ".anton")[1]
 
 
 @_windows_only
@@ -4363,6 +4499,56 @@ def test_windows_the_owner_only_list_keeps_no_owner_rights_entry(users_readable_
     protected, sids = _acl(anton_dir)
     assert protected
     assert "S-1-3-4" not in sids
+
+
+def _saved_list(path: Path) -> str:
+    """``path``'s own list in SDDL, as ``icacls /save`` writes it, read apart from anton's own reader."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as folder:
+        saved = Path(folder) / "acl"
+        _icacls(path, "/save", str(saved), "/L", "/Q")
+        return saved.read_bytes().decode("utf-16")
+
+
+def _windows_user_sid() -> str:
+    whoami = subprocess.run(
+        [_system_tool("whoami.exe"), "/user", "/fo", "csv", "/nh"], capture_output=True, text=True, check=True
+    )
+    return re.search(r'"(S-1-[0-9-]+)"', whoami.stdout).group(1)
+
+
+@_windows_only
+@pytest.mark.parametrize(
+    "grant", [f"*{_LOCAL_SERVICE}:(OI)(CI)R", "*S-1-3-4:(OI)(CI)F"], ids=["another-account", "owner-rights"]
+)
+def test_windows_a_grant_added_to_an_owner_only_anton_goes_at_its_next_use(users_readable_project, grant):
+    """The owner-only list replaces the folder's list whole, so a grant someone with the right to change it added later goes too."""
+    anton_dir = users_readable_project / ".anton"
+    workspace = Workspace(users_readable_project)
+    workspace.initialize(private=True)
+    _icacls(anton_dir, "/grant", grant)
+    assert grant.split(":")[0][1:] in _acl(anton_dir)[1]
+
+    workspace.initialize(private=True)
+
+    assert _acl(anton_dir) == (True, {"S-1-5-18", "S-1-5-32-544", _windows_user_sid()})
+
+
+@_windows_only
+def test_windows_the_owner_only_list_keeps_a_deny_entry_on_the_folder(users_readable_project):
+    """A deny entry only takes access away, so it stays; the grant beside it goes."""
+    anton_dir = users_readable_project / ".anton"
+    anton_dir.mkdir()
+    _icacls(anton_dir, "/deny", f"*{_LOCAL_SERVICE}:(OI)(CI)(W)")
+    _icacls(anton_dir, "/grant", f"*{_LOCAL_SERVICE}:(OI)(CI)R")
+
+    Workspace(users_readable_project).initialize(private=True)
+
+    saved = _saved_list(anton_dir)
+    assert re.search(r"\(D;[A-Z]*;[A-Za-z0-9]+;;;(LS|S-1-5-19)\)", saved), saved
+    assert not re.search(r"\(A;[A-Z]*;[A-Za-z0-9]+;;;(LS|S-1-5-19)\)", saved), saved
+    assert _acl(anton_dir) == (True, {"S-1-5-18", "S-1-5-32-544", _windows_user_sid(), _LOCAL_SERVICE})
 
 
 @_windows_only

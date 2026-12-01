@@ -14,7 +14,7 @@ such as ``~/.anton``, is only created. A repository outside the profile, such as
 ``C:\\src\\app``, lets every local account read it, so for a folder that can
 sit anywhere, such as a project's ``.anton``, `make_private_dir` first checks
 that the folder's owner is the user, Administrators or SYSTEM, and then gives
-it an access list that names only SYSTEM, Administrators and the user, with
+it an access list that grants only SYSTEM, Administrators and the user, with
 inherited access removed. Project callers reapply the list before writing so a
 copied or restored directory cannot retain broad inherited access.
 
@@ -64,25 +64,16 @@ _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 PRIVATE_DIR_MODE = 0o700
 PRIVATE_FILE_MODE = 0o600
 
-#: SYSTEM and Administrators, each with full control that every file and
-#: folder below inherits. The current user's SID is added beside them
-#: (`icacls_command`). There is no OWNER RIGHTS entry: it means "whoever owns
-#: this", which is the user only once `make_private_dir` has checked the
-#: owner. Since 3.12.4, CPython's os.mkdir(mode=0o700) gives a folder it
-#: creates on Windows a protected list of SYSTEM, Administrators and OWNER
-#: RIGHTS, so the icacls call also removes that entry (`_OWNER_RIGHTS_SID`).
-#: icacls also covers older Pythons and folders that already exist. cowork
-#: (``OWNER_ONLY_ICACLS_ARGS``) and cowork-server
-#: (``_protect_windows_directory``) apply the same list, and
-#: tests/test_workspace_private.py pins it.
-OWNER_ONLY_GRANTS = (
-    "*S-1-5-18:(OI)(CI)F",
-    "*S-1-5-32-544:(OI)(CI)F",
-)
-
-#: OWNER RIGHTS, which the owner-only list never holds. cowork-server's
-#: ``_OWNER_RIGHTS_SID`` is the same SID, and it removes the entry too.
-_OWNER_RIGHTS_SID = "S-1-3-4"
+#: SYSTEM and Administrators, as SDDL writes them. With the current user's
+#: SID, they are the only accounts the owner-only list grants anything: each
+#: gets full control that every file and folder below inherits, and the list
+#: replaces the folder's own list whole (`owner_only_sddl`). It holds no
+#: OWNER RIGHTS entry, which means "whoever owns this" and which CPython's
+#: os.mkdir(mode=0o700) gives a folder it creates on Windows since 3.12.4,
+#: and no grant to another account, whoever added it. cowork-server's
+#: ``_owner_only_entries`` builds the same list for a project's ``.anton``,
+#: and tests/test_workspace_private.py pins it.
+_OWNER_ONLY_SDDL_GRANTEES = ("SY", "BA")
 
 #: SYSTEM and BUILTIN\Administrators. Besides the user, these are the only
 #: owners a private folder may have on Windows: an administrator can already
@@ -2905,48 +2896,124 @@ def _run_system_tool(argv: list[str]) -> subprocess.CompletedProcess:
     )
 
 
-def icacls_command(*, path: Path, user_sid: str) -> list[str]:
-    """The icacls call that gives ``path`` the owner-only access list for ``user_sid``.
-
-    It also removes any OWNER RIGHTS entry (`_OWNER_RIGHTS_SID`), such as the
-    one os.mkdir(mode=0o700) gives a folder it creates (`OWNER_ONLY_GRANTS`).
-    """
-    grants = [*OWNER_ONLY_GRANTS, f"*{user_sid}:(OI)(CI)F"]
-    return [
-        _system_tool("icacls.exe"), str(path), "/L", "/inheritance:r", "/grant:r", *grants,
-        "/remove:g", f"*{_OWNER_RIGHTS_SID}",
-    ]
-
-
+#: A folder's list in SDDL: its flags, such as ``P`` for one protected from
+#: its parent's, and its entries.
+_SDDL_DACL = re.compile(r"D:([A-Z]*)((?:\([^)]*\))*)")
 #: One ACE in SDDL: type, flags, rights, object, inherited object, SID.
 _SDDL_ACE = re.compile(r"\(([A-Z]+);([A-Z]*);([A-Za-z0-9]+);[^;)]*;[^;)]*;([A-Za-z0-9-]+)\)")
+#: The kinds of entry that only take rights away: deny, object deny and
+#: callback deny. Every other kind in a folder's list allows something.
+#: cowork-server's ``_SDDL_DENY_KINDS`` is the same set.
+_SDDL_DENY_KINDS = frozenset({"D", "OD", "XD"})
+
+
+class _SddlEntry(NamedTuple):
+    """One entry of a folder's list as SDDL writes it, such as ``(A;OICI;FA;;;SY)`` (`_read_sddl`)."""
+
+    #: The entry as written.
+    text: str
+    #: Its kind, such as ``A`` (allow) or ``D`` (deny).
+    kind: str
+    #: Its flags, such as ``OI``, ``CI``, ``IO`` or ``ID`` (inherited).
+    flags: frozenset[str]
+    #: Its rights, such as ``FA`` for full control or a hex mask.
+    rights: str
+    #: The account or group, as a SID or an SDDL alias such as ``SY``.
+    sid: str
+
+
+class _SddlList(NamedTuple):
+    """A folder's list as SDDL writes it, such as ``D:PAI(A;OICI;FA;;;SY)`` (`_read_sddl`)."""
+
+    #: Its flags, such as ``PAI``: ``P`` is for a list protected from its parent's.
+    flags: str
+    #: Its entries, in order; None for one this doesn't read, such as one with a condition.
+    entries: list[_SddlEntry | None]
+
+
+def _read_sddl(sddl: str) -> _SddlList | None:
+    """The list ``sddl`` holds, as ``icacls /save`` writes it after the folder's name; None when it holds none."""
+    match = _SDDL_DACL.search(sddl)
+    if not match:
+        return None
+    entries: list[_SddlEntry | None] = []
+    for text in re.findall(r"\([^)]*\)", match.group(2)):
+        parts = _SDDL_ACE.fullmatch(text)
+        if not parts:
+            entries.append(None)
+            continue
+        kind, flags, rights, sid = parts.groups()
+        # Each SDDL ACE flag is two letters, so "CIOI" holds CI and OI, not IO.
+        flag_set = frozenset(flags[i : i + 2] for i in range(0, len(flags), 2))
+        entries.append(_SddlEntry(text=text, kind=kind, flags=flag_set, rights=rights, sid=sid))
+    return _SddlList(flags=match.group(1), entries=entries)
+
+
+def owner_only_sddl(*, current: str, user_sid: str) -> str:
+    """The owner-only list, in SDDL, that replaces the folder list ``current`` whole.
+
+    Each explicit deny entry ``current`` holds stays, first, as Windows
+    orders a list: it only takes rights away. Then SYSTEM, Administrators and
+    ``user_sid`` each get full control, which every file and folder below
+    inherits (`_OWNER_ONLY_SDDL_GRANTEES`). Nothing else stays: no inherited
+    entry, since the list is protected from its parent's, and no other allow
+    entry, such as OWNER RIGHTS or a grant to another account, whoever added
+    it. A deny entry of another kind, such as an object or a callback entry,
+    goes too, as in cowork-server's ``_owner_only_entries``: it could take
+    rights only from an account the list no longer grants any.
+    `_sddl_is_owner_only` accepts the result.
+    """
+    read = _read_sddl(current)
+    denials = [
+        entry.text
+        for entry in (read.entries if read else [])
+        if entry is not None and entry.kind == "D" and "ID" not in entry.flags
+    ]
+    grants = [f"(A;OICI;FA;;;{sid})" for sid in (*_OWNER_ONLY_SDDL_GRANTEES, user_sid)]
+    return "D:PAI" + "".join([*denials, *grants])
+
+
+def icacls_restore_command(*, path: Path, saved: Path) -> list[str]:
+    """The icacls call that sets ``path``'s list to the one the file ``saved`` holds, in one call.
+
+    ``icacls /restore`` reads a file as ``icacls /save`` writes one: the
+    folder's name in its parent, then its list in SDDL
+    (`_apply_owner_only_acl`). ``/L`` sets a link's own list, never its
+    target's.
+    """
+    return [_system_tool("icacls.exe"), str(path.parent), "/restore", str(saved), "/L", "/Q"]
 
 
 def _sddl_is_owner_only(*, sddl: str, user_sid: str) -> bool:
-    """Whether a folder's DACL, as SDDL, already is the owner-only list.
+    """Whether a folder's DACL, as SDDL, already is the owner-only list (`owner_only_sddl`).
 
-    That is: inheritance is off (``D:P``), no entry is inherited (``ID``), and
+    That is: inheritance is off (``D:P``), no entry is inherited (``ID``),
     SYSTEM, Administrators and the user each have full control that every
-    entry below inherits. Other explicit entries may stay: once the owner is
-    checked, only the user or an administrator can have added them. OWNER
-    RIGHTS is not needed.
+    entry below inherits, and no entry allows anything to any other account
+    or group, OWNER RIGHTS (``OW``) included, whoever added it. A deny entry
+    may name anyone, since it only takes rights away. SDDL writes some SIDs
+    by an alias, such as ``LS``, ``AU``, ``BU``, ``WD``, ``NS`` or ``OW``:
+    only ``SY``, ``BA`` and the user's own forms (`_sddl_forms`) name one of
+    the three, so any other alias counts as another account, and the apply
+    that follows writes a list that holds none. An entry this can't read
+    fails the check the same way. cowork-server's ``sddl_is_owner_only``
+    reads a list by the same rule.
     """
-    match = re.search(r"D:([A-Z]*)((?:\([^)]*\))*)", sddl)
-    if not match or "P" not in match.group(1):
+    read = _read_sddl(sddl)
+    if read is None or "P" not in read.flags:
         return False
+    owners = ({"SY", "S-1-5-18"}, {"BA", "S-1-5-32-544"}, _sddl_forms(user_sid))
     granted: set[str] = set()
-    for ace in re.findall(r"\([^)]*\)", match.group(2)):
-        parts = _SDDL_ACE.fullmatch(ace)
-        if not parts:
+    for entry in read.entries:
+        if entry is None or "ID" in entry.flags:
             return False
-        kind, flags, rights, sid = parts.groups()
-        # Each SDDL ACE flag is two letters, so "CIOI" holds CI and OI, not IO.
-        flag_set = {flags[i : i + 2] for i in range(0, len(flags), 2)}
-        if "ID" in flag_set:
+        if entry.kind in _SDDL_DENY_KINDS:
+            continue
+        if not any(entry.sid in forms for forms in owners):
             return False
-        if kind == "A" and rights == "FA" and {"OI", "CI"} <= flag_set and "IO" not in flag_set:
-            granted.add(sid)
-    return all(forms & granted for forms in ({"SY", "S-1-5-18"}, {"BA", "S-1-5-32-544"}, _sddl_forms(user_sid)))
+        if entry.kind == "A" and entry.rights == "FA" and {"OI", "CI"} <= entry.flags and "IO" not in entry.flags:
+            granted.add(entry.sid)
+    return all(forms & granted for forms in owners)
 
 
 def _sddl_forms(sid: str) -> set[str]:
@@ -2986,15 +3053,33 @@ def windows_list_left_open(*, path: Path) -> bool:
 
 
 def _read_own_list(*, path: Path) -> str | None:
-    """The folder's own list as SDDL, read with ``icacls /save``, which walks nothing; None when it can't be read."""
-    saved = Path(tempfile.mkdtemp(prefix="anton-acl-")) / "acl"
+    """The folder's own list as SDDL, read with ``icacls /save`` (`_save_own_list`); None when it can't be read."""
+    with _list_file() as saved:
+        raw = _save_own_list(path=path, saved=saved)
+        return None if raw is None else raw.decode("utf-16", "replace")
+
+
+def _save_own_list(*, path: Path, saved: Path) -> bytes | None:
+    """The folder's own list as ``icacls /save`` writes it to the file ``saved``; None when it can't be read.
+
+    That is the folder's name, then its list in SDDL, in UTF-16. The save
+    walks nothing, and ``/L`` reads a link's own list, never its target's.
+    """
     try:
         result = _run_system_tool([_system_tool("icacls.exe"), str(path), "/save", str(saved), "/L", "/Q"])
         if result.returncode != 0 or not saved.is_file():
             return None
-        return saved.read_bytes().decode("utf-16", "replace")
+        return saved.read_bytes()
     except (OSError, subprocess.SubprocessError):
         return None
+
+
+@contextmanager
+def _list_file() -> Iterator[Path]:
+    """A path for a file icacls saves a list to or restores one from, in a new folder of its own, both removed after."""
+    saved = Path(tempfile.mkdtemp(prefix="anton-acl-")) / "acl"
+    try:
+        yield saved
     finally:
         saved.unlink(missing_ok=True)
         saved.parent.rmdir()
@@ -3028,14 +3113,29 @@ def _volume_keeps_acls(*, path: Path) -> bool:
 
 
 def _apply_owner_only_acl(*, path: Path, user_sid: str) -> None:
-    """Remove inherited access, granting SYSTEM, Administrators and ``user_sid``, or raise PrivateFolderRefused.
+    """Replace the folder's list whole with the owner-only one for ``user_sid`` (`owner_only_sddl`), or raise PrivateFolderRefused.
 
-    Explicit grants on the folder stay, as icacls keeps them, except an
-    OWNER RIGHTS one (`icacls_command`). `_protect_windows_dir` calls it only
-    for a folder whose list isn't owner-only yet.
+    ``icacls /save`` writes the folder's list to a file first, for the deny
+    entries it keeps. A list that can't be read refuses the folder, since
+    the list that replaced it would drop them. Only the list in that file
+    changes: the folder's name stays as icacls wrote it, byte for byte. One
+    ``icacls /restore`` call then sets the new list from the file
+    (`icacls_restore_command`), and Windows passes its grants to every file
+    and folder below. A grant placed on an entry below stays: this replaces
+    only the folder's own list. `_protect_windows_dir` calls it only for a
+    folder whose list isn't owner-only yet.
     """
     try:
-        result = _run_system_tool(icacls_command(path=path, user_sid=user_sid))
+        with _list_file() as saved:
+            raw = _save_own_list(path=path, saved=saved)
+            if raw is None:
+                raise _list_not_applied(path=path, why="its current list could not be read")
+            name, _, current = raw.decode("utf-16-le", "replace").partition("\r\n")
+            restored = f"{name}\r\n{owner_only_sddl(current=current, user_sid=user_sid)}\r\n"
+            saved.write_bytes(restored.encode("utf-16-le"))
+            result = _run_system_tool(icacls_restore_command(path=path, saved=saved))
+    except PrivateFolderRefused:
+        raise
     except (OSError, subprocess.SubprocessError) as exc:
         raise _list_not_applied(path=path, why="icacls did not run") from exc
     if result.returncode:
