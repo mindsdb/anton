@@ -18,6 +18,7 @@ import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -311,6 +312,8 @@ def private_index(tmp_path):
                 return
             self.send_response(200)
             self.send_header("Content-Type", kind)
+            if kind == "application/gzip":
+                self.send_header("Cache-Control", "private, max-age=3600")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -345,7 +348,7 @@ def _capture_host_index_config(path, monkeypatch):
     monkeypatch.setattr(sandbox, "_TRUSTED_INDEX_URLS", trusted)
 
 
-@pytest.mark.parametrize("form", ["url", "named", "named-in-uv-toml", "same-origin-redirect"])
+@pytest.mark.parametrize("form", ["url", "username-netrc", "named", "named-password", "named-in-uv-toml", "same-origin-redirect"])
 async def test_an_install_resolves_against_a_credentialed_private_index(
     tmp_path, planted, monkeypatch, private_index, form
 ):
@@ -355,6 +358,16 @@ async def test_an_install_resolves_against_a_credentialed_private_index(
     bare = private_index.url.replace("reader:s3cret-index-pass@", "")
     if form == "url":
         monkeypatch.setenv("UV_INDEX_URL", private_index.url)
+    elif form == "username-netrc":
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
+        netrc = tmp_path / ".netrc"
+        netrc.write_text("machine 127.0.0.1 login reader password s3cret-index-pass\n")
+        netrc.chmod(0o600)
+        monkeypatch.setenv("UV_INDEX_URL", private_index.url.replace(":s3cret-index-pass@", "@"))
+    elif form == "named-password":
+        monkeypatch.setenv("UV_INDEX", "private=" + private_index.url.replace(":s3cret-index-pass@", "@"))
+        monkeypatch.setenv("UV_INDEX_PRIVATE_PASSWORD", "s3cret-index-pass")
     elif form == "same-origin-redirect":
         private_index.state.redirect = True
         monkeypatch.setenv("UV_INDEX_URL", private_index.url)
@@ -430,6 +443,19 @@ def test_uv_index_settings_reach_agent_code_without_credentials():
 
 
 
+def open_relay_url(url, *, timeout=10):
+    """urllib client that honors Basic credentials embedded in an index URL, like pip/uv."""
+    from urllib.parse import urlsplit
+    from urllib.request import HTTPBasicAuthHandler, HTTPPasswordMgrWithDefaultRealm, build_opener
+
+    parts = urlsplit(url)
+    address = parts._replace(netloc=parts.netloc.rsplit("@", 1)[-1])
+    passwords = HTTPPasswordMgrWithDefaultRealm()
+    if parts.username is not None:
+        passwords.add_password(None, address._replace(path="/", query="", fragment="").geturl(), parts.username, parts.password)
+    return build_opener(HTTPBasicAuthHandler(passwords)).open(address.geturl(), timeout=timeout)
+
+
 def test_the_index_proxy_answers_only_its_own_secret(private_index):
     """What pip and uv are handed: a local URL that reaches the index, with the
     password held here, and nothing for a request that lacks the secret."""
@@ -440,16 +466,16 @@ def test_the_index_proxy_answers_only_its_own_secret(private_index):
 
     with IndexProxy() as proxy:
         routed = proxy.route(private_index.url)
-        assert "s3cret-index-pass" not in routed and routed.startswith("http://127.0.0.1:")
-        page = urllib.request.urlopen(routed + "/planted-probe-pkg/", timeout=10).read().decode()
+        assert "s3cret-index-pass" not in routed and urllib.parse.urlsplit(routed).hostname == "127.0.0.1"
+        page = open_relay_url(routed + "/planted-probe-pkg/", timeout=10).read().decode()
         assert "planted_probe_pkg-0.1.tar.gz" in page
         link = page.split('href="', 1)[1].split('"', 1)[0]
         origin = routed.split("/", 3)
-        sdist = urllib.request.urlopen(f"{origin[0]}//{origin[2]}{link}", timeout=10).read()
+        sdist = open_relay_url(f"{origin[0]}//{origin[2]}{link}", timeout=10).read()
         assert sdist[:2] == b"\x1f\x8b"
-        wrong = routed.replace(routed.split("/")[3], "not-the-secret")
+        wrong = routed.replace(urllib.parse.urlsplit(routed).password, "not-the-secret")
         with pytest.raises(urllib.error.HTTPError):
-            urllib.request.urlopen(wrong + "/planted-probe-pkg/", timeout=10)
+            open_relay_url(wrong + "/planted-probe-pkg/", timeout=10)
 
 
 def test_pip_authenticates_through_the_index_proxy(tmp_path, private_index):
@@ -508,8 +534,6 @@ def _reply(handler, status=200, body=b"ok", headers=()):
 
 
 def test_a_redirect_off_the_index_carries_no_credentials():
-    import urllib.request
-
     from anton.core.backends.index_proxy import IndexProxy
 
     other, other_requests = _recording_server(lambda h: _reply(h, body=b"file"))
@@ -519,7 +543,7 @@ def test_a_redirect_off_the_index_carries_no_credentials():
     try:
         with IndexProxy() as proxy:
             routed = proxy.route(f"http://reader:pw@127.0.0.1:{index.server_address[1]}/simple")
-            assert urllib.request.urlopen(routed + "/x/", timeout=10).read() == b"file"
+            assert open_relay_url(routed + "/x/", timeout=10).read() == b"file"
         assert other_requests and other_requests[0]["authorization"] is None
     finally:
         other.shutdown()
@@ -540,7 +564,7 @@ def test_a_request_path_cannot_change_the_host_the_credentials_go_to():
             routed = proxy.route(f"http://reader:pw@127.0.0.1:{index.server_address[1]}/simple")
             prefix = routed[: -len("/simple")]
             with pytest.raises(urllib.error.HTTPError):
-                urllib.request.urlopen(f"{prefix}/@127.0.0.1:{other.server_address[1]}/steal", timeout=10)
+                open_relay_url(f"{prefix}/@127.0.0.1:{other.server_address[1]}/steal", timeout=10)
         assert other_requests == []
         assert index_requests and index_requests[0]["path"].startswith("/@127.0.0.1")
     finally:
@@ -569,7 +593,7 @@ def test_the_proxy_goes_through_the_installers_http_proxy(private_index):
     try:
         transport = Transport(proxy=f"http://127.0.0.1:{forward_proxy.server_address[1]}")
         with IndexProxy(transport) as proxy:
-            page = urllib.request.urlopen(proxy.route(private_index.url) + "/planted-probe-pkg/", timeout=10).read()
+            page = open_relay_url(proxy.route(private_index.url) + "/planted-probe-pkg/", timeout=10).read()
         assert b"planted_probe_pkg-0.1.tar.gz" in page
         assert proxied and proxied[0]["path"].startswith("http://127.0.0.1:")
     finally:
@@ -610,9 +634,11 @@ def test_the_proxy_trusts_the_installers_ca_bundle(tmp_path):
     index = f"https://reader:pw@127.0.0.1:{server.server_address[1]}/simple"
     try:
         with IndexProxy(Transport(ca=str(cert))) as proxy:
-            assert urllib.request.urlopen(proxy.route(index) + "/p/", timeout=10).read() == b"private page"
+            assert open_relay_url(proxy.route(index) + "/p/", timeout=10).read() == b"private page"
+        with IndexProxy(Transport(insecure_hosts=(f"127.0.0.1:{server.server_address[1]}",))) as proxy:
+            assert open_relay_url(proxy.route(index) + "/p/").read() == b"private page"
         with IndexProxy() as proxy, pytest.raises(urllib.error.HTTPError):
-            urllib.request.urlopen(proxy.route(index) + "/p/", timeout=10)
+            open_relay_url(proxy.route(index) + "/p/", timeout=10)
     finally:
         server.shutdown()
 
@@ -635,20 +661,6 @@ def test_a_socks_proxy_is_not_handed_to_the_index_proxy():
     assert index_transport({"ALL_PROXY": "socks5://host:1080"}, installer="uv")[2] is None
     assert index_transport({"PIP_PROXY": "socks5h://host:1080"}, installer="pip")[2] is None
     assert index_transport({"PIP_PROXY": "http://host:3128"}, installer="pip")[2] == "http://host:3128"
-
-
-def test_a_config_index_with_settings_the_command_line_cannot_carry_is_left_in_the_config(tmp_path, monkeypatch):
-    from anton.core.backends.sandbox import routed_index_options
-
-    (tmp_path / "uv.toml").write_text(
-        '[[index]]\nname = "flat"\nurl = "https://u:p@flat.internal/"\nformat = "flat"\n'
-        '[[index]]\nname = "plain"\nurl = "https://u:p@plain.internal/simple"\n'
-    )
-    monkeypatch.chdir(tmp_path)
-    options, _ = routed_index_options(
-        {"UV_NO_CONFIG": ""}, installer="uv", route=lambda url, **kw: "proxy", cwd=tmp_path
-    )
-    assert options == []  # Keep the flat index first.
 
 
 def test_an_unparseable_index_url_is_left_out_not_fatal():
@@ -734,7 +746,7 @@ async def test_a_credentialed_index_in_the_project_dotenv_is_routed(tmp_path, mo
     joined = " ".join(seen["argv"]) + " " + " ".join(seen["env"].values())
     assert "secret" not in joined
     assert "--index-url" in seen["argv"]
-    assert seen["argv"][seen["argv"].index("--index-url") + 1].startswith("http://127.0.0.1:")
+    assert urlsplit(seen["argv"][seen["argv"].index("--index-url") + 1]).hostname == "127.0.0.1"
     assert "PIP_INDEX_URL" not in seen["env"]
 
 
@@ -777,35 +789,6 @@ def test_a_dotenv_cannot_point_uv_at_its_own_config_file(tmp_path):
     assert options == []
 
 
-def test_uv_gets_one_default_index_when_the_environment_sets_one(tmp_path, monkeypatch):
-    """uv rejects a second --default-index; the environment's replaces the
-    config's default."""
-    from anton.core.backends.sandbox import routed_index_options
-
-    (tmp_path / "uv.toml").write_text('[[index]]\nname = "corp"\nurl = "https://corp.internal/simple"\ndefault = true\n')
-    _capture_host_index_config(tmp_path / "uv.toml", monkeypatch)
-    env = {
-        "UV_DEFAULT_INDEX": "https://mirror.internal/simple",
-        "UV_INDEX_CORP_USERNAME": "u", "UV_INDEX_CORP_PASSWORD": "p",
-    }
-    options, moved = routed_index_options(env, installer="uv", route=lambda url, **kw: "proxy", cwd=tmp_path)
-    assert options == []
-    assert moved == set()
-    # With none set, the config's default stays the default.
-    options, _ = routed_index_options(
-        {k: v for k, v in env.items() if k != "UV_DEFAULT_INDEX"},
-        installer="uv", route=lambda url, **kw: "proxy", cwd=tmp_path,
-    )
-    assert options == ["--default-index", "corp=proxy"]
-    # A credentialed environment default is routed once, and the config's default yields to it.
-    options, moved = routed_index_options(
-        {**env, "UV_DEFAULT_INDEX": "https://x:y@mirror.internal/simple"},
-        installer="uv", route=lambda url, **kw: "proxy", cwd=tmp_path,
-    )
-    assert options == ["--default-index", "proxy"]
-    assert moved == {"UV_DEFAULT_INDEX"}
-
-
 async def test_the_index_proxy_reaches_upstream_as_the_server_does_not_as_the_dotenv_says(tmp_path, monkeypatch):
     """A PIP_PROXY in the project .env would see the server's index credentials."""
     from anton.core.backends import local as local_mod
@@ -840,21 +823,8 @@ async def test_the_index_proxy_reaches_upstream_as_the_server_does_not_as_the_do
     assert seen["proxy"] is None
 
 
-def test_a_routed_config_index_keeps_the_env_indexes_of_its_option(tmp_path, monkeypatch):
-    """uv reads UV_INDEX only while --index is absent from the command line."""
-    from anton.core.backends.sandbox import routed_index_options
-
-    (tmp_path / "uv.toml").write_text('[[index]]\nname = "corp"\nurl = "https://corp.internal/simple"\n')
-    _capture_host_index_config(tmp_path / "uv.toml", monkeypatch)
-    options, moved = routed_index_options(
-        {"UV_INDEX": "mirror=https://mirror.internal/simple", "UV_INDEX_CORP_USERNAME": "u", "UV_INDEX_CORP_PASSWORD": "p"},
-        installer="uv", route=lambda url, **kw: "proxy", cwd=tmp_path,
-    )
-    assert options == ["--index", "mirror=https://mirror.internal/simple", "--index", "corp=proxy"]
-    assert moved == {"UV_INDEX"}
-
-
-def test_pip_reaches_the_relay_directly_behind_a_corporate_proxy(tmp_path, private_index):
+@pytest.mark.parametrize("config_proxy", [False, True])
+def test_pip_reaches_the_relay_directly_behind_a_corporate_proxy(tmp_path, private_index, config_proxy):
     """Behind a corporate proxy, pip given the installer's environment (PIP_PROXY
     turned into HTTP(S)_PROXY, 127.0.0.1 exempt) talks to the local relay
     directly, and the relay's own requests go through the corporate proxy."""
@@ -886,9 +856,13 @@ def test_pip_reaches_the_relay_directly_behind_a_corporate_proxy(tmp_path, priva
             # What install_packages gives pip when an index is routed.
             env = {**base, "HTTP_PROXY": corporate_url, "HTTPS_PROXY": corporate_url,
                    "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}
+            if config_proxy:
+                config = tmp_path / "pip.ini"
+                config.write_text(f"[install]\nproxy = {corporate_url}\n")
+                env["PIP_CONFIG_FILE"] = str(config)
             result = subprocess.run(
                 [str(python), "-m", "pip", "install", "--no-input", "--disable-pip-version-check",
-                 "--index-url", routed, "--target", str(tmp_path / "target"), "planted-probe-pkg"],
+                 "--proxy", "", "--index-url", routed, "--target", str(tmp_path / "target"), "planted-probe-pkg"],
                 capture_output=True, text=True, env=env, timeout=120,
             )
         assert result.returncode == 0, result.stdout + result.stderr
@@ -901,7 +875,7 @@ def test_pip_reaches_the_relay_directly_behind_a_corporate_proxy(tmp_path, priva
 async def test_uv_never_consults_an_explicit_index_for_a_package_named_on_the_command_line(
     tmp_path, monkeypatch, private_index
 ):
-    """Why routed_index_options leaves `explicit = true` indexes in the config:
+    """An index marked `explicit = true` must stay explicit when routed:
     anton installs packages by name, and uv uses an explicit index only for a
     project's own sources, never for such an install, even with the package
     pinned to it and the credentials in its URL."""
@@ -927,36 +901,7 @@ async def test_uv_never_consults_an_explicit_index_for_a_package_named_on_the_co
     assert private_index.seen == []
 
 
-def test_a_config_index_with_only_moot_settings_is_routed_with_the_servers_credentials(tmp_path, monkeypatch):
-    """`authenticate` and `publish-url` lose their meaning once the proxy holds
-    the credentials, so such an index is routed rather than left without them."""
-    from anton.core.backends.sandbox import routed_index_options
-
-    (tmp_path / "uv.toml").write_text(
-        '[[index]]\nname = "secure"\nurl = "https://secure.internal/simple"\n'
-        'authenticate = "always"\npublish-url = "https://secure.internal/upload"\n'
-        '[[index]]\nname = "flat"\nurl = "https://flat.internal/"\nformat = "flat"\n'
-    )
-    _capture_host_index_config(tmp_path / "uv.toml", monkeypatch)
-    monkeypatch.chdir(tmp_path)
-    env = {
-        "UV_INDEX_SECURE_USERNAME": "reader", "UV_INDEX_SECURE_PASSWORD": "pw",
-        "UV_INDEX_FLAT_USERNAME": "reader", "UV_INDEX_FLAT_PASSWORD": "pw",
-    }
-    routes = []
-
-    def route(url, **kw):
-        routes.append((url, kw.get("username"), kw.get("password")))
-        return "proxy"
-
-    options, _ = routed_index_options(env, installer="uv", route=route, cwd=tmp_path)
-    assert options == ["--index", "secure=proxy"]
-    assert routes == [("https://secure.internal/simple", "reader", "pw")]
-
-
 def test_an_index_that_echoes_its_token_in_links_never_shows_it_to_the_installer():
-    import urllib.request
-
     from anton.core.backends.index_proxy import IndexProxy
 
     def index(handler):
@@ -973,39 +918,383 @@ def test_an_index_that_echoes_its_token_in_links_never_shows_it_to_the_installer
     try:
         with IndexProxy() as proxy:
             routed = proxy.route(f"http://127.0.0.1:{server.server_address[1]}/simple?token=s3cret-tok")
-            page = urllib.request.urlopen(routed + "/pkg/", timeout=10).read().decode()
+            page = open_relay_url(routed + "/pkg/", timeout=10).read().decode()
             assert "s3cret-tok" not in page
             link = page.split('href="', 1)[1].split('"', 1)[0]
             origin = "/".join(routed.split("/")[:3])
             # The proxy adds the token back on its own request.
-            assert urllib.request.urlopen(origin + link, timeout=10).read() == b"wheel"
+            assert open_relay_url(origin + link, timeout=10).read() == b"wheel"
         assert all("token=s3cret-tok" in req["path"] for req in requests)
     finally:
         server.shutdown()
 
 
-def test_routed_config_preserves_priority_and_startup_credential_binding(tmp_path, monkeypatch):
+def test_uv_find_links_is_split_on_commas_as_uv_reads_it():
+    """A password in a later entry of the comma-separated list is found, not hidden by the first."""
+    from anton.core.backends.sandbox import agent_env, routed_index_options
+
+    value = "https://files.example/wheels/,https://u:pw@corp.example/wheels/"
+    child = agent_env({"UV_FIND_LINKS": value}, host_basics=True)
+    assert child == {"UV_FIND_LINKS": "https://files.example/wheels/,https://corp.example/wheels/"}
+
+    def route(url, *, username, password):
+        return f"proxy({url})"
+
+    assert routed_index_options({"UV_FIND_LINKS": value}, installer="uv", route=route) == (
+        ["--find-links", "https://files.example/wheels/", "--find-links", "proxy(https://u:pw@corp.example/wheels/)"],
+        {"UV_FIND_LINKS"},
+    )
+    # pip reads PIP_FIND_LINKS on whitespace.
+    assert routed_index_options(
+        {"PIP_FIND_LINKS": "https://files.example/w/ https://u:pw@corp.example/w/"}, installer="pip", route=route
+    )[0] == ["--find-links", "https://files.example/w/", "--find-links", "proxy(https://u:pw@corp.example/w/)"]
+
+
+def test_an_index_url_with_only_a_user_name_is_routed_through_the_index_proxy():
+    """A user name alone may be the token (pip's single-token form), so it never reaches the installer."""
     from anton.core.backends.sandbox import routed_index_options
 
-    config = tmp_path / "uv.toml"
-    content = (
-        '[[index]]\nname = "first"\nurl = "https://first.example/simple"\n'
-        '[[index]]\nname = "private"\nurl = "https://private.example/simple"\n'
+    seen = []
+
+    def route(url, *, username, password):
+        seen.append(url)
+        return f"proxy({url})"
+
+    url = "https://oauth2accesstoken@region-python.pkg.dev/proj/repo/simple/"
+    assert routed_index_options({"PIP_INDEX_URL": url}, installer="pip", route=route) == (
+        ["--index-url", f"proxy({url})"],
+        {"PIP_INDEX_URL"},
     )
-    config.write_text(content)
-    _capture_host_index_config(config, monkeypatch)
-    env = {"UV_INDEX_PRIVATE_PASSWORD": "pw"}
-    routes = []
+    assert seen == [url]
 
-    def route(url, **credentials):
-        routes.append((url, credentials))
-        return "proxy"
 
-    options, _ = routed_index_options(env, installer="uv", route=route, cwd=tmp_path)
-    assert options == ["--index", "first=https://first.example/simple", "--index", "private=proxy"]
-    assert routes == [("https://private.example/simple", {"username": None, "password": "pw"})]
-    routes.clear()
-    for revised in (content.replace("private.example", "another.example"), content + 'authenticate = "never"\n'):
-        config.write_text(revised)
-        assert routed_index_options(env, installer="uv", route=route, cwd=tmp_path) == ([], set())
-        assert not routes
+def test_the_index_proxy_takes_the_password_for_a_bare_user_name_from_netrc(tmp_path, monkeypatch):
+    import base64
+
+    from anton.core.backends.index_proxy import IndexProxy
+
+    (tmp_path / ".netrc").write_text("machine pkg.example login robot password from-netrc\n")
+    (tmp_path / ".netrc").chmod(0o600)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    with IndexProxy() as proxy:
+        proxy.route("https://robot@pkg.example/simple/", host_index=True)
+        proxy.route("https://token-only@other.example/simple/")
+        proxy.route("https://robot:given@pkg.example/simple/")
+        proxy.route("https://robot@pkg.example/untrusted/")
+        auth = [u.authorization for u in proxy._upstreams.values()]
+    decode = lambda value: base64.b64decode(value.removeprefix("Basic ")).decode()
+    assert [decode(a) for a in auth] == ["robot:from-netrc", "token-only:", "robot:given", "robot:"]
+
+
+def test_pip_config_proxy_is_read_from_the_files_pip_reads_on_each_platform(tmp_path, monkeypatch):
+    from anton.core.backends import sandbox
+
+    support = tmp_path / "Library" / "Application Support" / "pip"
+    support.mkdir(parents=True)
+    (support / "pip.conf").write_text("[global]\nproxy = http://mac.corp:8080\n")
+    monkeypatch.setattr(sandbox.Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr(sandbox.sys, "platform", "darwin")
+    assert sandbox._pip_config_proxy({}) == "http://mac.corp:8080"
+    monkeypatch.setattr(sandbox.sys, "platform", "linux")
+    assert sandbox._pip_config_proxy({}) is None
+    legacy = tmp_path / "pip"
+    legacy.mkdir()
+    (legacy / "pip.ini").write_text("[global]\nproxy = http://win.corp:3128\n")
+    monkeypatch.setattr(sandbox.sys, "platform", "win32")
+    assert sandbox._pip_config_proxy({"APPDATA": str(tmp_path / "none")}) == "http://win.corp:3128"
+
+
+def test_the_index_proxy_uses_the_proxy_pip_reads_from_its_config_file(tmp_path, monkeypatch):
+    from anton.core.backends import sandbox
+    from anton.core.backends.sandbox import index_transport
+
+    config = tmp_path / "pip.conf"
+    config.write_text("[global]\nproxy = proxy.corp:8080\n")
+    monkeypatch.setattr(sandbox, "_STARTUP_PIP_PROXY", sandbox._pip_config_proxy({"PIP_CONFIG_FILE": str(config)}))
+    config.write_text("[global]\nproxy = changed.example:9000\n")
+    assert index_transport({"PIP_CONFIG_FILE": str(config)}, installer="pip")[2] == "http://proxy.corp:8080"
+    assert index_transport({"PIP_CONFIG_FILE": str(config), "PIP_PROXY": "http://env.corp:1"}, installer="pip")[2] == "http://env.corp:1"
+
+
+def test_the_index_proxy_skips_tls_verification_only_for_hosts_the_installer_trusts_unverified():
+    from anton.core.backends.index_proxy import IndexProxy, Transport, _Upstream, _is_insecure_host
+    from anton.core.backends.sandbox import index_insecure_hosts
+
+    assert index_insecure_hosts({"PIP_TRUSTED_HOST": "nexus.corp   other.corp:8443"}, installer="pip") == ("nexus.corp", "other.corp:8443")
+    assert index_insecure_hosts({"UV_INSECURE_HOST": "nexus.corp"}, installer="uv") == ("nexus.corp",)
+    hosts = ("nexus.corp", "other.corp:8443", "https://third.corp")
+    assert _is_insecure_host("https://nexus.corp/simple/", hosts)
+    assert _is_insecure_host("https://nexus.corp:8444/simple/", hosts)
+    assert _is_insecure_host("https://other.corp:8443/x", hosts)
+    assert not _is_insecure_host("https://other.corp/x", hosts)
+    assert not _is_insecure_host("https://elsewhere.corp/x", hosts)
+    proxy = IndexProxy(Transport(insecure_hosts=hosts))
+    upstream = _Upstream("https", "nexus.corp", None, "", True)
+    assert proxy.opener_for("https://nexus.corp/x", upstream) is not proxy.opener_for("https://elsewhere.corp/x", upstream)
+    assert proxy.opener_for("https://elsewhere.corp/x", upstream) is proxy._opener
+
+
+def test_the_relay_keeps_the_file_name_of_every_archive_type_the_installers_read():
+    from anton.core.backends.index_proxy import IndexProxy, _Upstream
+
+    names = ["a-1.tar", "a-1.tbz", "a-1.txz", "a-1.tlz", "a-1.tar.lz", "a-1.tar.lzma", "a-1.tar.zst", "a-1.tgz"]
+    with IndexProxy() as proxy:
+        upstream = _Upstream("https", "pkg.example", None, "")
+        for name in names:
+            link = proxy._link(upstream, "https://pkg.example/simple/a/", f"https://files.example/x/{name}?sig=1")
+            assert link.endswith("/" + name), link
+        assert proxy._link(upstream, "https://pkg.example/simple/a/", "https://files.example/obj?sig=1").endswith("/resource")
+
+
+def test_a_keyring_password_is_read_with_the_keyring_command_when_the_module_is_missing(tmp_path, monkeypatch):
+    import stat
+    import sys
+
+    from anton.core.backends.index_proxy import _stored_password
+
+    if sys.platform == "win32":
+        pytest.skip("shell script stand-in")
+    script = tmp_path / "keyring"
+    script.write_text('#!/bin/sh\n[ "$1 $3" = "get oauth2accesstoken" ] && echo "token-from-keyring"\n')
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setitem(sys.modules, "keyring", None)
+    assert _stored_password("https://oauth2accesstoken@us-python.pkg.dev/p/r/simple/", "oauth2accesstoken") == "token-from-keyring"
+    assert _stored_password("https://other@us-python.pkg.dev/p/r/simple/", "other") == ""
+
+
+def test_the_servers_own_uv_config_urls_may_use_its_stored_password(tmp_path):
+    from anton.core.backends import sandbox
+
+    config = tmp_path / "uv.toml"
+    config.write_text(
+        '[[index]]\nurl = "https://u@one.example/simple/"\n'
+        '[pip]\nindex-url = "https://u@two.example/simple/"\nextra-index-url = ["https://u@three.example/simple/"]\n'
+        'find-links = ["https://u@four.example/wheels/"]\n'
+        '[[index]]\nname = "quiet"\nurl = "https://u@five.example/simple/"\nauthenticate = "never"\n'
+    )
+    urls = sandbox._trusted_config_urls({"UV_CONFIG_FILE": str(config)})
+    assert urls == {f"https://u@{n}.example/{p}/" for n, p in (("one", "simple"), ("two", "simple"), ("three", "simple"), ("four", "wheels"))}
+
+
+def test_pip_gets_its_proxy_login_back_when_the_relay_takes_over(monkeypatch):
+    from anton.core.backends import sandbox
+
+    assert sandbox.pip_proxy_setting({"PIP_PROXY": "http://u:pw@proxy.corp:3128"}) == "http://u:pw@proxy.corp:3128"
+    monkeypatch.setattr(sandbox, "_STARTUP_PIP_PROXY", "http://u:pw@conf.corp:3128")
+    assert sandbox.pip_proxy_setting({}) == "http://u:pw@conf.corp:3128"
+
+
+def test_the_keyring_command_gets_no_server_secrets(tmp_path, monkeypatch):
+    import stat
+    import sys
+
+    from anton.core.backends.index_proxy import _stored_password
+
+    if sys.platform == "win32":
+        pytest.skip("shell script stand-in")
+    script = tmp_path / "keyring"
+    script.write_text('#!/bin/sh\necho "${ANTON_TEST_SECRET:-none}|${HTTPS_PROXY:-noproxy}"\n')
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("ANTON_TEST_SECRET", "hunter2")
+    monkeypatch.setenv("HTTPS_PROXY", "http://u:pw@proxy.corp:3128")
+    monkeypatch.setitem(sys.modules, "keyring", None)
+    assert _stored_password("https://t@pkg.example/simple/", "t") == "none|noproxy"
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.corp:3128")
+    assert _stored_password("https://t@pkg.example/simple/", "t") == "none|http://proxy.corp:3128"
+
+
+def test_the_keyring_command_gets_the_settings_cloud_keyring_plugins_read(tmp_path, monkeypatch):
+    import stat
+    import sys
+
+    from anton.core.backends.index_proxy import _stored_password
+
+    if sys.platform == "win32":
+        pytest.skip("shell script stand-in")
+    script = tmp_path / "keyring"
+    script.write_text(
+        '#!/bin/sh\necho "${AWS_PROFILE:-x}|${ARTIFACTS_KEYRING_NONINTERACTIVE_MODE:-x}|${VSS_NUGET_URI_PREFIXES:-x}|${AZURE_CONFIG_DIR:-x}|${ANTON_TEST_SECRET:-none}"\n'
+    )
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("AWS_PROFILE", "corp")
+    monkeypatch.setenv("ARTIFACTS_KEYRING_NONINTERACTIVE_MODE", "true")
+    monkeypatch.setenv("VSS_NUGET_URI_PREFIXES", "pkgs.dev.azure.com")
+    monkeypatch.setenv("AZURE_CONFIG_DIR", "/cfg")
+    monkeypatch.setenv("ANTON_TEST_SECRET", "hunter2")
+    monkeypatch.setitem(sys.modules, "keyring", None)
+    assert _stored_password("https://t@pkg.example/simple/", "t") == "corp|true|pkgs.dev.azure.com|/cfg|none"
+
+
+def test_the_keyring_command_never_gets_cloud_secrets(tmp_path, monkeypatch):
+    import stat
+    import sys
+
+    from anton.core.backends.index_proxy import _stored_password
+
+    if sys.platform == "win32":
+        pytest.skip("shell script stand-in")
+    script = tmp_path / "keyring"
+    script.write_text(
+        '#!/bin/sh\necho "${AWS_SECRET_ACCESS_KEY:-none}|${AWS_SESSION_TOKEN:-none}|${AZURE_CLIENT_SECRET:-none}'
+        '|${CLOUDSDK_AUTH_ACCESS_TOKEN_FILE:-none}|${VSS_NUGET_EXTERNAL_FEED_ENDPOINTS:-none}"\n'
+    )
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "s1")
+    monkeypatch.setenv("AWS_SESSION_TOKEN", "s2")
+    monkeypatch.setenv("AZURE_CLIENT_SECRET", "s3")
+    monkeypatch.setenv("CLOUDSDK_AUTH_ACCESS_TOKEN_FILE", "/tok")
+    monkeypatch.setenv("VSS_NUGET_EXTERNAL_FEED_ENDPOINTS", "{}")
+    monkeypatch.setitem(sys.modules, "keyring", None)
+    assert _stored_password("https://t@pkg.example/simple/", "t") == "none|none|none|none|none"
+
+
+def test_the_keyring_command_gets_non_secret_cloud_settings(tmp_path, monkeypatch):
+    import stat
+    import sys
+
+    from anton.core.backends.index_proxy import _stored_password
+
+    if sys.platform == "win32":
+        pytest.skip("shell script stand-in")
+    script = tmp_path / "keyring"
+    script.write_text(
+        '#!/bin/sh\necho "${AWS_CA_BUNDLE:-x}|${AWS_ROLE_ARN:-x}|${AWS_WEB_IDENTITY_TOKEN_FILE:-x}'
+        '|${AZURE_TENANT_ID:-x}|${AZURE_CLIENT_ID:-x}|${CLOUDSDK_PYTHON:-x}|${AZURE_CLIENT_SECRET:-none}'
+        '|${AZURE_DEVOPS_EXT_PAT:-none}|${AWS_BEARER_TOKEN_BEDROCK:-none}"\n'
+    )
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for name, value in {
+        "AWS_CA_BUNDLE": "/ca", "AWS_ROLE_ARN": "arn", "AWS_WEB_IDENTITY_TOKEN_FILE": "/wi",
+        "AZURE_TENANT_ID": "t", "AZURE_CLIENT_ID": "c", "CLOUDSDK_PYTHON": "/py",
+        "AZURE_CLIENT_SECRET": "s", "AZURE_DEVOPS_EXT_PAT": "p", "AWS_BEARER_TOKEN_BEDROCK": "b",
+    }.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setitem(sys.modules, "keyring", None)
+    assert _stored_password("https://t@pkg.example/simple/", "t") == "/ca|arn|/wi|t|c|/py|none|none|none"
+
+
+def test_the_keyring_command_gets_only_named_settings_whatever_a_secret_is_called(tmp_path, monkeypatch):
+    import stat
+    import sys
+
+    from anton.core.backends.index_proxy import _stored_password
+
+    if sys.platform == "win32":
+        pytest.skip("shell script stand-in")
+    script = tmp_path / "keyring"
+    script.write_text(
+        '#!/bin/sh\necho "${AZURE_OPENAI_API_KEY:-none}|${AZURE_STORAGE_KEY:-none}|${AZURE_STORAGE_CONNECTION_STRING:-none}'
+        '|${AWS_SOMETHING_NEW_KEY:-none}|${CLOUDSDK_SOME_CREDENTIAL:-none}|${AZURE_TENANT_ID:-none}"\n'
+    )
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for name, value in {
+        "AZURE_OPENAI_API_KEY": "k1", "AZURE_STORAGE_KEY": "k2", "AZURE_STORAGE_CONNECTION_STRING": "AccountKey=k3",
+        "AWS_SOMETHING_NEW_KEY": "k4", "CLOUDSDK_SOME_CREDENTIAL": "k5", "AZURE_TENANT_ID": "tenant",
+    }.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setitem(sys.modules, "keyring", None)
+    assert _stored_password("https://t@pkg.example/simple/", "t") == "none|none|none|none|none|tenant"
+
+
+def test_the_keyring_command_gets_backend_properties_and_endpoint_overrides(tmp_path, monkeypatch):
+    import stat
+    import sys
+
+    from anton.core.backends.index_proxy import _stored_password
+
+    if sys.platform == "win32":
+        pytest.skip("shell script stand-in")
+    script = tmp_path / "keyring"
+    script.write_text(
+        '#!/bin/sh\necho "${KEYRING_PROPERTY_FILENAME:-x}|${AWS_ENDPOINT_URL_CODEARTIFACT:-x}|${AWS_USE_FIPS_ENDPOINT:-x}'
+        '|${KEYRING_PROPERTY_KEYCHAIN:-x}|${KEYRING_PROPERTY_PREFERRED_COLLECTION:-x}|${KEYRING_PROPERTY_APPID:-x}'
+        '|${KEYRING_PROPERTY_PASSWORD:-none}|${KEYRING_CRYPTFILE_PASSWORD:-none}|${AWS_ENDPOINT_URL:-none}'
+        '|${KEYRING_PROPERTY_KEYRING_KEY:-none}|${KEYRING_PROPERTY_PASSPHRASE:-none}"\n'
+    )
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for name, value in {
+        "KEYRING_PROPERTY_KEYCHAIN": "login",
+        "KEYRING_PROPERTY_PREFERRED_COLLECTION": "work",
+        "KEYRING_PROPERTY_APPID": "wallet",
+        "KEYRING_PROPERTY_FILENAME": "/store", "AWS_ENDPOINT_URL_CODEARTIFACT": "https://vpce.example",
+        "AWS_USE_FIPS_ENDPOINT": "true", "KEYRING_PROPERTY_PASSWORD": "p", "KEYRING_CRYPTFILE_PASSWORD": "q",
+        "AWS_ENDPOINT_URL": "https://user:pw@vpce.example",
+        "KEYRING_PROPERTY_KEYRING_KEY": "m1", "KEYRING_PROPERTY_PASSPHRASE": "m2",
+    }.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setitem(sys.modules, "keyring", None)
+    assert _stored_password("https://t@pkg.example/simple/", "t") == (
+        "/store|https://vpce.example|true|login|work|wallet|none|none|none|none|none"
+    )
+
+
+def test_client_certificate_is_scoped_to_the_hosts_index(monkeypatch):
+    from anton.core.backends import index_proxy
+
+    monkeypatch.setattr(index_proxy, "_opener", lambda transport: transport)
+    relay = index_proxy.IndexProxy(index_proxy.Transport(client_cert="client.pem"))
+    host = index_proxy._Upstream("https", "registry.example", None, "", host_index=True)
+    project = index_proxy._Upstream("https", "project.example", None, "")
+    assert relay.opener_for(host.origin, host).client_cert == "client.pem"
+    assert relay.opener_for(project.origin, project).client_cert is None
+    assert relay.opener_for(project.origin, host).client_cert is None
+
+
+def test_configured_ca_directory_is_the_only_trust_source(tmp_path):
+    import urllib.request
+    from anton.core.backends.index_proxy import Transport, _opener
+
+    opener = _opener(Transport(ca=str(tmp_path)))
+    https = next(handler for handler in opener.handlers if isinstance(handler, urllib.request.HTTPSHandler))
+    assert https._context.cert_store_stats()["x509_ca"] == 0
+
+
+async def test_cancelled_install_drains_route_setup_before_cleanup(tmp_path, monkeypatch):
+    import threading
+    from contextlib import contextmanager
+    from anton.core.backends import local
+
+    started = asyncio.Event()
+    release = threading.Event()
+    cleaned = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    @contextmanager
+    def config(*args):
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(10)
+        try:
+            yield None
+        finally:
+            cleaned.set()
+
+    pad = await _started_pad(tmp_path)
+    monkeypatch.setattr(pad, "_uv", lambda: "uv")
+    monkeypatch.setattr(local, "routed_uv_config", config)
+    task = asyncio.create_task(pad.install_packages(["example-test-package"]))
+    try:
+        await asyncio.wait_for(started.wait(), 10)
+        task.cancel()
+        await asyncio.sleep(0)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert cleaned.is_set()
+    finally:
+        release.set()
+        await pad.close()

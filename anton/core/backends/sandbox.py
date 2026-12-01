@@ -504,6 +504,15 @@ def _word_without_credentials(word: str) -> str:
     return _url_without_credentials(word)
 
 
+def _setting_words(name: str, value: str) -> list[str]:
+    """The entries of an index setting, split as its installer splits it: uv
+    reads ``UV_FIND_LINKS`` as a comma-separated list and every other list
+    setting, uv's and pip's, on whitespace."""
+    if name == "UV_FIND_LINKS":
+        return [word.strip() for word in value.split(",") if word.strip()]
+    return value.split()
+
+
 def _pip_value_for_agent_code(key: str, value: str) -> str | None:
     """A PIP_* value with no password or token in any URL, or None to drop the variable.
 
@@ -515,14 +524,15 @@ def _pip_value_for_agent_code(key: str, value: str) -> str | None:
     setting such as PIP_EXTRA_INDEX_URL on whitespace, so each word is judged
     alone; a value with nothing to remove comes back as it was. A URL
     ``urlsplit`` rejects could hide either part, so its variable is dropped.
+    ``UV_FIND_LINKS`` is split on commas, as uv reads it (``_setting_words``).
     """
-    words = value.split()
+    words = _setting_words(key, value)
     try:
         kept = [_word_without_credentials(word) for word in words]
     except ValueError:
         stripped = None
     else:
-        stripped = value if kept == words else " ".join(kept)
+        stripped = value if kept == words else ("," if key == "UV_FIND_LINKS" else " ").join(kept)
     if stripped != value and key not in _LOGGED_PIP_CREDENTIALS:
         _LOGGED_PIP_CREDENTIALS.add(key)
         if stripped is None:
@@ -555,10 +565,16 @@ _INDEX_OPTIONS = {
 
 
 def _has_credentials(word: str) -> bool:
-    """Whether an index setting's URL carries a password or token. A URL that
-    can't be parsed counts as credentialed, so it never reaches the environment."""
+    """Whether an index setting's URL carries a user name, password or token. A
+    user name alone may be the token itself (pip's single-token form), so such a
+    URL is routed too; the index proxy looks the password up as the installer
+    would. A URL that can't be parsed counts as credentialed, so it never
+    reaches the environment."""
+    name, sep, rest = word.partition("=")
+    url = rest if sep and "://" not in name else word
     try:
-        return _word_without_credentials(word) != word
+        parts = urlsplit(url)
+        return bool(parts.scheme and parts.netloc) and (parts.username is not None or parts.password is not None or bool(parts.query))
     except ValueError:
         return True
 
@@ -600,18 +616,81 @@ def index_transport(env: Mapping[str, str], *, installer: str) -> tuple[str | No
         return (
             first("PIP_CERT", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"),
             first("PIP_CLIENT_CERT"),
-            http_only(first("PIP_PROXY")),
+            http_only(pip_proxy_setting(env)),
         )
     proxy = None if first("HTTPS_PROXY", "https_proxy") else first("ALL_PROXY", "all_proxy")
     return first("SSL_CERT_FILE", "SSL_CERT_DIR"), first("SSL_CLIENT_CERT"), http_only(proxy)
+
+
+def index_insecure_hosts(env: Mapping[str, str], *, installer: str) -> tuple[str, ...]:
+    """The hosts the installer is told to reach without verifying TLS: pip's
+    ``PIP_TRUSTED_HOST`` and uv's ``UV_INSECURE_HOST``, each a space-separated
+    list. The index proxy applies them to its own leg, since the installer only
+    sees the proxy's plain-HTTP URL."""
+    value = env.get("PIP_TRUSTED_HOST" if installer == "pip" else "UV_INSECURE_HOST", "")
+    return tuple(value.split())
+
+
+def _pip_config_proxy(env: Mapping[str, str]) -> str | None:
+    """The ``proxy`` of pip's global and user config files and of ``PIP_CONFIG_FILE``,
+    the last one set winning, as pip reads them. The project's own pip.conf is
+    left out: agent code can write it."""
+    import configparser
+
+    explicit = env.get("PIP_CONFIG_FILE")
+    if explicit == os.devnull:
+        return None
+    home = Path.home()
+    if sys.platform == "win32":
+        global_files = [Path(env["PROGRAMDATA"]) / "pip/pip.ini"] if env.get("PROGRAMDATA") else []
+        user_files = [home / "pip/pip.ini"]
+        if env.get("APPDATA"):
+            user_files.append(Path(env["APPDATA"]) / "pip/pip.ini")
+    elif sys.platform == "darwin":
+        global_files = [Path("/Library/Application Support/pip/pip.conf")]
+        support = home / "Library/Application Support/pip"
+        user_files = [home / ".pip/pip.conf", (support if support.is_dir() else home / ".config/pip") / "pip.conf"]
+    else:
+        global_files = [Path(d) / "pip/pip.conf" for d in (env.get("XDG_CONFIG_DIRS") or "/etc/xdg").split(":") if d]
+        global_files.append(Path("/etc/pip.conf"))
+        user_files = [home / ".pip/pip.conf", Path(env.get("XDG_CONFIG_HOME") or home / ".config") / "pip/pip.conf"]
+    files = global_files
+    if not explicit or not Path(explicit).exists():
+        files += user_files
+    if explicit:
+        files.append(Path(explicit))
+    # pip combines the files first, then prefers [install] over [global].
+    settings = {}
+    for path in files:
+        parser = configparser.RawConfigParser()
+        try:
+            parser.read(path, encoding="utf-8")
+        except (OSError, UnicodeError, configparser.Error):
+            continue
+        for section in ("global", "install"):
+            if parser.has_option(section, "proxy"):
+                settings[section] = parser.get(section, "proxy").strip()
+    return settings.get("install", settings.get("global"))
+
+
+# The relay authenticates as the server. Bind its proxy before any agent can
+# change a user- or project-writable pip configuration file.
+_STARTUP_PIP_PROXY = _pip_config_proxy(os.environ)
+
+
+def pip_proxy_setting(env: Mapping[str, str]) -> str | None:
+    """The proxy pip itself would use, as set: ``PIP_PROXY``, else the config
+    file's one bound at startup, with any login it carries."""
+    return env.get("PIP_PROXY") or _STARTUP_PIP_PROXY
 
 
 def _uv_config_files(env: Mapping[str, str], cwd: Path | None) -> list[Path]:
     """The config files uv reads, in its order: ``UV_CONFIG_FILE`` alone when
     set; else the first ``uv.toml`` or ``pyproject.toml`` with ``[tool.uv]``
     from ``cwd`` up, then the user's and the system's ``uv.toml``."""
-    if env.get("UV_NO_CONFIG"):
-        return []
+    no_config = env.get("UV_NO_CONFIG")
+    if no_config is not None and no_config.lower() not in {"false", "0", "no", "n", "off"}:
+        return []  # True disables discovery; uv diagnoses invalid flag values itself.
     if env.get("UV_CONFIG_FILE"):
         return [Path(env["UV_CONFIG_FILE"])]
     files: list[Path] = []
@@ -619,16 +698,22 @@ def _uv_config_files(env: Mapping[str, str], cwd: Path | None) -> list[Path]:
         if (folder / "uv.toml").is_file():
             files.append(folder / "uv.toml")
             break
-        if "uv" in _toml(folder / "pyproject.toml").get("tool", {}):
+        tool = _toml(folder / "pyproject.toml").get("tool")
+        if isinstance(tool, dict) and "uv" in tool:
             files.append(folder / "pyproject.toml")
             break
     if sys.platform == "win32":
-        files.append(Path(env.get("APPDATA", "")) / "uv" / "uv.toml")
-        files.append(Path(env.get("PROGRAMDATA", "")) / "uv" / "uv.toml")
+        if env.get("APPDATA"):
+            files.append(Path(env["APPDATA"]) / "uv" / "uv.toml")
+        system = [Path(env["PROGRAMDATA"]) / "uv" / "uv.toml"] if env.get("PROGRAMDATA") else []
     else:
         files.append(Path(env.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "uv" / "uv.toml")
-        files += [Path(d) / "uv" / "uv.toml" for d in (env.get("XDG_CONFIG_DIRS") or "/etc/xdg").split(":") if d]
-        files.append(Path("/etc/uv/uv.toml"))
+        system = [Path(d) / "uv" / "uv.toml" for d in (env.get("XDG_CONFIG_DIRS") or "/etc/xdg").split(":") if d]
+        system.append(Path("/etc/uv/uv.toml"))
+    for path in system:
+        if path.is_file():
+            files.append(path)
+            break
     return files
 
 
@@ -647,7 +732,8 @@ def _uv_config_indexes(env: Mapping[str, str], cwd: Path | None) -> list[dict]:
     found = {}
     for path in _uv_config_files(env, cwd):
         data = _toml(path)
-        table = data.get("tool", {}).get("uv", {}) if path.name == "pyproject.toml" else data
+        tool = data.get("tool")
+        table = tool.get("uv", {}) if path.name == "pyproject.toml" and isinstance(tool, dict) else data
         indexes = table.get("index") if isinstance(table, dict) else None
         if isinstance(indexes, list):
             for index in indexes:
@@ -665,7 +751,44 @@ def _trusted_index_urls(env: Mapping[str, str]) -> frozenset[tuple[str, str]]:
 
 
 _TRUSTED_INDEX_URLS = _trusted_index_urls(os.environ)
-_ROUTABLE_INDEX_KEYS = {"name", "url", "default", "authenticate", "publish-url"}
+
+
+def _trusted_config_urls(env: Mapping[str, str]) -> frozenset[str]:
+    """Every index or links URL the user's, the system's or ``UV_CONFIG_FILE``'s
+    uv config names, read at startup: the project's own config is left out."""
+    urls: set[str] = set()
+    for path in _uv_config_files(env, None):
+        data = _toml(path)
+        tool = data.get("tool")
+        table = tool.get("uv", {}) if path.name == "pyproject.toml" and isinstance(tool, dict) else data
+        if not isinstance(table, dict):
+            continue
+        for section in (table, table.get("pip")):
+            if not isinstance(section, dict):
+                continue
+            for index in section.get("index") or []:
+                if isinstance(index, dict) and isinstance(index.get("url"), str) and index.get("authenticate") != "never":
+                    urls.add(index["url"])
+            if isinstance(section.get("index-url"), str):
+                urls.add(section["index-url"])
+            for key in ("extra-index-url", "find-links"):
+                if isinstance(section.get(key), list):
+                    urls.update(url for url in section[key] if isinstance(url, str))
+    return frozenset(urls)
+
+
+_TRUSTED_CONFIG_URLS = _trusted_config_urls(os.environ)
+
+
+def server_index_urls(server_env: Mapping[str, str], installer: str) -> set[str]:
+    """Endpoints allowed to use the server's stored installer credentials."""
+    urls = {url for _, url in _TRUSTED_INDEX_URLS} | _TRUSTED_CONFIG_URLS if installer == "uv" else set()
+    for key, _, is_list in _INDEX_OPTIONS[installer]:
+        value = server_env.get(key, "").strip()
+        for word in _setting_words(key, value) if is_list else [value]:
+            name, sep, url = word.partition("=")
+            urls.add(url if sep and "://" not in name else word)
+    return urls
 
 
 def routed_index_options(
@@ -710,9 +833,9 @@ def routed_index_options(
         value = env.get(name, "").strip()
         if not value:
             continue
-        words = value.split() if is_list else [value]
+        words = _setting_words(name, value) if is_list else [value]
         held_by_server = server_env.get(name, "").strip()
-        server_words = held_by_server.split() if is_list else [held_by_server]
+        server_words = _setting_words(name, held_by_server) if is_list else [held_by_server]
         routed: list[str] = []
         for word in words:
             index_name, sep, url = word.partition("=")
@@ -742,55 +865,6 @@ def routed_index_options(
         moved.add(name)
         for word in routed:
             options += [option, word]
-    if installer == "uv":
-        # A named index uv's config files define, whose credentials come from
-        # the environment: routed under the same name on uv's command line,
-        # which uv prefers to its config's definition.
-        named_here = {
-            word.partition("=")[0]
-            for name, _option, _is_list in _INDEX_OPTIONS["uv"]
-            for word in env.get(name, "").split()
-            if "=" in word and "://" not in word.partition("=")[0]
-        }
-        preceding = []
-        can_promote = True
-        for index in indexes:
-            index_name, url = index["name"], index["url"]
-            default = index.get("default", False)
-            if index_name in named_here or (default and (env.get("UV_DEFAULT_INDEX") or "--default-index" in options)):
-                continue
-            if index.get("explicit"):
-                continue
-            if index.keys() - _ROUTABLE_INDEX_KEYS or index_name in anonymous:
-                # Keep settings uv can express only in TOML. Moving a later
-                # ordinary index above this one would change first-index resolution.
-                if not default:
-                    can_promote = False
-                continue
-            username, password = (None, None)
-            if (index_name, url) in _TRUSTED_INDEX_URLS:
-                username, password = _named_index_credentials(server_env, index_name)
-            if not default and not can_promote:
-                continue
-            if username is None and password is None and not _has_credentials(url):
-                if not default:
-                    preceding.append(f"{index_name}={url}")
-                continue
-            named_here.add(index_name)
-            option = "--default-index" if default else "--index"
-            # uv reads UV_INDEX / UV_DEFAULT_INDEX only while its option is
-            # absent from the command line, so the setting moves there too.
-            for name, env_option, is_list in _INDEX_OPTIONS["uv"]:
-                held = env.get(name, "").strip()
-                if env_option == option and held and name not in moved:
-                    for word in held.split() if is_list else [held]:
-                        options += [option, word]
-                    moved.add(name)
-            if not default:
-                for word in preceding:
-                    options += [option, word]
-                preceding.clear()
-            options += [option, f"{index_name}={route(url, username=username, password=password)}"]
     return options, moved
 
 
