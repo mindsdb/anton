@@ -73,16 +73,22 @@ def _open_at(name: str, flags: int, mode: int, *, dir_fd: int, shown: Path) -> i
 
 @contextmanager
 def opened_dir_nofollow(
-    root: Path | str, parts: tuple[str, ...], *, create: bool = False, list_entries: bool = False
+    root: Path | str, parts: tuple[str, ...], *, create: bool = False, list_entries: bool = False, create_after: int = 0
 ) -> Iterator[int | None]:
     """A descriptor for ``root/<parts...>``, each part opened with ``O_NOFOLLOW``.
 
-    With ``create``, each missing part is made first; a link already at that
+    With ``create``, missing parts after the existing prefix of length
+    ``create_after`` are made first; a link already at that
     name is still refused. Yields None on Windows, where callers use paths.
     """
     if _IS_WINDOWS:
         if create:
-            Path(root, *parts).mkdir(parents=True, exist_ok=True)
+            directory = Path(root, *parts[:create_after])
+            if not create_after:
+                directory.mkdir(parents=True, exist_ok=True)
+            for part in parts[create_after:]:
+                directory /= part
+                directory.mkdir(exist_ok=True)
         yield None
         return
     # Traversing ancestors needs only search permission. Listing the target
@@ -91,7 +97,7 @@ def opened_dir_nofollow(
     fd = os.open(root, (_DIR_SEARCH if parts else final_mode) | _O_DIRECTORY | _O_CLOEXEC)
     try:
         for i, name in enumerate(parts):
-            if create:
+            if create and i >= create_after:
                 try:
                     os.mkdir(name, dir_fd=fd)
                 except FileExistsError:
