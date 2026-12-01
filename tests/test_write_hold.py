@@ -694,6 +694,73 @@ async def test_repeat_call_after_unconfirmed_cancel_never_claims_nothing_was_sen
         assert "Nothing was sent" not in out2.content
 
 
+@pytest.mark.parametrize("reread_status", [404, 503])
+async def test_repeat_call_stays_uncertain_when_reread_fails_after_unconfirmed_cancel(reread_status):
+    from types import SimpleNamespace
+    import httpx2 as httpx
+    from anton.core.interaction.elicit import AskAnswer
+    from anton.core.interaction.emitter import TurnEmitter
+    from anton.core.utils.scratchpad import WriteGate
+    from anton.core.utils.write_hold import WriteRelay, approve_held_write
+
+    pending_id = "0123456789abcdef0123456789abcdef"
+    sha = "5e" * 32
+    state = {"reads": 0}
+
+    def handle(req: httpx.Request) -> httpx.Response:
+        if req.method == "POST" and req.url.path == f"/held/{pending_id}/cancel":
+            return httpx.Response(503, json={"error": "unavailable"})
+        if req.method == "GET" and req.url.path == f"/held/{pending_id}":
+            state["reads"] += 1
+            if state["reads"] > 1:
+                return httpx.Response(reread_status, json={"error": "gone"})
+            return httpx.Response(200, json={
+                "pending_id": pending_id,
+                "sha256": sha,
+                "host": "api.example:80",
+                "method": "POST",
+                "card_text": "POST /orders",
+                "state": "pending",
+                "expires_at": 2_000_000_000,
+                "result": None,
+            })
+        return httpx.Response(404, json={"error": "not_found"})
+
+    class _TimeoutElicitor:
+        supported_kinds = ("choice",)
+        answer_hint = "hint"
+        timeout_s = 300
+
+        async def begin(self, qid, req):
+            pass
+
+        async def ask(self, qid, req):
+            return AskAnswer(status="timeout")
+
+        async def end(self, qid):
+            pass
+
+    emitter = TurnEmitter()
+    sess = SimpleNamespace(
+        elicitor=_TimeoutElicitor(),
+        emitter=emitter,
+        emit=emitter.emit,
+        answer_wait_s=0.0,
+        question_count=0,
+        _write_gate=WriteGate(),
+        _write_relay_url="http://write-relay:8090",
+        model_calls=None,
+    )
+    async with WriteRelay("http://write-relay:8090", transport=httpx.MockTransport(handle)) as client:
+        out1 = await approve_held_write(sess, client, pending_id=pending_id, poll_interval_s=0.01, poll_limit_s=0.05)
+        assert out1.reason == ""  # uncertain
+        out2 = await approve_held_write(sess, client, pending_id=pending_id, poll_interval_s=0.01, poll_limit_s=0.05)
+        assert state["reads"] == 2
+        assert "Nothing was sent" not in out2.content
+        assert "nothing was sent" not in out2.content
+        assert "Not confirmed" in out2.content
+
+
 async def test_stop_during_await_send_cancels_pending_held_request():
     import asyncio
     from types import SimpleNamespace

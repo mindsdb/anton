@@ -296,6 +296,13 @@ async def _finish_cancel(relay: WriteRelay, pending_id: str) -> str | None:
     return pending.result()
 
 
+_UNCERTAIN_UNREADABLE = (
+    "Not confirmed: an earlier call for this held request couldn't confirm its cancel with the write relay, and "
+    "anton {why}. It may have been sent. The write records show whether it was. Don't send it again or make the "
+    "change another way: tell the user."
+)
+
+
 def _uncertain_held_ids(session: ChatSession) -> set[str]:
     """Held request ids for which an earlier call may have streamed a card whose
     cancel was not confirmed, so a later call must never claim 'Nothing was sent'."""
@@ -323,22 +330,26 @@ async def approve_held_write(
     request the user doesn't approve is their decision, not a tool failure,
     and the error streak's nudge would send the model to try another way.
     """
+    uncertain_ids = _uncertain_held_ids(session)
+    prior_uncertain = pending_id in uncertain_ids
     try:
         held = await relay.held(pending_id)
     except RelayUnavailable as exc:
         _log(pending_id, "relay unavailable")
+        if prior_uncertain:
+            return _outcome(_UNCERTAIN_UNREADABLE.format(why=f"couldn't read it from the write relay ({exc})"))
         return _outcome(
             f"Not asked: anton couldn't read the held request from the write relay ({exc}). Nothing was "
             "sent; the relay drops the request when it expires.",
         )
     if held is None:
+        if prior_uncertain:
+            return _outcome(_UNCERTAIN_UNREADABLE.format(why="the write relay no longer knows it"))
         return _outcome("That held request is unknown or expired; nothing was sent.")
     if held.state != "pending":
         return _outcome(
             f"The {_request(held)} isn't waiting for approval any more. {_state_text(held)}",
         )
-    uncertain_ids = _uncertain_held_ids(session)
-    prior_uncertain = pending_id in uncertain_ids
     if held.expires_at < time.time() + _answer_window(session, poll_limit_s):
         return await _too_late_to_ask(relay, held, prior_uncertain=prior_uncertain)
     try:
