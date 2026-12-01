@@ -3622,6 +3622,71 @@ def test_a_link_root_left_that_loops_is_passed_over(home, seen_with):
     assert left_unread(anton_dir / "data_vault" / "a") and left_unread(anton_dir / "data_vault" / "b")
 
 
+def test_a_link_root_left_to_a_name_missing_from_a_sticky_folder_refuses_the_home(home, tmp_path, seen_with):
+    """Every account can add to a sticky folder such as /tmp, so a name missing there is one another account could make.
+
+    Its owner could then point root's link at what it wrote, as a long-lived
+    host reads the link again later. cowork and cowork-server refuse the
+    same link.
+    """
+    from anton.utils.private_dir import left_unread
+
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    os.chmod(shared, 0o1777)
+    seen_with(shared, st_uid=0)
+    link = _vault_link_root_left(home, to=shared / "missing", seen_with=seen_with)
+
+    refusal = f"{_ROOTS_VAULT_LINK} is a link root made in ~/.anton, and another account owns or can change what it leads to"
+    with pytest.raises(PermissionError, match=re.escape(refusal)):
+        _walk_home_once(home)
+    assert not left_unread(link)
+
+
+def test_a_link_another_account_left_on_the_way_is_followed_where_no_other_account_can_write_its_folder(
+    home, tmp_path, seen_with
+):
+    """A link's text can't change, and only the writers of its folder could replace it, so who owns it says nothing.
+
+    Root's link leads through another account's link in root's folder to
+    root's own record, and is kept, as cowork and cowork-server keep it.
+    """
+    from anton.core.datasources.data_vault import LocalDataVault
+
+    folder = tmp_path / "opt"
+    folder.mkdir()
+    seen_with(folder, st_uid=0)
+    record = _roots_record(folder / "record", seen_with)
+    theirs = folder / "theirs"
+    theirs.symlink_to("record")
+    seen_with(theirs, st_uid=os.getuid() + 1)
+    _vault_link_root_left(home, to=theirs, seen_with=seen_with)
+
+    _walk_home_once(home)
+
+    assert record.exists()
+    assert [record["name"] for record in LocalDataVault().list_connections()] == ["prod"]
+
+
+def test_a_link_root_left_that_ends_with_dot_dot_is_taken_by_the_folder_it_ends_at(home, tmp_path, seen_with):
+    """The kernel looks no name up in a folder that ``..`` leads to last, so that folder is judged only as the link's end.
+
+    Here root's link in ~/.anton/data_vault climbs to the folder that holds
+    the home, root's folder every account can write. The link reads nothing
+    from it, so it is passed over and named, as root's link to /tmp itself
+    is, and as cowork and cowork-server take it, not refused.
+    """
+    from anton.utils.private_dir import left_unread
+
+    os.chmod(tmp_path, 0o777)
+    seen_with(tmp_path, st_uid=0)
+    link = _vault_link_root_left(home, to=os.path.join("..", "..", ".."), seen_with=seen_with)
+
+    _walk_home_once(home)
+
+    assert left_unread(link)
+
+
 #: What each file of root's holds in the tests of root's files below, by its path in ~/.anton.
 _ROOTS_FILES = {
     ".env": "ANTON_PLANNING_MODEL=roots-model\n",

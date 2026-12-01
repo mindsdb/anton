@@ -2247,19 +2247,20 @@ def _roots_link_refused(*, path: Path, shown: str, uid: int) -> PrivateFolderRef
 _MAX_LINKS = 40
 
 #: The errors that end a resolution of a link of root's where it reads
-#: nothing: the name is gone, a file stands where a folder should, the user
-#: can't search the folder, or a link loops (`_RootLink.PASSED_OVER`).
+#: nothing, behind folders that passed: the name is gone, a file stands where
+#: a folder should, the user can't search the folder, or a link loops
+#: (`_RootLink.PASSED_OVER`). cowork's ``UNRESOLVED_CODES`` holds the same.
 _LEADS_NOWHERE_ERRNOS = frozenset({errno.ENOENT, errno.ENOTDIR, errno.EACCES, errno.ELOOP})
 
 
 class _Passage(Enum):
-    """Whether the resolution of a link of root's may pass through a folder (`_folder_passage`)."""
+    """Whether the resolution of a link of root's may look a name up in a folder (`_folder_passage`)."""
 
     #: No other account can write it.
     CLOSED = "closed"
     #: Only its write bits open it to another account, and it is sticky, as
-    #: ``/tmp`` is: it passes when the next entry on the path is root's or
-    #: the user's, which no other account can rename or remove there.
+    #: ``/tmp`` is: it passes when the entry at the name is root's or the
+    #: user's, which no other account can rename or remove there.
     STICKY = "sticky"
     #: Another account owns it, or can write it and it isn't sticky.
     OPEN = "open"
@@ -2275,74 +2276,111 @@ def _folder_passage(st: os.stat_result) -> _Passage:
     return _Passage.OPEN
 
 
-def _resolve_roots_link(*, link: Path, dir_fd: int | None, groups: frozenset[int]) -> _RootLink:
-    """Where ``link``, which root or an administrator made with one name in ``~/.anton``, leads (`_RootLink`).
+class _LinkEnd(NamedTuple):
+    """The entry a link's resolution ends on (`_follow_link`)."""
 
-    The link is read (readlink) by its name in the folder ``dir_fd`` when
-    one is given, and by its path otherwise. Its target is then resolved one
-    component at a time: from the link's own folder, by its real path, or
-    from ``/`` for an absolute target. Each link on the way is read with
-    readlink, up to `_MAX_LINKS` links. Every folder the resolution enters,
-    the first one included, must be one no other account can write
-    (`_folder_passage`): one it can write refuses the link, except a sticky
-    folder such as ``/tmp`` that only its write bits open, which passes when
-    the next entry on the path is root's or the user's. A link on the way
-    that another account owns refuses it too.
+    #: Its path, which holds no link.
+    path: str
+    #: Its lstat.
+    st: os.stat_result
 
-    The entry the resolution ends on decides the rest
-    (`_where_roots_link_ends`). A resolution that stops behind folders that
-    passed with ENOENT, ENOTDIR, EACCES or ELOOP, or that passes
-    `_MAX_LINKS` links, reads nothing and is `_RootLink.PASSED_OVER`.
+
+def _link_steps(text: str) -> list[str]:
+    """The names a link's ``text`` holds, in order, without the empty ones and ``.``."""
+    return [step for step in text.split("/") if step not in ("", ".")]
+
+
+def _follow_link(*, start: str, text: str) -> _LinkEnd | _RootLink:
+    """Resolve a link that holds ``text`` and sits in the folder whose real path is ``start``, as the kernel resolves it.
+
+    The resolution starts at ``start``, or at ``/`` for an absolute
+    ``text``, and takes one name at a time. ``..`` moves to the folder
+    above. Every other name is looked up in the folder the resolution is
+    at, which must be one no other account can write (`_folder_passage`),
+    since such an account could put its own entry at the name: one it can
+    write refuses the link, except a sticky folder such as ``/tmp`` that
+    only its write bits open, which passes when the entry at the name is
+    root's or the user's, since there only an entry's owner can rename or
+    remove it. A name missing from such a sticky folder refuses the link
+    too, since another account could make it. Each link on the way is
+    followed by its text (readlink), whoever owns it, up to `_MAX_LINKS`
+    links in all: a link's text can't change, and only the writers of its
+    folder, which passed, could replace it. cowork's ``resolveRootsLink``
+    and cowork-server's ``_resolve_link`` resolve a link the same way.
+
+    Returns the entry the resolution ends on, which may be a folder that
+    ``..`` or the text's end leaves it at. Returns `_RootLink.REFUSED` for
+    a folder on the way that another account can write, and
+    `_RootLink.PASSED_OVER` for a resolution that reads nothing: past
+    `_MAX_LINKS` links, through a file where a folder should be, or stopped
+    behind folders that passed with ENOENT, ENOTDIR, EACCES or ELOOP. Any
+    other error, such as EIO, is raised.
 
     It reads paths, not descriptors: every folder it passes is one only the
     user, root or an administrator can write, or a sticky folder where the
-    next entry is root's or the user's, so no other account can change what
-    a later read of the same path finds. FileNotFoundError reading the link
-    itself, gone since its lstat, is raised as it is, and so is any other
-    error, such as EIO.
+    entry it looked up is root's or the user's, so no other account can
+    change what a later read of the same path finds.
     """
-    target = os.readlink(link.name, dir_fd=dir_fd) if dir_fd is not None else os.readlink(link)
     user = os.getuid()
     links = 1
-    here = "/" if target.startswith("/") else os.path.realpath(link.parent)
-    pending = deque(part for part in target.split("/") if part not in ("", "."))
+    here = "/" if text.startswith("/") else start
+    pending = deque(_link_steps(text))
     try:
-        passage = _folder_passage(os.lstat(here))
-        while passage is not _Passage.OPEN:
-            if not pending:
-                return _where_roots_link_ends(path=here, st=os.lstat(here), groups=groups)
-            part = pending.popleft()
-            if part == "..":
+        while pending:
+            step = pending.popleft()
+            if step == "..":
                 here = os.path.dirname(here)
-                passage = _folder_passage(os.lstat(here))
                 continue
-            entry = os.path.join(here, part)
-            st = os.lstat(entry)
+            passage = _folder_passage(os.lstat(here))
+            if passage is _Passage.OPEN:
+                return _RootLink.REFUSED
+            entry = os.path.join(here, step)
+            try:
+                st = os.lstat(entry)
+            except OSError:
+                if passage is _Passage.STICKY:
+                    # Another account that can write the folder could make what is missing.
+                    return _RootLink.REFUSED
+                raise
             if passage is _Passage.STICKY and st.st_uid not in (0, user):
                 return _RootLink.REFUSED
             if stat.S_ISLNK(st.st_mode):
-                if is_another_account(st.st_uid):
-                    return _RootLink.REFUSED
                 links += 1
                 if links > _MAX_LINKS:
                     return _RootLink.PASSED_OVER
-                text = os.readlink(entry)
-                pending.extendleft(reversed([step for step in text.split("/") if step not in ("", ".")]))
-                if text.startswith("/"):
+                held = os.readlink(entry)
+                pending.extendleft(reversed(_link_steps(held)))
+                if held.startswith("/"):
                     here = "/"
-                    passage = _folder_passage(os.lstat(here))
                 continue
             if not pending:
-                return _where_roots_link_ends(path=entry, st=st, groups=groups)
+                return _LinkEnd(path=entry, st=st)
             if not stat.S_ISDIR(st.st_mode):
                 return _RootLink.PASSED_OVER
             here = entry
-            passage = _folder_passage(st)
+        # The text ends at a folder, after ``..`` or with no name at all.
+        return _LinkEnd(path=here, st=os.lstat(here))
     except OSError as exc:
         if exc.errno in _LEADS_NOWHERE_ERRNOS:
             return _RootLink.PASSED_OVER
         raise
-    return _RootLink.REFUSED
+
+
+def _resolve_roots_link(*, link: Path, dir_fd: int | None, groups: frozenset[int]) -> _RootLink:
+    """Where ``link``, which root or an administrator made with one name in ``~/.anton``, leads (`_RootLink`).
+
+    The link is read (readlink) by its name in the folder ``dir_fd`` when
+    one is given, and by its path otherwise, and resolved from its own
+    folder's real path (`_follow_link`). The entry the resolution ends on
+    decides the rest (`_where_roots_link_ends`). FileNotFoundError reading
+    the link itself, gone since its lstat, is raised as it is, and so is any
+    other error the resolution raises, such as EIO.
+    """
+    text = os.readlink(link.name, dir_fd=dir_fd) if dir_fd is not None else os.readlink(link)
+    end = _follow_link(start=os.path.realpath(link.parent), text=text)
+    if isinstance(end, _RootLink):
+        return end
+    return _where_roots_link_ends(path=end.path, st=end.st, groups=groups)
 
 
 def _where_roots_link_ends(*, path: str, st: os.stat_result, groups: frozenset[int]) -> _RootLink:
