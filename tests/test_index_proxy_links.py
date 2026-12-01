@@ -128,3 +128,13 @@ def test_the_relay_keeps_the_index_credentials_to_the_index_path(outside):
     assert refused.value.code == 404
     assert [path for path, _ in seen] == ["/repo/team-a/simple/pkg/?tok=QQ"]
     assert seen[0][1] is not None
+
+
+def test_unregistered_index_paths_refuse_server_specific_syntax():
+    from anton.core.backends.index_proxy import _Upstream
+
+    relay = IndexProxy()
+    relay._upstreams["index"] = _Upstream("https", "registry.example", None, "", path="/simple")
+    assert relay._upstream_for("/index/simple/example/") is not None
+    for suffix in ("example;parameter", "example%3Bparameter", "example%2520name"):
+        assert relay._upstream_for("/index/simple/" + suffix) is None
