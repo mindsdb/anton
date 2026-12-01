@@ -158,14 +158,16 @@ def _build_env_files() -> list[str]:
     A `.anton` the CLI refused (`refuse_anton_dir_env`), such as one another
     account owns, keeps its `.env` out of the chain, and so do a
     ``~/.cowork/.env`` that is not the user's (`leave_out_env_files_not_own`)
-    and a ``~/.anton/.env`` of root's the user can't read (`left_unread`).
-    The working folder's own ``.env``, the relative name, stays out where it
-    is such a folder's `.env` (`_working_folder_env_left_out`).
+    and a ``~/.anton/.env`` of root's the user can't read (`left_unread`),
+    under its own name and, from the home folder, as the working folder's
+    ``.anton/.env``. The working folder's own ``.env``, the relative name,
+    stays out where it is such a folder's `.env`
+    (`_working_folder_env_left_out`).
     """
     left_out_here = _working_folder_env_left_out(Path.cwd()) or left_unread(Path.cwd() / ".env")
     files: list[str] = [] if left_out_here else [".env"]
     local_env = Path.cwd() / ".anton" / ".env"
-    if local_env.is_file() and not anton_dir_refused(local_env.parent):
+    if local_env.is_file() and not anton_dir_refused(local_env.parent) and not left_unread(local_env):
         files.append(str(local_env))
     user_env = Path("~/.anton/.env").expanduser()
     if user_env.is_file() and not anton_dir_refused(user_env.parent) and not left_unread(user_env):

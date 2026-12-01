@@ -1604,15 +1604,21 @@ async def _chat_loop(
             register_secret_vars(edef, engine=conn["engine"], name=conn["name"])
     del dreg
 
-    global_memory_dir = home / "memory"
     from anton.utils.private_dir import left_unread
 
-    if left_unread(global_memory_dir):
-        # Root's, and the user can't read it, so the start passed over it and
-        # named it: this run's global memory starts empty in a folder of its own.
-        global_memory_dir = Path(tempfile.mkdtemp(prefix="anton-memory-"))
-        atexit.register(shutil.rmtree, global_memory_dir, ignore_errors=True)
+    global_memory_dir = home / "memory"
     project_memory_dir = settings.workspace_path / ".anton" / "memory"
+    global_unread, project_unread = left_unread(global_memory_dir), left_unread(project_memory_dir)
+    if global_unread or project_unread:
+        # Root's, and the user can't read it, so the start passed over it and
+        # named it: this run's memory starts empty in a folder of its own.
+        # From the home folder ~/.anton/memory is the project's memory too.
+        stand_in = Path(tempfile.mkdtemp(prefix="anton-memory-"))
+        atexit.register(shutil.rmtree, stand_in, ignore_errors=True)
+        if global_unread:
+            global_memory_dir = stand_in
+        if project_unread:
+            project_memory_dir = stand_in
 
     from anton.core.memory.episodes import EpisodicMemory
 

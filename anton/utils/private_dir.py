@@ -1028,16 +1028,29 @@ def root_leftovers() -> list[RootLeftover]:
 
 
 def left_unread(path: Path) -> bool:
-    """Whether a check of ``~/.anton`` passed over the entry at ``path``: root owns it and the user can't read it.
+    """Whether a check of ``~/.anton`` passed over the entry at ``path``, or a folder that holds it: root owns it and the user can't read it.
 
-    Every reader of such an entry treats it as absent, such as the
-    settings' ``.env`` chain (`anton.config.settings`), and every writer
-    that would read it first refuses (`root_leftover_refused`). The entry
-    is compared as `anton_dir_refused` compares a folder, by its parent's
-    real path plus its own name.
+    Every reader of such an entry, or of anything in it, treats it as
+    absent, such as the settings' ``.env`` chain (`anton.config.settings`)
+    and, when ``~/.anton`` is also the working folder's ``.anton``, the
+    history stores (`anton.memory.store`, `anton.memory.learnings`). Every
+    writer that would read it first refuses (`root_leftover_refused`). The
+    entry is compared as `anton_dir_refused` compares a folder, by its
+    parent's real path plus its own name, and so is each folder above it:
+    an entry passed over is never a link (`_root_made`), so its key is its
+    real path.
     """
-    leftover = _ROOT_LEFTOVERS.get(_anton_dir_key(path))
-    return leftover is not None and leftover.unread
+    if not _ROOT_LEFTOVERS:
+        return False
+    key = _anton_dir_key(path)
+    while True:
+        leftover = _ROOT_LEFTOVERS.get(key)
+        if leftover is not None and leftover.unread:
+            return True
+        parent = os.path.dirname(key)
+        if parent == key:
+            return False
+        key = parent
 
 
 def root_leftover_refused(*, path: Path) -> PrivateFolderRefused:
@@ -1057,22 +1070,25 @@ def _keep_roots_entry(
 ) -> None:
     """Take an entry root made in ``~/.anton`` that the user can use (`_RootEntry.KEPT`), whose lstat is ``st``.
 
-    A file of root's in a folder the user owns (``in_users_folder``) is
-    replaced with the user's own copy of the same bytes, with the owner's
-    bits and at least 0600 (`cut_extra_names`), through the walk's
-    ``folder`` when there is one. The user owns that folder, so anton can
-    replace the file, and a writer that adds to it in place, such as the
-    first-run flag (`anton.workspace.append_env_flag`) or a memory file's
-    lock, then writes to the user's own file instead of failing at every
-    start. A file swapped in since ``st`` was read is refused
-    (PrivateFolderRefused).
+    A file of root's in a folder the user owns inside ``~/.anton``
+    (``in_users_folder``) is replaced with the user's own copy of the same
+    bytes, with the owner's bits and at least 0600 (`cut_extra_names`),
+    through the walk's ``folder`` when there is one. The user owns that
+    folder, so anton can replace the file, and a writer that adds to it in
+    place, such as the first-run flag (`anton.workspace.append_env_flag`)
+    or a memory file's lock, then writes to the user's own file instead of
+    failing at every start. A file swapped in since ``st`` was read is
+    refused (PrivateFolderRefused).
 
     A folder of root's, and a file in one, are left as they are, since the
-    user can't replace them: anton reads them but can't save into them.
-    They are recorded (`root_leftovers`), and so is a file whose copy
-    couldn't be made, such as on a full disk, after a warning. A link of
-    root's leads to the user's own file (`OwnEntryCheck`), or is never
-    followed (`check_private_tree_once`), so it is used as it is.
+    user can't replace them: anton reads them but can't save into them. So
+    is a file in a folder a link of the user's leads to outside
+    ``~/.anton``, such as ``~/.anton/memory -> ~/notes``, whose files keep
+    their inode and mode. They are recorded (`root_leftovers`), and so is a
+    file whose copy couldn't be made, such as on a full disk, after a
+    warning. A link of root's leads to the user's own file
+    (`OwnEntryCheck`), or is never followed (`check_private_tree_once`), so
+    it is used as it is.
     """
     if stat.S_ISLNK(st.st_mode):
         return
@@ -1301,7 +1317,7 @@ class OwnEntryCheck:
         if root_entry is _RootEntry.KEPT:
             if self._cut_names:
                 try:
-                    in_users_folder = os.stat(path.parent).st_uid == os.getuid()
+                    in_users_folder = os.stat(path.parent).st_uid == os.getuid() and self._inside_folder(path.parent)
                 except OSError as exc:
                     raise _owner_check_unfinished(path=path, what=shown, cause=exc) from exc
                 _keep_roots_entry(path=path, st=st, shown=shown, in_users_folder=in_users_folder)
@@ -1309,6 +1325,11 @@ class OwnEntryCheck:
         if self._cut_names and stat.S_ISREG(st.st_mode) and st.st_nlink > 1 and not is_own_hard_link(st):
             _give_single_name(path=path, st=st, shown=shown)
         return True
+
+    def _inside_folder(self, path: Path) -> bool:
+        """Whether ``path`` is the checked folder or one below it, past every link, as a named folder the user linked elsewhere is not."""
+        real = Path(os.path.realpath(path))
+        return real.is_relative_to(os.path.realpath(self._folder))
 
     def is_folder(self, path: Path) -> bool:
         """Whether ``path``, an entry `require` has passed, is a folder to list, as ``Path.is_dir`` says.
@@ -1463,6 +1484,13 @@ def check_private_tree_once(
     another entry has taken since, is passed over, and the walk then leaves
     no marker, so the next visit walks again.
 
+    An entry of root's in ``~/.anton`` the user can't read leaves no marker
+    either, since the walk never saw what it holds: each later process walks
+    again, so the start records the entry (`left_unread`) and names it at
+    every start until the user owns it. A process walks such a folder once
+    (`_WALKED_PAST_UNREAD`). Root's file at a marker's name is no marker, and
+    the walk leaves it as it is.
+
     Once it has seen every entry it leaves ``marker`` in the folder
     (`HARD_LINKS_CUT_MARKER` in ``~/.anton``, `PRIVATE_TREE_MARKER` in a
     project's ``.anton``), and a marker that is the user's own
@@ -1489,17 +1517,35 @@ def check_private_tree_once(
         if root.fd is not None and root.st.st_uid != os.getuid() and owners.recorded():
             raise _OwnedByAnotherAccount(path=folder, shown=os.path.relpath(folder, shown_from), uid=root.st.st_uid)
         names = _marker_names(marker)
+        walked = _anton_dir_key(folder)
         if closed_this_run:
             _drop_markers(folder=root, names=names, shown_from=shown_from, owners=owners)
         elif any(_is_own_marker(folder=root, name=name, shown_from=shown_from, owners=owners) for name in names):
             return
+        elif walked in _WALKED_PAST_UNREAD:
+            return
         if rebuilt_folders:
             _remove_folders_others_could_write(root=root, names=rebuilt_folders, shown_from=shown_from, owners=owners)
         walk = _TreeWalk(
-            root=root, shown_from=shown_from, owners=owners, close_folders=close_folders and owners.modes_kept()
+            root=root,
+            shown_from=shown_from,
+            owners=owners,
+            close_folders=close_folders and owners.modes_kept(),
+            marker_names=names,
         )
-        if walk.run():
+        if not walk.run():
+            return
+        if walk.passed_over:
+            _WALKED_PAST_UNREAD.add(walked)
+        else:
             _write_marker(folder=root, marker=marker, shown_from=shown_from, owners=owners)
+
+
+#: The folders, by `_anton_dir_key`, whose walk this process finished
+#: while passing over entries of root's the user can't read
+#: (`check_private_tree_once`). Such a walk leaves no marker, so the next
+#: process walks again, and this one doesn't.
+_WALKED_PAST_UNREAD: set[str] = set()
 
 
 class _TreeFolder:
@@ -1654,18 +1700,26 @@ class _TreeWalk:
     """The walk `check_private_tree_once` describes, below ``root``, without its marker.
 
     With ``close_folders`` each folder loses its group and other bits before
-    it is listed (`_close_to_other_accounts`).
+    it is listed (`_close_to_other_accounts`). ``marker_names`` are the
+    names the walk's marker may take in ``root`` (`_marker_names`).
     """
 
-    def __init__(self, *, root: _TreeFolder, shown_from: Path, owners: _Owners, close_folders: bool) -> None:
+    def __init__(
+        self, *, root: _TreeFolder, shown_from: Path, owners: _Owners, close_folders: bool, marker_names: tuple[str, ...]
+    ) -> None:
         self._root = root
         self._mount = _mount_id(root.fd)
         self._shown_from = shown_from
         self._owners = owners
         self._close_folders = close_folders
+        self._marker_names = marker_names
         #: False once an entry or a folder was gone by the time the walk read
         #: it, or another entry had taken a folder's name.
         self._saw_every_entry = True
+        #: True once the walk passed over an entry of root's in ~/.anton that
+        #: the user can't read (`_RootEntry.PASSED_OVER`), whose insides it
+        #: never saw.
+        self.passed_over = False
 
     def run(self) -> bool:
         """Check every entry below the root, and return whether the walk saw each one.
@@ -1739,10 +1793,21 @@ class _TreeWalk:
             except OSError as exc:
                 raise self._unfinished(exc) from exc
             root_entry = self._owners.root_entry(st)
+            if (
+                root_entry is not _RootEntry.NOT_ROOT_MADE
+                and stat.S_ISREG(st.st_mode)
+                and folder is self._root
+                and name in self._marker_names
+            ):
+                # Root's file at the marker's name is no marker (`_holds_own_marker`),
+                # and the marker goes to a free name. A copy would make it the user's
+                # marker before the walk had finished, so it stays as it is, unread.
+                continue
             if not owned:
                 if root_entry is _RootEntry.PASSED_OVER:
                     # Root's, in ~/.anton, and the user can't read it: never entered or read.
                     _keep_root_leftover(path=path, shown=shown, unread=True)
+                    self.passed_over = True
                     continue
                 # A Windows lstat reports uid 0 for every file; the owner there is a SID.
                 uid = None if _IS_WINDOWS else st.st_uid
@@ -1882,6 +1947,12 @@ def _remove_folders_others_could_write(*, root: _TreeFolder, names: tuple[str, .
     one holding an entry another account owns, refuses ``root`` with a
     message that names it and says to remove it, and the walk then leaves no
     marker, so the next visit tries again.
+
+    In ``~/.anton`` a folder of root's that the user can't read
+    (`_RootEntry.PASSED_OVER`), as running anton with sudo can leave it, is
+    passed over and recorded (`left_unread`), as the walk passes it over:
+    only root can have written in it, and the user can neither scan nor
+    remove it.
     """
     present: list[str] = []
     for name in names:
@@ -1891,6 +1962,10 @@ def _remove_folders_others_could_write(*, root: _TreeFolder, names: tuple[str, .
             continue
         except OSError as exc:
             raise _walk_unfinished(path=root.path, shown_from=shown_from, cause=exc) from exc
+        if owners.root_entry(st) is _RootEntry.PASSED_OVER:
+            path = root.path / name
+            _keep_root_leftover(path=path, shown=os.path.relpath(path, shown_from), unread=True)
+            continue
         if stat.S_ISDIR(st.st_mode) and not _is_name_surrogate(st) and st.st_dev == root.st.st_dev:
             present.append(name)
     if not present:

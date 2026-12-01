@@ -4,6 +4,8 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from anton.utils.private_dir import left_unread
+
 
 @dataclass
 class ContextUpdate:
@@ -22,11 +24,15 @@ class SelfAwarenessContext:
     def build(self) -> dict[str, str]:
         """Read all non-dotfiles from the context directory.
 
+        A folder the check of ``~/.anton`` passed over as root's and
+        unreadable (`left_unread`), as the project's folder from the home
+        folder can be, reads as empty.
+
         Returns:
             Mapping of filename to file content.
         """
         result: dict[str, str] = {}
-        if not self._dir.is_dir():
+        if not self._dir.is_dir() or left_unread(self._dir):
             return result
 
         for path in sorted(self._dir.iterdir()):

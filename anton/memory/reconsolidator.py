@@ -20,12 +20,18 @@ import json
 from pathlib import Path
 
 from anton.core.memory.hippocampus import Hippocampus
+from anton.utils.private_dir import left_unread
 
 
 def needs_reconsolidation(project_dir: Path) -> bool:
     """Check if legacy memory formats exist and need migration.
 
     Returns True if old-format files exist AND new-format files don't.
+
+    False when the check of ``~/.anton``, which is the project's folder
+    from the home folder, passed over one of these folders as root's and
+    unreadable (`left_unread`): the migration could neither read it nor
+    write to it.
     """
     # Legacy directories
     legacy_context = project_dir / "context"
@@ -33,6 +39,9 @@ def needs_reconsolidation(project_dir: Path) -> bool:
 
     # New memory directory
     new_memory = project_dir / "memory"
+
+    if any(left_unread(folder) for folder in (legacy_context, legacy_learnings, new_memory)):
+        return False
 
     has_legacy = (
         (legacy_context.is_dir() and any(legacy_context.iterdir()))

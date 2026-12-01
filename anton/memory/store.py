@@ -5,9 +5,17 @@ import time
 import uuid
 from pathlib import Path
 
+from anton.utils.private_dir import left_unread
+
 
 class SessionStore:
-    """File-system session manager for ~/.anton/sessions/."""
+    """File-system session manager for ~/.anton/sessions/.
+
+    From the home folder ``sessions`` is ``~/.anton/sessions``, where the
+    check of ``~/.anton`` may have passed over a folder or a file of root's
+    the user can't read (`left_unread`). The readers treat such an entry as
+    absent.
+    """
 
     def __init__(self, base_dir: Path) -> None:
         self._sessions_dir = base_dir / "sessions"
@@ -15,6 +23,8 @@ class SessionStore:
         self._index_path = self._sessions_dir / "index.json"
 
     def _read_index(self) -> list[dict]:
+        if left_unread(self._index_path):
+            return []
         if self._index_path.exists():
             return json.loads(self._index_path.read_text())
         return []
@@ -122,19 +132,19 @@ class SessionStore:
     def get_session(self, session_id: str) -> dict | None:
         session_dir = self._sessions_dir / session_id
         meta_path = session_dir / "meta.json"
-        if not meta_path.exists():
+        if left_unread(meta_path) or not meta_path.exists():
             return None
 
         meta = json.loads(meta_path.read_text())
         summary_path = session_dir / "summary.md"
-        if summary_path.exists():
+        if not left_unread(summary_path) and summary_path.exists():
             meta["summary"] = summary_path.read_text()
         return meta
 
     def get_transcript(self, session_id: str) -> list[dict]:
         session_dir = self._sessions_dir / session_id
         transcript_path = session_dir / "transcript.jsonl"
-        if not transcript_path.exists():
+        if left_unread(transcript_path) or not transcript_path.exists():
             return []
 
         entries = []

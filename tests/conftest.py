@@ -605,8 +605,10 @@ def _no_refused_anton_dirs() -> Iterator[None]:
     later settings read, and ``~/.anton`` out of every later use, in
     whichever test runs next. The entries of root's it left in ``~/.anton``
     (`root_leftovers`) are process state too, and an unreadable one keeps
-    its readers away from it (`left_unread`). So is the folder that stands
-    in for the home in the chat's vault while ``~/.anton/.env`` went unread
+    its readers away from it (`left_unread`), as are the folders whose walk
+    passed over such an entry and so runs once per process
+    (`_WALKED_PAST_UNREAD`). So is the folder that stands in for the home
+    in the chat's vault while ``~/.anton/.env`` went unread
     (`anton.chat._global_vault`).
     """
     import shutil
@@ -616,6 +618,7 @@ def _no_refused_anton_dirs() -> Iterator[None]:
 
     files = list(settings._ENV_FILES)
     yield
+    private_dir._WALKED_PAST_UNREAD.clear()
     if private_dir._REFUSED_ANTON_DIRS or private_dir._ROOT_LEFTOVERS:
         private_dir._REFUSED_ANTON_DIRS.clear()
         private_dir._ROOT_LEFTOVERS.clear()

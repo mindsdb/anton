@@ -5,9 +5,17 @@ import re
 import time
 from pathlib import Path
 
+from anton.utils.private_dir import left_unread
+
 
 class LearningStore:
-    """Manages learning files and the recall index under ~/.anton/learnings/."""
+    """Manages learning files and the recall index under ~/.anton/learnings/.
+
+    From the home folder ``learnings`` is ``~/.anton/learnings``, where the
+    check of ``~/.anton`` may have passed over a folder or a file of root's
+    the user can't read (`left_unread`). The readers treat such an entry as
+    absent.
+    """
 
     def __init__(self, base_dir: Path) -> None:
         self._learnings_dir = base_dir / "learnings"
@@ -15,6 +23,8 @@ class LearningStore:
         self._index_path = self._learnings_dir / "index.json"
 
     def _read_index(self) -> dict[str, dict]:
+        if left_unread(self._index_path):
+            return {}
         if self._index_path.exists():
             return json.loads(self._index_path.read_text())
         return {}
@@ -70,7 +80,7 @@ class LearningStore:
         results = []
         for _score, slug, entry in scored[:limit]:
             file_path = self._learnings_dir / f"{slug}.md"
-            content = file_path.read_text() if file_path.exists() else ""
+            content = file_path.read_text() if not left_unread(file_path) and file_path.exists() else ""
             results.append({
                 "topic": entry.get("topic", slug),
                 "summary": entry.get("summary", ""),

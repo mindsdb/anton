@@ -20,6 +20,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from anton.utils.private_dir import left_unread
+
 
 IMAGE_EXTENSION_REGEX = re.compile(r"\.(png|jpe?g|gif|webp|bmp)$", re.IGNORECASE)
 IMAGE_REF_REGEX = re.compile(r"\[Image #(\d+)\]")
@@ -374,8 +376,13 @@ def save_clipboard_image(image: Any, uploads_dir: Path) -> UploadedFile:
 
 
 def cleanup_old_uploads(uploads_dir: Path, max_age_days: int = 7) -> int:
-    """Delete uploads older than *max_age_days*.  Returns count of files removed."""
-    if not uploads_dir.is_dir():
+    """Delete uploads older than *max_age_days*.  Returns count of files removed.
+
+    Nothing is removed from a folder the check of ``~/.anton``, which is the
+    project's folder from the home folder, passed over as root's and
+    unreadable (`left_unread`).
+    """
+    if not uploads_dir.is_dir() or left_unread(uploads_dir):
         return 0
 
     cutoff = time.time() - (max_age_days * 86400)

@@ -3247,6 +3247,300 @@ def test_the_update_check_waits_while_the_homes_settings_went_unread(home, seen_
     check.assert_not_called()
 
 
+def _as_a_new_process(env_chain_here: list[str]) -> None:
+    """Drop what this process's checks recorded, as the next `anton` starts with none of it."""
+    from anton.config import settings as settings_mod
+    from anton.utils import private_dir
+
+    private_dir._ROOT_LEFTOVERS.clear()
+    private_dir._REFUSED_ANTON_DIRS.clear()
+    private_dir._WALKED_PAST_UNREAD.clear()
+    env_chain_here[:] = settings_mod._build_env_files()
+
+
+@pytest.mark.parametrize(
+    ("entry", "folder", "command"),
+    [
+        ("memory", True, []),
+        ("uploads", True, []),
+        ("context", True, []),
+        ("sessions", True, ["sessions"]),
+        ("learnings", True, ["learnings"]),
+        ("sessions/index.json", False, ["sessions"]),
+        ("learnings/index.json", False, ["learnings"]),
+    ],
+    ids=["memory", "uploads", "context", "sessions", "learnings", "sessions-index", "learnings-index"],
+)
+def test_a_start_from_the_home_folder_reads_nothing_root_left_unreadable(
+    home, monkeypatch, seen_with, unreadable, env_chain_here, entry, folder, command
+):
+    """From the home folder ~/.anton is the working folder's .anton too, so the chat's and the history commands' readers reach it.
+
+    `sudo anton` under umask 077 leaves such entries. Each start, the second
+    as a new process, names the entry and ends without a traceback.
+    """
+    anton_dir = home / ".anton"
+    anton_dir.mkdir(mode=0o700)
+    (anton_dir / ".env").write_text("ANTON_PLANNING_MODEL=my-model\n")
+    path = anton_dir / entry
+    path.parent.mkdir(exist_ok=True)
+    if folder:
+        path.mkdir()
+        (path / "index.json").write_text("[]\n")
+    else:
+        path.write_text("[]\n")
+    seen_with(path, st_uid=0)
+    unreadable(path)
+    monkeypatch.chdir(home)
+
+    for start in range(2):
+        _as_a_new_process(env_chain_here)
+        if command:
+            result = _boot_cli(["--no-update", *command])
+        else:
+            with _chat_until_built() as seen:
+                result = _boot_cli(["--no-update"], run_chat=_run_chat_until_built)
+            assert "config" in seen, (start, result.output)
+        assert result.exit_code == 0, (start, result.output, repr(result.exception))
+        assert os.path.join(".anton", entry) in _root_line(result.output), (start, result.output)
+
+
+def test_a_turn_from_the_home_folder_reads_and_writes_no_explanation_or_context_root_left_unreadable(
+    home, monkeypatch, seen_with, unreadable, env_chain_here
+):
+    """Each turn saves its explanation and /explain reads it; the prompt's legacy context is read too."""
+    from anton.context.self_awareness import SelfAwarenessContext
+    from anton.explainability import ExplainabilityRecord, ExplainabilityStore
+
+    anton_dir = home / ".anton"
+    anton_dir.mkdir(mode=0o700)
+    for name in ("explainability", "context"):
+        (anton_dir / name).mkdir()
+        (anton_dir / name / "latest.json").write_text("{}\n")
+        seen_with(anton_dir / name, st_uid=0)
+        unreadable(anton_dir / name)
+    monkeypatch.chdir(home)
+    from anton.config import settings as settings_mod
+
+    env_chain_here[:] = settings_mod._build_env_files()
+    assert _boot_cli(["--no-update", "version"]).exit_code == 0
+    store = ExplainabilityStore(home)
+
+    store.save(ExplainabilityRecord(turn=1, created_at="", user_message="q", answer_text="a", summary="s"))
+
+    assert store.load_latest() is None
+    assert SelfAwarenessContext(anton_dir / "context").build() == {}
+
+
+@pytest.mark.parametrize("name", ["scratchpad-venvs", "scratchpad-sessions"])
+def test_a_scratchpad_folder_root_left_unreadable_is_passed_over(home, seen_with, unreadable, env_chain_here, name):
+    """Before its walk the start scans these folders for entries others could write; it can't list root's, and only root wrote in it."""
+    anton_dir = home / ".anton"
+    (anton_dir / name / "pad").mkdir(parents=True)
+    (anton_dir / name / "pad" / "sitecustomize.py").write_text("x = 1\n")
+    os.chmod(anton_dir, 0o700)
+    seen_with(anton_dir / name, st_uid=0)
+    unreadable(anton_dir / name)
+
+    for start in range(2):
+        _as_a_new_process(env_chain_here)
+        result = _boot_cli(["--no-update", "version"])
+        assert result.exit_code == 0, result.output
+        assert "Could not make ~/.anton private" not in _flat(result.output), (start, result.output)
+        assert os.path.join(".anton", name) in _root_line(result.output), (start, result.output)
+
+
+@pytest.mark.parametrize("entry", ["episodes/old.jsonl", "data_vault/postgres-prod", "artifacts/report"])
+def test_an_entry_only_the_walk_finds_is_named_at_every_start(home, seen_with, unreadable, env_chain_here, walks, entry):
+    """The walk never sees what an unreadable entry holds, so it leaves no marker: the next start walks again and names it, once per process."""
+    from anton.utils.private_dir import HARD_LINKS_CUT_MARKER, anton_home
+
+    anton_dir = home / ".anton"
+    path = anton_dir / entry
+    path.parent.mkdir(parents=True)
+    if entry == "artifacts/report":
+        path.mkdir()
+        (path / "index.html").write_text("<p>report</p>\n")
+    else:
+        path.write_text('{"engine": "postgres", "name": "prod", "fields": {}}\n')
+    os.chmod(anton_dir, 0o700)
+    seen_with(path, st_uid=0)
+    unreadable(path)
+
+    for start in range(2):
+        _as_a_new_process(env_chain_here)
+        result = _boot_cli(["--no-update", "version"])
+        assert result.exit_code == 0, result.output
+        assert os.path.join(".anton", entry) in _root_line(result.output), (start, result.output)
+    anton_home()
+
+    assert not os.path.lexists(anton_dir / HARD_LINKS_CUT_MARKER)
+    assert [walked for walked in walks if walked == anton_dir] == [anton_dir, anton_dir]
+
+
+def test_a_readable_marker_root_left_stays_roots_until_a_walk_finishes(home, seen_with, walks):
+    """A copy would make root's file the user's marker before the walk finished, and a refusal then would skip every later walk."""
+    from anton.utils.private_dir import HARD_LINKS_CUT_MARKER, PrivateFolderRefused
+
+    anton_dir = home / ".anton"
+    anton_dir.mkdir(mode=0o700)
+    marker = anton_dir / HARD_LINKS_CUT_MARKER
+    marker.write_text('{"tightenedAt": "2026-01-01T00:00:00.000Z"}\n')
+    os.chmod(marker, 0o644)
+    roots_inode = os.lstat(marker).st_ino
+    seen_with(marker, st_uid=0)
+    theirs = anton_dir / "artifacts" / "x" / "planted.py"
+    theirs.parent.mkdir(parents=True)
+    theirs.write_text("planted\n")
+    seen_with(theirs, st_uid=os.getuid() + 1)
+
+    for _ in range(2):
+        with pytest.raises(PrivateFolderRefused, match="belongs to another account"):
+            _walk_home_once(home)
+    assert os.lstat(marker).st_ino == roots_inode
+
+    # Once the walk finishes, its marker takes the other name, and it counts.
+    theirs.unlink()
+    _walk_home_once(home)
+    _walk_home_once(home)
+    assert os.lstat(marker).st_ino == roots_inode
+    assert (anton_dir / f"{HARD_LINKS_CUT_MARKER}.done").is_file()
+    assert len(walks) == 3
+
+
+def test_a_file_root_left_where_the_user_linked_a_named_folder_outside_the_home_keeps_its_mode(
+    home, tmp_path, seen_with, private_host
+):
+    """Link targets outside a home keep their mode, so root's file there stays as it is, and the start names it."""
+    from anton.utils.private_dir import anton_home, root_leftovers
+
+    anton_dir = home / ".anton"
+    anton_dir.mkdir(mode=0o700)
+    elsewhere = tmp_path / "notes" / "anton-memory"
+    elsewhere.mkdir(parents=True)
+    (anton_dir / "memory").symlink_to(elsewhere, target_is_directory=True)
+    lessons = elsewhere / "lessons.md"
+    lessons.write_text("# Lessons\n")
+    os.chmod(lessons, 0o644)
+    roots_inode = os.lstat(lessons).st_ino
+    seen_with(lessons, st_uid=0)
+
+    anton_home()
+
+    assert (os.lstat(lessons).st_ino, _mode(lessons)) == (roots_inode, 0o644)
+    assert [leftover.shown for leftover in root_leftovers()] == [os.path.join(".anton", "memory", "lessons.md")]
+
+
+@pytest.mark.parametrize("cwd", ["home", "elsewhere"])
+def test_a_chain_rebuilt_after_the_start_keeps_an_env_root_left_unreadable_out(
+    home, tmp_path, monkeypatch, seen_with, unreadable, env_chain_here, cwd
+):
+    """`--folder` naming a refused project rebuilds the chain after the start trimmed it.
+
+    From the home folder ~/.anton/.env is the working folder's .anton/.env
+    too. A fresh settings read, as the analytics senders make, must not read it.
+    """
+    from anton.config import settings as settings_mod
+
+    anton_dir = home / ".anton"
+    anton_dir.mkdir(mode=0o700)
+    env = anton_dir / ".env"
+    env.write_text("ANTON_PLANNING_MODEL=roots-model\n")
+    seen_with(env, st_uid=0)
+    unreadable(env)
+    project = tmp_path / "project"
+    (project / ".anton").mkdir(parents=True)
+    theirs = project / ".anton" / ".env"
+    theirs.write_text("ANTON_PLANNING_MODEL=theirs\n")
+    seen_with(theirs, st_uid=os.getuid() + 1)
+    if cwd == "home":
+        monkeypatch.chdir(home)
+    env_chain_here[:] = settings_mod._build_env_files()
+
+    result = _boot_cli(["--no-update", "--folder", str(project), "version"])
+
+    assert result.exit_code == 0, (result.output, repr(result.exception))
+    assert not [name for name in settings_mod._ENV_FILES if os.path.lexists(name) and os.path.samefile(name, env)]
+    settings_mod.AntonSettings()
+
+
+def test_a_skill_folder_root_left_unreadable_beside_the_users_refuses_nothing(home, seen_with, unreadable, env_chain_here):
+    """The start lists every level of skills: one it passed over must not be listed, or the listing refuses the home."""
+    from anton.core.memory.skills import SkillStore
+
+    skills = home / ".anton" / "skills"
+    for name in ("mine", "roots"):
+        (skills / name).mkdir(parents=True)
+        (skills / name / "SKILL.md").write_text(f"---\nname: {name}\ndescription: x\n---\nbody\n")
+    os.chmod(home / ".anton", 0o700)
+    seen_with(skills / "roots", st_uid=0)
+    unreadable(skills / "roots")
+    from anton.config import settings as settings_mod
+
+    env_chain_here[:] = settings_mod._build_env_files()
+
+    result = _boot_cli(["--no-update", "version"])
+
+    assert result.exit_code == 0, result.output
+    assert "Could not make ~/.anton private" not in _flat(result.output), result.output
+    assert os.path.join(".anton", "skills", "roots") in _root_line(result.output)
+    assert [summary["label"] for summary in SkillStore(root=skills).list_summaries()] == ["mine"]
+
+
+@pytest.mark.parametrize("write", ["first-run-flag", "remove-key"])
+def test_a_write_to_an_env_root_left_unreadable_refuses_and_changes_nothing(home, seen_with, env_chain_here, write):
+    """Each writer would read the file first, so it refuses and names the fix instead of dropping what the file holds."""
+    from anton.utils.private_dir import PrivateFolderRefused
+    from anton.workspace import Workspace, append_env_flag
+
+    anton_dir = home / ".anton"
+    anton_dir.mkdir(mode=0o700)
+    env = anton_dir / ".env"
+    # The test can still read it, so a writer without its guard would change it.
+    env.write_text("ANTON_ANTHROPIC_API_KEY=old\n")
+    os.chmod(env, 0o600)
+    seen_with(env, st_uid=0)
+    from anton.config import settings as settings_mod
+
+    env_chain_here[:] = settings_mod._build_env_files()
+    assert _boot_cli(["--no-update", "version"]).exit_code == 0
+
+    with pytest.raises(PrivateFolderRefused, match=re.escape('sudo chown -R "$USER" ~/.anton')):
+        if write == "first-run-flag":
+            append_env_flag(env_path=env, key="ANTON_FIRST_RUN_DONE")
+        else:
+            Workspace(home).remove_secret("ANTON_ANTHROPIC_API_KEY")
+
+    assert env.read_text() == "ANTON_ANTHROPIC_API_KEY=old\n"
+
+
+def _other_group() -> int:
+    """A group id the user is not in."""
+    return max({os.getgid(), *os.getgroups()}) + 1
+
+
+@pytest.mark.parametrize(
+    ("mode", "in_group", "taken"),
+    [
+        (stat.S_IFREG | 0o640, True, "kept"),
+        (stat.S_IFREG | 0o604, True, "passed-over"),
+        (stat.S_IFREG | 0o604, False, "kept"),
+        (stat.S_IFREG | 0o640, False, "passed-over"),
+        (stat.S_IFDIR | 0o750, True, "kept"),
+        (stat.S_IFDIR | 0o705, True, "passed-over"),
+    ],
+    ids=["file-0640-group", "file-0604-group", "file-0604-other", "file-0640-other", "folder-0750-group", "folder-0705-group"],
+)
+def test_the_users_access_to_roots_entry_is_read_as_posix_grants_it(mode, in_group, taken):
+    """A member of the entry's group gets the group's bits, and anyone else the other bits, never both: the read would fail otherwise."""
+    from anton.utils.private_dir import _root_made
+
+    gid = os.getgid() if in_group else _other_group()
+    st = os.stat_result((mode, 1, 1, 1, 0, gid, 0, 0, 0, 0))
+
+    assert _root_made(st).value == taken
+
+
 # ── Setup into a ~/.anton the start refused ─────────────────────────────────
 
 #: The settings `Workspace.set_secret` puts in os.environ during setup, besides the credentials conftest clears.
