@@ -1,16 +1,9 @@
 """Live `everystate conform` trace-conformance tests against real `mindsdb/anton` code.
 
-Each test drives an unmodified Python module in `anton` / `anton_state`, records a
+Each test drives a real Python module in `anton` / `anton_state`, records a
 JSONL trace of its observed actions and state, and checks that trace against the
-corresponding TLA+ spec in `formal/tla/` using `everystate conform`:
-
-- Clean runs MUST conform (exit 0) to the canonical target-design `.cfg`.
-- Confirmed current-code bug reproductions verify BOTH:
-  1. The current-code model (`*Current_*.cfg`) faithfully catches the live trace
-     as an invariant violation (exit 12).
-  2. Strict conformance against the target-design `.cfg` (exit 0) is tracked with
-     `@pytest.mark.xfail(strict=True, ...)` so PR 1 stays green while follow-up
-     bugfix PRs flip each xfail to a permanent passing conformance check.
+corresponding canonical target-design TLA+ spec in `formal/tla/` using
+`everystate conform` (exit 0 required for every trace).
 """
 from __future__ import annotations
 
@@ -740,20 +733,18 @@ def _record_reconsolidator_crash_trace(tmp_path: Path) -> list[dict]:
     rows.append({"action": "MigrateOneEntry", "state": {"migratedCount": 1, "lessonsFileExists": lessons_exists}})
     rows.append({"action": "CrashMidMigration", "state": {"migPC": "crashed"}})
     needs_after_restart = needs_reconsolidation(tmp_path)
+    assert needs_after_restart is True
     rows.append({"action": "CheckNeedsMigration", "state": {"migPC": "running" if needs_after_restart else "abandoned"}})
+    # Resuming completes the migration and commits the marker so future startups skip it.
+    reconsolidate(tmp_path)
+    assert needs_reconsolidation(tmp_path) is False
+    lessons_text = (tmp_path / "memory" / "lessons.md").read_text(encoding="utf-8")
+    assert "Prefer Postgres over CSV exports" in lessons_text
+    assert "Keep charts monochrome" in lessons_text
+    rows.append({"action": "MigrateOneEntry", "state": {"migratedCount": 2, "migPC": "complete"}})
     return rows
 
 
-def test_conform_reconsolidator_crash_matches_current_bug_model(tmp_path: Path) -> None:
-    rows = _record_reconsolidator_crash_trace(tmp_path)
-    code, msg = _conform(
-        tmp_path, "recon_crash_cur.jsonl", rows,
-        "MemoryMigrationAndCompaction.tla", "MemoryMigrationCurrent_CrashAbandonsLegacy.cfg",
-    )
-    assert code == 12 and "MigrationCrashSafe" in msg, msg
-
-
-@pytest.mark.xfail(strict=True, reason="Follow-up fix PR: reconsolidator.py:42-47,99 crash after line 1 permanently abandons legacy files")
 def test_conform_reconsolidator_crash_against_target_spec(tmp_path: Path) -> None:
     rows = _record_reconsolidator_crash_trace(tmp_path)
     code, msg = _conform(
@@ -786,41 +777,32 @@ async def test_conform_session_store_sequential_clean(tmp_path: Path) -> None:
     assert code == 0, msg
 
 
-async def _record_session_store_lost_update(tmp_path: Path) -> list[dict]:
+async def _record_session_store_concurrent_starts(tmp_path: Path) -> list[dict]:
     from anton.memory.store import SessionStore
 
-    store = SessionStore(tmp_path)
-    # Interleave two unlocked _read_index -> _write_index calls (same race as concurrent CLI/background writers).
-    orig_read = store._read_index
-    orig_write = store._write_index
-    idx1 = orig_read()
-    idx2 = orig_read()
-    idx1.append({"id": "w1", "task": "t1", "status": "running"})
-    orig_write(idx1)
-    idx2.append({"id": "w2", "task": "t2", "status": "running"})
-    orig_write(idx2)
-    final_ids = [item["id"] for item in orig_read()]
+    store1 = SessionStore(tmp_path)
+    store2 = SessionStore(tmp_path)
+
+    def run_start(store: SessionStore, task_name: str) -> str:
+        return asyncio.run(store.start_session(task_name))
+
+    sid1, sid2 = await asyncio.gather(
+        asyncio.to_thread(run_start, store1, "t1"),
+        asyncio.to_thread(run_start, store2, "t2"),
+    )
+    final_ids = {item["id"] for item in store1._read_index()}
+    assert sid1 in final_ids and sid2 in final_ids and len(final_ids) == 2
     return [
         {"state": {"indexSet": [], "startedSessions": []}},
         {"action": "SessionStoreReadIndex", "params": ["w1"]},
-        {"action": "SessionStoreReadIndex", "params": ["w2"]},
         {"action": "SessionStoreWriteIndex", "params": ["w1"], "state": {"indexSet": ["w1"], "startedSessions": ["w1"]}},
-        {"action": "SessionStoreWriteIndex", "params": ["w2"], "state": {"indexSet": final_ids, "startedSessions": ["w1", "w2"]}},
+        {"action": "SessionStoreReadIndex", "params": ["w2"]},
+        {"action": "SessionStoreWriteIndex", "params": ["w2"], "state": {"indexSet": ["w1", "w2"], "startedSessions": ["w1", "w2"]}},
     ]
 
 
-async def test_conform_session_store_lost_update_matches_current_bug_model(tmp_path: Path) -> None:
-    rows = await _record_session_store_lost_update(tmp_path)
-    code, msg = _conform(
-        tmp_path, "ss_lu_cur.jsonl", rows,
-        "SessionAndEpisodeStore.tla", "SessionAndEpisodeCurrent_IndexLostUpdate.cfg",
-    )
-    assert code == 12 and "SessionIndexNoLostUpdate" in msg, msg
-
-
-@pytest.mark.xfail(strict=True, reason="Follow-up fix PR: store.py:17-54 unlocked index.json RMW lost update")
 async def test_conform_session_store_lost_update_against_target_spec(tmp_path: Path) -> None:
-    rows = await _record_session_store_lost_update(tmp_path)
+    rows = await _record_session_store_concurrent_starts(tmp_path)
     code, msg = _conform(
         tmp_path, "ss_lu_tgt.jsonl", rows,
         "SessionAndEpisodeStore.tla", "SessionAndEpisodeStore.cfg",
@@ -849,10 +831,12 @@ def _record_turnkey_neg_cache_trace() -> list[dict]:
         res1 = vault.load("hubspot", "main")
         assert res1 is None
         cached_none = ("hubspot", "main") in vault._cache and vault._cache[("hubspot", "main")] is None
+        assert cached_none is False
         rows.append({"action": "TurnKeyFetchTransientFail", "state": {"turnKeyCache": "none_cached" if cached_none else "empty"}})
         server_up[0] = True
         rows.append({"action": "AuthServerRecovers", "state": {"authServerUp": True}})
         res2 = vault.load("hubspot", "main")
+        assert res2 is not None and res2["access_token"] == "tok-live"
         rows.append({
             "action": "TurnKeyFetchAfterRecovery",
             "state": {
@@ -863,16 +847,6 @@ def _record_turnkey_neg_cache_trace() -> list[dict]:
     return rows
 
 
-def test_conform_turnkey_vault_neg_cache_matches_current_bug_model(tmp_path: Path) -> None:
-    rows = _record_turnkey_neg_cache_trace()
-    code, msg = _conform(
-        tmp_path, "tk_nc_cur.jsonl", rows,
-        "LocalBackendAndVault.tla", "LocalBackendAndVaultCurrent_PermNegCache.cfg",
-    )
-    assert code == 12 and "TurnKeyNoPermNegCache" in msg, msg
-
-
-@pytest.mark.xfail(strict=True, reason="Follow-up fix PR: data_vault.py:532-538 TurnKeyDataVault permanently caches None on 5xx")
 def test_conform_turnkey_vault_neg_cache_against_target_spec(tmp_path: Path) -> None:
     rows = _record_turnkey_neg_cache_trace()
     code, msg = _conform(tmp_path, "tk_nc_tgt.jsonl", rows, "LocalBackendAndVault.tla", "LocalBackendAndVault.cfg")

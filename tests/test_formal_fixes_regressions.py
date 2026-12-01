@@ -441,3 +441,119 @@ async def test_cloud_elicitor_deferred_already_answered_flushes_after_answered()
     elicitor.flush_deferred_rejections("q1")
     assert [e["kind"] for e in wire] == ["ask_user_answered", "ask_user_answer_rejected"]
     assert wire[1]["answer_id"] == "a2" and wire[1]["reason"] == "already_answered"
+
+
+# ---------------------------------------------------------------------------
+# Batch 4: Memory, Episodes, SessionStore, TurnLiveness, BackendLauncher, DataVault
+# ---------------------------------------------------------------------------
+
+
+def test_hippocampus_merge_missing_identity_preserves_existing_global_key(tmp_path: Path) -> None:
+    from anton.core.memory.hippocampus import Hippocampus
+
+    hc = Hippocampus(tmp_path / "global")
+    hc.rewrite_identity(["Name: Alice (Global)", "Role: Engineer"])
+    hc.merge_missing_identity(["Name: Alice (Stale Project)", "Team: Data"])
+    texts = [e.text for e in hc.get_identities()]
+    assert "Name: Alice (Global)" in texts
+    assert "Name: Alice (Stale Project)" not in texts
+    assert "Team: Data" in texts
+
+
+def test_liveness_snapshot_returns_none_after_recorded_expiry() -> None:
+    from anton.core.llm.liveness import ModelCallTracker
+    from anton.core.llm.provider import ModelCallTimeoutError
+
+    tracker = ModelCallTracker()
+    call = tracker.open(role="planning", idle_timeout_s=60.0)
+    assert call is not None
+    call.awaiting = True
+    assert tracker.snapshot() is not None
+    tracker.record_expiry(exc=ModelCallTimeoutError("timed out", role="planning", model="m", idle_timeout_s=60.0))
+    assert tracker.snapshot() is None
+
+
+async def test_session_background_context_disarms_turn_tracker() -> None:
+    from anton.core.llm.liveness import ModelCallTracker, arm_turn_tracker, current_turn_tracker, disarm_turn_tracker
+    from anton.core.session import ChatSession
+
+    tracker = ModelCallTracker()
+    tok = arm_turn_tracker(tracker)
+    try:
+        assert current_turn_tracker() is tracker
+        ctx = ChatSession._background_context(None)
+        assert ctx.run(current_turn_tracker) is None
+    finally:
+        disarm_turn_tracker(tok)
+
+
+def test_local_data_vault_ignores_tmp_and_uses_0600_unique_temp(tmp_path: Path) -> None:
+    from anton.core.datasources.data_vault import LocalDataVault
+
+    vault = LocalDataVault(tmp_path / "vault")
+    p = vault.save("postgres", "prod", {"password": "s3cr3t"})
+    assert (p.stat().st_mode & 0o777) == 0o600
+    # Drop a stray .tmp / hidden file — list_connections must ignore it.
+    (tmp_path / "vault" / ".stray.tmp").write_text('{"engine":"x","name":"y"}', encoding="utf-8")
+    (tmp_path / "vault" / "other.tmp").write_text('{"engine":"x","name":"z"}', encoding="utf-8")
+    conns = vault.list_connections()
+    assert [(c["engine"], c["name"]) for c in conns] == [("postgres", "prod")]
+
+
+async def test_backend_launcher_reaps_proc_on_cancel_during_readiness(tmp_path: Path, monkeypatch) -> None:
+    from anton.core.artifacts import backend_launcher as bl
+
+    folder = tmp_path / "my-app"
+    folder.mkdir()
+    (folder / "backend.py").write_text("import time; time.sleep(60)\n", encoding="utf-8")
+    terminated = False
+    waited = False
+
+    class _FakeProc:
+        pid = 424242
+        returncode: int | None = None
+
+        def terminate(self) -> None:
+            nonlocal terminated
+            terminated = True
+            self.returncode = -15
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+        async def wait(self) -> int:
+            nonlocal waited
+            waited = True
+            return self.returncode or -15
+
+    async def fake_spawn(*a, **kw):
+        return _FakeProc()
+
+    monkeypatch.setattr(bl.asyncio, "create_subprocess_exec", fake_spawn)
+    monkeypatch.setattr(bl, "_anton_state_pythonpath_dir", lambda: str(tmp_path))
+
+    class _DummyPool:
+        cell_sandbox = None
+
+        async def venv_python(self, name: str):
+            return "/usr/bin/python3"
+
+        async def get_or_create(self, name: str):
+            return SimpleNamespace(venv_python=lambda: "/usr/bin/python3")
+
+    tracked: dict = {}
+    task = asyncio.create_task(
+        bl.launch_artifact_backend(
+            slug="my-app",
+            artifact_folder=folder,
+            scratchpad_pool=_DummyPool(),  # type: ignore[arg-type]
+            tracked_backends=tracked,
+            health_timeout=10.0,
+        )
+    )
+    await asyncio.sleep(0.1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert terminated is True and waited is True
+    assert "my-app" not in tracked

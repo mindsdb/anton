@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import urllib.error
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -269,10 +270,27 @@ class LocalDataVault:
             # Stable order so the on-disk JSON diffs cleanly across
             # updates that don't change the secret-set membership.
             data["secure_keys"] = sorted(set(secure_keys))
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        tmp.chmod(0o600)
-        tmp.replace(path)
+        # Create a unique temp file with 0o600 permissions BEFORE writing
+        # secret bytes so concurrent saves never collide and secrets are never
+        # exposed with default umask permissions.
+        tmp = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        payload = json.dumps(data, indent=2)
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(payload)
+                    f.flush()
+            except BaseException:
+                raise
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
         return path
 
     def load(self, engine: str, name: str) -> dict[str, str] | None:
@@ -327,7 +345,7 @@ class LocalDataVault:
             return []
         results: list[dict[str, str]] = []
         for path in sorted(self._dir.iterdir()):
-            if not path.is_file():
+            if not path.is_file() or path.name.startswith(".") or path.suffix == ".tmp":
                 continue
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
@@ -534,7 +552,10 @@ class TurnKeyDataVault:
         if cache_key in self._cache:
             return self._cache[cache_key]
         fields = self._fetch_uncached(engine, name)
-        self._cache[cache_key] = fields
+        # Only cache positive fetches so a transient 5xx/timeout never
+        # permanently blocks the connection for the rest of the turn.
+        if fields is not None:
+            self._cache[cache_key] = fields
         return fields
 
     def _fetch_uncached(self, engine: str, name: str) -> dict[str, str] | None:
