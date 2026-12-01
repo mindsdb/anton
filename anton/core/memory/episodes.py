@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -246,7 +247,16 @@ class EpisodicMemory:
                 with os.fdopen(fd, "w", encoding="utf-8") as f:
                     f.write("".join(kept))
                     f.flush()
-                os.replace(tmp_name, self._file)
+                for attempt in range(5):
+                    try:
+                        os.replace(tmp_name, self._file)
+                        break
+                    except PermissionError:
+                        # Windows refuses to replace a file another handle has
+                        # open; those handles are short-lived, so retry briefly.
+                        if attempt == 4:
+                            raise
+                        time.sleep(0.05)
             except BaseException:
                 try:
                     os.unlink(tmp_name)
