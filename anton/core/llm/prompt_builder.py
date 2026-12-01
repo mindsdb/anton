@@ -25,6 +25,8 @@ from .prompts import (
     STATIC_ARTIFACTS_PROMPT,
     VISUALIZATIONS_MARKDOWN_OUTPUT_FORMAT_PROMPT,
     VISUALIZATIONS_HTML_OUTPUT_FORMAT_PROMPT,
+    MARKDOWN_OUTPUT_DISPLAY,
+    in_reply_visuals,
 )
 
 if TYPE_CHECKING:
@@ -38,12 +40,25 @@ if TYPE_CHECKING:
 # conversations; other transports send the prompt as one string.
 SESSION_CONTEXT_MARKER = "\n\n# SESSION CONTEXT (this project and conversation)\n"
 
+def renders_chart_blocks(session: object) -> bool:
+    """Whether `session` is taught in-reply charts, inline pages and widgets.
+
+    Only where the host declared it draws them (`ChatSessionConfig.inline_visuals`,
+    set by cowork-server for the Cowork app). Off everywhere else, including
+    standalone anton and benchmark runs, so none of it reaches their loop.
+    """
+    return getattr(session, "inline_visuals", False) is True
+
+
 # The build-html-dashboard skill's pointer to the DIRECT REPORTS path. Matched
 # rather than cut with `cut_spans`: a skill description is data a project can
 # override, and a missing note must not break the prompt.
 DIRECT_REPORTS_SKILL_NOTE = re.compile(
     r"\s*NOT needed to change the content of a report.*?DIRECT REPORTS\)\.", re.DOTALL
 )
+# The built-in skill for inline charts and widgets (ENG-4684). Listed and
+# recallable only where the host declared `inline_visuals`.
+INLINE_PAGES_SKILL = "inline-pages"
 
 
 # The lean prompt (`lean_prompt` setting): this header replaces the general sections;
@@ -135,6 +150,8 @@ class ChatSystemPromptBuilder:
         fullstack_offered: bool = True,
         direct_reports: bool = True,
         internet_research: bool = True,
+        reading_files_offered: bool = True,
+        chart_blocks: bool = False,
     ) -> str:
         """Build the '## Procedural memory' section listing available skills.
 
@@ -146,6 +163,10 @@ class ChatSystemPromptBuilder:
         whose line offers the fullstack types the tools leave out.
         ``internet_research`` False leaves out `public-data-sources`, a
         catalog of internet endpoints the session must not use.
+        ``reading_files_offered`` False leaves out `reading-files`, whose code
+        imports libraries this interpreter does not have.
+        ``chart_blocks`` False leaves out `inline-pages` (inline charts and
+        widgets), which only a host with `inline_visuals` draws.
         """
         if skill_store is None:
             return ""
@@ -181,6 +202,10 @@ class ChatSystemPromptBuilder:
                 continue
             if not internet_research and label == "public-data-sources":
                 continue
+            if not reading_files_offered and label == "reading-files":
+                continue
+            if not chart_blocks and label == INLINE_PAGES_SKILL:
+                continue
             if when:
                 lines.append(f"- `{label}` — {when}")
             else:
@@ -194,19 +219,24 @@ class ChatSystemPromptBuilder:
         output_dir: str,
         direct_generation: bool = False,
         direct_reports: bool = True,
+        chart_blocks: bool = False,
     ) -> str:
+        """``chart_blocks`` (`renders_chart_blocks`) adds the IN-REPLY VISUALS
+        block: chart fences and inline artifacts, only where the chat draws
+        them."""
+        in_reply = f"\n\n{in_reply_visuals(proactive=proactive_dashboards)}" if chart_blocks else ""
         if direct_generation:
             from .static_artifact_prompt import visualizations
 
-            return visualizations(proactive=proactive_dashboards)
+            return visualizations(proactive=proactive_dashboards) + in_reply
         if proactive_dashboards:
             template = (VISUALIZATIONS_HTML_OUTPUT_FORMAT_PROMPT if direct_reports
                         else NO_DIRECT_REPORTS_VISUALIZATIONS_HTML_OUTPUT_FORMAT_PROMPT)
         else:
             template = (VISUALIZATIONS_MARKDOWN_OUTPUT_FORMAT_PROMPT if direct_reports
                         else NO_DIRECT_REPORTS_VISUALIZATIONS_MARKDOWN_OUTPUT_FORMAT_PROMPT)
-        output_format = template.format(output_dir=output_dir)
-        return BASE_VISUALIZATIONS_PROMPT.format(output_format=output_format)
+        output_format = template.format(output_dir=output_dir, **MARKDOWN_OUTPUT_DISPLAY[bool(chart_blocks)])
+        return BASE_VISUALIZATIONS_PROMPT.format(output_format=output_format) + in_reply
 
     def build(
         self,
@@ -230,7 +260,9 @@ class ChatSystemPromptBuilder:
         direct_reports: bool = True,
         internet_research: bool = True,
         classify: bool = True,
+        reading_files_offered: bool = True,
         ui_locale_context: str = "",
+        chart_blocks: bool = False,
         lean: bool = False,
     ) -> str:
         """``fullstack_offered`` False (`live_app_slots.fullstack_offered`)
@@ -242,7 +274,9 @@ class ChatSystemPromptBuilder:
         public-data-sources skill's line. ``classify`` False leaves out the
         scratchpad's classify() and classify_yes_no(). ``ui_locale_context`` is
         the language line (`anton.core.llm.ui_locale.ui_locale_line`); empty
-        adds nothing."""
+        adds nothing. ``chart_blocks`` True (`renders_chart_blocks` of the
+        session's `inline_visuals`) teaches ```chartjs / ```mermaid blocks and inline
+        artifacts, which only the Cowork chat draws."""
         direct_generation = any(getattr(tool, "name", "") == "generate_artifact"
                                 and "name" in tool.input_schema.get("properties", {})
                                 for tool in tool_defs or [])
@@ -251,6 +285,7 @@ class ChatSystemPromptBuilder:
             output_dir=output_dir,
             direct_generation=direct_generation,
             direct_reports=direct_reports,
+            chart_blocks=chart_blocks,
         )
         if fullstack_offered:
             artifacts_section = ARTIFACTS_PROMPT if direct_reports else NO_DIRECT_REPORTS_ARTIFACTS_PROMPT
@@ -314,15 +349,20 @@ class ChatSystemPromptBuilder:
 
         tool_prompts = self._build_tool_prompts_section(tool_defs)
         if tool_prompts:
-            prompt += tool_prompts
+            prompt += "\n\n" + tool_prompts
 
         # Static note (cache-stable): the current time is no longer in the
         # system prompt — each message carries its send time as a bracketed
         # prefix, so the model reads "now" from the latest message. Keeping the
         # clock out of the prefix lets it stay byte-identical across turns.
+        # The stamp carries no zone label, and a model reads a bare time as
+        # the user's own: in the evening in the Americas, "today" became
+        # tomorrow. The label lives here, once, rather than on each stamp,
+        # whose bytes must match cowork-server's replayed history stamp.
         prompt += (
-            "\n\n(Messages are prefixed with the time they were sent; that "
-            "bracketed timestamp is metadata, not part of the message text.)"
+            "\n\n(Messages are prefixed with the time they were sent, in UTC, "
+            "not the user's local time; that bracketed timestamp is metadata, "
+            "not part of the message text.)"
         )
 
         # Saved skills change rarely (the built-ins plus the user's own), so
@@ -330,6 +370,7 @@ class ChatSystemPromptBuilder:
         procedural_memory = self._build_procedural_memory_section(
             skill_store, direct_generation=direct_generation, fullstack_offered=fullstack_offered,
             direct_reports=direct_reports, internet_research=internet_research,
+            reading_files_offered=reading_files_offered, chart_blocks=chart_blocks,
         )
         if procedural_memory:
             prompt += procedural_memory
