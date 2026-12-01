@@ -126,7 +126,7 @@ _HOST_BASIC_NAMES = frozenset({
 })
 _HOST_BASIC_PREFIXES = ("XDG_",)
 # These never pass, whatever else names them.
-_ENV_NEVER_NAMES = frozenset({"DATABASE_URI", "MINDS_API_KEY", "ANTON_MINDS_API_KEY", "ANTON_UV_PATH"})
+_ENV_NEVER_NAMES = frozenset({"DATABASE_URI", "MINDS_API_KEY", "ANTON_MINDS_API_KEY", "ANTON_UV_PATH", "PIP_CLIENT_CERT"})
 _ENV_NEVER_PREFIXES = ("COWORK_", "LD_", "DYLD_")
 # Each PIP_* variable already logged for lost credentials. The environment is
 # built on every spawn, so each variable is logged once per process.
@@ -614,8 +614,8 @@ def index_transport(env: Mapping[str, str], *, installer: str) -> tuple[str | No
 
     if installer == "pip":
         return (
-            first("PIP_CERT", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"),
-            first("PIP_CLIENT_CERT"),
+            first("PIP_CERT") or _STARTUP_PIP_SETTINGS.get("PIP_CERT") or first("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"),
+            first("PIP_CLIENT_CERT") or _STARTUP_PIP_SETTINGS.get("PIP_CLIENT_CERT"),
             http_only(pip_proxy_setting(env)),
         )
     proxy = None if first("HTTPS_PROXY", "https_proxy") else first("ALL_PROXY", "all_proxy")
@@ -627,19 +627,20 @@ def index_insecure_hosts(env: Mapping[str, str], *, installer: str) -> tuple[str
     ``PIP_TRUSTED_HOST`` and uv's ``UV_INSECURE_HOST``, each a space-separated
     list. The index proxy applies them to its own leg, since the installer only
     sees the proxy's plain-HTTP URL."""
-    value = env.get("PIP_TRUSTED_HOST" if installer == "pip" else "UV_INSECURE_HOST", "")
+    if installer == "pip":
+        value = env.get("PIP_TRUSTED_HOST", _STARTUP_PIP_SETTINGS.get("PIP_TRUSTED_HOST", ""))
+    else:
+        value = env.get("UV_INSECURE_HOST", "")
     return tuple(value.split())
 
 
-def _pip_config_proxy(env: Mapping[str, str]) -> str | None:
-    """The ``proxy`` of pip's global and user config files and of ``PIP_CONFIG_FILE``,
-    the last one set winning, as pip reads them. The project's own pip.conf is
-    left out: agent code can write it."""
+def _pip_config_settings(env: Mapping[str, str]) -> dict[str, str]:
+    """Trusted pip install settings from host config files in precedence order."""
     import configparser
 
     explicit = env.get("PIP_CONFIG_FILE")
     if explicit == os.devnull:
-        return None
+        return {}
     home = Path.home()
     if sys.platform == "win32":
         global_files = [Path(env["PROGRAMDATA"]) / "pip/pip.ini"] if env.get("PROGRAMDATA") else []
@@ -660,28 +661,27 @@ def _pip_config_proxy(env: Mapping[str, str]) -> str | None:
     if explicit:
         files.append(Path(explicit))
     # pip combines the files first, then prefers [install] over [global].
-    settings = {}
+    settings: dict[str, dict[str, str]] = {"global": {}, "install": {}}
     for path in files:
         parser = configparser.RawConfigParser()
         try:
             parser.read(path, encoding="utf-8")
         except (OSError, UnicodeError, configparser.Error):
             continue
-        for section in ("global", "install"):
-            if parser.has_option(section, "proxy"):
-                settings[section] = parser.get(section, "proxy").strip()
-    return settings.get("install", settings.get("global"))
+        for section in settings:
+            for option in ("proxy", "cert", "client-cert", "trusted-host", "index-url", "extra-index-url", "find-links"):
+                if parser.has_option(section, option):
+                    key = "PIP_" + option.upper().replace("-", "_")
+                    settings[section][key] = parser.get(section, option).strip()
+    return settings["global"] | settings["install"]
 
 
-# The relay authenticates as the server. Bind its proxy before any agent can
-# change a user- or project-writable pip configuration file.
-_STARTUP_PIP_PROXY = _pip_config_proxy(os.environ)
+# Bind host endpoints and credentials before the workspace runs any code.
+_STARTUP_PIP_SETTINGS = _pip_config_settings(os.environ)
 
 
 def pip_proxy_setting(env: Mapping[str, str]) -> str | None:
-    """The proxy pip itself would use, as set: ``PIP_PROXY``, else the config
-    file's one bound at startup, with any login it carries."""
-    return env.get("PIP_PROXY") or _STARTUP_PIP_PROXY
+    return env.get("PIP_PROXY") or _STARTUP_PIP_SETTINGS.get("PIP_PROXY")
 
 
 def _uv_config_files(env: Mapping[str, str], cwd: Path | None) -> list[Path]:
@@ -783,6 +783,8 @@ _TRUSTED_CONFIG_URLS = _trusted_config_urls(os.environ)
 def server_index_urls(server_env: Mapping[str, str], installer: str) -> set[str]:
     """Endpoints allowed to use the server's stored installer credentials."""
     urls = {url for _, url in _TRUSTED_INDEX_URLS} | _TRUSTED_CONFIG_URLS if installer == "uv" else set()
+    if installer == "pip":
+        server_env = _STARTUP_PIP_SETTINGS | dict(server_env)
     for key, _, is_list in _INDEX_OPTIONS[installer]:
         value = server_env.get(key, "").strip()
         for word in _setting_words(key, value) if is_list else [value]:
@@ -832,6 +834,9 @@ def routed_index_options(
         from_dotenv: Mapping[str, str] = {}
     else:
         from_dotenv = {k: v for k, v in env.items() if server_env.get(k) != v}
+    if installer == "pip" and always_route:
+        env = _STARTUP_PIP_SETTINGS | dict(env)
+        server_env = _STARTUP_PIP_SETTINGS | dict(server_env)
     indexes = _uv_config_indexes(server_env, cwd or Path.cwd()) if installer == "uv" else []
     anonymous = {index["name"] for index in indexes if index.get("authenticate") == "never"}
     for name, option, is_list in _INDEX_OPTIONS[installer]:

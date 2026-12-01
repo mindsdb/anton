@@ -414,7 +414,11 @@ loopback URL with a password valid for that install. The upstream index
 password stays in the server. For a named uv index, configure its URL in the
 server environment or in a user, system or explicitly selected uv config
 before the server starts. Restart the server after changing a trusted index
-URL or the proxy in pip's config.
+URL or the transport settings in pip's config. For pip, the relay also
+reads host index URLs, CA and client certificates, and trusted hosts from
+the host's pip configuration at startup. It presents a client certificate
+only for host-configured HTTPS indexes. Filesystem wheel sources stay local.
+When an explicit CA bundle is configured, include every root the relay needs.
 
 Repeated installs against the same private index can reuse downloaded and
 built wheels while the server is running. Restarting the server, changing

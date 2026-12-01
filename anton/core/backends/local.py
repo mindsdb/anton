@@ -2331,15 +2331,15 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         # server holds, not left to lose its credentials at the filter.
         routing_env: Mapping[str, str] = os.environ
         host_indexes: set[str] = set()
-        # uv reads its client certificate from SSL_CLIENT_CERT, which agent
-        # code never gets, so only the relay can present it: the host's own
-        # indexes are routed even when they carry no other credential.
+        # The relay alone presents host certificates, including on indexes
+        # that have no password. Local wheel sources stay with the installer.
         cert_indexes: set[str] = set()
+        installer = "uv" if uv else "pip"
         if policy is None and not self._inherit_server_env:
             routing_env, _ = self._unsandboxed_parent_env()
-            host_indexes = server_index_urls(os.environ, "uv" if uv else "pip")
-            if uv and index_transport(os.environ, installer="uv")[1]:
-                cert_indexes = host_indexes
+            host_indexes = server_index_urls(os.environ, installer)
+            if index_transport(os.environ, installer=installer)[1]:
+                cert_indexes = {url for url in host_indexes if url.lower().startswith("https://")}
 
         def route(url: str, *, username: str | None, password: str | None) -> str:
             nonlocal proxy, installer_http_proxy
@@ -2347,7 +2347,6 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                 # The proxy sends the server's credentials upstream, so it
                 # reaches the index as the server would: a proxy or client
                 # certificate the project .env names never joins that leg.
-                installer = "uv" if uv else "pip"
                 ca, client_cert, http_proxy = index_transport(os.environ, installer=installer)
                 if installer == "pip" and http_proxy:
                     # Other hosts in this install still use the configured proxy.
@@ -2393,7 +2392,13 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
             # An empty --proxy also clears the one a pip config file sets: with
             # a proxy of its own pip ignores NO_PROXY and would send the local
             # index URL to it (the index proxy uses that proxy itself).
-            cmd = [self._venv_python, "-m", "pip", "install", "--no-input", *(["--proxy", ""] if proxy is not None else []), *index_options, *needed]
+            cmd = [self._venv_python, "-m", "pip", "install", "--no-input"]
+            if not self._inherit_server_env:
+                # pip also reads client-cert from its config files.
+                cmd.extend(["--client-cert", ""])
+            if proxy is not None:
+                cmd.extend(["--proxy", ""])
+            cmd.extend([*index_options, *needed])
 
         # The proxy serves until the install has finished.
         with proxies:

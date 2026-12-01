@@ -255,7 +255,13 @@ class IndexProxy:
         # serves: a path outside it, or one a server could normalise to
         # outside it, is not forwarded. Files the index links to elsewhere on
         # the host arrive as registered links above.
-        segments = unquote(resource).replace("\\", "/").split("/")
+        decoded = unquote(resource)
+        # Unregistered requests must have an unambiguous path. Upstreams may
+        # discard path parameters, decode escapes again, or treat a backslash
+        # as a separator. Registry-issued links use the exact lookup above.
+        if any(c in decoded for c in (";", "%", "\\", "?", "#")) or any(ord(c) < 32 or ord(c) == 127 for c in decoded):
+            return None
+        segments = decoded.split("/")
         inside = resource == upstream.path or resource.startswith(upstream.path + "/")
         if not inside or ".." in segments or "." in segments:
             return None
