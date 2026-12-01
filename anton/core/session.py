@@ -5911,7 +5911,15 @@ class ChatSession:
         backend. That call needs this method for the COMPACTION, not for the
         capabilities that ride along with it.
         """
-        factory = messages_factory if messages_factory is not None else (lambda: self._history)
+        if messages_factory is not None:
+            factory = messages_factory
+        elif not confirm_user_inputs:
+            # A call that does not confirm in-flight added text must not show
+            # it to the model either: it would be re-queued as the next task
+            # after already shaping this call's reply.
+            factory = self._history_without_in_flight_user_inputs
+        else:
+            factory = lambda: self._history  # noqa: E731
         # Same defensive pre-flight as plan_with_recovery — see the
         # comment there for the why.
         def factory_validated():
@@ -6348,6 +6356,25 @@ class ChatSession:
             callback([e["id"] for e in read])
         except Exception:
             logger.warning("on_user_input_read callback failed", exc_info=True)
+
+    def _history_without_in_flight_user_inputs(self) -> list[dict]:
+        """A copy of the history with the in-flight added-text blocks left out
+        (the history itself is untouched)."""
+        with self._user_input_lock:
+            blocks = [e["block"] for e in self._user_inputs_in_flight]
+        if not blocks:
+            return self._history
+        out: list[dict] = []
+        for msg in self._history:
+            content = msg.get("content")
+            if isinstance(content, list):
+                kept = [b for b in content if not any(b is blk for blk in blocks)]
+                if len(kept) != len(content):
+                    if not kept:
+                        continue
+                    msg = {**msg, "content": kept}
+            out.append(msg)
+        return out
 
     def _drop_user_input_blocks(self, blocks: list[dict]) -> None:
         """Take unread added-text blocks back out of the history. A message

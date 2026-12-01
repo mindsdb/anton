@@ -526,13 +526,19 @@ async def test_plan_stream_with_recovery_confirm_user_inputs_false_keeps_in_flig
                 stop_reason="end_turn"))
         return _gen()
 
-    llm.plan_stream = _plan_stream
+    seen = []
+    def _recording_plan_stream(**kwargs):
+        seen.append(kwargs["messages"])
+        return _plan_stream(**kwargs)
+
+    llm.plan_stream = _recording_plan_stream
     session = ChatSession(ChatSessionConfig(llm_client=llm, workspace=MagicMock(base=tmp_path)))
     session._user_input_turn_running = True
     assert session.add_user_input("a1", "keep unread")
     blk = session._take_user_input_block()
     assert blk is not None
-    session._history.append({"role": "user", "content": [blk]})
+    session._history.append({"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "t1", "content": "ok"}, blk]})
 
     async for _ in session.plan_stream_with_recovery(
         system="sys",
@@ -540,4 +546,8 @@ async def test_plan_stream_with_recovery_confirm_user_inputs_false_keeps_in_flig
         confirm_user_inputs=False,
     ):
         pass
+    # The apology request does not carry the in-flight add-on...
+    assert all(b is not blk for m in seen[0] for b in m["content"])
+    # ...the history still does, and the add-on is still unread.
+    assert any(b is blk for b in session._history[-1]["content"])
     assert [u["id"] for u in session.take_unread_user_inputs()] == ["a1"]
