@@ -65,6 +65,29 @@ def test_create_writes_metadata_and_readme(store: ArtifactStore):
     assert (folder / "README.md").is_file()
 
 
+def test_confined_store_creates_its_root_and_updates_housekeeping_files(tmp_path):
+    from types import SimpleNamespace
+
+    from anton.core.backends.seatbelt import SeatbeltSandbox
+    from anton.core.tools.tool_handlers import resolve_artifact_store
+
+    project = tmp_path / "project"
+    project.mkdir()
+    policy = SeatbeltSandbox(project_dir=project, private_dir=tmp_path / "private", denied_roots=(tmp_path / "denied",))
+    workspace = SimpleNamespace(artifacts_dir=project / ".anton" / "artifacts")
+    session = SimpleNamespace(_workspace=workspace, _scratchpads=SimpleNamespace(seatbelt_sandbox=policy))
+    store = resolve_artifact_store(session)
+    artifact = store.create(name="Notes", description="first", type="document")
+    store.update(artifact.slug, primary="index.md")
+    folder = store.folder_for(artifact.slug)
+    assert json.loads((folder / "metadata.json").read_text())["primary"] == "index.md"
+    assert store.render_readme(artifact.slug) == (folder / "README.md").read_text()
+    workspace.artifacts_dir = tmp_path / "outside"
+    with pytest.raises(PermissionError):
+        resolve_artifact_store(session).create(name="Notes", description="first", type="document")
+    assert not workspace.artifacts_dir.exists()
+
+
 def test_create_validates_type(store: ArtifactStore):
     with pytest.raises(Exception):
         store.create(name="bad", description="x", type="not-a-real-type")  # type: ignore[arg-type]

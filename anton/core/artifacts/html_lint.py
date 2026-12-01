@@ -13,18 +13,24 @@ agent-authored) — see that file for details.
 
 from __future__ import annotations
 
+import http.server
 import json
+import mimetypes
 import os
+import secrets
 import shutil
 import subprocess
+import threading
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from urllib.parse import quote, unquote, urlsplit
 
+from anton.core.artifacts.file_io import artifact_io_paths
+from anton.core.backends.sandbox import ReadPolicy, agent_env
+from anton.core.backends.seatbelt import SeatbeltSandbox
 from anton.utils.datasources import scrub_output
-
-if TYPE_CHECKING:
-    from anton.core.backends.sandbox import CellSandbox
+from anton.utils.nofollow import open_read_nofollow
 
 _RUNNER_SCRIPT = Path(__file__).with_name("_html_lint_runner.js")
 # Public: callers that treat `None` from `lint_html` as "could not check"
@@ -47,7 +53,7 @@ class HtmlFinding:
         return f"{self.kind}: {self.detail}"
 
 
-def lint_html(path: Path, *, cell_sandbox: CellSandbox | None) -> list[HtmlFinding] | None:
+def lint_html(path: Path, *, cell_sandbox: ReadPolicy | None) -> list[HtmlFinding] | None:
     """Load the page headless and flag console errors + failed local assets.
 
     Returns `None` when the page could not actually be checked — no browser
@@ -56,23 +62,23 @@ def lint_html(path: Path, *, cell_sandbox: CellSandbox | None) -> list[HtmlFindi
     this ever raises, so a checker failure can't fail the artifact
     read/cell that triggered it.
 
-    Under a sandbox policy (`cell_sandbox` set) it returns `None` without
-    starting the browser, which would open the agent's file unlocked with
-    the server's environment. Required, so no caller can forget it.
+    A desktop Seatbelt session serves approved files from a temporary HTTP
+    origin. The shared-server policy refuses the local browser.
     """
-    if cell_sandbox is not None:
-        return None
     try:
         # Absolute on purpose: Electron's `loadFile` resolves a relative path
         # against its own app directory, not the cwd, and reports the page
         # itself as ERR_FILE_NOT_FOUND — which the runner then returns as an
         # empty page plus a failed request for the target.
-        return _lint_target(str(Path(path).resolve()))
+        if isinstance(cell_sandbox, SeatbeltSandbox):
+            with _page_origin(Path(path), cell_sandbox) as (url, scope):
+                return _lint_target(url, policy=cell_sandbox, scope=scope)
+        return _lint_target(str(Path(path).resolve()), policy=cell_sandbox)
     except Exception:
         return None
 
 
-def lint_url(url: str, *, cell_sandbox: CellSandbox | None) -> list[HtmlFinding] | None:
+def lint_url(url: str, *, cell_sandbox: ReadPolicy | None) -> list[HtmlFinding] | None:
     """Load a page served over http(s) — the fullstack frontend from its own
     running backend — and flag the same things `lint_html` does (S-02).
 
@@ -81,21 +87,105 @@ def lint_url(url: str, *, cell_sandbox: CellSandbox | None) -> list[HtmlFinding]
     asset in `static/` or a `fetch()` to a route the backend does not serve
     shows up the way a missing local file does under file://. Anything that
     is not an http(s) URL is refused as `None`: a file path belongs to
-    `lint_html`, and nothing else is a page. Under a sandbox policy it
-    returns `None` without starting the browser, as `lint_html` does.
+    `lint_html`, and nothing else is a page. The same host policy
+    applies as for `lint_html`.
     """
-    if cell_sandbox is not None:
-        return None
     if not isinstance(url, str) or not url.lower().startswith(("http://", "https://")):
         return None
     try:
-        return _lint_target(url)
+        return _lint_target(url, policy=cell_sandbox)
     except Exception:
         return None
 
 
-def _lint_target(target: str) -> list[HtmlFinding] | None:
-    """Run the Electron runner on `target` (an absolute path or a URL)."""
+def _listed_entry(base: Path, relative: Path) -> Path | None:
+    """Find `relative` under `base`, taking each name from its directory's own listing.
+
+    The returned path is built only from names the filesystem reports, never
+    from the request string, so a request can name only a file that already
+    exists under the served directory. `None` means no such entry.
+    """
+    current = base
+    for name in relative.parts:
+        try:
+            entries = os.listdir(current)
+        except OSError:
+            return None
+        listed = next((entry for entry in entries if entry == name), None)
+        if listed is None:
+            return None
+        current = current / listed
+    return current
+
+
+@contextmanager
+def _page_origin(page: Path, policy: SeatbeltSandbox):
+    """Serve the project to one browser check using policy-checked, no-follow reads.
+
+    The page sits at its own relative path under the prefix, so a `../style.css`
+    from a nested page still resolves inside what is served. Yields the page's
+    URL and the URL of its directory: the scope the runner counts failures in,
+    as the page's own directory was under file://.
+    """
+    root, folder = artifact_io_paths(page.parent, policy)
+    base = policy.project_dir
+    page_dir = folder.relative_to(base)
+    prefix = "/" + secrets.token_urlsafe(24) + "/"
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            if self.headers.get("Host") != f"127.0.0.1:{self.server.server_port}":
+                self.send_error(404)
+                return
+            path = unquote(urlsplit(self.path).path)
+            relative = Path(path.removeprefix(prefix))
+            if not path.startswith(prefix) or relative.is_absolute() or ".." in relative.parts or not relative.parts:
+                self.send_error(404)
+                return
+            target = _listed_entry(base, relative)
+            if target is None:
+                self.send_error(404)
+                return
+            try:
+                if not policy.allows_read(target):
+                    raise PermissionError
+                fd = open_read_nofollow(root, target)
+            except (OSError, ValueError):
+                self.send_error(404)
+                return
+            with os.fdopen(fd, "rb") as asset:
+                self.send_response(200)
+                self.send_header("Content-Type", mimetypes.guess_type(target.name)[0] or "application/octet-stream")
+                self.send_header("Content-Length", str(os.fstat(fd).st_size))
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                shutil.copyfileobj(asset, self.wfile)
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+        try:
+            origin = f"http://127.0.0.1:{server.server_port}{prefix}"
+            scope = origin + (quote(page_dir.as_posix()) + "/" if page_dir.parts else "")
+            yield origin + quote((page_dir / page.name).as_posix()), scope
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def _lint_target(
+    target: str, *, policy: ReadPolicy | None, scope: str | None = None
+) -> list[HtmlFinding] | None:
+    """Run the Electron runner on `target` (an absolute path or a URL).
+
+    `scope` is the URL prefix the runner counts failures under, when it is not
+    the target's whole origin."""
+    if policy is not None and not isinstance(policy, SeatbeltSandbox):
+        return None
     browser = discover_browser()
     if browser is None:
         return None
@@ -104,9 +194,12 @@ def _lint_target(target: str) -> list[HtmlFinding] | None:
     # - a bare `electron` binary loads argv[1] as the app to run;
     # - a packaged app ignores argv[1] (it always loads its own app.asar) and
     #   picks the runner up from the env instead, in its lint-mode entry point.
+    env = os.environ if policy is None else agent_env(os.environ, host_basics=True)
     env = {
-        **os.environ,
+        **env,
+        "ANTON_HTML_LINT_HTTP_ONLY": "1" if policy is not None else "0",
         "ANTON_HTML_LINT_TARGET": target,
+        **({"ANTON_HTML_LINT_SCOPE": scope} if scope else {}),
         "ANTON_HTML_LINT_RUNNER": str(_RUNNER_SCRIPT),
     }
     try:

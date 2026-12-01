@@ -489,11 +489,12 @@ RULES: tuple[Rule, ...] = (
 )
 
 # Infrastructure failures: the generator cannot comply with them, so they have no
-# prompt marker. Seven of the eight are emitted by the VerifyResult constructor
+# prompt marker. Most of them are emitted by the VerifyResult constructor
 # rather than .append — which is why the walk must cover both forms.
 ALLOWLIST: tuple[str, ...] = (
     "backend.py failed to import in the venv: ",
     "backend.py was not written.",
+    "A backend file could not be read: ",
     "Dependency install failed:\n",
     "Scratchpad venv Python is unavailable (remote runtime?).",
     "backend.py failed to compile:\n",

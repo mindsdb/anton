@@ -17,10 +17,11 @@ import threading
 import venv
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import TypeVar
+from typing import TextIO, TypeVar
 
 from anton.core.backends.base import ApiKeySupplier, Cell, ScratchpadRuntime, scrub_cell, stopped_line
 from anton.core.backends.index_proxy import IndexProxy, Transport
+from anton.core.backends.seatbelt import SeatbeltSandbox, SeatbeltUnavailable
 from anton.core.backends.sandbox import (
     CellSandbox,
     SandboxUnavailable,
@@ -80,6 +81,7 @@ from anton.utils.datasources import (
 from anton.core.backends.utils import compute_timeouts
 from anton.utils.nofollow import (
     make_dirs_nofollow,
+    open_read_nofollow,
     replace_text_nofollow,
     rmtree_nofollow,
     unlink_matching_nofollow,
@@ -282,6 +284,20 @@ def _overlay_where_the_filter_drops_the_parent(
 
 
 _WINDOWS = sys.platform == "win32"
+
+
+def _seatbelt_refusal(stderr: str) -> str | None:
+    """The reason sandbox-exec gave for not starting the target, or None.
+
+    It prints its own errors (a profile it can't apply, a sandbox it can't
+    enter) as ``sandbox-exec: ...`` before running anything. One that couldn't
+    exec the target itself (``execvp() ... failed``) is about the venv, not
+    the sandbox, so it is not a refusal.
+    """
+    first = stderr.splitlines()[0] if stderr else ""
+    if first.startswith("sandbox-exec:") and "execvp()" not in first:
+        return first
+    return None
 
 
 def _utf8_env(base: "os._Environ[str] | dict[str, str]") -> dict[str, str]:
@@ -525,6 +541,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         classify_enabled: bool = True,
         image_model: str | None = None,
         inherit_server_env: bool = False,
+        seatbelt_sandbox: SeatbeltSandbox | None = None,
         _venvs_base: Path | None = None,
     ) -> None:
         # The name becomes a folder the host deletes and recreates, so one that
@@ -575,6 +592,10 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         # The Landlock policy every spawn of agent code runs under; None runs
         # them unlocked.
         self._cell_sandbox: CellSandbox | None = cell_sandbox
+        # The macOS desktop's sandbox for the same spawns; never with a policy.
+        if seatbelt_sandbox is not None and cell_sandbox is not None:
+            raise ValueError("a pad runs agent code under one sandbox, not both")
+        self._seatbelt_sandbox: SeatbeltSandbox | None = seatbelt_sandbox
         # True only for the CLI, whose cells run in the person's own shell
         # environment. Every other host's cells get the allowlisted one.
         self._inherit_server_env = inherit_server_env
@@ -617,6 +638,25 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         return self._cell_sandbox
 
     @property
+    def seatbelt_sandbox(self) -> SeatbeltSandbox | None:
+        """The desktop's Seatbelt sandbox this pad's agent code runs under, or None."""
+        return self._seatbelt_sandbox
+
+    def _confined(self, argv: list[str], env: dict[str, str] | None) -> tuple[list[str], dict[str, str] | None]:
+        """``argv`` and ``env`` for a spawn of agent code with no Landlock policy.
+
+        Under the desktop's Seatbelt sandbox, the command starts through
+        ``sandbox-exec`` with the person's own temp folder and caches; it
+        raises rather than return an unconfined command. Otherwise both come
+        back as given.
+        """
+        sandbox = self._seatbelt_sandbox
+        if sandbox is None:
+            return argv, env
+        sandbox.prepare()
+        return sandbox.wrap(argv), sandbox.child_env(env if env is not None else os.environ)
+
+    @property
     def inherit_server_env(self) -> bool:
         """Whether this pad's agent code keeps the server's environment (the CLI)."""
         return self._inherit_server_env
@@ -641,7 +681,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         # Use the host interpreter without site initialization or Python env
         # overrides. The helper imports only the standard library.
         argv = [sys.executable, "-I", "-S", str(Path(__file__).with_name("pip_config.py")), self._venv_dir]
-        env = self._unsandboxed_check_env()
+        argv, env = self._confined(argv, self._unsandboxed_check_env())
         result = subprocess.run(argv, env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15)
         return json.loads(result.stdout)
 
@@ -690,6 +730,15 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
             )
         return venv_path
 
+    def _confined_host_writes(self) -> bool:
+        """Whether agent code runs under a sandbox policy (Landlock or Seatbelt).
+
+        Either one can write below the workspace, so the host's venv and
+        snapshot writes then start from the workspace and refuse a link planted
+        anywhere below it.
+        """
+        return self._cell_sandbox is not None or self._seatbelt_sandbox is not None
+
     def _host_write_root(self) -> Path:
         """The trusted folder the host's venv writes start from.
 
@@ -701,7 +750,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         cases (`anton/utils/nofollow.py`).
         """
         workspace = self._explicit_workspace_path
-        if self._cell_sandbox is not None and workspace is not None:
+        if self._confined_host_writes() and workspace is not None:
             base, root = os.path.normpath(self._venvs_base), os.path.normpath(workspace)
             if base.startswith(root.rstrip(os.sep) + os.sep):
                 return Path(workspace)
@@ -751,7 +800,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         if path is None or not create:
             return path
         try:
-            if self._cell_sandbox is None:
+            if not self._confined_host_writes():
                 path.parent.mkdir(parents=True, exist_ok=True)
             else:
                 root = self._snapshot_write_root()
@@ -789,7 +838,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         path = self._session_snapshot_path()
         if path is None:
             return
-        if self._cell_sandbox is not None:
+        if self._confined_host_writes():
             # The writer suffixes its temp file with a pid, so match any of them.
             try:
                 unlink_matching_nofollow(
@@ -840,7 +889,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                     raise RuntimeError(
                         f"venv Python binary at {self._venv_python} is not functional{detail}"
                     )
-                except SandboxUnavailable:
+                except (SandboxUnavailable, SeatbeltUnavailable):
                     # The sandbox refused, not the venv: keep it for when the
                     # sandbox works again.
                     raise
@@ -969,17 +1018,25 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         try:
             import subprocess
 
-            result = subprocess.run(
-                [self._venv_python, "-c", "print('ok')"],
-                capture_output=True,
-                timeout=5,
-                env=self._unsandboxed_check_env(),
+            check_argv, check_env = self._confined(
+                [self._venv_python, "-c", "print('ok')"], self._unsandboxed_check_env()
             )
+            result = subprocess.run(check_argv, capture_output=True, timeout=5, env=check_env)
+            stderr = result.stderr.decode("utf-8", errors="replace").strip()
+            if self._seatbelt_sandbox is not None and result.returncode != 0:
+                # sandbox-exec itself failing (a profile it rejects) says
+                # nothing about the venv either.
+                refusal = _seatbelt_refusal(stderr)
+                if refusal is not None:
+                    raise SeatbeltUnavailable(refusal)
             ok = result.returncode == 0 and "ok" in result.stdout.decode("utf-8", errors="replace")
             if not ok:
-                stderr = result.stderr.decode("utf-8", errors="replace").strip()
                 self._last_verify_error = f"exit {result.returncode}" + (f": {stderr}" if stderr else "")
             return ok
+        except SeatbeltUnavailable:
+            # The sandbox could not start, not the venv: False would make the
+            # caller delete a healthy venv and every package in it.
+            raise
         except Exception as exc:
             self._last_verify_error = str(exc)
             return False
@@ -1144,10 +1201,23 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
             self._load_requirements()
             self._setup_parent_site_packages()
             return True
-        except SandboxUnavailable:
+        except (SandboxUnavailable, SeatbeltUnavailable):
             raise
         except Exception:
             return False
+
+    def _open_venv_text(self, path: str) -> TextIO | None:
+        """Open a saved venv file, refusing links when the host is confined."""
+        if self._confined_host_writes():
+            try:
+                fd = open_read_nofollow(self._host_write_root(), path)
+            except (OSError, ValueError):
+                return None
+            return os.fdopen(fd, "r", encoding="utf-8")
+        try:
+            return open(path, encoding="utf-8")
+        except FileNotFoundError:
+            return None
 
     def _save_requirements(self) -> None:
         if not self._venv_dir or not self._installed_packages:
@@ -1166,14 +1236,17 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         if not self._venv_dir:
             return
         req_path = os.path.join(self._venv_dir, "requirements.txt")
+        handle = self._open_venv_text(req_path)
+        if handle is None:
+            return
         try:
-            with open(req_path, encoding="utf-8") as f:
-                for line in f:
-                    pkg = line.strip()
-                    if pkg:
-                        self._installed_packages.add(pkg)
-        except FileNotFoundError:
-            pass
+            with handle:
+                packages = {pkg for line in handle if (pkg := line.strip())}
+        except UnicodeError:
+            if self._confined_host_writes():
+                return
+            raise
+        self._installed_packages.update(packages)
 
     def _save_python_version(self) -> None:
         if not self._venv_dir:
@@ -1192,13 +1265,17 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         if not self._venv_dir:
             return False
         ver_path = os.path.join(self._venv_dir, ".python_version")
-        try:
-            with open(ver_path, encoding="utf-8") as f:
-                saved = f.read().strip()
-            expected = f"{sys.version_info.major}.{sys.version_info.minor}"
-            return saved == expected
-        except FileNotFoundError:
+        handle = self._open_venv_text(ver_path)
+        if handle is None:
             return False
+        try:
+            with handle:
+                saved = handle.read(65)
+        except UnicodeError:
+            if self._confined_host_writes():
+                return False
+            raise
+        return len(saved) <= 64 and saved.strip() == f"{sys.version_info.major}.{sys.version_info.minor}"
 
     async def _refresh_credential(self) -> None:
         """Write the supplier's current key to the pad's credential file if it changed.
@@ -1485,12 +1562,13 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
 
         async def spawn() -> asyncio.subprocess.Process:
             if policy is None:
+                cell_argv, cell_env = self._confined(argv, env)
                 return await asyncio.create_subprocess_exec(
-                    *argv,
+                    *cell_argv,
                     stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
-                    env=env,
+                    env=cell_env,
                     cwd=proc_cwd,
                     start_new_session=(sys.platform != "win32"),
                 )
@@ -1641,7 +1719,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                 await self.reset()
             except Exception as exc:
                 self._last_resume_error = str(exc)
-                self._last_resume_refused = isinstance(exc, SandboxUnavailable)
+                self._last_resume_refused = isinstance(exc, (SandboxUnavailable, SeatbeltUnavailable))
                 return False
             if self._proc is None or self._proc.returncode is not None:
                 self._last_resume_error = "process not running after reset"
@@ -1657,7 +1735,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         self._consecutive_deaths += 1
         try:
             await self.resume()
-        except SandboxUnavailable as exc:
+        except (SandboxUnavailable, SeatbeltUnavailable) as exc:
             # The sandbox refused, not the pad: a refusal never counts toward
             # the reset that discards the saved namespace.
             self._consecutive_deaths -= 1
@@ -2367,6 +2445,8 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
             _install_timeout = CoreSettings().cell_install_timeout
             launch: SandboxedSpawn | None = None
             if policy is None:
+                # UTF-8 mode, so pip/uv output on a non-UTF-8 host locale doesn't
+                # come back as mojibake (ENG-824).
                 install_env = {k: v for k, v in self._unsandboxed_check_env().items() if k not in moved}
                 install_env.update(pip_source_env)
                 if uv and not self._inherit_server_env:
@@ -2398,12 +2478,11 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                     bypass.append("127.0.0.1")
                     merged = ",".join(dict.fromkeys(bypass))
                     install_env["NO_PROXY"] = install_env["no_proxy"] = merged
+                install_argv, install_env = self._confined(cmd, install_env)
                 proc = await asyncio.create_subprocess_exec(
-                    *cmd,
+                    *install_argv,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.STDOUT,
-                    # UTF-8 mode, so pip/uv output on a non-UTF-8 host locale
-                    # doesn't come back as mojibake (ENG-824).
                     env=install_env,
                 )
             else:
@@ -2506,6 +2585,7 @@ def local_scratchpad_runtime_factory(
     classify_enabled: bool = True,
     image_model: str | None = None,
     inherit_server_env: bool = False,
+    seatbelt_sandbox: SeatbeltSandbox | None = None,
 ) -> ScratchpadRuntime:
     """Build a local pad; every keyword is ``LocalScratchpadRuntime``'s own."""
     return LocalScratchpadRuntime(
@@ -2527,4 +2607,5 @@ def local_scratchpad_runtime_factory(
         classify_enabled=classify_enabled,
         image_model=image_model,
         inherit_server_env=inherit_server_env,
+        seatbelt_sandbox=seatbelt_sandbox,
     )

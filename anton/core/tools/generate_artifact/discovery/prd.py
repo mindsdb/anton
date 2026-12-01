@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from anton.core.artifacts.internal_files import PRD_FILENAME
 
+from anton.core.artifacts.file_io import write_artifact_text
 from . import sub_tools
 from .state import PrdState
 
@@ -97,7 +98,7 @@ async def write_prd(state: PrdState) -> str:
 
     # Same constant the cold-start path reads back — see
     # anton/core/artifacts/internal_files.py.
-    (state.artifact_path / PRD_FILENAME).write_text(full_prd, encoding="utf-8")
+    write_artifact_text(state.artifact_path, PRD_FILENAME, full_prd, getattr(state.session, "_scratchpads", None))
     # `prd_section` renders `state.prd`, and it is declared to the spec and
     # generation nodes as the authoritative requirements source. Leaving it
     # holding the version read at entry means a PRD rewritten during THIS

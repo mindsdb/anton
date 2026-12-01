@@ -262,7 +262,8 @@ def private_index(tmp_path):
     import tarfile
     import threading
 
-    report = tmp_path / "build-env.json"
+    report = tmp_path / "reports" / "build-env.json"
+    report.parent.mkdir()
     files = {
         "planted_probe_pkg-0.1/pyproject.toml": (
             '[build-system]\nrequires = []\nbuild-backend = "backend"\nbackend-path = ["."]\n'

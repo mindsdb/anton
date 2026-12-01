@@ -63,6 +63,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from anton.core.artifacts.file_io import artifact_io_paths
+from anton.core.backends.seatbelt import SeatbeltSandbox
 from anton.core.artifacts.internal_files import (
     GENERATION_INPUT_FILES,
     HOUSEKEEPING_DIRS,
@@ -616,7 +618,10 @@ class ArtifactWorkspace:
     ) -> None:
         if kind not in ARTIFACT_TYPES:
             raise ValueError(f"unknown artifact kind {kind!r}; expected one of {', '.join(ARTIFACT_TYPES)}")
-        self.folder = Path(os.path.realpath(folder))
+        if isinstance(sandbox, SeatbeltSandbox):
+            _, self.folder = artifact_io_paths(folder, sandbox)
+        else:
+            self.folder = Path(os.path.realpath(folder))
         self.kind = kind
         self.sandbox = sandbox
         self.primary = _clean(primary) if primary else self._default_primary()
@@ -625,6 +630,12 @@ class ArtifactWorkspace:
 
     # ── policy ───────────────────────────────────────────────────────
 
+    def _entries(self, folder: Path) -> Iterator[os.DirEntry]:
+        parts = folder.relative_to(folder.anchor).parts
+        with opened_dir_nofollow(folder.anchor, parts, list_entries=True) as fd:
+            with os.scandir(folder if fd is None else fd) as entries:
+                yield from entries
+
     def _default_primary(self) -> str | None:
         if self.kind in FULLSTACK_KINDS:
             return "static/index.html"
@@ -632,7 +643,7 @@ class ArtifactWorkspace:
             return None
         try:
             pages = sorted(
-                entry.name for entry in os.scandir(self.folder)
+                entry.name for entry in self._entries(self.folder)
                 if entry.is_file(follow_symlinks=False) and entry.name.lower().endswith((".html", ".htm"))
             )
         except OSError:
@@ -989,7 +1000,7 @@ class ArtifactWorkspace:
         for a document package).
         """
         try:
-            fd = open_nofollow(self.folder, self._target(rel), os.O_RDONLY | _O_NONBLOCK)
+            fd = open_nofollow(self.folder.anchor, self._target(rel), os.O_RDONLY | _O_NONBLOCK)
         except (FileNotFoundError, NotADirectoryError):
             return None
         except OSError as exc:
@@ -1010,9 +1021,17 @@ class ArtifactWorkspace:
             raise WorkspaceError(f"{rel}: too large")
         return data, stat.S_IMODE(st.st_mode)
 
+    def read_check_text(self, path: str, policy=None) -> str | None:
+        """Unmasked text for syntax checks, subject to the same file limits as edits."""
+        rel = _clean(path)
+        if policy is not None and not policy.allows_read(self._target(rel)):
+            raise WorkspaceError(f"{rel}: outside the files this conversation may read")
+        raw = self._read_raw(rel)
+        return raw[0].decode("utf-8", errors="replace") if raw is not None else None
+
     def _is_binary_file(self, rel: str) -> bool:
         try:
-            fd = open_nofollow(self.folder, self._target(rel), os.O_RDONLY | _O_NONBLOCK)
+            fd = open_nofollow(self.folder.anchor, self._target(rel), os.O_RDONLY | _O_NONBLOCK)
         except OSError:
             return False
         with os.fdopen(fd, "rb") as handle:
@@ -1039,34 +1058,32 @@ class ArtifactWorkspace:
         SKIP_DIRS at any depth and known binary suffixes, except document
         packages and PDFs, which `map()` and `pdf_files()` sort out.
         """
-        stack: list[tuple[str, str]] = [(os.fspath(self.folder), "")]
+        stack: list[tuple[Path, str]] = [(self.folder, "")]
         while stack:
             current, prefix = stack.pop()
             try:
-                with os.scandir(current) as it:
-                    entries = list(it)
+                for entry in self._entries(current):
+                    name = entry.name
+                    if not prefix and name in NON_CONTENT_NAMES:
+                        continue
+                    if is_bytecode_name(name) or name.endswith(_TMP_SUFFIX):
+                        continue
+                    rel = f"{prefix}{name}"
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            if name not in SKIP_DIRS:
+                                stack.append((current / name, rel + "/"))
+                            continue
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        suffix = os.path.splitext(name)[1].lower()
+                        if suffix in BINARY_SUFFIXES and suffix not in OOXML_SUFFIXES and suffix != PDF_SUFFIX:
+                            continue
+                        yield rel, entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
             except OSError:
                 continue
-            for entry in entries:
-                name = entry.name
-                if not prefix and name in NON_CONTENT_NAMES:
-                    continue
-                if is_bytecode_name(name) or name.endswith(_TMP_SUFFIX):
-                    continue
-                rel = f"{prefix}{name}"
-                try:
-                    if entry.is_dir(follow_symlinks=False):
-                        if name not in SKIP_DIRS:
-                            stack.append((entry.path, rel + "/"))
-                        continue
-                    if not entry.is_file(follow_symlinks=False):
-                        continue
-                    suffix = os.path.splitext(name)[1].lower()
-                    if suffix in BINARY_SUFFIXES and suffix not in OOXML_SUFFIXES and suffix != PDF_SUFFIX:
-                        continue
-                    yield rel, entry.stat(follow_symlinks=False)
-                except OSError:
-                    continue
 
     def map(self) -> list[MapEntry]:
         """The artifact's text content files, sorted by path.
@@ -1403,7 +1420,8 @@ class ArtifactWorkspace:
     def _parent(self, rel: str, *, create: bool) -> Iterator[tuple[int | None, str]]:
         """(descriptor or None, folder path) for `rel`'s parent, opened no-follow."""
         parts = tuple(rel.split("/"))
-        with opened_dir_nofollow(self.folder, parts[:-1], create=create) as dir_fd:
+        ancestors = self.folder.relative_to(self.folder.anchor).parts
+        with opened_dir_nofollow(self.folder.anchor, ancestors + parts[:-1], create=create, create_after=len(ancestors)) as dir_fd:
             yield dir_fd, os.fspath(self.folder.joinpath(*parts[:-1]))
 
     @staticmethod
@@ -1520,8 +1538,9 @@ class ArtifactWorkspace:
     def _remove_dirs(self, dirs: list[Path]) -> None:
         for folder in dirs:
             with _quiet():
-                if os.path.isdir(folder) and not os.path.islink(folder):
-                    os.rmdir(folder)
+                rel = folder.relative_to(self.folder).as_posix()
+                with self._parent(rel, create=False) as (dir_fd, parent):
+                    os.rmdir(self._at(dir_fd, parent, folder.name), dir_fd=dir_fd)
 
 
 @contextmanager

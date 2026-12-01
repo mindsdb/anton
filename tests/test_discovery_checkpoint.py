@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from anton.core.artifacts.internal_files import DISCOVERY_FILENAME
 from anton.core.tools.generate_artifact.discovery import checkpoint as cp
 
@@ -84,6 +86,22 @@ def test_save_then_load_round_trips_every_field(tmp_path: Path):
     assert (tmp_path / DISCOVERY_FILENAME).is_file()
     loaded = cp.load(tmp_path)
     assert loaded == original
+
+
+def test_concurrent_confined_checkpoints_remain_complete(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from anton.core.backends.seatbelt import SeatbeltSandbox
+
+    project = tmp_path / "project"
+    project.mkdir()
+    policy = SeatbeltSandbox(project_dir=project, private_dir=tmp_path / "private", denied_roots=(tmp_path / "denied",))
+    versions = [_cp(data_notes=f"stage {n}") for n in range(20)]
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        list(workers.map(lambda item: cp.save(project, item, policy=policy), versions))
+    assert cp.load(project, policy=policy) in versions
+    assert sorted(path.name for path in project.iterdir()) == [DISCOVERY_FILENAME]
+    with pytest.raises(PermissionError):
+        cp.save(tmp_path, versions[0], policy=policy)
 
 
 def test_load_returns_none_when_there_is_no_file(tmp_path: Path):

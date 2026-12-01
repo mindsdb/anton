@@ -29,7 +29,9 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Protocol
 
+from anton.core.artifacts.file_io import artifact_io_paths
 from anton.core.artifacts.store import BACKEND_LOG_FILENAME
+from anton.core.backends.seatbelt import seatbelt_of
 from anton.core.backends.sandbox import (
     BACKENDS_OFF_MESSAGE,
     agent_env,
@@ -37,8 +39,10 @@ from anton.core.backends.sandbox import (
     inherits_server_env,
     overlay_for_agent_code,
     parent_value_passes,
+    read_policy_of,
 )
 from anton.utils.datasources import scrub_output
+from anton.utils.nofollow import open_append_nofollow, read_bytes_nofollow, relative_parts
 
 
 _log = logging.getLogger(__name__)
@@ -199,6 +203,80 @@ def build_backend_env(
     return env
 
 
+# The most a host-side read of one artifact file takes under a read policy.
+_ARTIFACT_FILE_LIMIT = 16 * 1024 * 1024
+
+
+def read_artifact_text(
+    folder: Path, name: str, pool: object, *, errors: str = "strict", tail_bytes: int | None = None
+) -> str | None:
+    """``folder/name`` as text, None when it is not a file.
+
+    Agent code can write the artifact folder, so it can plant ``name`` as a
+    link to a file it may not read itself. Under a read policy (Landlock or
+    the desktop's Seatbelt sandbox) the host reads it only when the policy
+    allows the file's real path, and through a nofollow open that refuses a
+    link at the file or above it. A refusal raises OSError. With no policy
+    the read is a plain one. With tail_bytes, read only the end of the file.
+    """
+    path = folder / name
+    policy = read_policy_of(pool)
+    if policy is None:
+        if tail_bytes is not None and path.is_file():
+            with path.open("rb") as handle:
+                handle.seek(max(0, os.fstat(handle.fileno()).st_size - tail_bytes))
+                return handle.read(tail_bytes).decode("utf-8", errors=errors)
+        return path.read_text(encoding="utf-8", errors=errors) if path.is_file() else None
+    if not name or Path(name).name != name or name == "..":
+        raise OSError("expected an artifact filename")
+    root, folder = artifact_io_paths(folder, policy)
+    real = folder / name
+    if not os.path.lexists(real):
+        return None
+    if not policy.allows_read(real):
+        raise OSError(f"{name} is not readable under the sandbox")
+    try:
+        # Rooted at the filesystem anchor, so a link swapped in for any folder
+        # above the file is refused too, not just one at the file.
+        data = read_bytes_nofollow(
+            root, real, limit=_ARTIFACT_FILE_LIMIT if tail_bytes is None else tail_bytes, tail=tail_bytes is not None
+        )
+    except ValueError as exc:
+        raise OSError(str(exc)) from exc
+    return data.decode("utf-8", errors=errors)
+
+
+def _open_backend_log(folder: Path, *, trusted_root: Path | None):
+    """The artifact's backend log, opened for append in this process.
+
+    Agent code can write the artifact folder, so the open follows no link at
+    the log itself and accepts only a regular file with no other hard link.
+    Under the desktop's Seatbelt sandbox, ``trusted_root`` is the project the
+    host granted, and the open follows no link anywhere below it, so the log
+    must sit inside that project. Without a sandbox the host follows a linked
+    artifact folder as it always has.
+    """
+    if trusted_root is not None:
+        # Spelled as the realpath'd project spells it; a folder that resolves
+        # outside it is refused as an OSError, which the callers report.
+        root, log = trusted_root, Path(os.path.realpath(folder)) / BACKEND_LOG_FILENAME
+        try:
+            relative_parts(root, log)
+        except ValueError as exc:
+            raise OSError(f"the artifact folder {folder} is not inside the project") from exc
+    else:
+        root = Path(os.path.realpath(folder))
+        log = root / BACKEND_LOG_FILENAME
+    fd = open_append_nofollow(root, log)
+    return os.fdopen(fd, "ab", buffering=0)
+
+
+def _trusted_root(pool: object) -> Path | None:
+    """The project the desktop's Seatbelt sandbox grants, or None without one."""
+    seatbelt = seatbelt_of(pool)
+    return None if seatbelt is None else seatbelt.project_dir
+
+
 def parse_requirements(text: str) -> list[str]:
     """The installable lines of a requirements.txt.
 
@@ -241,13 +319,36 @@ class ScratchpadPoolLike(Protocol):
     #     async install_packages(packages: list[str]) -> str
 
 
-def _scrubbed_log_tail(log_path: Path) -> str:
+#: How much of the backend log's end is read for its tail.
+LOG_TAIL_WINDOW = 256 * 1024
+
+
+def _scrubbed_log_tail(log_fd: int) -> str:
     """Return the last 2000 characters of the backend log, scrubbed first.
 
-    Scrubbed before the cut, so a cut between a key and its token cannot strip
-    the key. Blocking, and the log grows across relaunches: run it in a thread.
+    Read from the descriptor the launcher validated, never by name. Scrubbed
+    before the cut, so a cut between a key and its token cannot strip the key;
+    the window read is far wider than the tail kept. Blocking: run it in a
+    thread.
     """
-    return scrub_output(log_path.read_text(errors="replace"))[-2000:]
+    size = os.fstat(log_fd).st_size
+    start = max(0, size - LOG_TAIL_WINDOW)
+    if hasattr(os, "pread"):
+        data = os.pread(log_fd, size - start, start)
+    else:
+        # Windows has no pread. This descriptor shares its offset with the
+        # backend's stdout, so it is moved only here, once the backend has
+        # exited: both callers read the tail after the process ended.
+        os.lseek(log_fd, start, os.SEEK_SET)
+        chunks, remaining = [], size - start
+        while remaining > 0:
+            chunk = os.read(log_fd, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        data = b"".join(chunks)
+    return scrub_output(data.decode("utf-8", errors="replace"))[-2000:]
 
 
 async def launch_artifact_backend(
@@ -325,9 +426,12 @@ async def launch_artifact_backend(
 
     # venv_python made the pad, so this only looks it up.
     pad = await scratchpad_pool.get_or_create(slug)
-    req_path = folder / "requirements.txt"
-    if req_path.is_file():
-        packages = parse_requirements(req_path.read_text(encoding="utf-8"))
+    try:
+        req_text = read_artifact_text(folder, "requirements.txt", scratchpad_pool)
+    except OSError as exc:
+        return f"Error: could not read `requirements.txt`: {exc}"
+    if req_text is not None:
+        packages = parse_requirements(req_text)
         if packages:
             from datetime import datetime, timezone
 
@@ -336,10 +440,13 @@ async def launch_artifact_backend(
                 f"\n=== requirements.txt install "
                 f"({datetime.now(timezone.utc).isoformat(timespec='seconds')}) ===\n"
             )
-            with open(folder / BACKEND_LOG_FILENAME, "ab", buffering=0) as install_log:
-                install_log.write(banner.encode("utf-8"))
-                install_log.write(install_result.encode("utf-8"))
-                install_log.write(b"\n")
+            try:
+                with _open_backend_log(folder, trusted_root=_trusted_root(scratchpad_pool)) as install_log:
+                    install_log.write(banner.encode("utf-8"))
+                    install_log.write(install_result.encode("utf-8"))
+                    install_log.write(b"\n")
+            except OSError as exc:
+                return f"Error: could not open the backend log: {exc}"
             if install_result.startswith(
                 ("Install failed", "Install timed out", "Install refused")
             ):
@@ -371,125 +478,139 @@ async def launch_artifact_backend(
         port = s.getsockname()[1]
 
     cmd = [venv_python, str(script), "--port", str(port), *extra_args]
+    env = build_backend_env(
+        extra_env,
+        ds_env,
+        inherit_server_env=inherits_server_env(pad),
+        workspace_overlay=workspace_overlay,
+    )
+    seatbelt = seatbelt_of(scratchpad_pool)
+    if seatbelt is not None:
+        # On a Mac desktop the backend runs under the session's Seatbelt sandbox.
+        seatbelt.prepare()
+        cmd, env = seatbelt.wrap(cmd), seatbelt.child_env(env)
     log_path = folder / BACKEND_LOG_FILENAME
-    log_fd = open(log_path, "ab", buffering=0)
-
-    # PR_SET_PDEATHSIG so the backend dies with the parent on Linux. macOS
-    # has no equivalent; we rely on caller-side reap there.
-    preexec_fn = None
-    if sys.platform.startswith("linux"):
-        def _set_pdeathsig() -> None:
-            try:
-                import ctypes
-
-                libc = ctypes.CDLL("libc.so.6", use_errno=True)
-                PR_SET_PDEATHSIG = 1
-                libc.prctl(PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)
-            except Exception:
-                pass
-
-        preexec_fn = _set_pdeathsig
-
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            cwd=str(folder),
-            stdout=log_fd,
-            stderr=log_fd,
-            stdin=asyncio.subprocess.DEVNULL,
-            preexec_fn=preexec_fn,
-            env=build_backend_env(
-                extra_env,
-                ds_env,
-                inherit_server_env=inherits_server_env(pad),
-                workspace_overlay=workspace_overlay,
-            ),
-        )
+        log_fd = _open_backend_log(folder, trusted_root=_trusted_root(scratchpad_pool))
     except OSError as exc:
-        log_fd.close()
-        return f"Error: failed to spawn backend: {exc}"
-    finally:
-        try:
-            log_fd.close()
-        except OSError:
-            pass
+        return f"Error: could not open the backend log: {exc}"
+    # The failure tail is read from this validated file, not reopened by name.
+    tail_fd = os.dup(log_fd.fileno())
+    try:
 
-    # Readiness — try HTTP first, fall back to TCP-connect. HTTP 4xx
-    # still counts as "process is alive and answering" → ready.
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + health_timeout
-    ready = False
-    last_err: str | None = None
-    while loop.time() < deadline:
-        if proc.returncode is not None:
-            tail = ""
+        # PR_SET_PDEATHSIG so the backend dies with the parent on Linux. macOS
+        # has no equivalent; we rely on caller-side reap there.
+        preexec_fn = None
+        if sys.platform.startswith("linux"):
+            def _set_pdeathsig() -> None:
+                try:
+                    import ctypes
+
+                    libc = ctypes.CDLL("libc.so.6", use_errno=True)
+                    PR_SET_PDEATHSIG = 1
+                    libc.prctl(PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)
+                except Exception:
+                    pass
+
+            preexec_fn = _set_pdeathsig
+
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                cwd=str(folder),
+                stdout=log_fd,
+                stderr=log_fd,
+                stdin=asyncio.subprocess.DEVNULL,
+                preexec_fn=preexec_fn,
+                env=env,
+            )
+        except OSError as exc:
+            log_fd.close()
+            return f"Error: failed to spawn backend: {exc}"
+        finally:
             try:
-                tail = await asyncio.to_thread(_scrubbed_log_tail, log_path)
+                log_fd.close()
             except OSError:
                 pass
-            return (
-                f"Error: backend exited early (rc={proc.returncode}) before "
-                f"binding to :{port}.\nLog tail:\n{tail}"
-            )
-        url = f"http://127.0.0.1:{port}{health_path}"
-        try:
-            await asyncio.wait_for(
-                loop.run_in_executor(
-                    None, lambda: urllib.request.urlopen(url, timeout=1).close()
-                ),
-                timeout=1.5,
-            )
-            ready = True
-            break
-        except urllib.error.HTTPError:
-            ready = True
-            break
-        except Exception as exc:
-            last_err = str(exc)
+
+        # Readiness — try HTTP first, fall back to TCP-connect. HTTP 4xx
+        # still counts as "process is alive and answering" → ready.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + health_timeout
+        ready = False
+        last_err: str | None = None
+        while loop.time() < deadline:
+            if proc.returncode is not None:
+                tail = ""
+                try:
+                    tail = await asyncio.to_thread(_scrubbed_log_tail, tail_fd)
+                except OSError:
+                    pass
+                return (
+                    f"Error: backend exited early (rc={proc.returncode}) before "
+                    f"binding to :{port}.\nLog tail:\n{tail}"
+                )
+            url = f"http://127.0.0.1:{port}{health_path}"
             try:
-                await loop.run_in_executor(
-                    None,
-                    lambda: socket.create_connection(
-                        ("127.0.0.1", port), timeout=0.5
-                    ).close(),
+                await asyncio.wait_for(
+                    loop.run_in_executor(
+                        None, lambda: urllib.request.urlopen(url, timeout=1).close()
+                    ),
+                    timeout=1.5,
                 )
                 ready = True
                 break
-            except OSError:
-                await asyncio.sleep(0.2)
+            except urllib.error.HTTPError:
+                ready = True
+                break
+            except Exception as exc:
+                last_err = str(exc)
+                try:
+                    await loop.run_in_executor(
+                        None,
+                        lambda: socket.create_connection(
+                            ("127.0.0.1", port), timeout=0.5
+                        ).close(),
+                    )
+                    ready = True
+                    break
+                except OSError:
+                    await asyncio.sleep(0.2)
 
-    if not ready:
-        try:
-            proc.terminate()
+        if not ready:
             try:
-                await asyncio.wait_for(proc.wait(), timeout=2)
-            except asyncio.TimeoutError:
-                proc.kill()
-                await proc.wait()
-        except ProcessLookupError:
-            pass
-        tail = ""
-        try:
-            tail = await asyncio.to_thread(_scrubbed_log_tail, log_path)
-        except OSError:
-            pass
-        return (
-            f"Error: backend did not become ready on :{port} within "
-            f"{health_timeout}s (last error: {last_err}).\nLog tail:\n{tail}"
-        )
+                proc.terminate()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2)
+                except asyncio.TimeoutError:
+                    proc.kill()
+                    await proc.wait()
+            except ProcessLookupError:
+                pass
+            tail = ""
+            try:
+                tail = await asyncio.to_thread(_scrubbed_log_tail, tail_fd)
+            except OSError:
+                pass
+            return (
+                f"Error: backend did not become ready on :{port} within "
+                f"{health_timeout}s (last error: {last_err}).\nLog tail:\n{tail}"
+            )
 
-    tracked_backends[slug] = {
-        "proc": proc,
-        "port": port,
-        "pid": proc.pid,
-        "log_path": str(log_path),
-    }
+        tracked_backends[slug] = {
+            "proc": proc,
+            "port": port,
+            "pid": proc.pid,
+            "log_path": str(log_path),
+        }
 
-    return {
-        "slug": slug,
-        "port": port,
-        "pid": proc.pid,
-        "url": f"http://127.0.0.1:{port}",
-        "log_path": str(log_path),
-        "proc": proc,
-    }
+        return {
+            "slug": slug,
+            "port": port,
+            "pid": proc.pid,
+            "url": f"http://127.0.0.1:{port}",
+            "log_path": str(log_path),
+            "proc": proc,
+        }
+    finally:
+        os.close(tail_fd)
