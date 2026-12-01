@@ -1391,6 +1391,7 @@ async def launch_live_app(
     # The app `claim` stopped, and its slot: a launch that then fails says so.
     claimed: SlotApp | None = None
     claimed_slot = 0
+    claimed_unreported = False
     async with host.launch_lock():
         before = statuses
         statuses = await _read_statuses(clients)
@@ -1408,7 +1409,12 @@ async def launch_live_app(
             )
         except SlotSelectionRequired:
             raise _slots_changed() from None
+        own_now = running_slot(statuses, app_id, launcher)
         if own is not None and not _still_as_planned(before[own], statuses[own]):
+            raise _slots_changed()
+        if own is None and own_now is not None:
+            # Another turn launched this app while our cold-start card waited:
+            # never silently claim and overwrite a newer build without re-approval.
             raise _slots_changed()
         try:
             while True:
@@ -1429,7 +1435,7 @@ async def launch_live_app(
                             # and claiming one here could clear the record
                             # another process's launch just wrote.
                             await _claim(host, client, slot)
-                            claimed, claimed_slot = current.app, slot
+                            claimed, claimed_slot, claimed_unreported = current.app, slot, True
                         if current.state != "empty":
                             await _finish_mutation(asyncio.to_thread(_reset, client))
                             current = await _wait_for_restart(client, current.boot_id)
@@ -1441,9 +1447,13 @@ async def launch_live_app(
                             client, request, folder=folder, boot_id=current.boot_id, app_id=app_id, launcher=launcher,
                         )
                         if reply is not None:
-                            await _record_launched(host, client, LiveAppLaunch(
-                                slot=slot, slug=slug, artifact_dir=str(folder), address=address, boot_id=reply.boot_id,
-                            ))
+                            await _record_launched(
+                                host, client, LiveAppLaunch(
+                                    slot=slot, slug=slug, artifact_dir=str(folder), address=address, boot_id=reply.boot_id,
+                                ),
+                                already_claimed=claimed_unreported and claimed_slot == slot,
+                            )
+                            claimed_unreported = False
                             break
                         busy = True
                     else:
@@ -1456,6 +1466,11 @@ async def launch_live_app(
                     raise LiveAppLaunchError(
                         "Not launched: other launches kept taking the app slot. Try again in a moment.", cause="slot_busy",
                     )
+                if claimed_unreported:
+                    # We are leaving the slot we claimed (e.g. 409 slot_busy on relaunch):
+                    # close its claim record before moving to another slot so it is never orphaned.
+                    await _report_launch_failed(host, claimed_slot)
+                    claimed_unreported = False
                 statuses = await _read_statuses(clients)
                 try:
                     plan = await _plan_for_host(
@@ -1467,7 +1482,8 @@ async def launch_live_app(
         except BaseException as exc:
             if claimed is None:
                 raise
-            await _report_launch_failed(host, claimed_slot)
+            if claimed_unreported:
+                await _report_launch_failed(host, claimed_slot)
             if not isinstance(exc, LiveAppLaunchError):
                 raise
             raise LiveAppLaunchError(
@@ -1580,14 +1596,35 @@ async def _send_launch(
         ) from None
 
 
-async def _record_launched(host: LiveAppHost, client: SlotClient, launch: LiveAppLaunch) -> None:
+async def _record_launched(
+    host: LiveAppHost, client: SlotClient, launch: LiveAppLaunch, *, already_claimed: bool = False,
+) -> None:
     """Record a launch the slot accepted. When that fails or is stopped, the
-    app is reset: nobody could open an app with no record."""
-    try:
-        await _finish_mutation(_record(host.launched(launch)), cancel_on_stop=True)
-    except BaseException:
-        await _finish_mutation(asyncio.to_thread(_reset_quietly, client))
-        raise
+    app is reset: nobody could open an app with no record. If `host.launched`
+    committed right before Stop arrived, also tell the host `launch_failed`
+    after resetting the slot so host records and slot state stay in sync."""
+    recording = asyncio.ensure_future(_record(host.launched(launch)))
+    cancelled = False
+    while not recording.done():
+        try:
+            await asyncio.shield(recording)
+        except asyncio.CancelledError:
+            if not cancelled:
+                recording.cancel()
+            cancelled = True
+        except BaseException:
+            break
+    committed = not recording.cancelled() and recording.exception() is None
+    if not cancelled and committed:
+        return
+    await _finish_mutation(asyncio.to_thread(_reset_quietly, client))
+    if committed and not already_claimed:
+        await _report_launch_failed(host, launch.slot)
+    if cancelled:
+        if not recording.cancelled():
+            recording.exception()
+        raise asyncio.CancelledError
+    recording.result()
 
 
 async def _record(step: Awaitable[None]) -> None:
