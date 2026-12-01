@@ -976,17 +976,21 @@ class _RootLink(Enum):
     #: Through no folder another account can write, to the user's own
     #: entry, or to root's or an administrator's regular file or folder
     #: that no group or other account can write and that the user can read,
-    #: such as ``lib64 -> lib`` in a venv that ``sudo anton`` made. It counts
-    #: as the user's.
+    #: such as ``lib64 -> lib`` in a venv that ``sudo anton`` made. A folder
+    #: outside the checked folder counts only when everything below it does
+    #: (`_judge_folder_outside`). It counts as the user's.
     KEPT = "kept"
     #: To root's or an administrator's entry the user can't read, or that
     #: its group or others can write, or that is no regular file or folder;
     #: or nowhere, past more than `_MAX_LINKS` links, or where the user
-    #: can't look, behind folders no other account can write. Nothing reads
+    #: can't look, behind folders no other account can write; or to a folder
+    #: outside the checked folder that holds such an entry. Nothing reads
     #: through it, and the start names it.
     PASSED_OVER = "passed-over"
     #: Through a folder another account can write, or to an entry another
-    #: account owns. anton won't use ``~/.anton`` (`_roots_link_refused`).
+    #: account owns, or to a folder outside the checked folder that holds
+    #: one, or a folder another account can write. anton won't use
+    #: ``~/.anton`` (`_roots_link_refused`).
     REFUSED = "refused"
 
 
@@ -1283,8 +1287,9 @@ class _Owners:
     for the entry's own lstat. A link with one name that root or an
     administrator made there is judged by where it leads
     (`_resolve_roots_link`), and its target counts as the user's only by
-    that rule. A project's ``.anton`` keeps the strict rule, as
-    cowork-server's walk does.
+    that rule; a folder it leads to outside the checked folder counts only
+    with everything below it (`_judge_folder_outside`). A project's
+    ``.anton`` keeps the strict rule, as cowork-server's walk does.
 
     ``opened`` is the folder the one-time walk opened at ``folder``
     (`check_private_tree_once`). On POSIX both facts about the folder are
@@ -1300,6 +1305,7 @@ class _Owners:
         self._modes_kept: bool | None = None
         self._user_sid: str | None = None
         self._groups: frozenset[int] | None = None
+        self._real_folder: str | None = None
         self._at_home = _is_home_anton(folder)
 
     @property
@@ -1316,8 +1322,9 @@ class _Owners:
         `root_entry` reads it by its name there.
 
         A link with one name that root or an administrator made there is
-        then judged by where it leads (`_resolve_roots_link`): it counts as
-        the user's when that is `_RootLink.KEPT`, and is passed over
+        then judged by where it leads (`_resolve_roots_link`), and, for a
+        folder outside the checked folder, by everything below it: it counts
+        as the user's when that is `_RootLink.KEPT`, and is passed over
         (`_RootEntry.PASSED_OVER`) when that is `_RootLink.PASSED_OVER`. For
         `_RootLink.REFUSED` this raises `_roots_link_refused`, naming
         ``shown``. A link gone since ``st`` was read raises
@@ -1329,7 +1336,9 @@ class _Owners:
             return _Taken(owned=True, root=_RootEntry.NOT_ROOT_MADE)
         root = self.root_entry(st, entry=path if dir_fd is None else path.name, dir_fd=dir_fd)
         if root is _RootEntry.KEPT and stat.S_ISLNK(st.st_mode):
-            leads_to = _resolve_roots_link(link=path, dir_fd=dir_fd, groups=self._user_groups())
+            leads_to = _resolve_roots_link(
+                link=path, dir_fd=dir_fd, groups=self._user_groups(), inside=self._inside()
+            )
             if leads_to is _RootLink.REFUSED:
                 raise _roots_link_refused(path=path, shown=shown, uid=st.st_uid)
             root = _RootEntry.KEPT if leads_to is _RootLink.KEPT else _RootEntry.PASSED_OVER
@@ -1433,6 +1442,12 @@ class _Owners:
             self._groups = _user_groups()
         return self._groups
 
+    def _inside(self) -> str:
+        """The folder's real path, read once, outside which a folder a link of root's leads to is judged whole (`_judge_folder_outside`)."""
+        if self._real_folder is None:
+            self._real_folder = os.path.realpath(self._folder)
+        return self._real_folder
+
     @staticmethod
     def _made_by_root(st: os.stat_result) -> bool:
         """Whether root made the entry whose lstat is ``st``, or an administrator made it and it is a link.
@@ -1488,11 +1503,12 @@ class OwnEntryCheck:
     leads instead of by the user's link rule (`_resolve_roots_link`): it is
     used when that is `_RootLink.KEPT`, passed over and recorded when that
     is `_RootLink.PASSED_OVER`, and refused (`_roots_link_refused`) when
-    that is `_RootLink.REFUSED`. An entry reached through such a link that
-    sits outside the checked folder, such as in ``/opt/skills`` for
-    ``~/.anton/skills -> /opt/skills``, is judged by the root rule too, but
-    neither copied nor recorded as a kept leftover: ``sudo chown -R`` on
-    ``~/.anton`` doesn't reach it.
+    that is `_RootLink.REFUSED`. Such a link to a folder outside the checked
+    folder, such as ``~/.anton/skills -> /opt/skills``, is kept only with
+    everything below it (`_judge_folder_outside`), so an entry `require`
+    reaches through it there passes without another check: nothing there is
+    copied or recorded, and ``sudo chown -R`` on ``~/.anton`` doesn't reach
+    it.
 
     Without ``cut_names`` a file with a second name is left as it is. That is
     for a folder anton uses as it is because it couldn't make it private, such
@@ -1518,7 +1534,9 @@ class OwnEntryCheck:
         Returns False when the entry is root's in ``~/.anton`` and the user
         can't read it (`_RootEntry.PASSED_OVER`), a link of root's or an
         administrator's among them: it is passed over, and nothing may read
-        it. True otherwise, nothing at the name included.
+        it. True otherwise, nothing at the name included, and so is an entry
+        outside the checked folder that a link of root's kept with
+        everything below it leads to (`_judge_folder_outside`).
 
         Any error reading the entry or its owner other than its being gone,
         such as EIO, refuses the folder with a message that says to try again
@@ -1526,6 +1544,10 @@ class OwnEntryCheck:
         any such error reading where a link of root's leads.
         """
         shown = os.path.relpath(path, self._shown_from)
+        if self._through_roots_link(path) and not self._inside_folder(path.parent):
+            # Outside the folder, through a link of root's that was kept with
+            # everything below it (`_judge_folder_outside`).
+            return True
         try:
             st = os.lstat(path)
         except FileNotFoundError:
@@ -1560,9 +1582,6 @@ class OwnEntryCheck:
                 errno.EACCES, _another_account(shown, uid=uid, at_home=self._owners.at_home), str(path)
             )
         if root_entry is _RootEntry.KEPT:
-            if self._through_roots_link(path) and not self._inside_folder(path.parent):
-                # Outside the folder, where the chown of ~/.anton doesn't reach.
-                return True
             if self._cut_names:
                 try:
                     in_users_folder = (
@@ -2366,36 +2385,51 @@ def _follow_link(*, start: str, text: str) -> _LinkEnd | _RootLink:
         raise
 
 
-def _resolve_roots_link(*, link: Path, dir_fd: int | None, groups: frozenset[int]) -> _RootLink:
+def _resolve_roots_link(*, link: Path, dir_fd: int | None, groups: frozenset[int], inside: str) -> _RootLink:
     """Where ``link``, which root or an administrator made with one name in ``~/.anton``, leads (`_RootLink`).
 
     The link is read (readlink) by its name in the folder ``dir_fd`` when
     one is given, and by its path otherwise, and resolved from its own
     folder's real path (`_follow_link`). The entry the resolution ends on
-    decides the rest (`_where_roots_link_ends`). FileNotFoundError reading
-    the link itself, gone since its lstat, is raised as it is, and so is any
-    other error the resolution raises, such as EIO.
+    decides the rest (`_link_end_taken`). A folder it keeps there that sits
+    outside ``inside``, the real path of the folder the check looks at, is
+    taken with everything below it (`_judge_folder_outside`): neither the
+    one-time walk nor `OwnEntryCheck` follows the link to look there, and a
+    reader that lists the folder reads what it holds. FileNotFoundError
+    reading the link itself, gone since its lstat, is raised as it is, and
+    so is any other error the resolution raises, such as EIO.
     """
     text = os.readlink(link.name, dir_fd=dir_fd) if dir_fd is not None else os.readlink(link)
     end = _follow_link(start=os.path.realpath(link.parent), text=text)
     if isinstance(end, _RootLink):
         return end
-    return _where_roots_link_ends(path=end.path, st=end.st, groups=groups)
+    taken = _link_end_taken(end, groups=groups)
+    if taken is _RootLink.KEPT and stat.S_ISDIR(end.st.st_mode) and _outside(end.path, inside=inside):
+        return _judge_folder_outside(end, groups=groups, inside=inside)
+    return taken
 
 
-def _where_roots_link_ends(*, path: str, st: os.stat_result, groups: frozenset[int]) -> _RootLink:
-    """How a link of root's or an administrator's is taken by the entry at ``path``, whose lstat is ``st``, where it ends.
+def _outside(path: str, *, inside: str) -> bool:
+    """Whether ``path``, a real path, sits outside the folder whose real path is ``inside``."""
+    return path != inside and not path.startswith(inside.rstrip(os.sep) + os.sep)
+
+
+def _link_end_taken(end: _LinkEnd, *, groups: frozenset[int]) -> _RootLink:
+    """How a link of root's or an administrator's is taken by the entry its resolution ends on (`_follow_link`).
 
     `_RootLink.KEPT` for the user's own entry, and for root's or an
     administrator's regular file or folder that no group or other account
     can write and that the user can read: by its mode bits for a user in
     ``groups`` (`_users_access`; read for a file, read and search for a
-    folder), and by the kernel (``os.access`` on ``path``, which no link
-    holds any more). `_RootLink.REFUSED` for another account's entry.
+    folder), and by the kernel (``os.access`` on its path, which holds no
+    link). `_RootLink.REFUSED` for another account's entry.
     `_RootLink.PASSED_OVER` for anything else of root's or an
     administrator's: one its group or others can write, one the user can't
-    read, and anything but a regular file or folder.
+    read, and anything but a regular file or folder. cowork's
+    ``finalOfLink`` and cowork-server's ``_judge_link_end`` take it the same
+    way.
     """
+    st = end.st
     if st.st_uid == os.getuid():
         return _RootLink.KEPT
     if is_another_account(st.st_uid):
@@ -2408,7 +2442,71 @@ def _where_roots_link_ends(*, path: str, st: os.stat_result, groups: frozenset[i
         return _RootLink.PASSED_OVER
     if st.st_mode & _SHARED_WRITE_BITS or _users_access(st, groups=groups) & need != need:
         return _RootLink.PASSED_OVER
-    return _RootLink.KEPT if os.access(path, ask) else _RootLink.PASSED_OVER
+    return _RootLink.KEPT if os.access(end.path, ask) else _RootLink.PASSED_OVER
+
+
+def _judge_folder_outside(top: _LinkEnd, *, groups: frozenset[int], inside: str) -> _RootLink:
+    """How a link of root's or an administrator's is taken that leads to ``top``, a folder outside the checked one that `_link_end_taken` keeps, by everything below it.
+
+    A reader that lists the folder reads each entry in it, as the skills
+    store does through ``~/.anton/skills -> /opt/skills`` and the vault
+    through a linked ``data_vault``, and neither the one-time walk nor
+    `OwnEntryCheck` follows the link to check them. So each entry below is
+    taken as a link's end is (`_link_end_taken`): the user's own counts, and
+    so does root's or an administrator's regular file or folder that no
+    group or other account can write and that the user can read; another
+    account's entry refuses the link, and anything else of root's passes it
+    over. Each link there is resolved (`_follow_link`) and taken by the
+    entry it ends on. Every folder listed must also be one no other account
+    can write (`anton.utils.account_directory.exposure`), since such an
+    account could add an entry after the check: the user's own folder that
+    its group or others can write refuses the link. Nothing there is
+    changed: no mode, no copy, no record. A file with a second name counts
+    like one with a single name, since every folder that holds it passed.
+
+    `_RootLink.REFUSED` as soon as one entry is, `_RootLink.PASSED_OVER`
+    when one entry is and none is refused, and `_RootLink.KEPT` otherwise.
+    Each folder is listed once, by its device and inode, so a link that
+    leads back into the tree ends there, and one that leads into the checked
+    folder, which its own checks cover, is not listed. An entry gone since
+    its folder was listed is passed over, and a folder or an entry the user
+    can't read passes the link over. Any other error is raised.
+    """
+    found = _RootLink.KEPT
+    pending = [top]
+    listed: set[tuple[int, int]] = set()
+    while pending:
+        folder = pending.pop()
+        if (folder.st.st_dev, folder.st.st_ino) in listed:
+            continue
+        listed.add((folder.st.st_dev, folder.st.st_ino))
+        if exposure(folder.st) is not Exposure.NONE:
+            return _RootLink.REFUSED
+        try:
+            names = sorted(os.listdir(folder.path))
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except PermissionError:
+            found = _RootLink.PASSED_OVER
+            continue
+        for name in names:
+            path = os.path.join(folder.path, name)
+            try:
+                st = os.lstat(path)
+                end = _follow_link(start=folder.path, text=os.readlink(path)) if stat.S_ISLNK(st.st_mode) else _LinkEnd(path, st)
+            except FileNotFoundError:
+                continue
+            except PermissionError:
+                found = _RootLink.PASSED_OVER
+                continue
+            taken = end if isinstance(end, _RootLink) else _link_end_taken(end, groups=groups)
+            if taken is _RootLink.REFUSED:
+                return taken
+            if taken is _RootLink.PASSED_OVER:
+                found = taken
+            elif isinstance(end, _LinkEnd) and stat.S_ISDIR(end.st.st_mode) and _outside(end.path, inside=inside):
+                pending.append(end)
+    return found
 
 
 def _entry_unreadable(*, path: Path, shown: str) -> PrivateFolderRefused:

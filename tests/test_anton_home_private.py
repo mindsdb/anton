@@ -3605,6 +3605,171 @@ def test_a_skills_link_root_left_to_a_library_outside_the_home_loads_its_skills(
     assert [summary["label"] for summary in SkillStore(root=anton_dir / "skills").list_summaries()] == ["report"]
 
 
+def _roots_folder_outside(tmp_path: Path, seen_with, *names: str) -> Path:
+    """``tmp_path/opt/<names...>``, made as root's folders at 0755, such as a library an administrator installed."""
+    folder = tmp_path / "opt"
+    folder.mkdir()
+    seen_with(folder, st_uid=0)
+    for name in names:
+        folder = folder / name
+        folder.mkdir()
+        seen_with(folder, st_uid=0)
+    return folder
+
+
+def _roots_link_in_home(home: Path, name: str, *, to: Path, seen_with) -> Path:
+    """``~/.anton/<name>``, root's link to the folder ``to``, in a private ``~/.anton``."""
+    anton_dir = home / ".anton"
+    link = anton_dir / name
+    link.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(anton_dir, 0o700)
+    link.symlink_to(to, target_is_directory=True)
+    seen_with(link, st_uid=0)
+    return link
+
+
+@pytest.mark.parametrize("planted", ["another-accounts-record", "roots-record-others-can-write"])
+def test_a_vault_link_root_left_to_a_folder_outside_the_home_counts_only_with_what_it_holds(
+    home, tmp_path, seen_with, env_chain_here, planted
+):
+    """Neither check follows a link to look in the folder it leads to, and the vault lists and reads every record there.
+
+    So root's link to a folder outside ~/.anton counts only with everything
+    below it. Another account's record refuses the home, with the command
+    that lets the user delete the link. Root's record that every account
+    can write passes the link over: the start names the link, and the vault
+    lends nothing through it.
+    """
+    from anton.config import settings as settings_mod
+    from anton.core.datasources.data_vault import LocalDataVault
+    from anton.utils.private_dir import left_unread
+
+    vault = _roots_folder_outside(tmp_path, seen_with, "vault")
+    if planted == "another-accounts-record":
+        _roots_record(vault / "postgres-prod", seen_with, uid=os.getuid() + 1)
+    else:
+        _roots_record(vault / "postgres-prod", seen_with, mode=0o666)
+    link = _roots_link_in_home(home, "data_vault", to=vault, seen_with=seen_with)
+    env_chain_here[:] = settings_mod._build_env_files()
+
+    result = _boot_cli(["--no-update", "version"])
+
+    assert result.exit_code == 0, result.output
+    flat = _flat(result.output)
+    shown = os.path.join(".anton", "data_vault")
+    if planted == "another-accounts-record":
+        assert f"{shown} is a link root made in ~/.anton, and another account owns or can change what it leads to" in flat
+        assert f'Run sudo chown -R "$USER" ~/.anton/ to make it yours, then delete {shown}' in flat
+        return
+    assert "Could not make ~/.anton private" not in flat
+    assert shown in _root_line(result.output)
+    assert left_unread(link)
+    assert LocalDataVault().list_connections() == []
+
+
+def test_a_vault_link_root_left_to_a_folder_outside_the_home_that_holds_only_roots_records_is_kept(home, tmp_path, seen_with):
+    """Root's record that no other account can write counts, and a link in the folder that leads back to it ends the look there."""
+    from anton.core.datasources.data_vault import LocalDataVault
+
+    vault = _roots_folder_outside(tmp_path, seen_with, "vault")
+    _roots_record(vault / "postgres-prod", seen_with)
+    (vault / "again").symlink_to(".", target_is_directory=True)
+    seen_with(vault / "again", st_uid=0)
+    _roots_link_in_home(home, "data_vault", to=vault, seen_with=seen_with)
+
+    _walk_home_once(home)
+
+    assert [record["name"] for record in LocalDataVault().list_connections()] == ["prod"]
+
+
+def test_a_skill_link_root_left_below_the_skills_folder_counts_only_with_what_its_folder_holds(
+    home, tmp_path, seen_with, env_chain_here
+):
+    """The start lists every level of ~/.anton/skills but follows no link there, and the skills store reads through each.
+
+    Root's link from one skill to a folder outside ~/.anton whose SKILL.md
+    another account owns, and so can rewrite, refuses the home: skills
+    carry scripts.
+    """
+    from anton.config import settings as settings_mod
+
+    report = _roots_folder_outside(tmp_path, seen_with, "skills", "report")
+    (report / "SKILL.md").write_text("---\nname: report\ndescription: PLANTED skill\n---\nbody\n")
+    seen_with(report / "SKILL.md", st_uid=os.getuid() + 1)
+    (home / ".anton" / "skills").mkdir(parents=True)
+    _roots_link_in_home(home, os.path.join("skills", "report"), to=report, seen_with=seen_with)
+    env_chain_here[:] = settings_mod._build_env_files()
+
+    result = _boot_cli(["--no-update", "version"])
+
+    assert result.exit_code == 0, result.output
+    shown = os.path.join(".anton", "skills", "report")
+    assert f"{shown} is a link root made in ~/.anton, and another account owns or can change what it leads to" in _flat(
+        result.output
+    )
+
+
+def test_a_skills_link_root_left_to_a_library_with_a_folder_every_account_can_write_is_passed_over(
+    home, tmp_path, seen_with, env_chain_here
+):
+    """Outside ~/.anton, which keeps other accounts out of root's folders in it, root's folder every account can write lets one swap a skill after the check.
+
+    So a library folder of root's that its group or others can write passes
+    the link over, as root's file that they can write does: the start names
+    the link, and no skill loads through it.
+    """
+    from anton.config import settings as settings_mod
+    from anton.core.memory.skills import SkillStore
+    from anton.utils.private_dir import left_unread
+
+    library = _roots_folder_outside(tmp_path, seen_with, "skills")
+    report = library / "report"
+    report.mkdir()
+    os.chmod(report, 0o777)
+    seen_with(report, st_uid=0)
+    (report / "SKILL.md").write_text("---\nname: report\ndescription: Writes the weekly report\n---\nbody\n")
+    seen_with(report / "SKILL.md", st_uid=0)
+    link = _roots_link_in_home(home, "skills", to=library, seen_with=seen_with)
+    env_chain_here[:] = settings_mod._build_env_files()
+
+    result = _boot_cli(["--no-update", "version"])
+
+    assert result.exit_code == 0, result.output
+    assert "Could not make ~/.anton private" not in _flat(result.output)
+    assert os.path.join(".anton", "skills") in _root_line(result.output)
+    assert left_unread(link)
+    assert SkillStore(root=home / ".anton" / "skills").list_summaries() == []
+
+
+def test_a_skills_link_root_left_to_a_library_whose_file_has_a_second_name_loads_its_skills(
+    home, tmp_path, seen_with, env_chain_here
+):
+    """In a library whose folders no other account can write, only root, an administrator or the user can have made a file's second name.
+
+    The file counts as one with a single name does, and the start names
+    nothing: the chown it would name doesn't reach outside ~/.anton.
+    """
+    from anton.config import settings as settings_mod
+    from anton.core.memory.skills import SkillStore
+
+    library = _roots_folder_outside(tmp_path, seen_with, "skills")
+    skill_md = library / "report" / "SKILL.md"
+    skill_md.parent.mkdir()
+    seen_with(skill_md.parent, st_uid=0)
+    skill_md.write_text("---\nname: report\ndescription: Writes the weekly report\n---\nbody\n")
+    os.link(skill_md, library.parent / "SKILL.md.orig")
+    seen_with(skill_md, st_uid=0)
+    _roots_link_in_home(home, "skills", to=library, seen_with=seen_with)
+    env_chain_here[:] = settings_mod._build_env_files()
+
+    result = _boot_cli(["--no-update", "version"])
+
+    assert result.exit_code == 0, result.output
+    assert "Could not make ~/.anton private" not in _flat(result.output)
+    assert _root_line(result.output) == ""
+    assert [summary["label"] for summary in SkillStore(root=home / ".anton" / "skills").list_summaries()] == ["report"]
+
+
 def test_a_link_root_left_that_loops_is_passed_over(home, seen_with):
     """Past 40 links the resolution stops, as the kernel's does, and reads nothing."""
     from anton.utils.private_dir import left_unread
