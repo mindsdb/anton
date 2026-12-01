@@ -193,12 +193,11 @@ async def test_scratchpad_execute_streaming_generator_exit_kills_proc(tmp_path: 
     assert pad._running_code is None
 
 
-async def _timeout_pad(tmp_path: Path, monkeypatch, *, signalled: bool):
-    """A pad whose resumed child stays alive but whose cell read times out."""
+def _make_pad(tmp_path: Path, name: str):
     from anton.core.backends.local import LocalScratchpadRuntime
 
-    pad = LocalScratchpadRuntime(
-        name="boot-hang",
+    return LocalScratchpadRuntime(
+        name=name,
         coding_provider="anthropic",
         coding_model="",
         coding_api_key="",
@@ -206,68 +205,71 @@ async def _timeout_pad(tmp_path: Path, monkeypatch, *, signalled: bool):
         _venvs_base=tmp_path / "venvs",
     )
 
-    class _Stdin:
-        def write(self, data: bytes) -> None:
-            pass
 
-        async def drain(self) -> None:
-            pass
+class _AliveProc:
+    def __init__(self, lines: list[bytes]) -> None:
+        self.pid = 999999
+        self.returncode: int | None = None
+        self.stdout = asyncio.StreamReader()
+        for line in lines:
+            self.stdout.feed_data(line)
+        self.stdout.feed_eof()
+
+
+async def _drain_read_result(pad, lines: list[bytes]) -> None:
+    pad._proc = _AliveProc(lines)  # type: ignore[assignment]
+    pad._salvage = []
+    pad._salvage_dropped = False
+    async for _ in pad._read_result(token="t", total_timeout=5, inactivity_timeout=5):
+        pass
+
+
+@pytest.mark.asyncio
+async def test_scratchpad_live_process_without_heartbeat_keeps_death_streak(tmp_path: Path) -> None:
+    """A resumed child that is alive but silent (e.g. hung loading its
+    snapshot) has not proven it booted, so the streak must keep counting."""
+    pad = _make_pad(tmp_path, "boot-hang")
+    pad._consecutive_deaths = 2
+    await _drain_read_result(pad, [])
+    assert pad._consecutive_deaths == 2
+
+
+@pytest.mark.asyncio
+async def test_scratchpad_first_heartbeat_clears_death_streak(tmp_path: Path) -> None:
+    """The worker's first heartbeat proves it booted and is running the cell."""
+    from anton.core.backends.wire import HEARTBEAT_MARKER
+
+    pad = _make_pad(tmp_path, "boot-ok")
+    pad._consecutive_deaths = 2
+    await _drain_read_result(pad, [(HEARTBEAT_MARKER + "\n").encode()])
+    assert pad._consecutive_deaths == 0
+
+
+@pytest.mark.asyncio
+async def test_scratchpad_cancel_does_not_restart_over_replacement(tmp_path: Path, monkeypatch) -> None:
+    """If another task replaced the process while cancel() waited, cancel()
+    must not start a second one over it (that would orphan the replacement)."""
+    pad = _make_pad(tmp_path, "cancel-race")
+    starts = 0
 
     class _Proc:
-        def __init__(self) -> None:
-            self.pid = 999999
-            self.returncode: int | None = None
-            self.stdin = _Stdin()
+        pid = 999999
+        returncode: int | None = None
 
         async def wait(self) -> int:
+            pad._proc = replacement  # type: ignore[assignment]
             self.returncode = -9
             return -9
 
-    async def fake_resume() -> None:
-        pad._proc = _Proc()  # type: ignore[assignment]
+    replacement = _AliveProc([])
+    pad._proc = _Proc()  # type: ignore[assignment]
 
-    async def fake_read_result(*a, **kw):
-        if signalled:
-            pad._worker_signalled = True
-        raise asyncio.TimeoutError("Cell killed without a liveness signal")
-        yield ""  # pragma: no cover
+    async def fake_start() -> None:
+        nonlocal starts
+        starts += 1
 
-    monkeypatch.setattr(pad, "resume", fake_resume)
-    monkeypatch.setattr(pad, "_read_result", fake_read_result)
+    monkeypatch.setattr(pad, "start", fake_start)
     monkeypatch.setattr(pad, "_kill_tree", lambda: None)
-    return pad
-
-
-@pytest.mark.asyncio
-async def test_scratchpad_unsignalled_timeout_keeps_death_streak(tmp_path: Path, monkeypatch) -> None:
-    """A resumed child that hangs loading its snapshot never heartbeats; its
-    cell timeout must not clear the streak, or the reset fallback never fires."""
-    pad = await _timeout_pad(tmp_path, monkeypatch, signalled=False)
-    resets = 0
-
-    async def fake_reset() -> None:
-        nonlocal resets
-        resets += 1
-        pad._proc = None
-
-    monkeypatch.setattr(pad, "reset", fake_reset)
-
-    for expected in range(1, pad._MAX_CONSECUTIVE_AUTO_RESUMES + 1):
-        await pad.execute("print(1)")
-        assert pad._consecutive_deaths == expected
-        pad._proc = None
-    assert resets == 0
-
-    await pad.execute("print(1)")
-    assert resets == 1
-
-
-@pytest.mark.asyncio
-async def test_scratchpad_signalled_timeout_clears_death_streak(tmp_path: Path, monkeypatch) -> None:
-    """A child that heartbeated before the cell timed out proved it booted."""
-    pad = await _timeout_pad(tmp_path, monkeypatch, signalled=True)
-    pad._consecutive_deaths = 1
-    pad._proc = None
-
-    await pad.execute("print(1)")
-    assert pad._consecutive_deaths == 0
+    await pad.cancel()
+    assert starts == 0
+    assert pad._proc is replacement

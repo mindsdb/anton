@@ -609,10 +609,6 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         # a clean slate. The recovery note and error are preserved separately
         # for Task 2 to consume and report to the UI.
         self._consecutive_deaths: int = 0
-        # Set once the worker sends a heartbeat or output chunk for the current
-        # cell: proof it finished booting (snapshot load included) and entered
-        # cell execution. A still-running process alone is not such proof.
-        self._worker_signalled: bool = False
         self._pending_recovery_note: str | None = None
         self._last_resume_error: str | None = None
         # Whether that error is the sandbox refusing the start, which a reset
@@ -1588,13 +1584,14 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         full `reset()` instead of retrying `resume()` forever.
 
         The counter tracks resume() FAILING to come back alive, not cells
-        getting killed: a resume that succeeds — proven by the process
-        being alive right after — zeroes it immediately, even if the cell
-        that runs next gets killed for its own reasons (e.g. running over
-        its own time budget). Otherwise a batch of several legitimately
-        slow cells in a row would trip the fallback and wipe state for a
-        reason that has nothing to do with resume() failing (final-review
-        finding, ENG-1273).
+        getting killed. `create_subprocess_exec` returns before the child
+        has booted, so a live process right after resume() proves nothing;
+        the counter is zeroed once the resumed worker sends its first
+        heartbeat or output line (`_read_result`), or a cell completes.
+        A child that dies or hangs before that counts toward the cap, while
+        a cell killed for its own reasons after the worker booted (e.g.
+        running over its time budget) does not, so a batch of slow cells
+        cannot wipe state (final-review finding, ENG-1273).
 
         Returns whether the process is running afterward. Never raises — a
         `resume()`/`reset()` failure (e.g. the venv itself won't come up) is
@@ -1637,10 +1634,9 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
             self._last_resume_error = "process not running after resume"
             return False
         # Do not clear `_consecutive_deaths` here: `create_subprocess_exec` returns
-        # before the child finishes booting / loading its snapshot. The counter is
-        # cleared once the resumed process proves alive by completing a cell (or
-        # running until a cell-level timeout/cancel), so a boot crash loop hits the
-        # cap and falls back to `reset()`.
+        # before the child finishes booting / loading its snapshot. `_read_result`
+        # clears it at the worker's first heartbeat or output line, so a boot crash
+        # loop hits the cap and falls back to `reset()`.
         return True
 
     async def close(self) -> None:
@@ -1680,6 +1676,11 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                 ended_process=True,
             )
         )
+        if self._proc is not None and self._proc is not proc:
+            # Another task already replaced the killed process while we
+            # waited: that one is the live runtime, and starting again would
+            # overwrite it and orphan it.
+            return
         if self._proc is proc:
             self._proc = None
         await self.start()
@@ -1749,7 +1750,6 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         # stdout chunks here so a kill/crash can still report partial output.
         self._salvage: list[str] = []
         self._salvage_dropped = False
-        self._worker_signalled = False
 
         await self._refresh_credential()
         payload = self.code_to_run(code) + "\n" + CELL_DELIM + "\n"
@@ -1818,13 +1818,6 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
             raise
         except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
             if proc is not None and self._proc is proc:
-                if proc.returncode is None and self._worker_signalled:
-                    # The resumed child booted and ran this cell (it sent a
-                    # heartbeat or output) until the cell itself timed out or
-                    # was cancelled; clear any prior death streak. A child
-                    # that never signalled may be hung loading its snapshot,
-                    # so its streak must keep counting toward the reset.
-                    self._consecutive_deaths = 0
                 self._kill_tree()
                 try:
                     await asyncio.wait_for(proc.wait(), timeout=5)
@@ -2103,7 +2096,12 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
             await self._refresh_credential()
 
             if line.startswith((HEARTBEAT_MARKER, STDOUT_CHUNK_MARKER)):
-                self._worker_signalled = True
+                # First liveness line: the worker finished booting (snapshot
+                # load included) and is running this cell, so whatever death
+                # streak led here is over. A process that is merely still
+                # running is not proof: it may be hung loading its snapshot.
+                if self._proc is not None and self._proc.returncode is None:
+                    self._consecutive_deaths = 0
 
             if line.startswith(HEARTBEAT_MARKER):
                 # Liveness only: arrival already re-armed the readline timer.
