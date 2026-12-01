@@ -323,21 +323,35 @@ class ChatSystemPromptBuilder:
             configured_block=system_prompt_context.runtime_context,
             product_block=list(product_lines) if product_lines else None,
         )
-        if internet_research:
-            chat_prompt = CHAT_SYSTEM_PROMPT if classify else NO_CLASSIFY_CHAT_SYSTEM_PROMPT
+        # PRODUCT carries the configured name. An explicit deployment must
+        # not also introduce itself as Anton in the prompt's opening line.
+        identity_lead = "You are an AI coworker" if deployment_identity is not None else "You are Anton"
+        if lean:
+            # Only the opening differs; everything from the geography guidance on is shared.
+            prompt += LEAN_PROMPT_HEADER.format(
+                identity_lead=identity_lead,
+                conversation_started=conversation_started,
+                discipline_line=LEAN_ACT_FIRST_LINE if act_first else LEAN_ASK_FIRST_LINE,
+            )
+            # Product facts and the configured models stay: they answer what the agent is and runs on.
+            prompt += f"\n\n{runtime_identity_section}"
+            if not internet_research:
+                prompt += "\n\n" + NO_INTERNET_DATA_SOURCES.strip()
+            prompt += f"\n\n{artifacts_section}\n\n{visualizations_section}"
         else:
-            chat_prompt = (NO_INTERNET_CHAT_SYSTEM_PROMPT if classify
-                           else NO_INTERNET_NO_CLASSIFY_CHAT_SYSTEM_PROMPT)
-        prompt += chat_prompt.format(
-            # PRODUCT carries the configured name. An explicit deployment must
-            # not also introduce itself as Anton in the prompt's opening line.
-            identity_lead="You are an AI coworker" if deployment_identity is not None else "You are Anton",
-            runtime_identity_section=runtime_identity_section,
-            artifacts_section=artifacts_section,
-            visualizations_section=visualizations_section,
-            conversation_discipline=conversation_discipline,
-            conversation_started=conversation_started,
-        )
+            if internet_research:
+                chat_prompt = CHAT_SYSTEM_PROMPT if classify else NO_CLASSIFY_CHAT_SYSTEM_PROMPT
+            else:
+                chat_prompt = (NO_INTERNET_CHAT_SYSTEM_PROMPT if classify
+                               else NO_INTERNET_NO_CLASSIFY_CHAT_SYSTEM_PROMPT)
+            prompt += chat_prompt.format(
+                identity_lead=identity_lead,
+                runtime_identity_section=runtime_identity_section,
+                artifacts_section=artifacts_section,
+                visualizations_section=visualizations_section,
+                conversation_discipline=conversation_discipline,
+                conversation_started=conversation_started,
+            )
 
         # Geography must reach direct writes and repairs even without a skill store.
         prompt += "\n\n" + GEOGRAPHY_GUIDANCE
@@ -374,27 +388,6 @@ class ChatSystemPromptBuilder:
         )
         if procedural_memory:
             prompt += procedural_memory
-
-        if lean:
-            prompt = f"{prefix}\n\n" if prefix else ""
-            prompt += LEAN_PROMPT_HEADER.format(
-                identity_lead="You are an AI coworker" if deployment_identity is not None else "You are Anton",
-                conversation_started=conversation_started,
-                discipline_line=LEAN_ACT_FIRST_LINE if act_first else LEAN_ASK_FIRST_LINE,
-            )
-            # Product facts and the configured models stay: they answer what the agent is and runs on.
-            prompt += f"\n\n{runtime_identity_section}"
-            if not internet_research:
-                prompt += "\n\n" + NO_INTERNET_DATA_SOURCES.strip()
-            prompt += f"\n\n{artifacts_section}\n\n{visualizations_section}\n\n{GEOGRAPHY_GUIDANCE}"
-            if fullstack_offered:
-                prompt += "\n\n" + BACKEND_GENERATION_PROMPT
-            prompt += tool_prompts or ""
-            prompt += (
-                "\n\n(Messages are prefixed with the time they were sent; that bracketed "
-                "timestamp is metadata, not part of the message text.)"
-            )
-            prompt += procedural_memory or ""
 
         # Everything below depends on the project or the conversation: stable
         # per-session content first, the volatile tail last, so within a

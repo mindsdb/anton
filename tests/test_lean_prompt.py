@@ -3,6 +3,7 @@
 import pytest
 
 from anton.config.settings import AntonSettings
+from anton.core.artifacts.geography_guidance import GEOGRAPHY_GUIDANCE
 from anton.core.llm import prompts
 from anton.core.llm.prompt_builder import ChatSystemPromptBuilder, SystemPromptContext
 from anton.core.tools.tool_defs import lean_scratchpad_description
@@ -74,6 +75,12 @@ def test_the_lean_prompt_keeps_the_artifact_sections_and_the_no_internet_block()
     block = prompts.NO_INTERNET_DATA_SOURCES.strip()
     assert block not in _build(lean=True)
     assert block in _build(lean=True, internet_research=False)
+
+
+@pytest.mark.parametrize("over", [{}, {"chart_blocks": True}, {"fullstack_offered": False}])
+def test_the_lean_prompt_shares_everything_after_its_opening_with_the_full_one(over):
+    full, lean = _build(**over), _build(lean=True, **over)
+    assert lean[lean.index(GEOGRAPHY_GUIDANCE):] == full[full.index(GEOGRAPHY_GUIDANCE):]
 
 
 def test_the_lean_prompt_follows_the_ask_first_setting():
