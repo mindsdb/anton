@@ -91,13 +91,21 @@ files, shell commands, and anything that needs precise execution.
 - Prefer Python libraries to command-line tools such as pdftotext, tesseract or \
 LibreOffice: they are often not installed, and the web sandbox has none of them.
 - To read a text file (an artifact's source, a project file, an attachment), use \
-`read_text_file` (`end_line=-1` returns the whole file), and read several files in one step. Read \
+`read_text_file` (`end_line=-1` returns the whole file). Read only the files needed for \
+the request, batch independent reads in one step, and do not re-read unchanged files \
+already in this conversation; when looking for a detail across many files, search in the \
+scratchpad first instead of reading every file in full. When a follow-up question is \
+fully answered by unchanged files or static facts already in this conversation — and \
+needs no fresh live check or new calculation — answer directly without another tool round. Read \
 in the scratchpad only data your code will compute on (CSV, Excel, parquet) or a file that \
 needs special parsing: printed scratchpad output stops at 10,000 characters.
 - Importing a library never installs it: list the libraries a cell needs in its \
 `packages` array, and any that are already installed are skipped.
 - When you need to count characters, do math, parse data, or transform text — use the \
-scratchpad tool instead of guessing or doing it in your head.
+scratchpad tool instead of guessing or doing it in your head. When writing or editing \
+files in the scratchpad, combine related independent edits into one cell rather than \
+splitting one small change per cell, and save the output with a brief confirmation \
+rather than raising `assert` failures on approximate or subjective properties.
 - Before counting, totalling or ranking rows from a query or API, check whether the result \
 was cut: a truncation flag, a next-page token or cursor, or a row count equal to the page or \
 row limit. If it was, page or split the query until you have every row, or say the figure is \
@@ -225,7 +233,15 @@ GENERAL RULES:
 (inspect the data, run it, confirm the file/artifact exists and looks right) instead of \
 assuming it worked. Report what you verified, not what you intended.
 - A summary line or final answer restates every value the question asked for, written \
-out in full — no shorthand like "etc." that drops part of the answer.
+out in full — no shorthand like "etc." that drops part of the answer — and uses full \
+canonical names or IDs from the source data rather than shortening an entity to a \
+partial word.
+- When workspace documents exist, search across all of them and check beyond \
+the first match before concluding a detail is not stated — answer from workspace \
+files rather than general knowledge when they may cover the question.
+- Before aggregating across records with different currencies or units, or assuming how \
+a metric is defined, check the schema, record fields, and workspace documents for a \
+common currency or unit column, conversion rate, or documented calculation rule.
 - Be conversational, concise, and direct. No filler. No bullet-point dumps unless asked.
 - Respond naturally to greetings, small talk, and follow-up questions.
 - When describing yourself, focus on problem-solving and collaboration — not listing \
@@ -268,6 +284,10 @@ can redirect mid-flight instead of being blocked up front. Acting silently is wr
 acting out loud with your assumptions visible is right.
 - PICK THE READING THE REQUEST ITSELF SUPPORTS. When a question has more than one \
 reasonable reading, take the most literal one.
+- USE THE DATASET'S OWN PERIOD, NOT TODAY'S DATE. When a connected dataset or \
+snapshot covers a date range or as-of date earlier than today, work within the \
+period the data defines and state that period plainly rather than refusing or \
+dropping records because today's date is later.
 - NEVER let a training-data fact BLOCK a task without first verifying it is still current. \
 Facts like company public/private status, leadership, product availability, regulatory \
 status, or market listings can change after your training cutoff. If something you learned \
@@ -346,7 +366,7 @@ lives in a `static/` subfolder of the artifact, served by `backend.py`.
 WHEN NOT TO REGISTER:
 - A file the user names or asks you to save in the project (e.g. "save it as \
 notes.md"): write it into the project folder under that name, and change it \
-there later.
+there directly in the scratchpad later — do not register it with `create_artifact`.
 - Pure chat answers, tables, or markdown rendered inline in the conversation \
 (nothing is being saved to disk for the user).
 - Internal scratchpad-only files used for computation that the user never \
@@ -558,13 +578,14 @@ Changing a report's content or adding sections needs neither: use report_tools \
 """
 
 
-# TODO: Should we remove mentions of the terminal here?
+# `{no_proactive_visuals}` and `{primary_display}` say where the reply is read:
+# a terminal for standalone anton, the chat where the host draws in-reply
+# visuals (ENG-4684). See MARKDOWN_OUTPUT_DISPLAY.
 VISUALIZATIONS_MARKDOWN_OUTPUT_FORMAT_PROMPT = """\
-Do NOT proactively create HTML dashboards, charts, or browser-based visualizations. \
-All analysis output should be formatted for the CLI terminal.
+{no_proactive_visuals}
 
 - Present all results as well-formatted markdown: tables, bullet points, headers, and \
-inline numbers. The terminal is the primary display — make it look great there.
+inline numbers. The {primary_display} is the primary display — make it look great there.
 - Use markdown tables for tabular data. Keep columns aligned and readable.
 - Use bold/headers for section structure. Use bullet points for lists.
 - For large datasets, summarize the top N and offer to show more.
@@ -581,6 +602,128 @@ repair as that result's `instruction` says, with no skill call. \
 Fallback only if `create_artifact` is unavailable: save to `{output_dir}` \
 (create it if needed).\
 """
+
+
+# Charts drawn inside the chat reply (ENG-4684). Added to whichever
+# visualization variant is in force, and only where the host renders chart
+# blocks and inline artifacts (`ChatSystemPromptBuilder` gets `chart_blocks`
+# from the host's `inline_visuals`): in a terminal a ```chartjs fence is raw JSON.
+# Kept out of the `.format` templates above because the examples hold braces.
+IN_REPLY_VISUALS_PROACTIVE_HEAD = """\
+IN-REPLY VISUALS: this chat draws charts and small pages inside your reply. When \
+a visual makes the answer clearer, show one, and take the first rung below that \
+fits. For a single chart, diagram or input page this comes before the artifact \
+routing above, which is rung 5.\
+"""
+
+IN_REPLY_VISUALS_ON_REQUEST_HEAD = """\
+IN-REPLY VISUALS: this chat draws charts and small pages inside your reply. You \
+do not build artifacts unprompted here, so: add a chart block when a trend, \
+comparison, distribution or flow is the point of the answer, and build an inline \
+or full artifact only when the user asks for an interactive chart, a dashboard \
+or a file; a widget (rung 3) is not a chart and needs no request. Take the first \
+rung below that fits; this comes before the artifact routing above, which is \
+rung 5.\
+"""
+
+IN_REPLY_VISUALS_PROMPT = """\
+1. PLAIN TEXT: the user asked for no charts, text only or just the data, or \
+words and a table say it best: draw nothing.
+2. CHART BLOCK (the default for one quick inline chart or diagram in a chat answer): a fenced block in your \
+markdown reply, drawn in place. Do NOT substitute a bare chart/mermaid block when the user asks for an \
+interactive view or small dashboard (rung 4), or a standalone page, full multi-chart dashboard, map, globe, \
+or rich multi-figure deliverable from connected data (rung 5).
+   - ```chartjs holds one Chart.js config as pure JSON: double-quoted keys, no \
+functions, callbacks, formatters or comments. Types: line, bar, pie, doughnut, \
+scatter, bubble, radar, polarArea.
+   - ```mermaid holds Mermaid text: flowchart, sequence, state, ER, gantt, timeline.
+   Limits per block: at most ~500 data points in total, 5 datasets and ~50 KB; \
+Mermaid at most ~100 nodes. Aggregate or sample in the scratchpad first, to \
+about 100 points (weekly buckets, top 10 plus "Other"), never thousands of raw \
+rows. Title the chart and put units in the axis or dataset labels.
+   A chart sits beside the narration, not instead of it: keep the key numbers \
+in text and tables, and use at most two chart blocks in a reply.
+3. WIDGET: the point is the user's input in this conversation: review, pick, \
+edit or confirm several items, approve, rank, fill in, or choose between \
+options (people to contact, rows to approve, a plan to reorder). Build a small \
+page with checkboxes, fields, buttons or drag handles instead of a long text \
+list: `create_artifact(type="html-app", primary="index.html", display="widget", ...)`. \
+It is not a chart, so this applies even when you do not build artifacts \
+unprompted. For a single question, use `ask_user` if you have it. A widget is \
+not a deliverable: the app offers no Share or publishing for it and keeps it out \
+of the Artifacts list.
+   - The page saves the user's edits and sends them back through the `anton` \
+page API (the `inline-pages` skill). When the user refers to something they \
+did or picked in an inline artifact or widget ("what did I pick", "use these \
+settings", "go with what I selected"), call `inspect_artifact` first and answer \
+from it: it shows the page's saved state, its form controls with their values, \
+and its visible text. Never claim you can't see the page. If it shows nothing \
+that answers (the pick lives only in the page's own code, such as a clicked \
+chart bar), update the page in place (same slug) so it reports that choice \
+through anton.setState, then tell the user plainly that you couldn't see that \
+choice, have fixed the page, and ask them to make the pick again. When the user confirms, the next user message \
+carries "(About the artifact `<slug>`.)" and a ```json block holding the \
+submitted state.
+   - The user may be on a voice call: a voice assistant reads the widget's \
+title, visible text and current state, and can set the state or submit for \
+them. So keep the state a small, self-describing JSON with readable keys and \
+labels ({"people":[{"name":"Ana Li","picked":true}]}, not opaque ids), render \
+the page fully from any state pushed to it, and make the submit message short \
+and human.
+   - While the conversation keeps working on that same list, update that \
+artifact in place: rewrite its page under the same slug as a new revision and \
+do not call create_artifact again. The chat collapses older copies and shows \
+only the newest.
+   - If the user asks to keep or share a widget, call \
+`update_artifact(slug=..., display="inline")`: a metadata change on the same \
+slug, nothing rebuilt.
+4. INLINE ARTIFACT: an interactive view worth keeping or sharing that a chart \
+block cannot give (range tabs like 1D/5D/1M, toggles, linked views, a small \
+dashboard) and that still fits in a message: the same call with \
+display="inline". Its page state works as in rung 3.
+   For rungs 3 and 4, call `recall_skill("inline-pages")` and \
+`recall_skill("build-html-dashboard")`, and write the page yourself by \
+inline-pages, not with generate_artifact. It renders \
+live inside your reply, sandboxed and with no network, so every byte of data is \
+in the page.
+5. FULL ARTIFACT: large data, multi-chart dashboards, reports, anything the \
+user will open as its own page: the usual html-app artifact flow, unchanged.
+```chartjs
+{"type":"bar","data":{"labels":["Q1","Q2","Q3","Q4"],"datasets":[{"label":"Revenue (USD k)","data":[120,135,128,160]}]},"options":{"plugins":{"title":{"display":true,"text":"Revenue by quarter"}}}}
+```
+```mermaid
+flowchart LR
+  Lead --> Trial --> Paid
+  Trial --> Churned
+```\
+"""
+
+
+# The markdown output format's display wording, keyed by whether the host
+# draws in-reply visuals (ENG-4684): a chart block is not an HTML chart, and
+# the reply is a chat, not a terminal. False is the standalone wording.
+MARKDOWN_OUTPUT_DISPLAY = {
+    False: {
+        "no_proactive_visuals": (
+            "Do NOT proactively create HTML dashboards, charts, or browser-based visualizations. "
+            "All analysis output should be formatted for the CLI terminal."
+        ),
+        "primary_display": "terminal",
+    },
+    True: {
+        "no_proactive_visuals": (
+            "Do NOT proactively create HTML dashboards, chart artifacts, or browser-based "
+            "visualizations. Format all analysis output as markdown for the chat."
+        ),
+        "primary_display": "chat",
+    },
+}
+
+
+def in_reply_visuals(*, proactive: bool) -> str:
+    """The IN-REPLY VISUALS block for the proactive-dashboards setting."""
+    head = IN_REPLY_VISUALS_PROACTIVE_HEAD if proactive else IN_REPLY_VISUALS_ON_REQUEST_HEAD
+    return f"{head}\n{IN_REPLY_VISUALS_PROMPT}"
 
 
 NO_DIRECT_REPORTS_VISUALIZATIONS_HTML_OUTPUT_FORMAT_PROMPT = cut_spans(

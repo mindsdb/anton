@@ -37,6 +37,7 @@ from urllib.parse import urlsplit
 
 from anton.cloud_turn.contract import TurnRequestV1, TurnSkillEntry, parse_turn_skills
 from anton.cloud_turn.host_tools import CloudHostTools, proxy_tool_defs
+from anton.cloud_turn.scheduled_connectors import blocked_connector_tool
 from anton.core.llm.tracing import HARNESS_ANTON
 from anton.core.memory.always_on_skills import AlwaysOnSkill, render_always_on_skills
 from anton.core.tools.connector_draft import ConnectorDraftBox, connector_draft_tool
@@ -95,6 +96,10 @@ CLOUD_TOOL_ALLOWLIST = frozenset(
         # images API serves it: the session exempts it from the fatal
         # unknown-name check when it withholds the tool.
         "generate_image",
+        # Read-only over one artifact folder's state.json / snapshot.json.
+        # Core registers it only where the host declared `inline_visuals`, so the
+        # session exempts it from the unknown-name check when withheld.
+        "inspect_artifact",
     }
 )
 
@@ -981,7 +986,8 @@ def build_cloud_chat_session(
 
     History is DB-authoritative (from the request). The workspace path is the
     trusted pod mount, NOT ``request.workspace_path``. *elicitor* is given only
-    for an interactive turn; it is what makes ``ask_user`` available.
+    for an interactive turn; one that lists "choice" is what makes
+    ``ask_user`` available.
     *preview_checker* (``cloud_turn/preview_check.py``) is given only when the
     request set ``preview_checks``: it checks an edited artifact in the user's
     open preview. *host_tools* (``cloud_turn/host_tools.py``) is given only
@@ -1146,15 +1152,16 @@ def build_cloud_chat_session(
                 request.started_at, request.conversation_id,
             )
 
-    # `ask_user` only with an elicitor: core registers the tool only then, and
-    # an allowlist name that matches no registered tool is fatal.
+    # `ask_user` only with an elicitor that lists "choice": core registers the
+    # tool only then, and an allowlist name that matches no registered tool is
+    # fatal.
     # `browser` only with a router to drive, for the same reason: core
     # registers the tool only when the request carried one.
     tool_allowlist = (
         CLOUD_TOOL_ALLOWLIST
         | {td.name for td in mcp_tool_defs}
         | {td.name for td in custom_mcp_tool_defs}
-        | ({"ask_user"} if elicitor is not None else set())
+        | ({"ask_user"} if elicitor is not None and "choice" in elicitor.supported_kinds else set())
         | ({"browser"} if request.browser is not None else set())
     )
     # Only when cowork-server asked for it: the template a member saves can be
@@ -1167,6 +1174,11 @@ def build_cloud_chat_session(
         draft_tool = connector_draft_tool(connector_drafts)
         extra_tools.append(draft_tool)
         tool_allowlist |= {draft_tool.name}
+    if request.scheduled_excluded_connectors and not request.interactive:
+        report_tool = blocked_connector_tool(request.scheduled_excluded_connectors)
+        if report_tool.name not in tool_allowlist:
+            extra_tools.append(report_tool)
+            tool_allowlist |= {report_tool.name}
 
     # Tools the host runs, offered only with a bridge to carry their answers.
     # A name another tool of this turn has, or one core may register, is
@@ -1238,6 +1250,9 @@ def build_cloud_chat_session(
         # Whether cowork renders a tool's message to the user (UI turns do,
         # channel turns do not); only the request can say.
         tool_messages=request.tool_messages,
+        # Whether the client draws chart blocks, inline artifacts and widgets
+        # (ENG-4684); off, none of it reaches the session.
+        inline_visuals=request.inline_visuals,
         # The user's UI language (ENG-4149); the session drops a bad value.
         ui_locale=request.ui_locale,
         cortex=cortex,                      # org memory; writes are reported, not stored

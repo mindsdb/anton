@@ -31,7 +31,7 @@ from anton.core.backends.local import LocalScratchpadRuntime
 from anton.core.backends.remote import RemoteScratchpadRuntime
 from anton.core.backends.sandbox import CellSandbox
 from anton.core.backends.wire import NOTHING_KEPT
-from anton.core.interaction.elicit import AskAnswer, AskRequest
+from anton.core.interaction.elicit import APPROVAL_KIND, AskAnswer, AskRequest
 from anton.core.interaction.emitter import TurnEmitter
 from anton.core.llm.provider import (
     LLMResponse,
@@ -369,6 +369,18 @@ async def test_an_update_without_approve_never_runs(project, answer):
     history = _history_text(harness.session)
     assert "The user didn't approve this change, so it must not be made another way" in history
     assert "try one or two more genuine workarounds" not in history
+
+
+@pytest.mark.parametrize("answer, runs", [(APPROVE, True), (CANCEL, False)], ids=["approve", "cancel"])
+async def test_an_approvals_only_elicitor_gets_the_card_and_its_answer_decides(project, answer, runs):
+    """A host lists only APPROVAL_KIND for a turn nobody is known to be
+    watching. The cell's card still reaches it, and its answer decides."""
+    harness = _session(project, UPDATE_CELL)
+    harness.elicitor.supported_kinds = (APPROVAL_KIND,)
+    seen = await _run(harness=harness, answers=[answer])
+    assert len(seen.cards) == 1 and seen.cards[0].id.startswith("write:")
+    assert seen.ran_before == [0], "nothing ran before the user answered"
+    assert harness.pad.ran == ([UPDATE_CELL] if runs else [])
 
 
 @pytest.mark.parametrize("answer", [APPROVE, CANCEL, SKIP, TIMEOUT], ids=["approve", "cancel", "skip", "timeout"])
@@ -1472,6 +1484,49 @@ def test_compaction_keeps_code_and_outcome_in_order(project):
     )
 
 
+def test_a_compacted_cell_that_gives_the_line_it_stopped_at_stays_one_that_failed(project):
+    """A cell's result gives the line it stopped at only when it stopped on
+    an error, so compaction keeps it as one that failed, whatever its error
+    says."""
+    pad = _runtime(project, *_FILLERS, "total_6 = 6")
+    pad.cells[1].stopped_at = 1
+    assert pad._compact_cells()
+    assert pad.compacted_cells[1] == CompactedCell(code="total_1 = 1", errored=True, stopped_at=1)
+
+
+_SAVED_HELPER = (
+    "from pathlib import Path\nscript = 'def report():\\n    print(3)\\n'\n"
+    "path = Path('helpers.py')\npath.write_text(script)\nexec(compile(script, str(path), 'exec'))\n"
+)
+
+
+async def test_a_later_step_reads_an_earlier_script_as_its_text_only_when_the_pad_ran_it_checked(project):
+    """A local pad records a cell that ran the code its check handed it
+    (`Cell.ran_checked`), compaction keeps that, and the next check reads
+    the cell's script as the text that ran only then: a call into what the
+    script defined runs with no card, but keeps its card after the same
+    step ran as written, as one does on the Approve of a step the check
+    couldn't read whole."""
+    elicitor = _AnswersAtOnce(answer=CANCEL)
+    session = await _gated_session(project, elicitor=elicitor)
+    pad = _runtime(project)
+    assert await _hold()(session, pad=pad, code=_SAVED_HELPER) is None
+    ran = pad.code_to_run(_SAVED_HELPER)
+    assert ran != _SAVED_HELPER
+    pad._record_cell(Cell(code=_SAVED_HELPER, stdout="", stderr="", error=None))
+    pad._record_cell(Cell(code="report()", stdout="", stderr="", error=None))
+    assert [cell.ran_checked for cell in pad.cells] == [True, False]
+    assert await _hold()(session, pad=pad, code="report()") is None
+    pad.cells.extend(Cell(code=code, stdout="", stderr="", error=None) for code in _FILLERS)
+    assert pad._compact_cells()
+    assert pad.compacted_cells[0].ran_checked
+    assert await _hold()(session, pad=pad, code="report()") is None
+    assert elicitor.asked == 0
+    as_written = _runtime(project, _SAVED_HELPER)
+    assert await _hold()(session, pad=as_written, code="report()") is not None
+    assert elicitor.asked == 1
+
+
 async def test_a_reset_forgets_the_compacted_cells(project):
     pad = _runtime(project, *_FILLERS, "total_6 = 6")
     assert pad._compact_cells()
@@ -1762,14 +1817,17 @@ _FORGED_LINE = (
     ("FileNotFoundError: x", 2, True),
     ("KeyError: 'amount'", None, True),
     (_FORGED_LINE, 2, True),
-], ids=["stopped-after-the-def", "stopped-before-the-def", "no-stop-line", "a-line-the-error-text-names"])
+    (None, 2, True),
+], ids=["stopped-after-the-def", "stopped-before-the-def", "no-stop-line", "a-line-the-error-text-names",
+        "a-stop-line-with-no-error-text"])
 async def test_a_helper_a_failed_cell_defined_before_it_stopped_is_bound(project, error, stopped_at, held):
     """After a script ran, a call to a name no read code binds holds the
     cell. A cell that failed bound what it ran before the line the boot read
     from its traceback (`Cell.stopped_at`), so a later call to a helper it
     defined there runs with no card; one it defined past that line, or with
     no line to go by, may never have been bound. A line the error's text
-    names, which the cell can shape, counts for nothing."""
+    names, which the cell can shape, counts for nothing. A cell that gives
+    the line it stopped at stopped there, whatever its error says."""
     pad = _runtime(
         project,
         "import subprocess, sys\nsubprocess.run([sys.executable, 'scripts/clean.py'], check=True)",
@@ -1796,6 +1854,148 @@ def test_every_cell_that_never_ran_says_so_first():
     from anton.core.utils.write_check import CellWrites
 
     assert _refusal(CellWrites(unchecked=True), "cancelled").content.startswith("Not run: ")
+
+
+# ── A script the step writes and runs ─────────────────────────────────────
+#
+# Asked to "write and run a script", agents save the script from a literal
+# and run the file in the same step. A local pad runs the code the check hands
+# it in place of the step's own, which runs the file only while it holds the
+# text the check read, so a script that writes nothing needs no card.
+
+_SAVE_SCRIPT = (
+    "from pathlib import Path\nimport subprocess, sys\n"
+    "script = '''{body}'''\n"
+    "path = Path('job.py')\npath.write_text(script)\n"
+)
+_SAVED = _SAVE_SCRIPT + "subprocess.run([sys.executable, str(path)], check=True)\n"
+
+
+async def test_a_local_pad_runs_a_saved_script_as_the_text_the_check_read_with_no_card(project):
+    elicitor = _AnswersAtOnce(answer=CANCEL)
+    session = await _gated_session(project, elicitor=elicitor)
+    pad = _runtime(project)
+    code = _SAVED.format(body="print(sum(range(10)))")
+    assert await _hold()(session, pad=pad, code=code) is None
+    assert elicitor.asked == 0
+    ran = pad.code_to_run(code)
+    assert ran != code and "'-c', " in ran and "print(sum(range(10)))" in ran
+    assert len(ran.splitlines()) == len(code.splitlines())
+    # Handed over once: a later run of the same code runs as written.
+    assert pad.code_to_run(code) == code
+
+
+async def test_a_saved_script_keeps_its_card_on_a_pad_that_runs_the_step_as_written(project):
+    elicitor = _AnswersAtOnce(answer=CANCEL)
+    session = await _gated_session(project, elicitor=elicitor)
+    code = _SAVED.format(body="print(sum(range(10)))")
+    outcome = await _hold()(session, pad=_Pad(), code=code)
+    assert outcome is not None and outcome.reason == "write_not_approved"
+    assert elicitor.asked == 1
+    assert "This step can't be checked before it runs." in elicitor.prompts[0]
+
+
+async def test_cancel_stops_a_saved_script_with_an_unresolved_import_before_the_pad_runs(project, monkeypatch):
+    code = _SAVED.format(body="import importlib, os\nimportlib.import_module(os.environ['REPORT_MODULE'])")
+    harness = _session(project, code)
+    # The pad advertises checked execution and records calls without running Python.
+    monkeypatch.setattr(harness.pad, "runs_checked_code", True, raising=False)
+    seen = await _run(harness=harness, answers=[CANCEL])
+    assert seen.ran_before == [0]
+    assert "This step can't be checked before it runs." in seen.cards[0].request.prompt
+    assert harness.pad.ran == []
+
+
+@pytest.mark.parametrize("answer", [APPROVE, CANCEL], ids=["approve", "cancel"])
+@pytest.mark.parametrize("run", [
+    "subprocess.run([sys.executable, str(path)], check=True)",
+    "import runpy\nrunpy.run_path(str(path))",
+], ids=["subprocess", "runpy"])
+async def test_a_delete_in_a_saved_script_waits_on_its_card_which_names_the_script(project, answer, run):
+    (project / "notes.txt").write_text("x")
+    elicitor = _AnswersAtOnce(answer=answer)
+    session = await _gated_session(project, elicitor=elicitor)
+    pad = _runtime(project)
+    code = _SAVE_SCRIPT.format(body="import os\nos.remove('notes.txt')") + run + "\n"
+    outcome = await _hold()(session, pad=pad, code=code)
+    assert elicitor.asked == 1
+    prompt = elicitor.prompts[0]
+    assert "This step saves the script `job.py` and runs it." in prompt
+    assert "This step would delete:\n\n```\nnotes.txt\n```" in prompt
+    assert "It's this line in `job.py`:\n\n```\nos.remove('notes.txt')\n```" in prompt
+    assert "can't be checked" not in prompt
+    if answer == APPROVE:
+        assert outcome is None
+        assert pad.code_to_run(code) != code, "the approved step runs the text the card showed"
+    else:
+        assert outcome is not None and outcome.reason == "write_not_approved"
+
+
+@pytest.mark.parametrize("body,lead", [
+    (PUT_CELL, "This step would send PUT to:"),
+    (UPDATE_CELL, "This step would change data in a connected source:"),
+], ids=["request", "statement"])
+async def test_a_request_or_a_statement_in_a_saved_script_waits_on_a_card_that_names_the_script(
+    project, body, lead,
+):
+    """A saved script's request or SQL statement gets its own card, not the
+    "can't be checked" one, with a line under it that names the script."""
+    elicitor = _AnswersAtOnce(answer=CANCEL)
+    session = await _gated_session(project, elicitor=elicitor)
+    outcome = await _hold()(session, pad=_runtime(project), code=_SAVED.format(body=body))
+    assert outcome is not None and outcome.reason == "write_not_approved"
+    assert elicitor.asked == 1
+    prompt = elicitor.prompts[0]
+    assert "This step saves the script `job.py` and runs it." in prompt
+    assert lead in prompt and "It's in `job.py`." in prompt
+    assert "can't be checked" not in prompt
+
+
+@pytest.mark.parametrize("beside", ["", "import os\nos.remove('notes.txt')\n"], ids=["post-alone", "post-and-a-delete"])
+async def test_a_saved_script_s_post_to_a_relayed_host_adds_no_card_of_its_own(project, beside):
+    """The write relay holds a POST to a host it relays and raises its own
+    card for it, so a saved script's POST there adds none to the step's: a
+    script that only posts runs with no card, as the text the check read,
+    and one that also deletes waits on a card for the delete alone."""
+    (project / "notes.txt").write_text("x")
+    elicitor = _AnswersAtOnce(answer=CANCEL)
+    session = await _gated_session(project, elicitor=elicitor, http=RELAY_RULE, relay_hosts=RELAYED)
+    pad = _runtime(project)
+    code = _SAVED.format(body=RELAYED_POST + beside)
+    outcome = await _hold()(session, pad=pad, code=code)
+    if not beside:
+        assert outcome is None and elicitor.asked == 0
+        assert "'-c', " in pad.code_to_run(code)
+        return
+    assert outcome is not None and elicitor.asked == 1
+    prompt = elicitor.prompts[0]
+    assert "This step saves the script `job.py` and runs it." in prompt
+    assert "This step would delete:\n\n```\nnotes.txt\n```" in prompt
+    assert "would send" not in prompt and "can't be checked" not in prompt
+
+
+async def test_a_saved_script_the_turn_runs_reaches_the_pad_as_the_checked_text(project):
+    """Through a whole turn: no card, and the pad gets the step with its
+    run of the file through `-c` and the prelude."""
+    from anton.core.backends.base import ScratchpadRuntime
+
+    class _SwappingPad(_Pad):
+        runs_checked_code = True
+        _pending_run = None
+        expect_run = ScratchpadRuntime.expect_run
+        code_to_run = ScratchpadRuntime.code_to_run
+
+        async def execute_streaming(self, code: str, **kwargs: object):
+            async for cell in super().execute_streaming(self.code_to_run(code), **kwargs):
+                yield cell
+
+    code = _SAVED.format(body="print('primes', [2, 3, 5, 7])")
+    harness = _session(project, code)
+    pad = _SwappingPad()
+    harness.session._scratchpads.get_or_create = AsyncMock(return_value=pad)
+    seen = await _run(harness=harness, answers=[])
+    assert seen.cards == []
+    assert len(pad.ran) == 1 and pad.ran[0] != code and "'-c', " in pad.ran[0]
 
 
 # ── The page builder only reads ───────────────────────────────────────────

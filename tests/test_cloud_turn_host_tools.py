@@ -329,6 +329,23 @@ def test_without_a_bridge_no_proxy_is_registered(tmp_path, monkeypatch):
     assert cfg.tool_allowlist == CLOUD_TOOL_ALLOWLIST
 
 
+@pytest.mark.asyncio
+async def test_scheduled_connector_reporting_needs_no_bridge_and_checks_the_saved_exclusion(tmp_path, monkeypatch):
+    excluded = [{"engine": "gmail", "name": "Work mail"}, {"engine": "other"}, None]
+    cfg = _config(tmp_path, monkeypatch, bridge=None, scheduled_excluded_connectors=excluded)
+    (tool,) = cfg.tools
+    assert tool.name == "report_blocked_connector"
+    assert cfg.tool_allowlist == CLOUD_TOOL_ALLOWLIST | {tool.name}
+    assert "Work mail" in tool.prompt
+    accepted = await tool.handler(None, excluded[0])
+    assert json.loads(accepted) == {"blocked_connector": "Work mail (gmail)"}
+    assert await tool.handler(None, {"engine": "gmail", "name": "Personal mail"}) == (
+        "Choose a connector that this task excludes."
+    )
+    interactive = _config(tmp_path, monkeypatch, bridge=None, interactive=True, scheduled_excluded_connectors=excluded)
+    assert not interactive.tools
+
+
 def test_a_request_without_host_tools_builds_as_before(tmp_path, monkeypatch):
     cfg = _config(tmp_path, monkeypatch, bridge=CloudHostTools(lambda e: None))
     assert cfg.tools == []
@@ -360,7 +377,10 @@ def test_a_host_tool_named_like_any_tool_of_the_turn_is_skipped(clash, extra, tm
     over: dict = {}
     elicitor = None
     if extra == "elicitor":
-        elicitor = object()
+        from anton.cloud_turn.elicitor import CloudElicitor
+
+        # `ask_user` is offered only to an elicitor that lists "choice".
+        elicitor = CloudElicitor(lambda e: None)
     elif extra == "browser":
         over["browser"] = ROUTER
     elif extra == "drafts":
@@ -383,8 +403,9 @@ async def test_a_real_session_offers_the_proxy_and_puts_its_prompt_in_the_system
     session = _real_session(tmp_path, monkeypatch, bridge=CloudHostTools(lambda e: None), host_tools=[NOTE_TOOL])
     prompt = await session._build_system_prompt()
     names = {t.name for t in session.tool_registry.get_tool_defs()}
-    # `generate_image` is withheld where no images API serves it, as with this mock client.
-    assert names == (set(CLOUD_TOOL_ALLOWLIST) - {"generate_image"}) | {"read_note"}
+    # `generate_image` is withheld where no images API serves it, as with this mock client,
+    # and `inspect_artifact` outside a Cowork surface (ENG-4684); this session reports none.
+    assert names == (set(CLOUD_TOOL_ALLOWLIST) - {"generate_image", "inspect_artifact"}) | {"read_note"}
     assert NOTE_TOOL["prompt"] in prompt
 
 

@@ -36,6 +36,13 @@ from anton.core.idle_scratchpad import (
     round_is_idle,
     without_scratchpad,
 )
+from anton.core.repeated_calls import (
+    REPEATS_BEFORE_NOTICE,
+    REPEATS_BEFORE_WITHHOLD,
+    RepeatedCalls,
+    repeat_notice,
+    without_tools,
+)
 from anton.core.llm import jev as _jev
 from anton.core.llm.effort import (
     TRUNCATION_RETRY_NOTE,
@@ -57,7 +64,7 @@ from anton.core.llm.liveness import (
     arm_turn_tracker,
     disarm_turn_tracker,
 )
-from anton.core.llm.prompt_builder import ChatSystemPromptBuilder, SystemPromptContext
+from anton.core.llm.prompt_builder import ChatSystemPromptBuilder, SystemPromptContext, renders_chart_blocks
 from anton.core.memory.acc import AnteriorCingulate
 from anton.core.root_cause import RootCauseLedger
 from anton.core.root_cause import classify as classify_root_cause
@@ -133,6 +140,7 @@ from anton.core.tools.tool_defs import (
     GENERATE_ARTIFACT_TOOL_NO_DIRECT_REPORTS,
     GENERATE_IMAGE_TOOL,
     GENERATE_IMAGE_TOOL_NO_PAD_HELPER,
+    INSPECT_ARTIFACT_TOOL,
     LAUNCH_BACKEND_TOOL,
     LIST_ARTIFACTS_TOOL,
     MEMORIZE_TOOL,
@@ -148,10 +156,13 @@ from anton.core.tools.tool_defs import (
     STATIC_GENERATE_ARTIFACT_TOOL_NO_DIRECT_REPORTS,
     STATIC_UPDATE_ARTIFACT_METADATA_TOOL,
     UPDATE_ARTIFACT_METADATA_TOOL,
+    lean_scratchpad_description,
+    lean_tool_description,
     scratchpad_tool as _scratchpad_tool_def,
     ToolDef,
+    without_display,
 )
-from anton.core.interaction.elicit import Elicitor
+from anton.core.interaction.elicit import Elicitor, asks_approvals
 from anton.core.interaction.emitter import TurnEmitter
 from anton.core.utils.scratchpad import (
     CELL_NOT_RUN_REASONS,
@@ -1108,27 +1119,34 @@ _VERIFIER_NO_PREAMBLE = (
 # into a redundant continuation that re-streamed the whole answer (ENG-1134).
 # The hallucinated-success safeguard is preserved: implying success while the
 # data the answer relies on errored/came back empty is still INCOMPLETE.
+# "Failed" is defined before the STUCK sentence: read after it, correct "not in
+# the data" answers matched STUCK by their number of searches.
 _VERIFIER_JUDGMENT_RUBRIC = (
     "Which status applies? Judge the FINAL outcome, not every intermediate step. "
+    "First decide which attempts FAILED. An attempt failed only when its source "
+    "refused, errored, timed out, or denied access, or the tool it needed is "
+    "absent. A source that answered (document text, rows, a list of tables or "
+    "fields) but does not hold the value has not failed, and neither has a "
+    "guessed table, field, or endpoint name rejected as unknown or not found "
+    "(including a 400 or 404 saying it does not exist): that is a search that "
+    "found nothing, however many places were searched. A reply that says the "
+    "value is not recorded, without substituting a related figure, is COMPLETE, "
+    "or WAITING if it asks the user for a source that might hold it. "
     "An errored or empty tool result only makes the task INCOMPLETE or STUCK when "
     "the assistant's final answer depends on data that never arrived and was not "
     "recovered another way. A tool that failed but the assistant worked around — "
     "getting what it needed elsewhere, or the failed step being inessential — and "
     "then answered from is COMPLETE. An assistant whose two or more distinct "
-    "approaches all failed, or that found the needed tool absent, and said plainly "
-    "what it could not obtain — leaving those values marked unavailable rather "
-    "than guessing — is STUCK, not INCOMPLETE, even if the rest was delivered and "
-    "whatever it says it will try next; one failed attempt with an obvious "
-    "alternative untried is INCOMPLETE — unless the assistant asked the user for "
-    "the file, link, access, or decision it needs, which is WAITING even after one "
-    "attempt. Conversely, an assistant that implied success "
+    "attempts all failed in the sense above, or that found the needed tool absent, "
+    "and said plainly what it could not obtain — leaving those values marked "
+    "unavailable rather than guessing — is STUCK, not INCOMPLETE, even if the rest "
+    "was delivered and whatever it says it will try next; one failed attempt with "
+    "an obvious alternative untried is INCOMPLETE — unless the assistant asked the "
+    "user for the file, link, access, or decision it needs, which is WAITING even "
+    "after one attempt. Conversely, an assistant that implied success "
     "while the data its answer relies on errored or came back empty is INCOMPLETE, "
     "not COMPLETE — and supplying such values with a disclaimer that they are "
-    "indicative or unverified is still implying success, not honesty. A source "
-    "that returned its contents but does not record what was asked has not "
-    "failed, and neither has a guessed table or field name rejected as unknown: "
-    "a reply that says the value is not recorded, without substituting a "
-    "related figure, is COMPLETE, not STUCK."
+    "indicative or unverified is still implying success, not honesty."
 )
 
 # Opens the block that shows the model text the user added mid-turn (ENG-4194).
@@ -1432,7 +1450,7 @@ _SUMMARY_OUTPUT_BUDGET = 8192
 
 # A reply with none of these headings is not a record: a model can answer as
 # the agent ("Let me re-read the files") instead, and keeping that loses the task.
-_SUMMARY_HEADINGS = r"(?:Goal|Constraints|Completed|Active state|Blocked|Decisions|Remaining)"
+_SUMMARY_HEADINGS = r"(?:Goal|Constraints|Completed|Active state|Blocked|Failed\s*/\s*Ruled Out|Decisions|Remaining)"
 _SUMMARY_SECTION = re.compile(
     rf"^\s*(?:(?:#{{1,6}}|\*\*)\s*(?:\d+[.)]\s*)?{_SUMMARY_HEADINGS}\b|(?:\d+[.)]\s*)?{_SUMMARY_HEADINGS}\s*:)",
     re.M | re.I,
@@ -1450,6 +1468,7 @@ _SUMMARY_SYSTEM_PROMPT = (
     "## Active state — variables, data, files/artifacts in play and their "
     "current values or paths\n"
     "## Blocked — anything stuck and why\n"
+    "## Failed / Ruled Out — approaches tried and ruled out with exact cause, so they are not repeated\n"
     "## Decisions — choices made and the reason\n"
     "## Remaining — what is still left to do\n\n"
     "Preserve the date/time of key events when it matters (e.g. "
@@ -1458,7 +1477,8 @@ _SUMMARY_SYSTEM_PROMPT = (
     "If a PREVIOUS SUMMARY is provided, update it with the new turns "
     "instead of starting over. If the user changed direction, narrowed "
     "scope, or cancelled something, reflect that — drop superseded items "
-    "from Remaining, don't keep them. Keep it under ~1500 words."
+    "from Remaining, don't keep them. Keep it under ~1500 words. "
+    "Output the markdown state record directly with no preamble."
 )
 
 
@@ -1981,6 +2001,14 @@ class ChatSessionConfig:
     # `live_tool_peek`; without it the relay drops the message and the tool
     # hands the content to the agent instead.
     tool_messages: bool = False
+    # Whether this host's chat draws in-reply visuals (ENG-4684): ```chartjs /
+    # ```mermaid blocks, inline artifacts and widgets, with their page state.
+    # Declared by the host like `tool_messages`, never inferred from `surface`:
+    # cowork-server sets it for the Cowork app. Off, none of it is in the loop
+    # (no IN-REPLY VISUALS prompt, no `display` on the artifact tools, no
+    # inspect_artifact, no inline section in the dashboard skill), so
+    # standalone anton and benchmark runs see the agent as it was before.
+    inline_visuals: bool = False
     # WHO the user is, for analytics attribution only (ENG-2121): the Keycloak
     # ``sub`` and the active organisation id, both UUIDs. ``turn_completed``
     # is keyed on ``user_id`` when it is set, which is the same distinct_id the
@@ -2123,6 +2151,7 @@ class ChatSession:
         # count spans verifier continuations and provider-error retries alike.
         # Reset per turn in turn_stream.
         self._turn_tool_rounds = 0
+        self._repeated_calls = RepeatedCalls()
         # Verifier-forced continuations this turn has run, against
         # `max_continuations`. Per turn for the same reason: a retry must
         # not hand out a fresh set. Reset per turn in turn_stream.
@@ -2311,6 +2340,7 @@ class ChatSession:
         )
         self.live_tool_peek = config.live_tool_peek
         self.tool_messages = config.tool_messages
+        self.inline_visuals = config.inline_visuals is True
         self._user_id = _validated_account_id(config.user_id)
         self._organization_id = _validated_account_id(config.organization_id)
         # Per-turn token cost books (ENG-1288). Created and armed at each
@@ -2372,7 +2402,8 @@ class ChatSession:
         # subtracted from the tool's reported elapsed time.
         self.answer_wait_s = 0.0
         # The write relay's control address (`write_relay_url`). With it, and
-        # an elicitor that can ask, the session offers `approve_held_write`.
+        # an elicitor that takes approval cards (`asks_approvals`), the
+        # session offers `approve_held_write`.
         # `isinstance` so a MagicMock settings object reads unset.
         relay_url = getattr(s, "write_relay_url", None)
         self._write_relay_url: str | None = (relay_url.strip() or None) if isinstance(relay_url, str) else None
@@ -3307,6 +3338,11 @@ class ChatSession:
             getattr(cell, "code", "")
         )
 
+    def _lean_prompt_enabled(self) -> bool:
+        """`lean_prompt` from the settings the host passed; False without them, so a
+        session built without settings (the connector probe) keeps the full prompt."""
+        return bool(getattr(getattr(self, "_settings", None), "lean_prompt", False))
+
     def _direct_reports_enabled(self) -> bool:
         """`direct_reports` from the settings the host passed; True without
         them. Read from the settings object, not a config field: a host that
@@ -3324,8 +3360,16 @@ class ChatSession:
         # it never busts the prefix cache. The live "now" is NOT in the system
         # prompt: it rides on each user message's bracketed timestamp (see
         # turn_stream), keeping the whole prefix cacheable across turns.
-        _started = self._started_at or _dt.datetime.now()
-        _conversation_started = _started.strftime("%A, %B %d, %Y")
+        # Rendered in UTC and labelled, like the message stamps: a bare date
+        # reads as the user's own, and in the evening in the Americas the UTC
+        # date is already tomorrow. A naive value is UTC (SQLite's
+        # CURRENT_TIMESTAMP on desktop).
+        _started = self._started_at or _dt.datetime.now(_dt.timezone.utc)
+        if _started.tzinfo is None:
+            _started = _started.replace(tzinfo=_dt.timezone.utc)
+        _conversation_started = (
+            _started.astimezone(_dt.timezone.utc).strftime("%A, %B %d, %Y") + " (UTC)"
+        )
 
         # Inject memory context (replaces old self_awareness). Pinned for the
         # conversation, which also keeps a retry from repeating the rule filter calls.
@@ -3414,6 +3458,7 @@ class ChatSession:
             web_search=getattr(self, "_scratchpad_web_search_enabled", True),
             reading_files_offered=self._reading_files_offered(),
             direct_reports=self._direct_reports_enabled(),
+            lean=self._lean_prompt_enabled(),
             proactive_dashboards=self._proactive_dashboards,
             act_first=self._act_first,
             output_dir=self._output_dir,
@@ -3426,6 +3471,8 @@ class ChatSession:
             workspace_context=workspace_ctx,
             # ENG-4149. Fixed for the session, so it sits with the stable lines.
             ui_locale_context=ui_locale_line(getattr(self, "_ui_locale", None)),
+            # ENG-4684. Declared by the host and fixed for the session.
+            chart_blocks=renders_chart_blocks(self),
         )
 
         return prompt
@@ -3529,6 +3576,8 @@ class ChatSession:
             # `generate_image` is offered only where an images API serves it
             # (`_settle_image_offer`), so a host may allow it unconditionally.
             withheld = set() if getattr(self, "_image_offer", None) else {GENERATE_IMAGE_TOOL.name}
+            # `inspect_artifact` is offered only where the chat shows inline pages.
+            withheld.add(INSPECT_ARTIFACT_TOOL.name)
             unknown = set(self._tool_allowlist) - built - deferred - withheld
             if unknown:
                 raise ValueError(
@@ -3538,7 +3587,11 @@ class ChatSession:
                 )
             for name in built - set(self._tool_allowlist):
                 self.tool_registry.unregister_tool(name)
-        return self.tool_registry.dump()
+        tools = self.tool_registry.dump()
+        if self._lean_prompt_enabled():
+            by_name = {t["name"]: t for t in tools}
+            return [dict(t, description=lean_tool_description(t, by_name) or t["description"]) for t in tools]
+        return tools
 
     def _register_tool_bundle(self, label: str) -> None:
         """Register the deferred tools a recalled skill unlocks.
@@ -3588,6 +3641,11 @@ class ChatSession:
             classify=getattr(self, "_classify_enabled", True),
             web_search=getattr(self, "_scratchpad_web_search_enabled", True),
         ))
+        if self._lean_prompt_enabled():
+            scratchpad_tool.description = lean_scratchpad_description(
+                internet_research=getattr(self, "_internet_research_enabled", True),
+                classify=getattr(self, "_classify_enabled", True),
+            )
         pkg_list = self._scratchpads.available_packages
         if pkg_list:
             notable = sorted(p for p in pkg_list if p.lower() in self._NOTABLE_PACKAGES)
@@ -3658,13 +3716,11 @@ class ChatSession:
             )
 
         # A request the write relay held: the tool reads it from the relay and
-        # asks the user on a card. Only with a relay to read and a way to ask,
-        # since without the card the tool could only refuse.
-        if (
-            self._write_relay_url is not None
-            and self.elicitor is not None
-            and "choice" in self.elicitor.supported_kinds
-        ):
+        # asks the user on an approval card. Only with a relay to read and an
+        # elicitor that takes approval cards, since without the card the tool
+        # could only refuse. An approvals-only elicitor (APPROVAL_KIND) gets
+        # this tool and none of the questions above.
+        if self._write_relay_url is not None and asks_approvals(elicitor=self.elicitor):
             self.tool_registry.register_tool(APPROVE_HELD_WRITE_TOOL)
 
         if self._cortex is not None or self._self_awareness is not None:
@@ -3719,11 +3775,19 @@ class ChatSession:
                 create = STATIC_CREATE_ARTIFACT_TOOL if direct else STATIC_CREATE_ARTIFACT_TOOL_NO_DIRECT_REPORTS
                 generate = (STATIC_GENERATE_ARTIFACT_TOOL if direct
                             else STATIC_GENERATE_ARTIFACT_TOOL_NO_DIRECT_REPORTS)
+            update = UPDATE_ARTIFACT_METADATA_TOOL if fullstack else STATIC_UPDATE_ARTIFACT_METADATA_TOOL
+            listing = LIST_ARTIFACTS_TOOL
+            # Inline pages and widgets exist only where the chat renders them
+            # (the host declared `inline_visuals`); elsewhere no tool offers
+            # `display` (ENG-4684).
+            inline_pages = renders_chart_blocks(self)
+            if not inline_pages:
+                create, update, listing = (without_display(t) for t in (create, update, listing))
             self.tool_registry.register_tool(create)
-            self.tool_registry.register_tool(LIST_ARTIFACTS_TOOL)
-            self.tool_registry.register_tool(
-                UPDATE_ARTIFACT_METADATA_TOOL if fullstack else STATIC_UPDATE_ARTIFACT_METADATA_TOOL
-            )
+            self.tool_registry.register_tool(listing)
+            if inline_pages:
+                self.tool_registry.register_tool(INSPECT_ARTIFACT_TOOL)
+            self.tool_registry.register_tool(update)
             if fullstack:
                 self.tool_registry.register_tool(LAUNCH_BACKEND_TOOL)
             # The artifact editor (ENG-4207): changes to an existing artifact go
@@ -4100,6 +4164,47 @@ class ChatSession:
                 messages=[{"role": "user", "content": user_content}],
                 max_tokens=output_budget_tokens,
             )
+            # Reasoning models occasionally emit an empty visible message on the
+            # first compaction attempt (e.g., hidden thinking consuming tokens or
+            # a short empty stop). Retry once with an explicit direct-output cue
+            # (skipping provider safety refusals, and doubling budget capped by
+            # client ceiling if truncated) before giving up on compaction.
+            if (
+                not _SUMMARY_SECTION.search(summary_response.content or "")
+                and summary_response.stop_reason not in ("content_filter", "refusal")
+            ):
+                retry_budget = (
+                    min(_SUMMARY_OUTPUT_BUDGET * 2, self._client_max_tokens())
+                    if looks_truncated(summary_response, output_budget_tokens)
+                    else output_budget_tokens
+                )
+                logger.info(
+                    "history summarization: missing state record on first attempt "
+                    "(stop_reason=%s) — retrying once (budget=%d)",
+                    summary_response.stop_reason,
+                    retry_budget,
+                )
+                try:
+                    retry_response = await self._llm.summarize(
+                        system=_SUMMARY_SYSTEM_PROMPT,
+                        messages=[{
+                            "role": "user",
+                            "content": (
+                                f"{user_content}\n\n"
+                                "Output the concise markdown state record directly starting with "
+                                "`## Goal` (no preamble or empty reply)."
+                            ),
+                        }],
+                        max_tokens=retry_budget,
+                    )
+                except Exception as retry_exc:
+                    logger.warning(
+                        "history summarization: retry failed (%s) — keeping first outcome",
+                        type(retry_exc).__name__,
+                    )
+                else:
+                    summary_response = retry_response
+                    output_budget_tokens = retry_budget
             # A truncated record is kept, not retried:
             # - hitting a cap 4x the requested length means the model ignored the
             #   length instruction, and more room only buys more of the same
@@ -4179,7 +4284,7 @@ class ChatSession:
             "request. The most recent user message takes priority; if the user changed "
             "direction, narrowed scope, or cancelled something, follow that and do NOT "
             "resume superseded work described below. Do not repeat approaches already "
-            "recorded under Completed or Blocked; work on what is under Remaining.\n\n"
+            "recorded under Completed, Blocked, or Failed / Ruled Out; work on what is under Remaining.\n\n"
             f"{summary}"
         )
         summary_msg = {"role": "user", "content": summary_body}
@@ -5432,7 +5537,8 @@ class ChatSession:
         """Whether a "choice" question can reach a person this turn: the same
         test `elicit` applies before publishing one. Inferred from what the
         host injects, so a host whose turn has no one to answer must not
-        inject an elicitor."""
+        inject an elicitor that lists "choice". An approvals-only elicitor
+        (APPROVAL_KIND) reads False here."""
         return (
             self.emitter is not None
             and self.elicitor is not None
@@ -6538,6 +6644,7 @@ class ChatSession:
         self._spend_ceiling_continued_tokens = 0
         self._round_cap_continued_rounds = 0
         self._turn_tool_rounds = 0
+        self._repeated_calls = RepeatedCalls()
         self._compacted_this_turn = False
         self._compaction_failures_this_turn = 0
         self._last_compaction_round = None
@@ -6551,11 +6658,16 @@ class ChatSession:
         # ENG-673: a mid-stream provider failure that had NO prior retry (an
         # overload smuggled into an HTTP-200 stream) gets budget-bounded
         # backoff-and-retry — separate from the instant, count-bounded recovery
-        # used for genuine errors. The clock starts on the first such error and
-        # is measured across the turn. Request-time transients (real 5xx/429,
-        # connection errors) carry session_backoff=False and skip this path.
-        _transient_deadline: float | None = None
+        # used for genuine errors. Accounted as TIME SLEPT (mirroring
+        # `_rate_limit_slept`) rather than a wall-clock deadline so long tool
+        # rounds or slow reasoning streams do not eat the retry budget, and
+        # reset on forward progress (`StreamComplete`) under a turn-wide cap.
+        # Request-time transients (real 5xx/429, connection errors) carry
+        # session_backoff=False and skip this path.
+        _transient_slept = 0.0
+        _transient_total_slept = 0.0
         _transient_attempt = 0
+        _max_turn_transient_slept = max(180.0, self._transient_budget_s)
         # ENG-1537: velocity rate-limits are budgeted separately from incidents
         # (see _rate_limit_budget_s) so neither starves the other in one turn.
         # Accounted as TIME SLEPT, not a wall-clock deadline: the cohort this
@@ -6634,6 +6746,8 @@ class ChatSession:
                     async for event in self._stream_and_handle_tools(user_msg_str):
                         if isinstance(event, StreamComplete):
                             _drop_retries = 0
+                            _transient_slept = 0.0
+                            _transient_attempt = 0
                         # The first model call after the drop sends the
                         # history without the dropped images; its completion
                         # shows they caused the refusal. Before the generator
@@ -6720,18 +6834,20 @@ class ChatSession:
                     # already retried them, so they fall through to the fast
                     # count-based path below with their honest typed message.
                     if isinstance(_agent_exc, TransientProviderError) and _agent_exc.session_backoff:
-                        now = asyncio.get_running_loop().time()
                         # ENG-1537: a velocity rate-limit runs on its own budget
-                        # and its own longer Retry-After cap. Everything else
-                        # keeps the ENG-673 incident budget unchanged.
+                        # and its own longer Retry-After cap. Incident retries
+                        # keep the 30s per-incident budget and 30s clamp, but
+                        # account time slept (like rate-limits) under a 180s
+                        # turn-wide cap so healthy tool rounds do not burn it.
                         _rate_limited = _agent_exc.code == "rate_limited"
                         if _rate_limited:
                             remaining_budget = self._rate_limit_budget_s - _rate_limit_slept
                             max_delay = self._rate_limit_max_delay_s
                         else:
-                            if _transient_deadline is None:
-                                _transient_deadline = now + self._transient_budget_s
-                            remaining_budget = _transient_deadline - now
+                            remaining_budget = min(
+                                self._transient_budget_s - _transient_slept,
+                                _max_turn_transient_slept - _transient_total_slept,
+                            )
                             max_delay = 30.0
                         self._seal_dangling_tool_uses("interrupted by a transient provider error")
                         # A hint longer than we are willing to sleep: card NOW
@@ -6766,10 +6882,11 @@ class ChatSession:
                             )
                             if _rate_limited:
                                 _rate_limit_attempt += 1
+                                _rate_limit_slept += delay
                             else:
                                 _transient_attempt += 1
-                            if _rate_limited:
-                                _rate_limit_slept += delay
+                                _transient_slept += delay
+                                _transient_total_slept += delay
                             # Tell the user WHY the turn is quiet. A silent
                             # 90s pause is indistinguishable from a hang, and
                             # that is how a correct wait gets reported as a
@@ -7714,6 +7831,7 @@ class ChatSession:
                 import time as _time
 
                 tool_results: list[dict] = []
+                repeated_tools: set[str] = set()
                 for tc in llm_response.tool_calls:
                     # Nothing runs after a question nobody answered, whatever the
                     # model sent with it. Refuse before inspecting its arguments.
@@ -8256,10 +8374,24 @@ class ChatSession:
                             tool=tc.name,
                         )
                     self._record_root_cause(tool_ok, tool_reason, result_text)
+                    # A cell the user declined never ran, so asking again is not a loop.
+                    repeats = (
+                        0 if tool_reason in CELL_NOT_RUN_REASONS
+                        else self._repeated_calls.record(tc.name, tc.input, result_text)
+                    )
                     result_text = self._apply_error_tracking(
                         result_text, tc.name, error_streak, resilience_nudged,
                         ok=tool_ok,
                     )
+                    if repeats >= REPEATS_BEFORE_NOTICE:
+                        withhold = repeats >= REPEATS_BEFORE_WITHHOLD
+                        result_text += repeat_notice(tc.name, repeats, withhold)
+                        if withhold:
+                            repeated_tools.add(tc.name)
+                            logger.info(
+                                "identical-call loop: '%s' %d times, withholding it for the next round",
+                                tc.name, repeats,
+                            )
                     # ACC: tool_result emit. Prefer the handler's own verdict
                     # (ENG-1276); heuristic text-detection only for handlers
                     # that haven't declared one — the conventional
@@ -8343,6 +8475,8 @@ class ChatSession:
                 tools = self._build_tools()
                 if withhold_scratchpad:
                     tools = without_scratchpad(tools)
+                if repeated_tools:
+                    tools = without_tools(tools, repeated_tools)
 
                 # Signal that tools are done and LLM is now reasoning
                 _reasoning_t0 = _time.monotonic()
@@ -8448,6 +8582,8 @@ class ChatSession:
                     message="Continuing past the time limit...",
                 )
                 response = None
+                # Rebuilt so a tool withheld for the last round is back.
+                tools = self._build_tools()
                 async for event in self.plan_stream_with_recovery(
                     system=system, tools=tools
                 ):
@@ -8499,6 +8635,8 @@ class ChatSession:
                         message="Taking your added message into account...",
                     )
                     response = None
+                    # Rebuilt so a tool withheld for the last round is back.
+                    tools = self._build_tools()
                     async for event in self.plan_stream_with_recovery(
                         system=system, tools=tools
                     ):

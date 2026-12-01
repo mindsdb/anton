@@ -4,6 +4,7 @@ from anton.core.tools.tool_handlers import (
     handle_create_artifact,
     handle_generate_artifact,
     handle_generate_image,
+    handle_inspect_artifact,
     handle_launch_backend,
     handle_list_artifacts,
     handle_memorize,
@@ -67,6 +68,12 @@ SCRATCHPAD_TOOL = ToolDef(
         "and restores everything else automatically on your next call — you do not "
         "need to reset for that; reset is only for when you want to deliberately "
         "clear all state yourself. "
+        "Processes a cell starts, including with `&` or nohup, are stopped when the "
+        "scratchpad stops: on reset, when a cell times out or is cancelled, and, "
+        "depending on the host, at the end of your turn. "
+        "Packages installed here go into the scratchpad's own environment, so programs "
+        "run outside the scratchpad do not see them; install what those need into that "
+        "program's own virtual environment (`<its python> -m pip install ...`). "
         "You MUST provide estimated_execution_time_seconds for every exec call — it "
         "sizes the total budget (roughly 2x the estimate; without one the default "
         "budget is small). Call progress(message) to narrate long phases — it is "
@@ -182,6 +189,123 @@ def scratchpad_tool(
         return SCRATCHPAD_TOOL if classify else NO_CLASSIFY_SCRATCHPAD_TOOL
     return NO_INTERNET_SCRATCHPAD_TOOL if classify else NO_INTERNET_NO_CLASSIFY_SCRATCHPAD_TOOL
 
+
+# The lean prompt (`lean_prompt` setting): every tool and schema stays, with these
+# top-level descriptions in place of the long ones.
+LEAN_TOOL_DESCRIPTIONS = {
+    "recall_skill": "Load the full text of a skill listed under Procedural memory, and follow it.",
+    "read_image": "Look at an image file (PNG, JPG, GIF, WEBP, BMP) by path; it appears in your next turn.",
+    "read_text_file": (
+        "Read a text file: an artifact's source, a project file or an attachment. Returns the first "
+        "1000 lines unless you pass a range; end_line=-1 reads to the end. One call per file."
+    ),
+    # select_path has two registered variants (see `lean_tool_description`); this is the pick-only one.
+    "select_path": (
+        "Resolve a file or folder already inside the project from candidates or a glob pattern. One "
+        "match returns it; several matches, or a single guess, need the user's confirmation. Files "
+        "outside the project cannot be reached: ask the user to attach them."
+    ),
+    "memorize": (
+        "Save a rule (always, never, when), a lesson (a fact) or a profile fact (who the user is) to "
+        "long-term memory. Scope is 'project' unless the user says it applies to all their projects."
+    ),
+    "list_artifacts": "List this workspace's artifacts, newest first; pass match for one artifact's full record and files.",
+    "launch_backend": (
+        "Start or restart a hand-built artifact backend; it must follow the build-fullstack-backend "
+        "skill. Not needed after generate_artifact, which launches the backend itself."
+    ),
+    "edit_artifact": (
+        "Change an existing artifact: restyle, relabel, add or change a filter, sort, column or chart, "
+        "or fix a reported bug or a failed browser check. Pass its slug (or exact name) and a task with "
+        "every concrete requirement. Use it instead of patching files in the scratchpad, and instead of "
+        "generate_artifact for any change short of a rebuild."
+    ),
+    "connect_new_datasource": (
+        "Save credentials the user pasted in chat to the vault, passing every value as known_variables. "
+        "Do not call it without real values. Use the saved connection through its "
+        "DS_<ENGINE>_<NAME>__<FIELD> variables."
+    ),
+    "publish_or_preview": (
+        "Check or publish an HTML artifact: 'ask' or 'preview' return the public URL if it is already "
+        "published; 'publish' publishes it and returns the URL. Publish directly when the user asks to "
+        "share or publish."
+    ),
+    "create_skill_draft": (
+        "Claim a staging folder for a skill you are writing for the user, then write SKILL.md to the "
+        "returned skill_file. The user saves it from a card; never write skills into the project "
+        "skills/ folder."
+    ),
+}
+
+
+def lean_tool_description(tool: dict, tools: dict[str, dict]) -> str | None:
+    """The lean description for `tool`, a dumped tool among the session's `tools` by name; None keeps
+    its full text. The artifact tools' texts follow the variant registered, as their full texts do."""
+    name, props = tool["name"], tool["input_schema"].get("properties", {})
+    fullstack, editor = "launch_backend" in tools, "edit_artifact" in tools
+    single = "name" in tools.get("generate_artifact", {}).get("input_schema", {}).get("properties", {})
+    if name == "generate_artifact":
+        kinds = "dashboard, report page or fullstack app" if fullstack else "dashboard or report page"
+        if single:
+            text = (f"Build a NEW web artifact ({kinds}) end to end: pass name, user_request (the user's "
+                    "words verbatim), user_language and agent_understanding, and omit slug.")
+        else:
+            text = (f"Build a web artifact ({kinds}) registered with create_artifact end to end: pass its "
+                    "slug, user_request (the user's words verbatim), user_language and agent_understanding.")
+        text += (" It gathers the data itself, asks the user what is still unclear, writes and verifies the code"
+                 + (", and launches fullstack backends" if fullstack else "") + ". Do not fetch its data first"
+                 + (" or call create_artifact" if single else "") + ". Follow the instruction in its result.")
+        if editor:
+            text += (" Pass an existing slug only to rebuild; for changes use edit_artifact." if single
+                     else " For changes to an existing artifact use edit_artifact.")
+        return text
+    if name == "create_artifact":
+        direct = "fully specified" in tool["description"]
+        return ("Register an artifact folder before writing its files by hand: a document, dataset, image or "
+                "mixed output" + (", or a report the user fully specified" if direct else "") + "."
+                + (" For a new web page or app call generate_artifact directly instead." if single
+                   else " For a web page or app, register it here, then build it with generate_artifact.")
+                + " Before hand-editing generator-made code, recall build-html-dashboard"
+                + (" or build-fullstack-backend" if fullstack else "") + ".")
+    if name == "update_artifact":
+        if "port" in props:
+            return ("Change an artifact's metadata: its primary file, backend port, or the datasources its "
+                    "backend reads (required for a fullstack app whose backend uses DS_ variables).")
+        return "Change an artifact's metadata: its primary file, or the datasources it reads."
+    if name == "select_path" and "Two modes, chosen by what you pass" in tool["description"]:
+        return ("Show the user a file picker and get back an absolute path. Call with just `prompt` and "
+                "`kind` (BROWSE) when the location is unknown or vague, instead of asking the user to type a "
+                "path. To pick among matches you already found inside the project, pass `candidates` or a glob "
+                "`pattern` (optionally under `base_dir`): one pattern match resolves at once, and a single "
+                "guessed candidate needs the user's confirmation.")
+    # These two have a console variant here with an interactive mode the short text does not describe.
+    if name == "connect_new_datasource" and "(b) Interactive" in tool["description"]:
+        return None
+    if name == "publish_or_preview" and "prompts the user to preview/publish/skip" in tool["description"]:
+        return None
+    return LEAN_TOOL_DESCRIPTIONS.get(name)
+
+
+def lean_scratchpad_description(*, internet_research: bool = True, classify: bool = True) -> str:
+    """The scratchpad's short description for the lean prompt; it offers only the helpers the session has."""
+    helpers = ["get_llm() (llm.complete and llm.generate_object take keyword arguments system= and messages=)",
+               "agentic_loop(system=, user_message=, tools=, handle_tool=)"]
+    if classify:
+        helpers.append("classify(texts, categories) and classify_yes_no(texts, question)")
+    if internet_research:
+        helpers.append("web_search(query)")
+    helpers.append("sample(var)")
+    text = (
+        "Run Python in a persistent scratchpad. Variables persist across cells; import what each "
+        "cell uses. print() output stops at 10,000 characters, so read text files with "
+        "read_text_file. Give estimated_execution_time_seconds on every exec: a cell running past "
+        "about twice the estimate is killed. " + ", ".join(helpers[:-1]) + " and " + helpers[-1]
+        + " are preloaded globals."
+    )
+    if classify:
+        text += " Use classify() and classify_yes_no(), not get_llm(), to label texts."
+    return text + " Never print a credential or a token response."
+
 MEMORIZE_TOOL = ToolDef(
     name="memorize",
     description=(
@@ -291,6 +415,16 @@ CREATE_ARTIFACT_TOOL = ToolDef(
         "document. The renderer uses it to decide what to open by default. "
         "Skip when you don't know yet — the renderer falls back to a "
         "heuristic, and you can set it later via `update_artifact`.\n\n"
+        "Pass `display` (html-app only) for a small page that shows live inside "
+        "your chat reply instead of as a card. `\"widget\"`: its point is the "
+        "user's input in this conversation (pick, confirm, approve, rank, fill "
+        "in, choose between options); it is not a deliverable, so it gets no "
+        "Share and stays out of the Artifacts list. `\"inline\"`: an interactive "
+        "view worth keeping or sharing (a chart with range tabs, toggles or "
+        "linked views that a chart block cannot do), on data that fits in a "
+        "message. You write either page yourself: call "
+        "`recall_skill(\"inline-pages\")` and `recall_skill(\"build-html-dashboard\")`. "
+        "Omit it for anything the user opens as a page or that holds a lot of data.\n\n"
         "To MODIFY an existing artifact instead of creating a new one, call "
         "`list_artifacts` to find it; its folder is `<root>/<slug>`."
     ),
@@ -321,6 +455,16 @@ CREATE_ARTIFACT_TOOL = ToolDef(
                 "type": "string",
                 "description": "Relative path of the entry-point file you'll write (e.g. \"index.html\"). Optional — skip if you don't know yet.",
             },
+            "display": {
+                "type": "string",
+                "enum": ["inline", "widget"],
+                "description": (
+                    "Shows this html-app live inside the chat reply. \"widget\": it "
+                    "collects the user's input in this conversation (no Share, not in "
+                    "the Artifacts list). \"inline\": an interactive view worth keeping "
+                    "or sharing. Omit for the usual artifact card."
+                ),
+            },
         },
         "required": ["name", "description", "type"],
     },
@@ -345,7 +489,10 @@ UPDATE_ARTIFACT_METADATA_TOOL = ToolDef(
         "`backend.py` so metadata.json "
         "captures which connections the deployable depends on. Slugs must match "
         "existing vault connections (see `Connected Data Sources` in the system "
-        "prompt). Pass `[]` to clear."
+        "prompt). Pass `[]` to clear.\n"
+        "- `display`: `\"inline\"` or `\"widget\"` shows an html-app live inside "
+        "the chat reply; `\"card\"` goes back to the usual card. When the user "
+        "asks to keep or share a widget, set `\"inline\"`: same slug and files."
     ),
     input_schema={
         "type": "object",
@@ -374,6 +521,15 @@ UPDATE_ARTIFACT_METADATA_TOOL = ToolDef(
                     "description": "Connection slug, e.g. \"postgres-prod_db\".",
                 },
             },
+            "display": {
+                "type": "string",
+                "enum": ["inline", "widget", "card"],
+                "description": (
+                    "\"inline\" (worth keeping or sharing) or \"widget\" (the user's "
+                    "input in this conversation) to show an html-app inside the chat "
+                    "reply; \"card\" for the usual card."
+                ),
+            },
         },
         "required": ["slug"],
     },
@@ -386,7 +542,9 @@ LIST_ARTIFACTS_TOOL = ToolDef(
     description=(
         "List the artifacts in this workspace, newest first. An artifact's folder "
         "is `<root>/<slug>`, and paths in the result are relative to it. Without "
-        "`match` you get a summary (name, type, updatedAt, description, primary); "
+        "`match` you get a summary (name, type, updatedAt, description, primary, "
+        "and, for an artifact shown inline or as a widget, display and its saved state: the "
+        "user's latest edits in the page, from `state.json` in its folder); "
         "with `match` the full record, including id, files and service_files "
         "(housekeeping and generation files, not what was built)."
     ),
@@ -409,6 +567,30 @@ LIST_ARTIFACTS_TOOL = ToolDef(
         },
     },
     handler=handle_list_artifacts,
+)
+
+
+# Cowork only (ENG-4684): the pages it reads exist only where the chat shows
+# inline artifacts, so the session registers it only with `inline_visuals` on.
+INSPECT_ARTIFACT_TOOL = ToolDef(
+    name="inspect_artifact",
+    description=(
+        "See what the user did in an html-app page shown in the chat (an inline "
+        "artifact or widget): its saved page state (`state.json`, from "
+        "anton.setState), its form controls with their current values and its "
+        "visible text (`snapshot.json`, captured by the app), and when they were "
+        "last saved. Call it before answering when the user refers to something "
+        "they did or picked in the page (\"what did I pick\", \"use these "
+        "settings\")."
+    ),
+    input_schema={
+        "type": "object",
+        "properties": {
+            "slug": {"type": "string", "description": "The html-app artifact's slug."},
+        },
+        "required": ["slug"],
+    },
+    handler=handle_inspect_artifact,
 )
 
 
@@ -804,6 +986,29 @@ GENERATE_ARTIFACT_TOOL = _single_call(GENERATE_ARTIFACT_TOOL)
 STATIC_GENERATE_ARTIFACT_TOOL = _single_call(STATIC_GENERATE_ARTIFACT_TOOL)
 CREATE_ARTIFACT_TOOL = _registration_only(CREATE_ARTIFACT_TOOL)
 STATIC_CREATE_ARTIFACT_TOOL = _registration_only(STATIC_CREATE_ARTIFACT_TOOL)
+
+
+def without_display(tool: ToolDef) -> ToolDef:
+    """`tool` with `display` (inline artifacts and widgets) left out (ENG-4684).
+
+    For a chat that does not draw pages inside a reply (the CLI, or a host
+    that did not declare `inline_visuals`), where `renders_chart_blocks` is False. Applies
+    to any variant of create_artifact, update_artifact and list_artifacts.
+    """
+    if tool.name == "create_artifact":
+        description = cut_spans(tool.description, ("Pass `display` (html-app only)", "To MODIFY", ""))
+    elif tool.name == "update_artifact":
+        description = cut_spans(tool.description, ("\n- `display`: ", None, ""))
+    elif tool.name == "list_artifacts":
+        return replace(tool, description=cut_spans(
+            tool.description, (", and, for an artifact shown inline or as a widget,", "); ", "")
+        ))
+    else:
+        raise ValueError(f"{tool.name} has no `display` to leave out")
+    return replace(tool, description=description, input_schema={
+        **tool.input_schema,
+        "properties": {k: v for k, v in tool.input_schema["properties"].items() if k != "display"},
+    })
 
 
 RECALL_TOOL = ToolDef(
