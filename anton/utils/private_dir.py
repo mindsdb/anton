@@ -359,7 +359,14 @@ def require_private_home(*, home: Path) -> None:
     loses the old marker just before it gets the owner-only list
     (`require_private_dir`), so a refusal after the list leaves none either.
     Raises PrivateFolderRefused for a folder either check refuses.
+
+    Each call first forgets the entries an earlier call recorded as root's
+    that root or an administrator no longer owns, or that are gone
+    (`_forget_root_leftovers_since_changed`), so a long-lived host whose
+    user ran the chown reads and saves them again from its next call, and
+    walks the folder again once nothing unread is left in it.
     """
+    _forget_root_leftovers_since_changed(home=home)
     closed_this_run = require_private_dir(
         path=home, follow_link=True, marker=anton_dir_marker(base=home.parent, at_home=True)
     )
@@ -1073,6 +1080,39 @@ def _keep_root_leftover(*, path: Path, shown: str, unread: bool) -> None:
             extra={"event": "root_entries_kept", "reason": "unreadable" if unread else "root_owned"},
         )
     _ROOT_LEFTOVERS[key] = leftover
+
+
+def _forget_root_leftovers_since_changed(*, home: Path) -> None:
+    """Forget each entry recorded under ``home`` (`root_leftovers`) whose lstat no longer shows root or an administrator as its owner, or that is gone.
+
+    A host such as cowork-server keeps one process across many calls into
+    ``~/.anton`` (`require_private_home`), and the user may give the entries
+    to themselves with `CHOWN_COMMAND` in between. A record kept past that
+    would keep the entry unread, and a save into it refused, until the host
+    restarts. An entry another account owns now is forgotten too: the checks
+    that follow refuse it. One whose lstat fails for another reason, such as
+    EIO, stays recorded. Once no entry under ``home`` is recorded as unread,
+    the folder is walked again (`_WALKED_PAST_UNREAD`), since the walk that
+    passed over such an entry left no marker.
+    """
+    if not _ROOT_LEFTOVERS and not _WALKED_PAST_UNREAD:
+        return
+    walked = _anton_dir_key(home)
+    below = tuple({walked + os.sep, os.path.normcase(os.path.realpath(home)) + os.sep})
+    for key, leftover in list(_ROOT_LEFTOVERS.items()):
+        if not key.startswith(below):
+            continue
+        try:
+            st = os.lstat(leftover.path)
+        except (FileNotFoundError, NotADirectoryError):
+            del _ROOT_LEFTOVERS[key]
+            continue
+        except OSError:
+            continue
+        if st.st_uid == os.getuid() or not is_administrator(st.st_uid):
+            del _ROOT_LEFTOVERS[key]
+    if not any(key.startswith(below) and leftover.unread for key, leftover in _ROOT_LEFTOVERS.items()):
+        _WALKED_PAST_UNREAD.discard(walked)
 
 
 def _below_a_root_leftover(key: str) -> bool:

@@ -3185,6 +3185,39 @@ def test_an_unread_env_root_left_lends_nothing_and_takes_no_key(home, seen_with,
     assert env.read_text() == "ANTON_PLANNING_MODEL=roots-model\n"
 
 
+@pytest.mark.parametrize("entry", [".env", "episodes/old.jsonl"], ids=["named-entry", "walk-only-entry"])
+def test_a_hosts_next_call_takes_an_entry_root_left_once_the_user_owns_it(home, seen_with, private_host, monkeypatch, entry):
+    """A host keeps one process across many calls, and the user may run the chown in between.
+
+    The next call forgets the record, so the entry is read and saved into
+    again, and the walk, which left no marker while it passed the entry
+    over, runs again and leaves one.
+    """
+    from anton.utils.private_dir import HARD_LINKS_CUT_MARKER, anton_home, left_unread
+    from anton.workspace import Workspace
+
+    monkeypatch.delenv("ANTON_PLANNING_MODEL", raising=False)
+    anton_dir = home / ".anton"
+    path = anton_dir / entry
+    path.parent.mkdir(parents=True, mode=0o700)
+    os.chmod(anton_dir, 0o700)
+    path.write_text("ANTON_ANTHROPIC_API_KEY=old\n")
+    os.chmod(path, 0o600)
+    seen_with(path, st_uid=0)
+
+    anton_home()
+    assert left_unread(path)
+    assert not (anton_dir / HARD_LINKS_CUT_MARKER).exists()
+
+    seen_with(path)
+    anton_home()
+
+    assert not left_unread(path)
+    assert (anton_dir / HARD_LINKS_CUT_MARKER).is_file()
+    Workspace(home).set_secret("ANTON_PLANNING_MODEL", "mine")
+    assert "ANTON_PLANNING_MODEL=mine" in (anton_dir / ".env").read_text()
+
+
 def test_a_start_inside_the_home_folder_reads_no_env_root_left_unreadable(
     home, monkeypatch, seen_with, env_chain_here
 ):
