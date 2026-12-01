@@ -713,3 +713,25 @@ async def test_stale_worker_from_a_cancelled_run_cannot_write_into_the_next_run(
     assert (tmp_path / "index.html").read_text(encoding="utf-8") == "<h1>Original</h1>\n"
     ed._write({"index.html": "<h1>Fresh</h1>\n"}, ed._generation)
     assert (tmp_path / "index.html").read_text(encoding="utf-8") == "<h1>Fresh</h1>\n"
+
+
+async def test_rewrite_still_runs_when_the_last_edit_completes_but_a_file_never_placed(tmp_path):
+    folder = tmp_path / "artifacts" / "orders"
+    (folder / "static").mkdir(parents=True)
+    (folder / "static" / "index.html").write_text(PAGE)
+    (folder / "backend.py").write_text("def total():\n    return 1\n")
+    (folder / "requirements.txt").write_text("fastapi\n")
+    both = COLOR_PATCH.replace("@index.html", "@static/index.html") + "\n@backend.py\n-    return 2\n+    return 3\n"
+    bad_backend = "@backend.py\n-    return 2\n+    return 3\n"
+    title = TITLE_PATCH.replace("@index.html", "@static/index.html")
+    rewritten = "def total():\n    return 3\n"
+    llm = ScriptedLLM([
+        reply(diff(both, complete=False)),
+        reply(diff(bad_backend, complete=False)),
+        reply(diff(bad_backend, complete=False)),
+        reply(diff(title, complete=True)),  # the quota's last call completes without touching backend.py
+        reply(text=json.dumps({"summary": "Set the total.", "content": rewritten}), stop="stop"),
+    ])
+    outcome = await editor(folder, llm, kind="fullstack-stateless-app").edit("navy heading, total 3")
+    assert outcome.status == "applied" and outcome.rewrote
+    assert (folder / "backend.py").read_text() == rewritten

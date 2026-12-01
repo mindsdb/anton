@@ -446,7 +446,7 @@ class ArtifactEditor:
                 return await self._rewrite_instead(task)
             raise _GiveUp(f"the model did not finish after {MAX_ROUNDS} rounds") from None
         out_of_edits = (
-            (not self.applied or (self.unplaced and not self.complete))
+            (not self.applied or self.unplaced)
             and self.used.get(prompts.APPLY_DIFF, 0) >= QUOTA[prompts.APPLY_DIFF]
         )
         if self.attempted and out_of_edits:
