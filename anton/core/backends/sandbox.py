@@ -641,19 +641,28 @@ def _toml(path: Path) -> dict:
         return {}
 
 
+#: Index settings that lose their meaning once the index is reached through the
+#: index proxy: ``authenticate`` says when uv sends credentials, and the proxy
+#: now adds them itself; ``publish-url`` is used only by ``uv publish``.
+_MOOT_WHEN_ROUTED = frozenset({"authenticate", "publish-url"})
+_ROUTABLE_INDEX_KEYS = frozenset({"name", "url", "default"}) | _MOOT_WHEN_ROUTED
+
+
 def _uv_config_indexes(env: Mapping[str, str], cwd: Path) -> list[tuple[str, str, bool]]:
     """(name, url, default) for each named index uv's config files define.
 
     An index with settings the command line cannot carry (``format``,
     ``explicit``, ...) is left out: re-declaring it there would replace the
     config's entry and drop them, so uv keeps reading it from the config.
+    Two settings don't count, since routing makes them moot for an install
+    (``_MOOT_WHEN_ROUTED``).
     """
     found: list[tuple[str, str, bool]] = []
     for path in _uv_config_files(env, cwd):
         data = _toml(path)
         table = data.get("tool", {}).get("uv", {}) if path.name == "pyproject.toml" else data
         for index in table.get("index", []) if isinstance(table.get("index"), list) else []:
-            if isinstance(index, dict) and index.get("name") and index.get("url") and not set(index) - {"name", "url", "default"}:
+            if isinstance(index, dict) and index.get("name") and index.get("url") and not set(index) - _ROUTABLE_INDEX_KEYS:
                 found.append((str(index["name"]), str(index["url"]), bool(index.get("default"))))
     return found
 

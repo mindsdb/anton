@@ -914,3 +914,59 @@ async def test_uv_never_consults_an_explicit_index_for_a_package_named_on_the_co
         cwd=project, capture_output=True, env={**os.environ, "UV_CACHE_DIR": str(tmp_path / "cache")},
     )
     assert private_index.seen == []
+
+
+def test_a_config_index_with_only_moot_settings_is_routed_with_the_servers_credentials(tmp_path, monkeypatch):
+    """`authenticate` and `publish-url` lose their meaning once the proxy holds
+    the credentials, so such an index is routed rather than left without them."""
+    from anton.core.backends.sandbox import routed_index_options
+
+    (tmp_path / "uv.toml").write_text(
+        '[[index]]\nname = "secure"\nurl = "https://secure.internal/simple"\n'
+        'authenticate = "always"\npublish-url = "https://secure.internal/upload"\n'
+        '[[index]]\nname = "flat"\nurl = "https://flat.internal/"\nformat = "flat"\n'
+    )
+    monkeypatch.chdir(tmp_path)
+    env = {
+        "UV_INDEX_SECURE_USERNAME": "reader", "UV_INDEX_SECURE_PASSWORD": "pw",
+        "UV_INDEX_FLAT_USERNAME": "reader", "UV_INDEX_FLAT_PASSWORD": "pw",
+    }
+    routes = []
+
+    def route(url, **kw):
+        routes.append((url, kw.get("username"), kw.get("password")))
+        return "proxy"
+
+    options, _ = routed_index_options(env, installer="uv", route=route, cwd=tmp_path)
+    assert options == ["--index", "secure=proxy"]
+    assert routes == [("https://secure.internal/simple", "reader", "pw")]
+
+
+def test_an_index_that_echoes_its_token_in_links_never_shows_it_to_the_installer():
+    import urllib.request
+
+    from anton.core.backends.index_proxy import IndexProxy
+
+    def index(handler):
+        if "token=s3cret-tok" not in handler.path:
+            _reply(handler, 403, b"")
+        elif handler.path.startswith("/simple/"):
+            page = (b'<a href="/files/x.whl?token=s3cret-tok">x</a>'
+                    b'<a href="/files/y.whl?v=1&amp;token=s3cret-tok">y</a>')
+            _reply(handler, body=page, headers=[("Content-Type", "text/html")])
+        else:
+            _reply(handler, body=b"wheel")
+
+    server, requests = _recording_server(index)
+    try:
+        with IndexProxy() as proxy:
+            routed = proxy.route(f"http://127.0.0.1:{server.server_address[1]}/simple?token=s3cret-tok")
+            page = urllib.request.urlopen(routed + "/pkg/", timeout=10).read().decode()
+            assert "s3cret-tok" not in page
+            link = page.split('href="', 1)[1].split('"', 1)[0]
+            origin = "/".join(routed.split("/")[:3])
+            # The proxy adds the token back on its own request.
+            assert urllib.request.urlopen(origin + link, timeout=10).read() == b"wheel"
+        assert all("token=s3cret-tok" in req["path"] for req in requests)
+    finally:
+        server.shutdown()

@@ -32,7 +32,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, quote_plus, unquote, urlencode, urljoin, urlsplit, urlunsplit
 
 #: Response types whose text can carry absolute links to the index's host.
 _PAGE_TYPES = ("text/html", "application/json", "application/vnd.pypi.simple")
@@ -138,16 +138,38 @@ class IndexProxy:
 _ROOT_RELATIVE = re.compile(rb'''((?:href|src)\s*=\s*["']|"url"\s*:\s*")/(?!/)''')
 
 
-def _rewritten(body: bytes, origin: str, prefix: str) -> bytes:
+def _rewritten(body: bytes, origin: str, prefix: str, held_query: str = "") -> bytes:
     """An index page whose links to ``origin`` lead back through the proxy.
 
     Absolute links to the index's host take the proxy's prefix. Links relative
     to the host's root (``/files/...``) would resolve outside the prefix, so
-    they take its path. Relative links already resolve under it.
+    they take its path. Relative links already resolve under it. A query
+    token the index takes (``held_query``) is removed from every link, as from
+    a redirect: the proxy adds it to each request it forwards, and the
+    installer must never see it.
     """
     body = body.replace(origin.encode(), prefix.encode())
     prefix_path = urlsplit(prefix).path.encode()
-    return _ROOT_RELATIVE.sub(lambda m: m.group(1) + prefix_path + b"/", body)
+    body = _ROOT_RELATIVE.sub(lambda m: m.group(1) + prefix_path + b"/", body)
+    for key, value in parse_qsl(held_query, keep_blank_values=True):
+        for pair in _spellings(key, value):
+            # The pair as a query parameter: first in the query (with the
+            # separator after it), after another one, or alone.
+            end = rb"(?=[\s\"'<>#&]|$)"
+            pattern = re.escape(pair)
+            body = re.sub(rb"(?<=\?)" + pattern + rb"(?:&amp;|&)(?!amp;)", b"", body)
+            body = re.sub(rb"(?:&amp;|&)" + pattern + end, b"", body)
+            body = re.sub(rb"(?<=\?)" + pattern + end, b"", body)
+    return body
+
+
+def _spellings(key: str, value: str) -> set[bytes]:
+    """``key=value`` as a page may write it: plain or percent-encoded."""
+    return {
+        f"{k}={v}".encode()
+        for k in {key, quote(key, safe=""), quote_plus(key)}
+        for v in {value, quote(value, safe=""), quote_plus(value)}
+    }
 
 
 def _opener(transport: Transport) -> urllib.request.OpenerDirector:
@@ -230,7 +252,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             if kind:
                 self.send_header("Content-Type", kind)
             if kind.startswith(_PAGE_TYPES) and not head:
-                body = _rewritten(response.read(), upstream.origin, self.owner._prefix(number))
+                body = _rewritten(response.read(), upstream.origin, self.owner._prefix(number), upstream.query)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
