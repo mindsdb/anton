@@ -1035,6 +1035,9 @@ def cell_sandbox_of(pool: object) -> CellSandbox | None:
 class ReadPolicy(Protocol):
     """What limits the files anton's own process reads for a cell."""
 
+    @property
+    def project_dir(self) -> Path: ...
+
     def allows_read(self, path: Path | str) -> bool: ...
 
 

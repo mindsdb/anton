@@ -715,12 +715,13 @@ def test_staging_never_writes_through_a_link_at_the_destination(layout):
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows follows links")
-def test_staging_refuses_an_asset_swapped_for_a_link_to_a_denied_file(layout):
-    """Approved earlier, a link into the denied root now: nothing is copied."""
+@pytest.mark.parametrize("target", ["private", "readable"])
+def test_staging_refuses_a_changed_attachment_source(layout, target):
+    """A staged source must still have the approved path, even for a readable target."""
     from anton.core.tools.generate_artifact.attachments import KIND_ASSET, Attachment, stage_assets
 
     source = layout.project / "logo.png"
-    source.symlink_to(layout.home / ".master_key")
+    source.symlink_to(layout.home / ".master_key" if target == "private" else layout.other / "notes.txt")
     folder = layout.project / "artifacts" / "app"
     folder.mkdir(parents=True)
     att = Attachment(path=str(source), name="logo.png", size=10, kind=KIND_ASSET)
@@ -743,17 +744,8 @@ def test_staging_never_writes_through_a_link_at_the_artifact_folder(layout):
     folder = store / "app"
     folder.symlink_to(victim, target_is_directory=True)
     att = Attachment(path=str(source), name="logo.png", size=9, kind=KIND_ASSET)
-    # The host resolves the folder it was given once; a link there is its real path now.
-    stage_assets([att], folder, static=False, policy=layout.sandbox)
-    assert [p.name for p in victim.iterdir()] in ([], ["logo.png"])
-    # The link is followed only when it is the folder the host was handed, never
-    # when a folder above it changes after the host resolved the path.
-    from anton.utils.nofollow import make_dirs_nofollow
-
-    real_store = Path(os.path.realpath(store))
-    (store / "swapped").symlink_to(victim, target_is_directory=True)
-    with pytest.raises(OSError):
-        make_dirs_nofollow(real_store.anchor, real_store / "swapped" / "static")
+    assert stage_assets([att], folder, static=False, policy=layout.sandbox) == []
+    assert list(victim.iterdir()) == []
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows follows links")
@@ -767,3 +759,17 @@ def test_the_spec_files_are_read_through_the_policy_not_through_a_link(layout):
         read_artifact_text(folder, "prd.md", SimpleNamespace(seatbelt_sandbox=layout.sandbox))
     (folder / "spec.md").write_text("# Spec")
     assert read_artifact_text(folder, "spec.md", SimpleNamespace(seatbelt_sandbox=layout.sandbox)) == "# Spec"
+
+
+def test_generation_documents_are_written_only_in_the_granted_project(layout):
+    from anton.core.artifacts.file_io import write_artifact_text
+
+    pool = SimpleNamespace(seatbelt_sandbox=layout.sandbox)
+    folder = layout.project / "artifact"
+    folder.mkdir()
+    for name in ("prd.md", "spec.md", "openapi.json"):
+        write_artifact_text(folder, name, "approved", pool)
+        assert (folder / name).read_text() == "approved"
+        with pytest.raises(PermissionError):
+            write_artifact_text(layout.other, name, "outside", pool)
+        assert not (layout.other / name).exists()

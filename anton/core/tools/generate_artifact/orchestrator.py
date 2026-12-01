@@ -11,7 +11,6 @@ import dataclasses
 import inspect
 import json
 import logging
-import os
 import re
 import urllib.error
 import urllib.request
@@ -19,6 +18,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
+from anton.core.artifacts.file_io import artifact_io_paths, write_artifact_text
 from anton.core.artifacts.internal_files import (
     API_SPEC_FILENAME,
     PRD_FILENAME,
@@ -30,7 +30,7 @@ from anton.core.artifacts.store import BACKEND_LOG_FILENAME
 from anton.core.backends.sandbox import BACKENDS_OFF_MESSAGE, CellSandbox, cell_sandbox_of, read_policy_of
 from anton.core.utils.scratchpad import WriteGate
 from anton.utils.datasources import scrub_output
-from anton.utils.nofollow import read_text_nofollow, write_text_nofollow
+from anton.utils.nofollow import read_text_nofollow, relative_parts, write_text_nofollow
 
 from . import attachments, engine, prompts, verifiers
 from .discovery import checkpoint as cp
@@ -496,14 +496,7 @@ async def _write_tech_spec(state: GenState) -> str | None:
 
 
 def _write_artifact_file(state: GenState, name: str, text: str) -> None:
-    """Write ``name`` into the artifact folder without following a link.
-
-    Agent code can write the project, so it can swap the artifact folder, or a
-    folder above it, for a link. The write is rooted at the filesystem anchor
-    of the folder's real path, so a link at any level is refused.
-    """
-    base = Path(os.path.realpath(state.artifact_path))
-    write_text_nofollow(base.anchor, base / name, text)
+    write_artifact_text(state.artifact_path, name, text, getattr(state.session, "_scratchpads", None))
 
 
 def _spec_context(state: GenState) -> str:
@@ -1734,10 +1727,12 @@ def _stage_attachments(state: GenState) -> None:
     """
     if not state.attachments:
         return
+    artifacts_root = getattr(getattr(state.session, "_workspace", None), "artifacts_dir", None)
     written = attachments.stage_assets(
         state.attachments,
         state.artifact_path,
         static=bool(state.is_fullstack),
+        owned_roots=(artifacts_root,) if isinstance(artifacts_root, Path) else (),
         policy=read_policy_of(getattr(state.session, "_scratchpads", None)),
     )
     for rel in written:
@@ -1763,10 +1758,13 @@ def _embed_attachments(state: GenState, entry_file: Path) -> None:
     if not state.attachments:
         return
     try:
-        html = read_text_nofollow(state.artifact_path, entry_file)
+        policy = read_policy_of(getattr(state.session, "_scratchpads", None))
+        root, folder = artifact_io_paths(state.artifact_path, policy)
+        entry_file = folder.joinpath(*relative_parts(state.artifact_path, entry_file))
+        html = read_text_nofollow(root, entry_file)
         embedded = attachments.embed_assets(
             html, state.attachments, state.artifact_path,
-            cell_sandbox=read_policy_of(getattr(state.session, "_scratchpads", None)),
+            cell_sandbox=policy,
         )
         if embedded != html:
             # The thread this runs in outlives a cancelled run: once the
@@ -1774,7 +1772,7 @@ def _embed_attachments(state: GenState, entry_file: Path) -> None:
             with state.page_lock:
                 if state.abandoned.is_set():
                     return
-                write_text_nofollow(state.artifact_path, entry_file, embedded)
+                write_text_nofollow(root, entry_file, embedded)
     except (OSError, ValueError):
         state.trace_log.node("verify_frontend", "embed_skipped", "the page could not be rewritten")
 

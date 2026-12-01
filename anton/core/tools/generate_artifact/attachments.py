@@ -47,6 +47,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import quote
 
+from anton.core.artifacts.file_io import artifact_io_paths
 from anton.core.artifacts.render_check import MAX_PAGE_BYTES
 from anton.core.tools import file_access
 from anton.utils.nofollow import make_dirs_nofollow, read_bytes_nofollow, replace_bytes_nofollow
@@ -164,17 +165,30 @@ def refusal_reason(resolved: Path, workspace: Path | None) -> str | None:
     return None
 
 
-def _inside_owned_root(resolved: Path, owned_roots: Sequence[Path]) -> bool:
+def _inside_owned_root(resolved: Path, owned_roots: Sequence[Path], policy: ReadPolicy | None) -> bool:
     """Whether `resolved` sits in one of `owned_roots` with no dot-component
     below it, the rule `file_access.read_refusal` reads anton's folders by."""
     for root in owned_roots:
         try:
-            rel = resolved.relative_to(Path(root).resolve())
+            if policy is None:
+                root = Path(root).resolve()
+            else:
+                _, root = artifact_io_paths(Path(root), policy)
+            rel = resolved.relative_to(root)
         except (ValueError, OSError, RuntimeError):
             continue
         if rel.parts and not any(part.startswith(".") for part in rel.parts):
             return True
     return False
+
+
+def _attachment_refusal(
+    source: Path, workspace: Path | None, owned_roots: Sequence[Path], policy: ReadPolicy | None
+) -> str | None:
+    reason = refusal_reason(source, workspace)
+    if reason is not None and _inside_owned_root(source, owned_roots, policy):
+        reason = None
+    return file_access.under_policy(reason, source, policy, outside=REFUSED_OUTSIDE)
 
 
 def resolve_attachments(
@@ -213,10 +227,7 @@ def resolve_attachments(
         except OSError as exc:
             dropped.append(f"{text}: {exc.__class__.__name__}")
             continue
-        reason = refusal_reason(resolved, workspace)
-        if reason is not None and _inside_owned_root(resolved, owned_roots):
-            reason = None
-        reason = file_access.under_policy(reason, resolved, policy, outside=REFUSED_OUTSIDE)
+        reason = _attachment_refusal(resolved, workspace, owned_roots, policy)
         if reason is not None:
             dropped.append(f"{text}: {reason}")
             continue
@@ -238,19 +249,21 @@ def _data_uri_bytes(att: Attachment) -> int:
     return len(_data_uri_prefix(att.name)) + 4 * ((att.size + 2) // 3)
 
 
-def _copy_confined(att: Attachment, artifact_path: Path, dest_dir: Path, policy: ReadPolicy) -> None:
+def _copy_confined(att: Attachment, dest_dir: Path, policy: ReadPolicy, owned_roots: Sequence[Path]) -> None:
     """`shutil.copyfile(att.path, dest_dir / att.name)` for a host that agent code can race."""
-    source = Path(os.path.realpath(att.path))
-    if not policy.allows_read(source):
+    # resolve_attachments stored the approved canonical name. Re-resolving it
+    # now could silently select a different file.
+    source = Path(att.path)
+    if not source.is_absolute() or ".." in source.parts:
+        raise PermissionError(errno.EACCES, "invalid attachment path", att.name)
+    if _attachment_refusal(source, policy.project_dir, owned_roots, policy) is not None:
         raise PermissionError(errno.EACCES, "outside the files this conversation may read", att.name)
     data = read_bytes_nofollow(source.anchor, source, limit=ASSET_MAX_BYTES)
-    # Rooted at the filesystem anchor: the artifact folder is itself writable
-    # by agent code, so a link swapped in for it or any folder above it must
-    # be refused rather than followed.
-    base = Path(os.path.realpath(artifact_path))
-    dest = base / dest_dir.relative_to(artifact_path)
-    make_dirs_nofollow(base.anchor, dest)
-    replace_bytes_nofollow(base.anchor, dest / att.name, data)
+    if not att.name or Path(att.name).name != att.name or att.name == "..":
+        raise PermissionError(errno.EACCES, "invalid attachment filename", att.name)
+    root, dest = artifact_io_paths(dest_dir, policy)
+    make_dirs_nofollow(root, dest)
+    replace_bytes_nofollow(root, dest / att.name, data)
 
 
 def stage_assets(
@@ -259,6 +272,7 @@ def stage_assets(
     *,
     static: bool,
     policy: ReadPolicy | None = None,
+    owned_roots: Sequence[Path] = (),
 ) -> list[str]:
     """Copy every asset into the artifact (`static/` when `static`), return
     the relative paths written. Data files are left where they are.
@@ -305,7 +319,7 @@ def stage_assets(
                 dest_dir.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(att.path, dest_dir / att.name)
             else:
-                _copy_confined(att, artifact_path, dest_dir, policy)
+                _copy_confined(att, dest_dir, policy, owned_roots)
         except OSError as exc:
             att.staged = ""
             att.skipped = f"copy failed: {exc.__class__.__name__}"
@@ -349,10 +363,17 @@ def embed_assets(
         if pattern.search(html) is None:
             continue
         try:
-            real = Path(os.path.realpath(artifact_path / att.staged))
-            if cell_sandbox is not None and not cell_sandbox.allows_read(real):
-                continue
-            raw = read_bytes_nofollow(real.anchor, real, limit=ASSET_MAX_BYTES)
+            if cell_sandbox is None:
+                real = Path(os.path.realpath(artifact_path / att.staged))
+                root = real.anchor
+            else:
+                root, folder = artifact_io_paths(artifact_path, cell_sandbox)
+                if Path(att.staged).is_absolute() or ".." in Path(att.staged).parts:
+                    continue
+                real = folder / att.staged
+                if not cell_sandbox.allows_read(real):
+                    continue
+            raw = read_bytes_nofollow(root, real, limit=ASSET_MAX_BYTES)
         except OSError:
             continue
         uri = _data_uri_prefix(att.name) + base64.b64encode(raw).decode("ascii")

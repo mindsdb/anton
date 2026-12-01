@@ -29,6 +29,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Protocol
 
+from anton.core.artifacts.file_io import artifact_io_paths
 from anton.core.artifacts.store import BACKEND_LOG_FILENAME
 from anton.core.backends.seatbelt import seatbelt_of
 from anton.core.backends.sandbox import (
@@ -220,8 +221,10 @@ def read_artifact_text(folder: Path, name: str, pool: object, *, errors: str = "
     policy = read_policy_of(pool)
     if policy is None:
         return path.read_text(encoding="utf-8", errors=errors) if path.is_file() else None
-    root = Path(os.path.realpath(folder))
-    real = root / name
+    if not name or Path(name).name != name or name == "..":
+        raise OSError("expected an artifact filename")
+    root, folder = artifact_io_paths(folder, policy)
+    real = folder / name
     if not os.path.lexists(real):
         return None
     if not policy.allows_read(real):
@@ -229,7 +232,7 @@ def read_artifact_text(folder: Path, name: str, pool: object, *, errors: str = "
     try:
         # Rooted at the filesystem anchor, so a link swapped in for any folder
         # above the file is refused too, not just one at the file.
-        data = read_bytes_nofollow(root.anchor, real, limit=_ARTIFACT_FILE_LIMIT)
+        data = read_bytes_nofollow(root, real, limit=_ARTIFACT_FILE_LIMIT)
     except ValueError as exc:
         raise OSError(str(exc)) from exc
     return data.decode("utf-8", errors=errors)
