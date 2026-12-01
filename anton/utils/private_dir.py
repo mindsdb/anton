@@ -2934,6 +2934,13 @@ def _win32() -> _Win32:
         wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
     ]
     advapi32.GetTokenInformation.restype = wintypes.BOOL
+    kernel32.GetComputerNameW.argtypes = [wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.GetComputerNameW.restype = wintypes.BOOL
+    advapi32.LookupAccountNameW.argtypes = [
+        wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD),
+        wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD),
+    ]
+    advapi32.LookupAccountNameW.restype = wintypes.BOOL
     return _Win32(
         ctypes=ctypes,
         kernel32=kernel32,
@@ -3438,8 +3445,9 @@ def owner_only_sddl(*, current: str, user_sid: str) -> str:
     as Windows orders a list, wherever it sat, an entry with a condition
     before it included (`_read_sddl`): it only takes rights away. Then
     SYSTEM, Administrators and ``user_sid`` each get full control, which
-    every file and folder below inherits (`_OWNER_ONLY_SDDL_GRANTEES`).
-    Nothing else stays: no inherited entry, since the list is protected from
+    every file and folder below inherits (`_OWNER_ONLY_SDDL_GRANTEES`); a
+    ``user_sid`` that is SYSTEM or Administrators (`_sddl_forms`) gets no
+    second grant. Nothing else stays: no inherited entry, since the list is protected from
     its parent's, and no other allow entry, such as OWNER RIGHTS or a grant
     to another account, whoever added it. An entry with a condition goes,
     whether it allows or denies, and so does an object deny entry (``OD``):
@@ -3455,7 +3463,9 @@ def owner_only_sddl(*, current: str, user_sid: str) -> str:
         for entry in (read.entries if read else [])
         if entry is not None and entry.kind == "D" and "ID" not in entry.flags
     ]
-    grants = [f"(A;OICI;FA;;;{sid})" for sid in (*_OWNER_ONLY_SDDL_GRANTEES, user_sid)]
+    # A process that runs as SYSTEM or as Administrators is granted already.
+    user = [] if _sddl_forms(user_sid) & set(_OWNER_ONLY_SDDL_GRANTEES) else [user_sid]
+    grants = [f"(A;OICI;FA;;;{sid})" for sid in (*_OWNER_ONLY_SDDL_GRANTEES, *user)]
     return "D:PAI" + "".join([*denials, *grants])
 
 
@@ -3505,12 +3515,67 @@ def _sddl_is_owner_only(*, sddl: str, user_sid: str) -> bool:
     return all(forms & granted for forms in owners)
 
 
+#: SDDL's aliases for the accounts of this machine with RID 500, the
+#: built-in Administrator, and 501, the built-in Guest.
+_LOCAL_ACCOUNT_ALIASES = {"500": "LA", "501": "LG"}
+
+
 def _sddl_forms(sid: str) -> set[str]:
-    """The ways SDDL can write ``sid``: the account with RID 500 is ``LA`` and
-    the one with RID 501 ``LG``, as a CI runner's built-in Administrator shows."""
-    aliases = {"500": "LA", "501": "LG"}
-    rid = sid.rsplit("-", 1)[-1]
-    return {sid, aliases[rid]} if sid.startswith("S-1-5-21-") and rid in aliases else {sid}
+    """The ways SDDL can write ``sid``.
+
+    SYSTEM (``S-1-5-18``) is also ``SY``, and Administrators
+    (``S-1-5-32-544``) ``BA``. An account of this machine with RID 500 is
+    also ``LA``, and one with RID 501 ``LG``, as a CI runner's built-in
+    Administrator shows: its SID is the machine's account-domain SID
+    (`_machine_account_domain_sid`) plus that RID. A domain account with
+    such a RID is not: ``LA`` and ``LG`` name only this machine's accounts.
+    Where the machine's SID can't be read, ``LA`` and ``LG`` name no form of
+    the user, so a grant to either counts as one to another account.
+    """
+    if sid == "S-1-5-18":
+        return {sid, "SY"}
+    if sid == "S-1-5-32-544":
+        return {sid, "BA"}
+    domain, _, rid = sid.rpartition("-")
+    if sid.startswith("S-1-5-21-") and rid in _LOCAL_ACCOUNT_ALIASES and domain == _machine_account_domain_sid():
+        return {sid, _LOCAL_ACCOUNT_ALIASES[rid]}
+    return {sid}
+
+
+#: SECURITY_MAX_SID_SIZE: the largest SID, in bytes.
+_MAX_SID_BYTES = 68
+
+
+@functools.lru_cache(maxsize=1)
+def _machine_account_domain_sid() -> str | None:
+    """This machine's account-domain SID, such as ``S-1-5-21-1-2-3``, or None when Windows can't say.
+
+    The domain of the machine's own accounts carries the computer's name, so
+    LookupAccountNameW on that name gives its SID. Read once per process.
+    None off Windows.
+    """
+    try:
+        win = _win32()
+        ctypes = win.ctypes
+        from ctypes import wintypes
+
+        name = ctypes.create_unicode_buffer(256)
+        size = wintypes.DWORD(len(name))
+        if not win.kernel32.GetComputerNameW(name, ctypes.byref(size)):
+            return None
+        sid = ctypes.create_string_buffer(_MAX_SID_BYTES)
+        sid_size = wintypes.DWORD(len(sid))
+        domain = ctypes.create_unicode_buffer(256)
+        domain_size = wintypes.DWORD(len(domain))
+        use = wintypes.DWORD()
+        found = win.advapi32.LookupAccountNameW(
+            None, name.value, sid, ctypes.byref(sid_size), domain, ctypes.byref(domain_size), ctypes.byref(use)
+        )
+        if not found:
+            return None
+        return _sid_text(win=win, sid=ctypes.addressof(sid))
+    except (AttributeError, OSError):
+        return None
 
 
 def _acl_is_owner_only(*, path: Path, user_sid: str) -> bool:

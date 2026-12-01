@@ -713,6 +713,16 @@ def test_windows_leaves_an_owner_only_list_alone(tmp_path, icacls_calls, monkeyp
 #: cowork-server's list check read the same strings.
 _OWNER_ONLY = f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})"
 
+#: The account-domain SID of the machine the SDDL cases below run on: the
+#: user (`_USER`) is one of its accounts.
+_MACHINE = "S-1-5-21-1-2-3"
+
+
+@pytest.fixture
+def machine_sid(monkeypatch):
+    """Read `_MACHINE` as this machine's account-domain SID, which only Windows can give, so LA and LG can name its accounts."""
+    monkeypatch.setattr(f"{_HELPER}._machine_account_domain_sid", lambda: _MACHINE)
+
 
 @pytest.mark.parametrize(("sddl", "user_sid", "expected"), [
     (_OWNER_ONLY, _USER, True),
@@ -748,7 +758,7 @@ _OWNER_ONLY = f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})"
     # SYSTEM and Administrators by their SIDs rather than the aliases Windows writes.
     (f"D:PAI(A;OICI;FA;;;S-1-5-18)(A;OICI;FA;;;S-1-5-32-544)(A;OICI;FA;;;{_USER})", _USER, True),
 ])
-def test_an_owner_only_list_is_read_from_its_sddl(sddl, user_sid, expected):
+def test_an_owner_only_list_is_read_from_its_sddl(machine_sid, sddl, user_sid, expected):
     """Protected, nothing inherited, full control for SYSTEM, Administrators
     and the user, and no grant to anyone else, OWNER RIGHTS included."""
     from anton.utils.private_dir import _sddl_is_owner_only
@@ -867,13 +877,52 @@ def test_windows_a_list_it_cannot_read_whole_refuses_the_folder_before_any_chang
     ("S-1-5-21-1-2-3-500", "LA", True),
     ("S-1-5-21-1-2-3-501", "LG", True),
     ("S-1-5-21-1-2-3-1001", "LA", False),
+    # A domain account with RID 500 or 501 is not the local one SDDL names LA or LG.
+    ("S-1-5-21-9-9-9-500", "LA", False),
 ])
-def test_an_owner_only_list_reads_the_users_sddl_alias(sid, alias, expected):
-    """SDDL writes the built-in Administrator, as a CI runner runs, as LA."""
+def test_an_owner_only_list_reads_the_users_sddl_alias(machine_sid, sid, alias, expected):
+    """SDDL writes the built-in Administrator of this machine, as a CI runner runs, as LA."""
     from anton.utils.private_dir import _sddl_is_owner_only
 
     sddl = f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{alias})"
     assert _sddl_is_owner_only(sddl=sddl, user_sid=sid) is expected
+
+
+@pytest.mark.parametrize("user", ["S-1-5-18", "S-1-5-32-544"], ids=["system", "administrators"])
+def test_the_list_written_for_system_or_administrators_passes_as_windows_writes_it_back(user):
+    """Windows writes SYSTEM back as SY and Administrators as BA, and a service runs as SYSTEM.
+
+    The list holds no second grant for such a user, and the check reads the
+    alias as the user, so the next start doesn't apply the list again.
+    """
+    from anton.utils.private_dir import _sddl_is_owner_only, owner_only_sddl
+
+    built = owner_only_sddl(current=_INHERITED_SDDL, user_sid=user)
+
+    assert built == "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+    assert _sddl_is_owner_only(sddl="D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", user_sid=user) is True
+
+
+@pytest.mark.parametrize(
+    ("user", "alias", "expected"),
+    [("S-1-5-21-9-9-9-501", "LG", False), ("S-1-5-21-1-2-3-500", "LA", True)],
+    ids=["domain-guest", "local-administrator"],
+)
+def test_a_read_grant_to_la_or_lg_counts_as_the_users_only_for_an_account_of_this_machine(machine_sid, user, alias, expected):
+    """LG on a domain user's folder grants this machine's Guest, another account, though the user's RID is 501 too."""
+    from anton.utils.private_dir import _sddl_is_owner_only
+
+    sddl = f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{user})(A;OICI;0x1200a9;;;{alias})"
+    assert _sddl_is_owner_only(sddl=sddl, user_sid=user) is expected
+
+
+def test_la_and_lg_name_no_one_where_the_machines_sid_cannot_be_read(monkeypatch):
+    """Without the machine's SID the alias can't be tied to the user, so it counts as another account."""
+    from anton.utils.private_dir import _sddl_is_owner_only
+
+    monkeypatch.setattr(f"{_HELPER}._machine_account_domain_sid", lambda: None)
+
+    assert _sddl_is_owner_only(sddl="D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;LA)", user_sid="S-1-5-21-1-2-3-500") is False
 
 
 def test_the_system_folder_comes_from_windows_and_not_the_environment(monkeypatch):
