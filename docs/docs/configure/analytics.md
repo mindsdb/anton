@@ -43,7 +43,7 @@ To stop CLI usage events from startup, run this in your shell before launching A
 export ANTON_ANALYTICS_ENABLED=false
 ```
 
-To use a workspace setting, add `ANTON_ANALYTICS_ENABLED=false` to its `.anton/.env` and launch Anton from that workspace. With `anton --folder` started elsewhere, the startup event uses the launch directory's configuration. Global files can override the workspace value at startup. Of the global files, `~/.cowork/.env` takes precedence over `~/.anton/.env` when both set the same variable. See the [configuration order](/configure/env-vars#the-env-loading-chain).
+To use a workspace setting, add `ANTON_ANALYTICS_ENABLED=false` to its `.anton/.env` and launch Anton from that workspace. With `anton --folder` started elsewhere, the CLI ignores the workspace's `ANTON_ANALYTICS_ENABLED` for most usage events, including session events. Set it in your shell or in the launch directory's `.anton/.env` instead. Global files can override the workspace value at startup. Of the global files, `~/.cowork/.env` takes precedence over `~/.anton/.env` when both set the same variable. See the [configuration order](/configure/env-vars#the-env-loading-chain).
 
 In Cowork desktop, turn off agent usage events in Settings and restart the app. This stops the local agent's events, including browser tool events. The desktop app continues sending its own analytics.
 

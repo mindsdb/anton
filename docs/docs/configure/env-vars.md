@@ -19,7 +19,7 @@ At startup, Anton reads the following files in order. A later file overrides an 
 3. `~/.anton/.env`
 4. `~/.cowork/.env`
 
-Shell environment variables take precedence over all four files. With `anton --folder`, the CLI loads the selected workspace's environment after the startup event. To stop usage events from startup with any launch directory, export `ANTON_ANALYTICS_ENABLED=false` in your shell before running Anton.
+Shell environment variables take precedence over all four files. With `anton --folder`, the CLI ignores the selected workspace's `ANTON_ANALYTICS_ENABLED` for most usage events. To stop usage events with any launch directory, export `ANTON_ANALYTICS_ENABLED=false` in your shell before running Anton, or set it in the launch directory's `.anton/.env`.
 
 Setup flows save LLM and search provider keys globally so you can use them across workspaces. Workspace-specific settings go in the local file.
 
