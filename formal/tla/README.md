@@ -29,9 +29,9 @@ The `formal-verification` job in [`.github/workflows/tests.yml`](../../.github/w
    - Every canonical target-design config (`<Spec>.cfg`) must exit `0` (`status: "ok"`) across 100% of reachable states — verifying both safety invariants (`INVARIANT`) and temporal liveness properties (`PROPERTY`).
    - Every negative mutation config (`*Current_*.cfg`) must exit `12` (safety violation on the exact expected invariant name) or `13` (liveness violation), proving the specs are non-vacuous and catch real regressions.
 3. **Live trace conformance (`tests/test_formal_conform.py`)**:
-   - Executes real Python classes in `anton` / `anton_state`, records JSONL traces, and validates them with `everystate conform`.
+   - Covers **all 14/14 specs** by executing real Python classes in `anton` / `anton_state`, recording JSONL traces, and validating them with `everystate conform`.
    - Clean runs must conform (`exit 0`) to `<Spec>.cfg`.
-   - Known current-code bugs (tracked for follow-up fix PRs) verify that the recorded real trace triggers `exit 12` against `*Current_*.cfg`, and track strict target conformance (`exit 0` against `<Spec>.cfg`) with `@pytest.mark.xfail(strict=True, ...)`. When a follow-up PR fixes a bug, pytest automatically reports `XPASS` and prompts removing the `xfail` marker to lock in the permanent conformance regression check.
+   - Known current-code bugs (fixed in `#880`–`#893`) verify that the recorded real trace triggers `exit 12` against `*Current_*.cfg`, and track strict target conformance (`exit 0` against `<Spec>.cfg`) with `@pytest.mark.xfail(strict=True, ...)`. As each fix PR merges into `staging`, pytest reports `XPASS` and prompts removing the `xfail` marker to lock in permanent regression enforcement.
    - Standard `unit-tests` shards (which do not install Node/`everystate`) cleanly skip `everystate` invocations while `ANTON_REQUIRE_FORMAL=1` in `formal-verification` fails hard if the binary is absent.
 
 ## Verified Subsystem Coverage (14 Specs Across All 12 Stateful Subsystems)

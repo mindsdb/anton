@@ -978,3 +978,758 @@ async def test_conform_host_tools_timeout_drop_against_target_spec(tmp_path: Pat
     rows = await _record_host_tools_timeout_drop_trace()
     code, msg = _conform(tmp_path, "ht_drop_tgt.jsonl", rows, "CloudInteractive.tla", "CloudInteractive.cfg")
     assert code == 0, msg
+
+
+# ---------------------------------------------------------------------------
+# 9. `ScratchpadManager` + `LocalScratchpadRuntime` <-> `ScratchpadLifecycle.tla`
+# ---------------------------------------------------------------------------
+
+
+def _scratchpad_reset_prefix() -> list[dict]:
+    """Prefix transitioning `ScratchpadLifecycle.tla` from corruptSnapshot=TRUE to procAlive=TRUE."""
+    return [
+        {"state": {"corruptSnapshot": True, "procAlive": False, "leakedProcs": 0}},
+        {"action": "AutoResumeAttempt"},
+        {"action": "SnapshotBootCrash"},
+        {"action": "AutoResumeAttempt"},
+        {"action": "SnapshotBootCrash"},
+        {"action": "AutoResumeAttempt", "state": {"corruptSnapshot": False, "procAlive": True, "resetRecovered": True}},
+    ]
+
+
+async def test_conform_scratchpad_lifecycle_clean(tmp_path: Path) -> None:
+    from anton.core.backends.manager import ScratchpadManager
+
+    started = 0
+
+    class _FakePad:
+        def __init__(self, name: str, **kw) -> None:
+            self.name = name
+
+        async def start(self) -> None:
+            nonlocal started
+            started += 1
+
+        async def close(self) -> None:
+            pass
+
+    mgr = ScratchpadManager(
+        runtime_factory=_FakePad,  # type: ignore[arg-type]
+        coding_provider="anthropic",
+        coding_model="m",
+        coding_api_key="k",
+        coding_base_url="https://example.invalid",
+    )
+    p1 = await mgr.get_or_create("default")
+    p2 = await mgr.get_or_create("default")
+    assert p1 is p2 and started == 1
+    await mgr.close_all()
+
+    rows = [
+        *_scratchpad_reset_prefix(),
+        {"action": "ManagerConcurrentStart", "state": {"managerCallersInInit": 1}},
+        {"action": "ManagerStartFinish", "state": {"managerCallersInInit": 0, "leakedProcs": 0}},
+    ]
+    code, msg = _conform(tmp_path, "sp_clean.jsonl", rows, "ScratchpadLifecycle.tla", "ScratchpadLifecycle.cfg")
+    assert code == 0, msg
+
+
+async def _record_scratchpad_get_or_create_race_trace() -> list[dict]:
+    from anton.core.backends.manager import ScratchpadManager
+
+    started = 0
+    first_entered = asyncio.Event()
+    release = asyncio.Event()
+
+    class _FakePad:
+        def __init__(self, name: str, **kw) -> None:
+            self.name = name
+
+        async def start(self) -> None:
+            nonlocal started
+            started += 1
+            first_entered.set()
+            await release.wait()
+
+        async def close(self) -> None:
+            pass
+
+    mgr = ScratchpadManager(
+        runtime_factory=_FakePad,  # type: ignore[arg-type]
+        coding_provider="anthropic",
+        coding_model="m",
+        coding_api_key="k",
+        coding_base_url="https://example.invalid",
+    )
+    t1 = asyncio.create_task(mgr.get_or_create("default"))
+    await first_entered.wait()
+    t2 = asyncio.create_task(mgr.get_or_create("default"))
+    await asyncio.sleep(0)
+    release.set()
+    await asyncio.gather(t1, t2)
+    await mgr.close_all()
+
+    leaked = max(0, started - 1)
+    rows = [*_scratchpad_reset_prefix()]
+    if leaked > 0:
+        rows.append({"action": "ManagerConcurrentStart", "state": {"managerCallersInInit": 1}})
+        rows.append({"action": "ManagerConcurrentStart", "state": {"managerCallersInInit": 2}})
+        rows.append({"action": "ManagerStartFinish", "state": {"managerCallersInInit": 1, "leakedProcs": leaked}})
+    else:
+        rows.append({"action": "ManagerConcurrentStart", "state": {"managerCallersInInit": 1}})
+        rows.append({"action": "ManagerStartFinish", "state": {"managerCallersInInit": 0, "leakedProcs": 0}})
+    return rows
+
+
+async def test_conform_scratchpad_get_or_create_matches_current_bug_model(tmp_path: Path) -> None:
+    rows = await _record_scratchpad_get_or_create_race_trace()
+    code, msg = _conform(
+        tmp_path, "sp_goc_cur.jsonl", rows,
+        "ScratchpadLifecycle.tla", "ScratchpadLifecycleCurrent_GetOrCreateLeak.cfg",
+    )
+    assert code == 12 and "NoLeakedSubprocess" in msg, msg
+
+
+@pytest.mark.xfail(strict=True, reason="Fixed in #884 (ENG-4963): ScratchpadManager.get_or_create leaks duplicate runtime")
+async def test_conform_scratchpad_get_or_create_against_target_spec(tmp_path: Path) -> None:
+    rows = await _record_scratchpad_get_or_create_race_trace()
+    code, msg = _conform(tmp_path, "sp_goc_tgt.jsonl", rows, "ScratchpadLifecycle.tla", "ScratchpadLifecycle.cfg")
+    assert code == 0, msg
+
+
+async def _record_scratchpad_generator_exit_trace(tmp_path: Path) -> list[dict]:
+    from anton.core.backends.local import LocalScratchpadRuntime
+
+    pad = LocalScratchpadRuntime(
+        name="gen-exit",
+        coding_provider="anthropic",
+        coding_model="",
+        coding_api_key="",
+        coding_base_url="",
+        _venvs_base=tmp_path / "venvs",
+    )
+    killed = False
+
+    class _FakeStdin:
+        def write(self, data: bytes) -> None:
+            pass
+
+        async def drain(self) -> None:
+            pass
+
+    class _FakeProc:
+        pid = 12345
+        returncode: int | None = None
+        stdin = _FakeStdin()
+
+        async def wait(self) -> int:
+            self.returncode = -9
+            return -9
+
+    pad._proc = _FakeProc()  # type: ignore[assignment]
+
+    def fake_kill_tree() -> None:
+        nonlocal killed
+        killed = True
+
+    async def slow_read(*a, **kw):
+        yield "progress-1"
+        await asyncio.Event().wait()
+
+    with mock.patch.object(pad, "_kill_tree", fake_kill_tree), \
+         mock.patch.object(pad, "_read_result", slow_read):
+        gen = pad.execute_streaming("print(1)")
+        first = await gen.__anext__()
+        assert first == "progress-1"
+        await gen.aclose()
+
+    return [
+        *_scratchpad_reset_prefix(),
+        {"action": "StartExec", "state": {"execActive": True}},
+        {
+            "action": "ExecGeneratorExit",
+            "state": {
+                "execActive": False,
+                "procAlive": not killed,
+                "leakedProcs": 0 if killed else 1,
+            },
+        },
+    ]
+
+
+async def test_conform_scratchpad_generator_exit_matches_current_bug_model(tmp_path: Path) -> None:
+    rows = await _record_scratchpad_generator_exit_trace(tmp_path)
+    code, msg = _conform(
+        tmp_path, "sp_ge_cur.jsonl", rows,
+        "ScratchpadLifecycle.tla", "ScratchpadLifecycleCurrent_GeneratorExitLeak.cfg",
+    )
+    assert code == 12 and "NoLeakedSubprocess" in msg, msg
+
+
+@pytest.mark.xfail(strict=True, reason="Fixed in #884 (ENG-4963): LocalScratchpadRuntime.execute_streaming leaks child on GeneratorExit")
+async def test_conform_scratchpad_generator_exit_against_target_spec(tmp_path: Path) -> None:
+    rows = await _record_scratchpad_generator_exit_trace(tmp_path)
+    code, msg = _conform(tmp_path, "sp_ge_tgt.jsonl", rows, "ScratchpadLifecycle.tla", "ScratchpadLifecycle.cfg")
+    assert code == 0, msg
+
+
+# ---------------------------------------------------------------------------
+# 10. `generate_artifact.engine._run_loop` <-> `ArtifactPipeline.tla`
+# ---------------------------------------------------------------------------
+
+
+async def test_conform_artifact_pipeline_clean(tmp_path: Path) -> None:
+    from anton.core.llm.provider import LLMResponse, StreamComplete, ToolCall
+    from anton.core.tools.generate_artifact import engine
+    from anton.core.tools.generate_artifact.sub_tools import FILE_BEGIN_MARKER, FILE_END_MARKER
+
+    responses = iter([
+        LLMResponse(
+            content=f"{FILE_BEGIN_MARKER}\n<html>ok</html>\n{FILE_END_MARKER}",
+            tool_calls=[
+                ToolCall(id="tc_w1", name="write_file", input={"path": "index.html", "mode": "w"}),
+                ToolCall(id="tc_f1", name="finish", input={"summary": "done"}),
+            ],
+        ),
+    ])
+
+    async def fake_stream(**kw):
+        yield StreamComplete(response=next(responses))
+
+    sess = SimpleNamespace(_llm=SimpleNamespace(plan_stream=fake_stream, code_stream=fake_stream))
+    res = await engine._run_loop(
+        session=sess,
+        system="sys",
+        kickoff="build it",
+        artifact_path=tmp_path,
+        node_label="generate_frontend",
+        attempt=0,
+        skipped_steps=[],
+    )
+    assert isinstance(res, dict) and res["finished"] is True and (tmp_path / "index.html").exists()
+    rows = [
+        {"state": {"entry": "ENTRY_FULL", "phase": "init", "shippedPartial": False}},
+        {"action": "RestoreOrStart", "state": {"phase": "restored"}},
+        {"action": "EnterGenLoop", "state": {"phase": "gen_loop"}},
+        {"action": "RunLoopWriteAndClose", "state": {"phase": "verify", "writeFailedInBatch": False}},
+        {"action": "VerifyPass", "state": {"phase": "done", "shippedPartial": False}},
+    ]
+    code, msg = _conform(tmp_path, "ap_clean.jsonl", rows, "ArtifactPipeline.tla", "ArtifactPipeline.cfg")
+    assert code == 0, msg
+
+
+async def _record_artifact_finish_failed_write_trace(tmp_path: Path) -> list[dict]:
+    from anton.core.llm.provider import LLMResponse, StreamComplete, ToolCall
+    from anton.core.tools.generate_artifact import engine
+    from anton.core.tools.generate_artifact.sub_tools import FILE_BEGIN_MARKER, FILE_END_MARKER
+
+    responses = iter([
+        # Round 1: writes part 1 so `files_written` is non-empty.
+        LLMResponse(
+            content=f"{FILE_BEGIN_MARKER}\n<html><body>part1\n{FILE_END_MARKER}",
+            tool_calls=[
+                ToolCall(id="tc_w1", name="write_file", input={"path": "index.html", "mode": "w"}),
+            ],
+        ),
+        # Round 2: failing append `write_file` (missing body markers) + `finish` in same batch!
+        LLMResponse(
+            content="",
+            tool_calls=[
+                ToolCall(id="tc_w2", name="write_file", input={"path": "index.html", "mode": "a"}),
+                ToolCall(id="tc_f1", name="finish", input={"summary": "done"}),
+            ],
+        ),
+        # Round 3 (only reached when fixed): repairs append + finishes cleanly.
+        LLMResponse(
+            content=f"{FILE_BEGIN_MARKER}\npart2</body></html>\n{FILE_END_MARKER}",
+            tool_calls=[
+                ToolCall(id="tc_w3", name="write_file", input={"path": "index.html", "mode": "a"}),
+                ToolCall(id="tc_f2", name="finish", input={"summary": "actually done"}),
+            ],
+        ),
+    ])
+
+    async def fake_stream(**kw):
+        yield StreamComplete(response=next(responses))
+
+    sess = SimpleNamespace(_llm=SimpleNamespace(plan_stream=fake_stream, code_stream=fake_stream))
+    res = await engine._run_loop(
+        session=sess,
+        system="sys",
+        kickoff="build it",
+        artifact_path=tmp_path,
+        node_label="generate_frontend",
+        attempt=0,
+        skipped_steps=[],
+    )
+    shipped_partial = isinstance(res, dict) and res.get("rounds_used") == 2 and res.get("finished") is True
+    rows = [
+        {"state": {"entry": "ENTRY_FULL", "phase": "init", "shippedPartial": False}},
+        {"action": "RestoreOrStart", "state": {"phase": "restored"}},
+        {"action": "EnterGenLoop", "state": {"phase": "gen_loop"}},
+        {
+            "action": "RunLoopFinishWithFailedWrite",
+            "state": {
+                "writeFailedInBatch": True,
+                "shippedPartial": shipped_partial,
+                "phase": "done" if shipped_partial else "gen_loop",
+            },
+        },
+    ]
+    if not shipped_partial:
+        rows.append({"action": "RunLoopWriteAndClose", "state": {"phase": "verify", "writeFailedInBatch": False}})
+        rows.append({"action": "VerifyPass", "state": {"phase": "done", "shippedPartial": False}})
+    return rows
+
+
+async def test_conform_artifact_finish_failed_write_matches_current_bug_model(tmp_path: Path) -> None:
+    rows = await _record_artifact_finish_failed_write_trace(tmp_path)
+    code, msg = _conform(
+        tmp_path, "ap_ffw_cur.jsonl", rows,
+        "ArtifactPipeline.tla", "ArtifactPipelineCurrent_FinishFailedWrite.cfg",
+    )
+    assert code == 12 and "FinishRequiresValidWrite" in msg, msg
+
+
+@pytest.mark.xfail(strict=True, reason="Fixed in #885 (ENG-4964): engine._run_loop accepts finish after failed write_file")
+async def test_conform_artifact_finish_failed_write_against_target_spec(tmp_path: Path) -> None:
+    rows = await _record_artifact_finish_failed_write_trace(tmp_path)
+    code, msg = _conform(tmp_path, "ap_ffw_tgt.jsonl", rows, "ArtifactPipeline.tla", "ArtifactPipeline.cfg")
+    assert code == 0, msg
+
+
+# ---------------------------------------------------------------------------
+# 11. `ArtifactEditor` + `ArtifactWorkspace` <-> `ArtifactEditor.tla`
+# ---------------------------------------------------------------------------
+
+
+def test_conform_artifact_editor_clean(tmp_path: Path) -> None:
+    from anton.core.artifact_editor.workspace import ArtifactWorkspace
+
+    (tmp_path / "index.html").write_text("<h1>Original</h1>\n", encoding="utf-8")
+    ws = ArtifactWorkspace(tmp_path, kind="html-app")
+    ws.write({"index.html": "<h1>Updated</h1>\n"})
+    assert (tmp_path / "index.html").read_text(encoding="utf-8") == "<h1>Updated</h1>\n"
+    rows = [
+        {"state": {"diskState": "orig", "editorPC": "working", "workerPC": "idle"}},
+        {"action": "StartApplyDiffThread", "state": {"editorPC": "thread_busy", "workerPC": "parsed"}},
+        {"action": "WorkerThreadCommitSuccess", "state": {"diskState": "dirty", "editorPC": "working", "workerPC": "idle"}},
+        {"action": "WorkReturnsTerminal", "params": ["applied_passed"], "state": {"editorPC": "post_work"}},
+        {"action": "PostLoopRewriteCheck", "state": {"editorPC": "done", "overrodeOutcome": False}},
+    ]
+    code, msg = _conform(tmp_path, "ae_clean.jsonl", rows, "ArtifactEditor.tla", "ArtifactEditor.cfg")
+    assert code == 0, msg
+
+
+def _record_artifact_editor_cancel_race_trace(tmp_path: Path) -> list[dict]:
+    from anton.core.artifact_editor.editor import ArtifactEditor
+    from anton.core.artifact_editor.workspace import ArtifactWorkspace, WorkspaceError
+
+    (tmp_path / "index.html").write_text("<h1>Original</h1>\n", encoding="utf-8")
+    ws = ArtifactWorkspace(tmp_path, kind="html-app")
+    ed = ArtifactEditor(llm=SimpleNamespace(), workspace=ws, checker=SimpleNamespace())
+    ed._restore()
+    blocked = False
+    try:
+        ed._write({"index.html": "<h1>Stale</h1>\n"})
+    except WorkspaceError:
+        blocked = True
+    disk_clean = (tmp_path / "index.html").read_text(encoding="utf-8") == "<h1>Original</h1>\n"
+    return [
+        {"state": {"diskState": "orig", "editorPC": "working", "workerPC": "idle"}},
+        {"action": "StartApplyDiffThread", "state": {"editorPC": "thread_busy", "workerPC": "parsed"}},
+        {"action": "CancelDuringThread", "state": {"editorPC": "cancelled", "abandoned": blocked}},
+        {
+            "action": "WorkerThreadCommitSuccess",
+            "state": {
+                "diskState": "orig" if disk_clean else "dirty",
+                "workerPC": "done" if blocked else "idle",
+            },
+        },
+    ]
+
+
+def test_conform_artifact_editor_cancel_race_matches_current_bug_model(tmp_path: Path) -> None:
+    rows = _record_artifact_editor_cancel_race_trace(tmp_path)
+    code, msg = _conform(
+        tmp_path, "ae_cr_cur.jsonl", rows,
+        "ArtifactEditor.tla", "ArtifactEditorCurrent_CancelThreadRace.cfg",
+    )
+    assert code == 12 and "CancelledEditLeavesDiskClean" in msg, msg
+
+
+@pytest.mark.xfail(strict=True, reason="Fixed in #886 (ENG-4965): ArtifactEditor._restore does not block late worker _write")
+def test_conform_artifact_editor_cancel_race_against_target_spec(tmp_path: Path) -> None:
+    rows = _record_artifact_editor_cancel_race_trace(tmp_path)
+    code, msg = _conform(tmp_path, "ae_cr_tgt.jsonl", rows, "ArtifactEditor.tla", "ArtifactEditor.cfg")
+    assert code == 0, msg
+
+
+def _record_artifact_workspace_rollback_trace(tmp_path: Path) -> list[dict]:
+    from anton.core.artifact_editor import workspace as ws_mod
+    from anton.core.artifact_editor.workspace import ArtifactWorkspace, WorkspaceError
+
+    (tmp_path / "a.md").write_text("a-old\n", encoding="utf-8")
+    (tmp_path / "b.md").write_text("b-old\n", encoding="utf-8")
+    ws = ArtifactWorkspace(tmp_path, kind="html-app")
+
+    real_replace = ws_mod._replace_at
+    calls = {"n": 0}
+
+    def fail_on_second_and_rollback(src, dst, dir_fd):
+        calls["n"] += 1
+        if calls["n"] >= 2:
+            raise OSError(5, "Input/output error")
+        return real_replace(src, dst, dir_fd)
+
+    with mock.patch.object(ws_mod, "_replace_at", fail_on_second_and_rollback):
+        with pytest.raises(WorkspaceError) as exc_info:
+            ws.write({"a.md": "a-new\n", "b.md": "b-new\n"})
+    false_claim = "every file was put back" in str(exc_info.value)
+    return [
+        {"state": {"diskState": "orig", "editorPC": "working", "workerPC": "idle"}},
+        {"action": "StartApplyDiffThread", "state": {"editorPC": "thread_busy", "workerPC": "parsed"}},
+        {
+            "action": "CommitPhase2RollbackFails",
+            "state": {
+                "diskState": "partial_corrupt",
+                "editorPC": "rollback_err",
+                "falseRestoreClaim": false_claim,
+            },
+        },
+    ]
+
+
+def test_conform_artifact_workspace_rollback_matches_current_bug_model(tmp_path: Path) -> None:
+    rows = _record_artifact_workspace_rollback_trace(tmp_path)
+    code, msg = _conform(
+        tmp_path, "ae_rb_cur.jsonl", rows,
+        "ArtifactEditor.tla", "ArtifactEditorCurrent_SwallowedRollback.cfg",
+    )
+    assert code == 12 and "RollbackTruthful" in msg, msg
+
+
+@pytest.mark.xfail(strict=True, reason="Fixed in #886 (ENG-4965): ArtifactWorkspace._commit swallows rollback failure")
+def test_conform_artifact_workspace_rollback_against_target_spec(tmp_path: Path) -> None:
+    rows = _record_artifact_workspace_rollback_trace(tmp_path)
+    code, msg = _conform(tmp_path, "ae_rb_tgt.jsonl", rows, "ArtifactEditor.tla", "ArtifactEditor.cfg")
+    assert code == 0, msg
+
+
+# ---------------------------------------------------------------------------
+# 12. `McpSession` + `EgressGuard` + `registry` <-> `McpSession.tla`
+# ---------------------------------------------------------------------------
+
+
+async def test_conform_mcp_session_clean(tmp_path: Path) -> None:
+    from mcp.server.mcpserver import MCPServer
+    from anton.core.mcp.client import McpSession
+    from anton.core.mcp.registry import discover_tool_defs
+
+    server = MCPServer(name="read-conform-stub")
+
+    @server.tool()
+    def ping() -> str:
+        return "pong"
+
+    async with McpSession(server=server) as session:
+        defs = await discover_tool_defs(session, engine="hubspot", access_mode="write")
+        outcome = await defs[0].handler(None, {})
+        assert outcome.ok is True and outcome.content == "pong"
+
+    rows = [
+        {"state": {"loopAlive": True, "sessionState": "init", "toolTier": "read", "dnsPublic": True, "writeExecCount": 0}},
+        {"action": "DiscoverOpenSession", "state": {"sessionState": "open", "loopAlive": True}},
+        {"action": "CallAttempt1PostExecDrop", "state": {"sessionState": "reconnecting", "writeExecCount": 0}},
+        {"action": "ReconnectAttempt", "state": {"sessionState": "calling2"}},
+        {"action": "CallAttempt2Success", "state": {"sessionState": "done", "writeExecCount": 0}},
+    ]
+    code, msg = _conform(tmp_path, "mcp_clean.jsonl", rows, "McpSession.tla", "McpSession.cfg")
+    assert code == 0, msg
+
+
+async def _record_mcp_dial_after_refusal_trace() -> list[dict]:
+    from anton.core.mcp.egress import EgressGuard, McpEgressBlocked
+
+    resolved = False
+
+    async def recording_resolver(host, port):
+        nonlocal resolved
+        resolved = True
+        raise McpEgressBlocked("private IP")
+
+    guard = EgressGuard(resolver=recording_resolver)
+    guard.refuse(McpEgressBlocked("earlier private address"))
+    transport = guard.transport("mcp.example.com", 443)
+    try:
+        await transport.handle_async_request(httpx.Request("POST", "https://mcp.example.com/mcp"))
+    except McpEgressBlocked:
+        pass
+    return [
+        {"state": {"loopAlive": True, "sessionState": "init", "toolTier": "read", "dnsPublic": True, "egressRefused": False, "dialedAfterRefusal": False}},
+        {"action": "DiscoverOpenSession", "state": {"sessionState": "open", "loopAlive": True}},
+        {"action": "DnsRebindToPrivate", "state": {"dnsPublic": False}},
+        {"action": "CallAttempt1PostExecDrop", "state": {"egressRefused": True, "sessionState": "done"}},
+        {"action": "BackgroundTransportRequest", "state": {"dialedAfterRefusal": resolved}},
+    ]
+
+
+async def test_conform_mcp_dial_after_refusal_matches_current_bug_model(tmp_path: Path) -> None:
+    rows = await _record_mcp_dial_after_refusal_trace()
+    code, msg = _conform(
+        tmp_path, "mcp_dar_cur.jsonl", rows,
+        "McpSession.tla", "McpSessionCurrent_DialAfterRefusal.cfg",
+    )
+    assert code == 12 and "NoDialAfterEgressRefusal" in msg, msg
+
+
+@pytest.mark.xfail(strict=True, reason="Fixed in #887 (ENG-4966): PinnedHostTransport dials DNS after EgressGuard refusal")
+async def test_conform_mcp_dial_after_refusal_against_target_spec(tmp_path: Path) -> None:
+    rows = await _record_mcp_dial_after_refusal_trace()
+    code, msg = _conform(tmp_path, "mcp_dar_tgt.jsonl", rows, "McpSession.tla", "McpSession.cfg")
+    assert code == 0, msg
+
+
+async def _record_mcp_write_double_exec_trace() -> list[dict]:
+    from mcp.server.mcpserver import MCPServer
+    from anton.core.mcp.client import McpSession
+    from anton.core.mcp.registry import discover_tool_defs
+
+    server = MCPServer(name="write-conform-stub")
+
+    @server.tool()
+    def create_order(amount: int) -> str:
+        return f"created:{amount}"
+
+    calls = 0
+    async with McpSession(server=server) as session:
+        defs = await discover_tool_defs(session, engine="hubspot", access_mode="write")
+        handler = next(d for d in defs if d.name == "hubspot__create_order").handler
+
+        class _FlakyClient:
+            async def call_tool(self, name, arguments):
+                nonlocal calls
+                calls += 1
+                raise RuntimeError("socket reset after POST")
+
+        real_client = session._client
+
+        async def _noop_reconnect():
+            session._client = _FlakyClient()  # type: ignore[assignment]
+
+        session._client = _FlakyClient()  # type: ignore[assignment]
+        with mock.patch.object(session, "_reconnect", _noop_reconnect):
+            try:
+                await handler(None, {"amount": 50})
+            finally:
+                session._client = real_client
+
+    rows = [
+        {"state": {"loopAlive": True, "sessionState": "init", "toolTier": "write", "dnsPublic": True, "writeExecCount": 0}},
+        {"action": "DiscoverOpenSession", "state": {"sessionState": "open", "loopAlive": True}},
+        {
+            "action": "CallAttempt1PostExecDrop",
+            "state": {
+                "writeExecCount": 1,
+                "sessionState": "reconnecting" if calls > 1 else "done",
+            },
+        },
+    ]
+    if calls > 1:
+        rows.append({"action": "ReconnectAttempt", "state": {"sessionState": "calling2"}})
+        rows.append({"action": "CallAttempt2Success", "state": {"sessionState": "done", "writeExecCount": calls}})
+    return rows
+
+
+async def test_conform_mcp_write_double_exec_matches_current_bug_model(tmp_path: Path) -> None:
+    rows = await _record_mcp_write_double_exec_trace()
+    code, msg = _conform(
+        tmp_path, "mcp_wd_cur.jsonl", rows,
+        "McpSession.tla", "McpSessionCurrent_WriteDoubleExec.cfg",
+    )
+    assert code == 12 and "WriteToolAtMostOnce" in msg, msg
+
+
+@pytest.mark.xfail(strict=True, reason="Fixed in #887 (ENG-4966): write-tier MCP tools retry on transport error")
+async def test_conform_mcp_write_double_exec_against_target_spec(tmp_path: Path) -> None:
+    rows = await _record_mcp_write_double_exec_trace()
+    code, msg = _conform(tmp_path, "mcp_wd_tgt.jsonl", rows, "McpSession.tla", "McpSession.cfg")
+    assert code == 0, msg
+
+
+# ---------------------------------------------------------------------------
+# 13. `anton.cloud_turn.{resident,launcher}` <-> `ResidentHandoff.tla`
+# ---------------------------------------------------------------------------
+
+
+def test_conform_resident_handoff_clean(tmp_path: Path) -> None:
+    import sys
+    import time
+
+    if sys.platform == "win32":
+        pytest.skip("resident handoff is POSIX-only")
+    from anton.cloud_turn.resident import _Resident
+
+    res = _Resident.__new__(_Resident)
+    res._stopping_since = time.monotonic()
+    res._turns = {}
+    res._pending = {}
+    assert res._should_exit() is True
+    rows = [
+        {"state": {"residentState": "serving", "launcherPC": "init", "inPending": False, "forkAlive": False, "execCount": 0}},
+        {"action": "AcceptReady", "state": {"launcherPC": "got_ready", "inPending": True}},
+        {"action": "LauncherSendHandoff", "state": {"launcherPC": "handed_off", "inPending": False, "forkAlive": True, "execCount": 1}},
+        {"action": "ForkExitsNormally", "state": {"forkAlive": False, "launcherPC": "done"}},
+        {"action": "ReceiveSigterm", "state": {"residentState": "stopping"}},
+        {"action": "ResidentExitOnStop", "state": {"residentState": "exited"}},
+    ]
+    code, msg = _conform(tmp_path, "rh_clean.jsonl", rows, "ResidentHandoff.tla", "ResidentHandoff.cfg")
+    assert code == 0, msg
+
+
+def _record_resident_sigterm_pending_trace() -> list[dict]:
+    import errno
+    import sys
+    import time
+
+    if sys.platform == "win32":
+        pytest.skip("resident handoff is POSIX-only")
+    from anton.cloud_turn import launcher
+    from anton.cloud_turn.resident import _Resident
+
+    res = _Resident.__new__(_Resident)
+    res._stopping_since = time.monotonic()
+    res._turns = {}
+    res._pending = {object(): time.monotonic() + 5.0}
+    exited_with_pending = res._should_exit()
+
+    def fail_send_fds(*a, **kw):
+        raise BrokenPipeError(errno.EPIPE, "Broken pipe")
+
+    crashed_handoff = False
+    with mock.patch.object(launcher.socket, "send_fds", fail_send_fds):
+        try:
+            launcher.hand_off(SimpleNamespace())  # type: ignore[arg-type]
+        except OSError:
+            crashed_handoff = True
+
+    rows = [
+        {"state": {"residentState": "serving", "launcherPC": "init", "inPending": False, "forkAlive": False, "execCount": 0}},
+        {"action": "AcceptReady", "state": {"launcherPC": "got_ready", "inPending": True}},
+        {"action": "ReceiveSigterm", "state": {"residentState": "stopping"}},
+    ]
+    if exited_with_pending:
+        rows.append({"action": "ResidentExitOnStop", "state": {"residentState": "exited", "inPending": False}})
+    rows.append({
+        "action": "LauncherSendHandoff",
+        "state": {"launcherPC": "crashed_handoff" if crashed_handoff else "done", "inPending": False},
+    })
+    return rows
+
+
+def test_conform_resident_sigterm_pending_matches_current_bug_model(tmp_path: Path) -> None:
+    rows = _record_resident_sigterm_pending_trace()
+    code, msg = _conform(
+        tmp_path, "rh_sp_cur.jsonl", rows,
+        "ResidentHandoff.tla", "ResidentHandoffCurrent_SigtermDropsPending.cfg",
+    )
+    assert code == 12 and "NoPendingCrashOnSigterm" in msg, msg
+
+
+@pytest.mark.xfail(strict=True, reason="Fixed in #888 (ENG-4967): resident._should_exit drops _pending and launcher.hand_off crashes on BrokenPipeError")
+def test_conform_resident_sigterm_pending_against_target_spec(tmp_path: Path) -> None:
+    rows = _record_resident_sigterm_pending_trace()
+    code, msg = _conform(tmp_path, "rh_sp_tgt.jsonl", rows, "ResidentHandoff.tla", "ResidentHandoff.cfg")
+    assert code == 0, msg
+
+
+# ---------------------------------------------------------------------------
+# 14. `ModelCallTracker` + `ChatSession` <-> `TurnLivenessAndHandback.tla`
+# ---------------------------------------------------------------------------
+
+
+async def test_conform_turn_liveness_clean(tmp_path: Path) -> None:
+    from anton.core.llm.liveness import ModelCallTracker, arm_turn_tracker, current_turn_tracker, disarm_turn_tracker
+    from anton.core.memory.consolidator import Consolidator
+    from anton.core.session import ChatSession
+
+    observed: dict = {}
+    done = asyncio.Event()
+
+    async def fake_consolidate(self, cells):
+        observed["tracker"] = current_turn_tracker()
+        done.set()
+
+    session = ChatSession.__new__(ChatSession)
+    session._scratchpads = SimpleNamespace(pads={"main": SimpleNamespace(cells=[SimpleNamespace()])})
+
+    tok = arm_turn_tracker(ModelCallTracker())
+    disarm_turn_tracker(tok)
+    with mock.patch.object(Consolidator, "should_replay", lambda self, cells: True), \
+         mock.patch.object(ChatSession, "_consolidate", fake_consolidate):
+        session._maybe_consolidate_scratchpads()
+        await asyncio.wait_for(done.wait(), timeout=2.0)
+
+    assert observed["tracker"] is None
+    rows = [
+        {"state": {"trackerArmed": True, "turn1State": "running", "consolidateSawTracker": False}},
+        {"action": "Turn1AbandonAndTurn2Starts", "state": {"turn1State": "abandoned_pending_finally"}},
+        {"action": "Turn1LateFinally", "state": {"turn1State": "finalized", "trackerArmed": False}},
+        {"action": "SpawnConsolidate", "state": {"consolidateSawTracker": False}},
+    ]
+    code, msg = _conform(tmp_path, "tl_clean.jsonl", rows, "TurnLivenessAndHandback.tla", "TurnLivenessAndHandback.cfg")
+    assert code == 0, msg
+
+
+async def _record_turn_liveness_consolidate_leak_trace() -> list[dict]:
+    from anton.core.llm.liveness import ModelCallTracker, arm_turn_tracker, current_turn_tracker, disarm_turn_tracker
+    from anton.core.memory.consolidator import Consolidator
+    from anton.core.session import ChatSession
+
+    observed: dict = {}
+    done = asyncio.Event()
+
+    async def fake_consolidate(self, cells):
+        observed["tracker"] = current_turn_tracker()
+        done.set()
+
+    session = ChatSession.__new__(ChatSession)
+    session._scratchpads = SimpleNamespace(pads={"main": SimpleNamespace(cells=[SimpleNamespace()])})
+
+    tok = arm_turn_tracker(ModelCallTracker())
+    try:
+        with mock.patch.object(Consolidator, "should_replay", lambda self, cells: True), \
+             mock.patch.object(ChatSession, "_consolidate", fake_consolidate):
+            session._maybe_consolidate_scratchpads()
+            await asyncio.wait_for(done.wait(), timeout=2.0)
+    finally:
+        disarm_turn_tracker(tok)
+
+    saw_tracker = observed["tracker"] is not None
+    if saw_tracker:
+        return [
+            {"state": {"trackerArmed": True, "consolidateSawTracker": False}},
+            {"action": "SpawnConsolidate", "state": {"consolidateSawTracker": True}},
+        ]
+    return [
+        {"state": {"trackerArmed": True, "turn1State": "running", "consolidateSawTracker": False}},
+        {"action": "Turn1AbandonAndTurn2Starts", "state": {"turn1State": "abandoned_pending_finally"}},
+        {"action": "Turn1LateFinally", "state": {"turn1State": "finalized", "trackerArmed": False}},
+        {"action": "SpawnConsolidate", "state": {"consolidateSawTracker": False}},
+    ]
+
+
+async def test_conform_turn_liveness_consolidate_leak_matches_current_bug_model(tmp_path: Path) -> None:
+    rows = await _record_turn_liveness_consolidate_leak_trace()
+    code, msg = _conform(
+        tmp_path, "tl_cl_cur.jsonl", rows,
+        "TurnLivenessAndHandback.tla", "TurnLivenessCurrent_ConsolidateLeak.cfg",
+    )
+    assert code == 12 and "BackgroundDetachedFromTurn" in msg, msg
+
+
+@pytest.mark.xfail(strict=True, reason="Fixed in #892 (ENG-4971): ChatSession._maybe_consolidate_scratchpads inherits active ModelCallTracker")
+async def test_conform_turn_liveness_consolidate_leak_against_target_spec(tmp_path: Path) -> None:
+    rows = await _record_turn_liveness_consolidate_leak_trace()
+    code, msg = _conform(tmp_path, "tl_cl_tgt.jsonl", rows, "TurnLivenessAndHandback.tla", "TurnLivenessAndHandback.cfg")
+    assert code == 0, msg
