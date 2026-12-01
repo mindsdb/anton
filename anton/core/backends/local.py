@@ -2307,7 +2307,16 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
             pip_settings = {}
             if installer == "pip":
                 site = Path(self._venv_dir) / ("pip.ini" if os.name == "nt" else "pip.conf")
-                pip_settings = _pip_config_settings(os.environ, installer=True, site_file=site, site_root=self._host_write_root())
+                selected = routing_env.get("PIP_CONFIG_FILE")
+                config_env = os.environ
+                workspace_root = None
+                if selected is not None and selected != os.environ.get("PIP_CONFIG_FILE"):
+                    config_env = {**os.environ, "PIP_CONFIG_FILE": selected}
+                    workspace_root = Path(self._explicit_workspace_path or self._venvs_base).absolute()
+                pip_settings = _pip_config_settings(
+                    config_env, installer=True, site_file=site, site_root=self._host_write_root(),
+                    workspace_config_root=workspace_root,
+                )
                 installer_http_proxy = routing_env.get("PIP_PROXY") or pip_settings.get("PIP_PROXY")
             options, replaced = routed_index_options(
                 routing_env, installer="uv" if uv else "pip", route=route, server_env=os.environ,
