@@ -179,3 +179,20 @@ class TestGetRecentSummaries:
         s1 = await store.start_session("task 1")
         await store.fail_session(s1, "Error")
         assert store.get_recent_summaries() == []
+
+
+async def test_concurrent_start_session_preserves_both_index_entries(tmp_path):
+    import asyncio
+
+    store1 = SessionStore(tmp_path)
+    store2 = SessionStore(tmp_path)
+
+    def run_start(store: SessionStore, task_name: str) -> str:
+        return asyncio.run(store.start_session(task_name))
+
+    sid1, sid2 = await asyncio.gather(
+        asyncio.to_thread(run_start, store1, "task-1"),
+        asyncio.to_thread(run_start, store2, "task-2"),
+    )
+    final_ids = {item["id"] for item in store1._read_index()}
+    assert sid1 in final_ids and sid2 in final_ids and len(final_ids) == 2

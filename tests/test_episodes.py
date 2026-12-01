@@ -316,3 +316,37 @@ class TestWorkspaceIsolation:
         em_a.log_turn(1, "user", "secret project A data")
 
         assert em_b.recall("secret") == []
+
+
+def test_delete_turn_rewrites_atomically_and_preserves_concurrent_append(tmp_path: Path):
+    import threading
+
+    em = EpisodicMemory(tmp_path / "episodes")
+    sid = em.start_session()
+    em.log_turn(1, "user", "turn one")
+    em.log_turn(2, "user", "turn two")
+
+    other = EpisodicMemory(tmp_path / "episodes")
+    other._session_id = sid
+    other._file = tmp_path / "episodes" / f"{sid}.jsonl"
+
+    errors: list[BaseException] = []
+
+    def append_many() -> None:
+        try:
+            for i in range(10):
+                other.log_turn(3 + i, "user", f"concurrent-{i}")
+        except BaseException as exc:
+            errors.append(exc)
+
+    t = threading.Thread(target=append_many)
+    t.start()
+    assert em.del_episode_entry(1) is True
+    t.join()
+    assert errors == []
+    recalled = {ep.content for ep in em.recall("turn") + em.recall("concurrent")}
+    assert "turn one" not in recalled
+    assert "turn two" in recalled
+    for i in range(10):
+        assert f"concurrent-{i}" in recalled
+    assert not [p for p in (tmp_path / "episodes").iterdir() if p.suffix == ".tmp"]
