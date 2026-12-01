@@ -227,3 +227,46 @@ def test_query_clamps_to_max_limit(drv, monkeypatch):
     for i in range(8):
         drv.put({"pk": "u1", "sk": f"k{i:03d}"}, if_not_exists=False, if_version=None)
     assert len(drv.query("u1", sk_prefix=None, filters=None, consistent=True, limit=1000)) == 3
+
+
+def test_unconditional_put_within_same_millisecond_bumps_version_monotonically(drv, monkeypatch):
+    """Prevent ABA lost updates when two unconditional puts land in the same millisecond."""
+    import anton_state.sqlite_driver as sd
+
+    monkeypatch.setattr(sd.time, "time", lambda: 1.001)
+    drv.put({"pk": "u1", "sk": "k1", "val": "B1"}, if_not_exists=False, if_version=None)
+    seen = drv.get("u1", "k1", consistent=True)
+    assert seen is not None
+
+    drv.put({"pk": "u1", "sk": "k1", "val": "B2"}, if_not_exists=False, if_version=None)
+    latest = drv.get("u1", "k1", consistent=True)
+    assert latest is not None and latest["_v"] > seen["_v"]
+
+    with pytest.raises(ConditionalCheckFailed):
+        drv.put({"pk": "u1", "sk": "k1", "val": "A"}, if_not_exists=False, if_version=seen["_v"])
+    assert drv.get("u1", "k1", consistent=True)["val"] == "B2"
+
+
+def test_update_with_if_version_zero_fails_on_missing_row(drv):
+    with pytest.raises(ConditionalCheckFailed):
+        drv.update("u1", "missing", set_fields={"val": "A"}, add_fields=None, if_version=0)
+    assert drv.get("u1", "missing", consistent=True) is None
+
+
+def test_put_and_delete_if_version_reject_expired_row(drv):
+    drv.put({"pk": "u1", "sk": "ttl", "val": "old", "expires_at": time.time() - 10},
+            if_not_exists=False, if_version=None)
+    # Grab the hidden row's version directly from SQLite to simulate a stale client.
+    with drv._connect() as con:
+        raw = con.execute("SELECT body FROM items WHERE pk=? AND sk=?", ("u1", "ttl")).fetchone()
+    import json
+    stale_v = json.loads(raw["body"])["_v"]
+    with pytest.raises(ConditionalCheckFailed):
+        drv.put({"pk": "u1", "sk": "ttl", "val": "zombie"}, if_not_exists=False, if_version=stale_v)
+    with pytest.raises(ConditionalCheckFailed):
+        drv.delete("u1", "ttl", if_version=stale_v)
+
+
+def test_query_clamps_negative_limit_to_zero(drv):
+    drv.put({"pk": "u1", "sk": "k1"}, if_not_exists=False, if_version=None)
+    assert drv.query("u1", sk_prefix=None, filters=None, consistent=True, limit=-1) == []

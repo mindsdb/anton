@@ -7,6 +7,7 @@ see the "zombie" — so behavior matches DynamoDB (spec §2).
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 import time
@@ -38,7 +39,7 @@ class SQLiteDriver:
         return con
 
     def _init_db(self) -> None:
-        with self._connect() as con:
+        with contextlib.closing(self._connect()) as con, con:
             con.execute(
                 "CREATE TABLE IF NOT EXISTS items ("
                 " pk TEXT NOT NULL, sk TEXT NOT NULL DEFAULT '',"
@@ -62,7 +63,7 @@ class SQLiteDriver:
     def get(self, pk: str, sk: str | None, *, consistent: bool) -> dict | None:
         validate_key(pk, sk, self.schema)
         now = time.time()
-        with self._connect() as con:
+        with contextlib.closing(self._connect()) as con:
             row = con.execute(
                 "SELECT body, expires_at FROM items WHERE pk=? AND sk=?",
                 (pk, self._sk_value(sk)),
@@ -81,23 +82,33 @@ class SQLiteDriver:
         try:
             con.execute("BEGIN IMMEDIATE")
             existing = con.execute(
-                "SELECT body FROM items WHERE pk=? AND sk=?", (pk, sk)
+                "SELECT body, expires_at FROM items WHERE pk=? AND sk=?", (pk, sk)
             ).fetchone()
+            now = time.time()
+            expired = (
+                existing is not None
+                and existing["expires_at"] is not None
+                and existing["expires_at"] < now
+            )
             cur = json.loads(existing["body"]) if existing else None
             if if_not_exists and existing is not None:
                 raise ConditionalCheckFailed(f"item already exists: {pk}/{sk}")
             if if_version is not None:
-                if cur is None or cur.get(_VERSION_ATTR) != if_version:
+                live = cur if (cur is not None and not expired) else None
+                if live is None or live.get(_VERSION_ATTR) != if_version:
                     raise ConditionalCheckFailed(
                         f"version mismatch on {pk}/{sk}: expected {if_version}"
                     )
-            # Server-managed version: never trust a client-supplied _v. Monotonic
-            # to prevent ABA lost-update: an optimistic-lock write -> if_version+1;
-            # any other put -> epoch-millis (practically always greater than any
-            # prior _v, so a stale if_version can't match a re-put generation).
-            # Matches the broker (plan #2).
+            # Server-managed version: never trust a client-supplied _v. Strictly
+            # monotonic to prevent ABA lost-update even within the same millisecond
+            # or after optimistic writes overtake wall-clock millis.
             stored = {k: v for k, v in item.items() if k != _VERSION_ATTR}
-            stored[_VERSION_ATTR] = (if_version + 1) if if_version is not None else int(time.time() * 1000)
+            prev_v = cur.get(_VERSION_ATTR, 0) if cur is not None else 0
+            stored[_VERSION_ATTR] = (
+                (if_version + 1)
+                if if_version is not None
+                else max(prev_v + 1, int(now * 1000))
+            )
             body = json.dumps(stored, separators=(",", ":"), ensure_ascii=False)
             expires = self._expires_of(stored)
             con.execute(
@@ -123,9 +134,14 @@ class SQLiteDriver:
             con.execute("BEGIN IMMEDIATE")
             if if_version is not None:
                 existing = con.execute(
-                    "SELECT body FROM items WHERE pk=? AND sk=?", (pk, skv)
+                    "SELECT body, expires_at FROM items WHERE pk=? AND sk=?", (pk, skv)
                 ).fetchone()
-                cur = json.loads(existing["body"]) if existing else None
+                expired = (
+                    existing is not None
+                    and existing["expires_at"] is not None
+                    and existing["expires_at"] < time.time()
+                )
+                cur = json.loads(existing["body"]) if (existing and not expired) else None
                 if cur is None or cur.get(_VERSION_ATTR) != if_version:
                     raise ConditionalCheckFailed(
                         f"version mismatch on {pk}/{skv}: expected {if_version}"
@@ -172,9 +188,9 @@ class SQLiteDriver:
         # would otherwise return everything locally and silently truncate in prod.
         sql = "SELECT body FROM items WHERE " + " AND ".join(where) + " ORDER BY pk, sk"
         sql += " LIMIT ?"
-        params.append(DEFAULT_QUERY_LIMIT if limit is None else min(limit, MAX_QUERY_LIMIT))
+        params.append(DEFAULT_QUERY_LIMIT if limit is None else max(0, min(limit, MAX_QUERY_LIMIT)))
 
-        with self._connect() as con:
+        with contextlib.closing(self._connect()) as con:
             rows = con.execute(sql, params).fetchall()
         return [json.loads(r["body"]) for r in rows]
 
@@ -242,7 +258,7 @@ class SQLiteDriver:
             check_number(v, f"add_fields[{k!r}]")
 
         def mut(item):
-            if if_version is not None and item.get(_VERSION_ATTR, 0) != if_version:
+            if if_version is not None and (_VERSION_ATTR not in item or item[_VERSION_ATTR] != if_version):
                 raise ConditionalCheckFailed(f"version mismatch on {pk}/{sk}: expected {if_version}")
             for k, v in (set_fields or {}).items():
                 item[k] = v
@@ -255,7 +271,7 @@ class SQLiteDriver:
     def sweep_expired(self) -> int:
         """Lazy physical cleanup of expired items (not called on the hot path)."""
         now = time.time()
-        with self._connect() as con:
+        with contextlib.closing(self._connect()) as con, con:
             cur = con.execute(
                 "DELETE FROM items WHERE expires_at IS NOT NULL AND expires_at < ?", (now,)
             )
