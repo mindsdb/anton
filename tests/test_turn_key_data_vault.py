@@ -369,5 +369,39 @@ def test_transient_5xx_is_not_permanently_negative_cached(monkeypatch):
     assert ("hubspot", "main") not in vault._cache
 
     server_up[0] = True
+    monkeypatch.setattr("anton.core.datasources.data_vault._TRANSIENT_BACKOFF_SECONDS", 0.0)
+    vault._transient_until.clear()
     res = vault.load("hubspot", "main")
     assert res is not None and res["access_token"] == "tok-live"
+
+
+@pytest.mark.parametrize("code", [401, 403])
+def test_permanent_auth_failure_is_negative_cached(monkeypatch, code):
+    import urllib.error
+
+    vault = TurnKeyDataVault({"turn_key": "tk-1", "connections": [{"engine": "hubspot", "name": "main"}]})
+    calls = []
+
+    def fake_minds_request(url, key, **kw):
+        calls.append(url)
+        raise urllib.error.HTTPError(url, code, "denied", hdrs=None, fp=None)  # type: ignore[arg-type]
+
+    monkeypatch.setattr("anton.minds_client.minds_request", fake_minds_request)
+    assert vault.load("hubspot", "main") is None
+    assert vault.load("hubspot", "main") is None
+    assert len(calls) == 1
+
+
+def test_transient_failure_is_backed_off_briefly(monkeypatch):
+    vault = TurnKeyDataVault({"turn_key": "tk-1", "connections": [{"engine": "hubspot", "name": "main"}]})
+    calls = []
+
+    def hang(url, key, **kw):
+        calls.append(url)
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr("anton.minds_client.minds_request", hang)
+    assert vault.load("hubspot", "main") is None
+    assert vault.load("hubspot", "main") is None
+    assert len(calls) == 1  # second lookup inside the backoff window skips auth
+    assert ("hubspot", "main") not in vault._cache

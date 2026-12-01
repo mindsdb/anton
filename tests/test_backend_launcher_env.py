@@ -1,5 +1,6 @@
 import os
 import sys
+import tempfile
 import threading
 from pathlib import Path
 
@@ -405,3 +406,51 @@ async def test_backend_launcher_reaps_proc_on_cancel_during_readiness(tmp_path, 
         await task
     assert terminated is True and waited is True
     assert "my-app" not in tracked
+
+
+def test_anton_state_copy_fallback_refreshes_after_upgrade(monkeypatch, tmp_path):
+    """Without symlink support the copied package must be replaced when the
+    installed anton_state changes, not kept forever."""
+    import anton_state
+
+    pkg = tmp_path / "pkg" / "anton_state"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("VERSION = 1\n")
+    monkeypatch.setattr(anton_state, "__file__", str(pkg / "__init__.py"))
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path / "tmp"))
+    (tmp_path / "tmp").mkdir()
+
+    def no_symlink(self, *a, **kw):
+        raise OSError("symlinks unavailable")
+
+    monkeypatch.setattr(Path, "symlink_to", no_symlink)
+
+    root = Path(_anton_state_pythonpath_dir())
+    assert (root / "anton_state" / "__init__.py").read_text() == "VERSION = 1\n"
+
+    (pkg / "__init__.py").write_text("VERSION = 22\n")
+    root = Path(_anton_state_pythonpath_dir())
+    assert (root / "anton_state" / "__init__.py").read_text() == "VERSION = 22\n"
+    assert not [p for p in root.iterdir() if p.name != "anton_state"]
+
+
+def test_anton_state_root_is_private_per_user():
+    if not hasattr(os, "getuid"):
+        return
+    d = Path(_anton_state_pythonpath_dir())
+    assert str(os.getuid()) in d.name
+    assert d.stat().st_uid == os.getuid()
+    assert d.stat().st_mode & 0o022 == 0
+
+
+def test_anton_state_root_refuses_group_writable_dir(monkeypatch, tmp_path):
+    if not hasattr(os, "getuid"):
+        return
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
+    bad = tmp_path / f"anton_state_pp_{os.getuid()}"
+    bad.mkdir()
+    bad.chmod(0o777)
+    import pytest
+
+    with pytest.raises(OSError):
+        _anton_state_pythonpath_dir()
