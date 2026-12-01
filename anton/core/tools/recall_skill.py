@@ -55,14 +55,20 @@ _INPUT_SCHEMA = {
 
 
 def _hidden_labels(session) -> frozenset[str]:
-    """Skills this session must not load: `reading-files` where its libraries
-    aren't installed (`ChatSession._reading_files_offered`), and the built-in
-    `browser` where the tool registry has no browser tool, the same test the
-    prompt's skill list uses (`ChatSystemPromptBuilder.build`). A user's own
-    skill named `browser` shadows the built-in and stays. Hiding one from the
-    prompt's list alone isn't enough: a recall by name, or a near-miss that
-    resolves to it, would still steer the agent to imports that fail here or
-    to a tool it doesn't have."""
+    """Skills this session must not load:
+
+    - `reading-files` where its libraries aren't installed
+      (`ChatSession._reading_files_offered`);
+    - the built-in `browser` where the tool registry has no browser tool, the
+      same test the prompt's skill list uses (`ChatSystemPromptBuilder.build`).
+      A user's own skill named `browser` shadows the built-in and stays;
+    - `inline-pages` where the host did not declare `inline_visuals`
+      (ENG-4904): nothing there draws inline charts or widgets.
+
+    Hiding a skill from the prompt's list alone isn't enough: a recall by
+    name, or a near-miss that resolves to it, would still load it."""
+    from anton.core.llm.prompt_builder import INLINE_PAGES_SKILL, renders_chart_blocks
+
     hidden: set[str] = set()
     offered = getattr(session, "_reading_files_offered", None)
     if callable(offered) and not offered():
@@ -72,6 +78,8 @@ def _hidden_labels(session) -> frozenset[str]:
     if (registry is not None and not any(tool.name == "browser" for tool in registry.get_tool_defs())
             and store is not None and store.is_builtin("browser")):
         hidden.add("browser")
+    if not renders_chart_blocks(session):
+        hidden.add(INLINE_PAGES_SKILL)
     return frozenset(hidden)
 
 

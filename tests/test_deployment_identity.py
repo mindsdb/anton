@@ -97,13 +97,14 @@ def test_default_product_lines_are_byte_identical(surface, line):
 
 
 @pytest.mark.parametrize(("surface", "digest"), [
-    (None, "1d8ff1de5720198bf31ba6663aa135c04638f53d4b223308f8a3159c851fa717"),
-    ("desktop", "626f9b8f3e44e507768ad6fb16e38305c3c0f424a3d2c6e9010a7c3234f02e62"),
-    ("web", "ef62ae57b2dc6083d1b48a93c7ba68a86c8b59069130792060dd181e61617471"),
-    ("cli", "743b63c830c7dceef9785f4f9d1c3bccc3742c534b215bb344458f9434f77f5c"),
+    (None, "8499b8ffb2b62635506ad98e085e48d324cdfd21a40c2dfabd1dee5c86db0de8"),
+    ("desktop", "f3a6e8d3b357bf60bed13cb4505076d7fbf07cd749624721e7cefe46daddb61a"),
+    ("web", "d85eeddff2d5c5125ea39bf83ae97dd82c2d4dc2afa4768260331bc1d36cc039"),
+    ("cli", "cb5c41515544be6a09ac011ce36f6099c2f1ccbdf7459501291b8e58845f63b9"),
 ])
 def test_complete_default_builder_output_is_byte_identical(surface, digest):
-    # Snapshot the current complete default prompt for each surface, including
+    # Snapshot the current complete default prompt for each surface (no host
+    # flags: ENG-4684 inline visuals are off, so these match pre-ENG-4684), including
     # shared geography guidance and session context. Update only after reviewing
     # the full assembled-prompt diff for intentional changes.
     prompt = ChatSystemPromptBuilder().build(

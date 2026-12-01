@@ -17,6 +17,7 @@ SHIPPED_LABELS = {
     "public-data-sources",
     "cowork-product",
     "reading-files",
+    "inline-pages",
 }
 
 
