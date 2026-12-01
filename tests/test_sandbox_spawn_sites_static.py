@@ -60,6 +60,8 @@ _GETATTR_MODULES = {"os", "subprocess", "asyncio"}
 #: (path under anton/, enclosing function, call, kind, reason). One entry per
 #: occurrence.
 ALLOWLIST = (
+    ("core/backends/index_proxy.py", "_keyring_cli_password", "subprocess.run", HOST,
+     "the server's own keyring command for an index password; runs no agent code and gets no agent input"),
     ("core/backends/local.py", "LocalScratchpadRuntime._create_venv", "subprocess.run", HOST,
      "uv venv on the server's own interpreter; never reached under a policy, where _uv() is None"),
     ("core/backends/local.py", "LocalScratchpadRuntime._verify_venv_python", "subprocess.run", HOST,

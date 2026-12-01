@@ -408,6 +408,19 @@ factory sets `inherit_server_env=True` (`sandbox.inherits_server_env`).
 `tests/test_sandbox_spawn_sites_static.py` fails when one of these spawns
 passes no `env=` or builds it straight from `os.environ`.
 
+For an unlocked install with the allowlist, Anton can authenticate to a
+private package index on the installer's behalf. The installer gets a
+loopback URL with a password valid for that install. The upstream index
+password stays in the server. For a named uv index, configure its URL in the
+server environment or in a user, system or explicitly selected uv config
+before the server starts. Restart the server after changing a trusted index
+URL or the proxy in pip's config.
+
+Repeated installs against the same private index can reuse downloaded and
+built wheels while the server is running. Restarting the server, changing
+the index credentials or losing the previous loopback port gives the
+installer a new cache identity.
+
 The real-Landlock tests carry the `landlock` mark. `tests/conftest.py` skips
 them where the kernel has no Landlock ABI 3, fails them instead on Linux
 under GitHub Actions or with `LANDLOCK_REQUIRED=1`, and prints the ABI in

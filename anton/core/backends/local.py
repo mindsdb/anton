@@ -27,12 +27,16 @@ from anton.core.backends.sandbox import (
     SandboxUnavailable,
     SandboxedSpawn,
     agent_env,
+    index_insecure_hosts,
+    pip_proxy_setting,
+    server_index_urls,
     index_transport,
     routed_index_options,
     overlay_for_agent_code,
     parent_value_passes,
     validate_pad_name,
 )
+from anton.core.backends.uv_config import routed_uv_config
 from anton.core.backends.wire import (
     CELL_DELIM,
     CELL_IMAGES_MARKER,
@@ -2320,36 +2324,66 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         moved: set[str] = set()
         proxies = contextlib.ExitStack()
         proxy: IndexProxy | None = None
+        installer_http_proxy: str | None = None
+        config_override: str | None = None
         # The environment as the install will see it before the allowlist: a
         # credentialed index the project .env sets is routed like one the
         # server holds, not left to lose its credentials at the filter.
         routing_env: Mapping[str, str] = os.environ
+        host_indexes: set[str] = set()
         if policy is None and not self._inherit_server_env:
             routing_env, _ = self._unsandboxed_parent_env()
+            host_indexes = server_index_urls(os.environ, "uv" if uv else "pip")
 
         def route(url: str, *, username: str | None, password: str | None) -> str:
-            nonlocal proxy
+            nonlocal proxy, installer_http_proxy
             if proxy is None:
                 # The proxy sends the server's credentials upstream, so it
                 # reaches the index as the server would: a proxy or client
                 # certificate the project .env names never joins that leg.
-                ca, client_cert, http_proxy = index_transport(os.environ, installer="uv" if uv else "pip")
-                transport = Transport(ca=ca, client_cert=client_cert, proxy=http_proxy)
+                installer = "uv" if uv else "pip"
+                ca, client_cert, http_proxy = index_transport(os.environ, installer=installer)
+                if installer == "pip" and http_proxy:
+                    # Other hosts in this install still use the configured proxy.
+                    # Only the relay receives its upstream credentials.
+                    # A login in the PIP_PROXY variable stays out of the install,
+                    # as it does for agent code. One in a pip config file is
+                    # kept: that file is readable by agent code anyway.
+                    configured = pip_proxy_setting(os.environ)
+                    installer_http_proxy = (
+                        agent_env({"PIP_PROXY": configured}).get("PIP_PROXY") if os.environ.get("PIP_PROXY") else configured
+                    )
+                transport = Transport(
+                    ca=ca,
+                    client_cert=client_cert,
+                    proxy=http_proxy,
+                    insecure_hosts=index_insecure_hosts(os.environ, installer=installer),
+                )
                 proxy = proxies.enter_context(IndexProxy(transport))
-            return proxy.route(url, username=username, password=password)
+            return proxy.route(url, username=username, password=password, host_index=url in host_indexes)
+
+        def build_routes() -> tuple[list[str], set[str], str | None]:
+            options, replaced = routed_index_options(
+                routing_env, installer="uv" if uv else "pip", route=route, server_env=os.environ
+            )
+            override = proxies.enter_context(routed_uv_config(routing_env, os.environ, route)) if uv else None
+            return options, replaced, override
 
         if policy is None and not self._inherit_server_env:
             try:
-                index_options, moved = routed_index_options(
-                    routing_env, installer="uv" if uv else "pip", route=route, server_env=os.environ
-                )
+                # Looking up a stored password may run the keyring command, so
+                # the routing stays off the event loop.
+                index_options, moved, config_override = await self._run_venv_work(build_routes)
             except BaseException:
                 proxies.close()
                 raise
         if uv:
             cmd = [uv, "pip", "install", "--python", self._venv_python, *index_options, *needed]
         else:
-            cmd = [self._venv_python, "-m", "pip", "install", "--no-input", *index_options, *needed]
+            # An empty --proxy also clears the one a pip config file sets: with
+            # a proxy of its own pip ignores NO_PROXY and would send the local
+            # index URL to it (the index proxy uses that proxy itself).
+            cmd = [self._venv_python, "-m", "pip", "install", "--no-input", *(["--proxy", ""] if proxy is not None else []), *index_options, *needed]
 
         # The proxy serves until the install has finished.
         with proxies:
@@ -2359,6 +2393,15 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                 # UTF-8 mode, so pip/uv output on a non-UTF-8 host locale doesn't
                 # come back as mojibake (ENG-824).
                 install_env = {k: v for k, v in self._unsandboxed_check_env().items() if k not in moved}
+                if uv and not self._inherit_server_env:
+                    # The routing judged the config files these two variables
+                    # select, so uv reads the same ones: the server's own.
+                    for name in ("UV_CONFIG_FILE", "UV_NO_CONFIG"):
+                        install_env.pop(name, None)
+                        if name in os.environ:
+                            install_env[name] = os.environ[name]
+                    if config_override is not None:
+                        install_env["UV_CONFIG_FILE"] = config_override
                 if proxy is not None:
                     # The installer reaches the index proxy on this computer
                     # directly, never through a corporate HTTP proxy. pip
@@ -2366,7 +2409,10 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                     # becomes the plain proxy variables, which honour it; the
                     # index proxy uses it for its own leg (index_transport).
                     if not uv:
-                        pip_proxy = install_env.pop("PIP_PROXY", None)
+                        env_proxy = install_env.pop("PIP_PROXY", None)
+                        if routing_env.get("PIP_PROXY") == os.environ.get("PIP_PROXY"):
+                            env_proxy = None  # the server's own: used below with its login
+                        pip_proxy = env_proxy or installer_http_proxy
                         if pip_proxy:
                             for name in ("HTTP_PROXY", "HTTPS_PROXY"):
                                 install_env[name] = pip_proxy
