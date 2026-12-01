@@ -3313,6 +3313,27 @@ def test_scratchpad_cleanup_preserves_files_on_a_nested_volume(tmp_path, seen_wi
 
 
 @_posix_only
+def test_scratchpad_cleanup_stops_at_a_bind_mount_on_the_same_device(tmp_path, monkeypatch, umask_022):
+    """A bind mount keeps its filesystem's device, so only its mount ID stops the cleanup from emptying it (`_remove_tree_at`)."""
+    from anton.utils import private_dir
+
+    anton_dir = tmp_path / ".anton"
+    session, _ = _scratchpad_folders(anton_dir)
+    (anton_dir / "scratchpad-sessions").chmod(0o775)
+    volume = session.parent / "volume"
+    volume.mkdir()
+    kept = volume / "dataset.csv"
+    kept.write_text("keep")
+    mounted = volume.stat()
+    monkeypatch.setattr(private_dir, "_mount_id", lambda fd: "2" if os.path.samestat(os.fstat(fd), mounted) else "1")
+
+    with pytest.raises(PermissionError, match="mount point"):
+        Workspace(tmp_path).initialize(private=True)
+    assert kept.read_text() == "keep"
+    assert not (anton_dir / _TREE_MARKER).exists()
+
+
+@_posix_only
 def test_mount_permissions_alone_do_not_trigger_scratchpad_cleanup(tmp_path, monkeypatch, umask_022):
     from anton.utils import private_dir
 
