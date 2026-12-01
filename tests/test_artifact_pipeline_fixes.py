@@ -1,0 +1,113 @@
+"""Regression tests for artifact generation write-loop and spend-guard retry fixes."""
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+
+
+async def test_artifact_write_loop_refuses_finish_when_write_file_fails_in_same_batch(tmp_path: Path) -> None:
+    from anton.core.llm.provider import LLMResponse, StreamComplete, ToolCall
+    from anton.core.tools.generate_artifact import engine
+    from anton.core.tools.generate_artifact.sub_tools import FILE_BEGIN_MARKER, FILE_END_MARKER
+
+    responses = iter([
+        LLMResponse(
+            content="",
+            tool_calls=[
+                ToolCall(id="tc_w1", name="write_file", input={"path": "index.html", "mode": "w"}),
+                ToolCall(id="tc_f1", name="finish", input={"summary": "done"}),
+            ],
+        ),
+        LLMResponse(
+            content=f"{FILE_BEGIN_MARKER}\n<html>ok</html>\n{FILE_END_MARKER}",
+            tool_calls=[
+                ToolCall(id="tc_w2", name="write_file", input={"path": "index.html", "mode": "w"}),
+                ToolCall(id="tc_f2", name="finish", input={"summary": "actually done"}),
+            ],
+        ),
+    ])
+
+    async def fake_stream(**kw):
+        yield StreamComplete(response=next(responses))
+
+    sess = SimpleNamespace(_llm=SimpleNamespace(plan_stream=fake_stream, code_stream=fake_stream))
+    res = await engine._run_loop(
+        session=sess,
+        system="sys",
+        kickoff="build it",
+        artifact_path=tmp_path,
+        node_label="generate_frontend",
+        attempt=0,
+        skipped_steps=[],
+    )
+    assert isinstance(res, dict)
+    assert res["finished"] is True
+    assert res["rounds_used"] == 2
+    assert res["summary"] == "actually done"
+    assert (tmp_path / "index.html").read_text(encoding="utf-8") == "<html>ok</html>"
+
+
+async def test_artifact_frontend_retry_stops_when_winding_down(tmp_path: Path, monkeypatch) -> None:
+    from anton.core.tools.generate_artifact import engine, orchestrator
+    from anton.core.tools.generate_artifact.spend import SpendGuard
+    from anton.core.tools.generate_artifact.state import GenState, VerifyResult
+
+    calls = 0
+
+    async def fake_run_loop(**kw):
+        nonlocal calls
+        calls += 1
+        (tmp_path / "index.html").write_text("<html>v1</html>", encoding="utf-8")
+        return {"files_written": ["index.html"], "rounds_used": 1, "summary": "ok", "finished": True}
+
+    monkeypatch.setattr(engine, "_run_loop", fake_run_loop)
+    monkeypatch.setattr(
+        orchestrator.verifiers,
+        "verify_frontend",
+        lambda *a, **kw: VerifyResult(errors=["broken chart"]),
+    )
+    sess = SimpleNamespace(spend_ceiling_reached=lambda: True, history=[], _scratchpads=None)
+    state = GenState(
+        session=sess,
+        artifact_type="html-app",
+        artifact_path=tmp_path,
+        slug="sales",
+        user_request="chart",
+        spend=SpendGuard(sess),
+    )
+    res = await orchestrator._gen_verify_frontend(state)
+    assert res is orchestrator.OVER_BUDGET
+    assert calls == 1
+    assert (tmp_path / "index.html").exists()
+
+
+async def test_artifact_backend_retry_stops_when_winding_down(tmp_path: Path, monkeypatch) -> None:
+    from anton.core.tools.generate_artifact import engine, orchestrator
+    from anton.core.tools.generate_artifact.spend import SpendGuard
+    from anton.core.tools.generate_artifact.state import GenState, VerifyResult
+
+    calls = 0
+
+    async def fake_run_loop(**kw):
+        nonlocal calls
+        calls += 1
+        (tmp_path / "backend.py").write_text("print('v1')\n", encoding="utf-8")
+        return {"files_written": ["backend.py"], "rounds_used": 1, "summary": "ok", "finished": True}
+
+    async def fake_verify_backend(*a, **kw):
+        return VerifyResult(errors=["syntax error"]), []
+
+    monkeypatch.setattr(engine, "_run_loop", fake_run_loop)
+    monkeypatch.setattr(orchestrator.verifiers, "verify_backend", fake_verify_backend)
+    sess = SimpleNamespace(spend_ceiling_reached=lambda: True, history=[], _scratchpads=None)
+    state = GenState(
+        session=sess,
+        artifact_type="html-app",
+        artifact_path=tmp_path,
+        slug="sales",
+        user_request="chart",
+        spend=SpendGuard(sess),
+    )
+    res = await orchestrator._gen_verify_backend(state)
+    assert res is orchestrator.OVER_BUDGET
+    assert calls == 1
