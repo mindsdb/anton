@@ -1223,7 +1223,7 @@ async def _gen_verify_frontend(
                     state.step_started("browser_check", attempt=attempt)
                 live = await asyncio.to_thread(
                     verifiers.verify_frontend_live, entry_file, cell_sandbox=policy,
-            read_policy=read_policy_of(getattr(state.session, "_scratchpads", None)),
+                    read_policy=read_policy_of(getattr(state.session, "_scratchpads", None)),
                     screenshot=not render_screenshots_refused(state.session),
                     previous_html=state.previous_page[1] if state.previous_page is not None else None,
                 )
@@ -1678,8 +1678,9 @@ async def _verify_app_in_browser(state: GenState) -> "str | None | object":
 
     target = prompts.FULLSTACK_FRONTEND_TARGET
     policy = _cell_sandbox(state)
+    browser_policy = read_policy_of(getattr(state.session, "_scratchpads", None)) or policy
     for attempt in range(RUNAPP_MAX_RETRIES + 1):
-        live = await asyncio.to_thread(verifiers.verify_app_live, state.app_url, cell_sandbox=policy)
+        live = await asyncio.to_thread(verifiers.verify_app_live, state.app_url, cell_sandbox=browser_policy)
         if live is None:
             reason = verifiers.browser_check_skip_reason(sandboxed=policy is not None)
             state.trace_log.node("verify_fullstack", "browser_skipped", reason)
@@ -1921,6 +1922,7 @@ def _save_checkpoint(state: GenState, stage: str) -> None:
             known_data_verified=list(state.known_data_verified),
             skipped_steps=[step.model_dump() for step in state.skipped_steps],
         ),
+        policy=read_policy_of(getattr(state.session, "_scratchpads", None)),
     )
 
 

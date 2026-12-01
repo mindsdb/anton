@@ -989,7 +989,7 @@ class ArtifactWorkspace:
         for a document package).
         """
         try:
-            fd = open_nofollow(self.folder, self._target(rel), os.O_RDONLY | _O_NONBLOCK)
+            fd = open_nofollow(self.folder.anchor, self._target(rel), os.O_RDONLY | _O_NONBLOCK)
         except (FileNotFoundError, NotADirectoryError):
             return None
         except OSError as exc:
@@ -1009,6 +1009,14 @@ class ArtifactWorkspace:
         if len(data) > limit:
             raise WorkspaceError(f"{rel}: too large")
         return data, stat.S_IMODE(st.st_mode)
+
+    def read_check_text(self, path: str, policy=None) -> str | None:
+        """Unmasked text for syntax checks, subject to the same file limits as edits."""
+        rel = _clean(path)
+        if policy is not None and not policy.allows_read(self._target(rel)):
+            raise WorkspaceError(f"{rel}: outside the files this conversation may read")
+        raw = self._read_raw(rel)
+        return raw[0].decode("utf-8", errors="replace") if raw is not None else None
 
     def _is_binary_file(self, rel: str) -> bool:
         try:

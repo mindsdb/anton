@@ -505,7 +505,7 @@ async def generate(
             "; ".join([*(f"{a.name} ({a.kind})" for a in kept), *dropped]),
         )
 
-    stored = cp.load(artifact_path)
+    stored = cp.load(artifact_path, policy=read_policy_of(getattr(session, "_scratchpads", None)))
     entry = cp.decide_entry(
         stored, request_fp=cp.request_fingerprint(user_request)
     )

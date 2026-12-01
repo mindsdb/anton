@@ -59,7 +59,12 @@ app.whenReady().then(() => {
   // "Own" scope for console errors and failed requests: the page's directory
   // for a file, the origin for a URL (the backend serves both the page and
   // its /api/*, so a failing route counts as the page's own problem).
+  const httpOnly = process.env.ANTON_HTML_LINT_HTTP_ONLY === '1';
   const isUrl = /^https?:\/\//i.test(targetPath);
+  if (httpOnly && !isUrl) {
+    app.exit(2);
+    return;
+  }
   let targetDirUrl = isUrl
     ? new URL(targetPath).origin
     : pathToFileURL(path.dirname(path.resolve(targetPath))).href;
@@ -75,6 +80,20 @@ app.whenReady().then(() => {
       webSecurity: true,
     },
   });
+
+  if (httpOnly) {
+    // Artifact files are available only through the host's checked HTTP origin.
+    // Keep every frame there or on the web, including server redirects.
+    const restrictNavigation = (event, url) => {
+      if (!/^https?:\/\//i.test(typeof url === 'string' ? url : event.url)) event.preventDefault();
+    };
+    win.webContents.on('will-navigate', restrictNavigation);
+    win.webContents.on('will-frame-navigate', restrictNavigation);
+    win.webContents.on('will-redirect', restrictNavigation);
+    win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    win.webContents.session.on('will-download', event => event.preventDefault());
+    win.webContents.session.setPermissionRequestHandler((_, __, callback) => callback(false));
+  }
 
   const hardTimeout = setTimeout(() => emitAndExit(result), HARD_TIMEOUT_MS);
 
@@ -115,7 +134,11 @@ app.whenReady().then(() => {
     try {
       url = new URL(details.url);
     } catch {
-      callback({});
+      callback({ cancel: httpOnly });
+      return;
+    }
+    if (httpOnly && !['http:', 'https:', 'data:', 'blob:', 'about:'].includes(url.protocol)) {
+      callback({ cancel: true });
       return;
     }
     const isLocal = url.protocol === 'file:';

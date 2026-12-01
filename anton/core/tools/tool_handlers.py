@@ -130,7 +130,7 @@ def resolve_artifact_store(session: "ChatSession"):
     if workspace is None:
         return None
     from anton.core.artifacts import ArtifactStore
-    return ArtifactStore(workspace.artifacts_dir)
+    return ArtifactStore(workspace.artifacts_dir, policy=read_policy_of(getattr(session, "_scratchpads", None)))
 
 
 def _track_artifact(session: "ChatSession", store, slug: str, *, summary: str = "") -> None:
@@ -766,7 +766,7 @@ def _check_pages(
                 )
                 page_checks[page.key(store)] = "unverified"
                 continue
-            findings = lint_html(page.path, cell_sandbox=None)
+            findings = lint_html(page.path, cell_sandbox=read_policy)
             if findings is None:
                 reason = (
                     "no browser on this deployment" if discover_browser() is None

@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import errno
+import os
 from pathlib import Path
 
-from anton.core.backends.sandbox import ReadPolicy, read_policy_of
+from anton.core.backends.sandbox import CellSandbox, ReadPolicy, read_policy_of
 from anton.utils.nofollow import write_text_nofollow
 
 
@@ -14,18 +15,26 @@ def artifact_io_paths(folder: Path, policy: ReadPolicy | None) -> tuple[Path, Pa
     if policy is None:
         return folder, folder
 
-    project = policy.project_dir
+    if isinstance(policy, CellSandbox):
+        # The launcher refuses linked grants and skips missing optional ones.
+        # In particular, a read-only grant must never become a write root.
+        grants = {p for p in policy._writable_dirs() if p.is_dir() and os.path.realpath(p) == str(p)}
+    else:
+        # Seatbelt also grants private cache space; artifacts belong in the project.
+        grants = {policy.project_dir}
+
     folder = folder.absolute()
     if ".." not in folder.parts:
-        if folder.is_relative_to(project):
-            return Path(project.anchor), folder
-        # The caller can spell an ancestor of the granted project through a
-        # system alias such as macOS /var. Canonicalize only up to the project.
-        # Every component below it is opened without following links.
+        for grant in grants:
+            if folder.is_relative_to(grant):
+                return Path(grant.anchor), folder
+        # A caller may spell a granted directory through an alias. Once the
+        # walk reaches that grant, keep all descendants as written for nofollow.
         for parent in (*reversed(folder.parents), folder):
-            if parent.resolve() == project:
-                return Path(project.anchor), project / folder.relative_to(parent)
-    raise PermissionError(errno.EACCES, "artifact folder outside the granted project", str(folder))
+            grant = Path(os.path.realpath(parent))
+            if grant in grants:
+                return Path(grant.anchor), grant / folder.relative_to(parent)
+    raise PermissionError(errno.EACCES, "artifact folder outside the writable grants", str(folder))
 
 
 def write_artifact_text(folder: Path, name: str, text: str, pool: object) -> None:

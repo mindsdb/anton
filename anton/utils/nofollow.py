@@ -25,6 +25,7 @@ import os
 import shutil
 import stat
 import sys
+import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -156,12 +157,8 @@ def open_append_nofollow(root: Path | str, path: Path | str) -> int:
     return fd
 
 
-def read_text_nofollow(root: Path | str, path: Path | str) -> str:
-    """Read ``path`` as UTF-8, refusing a symlink at it or any folder above it below ``root``.
-
-    On Linux and macOS the file must also be a regular file with no other
-    hard link.
-    """
+def open_read_nofollow(root: Path | str, path: Path | str) -> int:
+    """Open a regular file for reading, enforcing the same link rules as host writes."""
     fd = open_nofollow(root, path, os.O_RDONLY | _O_NONBLOCK)
     try:
         if not _IS_WINDOWS:
@@ -169,6 +166,16 @@ def read_text_nofollow(root: Path | str, path: Path | str) -> str:
     except BaseException:
         os.close(fd)
         raise
+    return fd
+
+
+def read_text_nofollow(root: Path | str, path: Path | str) -> str:
+    """Read ``path`` as UTF-8, refusing a symlink at it or any folder above it below ``root``.
+
+    On Linux and macOS the file must also be a regular file with no other
+    hard link.
+    """
+    fd = open_read_nofollow(root, path)
     with os.fdopen(fd, "r", encoding="utf-8") as handle:
         return handle.read()
 
@@ -181,10 +188,8 @@ def read_bytes_nofollow(root: Path | str, path: Path | str, *, limit: int, tail:
     is read. Raises OSError(EFBIG) when the file holds more than ``limit``
     bytes, or reads the last ``limit`` bytes when ``tail`` is set.
     """
-    fd = open_nofollow(root, path, os.O_RDONLY | _O_NONBLOCK)
+    fd = open_read_nofollow(root, path)
     with os.fdopen(fd, "rb") as handle:
-        if not _IS_WINDOWS:
-            _require_lone_regular_file(fd, shown=path)
         if tail:
             handle.seek(max(0, os.fstat(fd).st_size - limit))
             return handle.read(limit)
@@ -236,18 +241,16 @@ def create_text_nofollow(root: Path | str, path: Path | str, text: str, *, mode:
 def replace_text_nofollow(
     root: Path | str, path: Path | str, text: str, *, create_parents: bool = False, mode: int = 0o666
 ) -> None:
-    """Write ``text`` to ``<path>.tmp`` and rename it over ``path`` in the pinned parent.
+    """Atomically replace a name in its pinned parent with a fresh UTF-8 file.
 
-    Whatever holds the ``.tmp`` name (a stale file, a link, a hard link to
-    someone else's file) is unlinked first and the file is created fresh, so
-    the write never lands in an existing file. ``mode`` is the new file's
-    permission bits (before umask); Windows ignores it.
+    Each writer creates its own temporary file exclusively. Concurrent writers
+    cannot unlink each other's staged bytes. Mode is applied before umask.
     """
     _replace_nofollow(root, path, text, create_parents=create_parents, regular_only=False, mode=mode)
 
 
 def replace_bytes_nofollow(root: Path | str, path: Path | str, data: bytes) -> None:
-    """Write ``data`` to ``<path>.tmp`` and rename it over ``path`` in the
+    """Write ``data`` to a temporary file and rename it over ``path`` in the
     pinned parent, byte for byte, as `replace_text_nofollow` writes text.
 
     Refuses a ``path`` that holds anything but a regular file (a link, a
@@ -271,7 +274,7 @@ def _replace_nofollow(
     ``path`` that holds anything but a regular file, and ``mode`` is the
     new file's permission bits (before umask)."""
     parts = relative_parts(root, path)
-    tmp_name = parts[-1] + ".tmp"
+    tmp_name = f".anton-{uuid.uuid4().hex}.tmp"
     if _IS_WINDOWS:
         target = Path(path)
         if regular_only and (target.is_symlink() or (target.exists() and not target.is_file())):
@@ -279,11 +282,13 @@ def _replace_nofollow(
         if create_parents:
             target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_name(tmp_name)
-        if isinstance(data, str):
-            tmp.write_text(data, encoding="utf-8")
-        else:
-            tmp.write_bytes(data)
-        tmp.replace(target)
+        handle = tmp.open("x", encoding="utf-8") if isinstance(data, str) else tmp.open("xb")
+        try:
+            with handle:
+                handle.write(data)
+            tmp.replace(target)
+        finally:
+            tmp.unlink(missing_ok=True)
         return
     with opened_dir_nofollow(root, parts[:-1], create=create_parents) as dir_fd:
         if regular_only:
@@ -294,10 +299,6 @@ def _replace_nofollow(
             else:
                 if not stat.S_ISREG(held.st_mode):
                     raise OSError(errno.EINVAL, "not a regular file", os.fspath(path))
-        try:
-            os.unlink(tmp_name, dir_fd=dir_fd)
-        except FileNotFoundError:
-            pass
         fd = _open_at(
             tmp_name,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC,
@@ -306,9 +307,15 @@ def _replace_nofollow(
             shown=Path(path).with_name(tmp_name),
         )
         handle = os.fdopen(fd, "w", encoding="utf-8") if isinstance(data, str) else os.fdopen(fd, "wb")
-        with handle:
-            handle.write(data)
-        os.replace(tmp_name, parts[-1], src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        try:
+            with handle:
+                handle.write(data)
+            os.replace(tmp_name, parts[-1], src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        finally:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except FileNotFoundError:
+                pass
 
 
 def unlink_matching_nofollow(

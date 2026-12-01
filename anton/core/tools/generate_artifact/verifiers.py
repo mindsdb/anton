@@ -599,8 +599,8 @@ def verify_frontend_live(
     page the way the app preview does, sandbox policy or not: the browser
     runs in its own container and only the page's text leaves this process.
     Otherwise the local Electron browser loads it (`html_lint`), which a
-    sandbox policy refuses. `screenshot=False` asks the service for no
-    screenshot. `previous_html`, the page as the turn found it, asks the
+    shared-server policy refuses. Desktop checks serve allowed files over
+    HTTP. `screenshot=False` asks the service for no screenshot. `previous_html`, the page as the turn found it, asks the
     render-check service to compare the two; a loaded page's `comparison`
     carries the answer. The local browser compares nothing. A loaded page's
     `coverage` names the views the browser measured: the service's, with the
@@ -623,12 +623,10 @@ def verify_frontend_live(
     `lint_html`: Electron's `loadFile` reads a relative path against its own
     app directory, not the cwd.
     """
+    policy = read_policy if read_policy is not None else cell_sandbox
     if render_check.configured_url() is not None:
-        # The page is read in this process: held to the session's read policy
-        # (Landlock's, else the desktop's Seatbelt). `cell_sandbox` alone
-        # decides whether a local browser may load it.
         outcome = render_check.check_file(
-            entry.resolve(), cell_sandbox=read_policy if read_policy is not None else cell_sandbox,
+            entry.resolve(), cell_sandbox=policy,
             screenshot=screenshot, previous_html=previous_html,
         )
         if outcome.status == "unverified":
@@ -642,7 +640,7 @@ def verify_frontend_live(
             status="passed" if verdict.ok else "failed", verdict=verdict, screenshot=outcome.screenshot,
             coverage=outcome.coverage, views=tuple(outcome.views), comparison=outcome.comparison,
         )
-    findings = lint_html(entry.resolve(), cell_sandbox=cell_sandbox)
+    findings = lint_html(entry.absolute(), cell_sandbox=policy)
     if findings is None:
         return BrowserCheck(
             status="unverified", reason=browser_check_skip_reason(sandboxed=cell_sandbox is not None)
@@ -726,7 +724,7 @@ def _render_verdict(findings: list[RenderFinding]) -> VerifyResult:
     return VerifyResult(errors=errors)
 
 
-def verify_app_live(url: str, *, cell_sandbox: CellSandbox | None) -> VerifyResult | None:
+def verify_app_live(url: str, *, cell_sandbox: ReadPolicy | None) -> VerifyResult | None:
     """Load the fullstack page from its running backend in a headless browser.
 
     The counterpart of `verify_frontend_live` for `static/index.html`: served

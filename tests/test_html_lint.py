@@ -69,6 +69,47 @@ def test_browser_path_that_does_not_exist_yields_none(monkeypatch, broken_page: 
     assert lint_html(broken_page, cell_sandbox=None) is None
 
 
+def test_seatbelt_lint_serves_authorized_page_and_assets_over_http(tmp_path, monkeypatch):
+    import subprocess
+    from urllib.parse import urljoin
+    from urllib.error import HTTPError, URLError
+    from urllib.request import urlopen
+
+    from anton.core.artifacts import html_lint
+    from anton.core.backends.seatbelt import SeatbeltSandbox
+
+    folder = tmp_path / "project"
+    folder.mkdir()
+    page = folder / "index.html"
+    page.write_text('<html><script src="app.js"></script></html>')
+    (folder / "app.js").write_text("console.log('ready')")
+    policy = SeatbeltSandbox(project_dir=folder, private_dir=tmp_path / "private", denied_roots=(tmp_path / "denied",))
+
+    visited = []
+
+    def inspect(cmd, *, env, **kwargs):
+        target = env["ANTON_HTML_LINT_TARGET"]
+        visited.append(target)
+        assert target.startswith("http://127.0.0.1:")
+        assert env["ANTON_HTML_LINT_HTTP_ONLY"] == "1"
+        assert "COWORK_AUTH_TOKEN" not in env
+        with urlopen(target, timeout=2) as response:
+            assert response.read() == page.read_bytes()
+        with urlopen(urljoin(target, "app.js"), timeout=2) as response:
+            assert response.read() == b"console.log('ready')"
+        with pytest.raises(HTTPError) as error:
+            urlopen(urljoin(target, "/index.html"), timeout=2)
+        assert error.value.code == 404
+        return subprocess.CompletedProcess(cmd, 0, stdout="RESULT_JSON_START\n{}\nRESULT_JSON_END\n")
+
+    monkeypatch.setenv("COWORK_AUTH_TOKEN", "test-value")
+    monkeypatch.setattr(html_lint, "discover_browser", lambda: "/test/electron")
+    monkeypatch.setattr(html_lint.subprocess, "run", inspect)
+    assert lint_html(page, cell_sandbox=policy) == []
+    with pytest.raises(URLError):
+        urlopen(visited[0], timeout=2)
+
+
 @requires_browser
 def test_flags_console_error_and_missing_local_asset(broken_page: Path):
     findings = lint_html(broken_page, cell_sandbox=None)
