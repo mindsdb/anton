@@ -640,23 +640,15 @@ def _pip_config_settings(env: Mapping[str, str]) -> dict[str, str]:
     explicit = env.get("PIP_CONFIG_FILE")
     if explicit == os.devnull:
         return {}
-    home = Path.home()
+    # A user's implicit pip.conf is writable by desktop code. It cannot
+    # authorize transport settings for requests carrying host credentials.
     if sys.platform == "win32":
-        global_files = [Path(env["PROGRAMDATA"]) / "pip/pip.ini"] if env.get("PROGRAMDATA") else []
-        user_files = [home / "pip/pip.ini"]
-        if env.get("APPDATA"):
-            user_files.append(Path(env["APPDATA"]) / "pip/pip.ini")
+        files = [Path(env["PROGRAMDATA"]) / "pip/pip.ini"] if env.get("PROGRAMDATA") else []
     elif sys.platform == "darwin":
-        global_files = [Path("/Library/Application Support/pip/pip.conf")]
-        support = home / "Library/Application Support/pip"
-        user_files = [home / ".pip/pip.conf", (support if support.is_dir() else home / ".config/pip") / "pip.conf"]
+        files = [Path("/Library/Application Support/pip/pip.conf")]
     else:
-        global_files = [Path(d) / "pip/pip.conf" for d in (env.get("XDG_CONFIG_DIRS") or "/etc/xdg").split(":") if d]
-        global_files.append(Path("/etc/pip.conf"))
-        user_files = [home / ".pip/pip.conf", Path(env.get("XDG_CONFIG_HOME") or home / ".config") / "pip/pip.conf"]
-    files = global_files
-    if not explicit or not Path(explicit).exists():
-        files += user_files
+        files = [Path(d) / "pip/pip.conf" for d in (env.get("XDG_CONFIG_DIRS") or "/etc/xdg").split(":") if d]
+        files.append(Path("/etc/pip.conf"))
     if explicit:
         files.append(Path(explicit))
     # pip combines the files first, then prefers [install] over [global].
@@ -668,10 +660,15 @@ def _pip_config_settings(env: Mapping[str, str]) -> dict[str, str]:
         except (OSError, UnicodeError, configparser.Error):
             continue
         for section in settings:
-            for option in ("proxy", "cert", "client-cert", "trusted-host", "index-url", "extra-index-url", "find-links"):
-                if parser.has_option(section, option):
-                    key = "PIP_" + option.upper().replace("-", "_")
-                    settings[section][key] = parser.get(section, option).strip()
+            if not parser.has_section(section):
+                continue
+            for raw, value in parser.items(section):
+                option = raw.lower().replace("_", "-").removeprefix("--")
+                if option in ("proxy", "cert", "client-cert", "trusted-host", "index-url", "extra-index-url", "find-links"):
+                    value = value.strip()
+                    if option in ("cert", "client-cert"):
+                        value = os.path.expanduser(value)
+                    settings[section]["PIP_" + option.upper().replace("-", "_")] = value
     return settings["global"] | settings["install"]
 
 

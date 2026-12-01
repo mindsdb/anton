@@ -2264,6 +2264,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         # build code it starts, see only a local URL (routed_index_options).
         # Under a policy the credentials are stripped as before.
         index_options: list[str] = []
+        pip_source_env: dict[str, str] = {}
         moved: set[str] = set()
         proxies = contextlib.ExitStack()
         proxy: IndexProxy | None = None
@@ -2315,6 +2316,19 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                 routing_env, installer="uv" if uv else "pip", route=route, server_env=os.environ,
                 always_route=cert_indexes,
             )
+            if installer == "pip":
+                # pip appends CLI list options to its config-file list. An
+                # environment setting replaces that list with the routed URLs.
+                list_vars = {"--extra-index-url": "PIP_EXTRA_INDEX_URL", "--find-links": "PIP_FIND_LINKS"}
+                scalar_options = []
+                sources: dict[str, list[str]] = {}
+                for option, value in zip(options[::2], options[1::2]):
+                    if option in list_vars:
+                        sources.setdefault(list_vars[option], []).append(value)
+                    else:
+                        scalar_options.extend((option, value))
+                pip_source_env.update({name: " ".join(values) for name, values in sources.items()})
+                options = scalar_options
             override = (
                 proxies.enter_context(routed_uv_config(routing_env, os.environ, route, always_route=cert_indexes))
                 if uv else None
@@ -2349,6 +2363,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
             launch: SandboxedSpawn | None = None
             if policy is None:
                 install_env = {k: v for k, v in self._unsandboxed_check_env().items() if k not in moved}
+                install_env.update(pip_source_env)
                 if uv and not self._inherit_server_env:
                     # The routing judged the config files these two variables
                     # select, so uv reads the same ones: the server's own.
