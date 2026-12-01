@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import errno
 import sys
 import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+
+_WIN_LOCK_TIMEOUT_S = 30.0
+# msvcrt.locking reports a held lock as EACCES (or EDEADLOCK after its own retries).
+_WIN_CONTENTION_ERRNOS = frozenset({errno.EACCES, errno.EDEADLK})
 
 _PROCESS_LOCKS_GUARD = threading.Lock()
 _PROCESS_LOCKS: dict[Path, threading.Lock] = {}
@@ -36,12 +41,21 @@ def exclusive_lock(lock_path: Path) -> Iterator[None]:
         if sys.platform == "win32":
             import msvcrt
 
+            deadline = time.monotonic() + _WIN_LOCK_TIMEOUT_S
             while True:
                 lf.seek(0)
                 try:
                     msvcrt.locking(lf.fileno(), msvcrt.LK_NBLCK, 1)
                     break
-                except OSError:
+                except OSError as exc:
+                    # Only contention is worth retrying; anything else (e.g. a
+                    # volume without byte-range locks) must surface, not spin.
+                    if exc.errno not in _WIN_CONTENTION_ERRNOS:
+                        raise
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            f"timed out waiting for lock {lock_path}"
+                        ) from exc
                     time.sleep(0.01)
             try:
                 yield
