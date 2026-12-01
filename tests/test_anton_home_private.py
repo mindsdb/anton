@@ -3672,6 +3672,8 @@ def test_the_users_file_with_a_second_name_keeps_its_mode_only_where_the_user_li
 
     In ~/.anton itself, the file still gets a single name of its own, so
     another account that holds the other name sees nothing written later.
+    The second name comes after the one-time walk, so only the check of the
+    entries anton reads, which runs at every start, sees it.
     """
     from anton.utils.private_dir import anton_home
 
@@ -3687,6 +3689,7 @@ def test_the_users_file_with_a_second_name_keeps_its_mode_only_where_the_user_li
     lessons = folder / "lessons.md"
     lessons.write_text("# Lessons\n")
     os.chmod(lessons, 0o644)
+    anton_home()
     os.link(lessons, tmp_path / "other-name.md")
     inode = os.lstat(lessons).st_ino
 
