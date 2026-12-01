@@ -930,14 +930,18 @@ class _RootEntry(Enum):
     NOT_ROOT_MADE = "not-root-made"
     #: Root made it, and the user can use it: a folder the user can list and
     #: search, a link with one name, or a file with one name the user can
-    #: read. It counts as the user's. A link of root's, or of an
+    #: read and that no group or other account can write. It counts as the
+    #: user's. A link of root's, or of an
     #: administrator's, is first judged by where it leads
     #: (`_resolve_roots_link`), and counts only while that is
     #: `_RootLink.KEPT`.
     KEPT = "kept"
     #: Root made it, and the user can't read it: a folder the user can't
     #: both list and search, or a file with one name the user can't read.
-    #: So is a link of root's or an administrator's that leads where the
+    #: So is root's file with one name that its group or others can write:
+    #: another account may have written what it holds, and ``sudo`` makes
+    #: files 0644 or 0600, so passing it over costs nothing anton made. So
+    #: is a link of root's or an administrator's that leads where the
     #: user can't read, or nowhere (`_RootLink.PASSED_OVER`). The checks
     #: pass over it, and nothing reads it or anything in it (`left_unread`).
     PASSED_OVER = "passed-over"
@@ -990,6 +994,12 @@ def _root_made(st: os.stat_result, *, groups: frozenset[int]) -> _RootEntry:
     before anton made it private, so a file with more names counts only
     where `is_own_hard_link` says no other account can have made them, and
     a link never does.
+
+    A file with one name that its group or others can write is passed over,
+    whoever is in its group: another account may have written what it
+    holds, and the walk can't see into a file as it sees into a folder.
+    Root's folder keeps its rule, kept when the user can list and search it,
+    since the walk then checks every entry in it.
     """
     if stat.S_ISLNK(st.st_mode):
         # Where it leads is judged on its own (`_Owners.take`, `_resolve_roots_link`).
@@ -997,6 +1007,8 @@ def _root_made(st: os.stat_result, *, groups: frozenset[int]) -> _RootEntry:
     if stat.S_ISDIR(st.st_mode):
         need = stat.S_IROTH | stat.S_IXOTH
     elif stat.S_ISREG(st.st_mode) and (st.st_nlink == 1 or is_own_hard_link(st)):
+        if st.st_mode & _SHARED_WRITE_BITS:
+            return _RootEntry.PASSED_OVER
         need = stat.S_IROTH
     else:
         return _RootEntry.NOT_ROOT_MADE
@@ -1080,6 +1092,24 @@ def left_unread(path: Path) -> bool:
         if parent == key:
             return False
         key = parent
+
+
+def holds_left_unread(path: Path) -> bool:
+    """Whether a check of ``~/.anton`` passed over the entry at ``path``, a folder above it, or an entry below it (`left_unread`).
+
+    A reader that takes a folder as one whole, such as the chat's memory
+    (`anton.chat`) or one skill (`anton.core.memory.skills.SkillStore`),
+    asks this, so it reads none of a folder that holds an entry it must not
+    read. Entries are compared by `_anton_dir_key`, as `left_unread`
+    compares them, and an entry below counts by the folder's real path too,
+    as a folder the user linked elsewhere holds its entries there.
+    """
+    if not _ROOT_LEFTOVERS:
+        return False
+    if left_unread(path):
+        return True
+    below = tuple({_anton_dir_key(path) + os.sep, os.path.normcase(os.path.realpath(path)) + os.sep})
+    return any(key.startswith(below) and leftover.unread for key, leftover in _ROOT_LEFTOVERS.items())
 
 
 def root_leftover_refused(*, path: Path) -> PrivateFolderRefused:

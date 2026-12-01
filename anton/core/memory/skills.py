@@ -53,7 +53,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from anton.core.tools.skill_format import AgentSkill, dump_skill, parse_skill_dir, normalize_name, DESC_MAX
-from anton.utils.private_dir import left_unread
+from anton.utils.private_dir import holds_left_unread, left_unread
 
 logger = logging.getLogger(__name__)
 
@@ -395,11 +395,13 @@ class SkillStore:
         User skills (under `root`) shadow built-in skills with the same label;
         the shadow is logged so a silent swap of a built-in contract is at
         least visible. A user dir that exists but cannot be parsed falls back
-        to the built-in rather than dead-ending the label.
+        to the built-in rather than dead-ending the label, and so does one
+        that holds an entry the check of ``~/.anton`` passed over
+        (`holds_left_unread`), which is not read.
         """
         if self._root_listed():
             d = self._find_dir(label)
-            if d is not None:
+            if d is not None and not holds_left_unread(d):
                 try:
                     migrated = check_migrate(d, self.root)
                 except OSError:
@@ -591,12 +593,16 @@ class SkillStore:
 
         Shared walk for list_all()/list_summaries(); load() resolves single
         labels itself so it can fall back when a user dir is unreadable.
+        A user skill dir that holds an entry the check of ``~/.anton``
+        passed over (`holds_left_unread`), such as root's ``SKILL.md`` or
+        script that its group or others can write, is skipped whole, so
+        none of its files is read or migrated; `load` skips it the same way.
         """
         dirs: list[Path] = []
         seen: set[str] = set()
         if self._root_listed():
             for child in sorted(self.root.iterdir()):
-                if not child.is_dir():
+                if not child.is_dir() or holds_left_unread(child):
                     continue
                 try:
                     child = check_migrate(child, self.root)

@@ -1604,15 +1604,17 @@ async def _chat_loop(
             register_secret_vars(edef, engine=conn["engine"], name=conn["name"])
     del dreg
 
-    from anton.utils.private_dir import left_unread
+    from anton.utils.private_dir import holds_left_unread
 
     global_memory_dir = home / "memory"
     project_memory_dir = settings.workspace_path / ".anton" / "memory"
-    global_unread, project_unread = left_unread(global_memory_dir), left_unread(project_memory_dir)
+    global_unread, project_unread = holds_left_unread(global_memory_dir), holds_left_unread(project_memory_dir)
     if global_unread or project_unread:
-        # Root's, and the user can't read it, so the start passed over it and
-        # named it: this run's memory starts empty in a folder of its own.
-        # From the home folder ~/.anton/memory is the project's memory too.
+        # The start passed over the folder, or a file in it, as root's that the
+        # user can't read or that its group or others can write, and named it:
+        # this run's memory starts empty in a folder of its own, so none of
+        # root's files is read or written. From the home folder ~/.anton/memory
+        # is the project's memory too.
         stand_in = Path(tempfile.mkdtemp(prefix="anton-memory-"))
         atexit.register(shutil.rmtree, stand_in, ignore_errors=True)
         if global_unread:

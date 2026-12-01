@@ -10,7 +10,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-from anton.utils.private_dir import anton_dir_refused, host_anton_home, left_unread, require_private_dir, write_private_text
+from anton.utils.private_dir import (
+    anton_dir_refused,
+    host_anton_home,
+    left_unread,
+    require_private_dir,
+    root_leftover_refused,
+    write_private_text,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -225,7 +232,15 @@ class DataVault(Protocol):
 
 
 class LocalDataVault:
-    """File-based credential store in ~/.anton/data_vault/."""
+    """File-based credential store in ~/.anton/data_vault/.
+
+    A record the check of ``~/.anton`` passed over (`left_unread`), such as
+    root's record that its group or others can write, or root's link to a
+    file the user can't read, as running anton with sudo can leave them,
+    reads as missing: it lends no field, isn't listed, and isn't deleted. A
+    save over it refuses, naming root (`root_leftover_refused`), since the
+    save would drop what it holds.
+    """
 
     def __init__(self, vault_dir: Path | None = None) -> None:
         # The default folder sits in ~/.anton, which holds keys and memory too,
@@ -278,6 +293,8 @@ class LocalDataVault:
         """
         self._ensure_dir()
         path = self._path_for(engine, name)
+        if left_unread(path):
+            raise root_leftover_refused(path=path)
         now = datetime.now(timezone.utc).isoformat()
         # Preserve created_at across updates so the timestamp keeps
         # its original meaning. New records get now() for both.
@@ -300,7 +317,7 @@ class LocalDataVault:
     def load(self, engine: str, name: str) -> dict[str, str] | None:
         """Return the fields dict for a connection, or None if not found."""
         path = self._path_for(engine, name)
-        if self._lends_nothing() or not path.is_file():
+        if self._lends_nothing() or left_unread(path) or not path.is_file():
             return None
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -310,7 +327,7 @@ class LocalDataVault:
 
     def _read_raw(self, path: Path) -> dict[str, Any] | None:
         """Internal helper — load the full JSON record (or None on miss/error)."""
-        if self._lends_nothing() or not path.is_file():
+        if self._lends_nothing() or left_unread(path) or not path.is_file():
             return None
         try:
             return json.loads(path.read_text(encoding="utf-8"))
@@ -338,7 +355,7 @@ class LocalDataVault:
     def delete(self, engine: str, name: str) -> bool:
         """Remove a connection file. Returns True if it existed."""
         path = self._path_for(engine, name)
-        if not self._lends_nothing() and path.is_file():
+        if not self._lends_nothing() and not left_unread(path) and path.is_file():
             path.unlink()
             return True
         return False
@@ -349,7 +366,7 @@ class LocalDataVault:
             return []
         results: list[dict[str, str]] = []
         for path in sorted(self._dir.iterdir()):
-            if not path.is_file():
+            if left_unread(path) or not path.is_file():
                 continue
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))

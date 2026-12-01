@@ -26,7 +26,9 @@ class SelfAwarenessContext:
 
         A folder the check of ``~/.anton`` passed over as root's and
         unreadable (`left_unread`), as the project's folder from the home
-        folder can be, reads as empty.
+        folder can be, reads as empty, and so does a file in it that the
+        check passed over, such as root's file that its group or others can
+        write: it is left out.
 
         Returns:
             Mapping of filename to file content.
@@ -36,7 +38,7 @@ class SelfAwarenessContext:
             return result
 
         for path in sorted(self._dir.iterdir()):
-            if path.name.startswith(".") or path.is_dir():
+            if path.name.startswith(".") or left_unread(path) or path.is_dir():
                 continue
             try:
                 result[path.name] = path.read_text(encoding="utf-8")
@@ -62,7 +64,9 @@ class SelfAwarenessContext:
     def apply_updates(self, updates: list[ContextUpdate]) -> list[str]:
         """Write or delete context files. Returns list of actions taken.
 
-        Filenames are sanitized to prevent path traversal.
+        Filenames are sanitized to prevent path traversal. A file the check
+        of ``~/.anton`` passed over as root's (`left_unread`) is left as it
+        is, since a write or a delete would drop what it holds unread.
         """
         self._dir.mkdir(parents=True, exist_ok=True)
         actions: list[str] = []
@@ -74,6 +78,9 @@ class SelfAwarenessContext:
                 continue
 
             target = self._dir / safe_name
+            if left_unread(target):
+                actions.append(f"Skipped {safe_name}: it belongs to root, and anton left it unread")
+                continue
 
             if update.content is None:
                 # Delete

@@ -14,9 +14,12 @@ Public API:
 """
 from __future__ import annotations
 
+import atexit
 import errno
 import logging
 import os
+import shutil
+import tempfile
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
@@ -138,7 +141,7 @@ async def build_chat_session(
     from anton.core.memory.hippocampus import Hippocampus
     from anton.core.session import ChatSession, ChatSessionConfig, SystemPromptContext
     from anton.memory.history_store import HistoryStore
-    from anton.utils.private_dir import host_anton_home, set_private_home
+    from anton.utils.private_dir import holds_left_unread, host_anton_home, set_private_home
     from anton.workspace import Workspace
 
     try:
@@ -176,6 +179,19 @@ async def build_chat_session(
 
     global_memory_dir = host_anton_home() / "memory"
     global_memory_dir.mkdir(parents=True, exist_ok=True)
+    global_unread, project_unread = holds_left_unread(global_memory_dir), holds_left_unread(project_memory_dir)
+    if global_unread or project_unread:
+        # The check of ~/.anton passed over the folder, or a file in it, as
+        # root's that the user can't read or that its group or others can
+        # write, as the CLI's chat does (`anton.chat`): this session's memory
+        # for that scope starts empty in a folder of its own, so none of
+        # root's files is read or written.
+        stand_in = Path(tempfile.mkdtemp(prefix="anton-memory-"))
+        atexit.register(shutil.rmtree, stand_in, ignore_errors=True)
+        if global_unread:
+            global_memory_dir = stand_in
+        if project_unread:
+            project_memory_dir = stand_in
     cortex = Cortex(
         global_hc=Hippocampus(global_memory_dir),
         project_hc=Hippocampus(project_memory_dir),
