@@ -97,3 +97,23 @@ def test_the_lean_prompt_offers_public_data_follow_ups_only_with_internet_resear
 
 def test_the_lean_prompt_follows_the_ask_first_setting():
     assert _build(lean=True, act_first=True) != _build(lean=True, act_first=False)
+
+
+def test_the_lean_texts_follow_the_registered_variant_of_select_path_connect_and_publish():
+    from anton.core.tools.tool_defs import SELECT_PATH_TOOL, SELECT_PATH_TOOL_PICK_ONLY, lean_tool_description
+    from anton.tools import CONNECT_DATASOURCE_TOOL, CONNECT_DATASOURCE_TOOL_NO_CONSOLE, PUBLISH_TOOL
+
+    def lean(tool):
+        dumped = {"name": tool.name, "description": tool.description, "input_schema": tool.input_schema}
+        return lean_tool_description(dumped, {tool.name: dumped})
+
+    assert "BROWSE" in lean(SELECT_PATH_TOOL) and "attach" not in lean(SELECT_PATH_TOOL)
+    assert "attach" in lean(SELECT_PATH_TOOL_PICK_ONLY)
+    assert lean(CONNECT_DATASOURCE_TOOL) is None  # the interactive mode keeps its full text
+    assert lean(CONNECT_DATASOURCE_TOOL_NO_CONSOLE) is not None
+    assert lean(PUBLISH_TOOL) is None
+
+
+def test_the_lean_scratchpad_keeps_the_call_shapes_of_its_llm_helpers():
+    text = lean_scratchpad_description()
+    assert "system=" in text and "messages=" in text and "handle_tool=" in text

@@ -196,6 +196,7 @@ LEAN_TOOL_DESCRIPTIONS = {
         "Read a text file: an artifact's source, a project file or an attachment. Returns the first "
         "1000 lines unless you pass a range; end_line=-1 reads to the end. One call per file."
     ),
+    # select_path has two registered variants (see `lean_tool_description`); this is the pick-only one.
     "select_path": (
         "Resolve a file or folder already inside the project from candidates or a glob pattern. One "
         "match returns it; several matches, or a single guess, need the user's confirmation. Files "
@@ -268,12 +269,24 @@ def lean_tool_description(tool: dict, tools: dict[str, dict]) -> str | None:
             return ("Change an artifact's metadata: its primary file, backend port, or the datasources its "
                     "backend reads (required for a fullstack app whose backend uses DS_ variables).")
         return "Change an artifact's metadata: its primary file, or the datasources it reads."
+    if name == "select_path" and "Two modes, chosen by what you pass" in tool["description"]:
+        return ("Show the user a file picker and get back an absolute path. Call with just `prompt` and "
+                "`kind` (BROWSE) when the location is unknown or vague, instead of asking the user to type a "
+                "path. To pick among matches you already found inside the project, pass `candidates` or a glob "
+                "`pattern` (optionally under `base_dir`): one pattern match resolves at once, and a single "
+                "guessed candidate needs the user's confirmation.")
+    # These two have a console variant here with an interactive mode the short text does not describe.
+    if name == "connect_new_datasource" and "(b) Interactive" in tool["description"]:
+        return None
+    if name == "publish_or_preview" and "prompts the user to preview/publish/skip" in tool["description"]:
+        return None
     return LEAN_TOOL_DESCRIPTIONS.get(name)
 
 
 def lean_scratchpad_description(*, internet_research: bool = True, classify: bool = True) -> str:
     """The scratchpad's short description for the lean prompt; it offers only the helpers the session has."""
-    helpers = ["get_llm()", "agentic_loop()"]
+    helpers = ["get_llm() (llm.complete and llm.generate_object take keyword arguments system= and messages=)",
+               "agentic_loop(system=, user_message=, tools=, handle_tool=)"]
     if classify:
         helpers.append("classify(texts, categories) and classify_yes_no(texts, question)")
     if internet_research:
