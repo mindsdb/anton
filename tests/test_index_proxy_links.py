@@ -100,3 +100,31 @@ def test_signed_artifact_link_stays_in_the_relay(format):
     if format != "redirect":
         expected.append((f"/storage/{filename}.metadata?{signed_query}", None))
     assert visited == expected
+
+
+@pytest.mark.parametrize("outside", [
+    "api/v1/admin/users",
+    "repo/team-a/simple/../../../api/secret",
+    "repo/team-a/simple/%2e%2e/%2e%2e/api/secret",
+    "repo/team-a/simple-other/pkg/",
+])
+def test_the_relay_keeps_the_index_credentials_to_the_index_path(outside):
+    """The index password is not a login for everything else its host serves."""
+    import urllib.error
+
+    seen = []
+
+    def answer(handler):
+        seen.append((handler.path, handler.headers.get("Authorization")))
+        return 200, {"Content-Type": "text/plain"}, b"ok"
+
+    with _server(answer) as origin, IndexProxy() as relay:
+        routed = relay.route(origin.replace("://", "://robot:hunter2@") + "/repo/team-a/simple/?tok=QQ")
+        with open_relay_url(routed + "pkg/") as response:
+            assert response.status == 200
+        root = routed[: routed.index("/repo/team-a/simple/")]
+        with pytest.raises(urllib.error.HTTPError) as refused:
+            open_relay_url(f"{root}/{outside}")
+    assert refused.value.code == 404
+    assert [path for path, _ in seen] == ["/repo/team-a/simple/pkg/?tok=QQ"]
+    assert seen[0][1] is not None

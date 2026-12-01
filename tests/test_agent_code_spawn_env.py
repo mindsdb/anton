@@ -561,8 +561,8 @@ def test_a_request_path_cannot_change_the_host_the_credentials_go_to():
     index, index_requests = _recording_server(lambda h: _reply(h, 404, b""))
     try:
         with IndexProxy() as proxy:
-            routed = proxy.route(f"http://reader:pw@127.0.0.1:{index.server_address[1]}/simple")
-            prefix = routed[: -len("/simple")]
+            # An index at its host's root, so the path check lets the request through.
+            prefix = proxy.route(f"http://reader:pw@127.0.0.1:{index.server_address[1]}")
             with pytest.raises(urllib.error.HTTPError):
                 open_relay_url(f"{prefix}/@127.0.0.1:{other.server_address[1]}/steal", timeout=10)
         assert other_requests == []
@@ -1275,7 +1275,7 @@ async def test_cancelled_install_drains_route_setup_before_cleanup(tmp_path, mon
     loop = asyncio.get_running_loop()
 
     @contextmanager
-    def config(*args):
+    def config(*args, **kwargs):
         loop.call_soon_threadsafe(started.set)
         assert release.wait(10)
         try:
