@@ -32,6 +32,7 @@ from pathlib import Path
 _IS_WINDOWS = sys.platform == "win32"
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_DIR_SEARCH = getattr(os, "O_SEARCH", getattr(os, "O_PATH", os.O_RDONLY))
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 # Opening a FIFO planted at the name returns at once instead of waiting for
 # the other end; the regular-file check then refuses it.
@@ -71,7 +72,7 @@ def _open_at(name: str, flags: int, mode: int, *, dir_fd: int, shown: Path) -> i
 
 @contextmanager
 def opened_dir_nofollow(
-    root: Path | str, parts: tuple[str, ...], *, create: bool = False
+    root: Path | str, parts: tuple[str, ...], *, create: bool = False, list_entries: bool = False
 ) -> Iterator[int | None]:
     """A descriptor for ``root/<parts...>``, each part opened with ``O_NOFOLLOW``.
 
@@ -83,7 +84,10 @@ def opened_dir_nofollow(
             Path(root, *parts).mkdir(parents=True, exist_ok=True)
         yield None
         return
-    fd = os.open(root, os.O_RDONLY | _O_DIRECTORY | _O_CLOEXEC)
+    # Traversing ancestors needs only search permission. Listing the target
+    # directory additionally needs a readable descriptor.
+    final_mode = os.O_RDONLY if list_entries else _DIR_SEARCH
+    fd = os.open(root, (_DIR_SEARCH if parts else final_mode) | _O_DIRECTORY | _O_CLOEXEC)
     try:
         for i, name in enumerate(parts):
             if create:
@@ -93,7 +97,7 @@ def opened_dir_nofollow(
                     pass
             child = _open_at(
                 name,
-                os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC,
+                (final_mode if i == len(parts) - 1 else _DIR_SEARCH) | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC,
                 0o777,
                 dir_fd=fd,
                 shown=Path(root, *parts[: i + 1]),
@@ -169,18 +173,21 @@ def read_text_nofollow(root: Path | str, path: Path | str) -> str:
         return handle.read()
 
 
-def read_bytes_nofollow(root: Path | str, path: Path | str, *, limit: int) -> bytes:
+def read_bytes_nofollow(root: Path | str, path: Path | str, *, limit: int, tail: bool = False) -> bytes:
     """Read ``path``, refusing a symlink at it or any folder above it below ``root``.
 
     On Linux and macOS the file must also be a regular file with no other
     hard link, so a FIFO or a device at the name is refused before anything
     is read. Raises OSError(EFBIG) when the file holds more than ``limit``
-    bytes; nothing past ``limit + 1`` bytes is read.
+    bytes, or reads the last ``limit`` bytes when ``tail`` is set.
     """
     fd = open_nofollow(root, path, os.O_RDONLY | _O_NONBLOCK)
     with os.fdopen(fd, "rb") as handle:
         if not _IS_WINDOWS:
             _require_lone_regular_file(fd, shown=path)
+        if tail:
+            handle.seek(max(0, os.fstat(fd).st_size - limit))
+            return handle.read(limit)
         too_large = OSError(errno.EFBIG, f"holds more than {limit} bytes", str(path))
         if os.fstat(fd).st_size > limit:
             raise too_large
@@ -323,7 +330,7 @@ def unlink_matching_nofollow(
                 except OSError:
                     continue
         return
-    with opened_dir_nofollow(root, parts) as dir_fd:
+    with opened_dir_nofollow(root, parts, list_entries=True) as dir_fd:
         for name in sorted(os.listdir(dir_fd)):
             if any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns):
                 try:

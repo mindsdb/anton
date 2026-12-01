@@ -773,3 +773,29 @@ def test_generation_documents_are_written_only_in_the_granted_project(layout):
         with pytest.raises(PermissionError):
             write_artifact_text(layout.other, name, "outside", pool)
         assert not (layout.other / name).exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX search permission")
+def test_artifact_documents_below_search_only_ancestor(layout):
+    from anton.core.artifacts.file_io import write_artifact_text
+
+    ancestor = layout.project / "traverse"
+    folder = ancestor / "documents"
+    folder.mkdir(parents=True)
+    try:
+        # Remove owner read as well, since the test owns this directory.
+        ancestor.chmod(0o111)
+        write_artifact_text(folder, "spec.md", "ok", SimpleNamespace(seatbelt_sandbox=layout.sandbox))
+        assert (folder / "spec.md").read_text() == "ok"
+    finally:
+        ancestor.chmod(0o700)
+
+
+async def test_large_confined_backend_log_retains_its_tail(layout):
+    from anton.core.tools.generate_artifact.orchestrator import _tail_log
+
+    with (layout.project / "backend.log").open("wb") as handle:
+        handle.seek(17 * 1024 * 1024)
+        handle.write(b"launch failed")
+    session = SimpleNamespace(_scratchpads=SimpleNamespace(seatbelt_sandbox=layout.sandbox))
+    assert await _tail_log(SimpleNamespace(session=session, artifact_path=layout.project), limit=13) == "launch failed"

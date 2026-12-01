@@ -207,7 +207,9 @@ def build_backend_env(
 _ARTIFACT_FILE_LIMIT = 16 * 1024 * 1024
 
 
-def read_artifact_text(folder: Path, name: str, pool: object, *, errors: str = "strict") -> str | None:
+def read_artifact_text(
+    folder: Path, name: str, pool: object, *, errors: str = "strict", tail_bytes: int | None = None
+) -> str | None:
     """``folder/name`` as text, None when it is not a file.
 
     Agent code can write the artifact folder, so it can plant ``name`` as a
@@ -215,11 +217,15 @@ def read_artifact_text(folder: Path, name: str, pool: object, *, errors: str = "
     the desktop's Seatbelt sandbox) the host reads it only when the policy
     allows the file's real path, and through a nofollow open that refuses a
     link at the file or above it. A refusal raises OSError. With no policy
-    the read is a plain one.
+    the read is a plain one. With tail_bytes, read only the end of the file.
     """
     path = folder / name
     policy = read_policy_of(pool)
     if policy is None:
+        if tail_bytes is not None and path.is_file():
+            with path.open("rb") as handle:
+                handle.seek(max(0, os.fstat(handle.fileno()).st_size - tail_bytes))
+                return handle.read(tail_bytes).decode("utf-8", errors=errors)
         return path.read_text(encoding="utf-8", errors=errors) if path.is_file() else None
     if not name or Path(name).name != name or name == "..":
         raise OSError("expected an artifact filename")
@@ -232,7 +238,9 @@ def read_artifact_text(folder: Path, name: str, pool: object, *, errors: str = "
     try:
         # Rooted at the filesystem anchor, so a link swapped in for any folder
         # above the file is refused too, not just one at the file.
-        data = read_bytes_nofollow(root, real, limit=_ARTIFACT_FILE_LIMIT)
+        data = read_bytes_nofollow(
+            root, real, limit=_ARTIFACT_FILE_LIMIT if tail_bytes is None else tail_bytes, tail=tail_bytes is not None
+        )
     except ValueError as exc:
         raise OSError(str(exc)) from exc
     return data.decode("utf-8", errors=errors)
@@ -312,7 +320,7 @@ class ScratchpadPoolLike(Protocol):
 
 
 #: How much of the backend log's end is read for its tail.
-_LOG_TAIL_WINDOW = 256 * 1024
+LOG_TAIL_WINDOW = 256 * 1024
 
 
 def _scrubbed_log_tail(log_fd: int) -> str:
@@ -324,7 +332,7 @@ def _scrubbed_log_tail(log_fd: int) -> str:
     thread.
     """
     size = os.fstat(log_fd).st_size
-    start = max(0, size - _LOG_TAIL_WINDOW)
+    start = max(0, size - LOG_TAIL_WINDOW)
     if hasattr(os, "pread"):
         data = os.pread(log_fd, size - start, start)
     else:

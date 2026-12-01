@@ -1675,7 +1675,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                 await self.reset()
             except Exception as exc:
                 self._last_resume_error = str(exc)
-                self._last_resume_refused = isinstance(exc, SandboxUnavailable)
+                self._last_resume_refused = isinstance(exc, (SandboxUnavailable, SeatbeltUnavailable))
                 return False
             if self._proc is None or self._proc.returncode is not None:
                 self._last_resume_error = "process not running after reset"
@@ -1691,7 +1691,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         self._consecutive_deaths += 1
         try:
             await self.resume()
-        except SandboxUnavailable as exc:
+        except (SandboxUnavailable, SeatbeltUnavailable) as exc:
             # The sandbox refused, not the pad: a refusal never counts toward
             # the reset that discards the saved namespace.
             self._consecutive_deaths -= 1

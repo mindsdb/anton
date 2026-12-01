@@ -1356,7 +1356,7 @@ def _probe_problem(health: int, routes: Sequence[live_app_slots.ProbeResult]) ->
 
 
 async def _tail_log(state: GenState, limit: int = 2000) -> str:
-    from anton.core.artifacts.backend_launcher import read_artifact_text
+    from anton.core.artifacts.backend_launcher import LOG_TAIL_WINDOW, read_artifact_text
 
     pool = getattr(state.session, "_scratchpads", None)
 
@@ -1364,14 +1364,17 @@ async def _tail_log(state: GenState, limit: int = 2000) -> str:
         # Under a read policy the log is read as the sandbox would, so a link
         # agent code planted at it can't bring a denied file into the tail.
         try:
-            text = read_artifact_text(state.artifact_path, BACKEND_LOG_FILENAME, pool, errors="replace")
+            text = read_artifact_text(
+                state.artifact_path, BACKEND_LOG_FILENAME, pool, errors="replace",
+                tail_bytes=max(LOG_TAIL_WINDOW, 4 * limit),
+            )
         except OSError:
             return ""
         # Scrubbed before the cut, so a cut between a key and its token cannot strip the
         # key.
         return scrub_output(text)[-limit:] if text else ""
 
-    # In a thread, since the whole log is read and it grows across relaunches.
+    # Keep the file read and redaction off the event loop.
     return await asyncio.to_thread(_read)
 
 
