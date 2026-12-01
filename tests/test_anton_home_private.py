@@ -3550,6 +3550,13 @@ _SETUP_SETTINGS = (
     "ANTON_PLANNING_MODEL",
     "ANTON_CODING_MODEL",
     "ANTON_BACKEND",
+    "ANTON_EXTERNAL_SEARCH_PROVIDER",
+    "ANTON_EXA_API_KEY",
+    "ANTON_MINDS_URL",
+    "ANTON_MINDS_MIND_NAME",
+    "ANTON_MINDS_DATASOURCE",
+    "ANTON_MINDS_DATASOURCE_ENGINE",
+    "ANTON_MINDS_SSL_VERIFY",
 )
 
 
@@ -3595,12 +3602,23 @@ def _run_only_line(output: str) -> int:
     return _flat(output).count("so what you set up here holds for this run only")
 
 
-def test_onboarding_into_a_home_whose_env_went_unread_keeps_the_key_for_the_run(home_env_unread, setup_answers, monkeypatch, capsys):
-    """A user whose key lived in that .env goes through onboarding; the key they type must work, and the folder stays as it is."""
+def test_onboarding_into_a_home_whose_env_went_unread_keeps_the_key_for_the_run(
+    home_env_unread, setup_answers, monkeypatch, capsys, tmp_path
+):
+    """A user whose key lived in that .env goes through onboarding; the key they type must work, and the folder stays as it is.
+
+    The run-only folder is the stand-in itself, never a shared name in the
+    temp folder, which here is the test's own so another run's ``.anton``
+    there can't fail it.
+    """
     import tempfile
 
+    import anton.chat as chat
     import anton.cli as cli_mod
 
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temp))
     before = home_env_unread.read_bytes()
     settings = cli_mod._private_startup_settings(folder=None)
     capsys.readouterr()
@@ -3613,7 +3631,8 @@ def test_onboarding_into_a_home_whose_env_went_unread_keeps_the_key_for_the_run(
     assert os.environ["ANTON_ANTHROPIC_API_KEY"] == "sk-new"
     assert _run_only_line(capsys.readouterr().out) == 1
     assert home_env_unread.read_bytes() == before
-    assert not os.path.lexists(Path(tempfile.gettempdir()) / ".anton")
+    assert [entry.name for entry in temp.iterdir()] == [chat._HOME_STAND_IN.name]
+    assert not os.path.lexists(temp / ".anton")
 
 
 def test_llm_setup_into_a_home_whose_env_went_unread_keeps_the_chat(home_env_unread, setup_answers, monkeypatch):
@@ -3657,6 +3676,72 @@ def test_remote_setup_into_a_home_whose_env_went_unread_keeps_the_key_for_the_ru
     asyncio.run(chat._handle_remote(Console(file=io.StringIO()), settings))
 
     assert os.environ["ANTON_MINDS_API_KEY"] == "mk-new"
+    assert home_env_unread.read_bytes() == before
+
+
+def test_search_setup_into_a_home_whose_env_went_unread_keeps_the_key_for_the_run(home_env_unread, setup_answers, monkeypatch):
+    """``anton setup-search`` saves the search key where the LLM keys go."""
+    import anton.cli as cli_mod
+
+    answers = {"Choose [1/2/3]": "1", "Exa API key": "exa-new"}
+    monkeypatch.setattr(cli_mod, "_setup_prompt", lambda label, **_options: answers[label])
+    before = home_env_unread.read_bytes()
+
+    result = _boot_cli(["--no-update", "setup-search"])
+
+    assert result.exit_code == 0, (result.output, repr(result.exception))
+    assert os.environ["ANTON_EXA_API_KEY"] == "exa-new"
+    assert _run_only_line(result.output) == 1
+    assert home_env_unread.read_bytes() == before
+
+
+def test_minds_connect_into_a_home_whose_env_went_unread_keeps_the_key_for_the_run(home_env_unread, setup_answers, monkeypatch):
+    """``/minds`` saves the MindsHub key, URL and models, then rebuilds the chat."""
+    import anton.chat as chat
+    import anton.cli as cli_mod
+
+    settings = cli_mod._private_startup_settings(folder=None)
+    answers = iter(["https://minds.example.test", "1"])
+
+    async def answer(*_args, **_options):
+        return next(answers)
+
+    async def api_key(*_args, **_options):
+        return "mk-new"
+
+    probed = (SimpleNamespace(planning="planner", coding="coder"), SimpleNamespace(ok=True, rate_limited=False, error=None))
+    monkeypatch.setattr(chat, "prompt_or_cancel", answer)
+    monkeypatch.setattr(chat, "prompt_minds_api_key", api_key)
+    monkeypatch.setattr(chat, "list_minds", lambda *_args, **_options: [{"name": "sales", "datasources": []}])
+    monkeypatch.setattr(chat, "resolve_and_probe", lambda *_args, **_options: probed)
+    monkeypatch.setattr(chat, "rebuild_session", mock.AsyncMock(return_value="rebuilt"))
+    printed = io.StringIO()
+    before = home_env_unread.read_bytes()
+
+    result = asyncio.run(
+        chat._handle_connect(Console(file=printed, width=400), settings, mock.Mock(), {}, None, None, mock.Mock())
+    )
+
+    assert result == "rebuilt"
+    assert os.environ["ANTON_MINDS_API_KEY"] == "mk-new"
+    assert _run_only_line(printed.getvalue()) == 1
+    assert home_env_unread.read_bytes() == before
+
+
+def test_publish_key_save_into_a_home_whose_env_went_unread_keeps_the_key_for_the_run(home_env_unread, setup_answers):
+    """``/publish`` saves the key it asked for best effort: a refusal there would only print, and lose the key."""
+    import anton.chat as chat
+    import anton.cli as cli_mod
+
+    cli_mod._private_startup_settings(folder=None)
+    printed = io.StringIO()
+    before = home_env_unread.read_bytes()
+
+    chat._persist_key_best_effort(Console(file=printed, width=400), "mk-new", what="save the key")
+
+    assert os.environ["ANTON_MINDS_API_KEY"] == "mk-new"
+    assert "Could not" not in printed.getvalue(), printed.getvalue()
+    assert _run_only_line(printed.getvalue()) == 1
     assert home_env_unread.read_bytes() == before
 
 
