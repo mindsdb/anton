@@ -722,13 +722,23 @@ def test_every_image_failure_reason_has_a_tier():
         assert th._IMAGE_FAILURE_REASONS[code] == "image_unavailable"
 
 
-def test_a_reference_image_over_20_mib_is_refused_unread(tmp_path, monkeypatch):
+@pytest.mark.parametrize("nofollow", [False, True])
+def test_a_reference_image_over_20_mib_is_refused_unread(tmp_path, monkeypatch, nofollow):
     big = tmp_path / "big.png"
     with big.open("wb") as handle:
         handle.truncate(20 * 1024 * 1024 + 1)
     monkeypatch.setattr(Path, "read_bytes", lambda self: pytest.fail("read"))
     with pytest.raises(ValueError, match="larger than 20 MiB"):
-        images.load_reference_image(big)
+        images.load_reference_image(big.resolve(), nofollow=nofollow)
+
+
+def test_confined_reference_read_uses_the_already_approved_path(tmp_path, monkeypatch):
+    path = (tmp_path / "reference.png").resolve()
+    data = b"\x89PNG\r\n\x1a\n" + bytes(24)
+    path.write_bytes(data)
+    with monkeypatch.context() as patch:
+        patch.setattr(images.os.path, "realpath", lambda *args, **kwargs: pytest.fail("resolved twice"))
+        assert images.load_reference_image(path, nofollow=True).data == data
 
 
 async def test_a_too_large_reference_uses_no_turn_image(tmp_path):
