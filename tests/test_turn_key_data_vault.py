@@ -369,8 +369,8 @@ def test_transient_5xx_is_not_permanently_negative_cached(monkeypatch):
     assert ("hubspot", "main") not in vault._cache
 
     server_up[0] = True
-    monkeypatch.setattr("anton.core.datasources.data_vault._TRANSIENT_BACKOFF_SECONDS", 0.0)
-    vault._transient_until.clear()
+    assert vault.load("hubspot", "main") is None  # held until the registries rebuild
+    vault.retry_transient_failures()
     res = vault.load("hubspot", "main")
     assert res is not None and res["access_token"] == "tok-live"
 
@@ -392,7 +392,7 @@ def test_permanent_auth_failure_is_negative_cached(monkeypatch, code):
     assert len(calls) == 1
 
 
-def test_transient_failure_is_backed_off_briefly(monkeypatch):
+def test_transient_failure_is_held_until_registries_rebuild(monkeypatch):
     vault = TurnKeyDataVault({"turn_key": "tk-1", "connections": [{"engine": "hubspot", "name": "main"}]})
     calls = []
 
@@ -403,5 +403,34 @@ def test_transient_failure_is_backed_off_briefly(monkeypatch):
     monkeypatch.setattr("anton.minds_client.minds_request", hang)
     assert vault.load("hubspot", "main") is None
     assert vault.load("hubspot", "main") is None
-    assert len(calls) == 1  # second lookup inside the backoff window skips auth
+    assert len(calls) == 1  # held: no repeat 15s stall, no unscrubbed late fetch
     assert ("hubspot", "main") not in vault._cache
+    vault.retry_transient_failures()
+    assert vault.load("hubspot", "main") is None
+    assert len(calls) == 2
+
+
+def test_a_credential_fetched_after_an_outage_reaches_the_scrub_map(monkeypatch):
+    import json
+    import urllib.error
+
+    from anton.utils import datasources as ds
+
+    vault = TurnKeyDataVault({"turn_key": "tk-1", "connections": [{"engine": "hubspot", "name": "main"}]})
+    state = {"up": False}
+
+    def fake(url, key, **kw):
+        if not state["up"]:
+            raise urllib.error.HTTPError(url, 503, "down", hdrs=None, fp=None)  # type: ignore[arg-type]
+        return json.dumps({"access_token": "opaque-late-token-value"}).encode()
+
+    monkeypatch.setattr("anton.minds_client.minds_request", fake)
+    ds._rebuild_ds_registries(vault)  # outage: nothing learned yet
+    state["up"] = True
+    # A pad/backend env built now must not get a value the scrub map lacks.
+    assert vault.env_for("hubspot", "main") is None
+    ds._rebuild_ds_registries(vault)  # rebuild retries and learns the value
+    env = vault.env_for("hubspot", "main")
+    assert env and "opaque-late-token-value" in env.values()
+    assert "opaque-late-token-value" in ds._ds_env_values.snapshot().values()
+    ds.clear_ds_env()

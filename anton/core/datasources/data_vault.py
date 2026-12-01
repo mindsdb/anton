@@ -4,7 +4,6 @@ import json
 import logging
 import os
 import re
-import time
 import urllib.error
 import uuid
 from datetime import datetime, timezone
@@ -440,8 +439,6 @@ _TURNKEY_EXTRA_FIELDS = ("developer_token", "login_customer_id")
 #: connection and `_access_mode` to pick which of its tools to register.
 _TURNKEY_BOOKKEEPING_FIELDS = ("_method", "_access_mode")
 _TURNKEY_SECURE_KEYS = ("access_token", "developer_token")
-#: How long a transient auth failure (5xx/timeout) suppresses retries.
-_TRANSIENT_BACKOFF_SECONDS = 5.0
 
 
 class TurnKeyDataVault:
@@ -482,7 +479,10 @@ class TurnKeyDataVault:
         # not one per call.
         self._cache: dict[tuple[str, str], dict[str, str] | None] = {}
         self._last_failure_transient = False
-        self._transient_until: dict[tuple[str, str], float] = {}
+        # Connections whose last fetch failed transiently (5xx/timeout/network).
+        # Held unavailable until retry_transient_failures() so credentials only
+        # ever appear where the turn's scrub map is rebuilt from them.
+        self._transient_failed: set[tuple[str, str]] = set()
 
     def list_connections(self) -> list[dict[str, str]]:
         """Return [{engine, name, created_at}] — created_at is unknown here,
@@ -551,24 +551,34 @@ class TurnKeyDataVault:
         pre-clear credentials."""
         _sweep_ds_env_vars()
         self._cache.clear()
-        self._transient_until.clear()
+        self._transient_failed.clear()
+
+    def retry_transient_failures(self) -> None:
+        """Allow connections that failed transiently to be fetched again.
+
+        Called when the turn's DS registries and scrub map are rebuilt, so a
+        credential fetched after an auth outage is registered for scrubbing in
+        the same step that first reads it."""
+        self._transient_failed.clear()
 
     def _fetch(self, engine: str, name: str) -> dict[str, str] | None:
         cache_key = (engine, name)
         if cache_key in self._cache:
             return self._cache[cache_key]
-        if self._transient_until.get(cache_key, 0.0) > time.monotonic():
+        if cache_key in self._transient_failed:
             return None
         self._last_failure_transient = False
         fields = self._fetch_uncached(engine, name)
         if fields is not None:
-            self._transient_until.pop(cache_key, None)
             self._cache[cache_key] = fields
         elif self._last_failure_transient:
-            # Transient 5xx/timeout/network error: not cached for the turn, but
-            # backed off briefly so a hung auth service doesn't stall every
-            # lookup for the full request timeout.
-            self._transient_until[cache_key] = time.monotonic() + _TRANSIENT_BACKOFF_SECONDS
+            # Transient 5xx/timeout/network error: not cached as a permanent
+            # miss, but not retried on every call either (a hung auth service
+            # would stall each lookup for the full timeout). It is retried when
+            # the turn's registries are rebuilt, which also rebuilds the scrub
+            # map from whatever the retry returns; retrying anywhere else could
+            # hand a credential to a pad that output scrubbing never learned.
+            self._transient_failed.add(cache_key)
         else:
             # Stable failure (401/403, not listed, malformed response).
             self._cache[cache_key] = None
