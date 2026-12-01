@@ -53,6 +53,10 @@ class Transport:
     ca: str | None = None
     client_cert: str | None = None
     proxy: str | None = None
+    #: Hosts the installer is told to trust without verification
+    #: (``PIP_TRUSTED_HOST``, ``UV_INSECURE_HOST``): ``host`` or ``host:port``,
+    #: possibly with a scheme.
+    insecure_hosts: tuple[str, ...] = ()
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -83,6 +87,8 @@ class IndexProxy:
         transport = transport or Transport()
         self._opener = _opener(transport)
         self._download_opener = _opener(replace(transport, client_cert=None)) if transport.client_cert else self._opener
+        self._transport = transport
+        self._lax_openers: dict[bool, urllib.request.OpenerDirector] = {}
         self._links: dict[str, tuple[_Upstream, str]] = {}
         self._server: http.server.ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -103,6 +109,16 @@ class IndexProxy:
         if self._server is not None:
             self._server.shutdown()
             self._server.server_close()
+
+    def opener_for(self, url: str, *, own_origin: bool) -> urllib.request.OpenerDirector:
+        """The opener for ``url``: one that skips TLS verification only for a host
+        the installer itself is told to trust unverified."""
+        if not _is_insecure_host(url, self._transport.insecure_hosts):
+            return self._opener if own_origin else self._download_opener
+        if own_origin not in self._lax_openers:
+            transport = self._transport if own_origin else replace(self._transport, client_cert=None)
+            self._lax_openers[own_origin] = _opener(transport, verify=False)
+        return self._lax_openers[own_origin]
 
     def _prefix(self, index: int) -> str:
         assert self._server is not None, "use IndexProxy in a with block"
@@ -239,7 +255,23 @@ def _rewritten(body: bytes, kind: str, base: str, link: Callable[..., str]) -> b
     return "".join(chunks).encode()
 
 
-def _opener(transport: Transport) -> urllib.request.OpenerDirector:
+def _is_insecure_host(url: str, hosts: tuple[str, ...]) -> bool:
+    """Whether one of ``hosts`` (``host``, ``host:port`` or a URL) names ``url``'s host,
+    as pip's ``--trusted-host`` does: with no port, any port matches."""
+    try:
+        target = urlsplit(url)
+        host, port = target.hostname, target.port or (443 if target.scheme == "https" else 80)
+        for entry in hosts:
+            entry = entry if "://" in entry else "//" + entry
+            parts = urlsplit(entry)
+            if host and host == parts.hostname and parts.port in (None, port):
+                return True
+    except ValueError:
+        pass
+    return False
+
+
+def _opener(transport: Transport, *, verify: bool = True) -> urllib.request.OpenerDirector:
     # With no CA configured, the OS trust store, as minds_client does: a
     # corporate CA installed there (and in no file) verifies as it does for
     # pip's truststore and uv's native TLS. A configured CA is the installer's
@@ -252,9 +284,11 @@ def _opener(transport: Transport) -> urllib.request.OpenerDirector:
             context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         except ImportError:
             pass
+    if not verify:
+        context = ssl._create_unverified_context()
     if context is None:
         context = ssl.create_default_context()
-    if transport.ca:
+    if transport.ca and verify:
         if Path(transport.ca).is_dir():
             context.load_verify_locations(capath=transport.ca)
         else:
@@ -346,12 +380,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         for name in ("Accept", "User-Agent", "Range"):
             if self.headers.get(name):
                 request.add_header(name, self.headers[name])
-        if _same_origin(url, upstream):
-            opener = self.owner._opener
-            if upstream.authorization is not None:
-                request.add_header("Authorization", upstream.authorization)
-        else:
-            opener = self.owner._download_opener
+        own_origin = _same_origin(url, upstream)
+        opener = self.owner.opener_for(url, own_origin=own_origin)
+        if own_origin and upstream.authorization is not None:
+            request.add_header("Authorization", upstream.authorization)
         try:
             return opener.open(request, timeout=60)
         except urllib.error.HTTPError as error:

@@ -503,6 +503,15 @@ def _word_without_credentials(word: str) -> str:
     return _url_without_credentials(word)
 
 
+def _setting_words(name: str, value: str) -> list[str]:
+    """The entries of an index setting, split as its installer splits it: uv
+    reads ``UV_FIND_LINKS`` as a comma-separated list and every other list
+    setting, uv's and pip's, on whitespace."""
+    if name == "UV_FIND_LINKS":
+        return [word.strip() for word in value.split(",") if word.strip()]
+    return value.split()
+
+
 def _pip_value_for_agent_code(key: str, value: str) -> str | None:
     """A PIP_* value with no password or token in any URL, or None to drop the variable.
 
@@ -514,14 +523,15 @@ def _pip_value_for_agent_code(key: str, value: str) -> str | None:
     setting such as PIP_EXTRA_INDEX_URL on whitespace, so each word is judged
     alone; a value with nothing to remove comes back as it was. A URL
     ``urlsplit`` rejects could hide either part, so its variable is dropped.
+    ``UV_FIND_LINKS`` is split on commas, as uv reads it (``_setting_words``).
     """
-    words = value.split()
+    words = _setting_words(key, value)
     try:
         kept = [_word_without_credentials(word) for word in words]
     except ValueError:
         stripped = None
     else:
-        stripped = value if kept == words else " ".join(kept)
+        stripped = value if kept == words else ("," if key == "UV_FIND_LINKS" else " ").join(kept)
     if stripped != value and key not in _LOGGED_PIP_CREDENTIALS:
         _LOGGED_PIP_CREDENTIALS.add(key)
         if stripped is None:
@@ -554,10 +564,15 @@ _INDEX_OPTIONS = {
 
 
 def _has_credentials(word: str) -> bool:
-    """Whether an index setting's URL carries a password or token. A URL that
-    can't be parsed counts as credentialed, so it never reaches the environment."""
+    """Whether an index setting's URL carries a password or token. A user name
+    alone is no secret: the installer needs it to ask its keyring or ``.netrc``
+    for the password. A URL that can't be parsed counts as credentialed, so it
+    never reaches the environment."""
+    name, sep, rest = word.partition("=")
+    url = rest if sep and "://" not in name else word
     try:
-        return _word_without_credentials(word) != word
+        parts = urlsplit(url)
+        return bool(parts.scheme and parts.netloc) and (parts.password is not None or bool(parts.query))
     except ValueError:
         return True
 
@@ -599,10 +614,46 @@ def index_transport(env: Mapping[str, str], *, installer: str) -> tuple[str | No
         return (
             first("PIP_CERT", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"),
             first("PIP_CLIENT_CERT"),
-            http_only(first("PIP_PROXY")),
+            http_only(first("PIP_PROXY") or _pip_config_proxy(env)),
         )
     proxy = None if first("HTTPS_PROXY", "https_proxy") else first("ALL_PROXY", "all_proxy")
     return first("SSL_CERT_FILE", "SSL_CERT_DIR"), first("SSL_CLIENT_CERT"), http_only(proxy)
+
+
+def index_insecure_hosts(env: Mapping[str, str], *, installer: str) -> tuple[str, ...]:
+    """The hosts the installer is told to reach without verifying TLS: pip's
+    ``PIP_TRUSTED_HOST`` and uv's ``UV_INSECURE_HOST``, each a space-separated
+    list. The index proxy applies them to its own leg, since the installer only
+    sees the proxy's plain-HTTP URL."""
+    value = env.get("PIP_TRUSTED_HOST" if installer == "pip" else "UV_INSECURE_HOST", "")
+    return tuple(value.split())
+
+
+def _pip_config_proxy(env: Mapping[str, str]) -> str | None:
+    """The ``proxy`` of pip's global and user config files and of ``PIP_CONFIG_FILE``,
+    the last one set winning, as pip reads them. The project's own pip.conf is
+    left out: agent code can write it."""
+    import configparser
+
+    home = Path.home()
+    if sys.platform == "win32":
+        files = [Path(env.get("PROGRAMDATA", "")) / "pip" / "pip.ini", Path(env.get("APPDATA", "")) / "pip" / "pip.ini"]
+    else:
+        config_home = Path(env.get("XDG_CONFIG_HOME") or home / ".config")
+        files = [Path("/etc/xdg/pip/pip.conf"), Path("/etc/pip.conf"), home / ".pip" / "pip.conf", config_home / "pip" / "pip.conf"]
+    if env.get("PIP_CONFIG_FILE"):
+        files.append(Path(env["PIP_CONFIG_FILE"]))
+    proxy = None
+    for path in files:
+        parser = configparser.RawConfigParser()
+        try:
+            parser.read(path, encoding="utf-8")
+        except (OSError, UnicodeError, configparser.Error):
+            continue
+        for section in ("global", "install"):
+            if parser.has_option(section, "proxy") and parser.get(section, "proxy").strip():
+                proxy = parser.get(section, "proxy").strip()
+    return proxy
 
 
 def _uv_config_files(env: Mapping[str, str], cwd: Path | None) -> list[Path]:
@@ -709,10 +760,11 @@ def routed_index_options(
         value = env.get(name, "").strip()
         if not value:
             continue
-        words = value.split() if is_list else [value]
+        words = _setting_words(name, value) if is_list else [value]
         held_by_server = server_env.get(name, "").strip()
-        server_words = held_by_server.split() if is_list else [held_by_server]
+        server_words = _setting_words(name, held_by_server) if is_list else [held_by_server]
         routed: list[str] = []
+        keeps_user_name = False
         for word in words:
             index_name, sep, url = word.partition("=")
             if not (sep and "://" not in index_name):
@@ -729,6 +781,9 @@ def routed_index_options(
                 continue
             if username is None and password is None and not _has_credentials(url):
                 routed.append(word)
+                # The environment filter would strip a user name too, and the
+                # installer needs it; it goes on the command line instead.
+                keeps_user_name = keeps_user_name or _word_without_credentials(word) != word
                 continue
             try:
                 proxied = route(url, username=username, password=password)
@@ -736,7 +791,7 @@ def routed_index_options(
                 # A URL no installer could parse either; leave it out.
                 continue
             routed.append(f"{index_name}={proxied}" if index_name else proxied)
-        if routed == words:
+        if routed == words and not keeps_user_name:
             continue
         moved.add(name)
         for word in routed:

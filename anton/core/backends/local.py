@@ -26,6 +26,7 @@ from anton.core.backends.sandbox import (
     SandboxUnavailable,
     SandboxedSpawn,
     agent_env,
+    index_insecure_hosts,
     index_transport,
     routed_index_options,
     overlay_for_agent_code,
@@ -2276,8 +2277,14 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                 # The proxy sends the server's credentials upstream, so it
                 # reaches the index as the server would: a proxy or client
                 # certificate the project .env names never joins that leg.
-                ca, client_cert, http_proxy = index_transport(os.environ, installer="uv" if uv else "pip")
-                transport = Transport(ca=ca, client_cert=client_cert, proxy=http_proxy)
+                installer = "uv" if uv else "pip"
+                ca, client_cert, http_proxy = index_transport(os.environ, installer=installer)
+                transport = Transport(
+                    ca=ca,
+                    client_cert=client_cert,
+                    proxy=http_proxy,
+                    insecure_hosts=index_insecure_hosts(os.environ, installer=installer),
+                )
                 proxy = proxies.enter_context(IndexProxy(transport))
             return proxy.route(url, username=username, password=password)
 
@@ -2292,7 +2299,10 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         if uv:
             cmd = [uv, "pip", "install", "--python", self._venv_python, *index_options, *needed]
         else:
-            cmd = [self._venv_python, "-m", "pip", "install", "--no-input", *index_options, *needed]
+            # An empty --proxy also clears the one a pip config file sets: with
+            # a proxy of its own pip ignores NO_PROXY and would send the local
+            # index URL to it (the index proxy uses that proxy itself).
+            cmd = [self._venv_python, "-m", "pip", "install", "--no-input", *(["--proxy", ""] if proxy is not None else []), *index_options, *needed]
 
         # The proxy serves until the install has finished.
         with proxies:
@@ -2300,6 +2310,13 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
             launch: SandboxedSpawn | None = None
             if policy is None:
                 install_env = {k: v for k, v in self._unsandboxed_check_env().items() if k not in moved}
+                if uv and not self._inherit_server_env:
+                    # The routing judged the config files these two variables
+                    # select, so uv reads the same ones: the server's own.
+                    for name in ("UV_CONFIG_FILE", "UV_NO_CONFIG"):
+                        install_env.pop(name, None)
+                        if name in os.environ:
+                            install_env[name] = os.environ[name]
                 if proxy is not None:
                     # The installer reaches the index proxy on this computer
                     # directly, never through a corporate HTTP proxy. pip
