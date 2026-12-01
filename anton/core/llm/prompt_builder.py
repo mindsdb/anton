@@ -24,9 +24,9 @@ from .prompts import (
     STATIC_ARTIFACTS_PROMPT,
     VISUALIZATIONS_MARKDOWN_OUTPUT_FORMAT_PROMPT,
     VISUALIZATIONS_HTML_OUTPUT_FORMAT_PROMPT,
+    MARKDOWN_OUTPUT_DISPLAY,
     in_reply_visuals,
 )
-from .tracing import SURFACE_DESKTOP, SURFACE_WEB
 
 if TYPE_CHECKING:
     from anton.core.memory.skills import SkillStore
@@ -39,16 +39,14 @@ if TYPE_CHECKING:
 # conversations; other transports send the prompt as one string.
 SESSION_CONTEXT_MARKER = "\n\n# SESSION CONTEXT (this project and conversation)\n"
 
-# Surfaces whose chat renders ```chartjs / ```mermaid blocks and inline
-# artifacts: the Cowork app, on the desktop and in the browser (ENG-4684). The
-# CLI prints a fence as raw text, and a host that reported no surface may too,
-# so neither is taught them.
-CHART_BLOCK_SURFACES = frozenset({SURFACE_DESKTOP, SURFACE_WEB})
+def renders_chart_blocks(session: object) -> bool:
+    """Whether `session` is taught in-reply charts, inline pages and widgets.
 
-
-def renders_chart_blocks(surface: object) -> bool:
-    """Whether a session on `surface` is taught in-reply charts."""
-    return isinstance(surface, str) and surface in CHART_BLOCK_SURFACES
+    Only where the host declared it draws them (`ChatSessionConfig.inline_visuals`,
+    set by cowork-server for the Cowork app). Off everywhere else, including
+    standalone anton and benchmark runs, so none of it reaches their loop.
+    """
+    return getattr(session, "inline_visuals", False) is True
 
 
 # The build-html-dashboard skill's pointer to the DIRECT REPORTS path. Matched
@@ -57,11 +55,9 @@ def renders_chart_blocks(surface: object) -> bool:
 DIRECT_REPORTS_SKILL_NOTE = re.compile(
     r"\s*NOT needed to change the content of a report.*?DIRECT REPORTS\)\.", re.DOTALL
 )
-# Its pointer to inline charts and widgets (ENG-4684), matched the same way and
-# left out where the chat draws no inline pages.
-INLINE_SKILL_NOTE = re.compile(
-    r"\s*Also recall it to write an inline chart.*?state and submit API\.", re.DOTALL
-)
+# The built-in skill for inline charts and widgets (ENG-4684). Listed and
+# recallable only where the host declared `inline_visuals`.
+INLINE_PAGES_SKILL = "inline-pages"
 
 
 @dataclass(frozen=True)
@@ -133,7 +129,8 @@ class ChatSystemPromptBuilder:
         catalog of internet endpoints the session must not use.
         ``reading_files_offered`` False leaves out `reading-files`, whose code
         imports libraries this interpreter does not have.
-        ``chart_blocks`` False drops the dashboard skill's inline/widget note.
+        ``chart_blocks`` False leaves out `inline-pages` (inline charts and
+        widgets), which only a host with `inline_visuals` draws.
         """
         if skill_store is None:
             return ""
@@ -165,13 +162,13 @@ class ChatSystemPromptBuilder:
             when = s.get("description", "").strip()
             if not direct_reports:
                 when = DIRECT_REPORTS_SKILL_NOTE.sub("", when).strip()
-            if not chart_blocks:
-                when = INLINE_SKILL_NOTE.sub("", when).strip()
             if not label or (not fullstack_offered and label == "build-fullstack-backend"):
                 continue
             if not internet_research and label == "public-data-sources":
                 continue
             if not reading_files_offered and label == "reading-files":
+                continue
+            if not chart_blocks and label == INLINE_PAGES_SKILL:
                 continue
             if when:
                 lines.append(f"- `{label}` — {when}")
@@ -202,7 +199,7 @@ class ChatSystemPromptBuilder:
         else:
             template = (VISUALIZATIONS_MARKDOWN_OUTPUT_FORMAT_PROMPT if direct_reports
                         else NO_DIRECT_REPORTS_VISUALIZATIONS_MARKDOWN_OUTPUT_FORMAT_PROMPT)
-        output_format = template.format(output_dir=output_dir)
+        output_format = template.format(output_dir=output_dir, **MARKDOWN_OUTPUT_DISPLAY[bool(chart_blocks)])
         return BASE_VISUALIZATIONS_PROMPT.format(output_format=output_format) + in_reply
 
     def build(
@@ -241,7 +238,7 @@ class ChatSystemPromptBuilder:
         scratchpad's classify() and classify_yes_no(). ``ui_locale_context`` is
         the language line (`anton.core.llm.ui_locale.ui_locale_line`); empty
         adds nothing. ``chart_blocks`` True (`renders_chart_blocks` of the
-        session's surface) teaches ```chartjs / ```mermaid blocks and inline
+        session's `inline_visuals`) teaches ```chartjs / ```mermaid blocks and inline
         artifacts, which only the Cowork chat draws."""
         direct_generation = any(getattr(tool, "name", "") == "generate_artifact"
                                 and "name" in tool.input_schema.get("properties", {})
@@ -321,9 +318,14 @@ class ChatSystemPromptBuilder:
         # system prompt — each message carries its send time as a bracketed
         # prefix, so the model reads "now" from the latest message. Keeping the
         # clock out of the prefix lets it stay byte-identical across turns.
+        # The stamp carries no zone label, and a model reads a bare time as
+        # the user's own: in the evening in the Americas, "today" became
+        # tomorrow. The label lives here, once, rather than on each stamp,
+        # whose bytes must match cowork-server's replayed history stamp.
         prompt += (
-            "\n\n(Messages are prefixed with the time they were sent; that "
-            "bracketed timestamp is metadata, not part of the message text.)"
+            "\n\n(Messages are prefixed with the time they were sent, in UTC, "
+            "not the user's local time; that bracketed timestamp is metadata, "
+            "not part of the message text.)"
         )
 
         # Saved skills change rarely (the built-ins plus the user's own), so
