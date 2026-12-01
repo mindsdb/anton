@@ -78,7 +78,13 @@ def test_the_lean_prompt_keeps_the_artifact_sections_and_the_no_internet_block()
 
 
 @pytest.mark.parametrize("over", [{}, {"chart_blocks": True}, {"fullstack_offered": False}])
-def test_the_lean_prompt_shares_everything_after_its_opening_with_the_full_one(over):
+def test_the_lean_prompt_shares_everything_after_its_opening_with_the_full_one(over, tmp_path):
+    from anton.core.memory.skills import SkillStore
+    from anton.core.tools import tool_defs
+
+    with_prompts = [t for t in vars(tool_defs).values()
+                    if isinstance(t, tool_defs.ToolDef) and getattr(t, "prompt", None)]
+    over = {**over, "tool_defs": with_prompts, "skill_store": SkillStore(root=tmp_path)}
     full, lean = _build(**over), _build(lean=True, **over)
     assert lean[lean.index(GEOGRAPHY_GUIDANCE):] == full[full.index(GEOGRAPHY_GUIDANCE):]
 
