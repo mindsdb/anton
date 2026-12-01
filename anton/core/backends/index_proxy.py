@@ -25,6 +25,7 @@ import hmac
 import html
 import http.server
 import json
+import os
 import re
 import secrets
 import ssl
@@ -323,17 +324,33 @@ _ARCHIVE_SUFFIXES = (
 )
 
 
+_KEYRING_ENV = {
+    "PATH", "HOME", "USER", "LOGNAME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "SYSTEMROOT", "TMPDIR", "TEMP", "TMP",
+    "LANG", "LC_ALL", "DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+    "XDG_CACHE_HOME", "XDG_CURRENT_DESKTOP", "PYTHON_KEYRING_BACKEND", "GOOGLE_APPLICATION_CREDENTIALS",
+    "NO_PROXY", "no_proxy",
+}
+# A proxy joins only when it carries no login of its own.
+_KEYRING_PROXY_ENV = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
+_KEYRING_ENV_PREFIXES = ("KEYRING_", "CLOUDSDK_")
+
+
 def _keyring_cli_password(service: str, username: str) -> str:
     """``keyring get SERVICE USERNAME``, as uv's and pip's subprocess providers run it."""
     import shutil
     import subprocess
 
-    exe = shutil.which("keyring")
+    # The command gets what a keyring backend needs to find its store, never
+    # the rest of the server's environment (its tokens and data-source secrets).
+    env = {k: v for k, v in os.environ.items() if k in _KEYRING_ENV or k.startswith(_KEYRING_ENV_PREFIXES)}
+    env.update({k: os.environ[k] for k in _KEYRING_PROXY_ENV if k in os.environ and "@" not in os.environ[k]})
+    exe = shutil.which("keyring", path=env.get("PATH"))
     if not exe:
         return ""
     try:
         done = subprocess.run(
-            [exe, "get", service, username], capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL
+            [exe, "get", service, username],
+            capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL, env=env,
         )
     except (OSError, subprocess.SubprocessError):
         return ""

@@ -2289,9 +2289,13 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                 if installer == "pip" and http_proxy:
                     # Other hosts in this install still use the configured proxy.
                     # Only the relay receives its upstream credentials.
-                    # pip gets it as it would read it, login included; HTTP(S)_PROXY
-                    # keeps its login through the allowlist too.
-                    installer_http_proxy = pip_proxy_setting(os.environ)
+                    # A login in the PIP_PROXY variable stays out of the install,
+                    # as it does for agent code. One in a pip config file is
+                    # kept: that file is readable by agent code anyway.
+                    configured = pip_proxy_setting(os.environ)
+                    installer_http_proxy = (
+                        agent_env({"PIP_PROXY": configured}).get("PIP_PROXY") if os.environ.get("PIP_PROXY") else configured
+                    )
                 transport = Transport(
                     ca=ca,
                     client_cert=client_cert,
@@ -2301,13 +2305,18 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                 proxy = proxies.enter_context(IndexProxy(transport))
             return proxy.route(url, username=username, password=password, use_stored_password=url in stored_password_urls)
 
+        def build_routes() -> tuple[list[str], set[str], str | None]:
+            options, replaced = routed_index_options(
+                routing_env, installer="uv" if uv else "pip", route=route, server_env=os.environ
+            )
+            override = proxies.enter_context(routed_uv_config(routing_env, os.environ, route)) if uv else None
+            return options, replaced, override
+
         if policy is None and not self._inherit_server_env:
             try:
-                index_options, moved = routed_index_options(
-                    routing_env, installer="uv" if uv else "pip", route=route, server_env=os.environ
-                )
-                if uv:
-                    config_override = proxies.enter_context(routed_uv_config(routing_env, os.environ, route))
+                # Looking up a stored password may run the keyring command, so
+                # the routing stays off the event loop.
+                index_options, moved, config_override = await asyncio.to_thread(build_routes)
             except BaseException:
                 proxies.close()
                 raise
