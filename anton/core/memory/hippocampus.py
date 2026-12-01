@@ -197,7 +197,10 @@ def write_text_atomic(path: Path, text: str, prefix: str) -> None:
 
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_name = str(path.parent / f"{prefix}{uuid.uuid4().hex}.tmp")
-    fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    # O_BINARY (Windows only) keeps the CRT from translating newlines a second
+    # time on top of the translation os.fdopen(..., "w") already does.
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    fd = os.open(tmp_name, flags, 0o666)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
