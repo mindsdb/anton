@@ -232,7 +232,9 @@ async def test_the_package_install_gets_the_agent_code_environment(
         # local index proxy instead, and the variable leaves its environment.
         (args, _), = calls
         assert args[-3] == "--index-url" and args[-2].startswith("http://127.0.0.1:")
-        argv = (*argv[:-1], "--index-url", args[-2], argv[-1])
+        # An empty --proxy also clears a proxy set in a pip config file.
+        argv = (*argv[:-1], "--proxy", "", "--index-url", args[-2], argv[-1])
+        assert args[-5:-3] == ("--proxy", "")
         env.pop("PIP_INDEX_URL")
         # ... and reaches that proxy directly, never through a corporate one.
         hosts = [h for name in ("NO_PROXY", "no_proxy") for h in env.get(name, "").split(",") if h.strip()]
