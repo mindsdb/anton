@@ -30,7 +30,7 @@ import mcp
 from mcp_types import Tool as McpTool
 
 from anton.core.mcp.egress import EgressGuard, check_server_url
-from anton.core.mcp.errors import McpPermanentError, McpTokenRejected, classify_mcp_error
+from anton.core.mcp.errors import McpEgressBlocked, McpPermanentError, McpTokenRejected, classify_mcp_error
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +86,8 @@ class McpSession:
         self._egress = egress_guard or (EgressGuard() if guarded else None)
         self._http_client: httpx2.AsyncClient | None = None
         self._client: mcp.Client | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._needs_reopen: bool = False
         # The SDK turns any HTTP 4xx into a JSON-RPC error with no status on
         # it, so a 401/403 is recorded off the wire to tell a rejected token
         # from an outage.
@@ -149,6 +151,38 @@ class McpSession:
             raise
         self._log_round_trip("initialize()", started)
         self._client = client
+        self._loop = asyncio.get_running_loop()
+        self._needs_reopen = False
+
+    async def detach_loop(self) -> None:
+        """Close transports bound to a temporary event loop before that loop closes,
+        so the session can transparently reopen on the caller's live event loop."""
+        if self._client is not None:
+            try:
+                await self._client.__aexit__(None, None, None)
+            except Exception:
+                log_session_failure(logger, self, "McpSession: error detaching client from temporary event loop")
+        if self._http_client is not None:
+            try:
+                await self._http_client.aclose()
+            except Exception:
+                log_session_failure(logger, self, "McpSession: error closing http client on temporary event loop")
+        self._client = None
+        self._http_client = None
+        self._loop = None
+        self._needs_reopen = True
+
+    async def _ensure_live_client(self) -> mcp.Client:
+        running = asyncio.get_running_loop()
+        if self._needs_reopen:
+            await self._connect()
+        elif self._client is not None and self._loop is not None and (self._loop.is_closed() or self._loop is not running):
+            # Previous loop died or changed; drop stale handles and connect on this loop.
+            self._client = None
+            self._http_client = None
+            self._loop = None
+            await self._connect()
+        return self._require_client()
 
     async def _reconnect(self) -> None:
         """Close the dead client (best-effort) and open a fresh one against
@@ -194,11 +228,14 @@ class McpSession:
             if self._http_client is not None:
                 await self._http_client.aclose()
             self._client = None
+            self._http_client = None
+            self._loop = None
+            self._needs_reopen = False
 
     async def list_tools(self) -> list[McpTool]:
         """List every tool this server advertises, unfiltered, following the
         server's page cursor for at most `_MAX_TOOL_PAGES` pages."""
-        client = self._require_client()
+        client = await self._ensure_live_client()
         self._raise_if_refused()
         started = time.monotonic()
         tools: list[McpTool] = []
@@ -220,7 +257,9 @@ class McpSession:
         self._log_round_trip("tools/list()", started)
         return tools
 
-    async def call_tool(self, name: str, arguments: dict[str, Any]) -> tuple[str | list[dict], bool]:
+    async def call_tool(
+        self, name: str, arguments: dict[str, Any], *, retry_on_transport_error: bool = True
+    ) -> tuple[str | list[dict], bool]:
         """Call one tool. Returns (content, is_error).
 
         `is_error=True` means the *tool itself* reported a failure (per the
@@ -274,7 +313,8 @@ class McpSession:
             self._raise_if_refused()
             self._rejected_status = None
             try:
-                result = await self._require_client().call_tool(name, arguments)
+                client = await self._ensure_live_client()
+                result = await client.call_tool(name, arguments)
                 return _flatten_content(result.content), result.is_error
             except (KeyboardInterrupt, SystemExit, GeneratorExit):
                 raise
@@ -291,8 +331,9 @@ class McpSession:
                     if current_task is not None and current_task.cancelling() > 0:
                         raise
                     self._raise_if_refused(exc)
+                    self._raise_if_rejected(exc)
                     last_error = exc
-                if attempt == 2:
+                if attempt == 2 or not retry_on_transport_error:
                     break
                 logger.info(
                     "MCP tool %s: transport failure, reconnecting and retrying once: %s",
@@ -301,7 +342,11 @@ class McpSession:
                 )
                 try:
                     await self._reconnect()
-                except Exception:
+                except (McpEgressBlocked, McpPermanentError):
+                    raise
+                except Exception as reconnect_exc:
+                    self._raise_if_refused(reconnect_exc)
+                    self._raise_if_rejected(reconnect_exc)
                     log_session_failure(logger, self, "MCP tool %s: reconnect failed after a transport failure", name)
                     break
         assert last_error is not None

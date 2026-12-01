@@ -163,6 +163,8 @@ class _Resident:
                     self._accept()
                 elif key.fileobj == self._wakeup_read:
                     self._drain_wakeup()
+                elif isinstance(key.data, tuple) and len(key.data) == 2 and key.data[0] == "turn":
+                    self._check_turn_launcher(key.fileobj, key.data[1])
                 else:
                     self._receive(key.fileobj)
             self._reap()
@@ -179,7 +181,10 @@ class _Resident:
     def _should_exit(self) -> bool:
         if self._stopping_since is None:
             return False
-        return not self._turns or time.monotonic() - self._stopping_since > SHUTDOWN_GRACE_SECONDS
+        return (
+            (not self._turns and not self._pending)
+            or time.monotonic() - self._stopping_since > SHUTDOWN_GRACE_SECONDS
+        )
 
     def _select_timeout(self) -> float | None:
         deadlines = list(self._pending.values())
@@ -256,7 +261,30 @@ class _Resident:
             self._run_turn(conn, fds)
         for fd in fds:
             os.close(fd)
+        conn.setblocking(False)
         self._turns[pid] = conn
+        self._selector.register(conn, selectors.EVENT_READ, data=("turn", pid))
+
+    def _check_turn_launcher(self, conn: socket.socket, pid: int) -> None:
+        """Detect a launcher exiting mid-turn (socket EOF) and stop the orphaned fork."""
+        try:
+            data = conn.recv(1)
+        except BlockingIOError:
+            return
+        except OSError:
+            data = b""
+        if data:
+            return
+        try:
+            self._selector.unregister(conn)
+        except KeyError:
+            pass
+        if pid in self._turns:
+            logger.info("launcher of turn %d closed connection; signalling turn process", pid)
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
 
     def _run_turn(self, conn: socket.socket, fds: list[int]) -> NoReturn:
         try:
@@ -281,9 +309,27 @@ class _Resident:
         os.close(self._wakeup_write)
         for other in [conn, *self._pending, *self._turns.values()]:
             other.close()
-        for target, fd in enumerate(fds):
+        # Move any received descriptor that already occupies {0, 1, 2} above 2 first,
+        # so dup2(fd, target) never clobbers a later target or closes itself.
+        moved: list[int] = []
+        to_close: set[int] = set()
+        for fd in fds:
+            if fd < len(fds):
+                high = os.dup(fd)
+                while high < len(fds):
+                    to_close.add(high)
+                    high = os.dup(high)
+                moved.append(high)
+                to_close.add(fd)
+                to_close.add(high)
+            else:
+                moved.append(fd)
+                to_close.add(fd)
+        for target, fd in enumerate(moved):
             os.dup2(fd, target)
-            os.close(fd)
+        for fd in to_close:
+            if fd >= len(fds):
+                os.close(fd)
 
     def _reap(self) -> None:
         # PID 1 also inherits every orphan in the pod, so wait on any child.
@@ -297,6 +343,10 @@ class _Resident:
             conn = self._turns.pop(pid, None)
             if conn is None:
                 continue
+            try:
+                self._selector.unregister(conn)
+            except KeyError:
+                pass
             code = os.waitstatus_to_exitcode(status)
             if code < 0:
                 code = 128 - code

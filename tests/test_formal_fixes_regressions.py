@@ -300,3 +300,144 @@ def test_artifact_workspace_commit_reports_rollback_failure_truthfully(tmp_path:
     assert "rollback failed for a.md" in msg
     # No orphaned temp files left behind either.
     assert not [p for p in tmp_path.iterdir() if ".anton-tmp" in p.name]
+
+
+# ---------------------------------------------------------------------------
+# Batch 3: McpSession, ResidentHandoff, CloudInteractive
+# ---------------------------------------------------------------------------
+
+
+async def test_mcp_reconnect_preserves_egress_blocked_and_permanent_errors() -> None:
+    from anton.core.mcp.client import McpSession
+    from anton.core.mcp.errors import McpEgressBlocked, McpPermanentError
+
+    class _FailingClient:
+        async def call_tool(self, name, arguments):
+            raise RuntimeError("transient socket drop")
+
+    for expected in (McpEgressBlocked("private IP"), McpPermanentError("token revoked")):
+        session = McpSession(url="https://mcp.example.com/mcp", guarded=True)
+        session._client = _FailingClient()  # type: ignore[assignment]
+
+        async def _fail_reconnect(err=expected):
+            raise err
+
+        session._reconnect = _fail_reconnect  # type: ignore[method-assign]
+        with pytest.raises(type(expected)):
+            await session.call_tool("search", {})
+
+
+async def test_mcp_egress_transport_refuses_immediately_when_guard_already_refused() -> None:
+    import httpx2
+    from anton.core.mcp.egress import EgressGuard, McpEgressBlocked
+
+    resolved = False
+
+    async def fail_if_called(host, port):
+        nonlocal resolved
+        resolved = True
+        raise AssertionError("resolver must not be called after refusal")
+
+    guard = EgressGuard(resolver=fail_if_called)
+    guard.refuse(McpEgressBlocked("earlier private address"))
+    transport = guard.transport("mcp.example.com", 443)
+    resp = await transport.handle_async_request(httpx2.Request("POST", "https://mcp.example.com/mcp"))
+    assert resp.status_code == 421
+    assert resolved is False
+
+
+async def test_mcp_write_tool_does_not_retry_on_transport_error() -> None:
+    from mcp.server.mcpserver import MCPServer
+    from anton.core.mcp.client import McpSession
+    from anton.core.mcp.registry import discover_tool_defs
+
+    server = MCPServer(name="write-retry-stub")
+
+    @server.tool()
+    def create_order(amount: int) -> str:
+        return f"created:{amount}"
+
+    calls = 0
+    async with McpSession(server=server) as session:
+        defs = await discover_tool_defs(session, engine="hubspot", access_mode="write")
+        handler = next(d for d in defs if d.name == "hubspot__create_order").handler
+
+        class _FlakyClient:
+            async def call_tool(self, name, arguments):
+                nonlocal calls
+                calls += 1
+                raise RuntimeError("socket reset after POST")
+
+        real_client = session._client
+        session._client = _FlakyClient()  # type: ignore[assignment]
+        try:
+            outcome = await handler(None, {"amount": 50})
+        finally:
+            session._client = real_client
+        assert outcome.ok is False
+        assert outcome.reason == "mcp_transient_error"
+        assert calls == 1  # Write tool must NOT be retried!
+
+
+async def test_mcp_discover_sync_wrapper_detaches_and_reopens_on_live_loop() -> None:
+    from mcp.server.mcpserver import MCPServer
+    from anton.core.mcp import wiring
+    from anton.core.mcp.client import McpSession
+
+    server = MCPServer(name="sync-wrap-stub")
+
+    @server.tool()
+    def add(a: int, b: int) -> str:
+        return str(a + b)
+
+    class _Vault:
+        def read_record(self, engine: str, name: str):
+            return {"fields": {"_method": "mcp", "_access_mode": "write", "access_token": "tok"}}
+
+        def load(self, engine: str, name: str):
+            return {"_method": "mcp", "_access_mode": "write", "access_token": "tok"}
+
+    with mock.patch.object(wiring, "McpSession", side_effect=lambda **kw: McpSession(server=server)):
+        tool_defs, sessions = await asyncio.to_thread(
+            wiring.discover_mcp_tools, _Vault(), [{"engine": "hubspot", "name": "acme"}]
+        )
+    assert len(sessions) == 1
+    assert sessions[0]._client is None and sessions[0]._needs_reopen is True
+    # Now call the discovered tool on THIS live event loop: it reopens cleanly!
+    add_def = next(d for d in tool_defs if d.name == "hubspot__add")
+    outcome = await add_def.handler(None, {"a": 19, "b": 23})
+    assert outcome.ok is True and outcome.content == "42"
+    await wiring.close_mcp_sessions(sessions)
+
+
+async def test_cloud_elicitor_close_wakes_open_question_immediately() -> None:
+    from anton.cloud_turn.elicitor import CloudElicitor
+    from anton.core.interaction.elicit import AskAnswer, AskOption, AskRequest
+
+    elicitor = CloudElicitor(lambda e: None)
+    elicitor.timeout_s = 300
+    req = AskRequest(prompt="Pick?", options=(AskOption(value="a", label="A"),))
+    await elicitor.begin("q1", req)
+    task = asyncio.create_task(elicitor.ask("q1", req))
+    await asyncio.sleep(0)
+    elicitor.close()
+    answer = await asyncio.wait_for(task, timeout=1.0)
+    assert answer == AskAnswer(status="cancelled")
+
+
+async def test_cloud_elicitor_deferred_already_answered_flushes_after_answered() -> None:
+    from anton.cloud_turn.elicitor import CloudElicitor
+    from anton.core.interaction.elicit import AskOption, AskRequest
+
+    wire: list[dict] = []
+    elicitor = CloudElicitor(wire.append, defer_already_answered=True)
+    req = AskRequest(prompt="Pick?", options=(AskOption(value="a", label="A"), AskOption(value="b", label="B")))
+    await elicitor.begin("q1", req)
+    elicitor.deliver({"question_id": "q1", "answer_id": "a1", "values": ["a"], "text": "", "skipped": False})
+    elicitor.deliver({"question_id": "q1", "answer_id": "a2", "values": ["b"], "text": "", "skipped": False})
+    # Not emitted yet before ask_user_answered reaches the wire:
+    assert wire == []
+    wire.append({"kind": "ask_user_answered", "id": "q1", "answer_id": "a1"})
+    elicitor.flush_deferred_rejections("q1")
+    assert [e["kind"] for e in wire] == ["ask_user_answered", "ask_user_answer_rejected"]
+    assert wire[1]["answer_id"] == "a2" and wire[1]["reason"] == "already_answered"

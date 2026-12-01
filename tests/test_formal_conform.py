@@ -908,30 +908,20 @@ async def _record_host_tools_timeout_drop_trace() -> list[dict]:
     ht.deliver({
         "kind": RESULT_KIND,
         "call_id": emitted[0]["call_id"],
-        "part": 0,
+        "seq": 0,
         "last": True,
         "ok": True,
-        "content": "FINAL_ANSWER",
-        "reason": "",
+        "text": "FINAL_ANSWER",
     })
     rows.append({"action": "HostToolResultArrivesDuringYield", "state": {"htResultArrived": True}})
     item2 = await gen.__anext__()
     assert isinstance(item2, ToolOutcome)
+    assert item2.content == "FINAL_ANSWER" and item2.ok is True
     dropped = item2.content != "FINAL_ANSWER"
     rows.append({"action": "HostToolResumeAfterYield", "state": {"htState": "done", "htDroppedResult": dropped}})
     return rows
 
 
-async def test_conform_host_tools_timeout_drop_matches_current_bug_model(tmp_path: Path) -> None:
-    rows = await _record_host_tools_timeout_drop_trace()
-    code, msg = _conform(
-        tmp_path, "ht_drop_cur.jsonl", rows,
-        "CloudInteractive.tla", "CloudInteractiveCurrent_HostToolDrop.cfg",
-    )
-    assert code == 12 and "NoDroppedHostToolResult" in msg, msg
-
-
-@pytest.mark.xfail(strict=True, reason="Follow-up fix PR: host_tools.py:124-138 drops host_tool_result arriving during timed-out progress yield")
 async def test_conform_host_tools_timeout_drop_against_target_spec(tmp_path: Path) -> None:
     rows = await _record_host_tools_timeout_drop_trace()
     code, msg = _conform(tmp_path, "ht_drop_tgt.jsonl", rows, "CloudInteractive.tla", "CloudInteractive.cfg")

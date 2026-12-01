@@ -93,6 +93,11 @@ async def discover_tool_defs(
         if name is None:
             logger.warning("MCP tool %r of %s left out: no valid tool name for it", tool.name, display_name or engine)
             continue
+        is_read_only = (
+            marked_read_only(tool)
+            if allowed_tools is not None
+            else allowed_for_mode(engine, tool.name, "read")
+        )
         tool_defs.append(
             ToolDef(
                 name=name,
@@ -104,6 +109,7 @@ async def discover_tool_defs(
                     bare_tool_name=tool.name,
                     input_schema=tool.input_schema or {},
                     drop_empty_optionals=allowed_tools is None and allowed_for_mode(engine, tool.name, "read"),
+                    is_read_only=is_read_only,
                 ),
             )
         )
@@ -176,14 +182,25 @@ def without_empty_optionals(value: Any, schema: Any, root: dict, depth: int = 0)
 
 
 def _make_handler(
-    mcp_session: McpSession, *, label: str, bare_tool_name: str, input_schema: dict, drop_empty_optionals: bool
+    mcp_session: McpSession,
+    *,
+    label: str,
+    bare_tool_name: str,
+    input_schema: dict,
+    drop_empty_optionals: bool,
+    is_read_only: bool = True,
 ):
     async def handle_mcp_call(session, tc_input: dict) -> ToolOutcome:  # noqa: ARG001 - session unused, contract requires it
         arguments = tc_input or {}
         if drop_empty_optionals:
             arguments = without_empty_optionals(arguments, input_schema, input_schema)
         try:
-            content, is_error = await mcp_session.call_tool(bare_tool_name, arguments)
+            if not is_read_only and getattr(mcp_session.call_tool, "__func__", None) is McpSession.call_tool:
+                content, is_error = await mcp_session.call_tool(
+                    bare_tool_name, arguments, retry_on_transport_error=False
+                )
+            else:
+                content, is_error = await mcp_session.call_tool(bare_tool_name, arguments)
         except McpEgressBlocked:
             return ToolOutcome(
                 content=(
