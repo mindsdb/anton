@@ -702,6 +702,18 @@ def test_a_linked_project_anton_lends_its_env_to_no_command(home, tmp_path, monk
     assert send_event.call_args.args[0].planning_model != "planted-model"
 
 
+def _assert_refused_project_message(result, anton_dir: Path) -> None:
+    """The command ended with exit code 1 and a message that names the folder, not with the refusal's traceback.
+
+    CliRunner reports exit code 1 for an uncaught exception too, so the
+    exception's type and the message are what tell the two apart.
+    """
+    assert result.exit_code == 1, result.output
+    assert isinstance(result.exception, SystemExit), repr(result.exception)
+    assert _squashed(f"anton won't use {anton_dir}") in _squashed(result.output), result.output
+    assert _squashed("pass --folder <path>") in _squashed(result.output)
+
+
 def test_a_project_env_another_account_planted_is_never_loaded(home, tmp_path, monkeypatch, give_to_another_account, env_chain_here):
     """A group share with umask 002 lets a teammate plant .anton/.env, whose PYTHONPATH would run their code as the user."""
     project = tmp_path / "project"
@@ -725,7 +737,7 @@ def test_a_project_env_another_account_planted_is_never_loaded(home, tmp_path, m
     assert version.exit_code == 0, version.output
     assert "belongs to another account" in " ".join(version.output.split())
     assert send_event.call_args.args[0].planning_model != "planted-model"
-    assert isinstance(chat.exception, PermissionError)
+    _assert_refused_project_message(chat, project / ".anton")
     run_chat.assert_not_called()
     assert "ANTON_TEST_PLANTED" not in os.environ
     assert _mode(anton_dir) == 0o700
@@ -1359,7 +1371,7 @@ def test_a_private_folder_whose_file_keeps_a_second_name_is_refused(
     assert send_event.call_args.args[0].planning_model != "from-refused-env"
     assert _mode(anton_dir) == 0o700
     if where == "project":
-        assert isinstance(chat.exception, PermissionError)
+        _assert_refused_project_message(chat, anton_dir)
         run_chat.assert_not_called()
     else:
         run_chat.assert_called_once()
@@ -3392,3 +3404,93 @@ def test_a_first_start_into_a_refused_home_reaches_the_chat(home, seen_with, env
     run_chat.assert_called_once()
     assert run_chat.call_args.args[1].anthropic_api_key == "sk-new"
     assert (anton_dir / ".env").read_text() == "ANTON_ANTHROPIC_API_KEY=old\n"
+
+
+# ── A refused project .anton ends the command with a message ────────────────
+
+
+@pytest.mark.parametrize("anton_md", [True, False], ids=["with-anton-md", "without-anton-md"])
+@pytest.mark.parametrize(
+    "command",
+    [[], ["setup"], ["sessions"], ["session", "missing"], ["learnings"]],
+    ids=["chat", "setup", "sessions", "session", "learnings"],
+)
+def test_a_refused_project_anton_ends_with_a_message_not_a_traceback(home, tmp_path, monkeypatch, seen_with, command, anton_md):
+    """Without anton.md the chat creates the workspace (`initialize`); with it, it opens the folder (`_open_anton_dir`).
+
+    The history commands open it either way (`_history_directory`).
+    """
+    import anton.cli as cli_mod
+
+    project = tmp_path / "project"
+    anton_dir = project / ".anton"
+    anton_dir.mkdir(parents=True)
+    if anton_md:
+        (anton_dir / "anton.md").write_text("# mine\n")
+    theirs = anton_dir / ".env"
+    theirs.write_text("ANTON_PLANNING_MODEL=theirs\n")
+    seen_with(theirs, st_uid=os.getuid() + 1)
+    monkeypatch.chdir(project)
+    onboard = mock.Mock()
+    monkeypatch.setattr(cli_mod, "_onboard", onboard)
+    run_chat = mock.Mock()
+
+    result = _boot_cli(["--no-update", *command], run_chat=run_chat)
+
+    _assert_refused_project_message(result, anton_dir)
+    # The start said why when it left the .env out, so the reason is not printed twice.
+    assert "forthereasonabove" in _squashed(result.output)
+    run_chat.assert_not_called()
+    onboard.assert_not_called()
+
+
+def test_a_project_anton_refused_after_the_start_gives_its_reason(home, tmp_path, monkeypatch):
+    """The start passed the folder, and the workspace step refused it, so the exit line carries the refusal's own reason."""
+    import anton.cli as cli_mod
+    from anton.utils.private_dir import PrivateFolderRefused
+
+    project = tmp_path / "project"
+    project.mkdir()
+    refused = PrivateFolderRefused(13, "memory belongs to another account, so anton won't use it", str(project))
+    # The start's check passes; the workspace step's refuses, as when an entry changed in between.
+    monkeypatch.setattr(cli_mod, "_open_anton_dir", mock.Mock(side_effect=[True, refused]))
+    (project / ".anton").mkdir()
+    (project / ".anton" / "anton.md").write_text("# mine\n")
+    run_chat = mock.Mock()
+
+    result = _boot_cli(["--no-update", "--folder", str(project)], run_chat=run_chat)
+
+    _assert_refused_project_message(result, project / ".anton")
+    assert _squashed("memory belongs to another account, so anton won't use it.") in _squashed(result.output)
+    run_chat.assert_not_called()
+
+
+def test_a_start_from_the_home_folder_with_a_refused_home_ends_with_a_message(home, monkeypatch, seen_with):
+    """From ~ the workspace is ~/.anton itself, so the chat can't go on with a stand-in for it."""
+    anton_dir = home / ".anton"
+    anton_dir.mkdir(mode=0o700)
+    (anton_dir / "anton.md").write_text("# mine\n")
+    theirs = anton_dir / "skills"
+    theirs.mkdir()
+    seen_with(theirs, st_uid=os.getuid() + 1)
+    monkeypatch.chdir(home)
+    run_chat = mock.Mock()
+
+    result = _boot_cli(["--no-update"], run_chat=run_chat)
+
+    _assert_refused_project_message(result, anton_dir)
+    run_chat.assert_not_called()
+
+
+def test_an_error_that_is_no_refusal_still_raises(home, tmp_path, monkeypatch):
+    """Only a refusal ends the command with the message; EIO says nothing about whose folder it is."""
+    import anton.cli as cli_mod
+
+    project = tmp_path / "project"
+    (project / ".anton").mkdir(parents=True)
+    (project / ".anton" / "anton.md").write_text("# mine\n")
+    monkeypatch.setattr(cli_mod, "_open_anton_dir", mock.Mock(side_effect=OSError(errno.EIO, "I/O error")))
+
+    result = _boot_cli(["--no-update", "--folder", str(project)])
+
+    assert isinstance(result.exception, OSError) and result.exception.errno == errno.EIO

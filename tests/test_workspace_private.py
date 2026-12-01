@@ -4306,3 +4306,42 @@ def test_windows_a_file_anton_makes_tells_nothing_about_another_folder(tmp_path,
         _windows_probe_owner_sid(folder=tmp_path, st=_stat_with(st, **changed))
 
     assert os.listdir(tmp_path) == []
+
+
+@pytest.mark.parametrize("step", ["open", "create", "history"])
+def test_a_refused_project_anton_ends_the_command_with_a_message(tmp_path, monkeypatch, step):
+    """On every platform a refusal of the project's .anton ends the command with exit code 1 and a line that says why.
+
+    tests/test_anton_home_private.py runs the real refusals end to end on
+    macOS and Linux; this runs the exit path on Windows too. An existing
+    folder is opened (`_open_anton_dir`), a new one created (`initialize`),
+    and the history commands open it on their own (`_history_directory`).
+    """
+    import typer
+
+    import anton.cli as cli_mod
+    from anton.utils.private_dir import PrivateFolderRefused
+
+    anton_dir = tmp_path / ".anton"
+    reason = "anton could not read who owns .anton, so it may belong to another account"
+    refused = PrivateFolderRefused(errno.EACCES, reason, str(anton_dir))
+
+    def refuse(*_args, **_options):
+        raise refused
+
+    monkeypatch.setattr(Workspace, "is_initialized", lambda self: step != "create")
+    monkeypatch.setattr(Workspace, "initialize", refuse)
+    monkeypatch.setattr(cli_mod, "_open_anton_dir", refuse)
+    printed: list[str] = []
+    monkeypatch.setattr(cli_mod, "console", SimpleNamespace(print=lambda *args, **_options: printed.extend(map(str, args))))
+    settings = SimpleNamespace(workspace_path=tmp_path, memory_dir=str(anton_dir / "episodes"))
+
+    with pytest.raises(typer.Exit) as raised:
+        if step == "history":
+            cli_mod._history_directory(settings)
+        else:
+            cli_mod._ensure_workspace(settings)
+
+    assert raised.value.exit_code == 1
+    assert [line for line in printed if f"anton won't use {anton_dir}: {reason}." in line], printed
+    assert [line for line in printed if "pass --folder <path>" in line], printed

@@ -12,7 +12,7 @@ import subprocess
 import sys
 import webbrowser
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NoReturn
 
 import typer
 from rich.console import Console
@@ -26,6 +26,7 @@ from rich.text import Text
 
 if TYPE_CHECKING:
     from anton.config.settings import AntonSettings
+    from anton.utils.private_dir import PrivateFolderRefused
 
 from anton import __version__
 from anton.core.llm.provider import close_live_providers, install_asyncgen_noise_filter
@@ -768,7 +769,11 @@ def _ensure_workspace(settings) -> None:
     1. If $PWD/.anton exists → use it (local project), boot straight away
     2. If $HOME/.anton exists → use it (global project), boot straight away
     3. Neither exists → create local $PWD/.anton and boot
+
+    A project ``.anton`` anton refuses, such as one with an entry another
+    account owns, ends the command with a message (`_exit_refused_project`).
     """
+    from anton.utils.private_dir import PrivateFolderRefused
     from anton.workspace import Workspace
 
     local_path = settings.workspace_path
@@ -778,13 +783,16 @@ def _ensure_workspace(settings) -> None:
     global_ws = Workspace(global_path)
 
     # Always ensure local .anton exists so project memory has a home
-    if not local_ws.is_initialized():
-        local_ws.initialize(private=True)
-        console.print(f"[anton.muted]  workspace is {local_path}/.anton[/]")
-    else:
-        # An earlier version left an existing .anton at the umask's mode. A
-        # refusal stops the command here, before anything reads the folder.
-        _open_anton_dir(base=local_path, shown=str(local_path / ".anton"))
+    try:
+        if not local_ws.is_initialized():
+            local_ws.initialize(private=True)
+            console.print(f"[anton.muted]  workspace is {local_path}/.anton[/]")
+        else:
+            # An earlier version left an existing .anton at the umask's mode. A
+            # refusal stops the command here, before anything reads the folder.
+            _open_anton_dir(base=local_path, shown=str(local_path / ".anton"))
+    except PrivateFolderRefused as exc:
+        _exit_refused_project(anton_dir=local_path / ".anton", exc=exc)
 
     # Local env wins, then global fills in anything missing (API keys, etc.)
     # A ~/.anton the start refused (_secure_anton_home) lends nothing.
@@ -793,6 +801,27 @@ def _ensure_workspace(settings) -> None:
     local_ws.apply_env_to_process()
     if local_path != global_path and global_ws.is_initialized() and not anton_dir_refused(global_path / ".anton"):
         global_ws.apply_env_to_process()
+
+
+def _exit_refused_project(*, anton_dir: Path, exc: PrivateFolderRefused) -> NoReturn:
+    """Say why anton won't use the project's ``anton_dir`` and what to do instead, then end the command with exit code 1.
+
+    The command stops rather than going on without the folder: the chat
+    would write the project's memory, episodes and uploads into it. The
+    reason is the refusal's own message, which says what to do with the
+    folder. When the start already refused the folder and printed that
+    reason (`_secure_project_anton`, `_secure_anton_home`), it isn't
+    repeated.
+    """
+    from anton.utils.private_dir import anton_dir_refused
+
+    shown = escape(str(anton_dir))
+    if anton_dir_refused(anton_dir):
+        console.print(f"[anton.error]  anton won't use {shown}, for the reason above.[/]")
+    else:
+        console.print(f"[anton.error]  anton won't use {shown}: {escape(exc.strerror or str(exc))}.[/]")
+    console.print("[anton.muted]  To work somewhere else, run anton from another folder, or pass --folder <path>.[/]")
+    raise typer.Exit(1)
 
 
 def _private_startup_settings(*, folder: str | None) -> AntonSettings:
@@ -2029,11 +2058,18 @@ def _history_directory(settings) -> Path:
     """Secure the project's default history root before a store can create it.
 
     A folder that can't be made private, such as one on a read-only
-    filesystem, is listed as it is (`_open_anton_dir`).
+    filesystem, is listed as it is (`_open_anton_dir`). One anton refuses
+    ends the command with a message (`_exit_refused_project`).
     """
+    from anton.utils.private_dir import PrivateFolderRefused
+
     directory = Path(settings.memory_dir)
-    if Path(os.path.abspath(directory)).is_relative_to(settings.workspace_path / ".anton"):
-        _open_anton_dir(base=settings.workspace_path, shown=str(settings.workspace_path / ".anton"))
+    anton_dir = settings.workspace_path / ".anton"
+    if Path(os.path.abspath(directory)).is_relative_to(anton_dir):
+        try:
+            _open_anton_dir(base=settings.workspace_path, shown=str(anton_dir))
+        except PrivateFolderRefused as exc:
+            _exit_refused_project(anton_dir=anton_dir, exc=exc)
     return directory
 
 
