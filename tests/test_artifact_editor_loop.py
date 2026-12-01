@@ -695,3 +695,21 @@ async def test_restore_blocks_late_worker_write(tmp_path):
     with pytest.raises(WorkspaceError, match="cancelled"):
         ed._write({"index.html": "<h1>Stale</h1>\n"})
     assert (tmp_path / "index.html").read_text(encoding="utf-8") == "<h1>Original</h1>\n"
+
+
+async def test_stale_worker_from_a_cancelled_run_cannot_write_into_the_next_run(tmp_path):
+    from types import SimpleNamespace
+    from anton.core.artifact_editor.editor import ArtifactEditor
+    from anton.core.artifact_editor.workspace import ArtifactWorkspace, WorkspaceError
+
+    (tmp_path / "index.html").write_text("<h1>Original</h1>\n", encoding="utf-8")
+    ws = ArtifactWorkspace(tmp_path, kind="html-app")
+    ed = ArtifactEditor(llm=SimpleNamespace(), workspace=ws, checker=SimpleNamespace())
+    stale = ed._generation
+    ed._restore()
+    ed._reset()  # the next edit() starts: fresh guard, but the old worker still carries its generation
+    with pytest.raises(WorkspaceError, match="cancelled"):
+        ed._write({"index.html": "<h1>Stale</h1>\n"}, stale)
+    assert (tmp_path / "index.html").read_text(encoding="utf-8") == "<h1>Original</h1>\n"
+    ed._write({"index.html": "<h1>Fresh</h1>\n"}, ed._generation)
+    assert (tmp_path / "index.html").read_text(encoding="utf-8") == "<h1>Fresh</h1>\n"

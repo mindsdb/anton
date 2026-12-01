@@ -297,6 +297,10 @@ class ArtifactEditor:
         self.max_fix_rounds = max_fix_rounds
         self.system = prompts.INSTRUCTIONS + (prompts.QUICK_EDIT_INSTRUCTIONS if escalation else "")
         self.tools = [*prompts.TOOLS, prompts.HAND_TO_AGENT_TOOL] if escalation else prompts.TOOLS
+        # One lock for the editor's whole life: a worker left over from a cancelled run must contend
+        # on the same lock as the next run, and the generation tells it which run it belongs to.
+        self._fs_lock = threading.Lock()
+        self._generation = 0
         self._reset()
 
     def _reset(self) -> None:
@@ -321,8 +325,9 @@ class ArtifactEditor:
         self._snapshots: list[Snapshot] = []
         self._snapshotted: set[str] = set()
         self._restored = False
-        self._fs_lock = threading.Lock()
-        self._abandoned = False
+        with self._fs_lock:
+            self._generation += 1
+            self._abandoned = False
 
     # ── the run ──────────────────────────────────────────────────────
 
@@ -705,7 +710,7 @@ class ArtifactEditor:
                 self.progress.status("Searching the artifact...")
                 return await asyncio.to_thread(self._search_tool, args)
             self.progress.status("Applying the edit...")
-            return await asyncio.to_thread(self._apply_diff, args)
+            return await asyncio.to_thread(self._apply_diff, args, self._generation)
         except WorkspaceError as exc:
             return _ToolResult(f"ERROR: {exc}", ok=False)
 
@@ -819,9 +824,9 @@ class ArtifactEditor:
                     _log.error("could not restore %s after a failed edit", snapshot.paths, exc_info=True)
         self.progress.log("put every file back as it was before this edit")
 
-    def _write(self, files: dict[str, str]) -> None:
+    def _write(self, files: dict[str, str], generation: int | None = None) -> None:
         with self._fs_lock:
-            if self._abandoned:
+            if self._abandoned or (generation is not None and generation != self._generation):
                 raise WorkspaceError("edit was cancelled or restored")
             self._snapshot(list(files))
             self.ws.write(files)
@@ -872,7 +877,7 @@ class ArtifactEditor:
                 return parse_patch(f"@{self.ws.primary}\n{patch}", known)
             raise
 
-    def _apply_diff(self, args: dict) -> _ToolResult:
+    def _apply_diff(self, args: dict, generation: int | None = None) -> _ToolResult:
         budget = prompts.budget_note(self._edits_left())
         if not isinstance(args.get("task_complete"), bool):
             return _ToolResult(
@@ -920,7 +925,7 @@ class ArtifactEditor:
         written = dict(result.written)
         if written:
             try:
-                self._write(written)
+                self._write(written, generation)
             except WorkspaceError as exc:
                 self._attempt(paths)
                 self._reject(patch, paths, reasons=[{"kind": "write_refused", "message": str(exc)}],
@@ -1026,6 +1031,7 @@ class ArtifactEditor:
         self._stage("writing")
         self.progress.status("Rewriting the file instead...")
         summary = ""
+        generation = self._generation
         budget = client_stream_budget(self.llm, self.role, by_effort=WRITE_BUDGET_BY_EFFORT)
         for path in targets:
             current = self._view(path) or ""
@@ -1045,7 +1051,7 @@ class ArtifactEditor:
             if not content.strip() and current.strip():
                 raise _GiveUp(f"refusing to empty {path}: the model returned no content for it")
             try:
-                await asyncio.to_thread(self._write, {path: content})
+                await asyncio.to_thread(self._write, {path: content}, generation)
             except WorkspaceError as exc:
                 raise _GiveUp(f"the rewrite of {path} was refused: {exc}") from exc
             self._landed([path])
