@@ -4762,7 +4762,7 @@ class _Reader:
             return bool(names) or not aside or not all(made(c, node) for c, node in aside)
 
         return any(
-            _RUNNER_REBINDS.search(cell.code) or any(
+            _RUNNER_REBINDS.search(cell.code) or any(_dict_write(node) for node in cell.walked) or any(
                 isinstance(node, ast.Attribute) and not isinstance(node.ctx, ast.Load)
                 and (_last_name(node.value) == "Popen" or node.attr in _RUNNER_MEMBERS and runner(cell, node))
                 for node in cell.walked
@@ -12441,17 +12441,42 @@ _SYS_PATH_SIGNS = re.compile(r"\bsys\s*\.\s*path\b|from\s+sys\s+import\s*(?:\([^
 # `check_output`, `Popen`, `executable`, `compile` or `exec`, as
 # `subprocess.run = ...` or `sys.executable = ...`; any `setattr(` or
 # `delattr(`; any `sys.modules`, `__builtins__` or `builtins`; and a write to
-# `__dict__` or `vars(...)`, as `.update(`, `.__setitem__(` or `[...] =`, by
-# which a module's members change. The text
+# `__dict__` or `vars(...)`, as `.update(`, `.__setitem__(` or `[...] =` later
+# on the same line, by which a module's members change (the same writes
+# across lines are read in the tree, `_dict_write`). The text
 # matches as written, comments and string literals included. A script run
 # after any of them stays unread (`_Reader.runners_rebound`).
 _RUNNER_REBINDS = re.compile(
     r"\.\s*(?:run|call|check_call|check_output|Popen|executable|compile|exec)\s*=(?!=)"
     r"|setattr\s*\(|delattr\s*\(|sys\s*\.\s*modules|__builtins__|\bbuiltins\b"
-    r"|(?:__dict__|\bvars\s*\([^()]*\))\s*(?:\.\s*(?:update|setdefault|pop|popitem|clear|__setitem__|__delitem__"
-    r"|__ior__)\b|\[[^\]]*\]\s*(?:\|?=(?!=))|\|=)"
-    r"|\bdel\s+(?:\w+\s*\.\s*)*(?:__dict__|vars\s*\([^()]*\))\s*\["
+    r"|(?:__dict__|\bvars\s*\()[^\n]*?(?:\.\s*(?:update|setdefault|pop|popitem|clear|__setitem__|__delitem__"
+    r"|__ior__)\b|\]\s*\|?=(?!=)|\|=)"
+    r"|\bdel\s[^\n]*?(?:__dict__|\bvars\s*\()[^\n]*?\["
 )
+_DICT_WRITERS = frozenset({
+    "update", "setdefault", "pop", "popitem", "clear", "__setitem__", "__delitem__", "__ior__",
+})
+
+
+def _dict_write(node: ast.AST) -> bool:
+    """A write to the `__dict__` of an object or to `vars(...)`, whatever
+    its key or argument holds: `x.__dict__[k] = v`, `del vars(m)[k]`,
+    `vars(m).update(...)` or `x.__dict__ |= d`."""
+
+    def dict_of(value: ast.AST) -> bool:
+        return isinstance(value, ast.Attribute) and value.attr == "__dict__" or (
+            isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id == "vars"
+        )
+
+    if isinstance(node, ast.Subscript):
+        return not isinstance(node.ctx, ast.Load) and dict_of(node.value)
+    if isinstance(node, ast.AugAssign):
+        return dict_of(node.target)
+    return isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and (
+        node.func.attr in _DICT_WRITERS and dict_of(node.func.value)
+    )
+
+
 # The members whose store or delete in code the pad runs may change what a
 # run of a script calls (`_Reader.runners_rebound`), besides any member of
 # `Popen`, whose methods `subprocess.run` calls: Popen's `_execute_child`

@@ -5388,7 +5388,12 @@ def test_the_prelude_stops_a_run_whose_script_folder_isnt_the_one_the_check_read
     "vars(subprocess).__setitem__('run', f)",
     "subprocess.__dict__['run'] = f",
     "del vars(subprocess)['run']",
-], ids=["dict-update", "vars-setitem", "dict-store", "vars-delete"])
+    "names = ['run']\nsubprocess.__dict__[names[0]] = f",
+    "import importlib\nvars(importlib.import_module('subprocess')).update(run=f)",
+    "vars(\n    subprocess\n).update(\n    run=f,\n)",
+    "subprocess.__dict__ |= {'run': f}",
+], ids=["dict-update", "vars-setitem", "dict-store", "vars-delete", "nested-key", "nested-call",
+        "across-lines", "dict-union"])
 def test_a_saved_script_run_after_an_earlier_step_writes_a_runners_dict_stays_unread(tmp_path, monkeypatch, rebind):
     """A module's members can be changed through its dict, with no attribute
     store, so the earlier step that does it keeps a later saved-script run
