@@ -228,3 +228,31 @@ def test_browser_findings_redact_tokens_in_messages_and_urls():
     assert details[0].startswith("auth failed: Bearer ") and details[0].endswith("(line 3)")
     assert "https://api.example.com/v1/items?access_token=" in details[1]
     assert not any(token in d for d in details)
+
+
+def test_seatbelt_lint_serves_a_nested_pages_parent_assets_and_scopes_failures_to_its_folder(tmp_path, monkeypatch):
+    import subprocess
+    from urllib.parse import urljoin
+    from urllib.request import urlopen
+
+    from anton.core.artifacts import html_lint
+    from anton.core.backends.seatbelt import SeatbeltSandbox
+
+    project = tmp_path / "project"
+    (project / "docs").mkdir(parents=True)
+    page = project / "docs" / "guide.html"
+    page.write_text('<html><link rel="stylesheet" href="../style.css"></html>')
+    (project / "style.css").write_text("body{}")
+    policy = SeatbeltSandbox(project_dir=project, private_dir=tmp_path / "private", denied_roots=(tmp_path / "denied",))
+
+    def inspect(cmd, *, env, **kwargs):
+        target = env["ANTON_HTML_LINT_TARGET"]
+        assert target.endswith("/docs/guide.html")
+        assert env["ANTON_HTML_LINT_SCOPE"] == target.rsplit("/", 1)[0] + "/"
+        with urlopen(urljoin(target, "../style.css"), timeout=2) as response:
+            assert response.read() == b"body{}"
+        return subprocess.CompletedProcess(cmd, 0, stdout="RESULT_JSON_START\n{}\nRESULT_JSON_END\n")
+
+    monkeypatch.setattr(html_lint, "discover_browser", lambda: "/test/electron")
+    monkeypatch.setattr(html_lint.subprocess, "run", inspect)
+    assert html_lint.lint_html(page, cell_sandbox=policy) == []

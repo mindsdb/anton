@@ -66,7 +66,7 @@ app.whenReady().then(() => {
     return;
   }
   let targetDirUrl = isUrl
-    ? new URL(targetPath).origin
+    ? (process.env.ANTON_HTML_LINT_SCOPE || new URL(targetPath).origin)
     : pathToFileURL(path.dirname(path.resolve(targetPath))).href;
   if (!targetDirUrl.endsWith('/')) targetDirUrl += '/';
 
@@ -137,7 +137,7 @@ app.whenReady().then(() => {
       callback({ cancel: httpOnly });
       return;
     }
-    if (httpOnly && !['http:', 'https:', 'data:', 'blob:', 'about:'].includes(url.protocol)) {
+    if (httpOnly && !['http:', 'https:', 'ws:', 'wss:', 'data:', 'blob:', 'about:'].includes(url.protocol)) {
       callback({ cancel: true });
       return;
     }

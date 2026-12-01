@@ -799,3 +799,18 @@ async def test_large_confined_backend_log_retains_its_tail(layout):
         handle.write(b"launch failed")
     session = SimpleNamespace(_scratchpads=SimpleNamespace(seatbelt_sandbox=layout.sandbox))
     assert await _tail_log(SimpleNamespace(session=session, artifact_path=layout.project), limit=13) == "launch failed"
+
+
+def test_a_seatbelt_pad_roots_the_hosts_venv_writes_at_the_workspace(tmp_path):
+    """Under Seatbelt the cell can relink `.anton`, so the host's delete must start above it."""
+    from anton.core.backends import local
+
+    workspace = tmp_path / "ws"
+    runtime = object.__new__(local.LocalScratchpadRuntime)
+    runtime._explicit_workspace_path = workspace
+    runtime._venvs_base = workspace / ".anton" / "scratchpad-venvs"
+    runtime._cell_sandbox = None
+    runtime._seatbelt_sandbox = object()
+    assert runtime._host_write_root() == workspace
+    runtime._seatbelt_sandbox = None
+    assert runtime._host_write_root() == runtime._venvs_base

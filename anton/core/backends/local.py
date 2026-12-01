@@ -715,6 +715,15 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
             )
         return venv_path
 
+    def _confined_host_writes(self) -> bool:
+        """Whether agent code runs under a sandbox policy (Landlock or Seatbelt).
+
+        Either one can write below the workspace, so the host's venv and
+        snapshot writes then start from the workspace and refuse a link planted
+        anywhere below it.
+        """
+        return self._cell_sandbox is not None or self._seatbelt_sandbox is not None
+
     def _host_write_root(self) -> Path:
         """The trusted folder the host's venv writes start from.
 
@@ -726,7 +735,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         cases (`anton/utils/nofollow.py`).
         """
         workspace = self._explicit_workspace_path
-        if self._cell_sandbox is not None and workspace is not None:
+        if self._confined_host_writes() and workspace is not None:
             base, root = os.path.normpath(self._venvs_base), os.path.normpath(workspace)
             if base.startswith(root.rstrip(os.sep) + os.sep):
                 return Path(workspace)
@@ -776,7 +785,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         if path is None or not create:
             return path
         try:
-            if self._cell_sandbox is None:
+            if not self._confined_host_writes():
                 path.parent.mkdir(parents=True, exist_ok=True)
             else:
                 root = self._snapshot_write_root()
@@ -814,7 +823,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         path = self._session_snapshot_path()
         if path is None:
             return
-        if self._cell_sandbox is not None:
+        if self._confined_host_writes():
             # The writer suffixes its temp file with a pid, so match any of them.
             try:
                 unlink_matching_nofollow(
