@@ -614,7 +614,7 @@ def index_transport(env: Mapping[str, str], *, installer: str) -> tuple[str | No
         return (
             first("PIP_CERT", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"),
             first("PIP_CLIENT_CERT"),
-            http_only(first("PIP_PROXY") or _pip_config_proxy(env)),
+            http_only(first("PIP_PROXY") or _STARTUP_PIP_PROXY),
         )
     proxy = None if first("HTTPS_PROXY", "https_proxy") else first("ALL_PROXY", "all_proxy")
     return first("SSL_CERT_FILE", "SSL_CERT_DIR"), first("SSL_CLIENT_CERT"), http_only(proxy)
@@ -635,15 +635,30 @@ def _pip_config_proxy(env: Mapping[str, str]) -> str | None:
     left out: agent code can write it."""
     import configparser
 
+    explicit = env.get("PIP_CONFIG_FILE")
+    if explicit == os.devnull:
+        return None
     home = Path.home()
     if sys.platform == "win32":
-        files = [Path(env.get("PROGRAMDATA", "")) / "pip" / "pip.ini", Path(env.get("APPDATA", "")) / "pip" / "pip.ini"]
+        global_files = [Path(env["PROGRAMDATA"]) / "pip/pip.ini"] if env.get("PROGRAMDATA") else []
+        user_files = [home / "pip/pip.ini"]
+        if env.get("APPDATA"):
+            user_files.append(Path(env["APPDATA"]) / "pip/pip.ini")
+    elif sys.platform == "darwin":
+        global_files = [Path("/Library/Application Support/pip/pip.conf")]
+        support = home / "Library/Application Support/pip"
+        user_files = [home / ".pip/pip.conf", (support if support.is_dir() else home / ".config/pip") / "pip.conf"]
     else:
-        config_home = Path(env.get("XDG_CONFIG_HOME") or home / ".config")
-        files = [Path("/etc/xdg/pip/pip.conf"), Path("/etc/pip.conf"), home / ".pip" / "pip.conf", config_home / "pip" / "pip.conf"]
-    if env.get("PIP_CONFIG_FILE"):
-        files.append(Path(env["PIP_CONFIG_FILE"]))
-    proxy = None
+        global_files = [Path(d) / "pip/pip.conf" for d in (env.get("XDG_CONFIG_DIRS") or "/etc/xdg").split(":") if d]
+        global_files.append(Path("/etc/pip.conf"))
+        user_files = [home / ".pip/pip.conf", Path(env.get("XDG_CONFIG_HOME") or home / ".config") / "pip/pip.conf"]
+    files = global_files
+    if not explicit or not Path(explicit).exists():
+        files += user_files
+    if explicit:
+        files.append(Path(explicit))
+    # pip combines the files first, then prefers [install] over [global].
+    settings = {}
     for path in files:
         parser = configparser.RawConfigParser()
         try:
@@ -651,17 +666,23 @@ def _pip_config_proxy(env: Mapping[str, str]) -> str | None:
         except (OSError, UnicodeError, configparser.Error):
             continue
         for section in ("global", "install"):
-            if parser.has_option(section, "proxy") and parser.get(section, "proxy").strip():
-                proxy = parser.get(section, "proxy").strip()
-    return proxy
+            if parser.has_option(section, "proxy"):
+                settings[section] = parser.get(section, "proxy").strip()
+    return settings.get("install", settings.get("global"))
+
+
+# The relay authenticates as the server. Bind its proxy before any agent can
+# change a user- or project-writable pip configuration file.
+_STARTUP_PIP_PROXY = _pip_config_proxy(os.environ)
 
 
 def _uv_config_files(env: Mapping[str, str], cwd: Path | None) -> list[Path]:
     """The config files uv reads, in its order: ``UV_CONFIG_FILE`` alone when
     set; else the first ``uv.toml`` or ``pyproject.toml`` with ``[tool.uv]``
     from ``cwd`` up, then the user's and the system's ``uv.toml``."""
-    if env.get("UV_NO_CONFIG"):
-        return []
+    no_config = env.get("UV_NO_CONFIG")
+    if no_config is not None and no_config.lower() not in {"false", "0", "no", "n", "off"}:
+        return []  # True disables discovery; uv diagnoses invalid flag values itself.
     if env.get("UV_CONFIG_FILE"):
         return [Path(env["UV_CONFIG_FILE"])]
     files: list[Path] = []
@@ -669,16 +690,22 @@ def _uv_config_files(env: Mapping[str, str], cwd: Path | None) -> list[Path]:
         if (folder / "uv.toml").is_file():
             files.append(folder / "uv.toml")
             break
-        if "uv" in _toml(folder / "pyproject.toml").get("tool", {}):
+        tool = _toml(folder / "pyproject.toml").get("tool")
+        if isinstance(tool, dict) and "uv" in tool:
             files.append(folder / "pyproject.toml")
             break
     if sys.platform == "win32":
-        files.append(Path(env.get("APPDATA", "")) / "uv" / "uv.toml")
-        files.append(Path(env.get("PROGRAMDATA", "")) / "uv" / "uv.toml")
+        if env.get("APPDATA"):
+            files.append(Path(env["APPDATA"]) / "uv" / "uv.toml")
+        system = [Path(env["PROGRAMDATA"]) / "uv" / "uv.toml"] if env.get("PROGRAMDATA") else []
     else:
         files.append(Path(env.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "uv" / "uv.toml")
-        files += [Path(d) / "uv" / "uv.toml" for d in (env.get("XDG_CONFIG_DIRS") or "/etc/xdg").split(":") if d]
-        files.append(Path("/etc/uv/uv.toml"))
+        system = [Path(d) / "uv" / "uv.toml" for d in (env.get("XDG_CONFIG_DIRS") or "/etc/xdg").split(":") if d]
+        system.append(Path("/etc/uv/uv.toml"))
+    for path in system:
+        if path.is_file():
+            files.append(path)
+            break
     return files
 
 
@@ -697,7 +724,8 @@ def _uv_config_indexes(env: Mapping[str, str], cwd: Path | None) -> list[dict]:
     found = {}
     for path in _uv_config_files(env, cwd):
         data = _toml(path)
-        table = data.get("tool", {}).get("uv", {}) if path.name == "pyproject.toml" else data
+        tool = data.get("tool")
+        table = tool.get("uv", {}) if path.name == "pyproject.toml" and isinstance(tool, dict) else data
         indexes = table.get("index") if isinstance(table, dict) else None
         if isinstance(indexes, list):
             for index in indexes:
@@ -715,7 +743,6 @@ def _trusted_index_urls(env: Mapping[str, str]) -> frozenset[tuple[str, str]]:
 
 
 _TRUSTED_INDEX_URLS = _trusted_index_urls(os.environ)
-_ROUTABLE_INDEX_KEYS = {"name", "url", "default", "authenticate", "publish-url"}
 
 
 def routed_index_options(
@@ -796,55 +823,6 @@ def routed_index_options(
         moved.add(name)
         for word in routed:
             options += [option, word]
-    if installer == "uv":
-        # A named index uv's config files define, whose credentials come from
-        # the environment: routed under the same name on uv's command line,
-        # which uv prefers to its config's definition.
-        named_here = {
-            word.partition("=")[0]
-            for name, _option, _is_list in _INDEX_OPTIONS["uv"]
-            for word in env.get(name, "").split()
-            if "=" in word and "://" not in word.partition("=")[0]
-        }
-        preceding = []
-        can_promote = True
-        for index in indexes:
-            index_name, url = index["name"], index["url"]
-            default = index.get("default", False)
-            if index_name in named_here or (default and (env.get("UV_DEFAULT_INDEX") or "--default-index" in options)):
-                continue
-            if index.get("explicit"):
-                continue
-            if index.keys() - _ROUTABLE_INDEX_KEYS or index_name in anonymous:
-                # Keep settings uv can express only in TOML. Moving a later
-                # ordinary index above this one would change first-index resolution.
-                if not default:
-                    can_promote = False
-                continue
-            username, password = (None, None)
-            if (index_name, url) in _TRUSTED_INDEX_URLS:
-                username, password = _named_index_credentials(server_env, index_name)
-            if not default and not can_promote:
-                continue
-            if username is None and password is None and not _has_credentials(url):
-                if not default:
-                    preceding.append(f"{index_name}={url}")
-                continue
-            named_here.add(index_name)
-            option = "--default-index" if default else "--index"
-            # uv reads UV_INDEX / UV_DEFAULT_INDEX only while its option is
-            # absent from the command line, so the setting moves there too.
-            for name, env_option, is_list in _INDEX_OPTIONS["uv"]:
-                held = env.get(name, "").strip()
-                if env_option == option and held and name not in moved:
-                    for word in held.split() if is_list else [held]:
-                        options += [option, word]
-                    moved.add(name)
-            if not default:
-                for word in preceding:
-                    options += [option, word]
-                preceding.clear()
-            options += [option, f"{index_name}={route(url, username=username, password=password)}"]
     return options, moved
 
 
