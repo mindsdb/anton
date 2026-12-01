@@ -12440,12 +12440,17 @@ _SYS_PATH_SIGNS = re.compile(r"\bsys\s*\.\s*path\b|from\s+sys\s+import\s*(?:\([^
 # calls: a store to a member named `run`, `call`, `check_call`,
 # `check_output`, `Popen`, `executable`, `compile` or `exec`, as
 # `subprocess.run = ...` or `sys.executable = ...`; any `setattr(` or
-# `delattr(`; and any `sys.modules`, `__builtins__` or `builtins`. The text
+# `delattr(`; any `sys.modules`, `__builtins__` or `builtins`; and a write to
+# `__dict__` or `vars(...)`, as `.update(`, `.__setitem__(` or `[...] =`, by
+# which a module's members change. The text
 # matches as written, comments and string literals included. A script run
 # after any of them stays unread (`_Reader.runners_rebound`).
 _RUNNER_REBINDS = re.compile(
     r"\.\s*(?:run|call|check_call|check_output|Popen|executable|compile|exec)\s*=(?!=)"
     r"|setattr\s*\(|delattr\s*\(|sys\s*\.\s*modules|__builtins__|\bbuiltins\b"
+    r"|(?:__dict__|\bvars\s*\([^()]*\))\s*(?:\.\s*(?:update|setdefault|pop|popitem|clear|__setitem__|__delitem__"
+    r"|__ior__)\b|\[[^\]]*\]\s*(?:\|?=(?!=))|\|=)"
+    r"|\bdel\s+(?:\w+\s*\.\s*)*(?:__dict__|vars\s*\([^()]*\))\s*\["
 )
 # The members whose store or delete in code the pad runs may change what a
 # run of a script calls (`_Reader.runners_rebound`), besides any member of
@@ -12513,8 +12518,9 @@ _BARE_PYTHON = re.compile(r"python(?:3(?:\.\d+)?)?")
 # runs (`_real_folder`), and the run may start anywhere under it.
 # Otherwise it runs that text in `__main__` under the script's name, with
 # its own name gone. It imports `hashlib` with only the folders of
-# Python's own install on `sys.path`, so no module that the run's folder or
-# a `PYTHONPATH` folder holds runs. `sys.path[0]`, which `-c` leaves at the
+# Python's own install on `sys.path`, never the empty entry nor the run's
+# folder though it lies under that install, so no module that the run's
+# folder or a `PYTHONPATH` folder holds runs. `sys.path[0]`, which `-c` leaves at the
 # working folder, becomes the script's own real folder, as a run of the file
 # gives it, so a module beside the script imports as it did (the check reads
 # both folders, `_launch_entries`); the run stops when that folder isn't
@@ -12532,7 +12538,8 @@ _SCRIPT_PRELUDE = (
     "                         'the write check read it in')\n"
     "    home = os.path.join(os.path.normcase(os.path.realpath(sys.base_prefix)), '')\n"
     "    path = sys.path\n"
-    "    sys.path = [p for p in path if os.path.normcase(os.path.realpath(p or '.')).startswith(home)]\n"
+    "    real = [os.path.normcase(os.path.realpath(p)) for p in path if p]\n"
+    "    sys.path = [p for p in real if p.startswith(home) and p != here]\n"
     "    try:\n"
     "        import hashlib\n"
     "    finally:\n"

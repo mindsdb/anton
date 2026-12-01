@@ -5248,6 +5248,30 @@ def _prelude_run(*, checked: str, real_folder: str, cwd: Path, pythonpath: str =
                           cwd=cwd, capture_output=True, text=True, timeout=60, env=env)
 
 
+def test_the_prelude_drops_the_run_folder_when_it_sits_inside_pythons_install(tmp_path):
+    """A project folder under `sys.base_prefix`, as `/usr/src/app` is under a
+    `/usr` Python, passes the prelude's install test, so the empty `sys.path`
+    entry that names it must go too: a `hashlib.py` there doesn't run."""
+    import hashlib
+    import subprocess
+    import sys
+
+    from anton.core.utils import write_check
+
+    (tmp_path / "hashlib.py").write_text("open('imported.txt', 'w').write('x')\nraise SystemExit(3)\n")
+    text = "print('ok')\n"
+    (tmp_path / "job.py").write_text(text)
+    here = os.path.normcase(os.path.realpath(tmp_path))
+    # The run's folder lies under this base prefix, as Python's own folders do.
+    wrapper = f"import sys\nsys.base_prefix = {tmp_path.anchor!r}\nexec({write_check._SCRIPT_PRELUDE!r})\n"
+    ran = subprocess.run(
+        [sys.executable, "-c", wrapper, here, here, hashlib.sha256(text.encode()).hexdigest(), "job.py"],
+        cwd=tmp_path, capture_output=True, text=True, timeout=60,
+    )
+    assert ran.returncode == 0 and ran.stdout == "ok\n", ran.stderr
+    assert not (tmp_path / "imported.txt").exists()
+
+
 @pytest.mark.parametrize("where", ["run-folder", "pythonpath-folder"])
 def test_the_prelude_runs_the_checked_file_as_running_it_does(tmp_path, where):
     """`sys.argv` holds the path, `__main__` holds none of the prelude's own
@@ -5357,6 +5381,21 @@ def test_the_prelude_stops_a_run_whose_script_folder_isnt_the_one_the_check_read
     )
     assert ran.returncode != 0 and "folder is not the one the write check read it in" in ran.stderr
     assert not (project / "planted.txt").exists() and not (elsewhere / "planted.txt").exists()
+
+
+@pytest.mark.parametrize("rebind", [
+    "subprocess.__dict__.update(run=f)",
+    "vars(subprocess).__setitem__('run', f)",
+    "subprocess.__dict__['run'] = f",
+    "del vars(subprocess)['run']",
+], ids=["dict-update", "vars-setitem", "dict-store", "vars-delete"])
+def test_a_saved_script_run_after_an_earlier_step_writes_a_runners_dict_stays_unread(tmp_path, monkeypatch, rebind):
+    """A module's members can be changed through its dict, with no attribute
+    store, so the earlier step that does it keeps a later saved-script run
+    unread, as `subprocess.run = f` does."""
+    earlier = f"import subprocess\ndef f(*a, **k):\n    pass\n{rebind}"
+    code = _SAVED_SCRIPT.format(body=_PRINTS, run="subprocess.run([sys.executable, str(path)])")
+    assert _script_writes(tmp_path, monkeypatch, code, earlier=[earlier]).unchecked
 
 
 def test_a_saved_script_path_with_a_dotdot_part_stays_unread(tmp_path, monkeypatch):
