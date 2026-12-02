@@ -95,6 +95,31 @@ def test_the_lean_prompt_offers_public_data_follow_ups_only_with_internet_resear
     assert line not in _build(lean=True, internet_research=False)
 
 
+class _Tool:
+    def __init__(self, name):
+        self.name = name
+        self.prompt = None
+
+
+def test_the_lean_prompt_keeps_the_scam_link_rule_with_internet_research():
+    rule = prompts.LEAN_SCAM_LINK_RULE
+    assert "is never fetched" in rule and "Only a link they ask you to judge is held back." in rule
+    assert rule in _build(lean=True)
+    assert rule in _build(lean=True, tool_defs=[_Tool("browser")])
+    assert rule not in _build(lean=True, internet_research=False)
+
+
+def test_the_lean_prompt_settles_the_scam_rule_with_the_browser_when_research_is_off():
+    plain = prompts.NO_INTERNET_DATA_SOURCES.strip()
+    with_browser = prompts.NO_INTERNET_BROWSER_DATA_SOURCES.strip()
+    assert plain != with_browser
+    off = _build(lean=True, internet_research=False, tool_defs=[_Tool("browser")])
+    assert with_browser in off and plain not in off
+    assert "even when its domain is exactly the company's own" not in off
+    no_browser = _build(lean=True, internet_research=False, tool_defs=[_Tool("scratchpad")])
+    assert plain in no_browser and with_browser not in no_browser
+
+
 def test_the_lean_prompt_follows_the_ask_first_setting():
     assert _build(lean=True, act_first=True) != _build(lean=True, act_first=False)
 

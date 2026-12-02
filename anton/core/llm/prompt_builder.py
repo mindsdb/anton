@@ -18,12 +18,14 @@ from .prompts import (
     CHAT_SYSTEM_PROMPT,
     CONVERSATION_DISCIPLINE_ACT_FIRST,
     CONVERSATION_DISCIPLINE_ASK_FIRST,
+    LEAN_SCAM_LINK_RULE,
     NO_DIRECT_REPORTS_ARTIFACTS_PROMPT,
     NO_DIRECT_REPORTS_STATIC_ARTIFACTS_PROMPT,
     NO_DIRECT_REPORTS_VISUALIZATIONS_HTML_OUTPUT_FORMAT_PROMPT,
     NO_DIRECT_REPORTS_VISUALIZATIONS_MARKDOWN_OUTPUT_FORMAT_PROMPT,
     NO_CLASSIFY_CHAT_SYSTEM_PROMPT,
     NO_INTERNET_BROWSER_CHAT_SYSTEM_PROMPT,
+    NO_INTERNET_BROWSER_DATA_SOURCES,
     NO_INTERNET_BROWSER_NO_CLASSIFY_CHAT_SYSTEM_PROMPT,
     NO_INTERNET_CHAT_SYSTEM_PROMPT,
     NO_INTERNET_DATA_SOURCES,
@@ -367,7 +369,10 @@ class ChatSystemPromptBuilder:
             # Product facts and the configured models stay: they answer what the agent is and runs on.
             prompt += f"\n\n{runtime_identity_section}"
             if not internet_research:
-                prompt += "\n\n" + NO_INTERNET_DATA_SOURCES.strip()
+                data_sources = NO_INTERNET_BROWSER_DATA_SOURCES if browser_offered else NO_INTERNET_DATA_SOURCES
+                prompt += "\n\n" + data_sources.strip()
+            else:
+                prompt += "\n\nLINKS\n" + LEAN_SCAM_LINK_RULE
             prompt += f"\n\n{artifacts_section}\n\n{visualizations_section}"
         else:
             if internet_research and browser_offered and web_fetch_offered:

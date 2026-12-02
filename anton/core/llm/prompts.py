@@ -1043,6 +1043,21 @@ NO_INTERNET_BROWSER_NO_CLASSIFY_CHAT_SYSTEM_PROMPT = with_browser_no_internet(
     prompt=NO_INTERNET_NO_CLASSIFY_CHAT_SYSTEM_PROMPT
 )
 
+# The lean prompt has no INTERNET & LIVE INFORMATION section, so it takes the
+# scam-link rule from there (cut at the end of the rule: the sentence after it
+# points at the URL line the lean prompt does not have), and, with the browser
+# and research off, the same data-sources rewrite the full prompt gets.
+_SCAM_RULE_START = "- A link the user asks about as a possible scam or phishing"
+_SCAM_RULE_END = " Only a link they ask you to judge is held back"
+LEAN_SCAM_LINK_RULE = (
+    CHAT_SYSTEM_PROMPT[
+        CHAT_SYSTEM_PROMPT.index(_SCAM_RULE_START) : CHAT_SYSTEM_PROMPT.index(_SCAM_RULE_END)
+    ]
+    + _SCAM_RULE_END
+    + "."
+)
+NO_INTERNET_BROWSER_DATA_SOURCES = with_browser_no_internet(prompt=NO_INTERNET_DATA_SOURCES)
+
 NO_INTERNET_RESILIENCE_NUDGE = cut_spans(
     RESILIENCE_NUDGE,
     (
