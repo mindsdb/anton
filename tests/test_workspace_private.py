@@ -2651,9 +2651,15 @@ def test_the_walk_refuses_a_file_root_owns_two_levels_down(tmp_path):
     if os.lstat(planted).st_uid != 0:
         pytest.skip("/etc/hosts is not root's here")
 
-    with pytest.raises(PermissionError, match=re.escape(f"{os.path.join('.anton', 'artifacts', 'report', 'hosts')} belongs to root")):
+    shown = os.path.join(".anton", "artifacts", "report", "hosts")
+    refusal = (
+        f"{shown} belongs to root and has another name, which another account may have made, so anton won't use it. "
+        f"Delete {shown}, then try again. Don't change its owner: that would change it at every name"
+    )
+    with pytest.raises(PermissionError, match=re.escape(refusal)) as refused:
         Workspace(tmp_path).initialize(private=True)
 
+    assert "chown" not in str(refused.value)
     assert os.lstat(planted).st_nlink > 1
 
 

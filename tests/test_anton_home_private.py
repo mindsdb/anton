@@ -5241,6 +5241,42 @@ def test_a_refusal_of_roots_file_with_a_second_name_says_to_delete_that_name_and
     assert "make it yours" not in flat
 
 
+@pytest.mark.parametrize("check", ["named-entry", "walk"])
+def test_a_refusal_of_roots_file_with_one_name_in_a_project_says_to_remove_it_and_gives_no_chown(
+    home, tmp_path, seen_with, check
+):
+    """In a project's .anton, root's file with one name is refused with the strict rule's message, never the ~/.anton command.
+
+    That command would change nothing in the project, so the message says
+    to remove the file or make it the user's (plan call 10).
+    """
+    import anton.cli as cli_mod
+
+    project = tmp_path / "project"
+    anton_dir = project / ".anton"
+    if check == "named-entry":
+        planted = anton_dir / "anton.md"
+    else:
+        planted = anton_dir / "artifacts" / "report" / "notes.md"
+    planted.parent.mkdir(parents=True)
+    os.chmod(anton_dir, 0o700)
+    planted.write_text("planted\n")
+    os.chmod(planted, 0o644)
+    seen_with(planted, st_uid=0)
+    printed = io.StringIO()
+
+    with mock.patch.object(cli_mod, "console", Console(file=printed, width=400)):
+        assert cli_mod._secure_project_anton(folder=project) is False
+
+    shown = os.path.relpath(planted, project)
+    flat = _flat(printed.getvalue())
+    assert (
+        f"{shown} belongs to root, as running anton with sudo can leave it, so anton won't use it. Remove it, or make "
+        "it yours, then try again"
+    ) in flat
+    assert "chown" not in flat
+
+
 def test_the_walk_refuses_a_file_root_left_with_a_second_name_with_the_same_message(home, tmp_path, seen_with, hard_links_unprotected):
     """A deep file only the one-time walk sees gets the same message as a file anton reads by name."""
     anton_dir = home / ".anton"
@@ -5539,12 +5575,18 @@ def test_a_second_name_of_roots_hosts_file_stays_refused(home):
         os.link(hosts, planted)
     except OSError as exc:
         pytest.skip(f"this system refuses a link to root's file: {exc}")
+    printed = io.StringIO()
     try:
-        assert cli._secure_anton_home() is False
+        with mock.patch.object(cli, "console", Console(file=printed, width=400)):
+            assert cli._secure_anton_home() is False
         assert os.path.samestat(os.lstat(planted), os.stat(hosts))
     finally:
         if os.path.samestat(os.lstat(planted), os.stat(hosts)):
             os.unlink(planted)
+    flat = _flat(printed.getvalue())
+    shown = os.path.join(".anton", "memory", "lessons.md")
+    assert _second_name_refusal(shown, owner="root", at_home=True) in flat
+    assert "chown -R" not in flat
 
 
 def test_a_marker_root_owns_is_no_marker(home, seen_with, walks, monkeypatch):
