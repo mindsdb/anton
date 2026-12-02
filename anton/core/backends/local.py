@@ -426,16 +426,19 @@ def default_venvs_base(workspace_path: Path | None) -> Path:
     guard still agree.
     """
     if workspace_path is not None:
-        base = workspace_path / ".anton" / "scratchpad-venvs"
-    else:
-        base = Path("~/.anton/scratchpad-venvs").expanduser()
-    if holds_left_unread(base) or holds_left_unread(base.parent / "scratchpad-sessions"):
-        return _stand_in_venvs_base(base)
-    return base
+        return _venvs_base_in_use(workspace_path / ".anton" / "scratchpad-venvs")
+    return _venvs_base_in_use(Path("~/.anton/scratchpad-venvs").expanduser())
 
 
-def _stand_in_venvs_base(base: Path) -> Path:
-    """The venvs folder that stands in for ``base`` in this process, in a private temporary folder made once and removed at exit."""
+def _venvs_base_in_use(base: Path) -> Path:
+    """``base``, or the folder that stands in for it in this process when the check of ``~/.anton`` passed over an entry there (`default_venvs_base`).
+
+    The stand-in is a private temporary folder, made once and removed at
+    exit. `LocalScratchpadRuntime` takes a venvs folder it is given the same
+    way.
+    """
+    if not (holds_left_unread(base) or holds_left_unread(base.parent / "scratchpad-sessions")):
+        return base
     with _STAND_IN_VENVS_GUARD:
         stand_in = _STAND_IN_VENVS.get(base)
         if stand_in is None:
@@ -650,7 +653,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         self._last_resume_refused: bool = False
         self._last_verify_error: str | None = None
         self._venvs_base = (
-            _venvs_base if _venvs_base is not None else default_venvs_base(workspace_path)
+            _venvs_base_in_use(_venvs_base) if _venvs_base is not None else default_venvs_base(workspace_path)
         )
 
     def set_scratchpad_ds_env(self, ds_env: dict[str, str] | None) -> None:

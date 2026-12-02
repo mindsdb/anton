@@ -4272,6 +4272,10 @@ def test_the_scratchpad_runs_nothing_a_link_root_left_in_its_venvs_leads_to_once
     )
     venv_path = runtime._venv_path()
     assert not venv_path.is_dir() or not runtime._try_recycle_venv(venv_path)
+    given = LocalScratchpadRuntime(
+        "pad", coding_provider="anthropic", coding_model="m", coding_api_key="k", coding_base_url="", _venvs_base=pad.parent
+    )
+    assert given._venvs_base == venvs
     assert not ran.exists()
 
 
