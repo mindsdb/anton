@@ -13,6 +13,8 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from anton.utils.private_dir import left_unread
+
 
 @dataclass
 class Episode:
@@ -26,7 +28,13 @@ class Episode:
 
 
 class EpisodicMemory:
-    """Append-only conversation archive stored as per-session JSONL files."""
+    """Append-only conversation archive stored as per-session JSONL files.
+
+    A session file the check of ``~/.anton`` passed over (`left_unread`),
+    such as root's file that its group or others can write, as running
+    anton with sudo can leave it, reads as missing: recall and the session's
+    items skip it, and neither a clear nor a turn's removal changes it.
+    """
 
     def __init__(self, episodes_dir: Path, *, enabled: bool = True) -> None:
         self._dir = episodes_dir
@@ -37,7 +45,8 @@ class EpisodicMemory:
     def clear(self) -> None:
         if self._dir.is_dir():
             for f in self._dir.glob("*.jsonl"):
-                f.unlink()
+                if not left_unread(f):
+                    f.unlink()
 
     @property
     def enabled(self) -> bool:
@@ -137,6 +146,8 @@ class EpisodicMemory:
 
         # Iterate files newest-first (filenames sort chronologically)
         for path in sorted(self._dir.glob("*.jsonl"), reverse=True):
+            if left_unread(path):
+                continue
             if cutoff is not None:
                 stem = path.stem
                 try:
@@ -212,7 +223,7 @@ class EpisodicMemory:
 
     def del_episode_entry(self, turn: int) -> bool:
         """Remove all episode lines for *turn* from the current session file."""
-        if self._file is None or not self._file.is_file():
+        if self._file is None or left_unread(self._file) or not self._file.is_file():
             return False
         kept = []
         removed = 0
@@ -260,7 +271,7 @@ class EpisodicMemory:
         if not self._dir.is_dir():
             return []
         path = self._dir / f"{self._session_id}.jsonl"
-        if not path.is_file():
+        if left_unread(path) or not path.is_file():
             return []
         result: list[Episode] = []
         try:

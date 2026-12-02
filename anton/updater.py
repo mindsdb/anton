@@ -13,6 +13,7 @@ from pathlib import Path
 
 from anton.utils.private_dir import (
     anton_dir_refused,
+    left_unread,
     require_private_home,
     write_text_with_umask_mode,
 )
@@ -108,10 +109,11 @@ def _check_and_update(result: dict, settings) -> None:
     if remote_ver <= local_ver:
         return
 
-    # A ~/.anton the start refused may be another account's: a tag planted
-    # there would hold back this update, so the marker is neither read,
-    # written nor removed.
-    home_refused = anton_dir_refused(_SKIP_MARKER.parent)
+    # A ~/.anton the start refused may be another account's, and so may a
+    # marker of root's the start passed over (`left_unread`), such as one
+    # its group or others can write: a tag planted there would hold back
+    # this update, so the marker is neither read, written nor removed.
+    home_refused = anton_dir_refused(_SKIP_MARKER.parent) or left_unread(_SKIP_MARKER)
 
     # Anti-thrash: if a previous run already force-reinstalled this exact tag and
     # it didn't take (installed version never matched — e.g. a tag/metadata

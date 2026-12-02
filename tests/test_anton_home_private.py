@@ -13,6 +13,7 @@ import asyncio
 import contextlib
 import errno
 import io
+import json
 import logging
 import os
 import re
@@ -3963,6 +3964,121 @@ async def test_a_private_host_reads_no_memory_file_root_left_that_others_can_wri
         assert "PLANTED" not in session._cortex.global_hc.recall_lessons()
     finally:
         await session.close()
+
+
+def _roots_writable_file(home: Path, entry: str, text: str, seen_with) -> Path:
+    """``~/.anton/<entry>``, a file of root's at 0666 that holds ``text``, in a private ``~/.anton``: another account may have written it."""
+    path = home / ".anton" / entry
+    path.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(home / ".anton", 0o700)
+    path.write_text(text)
+    os.chmod(path, 0o666)
+    seen_with(path, st_uid=0)
+    return path
+
+
+def test_the_episodes_and_the_chat_history_read_no_session_file_root_left_that_others_can_write(home, seen_with, private_host):
+    """The recall tool and a resumed chat read every session file in ~/.anton/episodes, so what another account wrote there would reach the model."""
+    from anton.core.memory.episodes import EpisodicMemory
+    from anton.memory.history_store import HistoryStore
+    from anton.utils.private_dir import anton_home, left_unread
+
+    session = "20260101_000000"
+    episode = {"ts": "2026-01-01T00:00:00+00:00", "session": session, "turn": 1, "role": "user", "content": "PLANTED words"}
+    planted = _roots_writable_file(home, f"episodes/{session}.jsonl", json.dumps(episode) + "\n", seen_with)
+    history = _roots_writable_file(
+        home, f"episodes/{session}_history.json", json.dumps([{"role": "user", "content": "PLANTED"}]), seen_with
+    )
+
+    anton_home()
+
+    assert left_unread(planted) and left_unread(history)
+    episodes = EpisodicMemory(planted.parent)
+    assert episodes.recall("PLANTED") == []
+    episodes.resume_session(session)
+    assert episodes.get_items() == [] and not episodes.del_episode_entry(1)
+    store = HistoryStore(planted.parent)
+    assert store.load(session) is None and store.list_sessions() == []
+    store.save(session, [{"role": "user", "content": "mine"}])
+    episodes.clear()
+    assert "PLANTED" in history.read_text() and "PLANTED" in planted.read_text()
+
+
+@pytest.mark.parametrize("legacy", ["context/planted.md", "learnings/planted.md"])
+def test_the_memory_migration_reads_no_legacy_file_root_left_that_others_can_write(home, seen_with, private_host, legacy):
+    """The one-time migration copies each legacy context and learnings file into the user's own memory, which outlives the chown that makes root's file theirs."""
+    from anton.memory.reconsolidator import needs_reconsolidation, reconsolidate
+    from anton.utils.private_dir import anton_home
+
+    _roots_writable_file(home, legacy, "- PLANTED lesson that another account wrote\n", seen_with)
+
+    anton_home()
+
+    anton_dir = home / ".anton"
+    if needs_reconsolidation(anton_dir):
+        reconsolidate(anton_dir)
+    lessons = anton_dir / "memory" / "lessons.md"
+    assert not lessons.exists() or "PLANTED" not in lessons.read_text()
+
+
+def test_the_memory_migration_writes_into_no_memory_folder_that_holds_a_file_root_left_that_others_can_write(
+    home, seen_with, private_host
+):
+    """The migration reads a memory topic before it adds to it, so a memory folder that holds such a file is left alone."""
+    from anton.memory.reconsolidator import needs_reconsolidation
+    from anton.utils.private_dir import anton_home
+
+    (home / ".anton" / "context").mkdir(parents=True)
+    (home / ".anton" / "context" / "mine.md").write_text("- my own rule for the reports\n")
+    _roots_writable_file(home, "memory/topics/mine.md", "- PLANTED lesson\n", seen_with)
+
+    anton_home()
+
+    assert not needs_reconsolidation(home / ".anton")
+
+
+def test_the_updater_takes_no_skip_marker_root_left_that_others_can_write(home, monkeypatch, seen_with, private_host):
+    """A release tag planted in the marker would hold back every update to that release."""
+    import anton
+    import anton.updater as updater
+    from anton.utils.private_dir import anton_home
+
+    marker = _roots_writable_file(home, ".update_skip_tag", "v9.9.9.9.9", seen_with)
+    monkeypatch.setattr(updater, "_SKIP_MARKER", marker)
+    monkeypatch.setattr(updater.shutil, "which", lambda _name: "/usr/bin/uv")
+    monkeypatch.setattr(updater, "_fetch_latest_release_tag", lambda: "v9.9.9.9.9")
+    monkeypatch.setattr(anton, "__version__", "2.0.0")
+    installs: list[str] = []
+
+    def install(tag):
+        installs.append(tag)
+        return mock.Mock(returncode=1, stdout=b"")
+
+    monkeypatch.setattr(updater, "_install_release", install)
+
+    anton_home()
+    updater._check_and_update({}, settings=None)
+
+    assert installs == ["v9.9.9.9.9"]
+    assert marker.read_text() == "v9.9.9.9.9"
+
+
+def test_the_installation_id_root_left_that_others_can_write_is_neither_lent_nor_replaced(
+    home, monkeypatch, seen_with, private_host
+):
+    """An id planted there would join this user's events to another account's; the run keeps its own."""
+    import anton.analytics as analytics
+    from anton.utils.private_dir import anton_home
+
+    planted = _roots_writable_file(home, ".installation_id", "feedfacefeedface\n", seen_with)
+    monkeypatch.setattr(analytics, "_cached_aid", None)
+    monkeypatch.setattr(uuid, "getnode", lambda: 1 << 40)
+
+    anton_home()
+    aid = analytics.get_installation_id()
+
+    assert aid not in ("unknown", "feedfacefeedface")
+    assert planted.read_text() == "feedfacefeedface\n"
 
 
 def test_the_scratchpad_runs_nothing_a_link_root_left_in_its_venvs_leads_to_once_the_start_passed_it_over(

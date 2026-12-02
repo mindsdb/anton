@@ -17,6 +17,8 @@ from pathlib import Path
 
 from typing import TYPE_CHECKING
 
+from anton.utils.private_dir import left_unread
+
 if TYPE_CHECKING:
     from anton.core.memory.episodes import EpisodicMemory
 
@@ -304,7 +306,13 @@ def repair_replayed_tool_ids(history: list[dict]) -> tuple[list[dict], int]:
 
 
 class HistoryStore:
-    """Persist and retrieve full chat history for session resume."""
+    """Persist and retrieve full chat history for session resume.
+
+    A history file the check of ``~/.anton`` passed over (`left_unread`),
+    such as root's file that its group or others can write, as running
+    anton with sudo can leave it, reads as missing and isn't listed, and a
+    save leaves it as it is, since replacing it would drop what it holds.
+    """
 
     def __init__(self, episodes_dir: Path) -> None:
         self._dir = episodes_dir
@@ -315,8 +323,10 @@ class HistoryStore:
         Fire-and-forget: silently ignores errors to avoid disrupting chat.
         """
         try:
-            self._dir.mkdir(parents=True, exist_ok=True)
             target = self._dir / f"{session_id}_history.json"
+            if left_unread(target):
+                return
+            self._dir.mkdir(parents=True, exist_ok=True)
             fd, tmp = tempfile.mkstemp(
                 dir=str(self._dir), suffix=".tmp", prefix=".hist_"
             )
@@ -336,7 +346,7 @@ class HistoryStore:
     def load(self, session_id: str) -> list[dict] | None:
         """Load history for *session_id*.  Returns ``None`` on missing/corrupt."""
         path = self._dir / f"{session_id}_history.json"
-        if not path.is_file():
+        if left_unread(path) or not path.is_file():
             return None
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -433,6 +443,8 @@ class HistoryStore:
         for path in files:
             if len(results) >= limit:
                 break
+            if left_unread(path):
+                continue
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
             except Exception:

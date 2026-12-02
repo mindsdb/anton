@@ -412,14 +412,16 @@ def get_installation_id() -> str:
                 PrivateFolderRefused,
                 anton_dir_refused,
                 host_anton_home,
+                left_unread,
                 write_text_with_umask_mode,
             )
 
             path = Path("~/.anton/.installation_id").expanduser()
-            if anton_dir_refused(path.parent):
-                # The start refused ~/.anton: an id there may be another
-                # account's, and nothing is written there. This run keeps
-                # its own.
+            if anton_dir_refused(path.parent) or left_unread(path):
+                # The start refused ~/.anton, or passed over root's id there,
+                # such as one its group or others can write: an id there may
+                # be another account's, and nothing is written there. This
+                # run keeps its own.
                 _cached_aid = uuid.uuid4().hex[:16]
             elif path.is_file():
                 _cached_aid = path.read_text(encoding="utf-8").strip()[:16]
