@@ -4827,6 +4827,43 @@ def test_a_refusal_of_roots_file_names_the_chown_only_in_the_home(home, tmp_path
         assert "sudo chown" not in flat
 
 
+@pytest.mark.parametrize("check", ["named-entry", "walk"])
+def test_a_link_root_left_with_a_second_name_refuses_the_home_with_the_command(home, tmp_path, seen_with, check):
+    """Root's link with a second name is no entry the root rule takes, so it refuses ~/.anton, and both checks give the command.
+
+    On macOS any account can give root's link another name in a folder it
+    can write. The user can't remove an entry from a folder of root's, so
+    the named-entry check, which reads .env before the walk runs, must not
+    say "Remove the link" there, and says what the walk says.
+    """
+    from anton.utils.private_dir import OwnEntryCheck
+
+    anton_dir = home / ".anton"
+    anton_dir.mkdir(mode=0o700)
+    (anton_dir / "settings.env").write_text("ANTON_ANTHROPIC_API_KEY=mine\n")
+    link = anton_dir / ".env"
+    link.symlink_to("settings.env")
+    os.link(link, tmp_path / "elsewhere.env", follow_symlinks=False)
+    assert os.lstat(link).st_nlink == 2
+    seen_with(link, st_uid=0)
+
+    refusal = (
+        f"{os.path.join('.anton', '.env')} belongs to root, as running anton with sudo can leave it, so anton won't "
+        'use it. Run sudo chown -R "$USER" ~/.anton/ to make it yours, then try again'
+    )
+    with pytest.raises(PermissionError, match=re.escape(refusal)):
+        if check == "named-entry":
+            OwnEntryCheck(folder=anton_dir, shown_from=home).require(link)
+        else:
+            _walk_home_once(home)
+    if check == "named-entry":
+        result = _boot_cli(["--no-update", "version"])
+        assert result.exit_code == 0, result.output
+        flat = _flat(result.output)
+        assert refusal in flat
+        assert "Remove the link" not in flat
+
+
 def test_a_host_logs_each_entry_root_left_with_the_command(home, seen_with, private_host, caplog):
     """A host such as cowork-server shows no start line, so the warning names each entry root left and the command, once."""
     from anton.utils.private_dir import anton_home

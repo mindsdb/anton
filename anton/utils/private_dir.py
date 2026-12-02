@@ -1596,7 +1596,8 @@ class OwnEntryCheck:
     everything below it (`_judge_folder_outside`), so an entry `require`
     reaches through it there passes without another check: nothing there is
     copied or recorded, and ``sudo chown -R`` on ``~/.anton`` doesn't reach
-    it.
+    it. Root's link with a second name is refused as the walk refuses it,
+    with the command that makes it the user's (`_another_account`).
 
     Without ``cut_names`` a file with a second name is left as it is. That is
     for a folder anton uses as it is because it couldn't make it private, such
@@ -1663,6 +1664,12 @@ class OwnEntryCheck:
                 # Root's or an administrator's, and where it leads is kept (`_Owners.take`).
                 self._roots_links.add(path)
                 return True
+            if not owned and self._owners.at_home and st.st_uid == 0:
+                # Root's link that the root rule doesn't take, such as one with a
+                # second name: the walk's refusal, which gives the command that
+                # makes it the user's, since the user can't remove it from a
+                # folder of root's.
+                raise PrivateFolderRefused(errno.EACCES, _another_account(shown, uid=0, at_home=True), str(path))
             if not (owned and self._owns_target(path=path, shown=shown)):
                 raise _link_not_confirmed(path=path, shown=shown)
             return True
@@ -2334,8 +2341,11 @@ class _TreeWalk:
 def _link_not_confirmed(*, path: Path, shown: str) -> PrivateFolderRefused:
     """Why a folder is refused for a link of the user's, or of another account's, whose target isn't the user's own (`OwnEntryCheck`).
 
-    A link of root's or an administrator's in ``~/.anton`` gets
-    `_roots_link_refused` instead.
+    A link with one name that root or an administrator made in ``~/.anton``
+    gets `_roots_link_refused` instead, and root's link there that the root
+    rule doesn't take, such as one with a second name, gets the walk's
+    message (`_another_account`), which gives the command that makes it the
+    user's.
     """
     return PrivateFolderRefused(
         errno.EACCES,
