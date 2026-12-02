@@ -88,13 +88,12 @@ async def _call_with_stream_retry(
     the latter to judge truncation, and the retry deliberately does not run on
     the same budget as the first try.
 
-    Retrying with IDENTICAL parameters would mostly reproduce the failure: the
-    drop is a race between how long the generation stays silent (see
-    `_drain_stream`) and the proxy's idle timeout, and neither changes on a
-    re-run. So the retry halves the budget, which halves the silence. If the
-    shorter budget truncates instead, that is a strictly better outcome — the
-    loop already recovers from truncation by asking for a smaller chunk, while
-    a dropped connection would otherwise end the whole generation.
+    Retrying with IDENTICAL parameters would mostly reproduce the failure, so
+    the retry halves the budget: a shorter generation leaves less time for
+    another drop. If the shorter budget truncates instead, that is a strictly
+    better outcome — the loop already recovers from truncation by asking for a
+    smaller chunk, while a dropped connection would otherwise end the whole
+    generation.
 
     Nothing has been executed when a drop happens: tool calls run only after
     the stream is fully drained, so a retry cannot double-apply a write.

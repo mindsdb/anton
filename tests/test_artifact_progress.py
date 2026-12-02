@@ -583,3 +583,24 @@ def test_a_line_that_looks_like_an_old_marker_is_shown_like_any_other():
     peek = LivePeek(q, lines=3, clock=_Clock())
     peek.feed("frontend", "<<<ANTON_FILE_BEGIN>>>\n<html>\n")
     assert _peeks(q) == ["<<<ANTON_FILE_BEGIN>>>\n<html>"]
+
+
+async def test_an_on_text_failure_on_content_drops_the_tail_but_not_the_response():
+    from anton.core.llm.provider import StreamToolUseDelta, StreamToolUseStart
+
+    calls: list[str] = []
+
+    def on_text(text):
+        calls.append(text)
+        raise RuntimeError("sink bug")
+
+    async def events():
+        yield StreamToolUseStart(id="w1", name="write_file")
+        yield StreamToolUseDelta(id="w1", json_delta='{"content": "abc')
+        yield StreamToolUseDelta(id="w1", json_delta='def')
+        yield StreamToolUseDelta(id="w1", json_delta='ghi"}')
+        yield StreamComplete(response=type("R", (), {"content": "done"})())
+
+    response = await engine._drain_stream(events(), on_text)
+    assert response.content == "done"
+    assert len(calls) == 1

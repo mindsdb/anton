@@ -76,7 +76,7 @@ MAX_ROUNDS = 20
 _WRITE_CUT_OFF_MSG = (
     "Error: your reply was cut off inside this `write_file` call, so its "
     "`content` is incomplete and nothing was written.\n\n"
-    "In your NEXT REPLY send a SHORTER first part: one `write_file` call "
+    "In your NEXT REPLY send a SHORTER part: one `write_file` call "
     "whose `content` holds that part. Append the remainder with "
     "`mode=\"a\"` in the reply after that.\n\n"
     "Do NOT announce the part instead of sending it: a reply without the "

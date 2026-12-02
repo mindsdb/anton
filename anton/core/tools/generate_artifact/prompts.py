@@ -893,7 +893,8 @@ def _gen_html_output_protocol(target: str, example: str = _HTML_BODY_EXAMPLE) ->
     return f"""\
 ## Output protocol
 A file is written with ONE `write_file` call whose `content` argument is the
-complete file text, written verbatim:
+complete file text (or, when splitting, one part — see Size and splitting),
+written verbatim:
 
 write_file(path="{target}", content=<the entire file>)
 
