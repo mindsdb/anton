@@ -2905,6 +2905,55 @@ def test_a_closing_start_the_entry_check_refuses_leaves_no_marker_for_the_next_s
 
 
 @_posix_only
+@pytest.mark.parametrize(
+    "goes",
+    ["os-unlink", "path-unlink", "os-remove", "os-rmdir", "replaced-over", "renamed-over", "a-second-name-stays"],
+)
+def test_seen_with_forgets_an_entry_once_its_last_name_goes(tmp_path, seen_with, goes):
+    """``seen_with`` kept an entry's values on its inode after the test removed its last name.
+
+    ext4 gives a freed inode to the next new file at once. In
+    `test_a_closing_start_the_entry_check_refuses_leaves_no_marker_for_the_next_start`,
+    the next start's owner probe took the inode of the ``anton.md`` the test
+    removed and read as another account's, so the check took the folder's
+    filesystem for one that records no owner and passed the planted file,
+    when the ubuntu jobs ran that file alone. A descriptor kept open on the
+    entry holds its inode here, so this doesn't depend on the filesystem
+    giving it out again. An entry with another name keeps its values.
+    """
+    entry = tmp_path / "entry"
+    if goes == "os-rmdir":
+        entry.mkdir()
+    else:
+        entry.write_text("theirs\n")
+    seen_with(entry, st_uid=os.getuid() + 1)
+    fd = os.open(entry, os.O_RDONLY)
+    try:
+        assert os.fstat(fd).st_uid == os.getuid() + 1
+        newer = tmp_path / "newer"
+        newer.write_text("mine\n")
+        if goes == "os-unlink":
+            os.unlink(entry)
+        elif goes == "path-unlink":
+            entry.unlink()
+        elif goes == "os-remove":
+            os.remove(entry)
+        elif goes == "os-rmdir":
+            os.rmdir(entry)
+        elif goes == "replaced-over":
+            os.replace(newer, entry)
+        elif goes == "renamed-over":
+            os.rename(newer, entry)
+        else:
+            os.link(entry, tmp_path / "second-name")
+            entry.unlink()
+        kept = goes == "a-second-name-stays"
+        assert os.fstat(fd).st_uid == os.getuid() + (1 if kept else 0)
+    finally:
+        os.close(fd)
+
+
+@_posix_only
 @pytest.mark.parametrize("failing", ["unlink", "stat"], ids=["cannot-remove", "cannot-read"])
 def test_an_old_marker_a_closing_start_cannot_take_away_refuses_the_folder(tmp_path, monkeypatch, umask_022, failing):
     """A marker the closing start can't remove, or can't read, stops it with a message that says to try again.

@@ -819,14 +819,20 @@ def seen_with(monkeypatch) -> Callable[..., None]:
     group or a mount shows in. ``seen_with(path)`` with no values shows the
     entry as it is again.
 
-    The values stay with the inode after its last name goes. Linux
-    filesystems such as ext4 give a freed inode to the next new file, so a
-    test moves such an entry out of the folder instead of removing it.
+    The values go with the entry's last name. Linux filesystems such as ext4
+    give a freed inode to the next new file, such as an owner probe the
+    check makes, which would otherwise show the values of an entry a test
+    removed. So ``os.unlink``, ``os.remove`` and ``os.rmdir`` of that name,
+    and ``os.replace`` or ``os.rename`` over it, forget them, however the
+    test or the code under test reaches the name (``Path.unlink`` and
+    ``shutil.rmtree`` call these too). An entry with another name keeps
+    them.
     """
     import stat
 
     fields_by_entry: dict[tuple[int, int], dict[str, object]] = {}
     real_lstat, real_stat, real_fstat = os.lstat, os.stat, os.fstat
+    real_unlink, real_rmdir, real_replace, real_rename = os.unlink, os.rmdir, os.replace, os.rename
     indexes = {"st_uid": stat.ST_UID, "st_gid": stat.ST_GID, "st_dev": stat.ST_DEV}
     # The fields past the first ten, such as st_mtime_ns, which only a name reads.
     extra = ("st_atime", "st_mtime", "st_ctime", "st_atime_ns", "st_mtime_ns", "st_ctime_ns")
@@ -844,6 +850,42 @@ def seen_with(monkeypatch) -> Callable[..., None]:
     monkeypatch.setattr(os, "lstat", lambda *args, **kwargs: changed(real_lstat(*args, **kwargs)))
     monkeypatch.setattr(os, "stat", lambda *args, **kwargs: changed(real_stat(*args, **kwargs)))
     monkeypatch.setattr(os, "fstat", lambda fd: changed(real_fstat(fd)))
+
+    def last_name_of(path, dir_fd: int | None) -> tuple[int, int] | None:
+        """The faked entry whose last name ``path`` is, or None."""
+        try:
+            st = real_lstat(path, dir_fd=dir_fd)
+        except OSError:
+            return None
+        key = (st.st_dev, st.st_ino)
+        last = stat.S_ISDIR(st.st_mode) or st.st_nlink <= 1
+        return key if last and key in fields_by_entry else None
+
+    def removing(remove: Callable[..., None]) -> Callable[..., None]:
+        def remove_and_forget(path, *, dir_fd: int | None = None) -> None:
+            key = last_name_of(path, dir_fd)
+            remove(path, dir_fd=dir_fd)
+            if key is not None:
+                fields_by_entry.pop(key, None)
+
+        return remove_and_forget
+
+    def renaming(rename: Callable[..., None]) -> Callable[..., None]:
+        def rename_and_forget(src, dst, *, src_dir_fd: int | None = None, dst_dir_fd: int | None = None) -> None:
+            key = last_name_of(dst, dst_dir_fd)
+            moved = last_name_of(src, src_dir_fd)
+            rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+            if key is not None and key != moved:
+                fields_by_entry.pop(key, None)
+
+        return rename_and_forget
+
+    unlink = removing(real_unlink)
+    monkeypatch.setattr(os, "unlink", unlink)
+    monkeypatch.setattr(os, "remove", unlink)
+    monkeypatch.setattr(os, "rmdir", removing(real_rmdir))
+    monkeypatch.setattr(os, "replace", renaming(real_replace))
+    monkeypatch.setattr(os, "rename", renaming(real_rename))
 
     def seen(path, **fields: object) -> None:
         st = real_lstat(path)
