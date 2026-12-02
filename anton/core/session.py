@@ -2995,6 +2995,11 @@ class ChatSession:
         # misfire the chunking advice.
         if "argument was empty" in low:
             return SCRATCHPAD_SIZE_NUDGE
+        # No `code` at all is not a size problem, and the result already
+        # carries its own repeat note (`codeless_exec_note`); the generic
+        # nudge below would send the model to look for another data source.
+        if "without a `code` argument" in low:
+            return ""
         # Other scratchpad failures (syntax/runtime errors): the generic
         # "you've failed twice, change approach" nudge still applies — only
         # the size/timeout cases get specialised advice.

@@ -24,6 +24,12 @@ class TestSelectResilienceNudge:
         msg = "Scratchpad exec failed: the `code` argument was empty. ..."
         assert _select("scratchpad", msg) == SCRATCHPAD_SIZE_NUDGE
 
+    def test_scratchpad_missing_code_gets_no_extra_nudge(self):
+        # Not a size problem, and the result carries its own repeat note.
+        from anton.core.utils.scratchpad import MISSING_CODE_MESSAGE
+
+        assert _select("scratchpad", MISSING_CODE_MESSAGE) == ""
+
     def test_scratchpad_generic_error_gets_generic_nudge(self):
         # A NameError-style failure is neither size nor timeout; it still gets
         # the generic "failed twice, change approach" nudge (only size/timeout

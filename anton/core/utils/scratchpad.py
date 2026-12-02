@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple
 from pydantic import BaseModel, ConfigDict
 
 from anton.core.backends.sandbox import cell_sandbox_of, validate_pad_name
+from anton.core.llm.prompts import ANTON_NOTE
 from anton.core.settings import UncheckedMode
 from anton.core.tools.registry import ToolOutcome
 from anton.core.utils.write_check import (
@@ -47,6 +48,68 @@ WRITE_REFUSED_READ_ONLY = "write_refused_read_only"
 # (`discovery.engine`, `generate_artifact.engine._run_loop` and the turn's
 # hand-back report).
 CELL_NOT_RUN_REASONS = frozenset({"new_scratchpad_challenged", "write_not_approved", WRITE_REFUSED_READ_ONLY})
+
+MISSING_CODE_MESSAGE = (
+    "Scratchpad exec failed: the call arrived without a `code` argument, so nothing ran. "
+    "Put the cell's Python source in the `code` argument of the scratchpad call itself. "
+    "Saying in your reply that you are writing or running something does not run it."
+)
+EMPTY_CODE_MESSAGE = (
+    "Scratchpad exec failed: the `code` argument was empty. This usually "
+    "means the code payload was too large and got truncated in transit. "
+    "Do NOT retry the same large cell — instead write the output to disk in "
+    "small append steps (open(path, 'a'), keep each cell's string under ~5KB), "
+    "or generate the content inside the cell rather than passing a big literal."
+)
+# The opening words of both results above. The per-turn error streak resets at
+# every turn, and cowork-server builds a new ChatSession per message, so the
+# conversation history is the only place an earlier code-less exec is still
+# visible.
+_CODELESS_EXEC_PREFIXES = (
+    "Scratchpad exec failed: the call arrived without a `code` argument",
+    "Scratchpad exec failed: the `code` argument was empty",
+)
+
+
+def count_codeless_exec_results(history: object) -> int:
+    """How many tool results in `history` report an exec that carried no code."""
+    if not isinstance(history, list):
+        return 0
+    count = 0
+    for message in history:
+        blocks = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(blocks, list):
+            continue
+        for block in blocks:
+            if not isinstance(block, dict) or block.get("type") != "tool_result":
+                continue
+            text = block.get("content")
+            if isinstance(text, str) and text.startswith(_CODELESS_EXEC_PREFIXES):
+                count += 1
+    return count
+
+
+def codeless_exec_note(total: int) -> str:
+    """The note added once a conversation has more than one code-less exec.
+
+    The model in this state tends to tell the user the work is under way, so
+    the note rules that out and names the exit: real code, or an honest report.
+    """
+    return (
+        f"\n\n{ANTON_NOTE} {total} scratchpad exec calls in this conversation ran no code "
+        "because `code` was missing or empty. Do not tell the user that anything is being "
+        "written, built or run. Either send the complete cell in `code` now, or stop and tell "
+        "the user plainly that no code ran and that the current model is not passing code "
+        "to the scratchpad tool, so switching to another model may help."
+    )
+
+
+def _codeless_exec_outcome(session: ChatSession, message: str, reason: str) -> ToolOutcome:
+    earlier = count_codeless_exec_results(getattr(session, "_history", None))
+    if earlier:
+        message += codeless_exec_note(earlier + 1)
+    return ToolOutcome(content=message, ok=False, reason=reason)
+
 
 # Every `action` the scratchpad tool takes, in the order its schema lists them.
 SCRATCHPAD_ACTIONS: tuple[str, ...] = ("exec", "view", "reset", "remove", "dump", "install")
@@ -1064,7 +1127,7 @@ async def prepare_scratchpad_exec(session: ChatSession, tc_input: dict, *, origi
 
     Returns (pad, code, description, estimated_time, estimated_seconds) or
     a ToolOutcome whose content is the message when the call should not run
-    (empty code, a single-scratchpad challenge, a change the user didn't
+    (missing or empty code, a single-scratchpad challenge, a change the user didn't
     approve, or a failed package install).
     The outcome carries the explicit failure verdict, so the error streak no
     longer depends on the message's wording (ENG-1276).
@@ -1082,27 +1145,19 @@ async def prepare_scratchpad_exec(session: ChatSession, tc_input: dict, *, origi
     refused_name = refuse_pad_name(name)
     if refused_name is not None:
         return refused_name
-    if not code or not code.strip():
-        # An empty `code` on an exec call is almost never the model meaning
-        # to run nothing — it's the large-payload drop: an oversized `code`
-        # argument gets truncated to "" in transit. Returning a bare "no
-        # code" here used to read as a no-op, so the model would retry the
-        # same oversized cell. The explicit ok=False is what counts it toward
-        # the circuit breaker — the message's wording no longer matters to
-        # classification (it used to need the word "failed" for the substring
-        # matcher, ENG-1276).
+    if "code" not in tc_input:
+        # A call with no `code` key at all is the model not sending code, not
+        # a payload cut in transit: a reply cut at the output cap is discarded
+        # and retried before it gets here (`usable_tool_call`). Size advice
+        # misleads such a model into "writing in chunks" with no code, and the
+        # oversized-cell memory lesson (`scratchpad_empty_code`) would be false.
+        return _codeless_exec_outcome(session, MISSING_CODE_MESSAGE, "scratchpad_missing_code")
+    if not isinstance(code, str) or not code.strip():
+        # An empty `code` is the large-payload drop: an oversized argument
+        # truncated to "" in transit. ok=False counts it toward the breaker
+        # whatever the wording (ENG-1276).
         _acc_observe(session, "scratchpad_empty_code", {"name": name}, severity=7)
-        return ToolOutcome(
-            content=(
-                "Scratchpad exec failed: the `code` argument was empty. This usually "
-                "means the code payload was too large and got truncated in transit. "
-                "Do NOT retry the same large cell — instead write the output to disk in "
-                "small append steps (open(path, 'a'), keep each cell's string under ~5KB), "
-                "or generate the content inside the cell rather than passing a big literal."
-            ),
-            ok=False,
-            reason="scratchpad_empty_code",
-        )
+        return _codeless_exec_outcome(session, EMPTY_CODE_MESSAGE, "scratchpad_empty_code")
 
     # Single-scratchpad guard: the agent should reuse ONE scratchpad per task.
     # A new name spins up a separate, empty process — state from the existing

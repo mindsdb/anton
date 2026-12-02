@@ -2892,7 +2892,7 @@ async def handle_scratchpad(
         # prepare_scratchpad_exec — the SHARED entry point that the streaming
         # path (ChatSession.turn_stream) also calls — so they fire on both
         # paths. A str return is a message the call should not run past
-        # (empty code, single-scratchpad challenge, or install failure).
+        # (missing or empty code, single-scratchpad challenge, or install failure).
         result = await prepare_scratchpad_exec(session, tc_input, origin=origin)
         if isinstance(result, ToolOutcome):
             return result
