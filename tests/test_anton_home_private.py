@@ -3035,9 +3035,7 @@ def test_the_write_bits_of_an_env_are_judged_where_the_file_it_reaches_sits(
         env = home / ".cowork" / ".env"
         env.parent.mkdir(mode=0o700)
         target.write_text("ANTON_PLANNING_MODEL=users-model\n")
-        real_shared = os.path.realpath(shared)
-        # A filesystem whose bits say nothing, as `write_bits_count_in` finds WSL's /mnt/c.
-        monkeypatch.setattr(settings_mod, "write_bits_count_in", lambda folder: os.path.realpath(folder) != real_shared)
+        _keeps_no_modes(monkeypatch, shared)
     os.chmod(target, 0o666)
     env.symlink_to(target)
     account_directory(members={os.lstat(target).st_gid: {"USER"}})
@@ -3052,6 +3050,67 @@ def test_the_write_bits_of_an_env_are_judged_where_the_file_it_reaches_sits(
     else:
         assert left_out == []
         assert settings_mod.AntonSettings().planning_model == "users-model"
+
+
+def _keeps_no_modes(monkeypatch, folder: Path) -> None:
+    """Make ``folder``'s filesystem keep no modes, as `write_bits_count_in` finds WSL's ``/mnt/c``: its probe file reads another mode."""
+    from anton.utils import private_dir
+
+    real_set = private_dir._set_owner_only_mode
+    modeless = os.path.realpath(folder)
+
+    def set_owner_only_mode(*, fd, path, mode):
+        if os.path.realpath(path) == modeless:
+            return False
+        return real_set(fd=fd, path=path, mode=mode)
+
+    monkeypatch.setattr(private_dir, "_set_owner_only_mode", set_owner_only_mode)
+
+
+def test_the_write_bits_count_for_the_file_read_when_a_link_put_at_its_name_after_the_read_leads_to_another_filesystem(
+    home, tmp_path, monkeypatch, seen_with, env_chain_here, account_directory
+):
+    """The write-bit rule resolved the ``.env``'s name again after the read to find the filesystem its bits are judged on.
+
+    Another account that can write ``~/.cowork``, as an older build could
+    leave it, writes a provider's URL into the user's own 0666 ``.env`` in
+    place, and once the check has read it puts a link at the name to a file
+    on a filesystem that keeps no modes. The test of whether bits count then
+    ran there, said no, and the bytes that account wrote loaded. It now
+    counts only on the device of the file read, so the file is left out.
+    """
+    from anton.config import settings as settings_mod
+    from anton.utils import private_dir
+
+    folder = _cowork_left_open(home, working_folder="elsewhere")
+    env = folder / ".env"
+    env.write_text(_PLANTED_ENV)
+    os.chmod(env, 0o666)
+    account_directory(members={os.lstat(env).st_gid: {"USER"}})
+    modeless = tmp_path / "mnt-c"
+    modeless.mkdir()
+    (modeless / "cowork.env").write_text("ANTON_PLANNING_MODEL=users-model\n")
+    _keeps_no_modes(monkeypatch, modeless)
+    seen_with(modeless, st_dev=lambda device: device + 1)
+    staged = folder / ".env.link"
+    staged.symlink_to(modeless / "cowork.env")
+    real_read_file = private_dir.OwnEntryCheck.read_file
+
+    def read_then_link(check, path):
+        read = real_read_file(check, path)
+        if path == env and staged.is_symlink():
+            os.replace(staged, env)
+        return read
+
+    monkeypatch.setattr(private_dir.OwnEntryCheck, "read_file", read_then_link)
+    env_chain_here[:] = settings_mod._build_env_files()
+
+    left_out = settings_mod.leave_out_env_files_not_own()
+
+    assert env.is_symlink()
+    assert [(item.path, item.cause.errno) for item in left_out] == [(env, errno.EACCES)]
+    assert f"{env} is yours, but another account can write it" in str(left_out[0].cause)
+    assert settings_mod.AntonSettings().planning_model != "planted-model"
 
 
 @pytest.mark.parametrize("entry", ["file", "link"])

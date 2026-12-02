@@ -303,13 +303,18 @@ def _refuse_env_others_can_write(*, env_file: Path, st: os.stat_result) -> None:
     as it is, with a warning. That test runs in the folder that holds the
     file the open reached, past a link, so the user's link from
     ``~/.cowork`` to a file on WSL's ``/mnt/c`` is used, and one from a
-    ``.anton`` to a file others can write elsewhere is left out.
+    ``.anton`` to a file others can write elsewhere is left out. The name
+    is resolved again after the read, so the test counts only on the
+    device of the file read (``st.st_dev``): another account that can
+    write ``~/.cowork`` could otherwise put a link there to a file on a
+    filesystem that keeps no modes once the read is done, and the bytes it
+    wrote into the user's file would load.
     """
     if sys.platform == "win32" or _a_private_anton_file(env_file):
         return
     if exposure(st, compare_owner=False) is Exposure.NONE:
         return
-    if not write_bits_count_in(Path(os.path.realpath(env_file)).parent):
+    if not write_bits_count_in(Path(os.path.realpath(env_file)).parent, device=st.st_dev):
         return
     raise _OthersCanWrite(env_file)
 

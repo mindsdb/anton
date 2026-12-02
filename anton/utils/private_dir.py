@@ -822,7 +822,7 @@ def _keeps_no_owner_in(*, dir_fd: int) -> bool:
         return False
 
 
-def write_bits_count_in(folder: Path) -> bool:
+def write_bits_count_in(folder: Path, *, device: int | None = None) -> bool:
     """Whether a file's group and other write bits in ``folder`` say which accounts can write it, on macOS and Linux.
 
     The test is a file this process makes in the folder and gives mode 0600
@@ -834,10 +834,17 @@ def write_bits_count_in(folder: Path) -> bool:
     no account can write a file whatever its bits say. They count when the
     file can't be made for any other reason, such as EACCES, so a check
     that leaves out a file other accounts can write still leaves it out.
+
+    With ``device``, the device of a file already read, they also count
+    when the folder, as opened, is on another device: the test then says
+    nothing about that file's filesystem, as when another account put a
+    link at the file's name after the read.
     """
     try:
         dir_fd = os.open(folder, os.O_RDONLY | _O_DIRECTORY | _O_CLOEXEC)
         try:
+            if device is not None and os.fstat(dir_fd).st_dev != device:
+                return True
             name = f".anton-mode-probe-{secrets.token_hex(8)}"
             flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC
             fd = os.open(name, flags, PRIVATE_FILE_MODE, dir_fd=dir_fd)
