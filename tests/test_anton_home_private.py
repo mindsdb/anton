@@ -3008,6 +3008,40 @@ def test_the_users_own_env_left_out_for_its_mode_bits_loads_once_they_are_closed
     assert vault_key(env, "ANTON_PLANNING_MODEL") == "users-model"
 
 
+def test_a_chmod_made_while_the_check_refused_the_users_env_for_its_bits_still_counts_as_a_change(
+    home, monkeypatch, env_chain_here, account_directory
+):
+    """The settings recorded the file at the name after the refusal, not the file read, as the one to leave out until it changes.
+
+    A ``chmod go-w`` the user ran between the read and that record then
+    left the file out until it changed again, though the message said it
+    loads at the next read. The record now holds the file the check read.
+    """
+    from anton.config import settings as settings_mod
+
+    folder = _cowork_left_open(home, working_folder="elsewhere")
+    env = folder / ".env"
+    env.write_text("ANTON_PLANNING_MODEL=users-model\n")
+    os.chmod(env, 0o666)
+    account_directory(members={os.lstat(env).st_gid: {"USER"}})
+    real_refuse = settings_mod._refuse_env_others_can_write
+
+    def refuse_then_chmod(*, env_file, st):
+        try:
+            real_refuse(env_file=env_file, st=st)
+        except settings_mod._OthersCanWrite:
+            os.chmod(env_file, 0o600)
+            raise
+
+    monkeypatch.setattr(settings_mod, "_refuse_env_others_can_write", refuse_then_chmod)
+    env_chain_here[:] = settings_mod._build_env_files()
+
+    assert [item.path for item in settings_mod.leave_out_env_files_not_own()] == [env]
+    monkeypatch.setattr(settings_mod, "_refuse_env_others_can_write", real_refuse)
+
+    assert settings_mod.AntonSettings().planning_model == "users-model"
+
+
 @pytest.mark.parametrize("where", ["a-dot-anton-linked-to-a-shared-file", "cowork-linked-to-a-modeless-mount"])
 def test_the_write_bits_of_an_env_are_judged_where_the_file_it_reaches_sits(
     home, tmp_path, monkeypatch, env_chain_here, account_directory, where

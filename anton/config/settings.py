@@ -134,7 +134,7 @@ def leave_out_env_files_not_own() -> list[LeftOutEnvFile]:
             left_out.append(LeftOutEnvFile(path=env_file, cause=exc))
         except OSError as exc:
             if _left_out_until_changed(exc, env_file=env_file):
-                checked[key] = _CheckedEnvFile(data=None, seen=_identity_now(env_file))
+                checked[key] = _left_out_record(exc, env_file=env_file)
             else:
                 refuse_anton_dir_env(env_file.parent)
             _ENV_FILES_LEFT_OUT.add(key)
@@ -172,16 +172,18 @@ class _OthersCanWrite(PrivateFolderRefused):
     It refuses the file, not its folder: the file's bits say nothing about
     who can write the folder. The settings leave it out until it changes, as
     the ``chmod`` the message gives changes it, and then check it again
-    (`_identity_now`, `_checked_env_file`).
+    (`_left_out_record`, `_checked_env_file`).
     """
 
-    def __init__(self, env_file: Path) -> None:
+    def __init__(self, env_file: Path, *, seen: tuple[int, ...]) -> None:
         super().__init__(
             errno.EACCES,
             f"{env_file} is yours, but another account can write it, so anton won't load it. Check what it "
             f"holds, then run chmod go-w {env_file}, and anton loads it at its next read",
             str(env_file),
         )
+        #: The file the check read (`_file_identity`).
+        self.seen = seen
 
 
 def _left_out_until_changed(exc: OSError, *, env_file: Path) -> bool:
@@ -195,7 +197,7 @@ def _left_out_until_changed(exc: OSError, *, env_file: Path) -> bool:
     the mount, say nothing about who can write the folder that holds its
     name. The ``chmod`` the first message gives, or the mount's
     removal, changes what sits at the name, and the next settings read
-    checks it again, in a long-lived host too (`_identity_now`). A FUSE
+    checks it again, in a long-lived host too (`_left_out_record`). A FUSE
     mount at a ``.anton``'s ``.env`` refuses its folder: anton saves keys
     there (`anton.workspace.Workspace.set_secret`), and a refused
     ``~/.anton`` keeps what setup saves for the run alone
@@ -222,8 +224,21 @@ def left_out_until_changed(env_file: Path) -> bool:
     )
 
 
+def _left_out_record(exc: OSError, *, env_file: Path) -> _CheckedEnvFile:
+    """The record of ``env_file``, which the settings leave out until it changes (`_left_out_until_changed`) for the refusal ``exc``: no data, and the file judged.
+
+    For the user's own file whose bits prove another account can write it
+    (`_OthersCanWrite`), that is the file the check read, so a ``chmod``
+    made after the read, even before this record, changes it. For a file on
+    another account's FUSE mount, which the check refuses before any read,
+    it is the file at the name now.
+    """
+    seen = exc.seen if isinstance(exc, _OthersCanWrite) else _identity_now(env_file)
+    return _CheckedEnvFile(data=None, seen=seen)
+
+
 def _identity_now(path: Path) -> tuple[int, ...] | None:
-    """The file at ``path`` now (`_file_identity`), for a ``.env`` left out until it changes (`_left_out_until_changed`).
+    """The file at ``path`` now (`_file_identity`), for a ``.env`` left out until it changes (`_left_out_record`).
 
     None when it can't be read, so a file there is checked again at every
     read (`_still_the_file_read`).
@@ -243,13 +258,16 @@ _ENV_CHAIN_CHECKED = False
 
 
 def _file_identity(st: os.stat_result) -> tuple[int, ...]:
-    """What tells a file, as it was when read, from any other: its device, inode, owner, size, and modification and change times.
+    """What tells a file, as it was when read, from any other: its device, inode, owner, mode, size, and modification and change times.
 
     Another account's file never matches the user's, by its owner, even at
     an inode the user's file freed. Every write to a file changes its
-    change time, which no account can set.
+    change time, which no account can set. The mode counts too, so a
+    ``chmod`` is a change even within one tick of the clock a filesystem
+    keeps change times by, as the user's ``chmod go-w`` must be for a file
+    left out for its bits (`_OthersCanWrite`).
     """
-    return (st.st_dev, st.st_ino, st.st_uid, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    return (st.st_dev, st.st_ino, st.st_uid, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
 #: How many times `_read_checked_env_file` checks and reads a file that keeps changing while it reads it.
@@ -316,7 +334,7 @@ def _refuse_env_others_can_write(*, env_file: Path, st: os.stat_result) -> None:
         return
     if not write_bits_count_in(Path(os.path.realpath(env_file)).parent, device=st.st_dev):
         return
-    raise _OthersCanWrite(env_file)
+    raise _OthersCanWrite(env_file, seen=_file_identity(st))
 
 
 def _a_private_anton_file(env_file: Path) -> bool:
@@ -387,7 +405,7 @@ def _checked_env_file(path: Path) -> _CheckedEnvFile:
         if isinstance(exc, CheckUnfinished):
             return _CheckedEnvFile(data=None, seen=None)
         if _left_out_until_changed(exc, env_file=Path(key)):
-            record = _CheckedEnvFile(data=None, seen=_identity_now(Path(key)))
+            record = _left_out_record(exc, env_file=Path(key))
         else:
             refuse_anton_dir_env(Path(key).parent)
             record = _CheckedEnvFile(data=None, seen=None)
