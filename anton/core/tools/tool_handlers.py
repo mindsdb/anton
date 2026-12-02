@@ -2862,7 +2862,8 @@ async def handle_memorize(
     if invalid_profiles:
         correction = (
             "Not saved: " + "; ".join(invalid_profiles) + ". For a project-only preference, "
-            "retry with kind='always' and scope='project'. Use kind='profile' with "
+            "retry with kind='always' and scope='project' (scope='global' if the user asked "
+            "for it in all their projects). Use kind='profile' with "
             "scope='global' only for personal identity facts."
         )
         refused = f"{refused} {correction}".strip()

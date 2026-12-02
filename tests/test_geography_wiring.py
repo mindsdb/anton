@@ -284,3 +284,31 @@ def test_one_direct_page_keeps_both_requested_views(pages):
     check_pages(store, [tool_handlers._ChangedPage(slug=slug, path=path, edited=True, size=path.stat().st_size)],
                 request="Build a world map and an Earth globe", requirements=requirements, size_limit=10000)
     assert requirements[(slug, "index.html")].kind == "map_and_globe"
+
+
+async def test_file_listing_blocks_do_not_reach_the_geography_request(tmp_path):
+    from unittest.mock import MagicMock
+
+    from anton.core.session import ChatSession, ChatSessionConfig
+    from tests.conftest import make_mock_llm
+    from tests.test_streaming_exec_artifact_lint import _FakeAsyncIter, _text_response
+
+    llm = make_mock_llm()
+    llm.plan_stream = lambda **kw: _FakeAsyncIter([StreamComplete(response=_text_response("Done"))])
+    workspace = MagicMock(base=tmp_path)
+    workspace.artifacts_dir = tmp_path / "artifacts"
+    session = ChatSession(ChatSessionConfig(llm_client=llm, workspace=workspace))
+    typed = "bar chart of A 3, B 5, C 2"
+    content = [
+        {"type": "text", "text": typed},
+        {"type": "text", "text": "Project files:\n  - /work/project-files/Europe store map.pdf"},
+    ]
+    try:
+        async for _ in session.turn_stream(content, request_text=typed):
+            pass
+        assert session._artifact_geography_request == typed
+        async for _ in session.turn_stream(content):
+            pass
+        assert "Europe store map.pdf" in session._artifact_geography_request
+    finally:
+        await session.close()

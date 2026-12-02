@@ -488,6 +488,11 @@ def _scrub_user_input(user_input: str | list[dict]) -> str | list[dict]:
     ]
 
 
+# The leading time a host puts on a user turn: ``[2026-07-28 13:33]`` or the
+# ``... UTC]`` form.
+_HOST_STAMP = re.compile(r"\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?: UTC)?\]")
+
+
 def _stamp_user_content(
     user_input: str | list[dict], now: datetime
 ) -> str | list[dict]:
@@ -503,13 +508,18 @@ def _stamp_user_content(
 
     A block list (an attachment or project-file turn) is stamped on its first
     text block, so those turns carry the live clock too. Image blocks and the
-    rest of the list are left as they are.
+    rest of the list are left as they are, and a list whose first text already
+    starts with a stamp is left whole.
     """
     stamp = f"[{now.strftime('%Y-%m-%d %H:%M')}]"
     if isinstance(user_input, str):
         return f"{stamp} {user_input}" if user_input else user_input
     for i, block in enumerate(user_input):
         if block.get("type") == "text" and block.get("text"):
+            # A host that stamps its own block list (cowork-server's in-process
+            # harness) already put the time there; stamping again would show two.
+            if _HOST_STAMP.match(block["text"]):
+                return user_input
             stamped = {**block, "text": f"{stamp} {block['text']}"}
             return [*user_input[:i], stamped, *user_input[i + 1 :]]
     return user_input
@@ -6534,8 +6544,13 @@ class ChatSession:
         trace_tags: list[str] | None = None,
         trace_metadata: dict[str, str] | None = None,
         enable_interaction: bool = True,
+        request_text: str | None = None,
     ) -> AsyncIterator[StreamEvent]:
         """Streaming turn. Owns the out-of-band emitter's lifetime.
+
+        `request_text` is what the user typed, for a host whose `user_input`
+        also carries file listings. The geography check reads it instead of
+        every text block, so a file name never decides what page is built.
 
         `enable_interaction=False` skips creating the emitter (used by
         `turn()`, which has no listener for a mid-turn question).
@@ -6596,6 +6611,7 @@ class ChatSession:
             turn_id=turn_id,
             trace_tags=trace_tags,
             trace_metadata=trace_metadata,
+            request_text=request_text,
         )
         try:
             async for event in inner:
@@ -6621,6 +6637,7 @@ class ChatSession:
         turn_id: int | None = None,
         trace_tags: list[str] | None = None,
         trace_metadata: dict[str, str] | None = None,
+        request_text: str | None = None,
     ) -> AsyncIterator[StreamEvent]:
         """The turn implementation. Yields events as they arrive.
 
@@ -6632,7 +6649,8 @@ class ChatSession:
         """
         user_input = _scrub_user_input(user_input)
         self._artifact_geography_request = (
-            user_input if isinstance(user_input, str)
+            scrub_credentials(request_text) if request_text is not None
+            else user_input if isinstance(user_input, str)
             else "\n".join(block.get("text", "") for block in user_input if block.get("type") == "text")
         )
         # Stamp the inbound user turn here, not in _append_history: tool_result

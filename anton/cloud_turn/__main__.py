@@ -408,7 +408,9 @@ async def _stream_turn(
             for k, v in (req.trace or {}).items()
             if k not in _SESSION_CONFIG_TRACE_KEYS and v is not None
         } or None
-        async for event in session.turn_stream(turn_content, trace_metadata=_trace_md):
+        async for event in session.turn_stream(
+            turn_content, trace_metadata=_trace_md, request_text=req.input
+        ):
             if isinstance(event, StreamTextDelta):
                 wire({"kind": "delta", "text": event.text or ""})
             # Step events go on the wire for cowork's thinking/steps UI;

@@ -144,6 +144,7 @@ async def test_project_preference_retry_and_forget_stay_in_one_project(tmp_path,
     invalid = await handle_memorize(session, {"entries": [{"kind": "profile", "scope": "project", "text": TEAL}]})
     assert not invalid.ok and invalid.reason == "invalid_type"
     assert "retry with kind='always' and scope='project'" in invalid.content
+    assert "scope='global' if the user asked for it in all their projects" in invalid.content
     assert "scope='global' only for personal identity facts" in invalid.content
     await session.settle_memory_writes()
     assert not global_hc.get_identities() and not project_hc.get_rules()
