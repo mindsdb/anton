@@ -636,16 +636,21 @@ def _link_to_a_folder_not_the_users(
     the walk keeps when it leads to root's folder (`_resolve_roots_link`),
     may sit where the user can't remove it, so the message gives the command
     that makes everything there the user's (`CHOWN_COMMAND`) and then says
-    to delete the link, as `_roots_link_refused` does. ``uid`` is None on
-    Windows, where the owner is a SID. ``filename`` is the refused folder's,
-    as `_OwnedByAnotherAccount` gave it.
+    to delete the link, as `_roots_link_refused` does. That holds only for a
+    link whose folder is ``~/.anton`` or one in it. ``~/.anton`` itself, as
+    root's or an administrator's link, sits in the home folder, which the
+    user can remove it from, and the command's trailing slash would follow
+    it and give the user the folder it leads to, such as a system folder, so
+    that link gets the message to remove it. ``uid`` is None on Windows,
+    where the owner is a SID. ``filename`` is the refused folder's, as
+    `_OwnedByAnotherAccount` gave it.
     """
     owner = _owner_named(uid)
     try:
         maker = None if _IS_WINDOWS else os.lstat(path).st_uid
     except OSError:
         maker = None
-    if maker is not None and maker != os.getuid() and is_administrator(maker) and _in_home_anton(path):
+    if maker is not None and maker != os.getuid() and is_administrator(maker) and _in_home_anton(path.parent):
         made_by = _owner_named(maker)
         return PrivateFolderRefused(
             errno.EACCES,

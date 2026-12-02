@@ -4988,6 +4988,41 @@ def test_a_save_into_a_vault_folder_of_roots_in_the_home_names_the_chown(
     assert "another account" not in str(refused.value) and "Remove" not in str(refused.value)
 
 
+@pytest.mark.parametrize("maker", ["root", "an administrator"])
+def test_a_home_that_is_a_link_root_made_to_a_folder_of_roots_says_to_remove_the_link_and_never_to_chown(
+    home, tmp_path, seen_with, account_directory, maker
+):
+    """``~/.anton`` itself, as root's or an administrator's link, sits in the home folder, where the user can remove it.
+
+    The refusal gave the chown command, whose trailing slash follows the
+    link: it would give the user the folder the link leads to and
+    everything in it, such as a system folder, and leave the link as it was.
+    """
+    import anton.cli as cli_mod
+    from anton.utils.private_dir import PrivateFolderRefused, anton_home
+
+    target = _roots_folder_outside(tmp_path, seen_with, "anton-shared")
+    link = home / ".anton"
+    link.symlink_to(target, target_is_directory=True)
+    uid = 0
+    if maker == "an administrator":
+        uid = os.getuid() + 7
+        account_directory(members={}, administrator_uids={uid})
+    seen_with(link, st_uid=uid)
+    seen_with(target, st_uid=uid)
+    refusal = f"{link} links to {target}, which belongs to {maker}. Remove the link to let anton make a private folder"
+
+    with pytest.raises(PrivateFolderRefused, match=re.escape(refusal)) as refused:
+        anton_home()
+    assert "chown" not in str(refused.value)
+
+    printed = io.StringIO()
+    with mock.patch.object(cli_mod, "console", Console(file=printed, width=400)):
+        assert cli_mod._secure_anton_home() is False
+    assert "Remove the link" in printed.getvalue()
+    assert "chown" not in printed.getvalue()
+
+
 def test_a_save_over_a_vault_record_root_left_unread_refuses_and_changes_nothing(home, seen_with, private_host):
     """A save would drop what root's record holds, which the user can't check, so it refuses and names the fix."""
     from anton.core.datasources.data_vault import LocalDataVault
