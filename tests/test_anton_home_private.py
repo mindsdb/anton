@@ -5089,6 +5089,31 @@ def test_a_save_into_a_vault_folder_of_roots_in_the_home_names_the_chown(
     assert "another account" not in str(refused.value) and "Remove" not in str(refused.value)
 
 
+def test_a_save_into_a_vault_folder_of_roots_under_a_home_the_user_linked_elsewhere_names_the_chown(
+    home, tmp_path, seen_with, private_host
+):
+    """A ~/.anton the user linked to a folder of theirs elsewhere is still ~/.anton, compared by its real path too.
+
+    Root's data_vault there sits in a folder the user can't remove it from,
+    so the refusal gives the command, as it does in a ~/.anton that is no
+    link, and never says to remove it.
+    """
+    from anton.core.datasources.data_vault import LocalDataVault
+    from anton.utils.private_dir import PrivateFolderRefused, anton_home
+
+    elsewhere = tmp_path / "dotfiles-anton"
+    elsewhere.mkdir(mode=0o700)
+    (home / ".anton").symlink_to(elsewhere, target_is_directory=True)
+    vault = elsewhere / "data_vault"
+    vault.mkdir(mode=0o755)
+    seen_with(vault, st_uid=0)
+    anton_home()
+
+    with pytest.raises(PrivateFolderRefused, match=re.escape('Run sudo chown -R "$USER" ~/.anton/ to make it yours')) as refused:
+        LocalDataVault().save("postgres", "prod", {"host": "mine.example.test"})
+    assert "Remove it" not in str(refused.value)
+
+
 @pytest.mark.parametrize("maker", ["root", "an administrator"])
 def test_a_home_that_is_a_link_root_made_to_a_folder_of_roots_says_to_remove_the_link_and_never_to_chown(
     home, tmp_path, seen_with, account_directory, maker
