@@ -5300,20 +5300,28 @@ def test_a_save_into_a_vault_folder_of_roots_under_a_home_the_user_linked_elsewh
     assert "Remove it" not in str(refused.value)
 
 
+@pytest.mark.parametrize("leads_to", ["a-folder-of-roots", "the-folder-that-holds-the-home"])
 @pytest.mark.parametrize("maker", ["root", "an administrator"])
 def test_a_home_that_is_a_link_root_made_to_a_folder_of_roots_says_to_remove_the_link_and_never_to_chown(
-    home, tmp_path, seen_with, account_directory, maker
+    home, tmp_path, seen_with, account_directory, maker, leads_to
 ):
     """``~/.anton`` itself, as root's or an administrator's link, sits in the home folder, where the user can remove it.
 
     The refusal gave the chown command, whose trailing slash follows the
     link: it would give the user the folder the link leads to and
     everything in it, such as a system folder, and leave the link as it was.
+    A link to the folder that holds the home folder, as ``/home`` or
+    ``/Users`` does, still got the command, since the home folder, which
+    holds the link, sits below the link's real path: the command would give
+    the user every account's home.
     """
     import anton.cli as cli_mod
     from anton.utils.private_dir import PrivateFolderRefused, anton_home
 
-    target = _roots_folder_outside(tmp_path, seen_with, "anton-shared")
+    if leads_to == "a-folder-of-roots":
+        target = _roots_folder_outside(tmp_path, seen_with, "anton-shared")
+    else:
+        target = home.parent
     link = home / ".anton"
     link.symlink_to(target, target_is_directory=True)
     uid = 0
@@ -5333,6 +5341,33 @@ def test_a_home_that_is_a_link_root_made_to_a_folder_of_roots_says_to_remove_the
         assert cli_mod._secure_anton_home() is False
     assert "Remove the link" in printed.getvalue()
     assert "chown" not in printed.getvalue()
+
+
+@pytest.mark.parametrize("maker", ["the-user", "root"])
+def test_a_folder_of_roots_below_the_home_gets_no_chown_when_the_home_s_anton_leads_above_the_home(
+    home, tmp_path, seen_with, maker
+):
+    """A ``~/.anton`` linked to the folder that holds the home folder made every folder below the home count as one in ``~/.anton``.
+
+    Root's project ``.anton`` below the home was then refused with the
+    chown command, which would follow ``~/.anton`` to that folder and give
+    the user every account's home. Such a folder is now refused as it is
+    outside ``~/.anton``, with no command.
+    """
+    from anton.utils.private_dir import PrivateFolderRefused, make_private_dir
+
+    link = home / ".anton"
+    link.symlink_to(home.parent, target_is_directory=True)
+    if maker == "root":
+        seen_with(link, st_uid=0)
+    project_anton = home / "project" / ".anton"
+    project_anton.mkdir(parents=True, mode=0o755)
+    seen_with(project_anton, st_uid=0)
+
+    with pytest.raises(PrivateFolderRefused) as refused:
+        make_private_dir(path=project_anton)
+    assert "chown" not in str(refused.value)
+    assert "Remove it, or make it yours" in str(refused.value)
 
 
 def test_a_save_over_a_vault_record_root_left_unread_refuses_and_changes_nothing(home, seen_with, private_host):

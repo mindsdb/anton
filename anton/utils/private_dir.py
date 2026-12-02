@@ -233,13 +233,21 @@ def _in_home_anton(path: Path) -> bool:
 
     It is compared by `_anton_dir_key` and by the real path of ``~/.anton``,
     which the user may have linked elsewhere, as `left_unread` compares an
-    entry.
+    entry. A real path that is the home folder or holds it, as a link of
+    ``~/.anton`` to ``/home`` or ``/`` gives, is no top: every entry of the
+    home folder would sit in ``~/.anton`` by it, and a refusal there would
+    give `CHOWN_COMMAND`, which would then change the owner of every entry
+    below that folder, other accounts' homes included.
     """
     if _IS_WINDOWS:
         return False
     home = Path.home() / ".anton"
     key = _anton_dir_key(path)
-    tops = {_anton_dir_key(home), os.path.normcase(os.path.realpath(home))}
+    tops = {_anton_dir_key(home)}
+    real = os.path.normcase(os.path.realpath(home))
+    real_home = os.path.normcase(os.path.realpath(Path.home()))
+    if not (real_home == real or real_home.startswith(real.rstrip(os.sep) + os.sep)):
+        tops.add(real)
     return any(key == top or key.startswith(top + os.sep) for top in tops)
 
 
@@ -637,11 +645,14 @@ def _link_to_a_folder_not_the_users(
     may sit where the user can't remove it, so the message gives the command
     that makes everything there the user's (`CHOWN_COMMAND`) and then says
     to delete the link, as `_roots_link_refused` does. That holds only for a
-    link whose folder is ``~/.anton`` or one in it. ``~/.anton`` itself, as
-    root's or an administrator's link, sits in the home folder, which the
-    user can remove it from, and the command's trailing slash would follow
-    it and give the user the folder it leads to, such as a system folder, so
-    that link gets the message to remove it. ``uid`` is None on Windows,
+    link whose folder is ``~/.anton`` or one in it, and never for
+    ``~/.anton`` itself, even where it leads to a folder that holds the
+    home folder, such as ``/home``, below which the home folder, and so the
+    link's own folder, then sits. ``~/.anton`` itself, as root's or an
+    administrator's link, sits in the home folder, which the user can
+    remove it from, and the command's trailing slash would follow it and
+    give the user the folder it leads to, such as a system folder or every
+    account's home, so that link gets the message to remove it. ``uid`` is None on Windows,
     where the owner is a SID. ``filename`` is the refused folder's, as
     `_OwnedByAnotherAccount` gave it.
     """
@@ -650,7 +661,13 @@ def _link_to_a_folder_not_the_users(
         maker = None if _IS_WINDOWS else os.lstat(path).st_uid
     except OSError:
         maker = None
-    if maker is not None and maker != os.getuid() and is_administrator(maker) and _in_home_anton(path.parent):
+    if (
+        maker is not None
+        and maker != os.getuid()
+        and is_administrator(maker)
+        and _in_home_anton(path.parent)
+        and not _is_home_anton(path)
+    ):
         made_by = _owner_named(maker)
         return PrivateFolderRefused(
             errno.EACCES,
