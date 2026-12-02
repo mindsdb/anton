@@ -5770,6 +5770,32 @@ def test_a_named_pipe_root_left_with_one_name_refuses_the_home_with_the_command(
         _walk_home_once(home)
 
 
+def test_another_accounts_file_in_a_folder_of_roots_in_the_home_says_to_remove_it_with_sudo(home, seen_with):
+    """Another account's file in a folder of root's in ``~/.anton`` was refused with "Remove it, or make it yours", which the user can't do there without sudo.
+
+    Root's folder, such as one ``sudo anton`` left in the scratchpad's
+    environments, holds the file, so the refusal now says to remove it with
+    sudo when root owns the folder that holds it, and gives no chown.
+    """
+    anton_dir = home / ".anton"
+    pad = anton_dir / "scratchpad-venvs" / "pad"
+    pad.mkdir(parents=True)
+    os.chmod(anton_dir, 0o700)
+    planted = pad / "x.py"
+    planted.write_text("print('planted')\n")
+    os.chmod(pad, 0o755)
+    seen_with(pad, st_uid=0)
+    seen_with(planted, st_uid=os.getuid() + 1)
+
+    refusal = (
+        f"{os.path.join('.anton', 'scratchpad-venvs', 'pad', 'x.py')} belongs to another account, so anton won't "
+        "use it. Remove it, with sudo if root owns the folder that holds it, or make it yours, then try again"
+    )
+    with pytest.raises(PermissionError, match=re.escape(refusal)) as refused:
+        _walk_home_once(home)
+    assert "chown" not in str(refused.value)
+
+
 @pytest.mark.parametrize("folder", ["home", "project"])
 def test_an_administrators_file_is_refused_as_an_administrators_never_as_another_accounts(
     home, tmp_path, seen_with, account_directory, folder
@@ -5795,9 +5821,10 @@ def test_an_administrators_file_is_refused_as_an_administrators_never_as_another
     account_directory(members={}, administrator_uids={administrator})
     seen_with(planted, st_uid=administrator)
 
+    remove = "Remove it, with sudo if root owns the folder that holds it," if folder == "home" else "Remove it,"
     refusal = (
         f"{os.path.join('.anton', 'artifacts', 'notes.md')} belongs to an administrator, so anton won't use it. "
-        "Remove it, or make it yours, then try again"
+        f"{remove} or make it yours, then try again"
     )
     with pytest.raises(PermissionError, match=re.escape(refusal)):
         if folder == "home":

@@ -200,7 +200,11 @@ def _another_account(shown: object, *, uid: int | None = None, at_home: bool = F
     user can't remove an entry from a folder of root's. Anywhere else, such
     as in a project's ``.anton``, where that command would be wrong, and for
     an administrator's entry, the message says to remove the entry or make it
-    the user's. A folder in ``~/.anton`` that `make_private_dir` finds
+    the user's. In ``~/.anton`` that message adds "with sudo if root owns
+    the folder that holds it": a folder of root's there, such as one the
+    checks keep or one that stopped the scratchpad's removal, can hold
+    another account's entry, which the user can't remove without sudo. A
+    folder in ``~/.anton`` that `make_private_dir` finds
     root's, such as the ``data_vault`` that running anton with sudo can
     leave, is at home too. A followed link's target gets the link's message
     instead (`_link_to_a_folder_not_the_users`).
@@ -228,7 +232,8 @@ def _another_account(shown: object, *, uid: int | None = None, at_home: bool = F
             f"Run {CHOWN_COMMAND} to make it yours, then try again"
         )
     owner = "root, as running anton with sudo can leave it," if uid == 0 else f"{_owner_named(uid)},"
-    return f"{shown} belongs to {owner} so anton won't use it. Remove it, or make it yours, then try again"
+    remove = "Remove it, with sudo if root owns the folder that holds it," if at_home else "Remove it,"
+    return f"{shown} belongs to {owner} so anton won't use it. {remove} or make it yours, then try again"
 
 
 def _is_home_anton(path: Path) -> bool:
