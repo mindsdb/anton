@@ -4123,14 +4123,14 @@ def _sddl_is_owner_only(*, sddl: str, user_sid: str) -> bool:
     cowork's ``sddlIsOwnerOnly`` and cowork-server's ``sddl_is_owner_only``
     give the same answer for every row of the SDDL table in
     tests/test_workspace_private.py, and their own tests pin those rows.
-    They differ on lists this check fails on and they pass, for example a
-    callback entry written without a condition, such as
-    ``(XD;OICI;FA;;;WD)``, which they read by its kind, as a deny or as a
-    grant to the account it names, a deny entry with an empty rights field,
-    such as ``(D;OICI;;;;WD)``, and a list flag this check doesn't know,
-    such as ``D:PX``. In each case this check is the side that fails, the
-    apply here then writes the three grants alone (`owner_only_sddl`), and
-    all three pass that list, so the applies don't alternate.
+    They differ on some lists no row holds, where this check fails and
+    theirs may pass, for example a callback entry written without a
+    condition, such as ``(XD;OICI;FA;;;WD)``, which they read by its kind,
+    as a deny or as a grant to the account it names, a deny entry with an
+    empty rights field, such as ``(D;OICI;;;;WD)``, and a list flag this
+    check doesn't know, such as ``D:PX``. The apply here then writes the
+    three grants alone (`owner_only_sddl`), and all three pass that list,
+    so the applies don't alternate.
     """
     read = _read_sddl(sddl)
     if read is None or "P" not in read.flags:
