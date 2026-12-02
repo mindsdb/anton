@@ -3542,6 +3542,62 @@ def test_the_write_bits_count_for_the_file_read_when_a_link_put_at_its_name_afte
     assert settings_mod.AntonSettings().planning_model != "planted-model"
 
 
+def test_the_write_bits_count_when_the_folder_the_probe_runs_in_is_on_another_device_than_the_file(tmp_path, monkeypatch):
+    """`write_bits_count_at` with a file's device asks nothing of a folder on another device, as for a file mounted at its name.
+
+    The probe there tells only that folder's filesystem: one that keeps no
+    modes would say the bits of a file on another filesystem don't count,
+    and that file, which others can write, would load unjudged. So the bits
+    count. The same folder with the file's own device still runs the probe.
+    """
+    from anton.utils import private_dir
+
+    modeless = tmp_path / "mnt-c"
+    modeless.mkdir()
+    _keeps_no_modes(monkeypatch, modeless)
+    dir_fd = os.open(modeless, os.O_RDONLY)
+    try:
+        device = os.fstat(dir_fd).st_dev
+        assert private_dir.write_bits_count_at(dir_fd=dir_fd, folder=modeless) is False
+        assert private_dir.write_bits_count_at(dir_fd=dir_fd, folder=modeless, device=device) is False
+        assert private_dir.write_bits_count_at(dir_fd=dir_fd, folder=modeless, device=device + 1) is True
+    finally:
+        os.close(dir_fd)
+
+
+@pytest.mark.parametrize("folder_name", [".cowork", ".anton"])
+def test_an_env_linked_into_a_folder_the_user_can_search_but_not_list_is_read(
+    home, tmp_path, env_chain_here, folder_name
+):
+    """The check opens a link's file through the folder that holds it, so that folder must open for searching alone.
+
+    The user's ``.env`` links to their own 0600 file in a folder they can
+    search but not list, such as ``/opt/team/cfg`` at 0711. An open of that
+    folder for reading fails there, and every settings read would leave the
+    file out with "could not finish checking". The folder opens with
+    ``O_PATH`` on Linux and ``O_SEARCH`` on macOS
+    (`anton.utils.private_dir._O_SEARCH_FOLDER`), so the file is read.
+    """
+    from anton.config import settings as settings_mod
+
+    cfg = tmp_path / "cfg"
+    cfg.mkdir()
+    target = cfg / "user.env"
+    target.write_text("ANTON_PLANNING_MODEL=users-model\n")
+    os.chmod(target, 0o600)
+    folder = home / folder_name
+    folder.mkdir(mode=0o700)
+    env = folder / ".env"
+    env.symlink_to(target)
+    env_chain_here[:] = settings_mod._build_env_files()
+    os.chmod(cfg, 0o311)
+    try:
+        assert settings_mod.leave_out_env_files_not_own() == []
+        assert settings_mod.AntonSettings().planning_model == "users-model"
+    finally:
+        os.chmod(cfg, 0o700)
+
+
 @pytest.mark.parametrize("swapped", ["a-folder-on-the-links-way", "the-file-the-link-leads-to"])
 def test_a_dot_anton_env_link_is_judged_by_what_its_open_reached_when_its_way_changes_after_the_read(
     home, tmp_path, monkeypatch, env_chain_here, account_directory, swapped
@@ -5291,6 +5347,50 @@ def test_an_env_link_root_left_is_read_only_while_it_leads_to_a_file_the_user_ca
         assert left_unread(env)
         assert str(env) not in env_chain_here
         assert os.path.join(".anton", ".env") in _root_line(result.output)
+
+
+def test_roots_env_link_is_read_on_the_open_alone_once_the_check_took_it(home, tmp_path, monkeypatch, seen_with, env_chain_here):
+    """The check of root's ``~/.anton/.env`` link asks the kernel whether the user can read the file it leads to, then reads that file through one open.
+
+    That open is the kernel's answer for the file it read, so nothing asks
+    a name again after the check: `_link_end_taken` takes the open's fstat,
+    never ``os.access`` on the link's end. Here the kernel says no to every
+    ``os.access`` of that file once the check is done, and the file is
+    still read.
+    """
+    from anton.config import settings as settings_mod
+    from anton.utils import private_dir
+
+    roots_env = tmp_path / "etc" / "anton.env"
+    roots_env.parent.mkdir()
+    roots_env.write_text("ANTON_PLANNING_MODEL=roots-model\n")
+    os.chmod(roots_env, 0o644)
+    seen_with(roots_env, st_uid=0)
+    anton_dir = home / ".anton"
+    anton_dir.mkdir(mode=0o700)
+    env = anton_dir / ".env"
+    env.symlink_to(roots_env)
+    seen_with(env, st_uid=0)
+    env_chain_here[:] = settings_mod._build_env_files()
+    real_access, real_require = os.access, private_dir.OwnEntryCheck.require
+    checked: list[Path] = []
+
+    def require(self, path):
+        checked.clear()
+        taken = real_require(self, path)
+        checked.append(path)
+        return taken
+
+    def access(path, mode, *args, **kwargs):
+        if checked == [env] and os.path.realpath(path) == os.path.realpath(roots_env):
+            return False
+        return real_access(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(private_dir.OwnEntryCheck, "require", require)
+    monkeypatch.setattr(os, "access", access)
+
+    assert settings_mod.leave_out_env_files_not_own() == []
+    assert settings_mod.AntonSettings().planning_model == "roots-model"
 
 
 def test_a_skills_link_root_left_to_a_library_outside_the_home_loads_its_skills(home, tmp_path, seen_with, env_chain_here):
