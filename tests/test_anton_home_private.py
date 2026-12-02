@@ -3543,6 +3543,35 @@ def test_a_link_root_left_below_the_named_entries_is_taken_by_where_it_leads(hom
     assert LocalDataVault().list_connections() == []
 
 
+def test_a_save_into_a_vault_link_root_left_that_leads_nowhere_refuses_with_the_command(home, tmp_path, seen_with):
+    """Root's ~/.anton/data_vault link to a missing folder reads nothing, so the start passes it over.
+
+    A save there must not write through it, nor fail with the bare error of
+    the link's missing target: it refuses and gives the command that makes
+    the link the user's.
+    """
+    from anton.core.datasources.data_vault import LocalDataVault
+    from anton.utils.private_dir import left_unread
+
+    anton_dir = home / ".anton"
+    anton_dir.mkdir(mode=0o700)
+    missing = tmp_path / "elsewhere" / "vault"
+    link = anton_dir / "data_vault"
+    link.symlink_to(missing, target_is_directory=True)
+    seen_with(link, st_uid=0)
+    _walk_home_once(home)
+    assert left_unread(link)
+
+    refusal = (
+        f"{os.path.join('.anton', 'data_vault')} belongs to root, as running anton with sudo can leave it, and anton "
+        "doesn't read it, so it won't change it either. To make it yours, run: sudo chown -R \"$USER\" ~/.anton/"
+    )
+    with pytest.raises(PermissionError, match=re.escape(refusal)):
+        LocalDataVault().save("postgres", "prod", {"host": "mine.example.test"})
+    assert not missing.exists()
+    assert LocalDataVault().list_connections() == []
+
+
 @pytest.mark.parametrize("layout", ["lib64-and-interpreter", "lib64"], ids=["macos-and-linux", "linux"])
 def test_a_venv_sudo_anton_made_keeps_the_home(home, tmp_path, seen_with, env_chain_here, layout):
     """A scratchpad cell that `sudo anton` ran leaves a venv root made, whose links lead to root's own entries.

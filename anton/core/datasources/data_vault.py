@@ -260,14 +260,20 @@ class LocalDataVault:
         One the check passed over (`left_unread`), such as root's folder that
         the user can't read, as running anton with sudo can leave it, or a
         link of root's or an administrator's that leads nowhere anton takes,
-        lends nothing either. A save into root's folder refuses with the
-        command that makes it the user's (`require_private_dir`).
+        lends nothing either, and a save there refuses with the command that
+        makes it the user's (`root_leftover_refused`), before anything follows
+        the link. A save into root's folder that the user can read refuses
+        with that command too (`require_private_dir`).
         """
         return self._in_anton_home and (anton_dir_refused(self._dir.parent) or left_unread(self._dir))
 
     def _ensure_dir(self) -> None:
         if self._in_anton_home:
             host_anton_home()
+            if left_unread(self._dir):
+                # Passed over, such as root's link that leads nowhere anton
+                # takes: nothing may be written through it.
+                raise root_leftover_refused(path=self._dir)
         if self._dir.is_symlink() and os.name != "nt":
             # A user-selected vault link keeps its target's mode. Each record
             # is private from creation, even when the target allows listing.
