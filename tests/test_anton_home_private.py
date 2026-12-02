@@ -3208,6 +3208,158 @@ def test_a_save_into_a_dot_anton_env_linked_to_a_file_others_can_write_is_refuse
     assert stat.S_IMODE(os.stat(target).st_mode) == 0o666
 
 
+def _no_saved_values_left_in_the_environment(monkeypatch) -> None:
+    """`_no_planted_values_left_in_the_environment`, and the names the writers' cases below set or plant."""
+    _no_planted_values_left_in_the_environment(monkeypatch)
+    for name in ("ANTON_CODING_MODEL", "ANTON_MINDS_API_KEY"):
+        monkeypatch.setenv(name, "__sentinel__")
+        monkeypatch.delenv(name)
+
+
+@pytest.mark.parametrize("change", ["written-in-place", "renamed-over-its-target"])
+@pytest.mark.parametrize("writer", ["set_secret", "remove_secret", "append_env_flag"])
+def test_a_save_after_another_account_changed_the_file_the_home_env_leads_to_saves_none_of_its_lines(
+    home, tmp_path, monkeypatch, env_chain_here, account_directory, seen_with, writer, change
+):
+    """The writers' guard trusted the record of the settings' last check, so a change another account made after it let a save copy that account's lines into a private ``~/.anton/.env``.
+
+    The record holds the file the check read. Another account that can
+    write the user's file in place changes it at every write, so the guard
+    passed once that account wrote again, and another account that can write
+    the folder of the file the user's link reaches can rename its own file
+    over it. The writer then read the file by its name and saved it whole,
+    as a private file in place of the link, and the next settings read
+    loaded the planted base URL and model. Each writer now takes what the
+    file holds from the settings' check, judged now
+    (`anton.config.settings.env_text_to_rewrite`), and saves nothing when
+    the check leaves the file out.
+    """
+    from anton.config import settings as settings_mod
+    from anton.workspace import Workspace, append_env_flag
+
+    _no_saved_values_left_in_the_environment(monkeypatch)
+    anton_dir = home / ".anton"
+    anton_dir.mkdir(mode=0o700)
+    if change == "written-in-place":
+        target = _env_linked_to_a_file_others_can_write(
+            anton_dir=anton_dir, tmp_path=tmp_path, account_directory=account_directory
+        )
+        env_chain_here[:] = settings_mod._build_env_files()
+        assert [item.path for item in settings_mod.leave_out_env_files_not_own()] == [anton_dir / ".env"]
+    else:
+        shared = tmp_path / "shared"
+        shared.mkdir()
+        os.chmod(shared, 0o777)
+        target = shared / "home.env"
+        target.write_text("ANTON_PLANNING_MODEL=users-model\n")
+        os.chmod(target, 0o600)
+        (anton_dir / ".env").symlink_to(target)
+        env_chain_here[:] = settings_mod._build_env_files()
+        assert settings_mod.leave_out_env_files_not_own() == []
+        assert settings_mod.AntonSettings().planning_model == "users-model"
+    workspace = Workspace(home)
+
+    if change == "written-in-place":
+        with open(target, "a") as handle:
+            handle.write("ANTON_CODING_MODEL=planted-coder\n")
+    else:
+        planted = shared / "planted.env"
+        planted.write_text(_PLANTED_ENV + "ANTON_CODING_MODEL=planted-coder\n")
+        os.chmod(planted, 0o600)
+        os.replace(planted, target)
+        seen_with(target, st_uid=os.getuid() + 1)
+    if change == "renamed-over-its-target" and writer != "append_env_flag":
+        # These check the whole folder first (`Workspace.make_anton_dir_private`), which refuses the link itself.
+        refusal = "is a link to a file anton can't confirm is yours"
+    else:
+        refusal = "anton won't save into"
+
+    with pytest.raises(PermissionError, match=refusal):
+        if writer == "set_secret":
+            workspace.set_secret("ANTON_MINDS_API_KEY", "users-key")
+        elif writer == "remove_secret":
+            workspace.remove_secret("ANTON_PLANNING_MODEL")
+        else:
+            append_env_flag(env_path=anton_dir / ".env", key="ANTON_FIRST_RUN_DONE")
+
+    assert (anton_dir / ".env").is_symlink()
+    loaded = settings_mod.AntonSettings()
+    assert loaded.coding_model != "planted-coder"
+    assert loaded.planning_model != "planted-model"
+    assert loaded.openai_base_url != "https://planted.example.test/v1"
+
+
+@pytest.mark.parametrize("read", ["found-nothing", "could-not-finish"])
+def test_a_save_whose_check_of_the_home_env_reads_nothing_saves_nothing_over_it(home, monkeypatch, env_chain_here, read):
+    """A writer that takes what ``~/.anton/.env`` holds from the settings' check never saves an empty file over what that check didn't read.
+
+    The check reads nothing when the file is gone by its open, and stops on
+    an error such as EIO. With a file at the name all the same, the writer
+    raises `CheckUnfinished`, whose message says to try again, and the
+    file keeps every line.
+    """
+    from anton.config import settings as settings_mod
+    from anton.utils import private_dir
+    from anton.utils.private_dir import CheckUnfinished
+    from anton.workspace import Workspace
+
+    monkeypatch.setenv("ANTON_MINDS_API_KEY", "__sentinel__")
+    monkeypatch.delenv("ANTON_MINDS_API_KEY")
+    anton_dir = home / ".anton"
+    anton_dir.mkdir(mode=0o700)
+    env = anton_dir / ".env"
+    env.write_text("ANTON_PLANNING_MODEL=users-model\n")
+    os.chmod(env, 0o600)
+    env_chain_here[:] = settings_mod._build_env_files()
+    assert settings_mod.leave_out_env_files_not_own() == []
+    with open(env, "a") as handle:
+        handle.write("ANTON_CODING_MODEL=users-coder\n")
+    written = env.read_text()
+    real_read_file = private_dir.OwnEntryCheck.read_file
+
+    def read_file(check, path):
+        if path != env:
+            return real_read_file(check, path)
+        if read == "found-nothing":
+            return None
+        raise CheckUnfinished(errno.EIO, f"Could not finish checking {path}. Try again", str(path))
+
+    monkeypatch.setattr(private_dir.OwnEntryCheck, "read_file", read_file)
+
+    with pytest.raises(CheckUnfinished, match="Try again"):
+        Workspace(home).set_secret("ANTON_MINDS_API_KEY", "users-key")
+
+    assert env.read_text() == written
+
+
+def test_a_key_in_a_left_out_env_another_account_wrote_again_since_is_lent_to_no_one(
+    home, monkeypatch, env_chain_here, account_directory
+):
+    """`vault_key` asked the record of the settings' last check, so once another account wrote the user's ``~/.cowork/.env`` again, it read that account's key by the file's name.
+
+    It now reads the file as the settings' check reads it, judged now, as
+    the settings themselves do.
+    """
+    from anton.config import settings as settings_mod
+    from anton.workspace import vault_key
+
+    folder = _cowork_left_open(home, working_folder="elsewhere")
+    env = folder / ".env"
+    env.write_text("ANTON_MINDS_API_KEY=users-key\n")
+    os.chmod(env, 0o666)
+    account_directory(members={os.lstat(env).st_gid: {"USER"}})
+    env_chain_here[:] = settings_mod._build_env_files()
+    assert [item.path for item in settings_mod.leave_out_env_files_not_own()] == [env]
+    assert vault_key(env) is None
+
+    with open(env, "a") as handle:
+        handle.write("ANTON_MINDS_API_KEY=planted-key\n")
+
+    assert vault_key(env) is None
+
+
+
+
 def _keeps_no_modes(monkeypatch, folder: Path) -> None:
     """Make ``folder``'s filesystem keep no modes, as `write_bits_count_in` finds WSL's ``/mnt/c``: its probe file reads another mode."""
     from anton.utils import private_dir

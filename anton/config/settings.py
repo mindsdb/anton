@@ -150,19 +150,23 @@ def leave_out_env_files_not_own() -> list[LeftOutEnvFile]:
 class _CheckedEnvFile(NamedTuple):
     """One ``.env`` of the chain as its check read it (`_read_checked_env_file`)."""
 
-    #: What it held, or None when nothing was at the name or the check passed it over.
+    #: What it held, or None when nothing was at the name, the check passed it over, or the check left it out.
     data: bytes | None
     #: The file read (`_file_identity`), or None when there was none.
     seen: tuple[int, ...] | None
+    #: Why the check left the file out (`_checked_env_file`), or None when it took the file or found nothing.
+    refusal: OSError | None = None
 
 
 #: Each ``.env`` the chain's check read, by its absolute path (`_checked_env_file`).
 _CHECKED_ENV_FILES: dict[str, _CheckedEnvFile] = {}
 
-#: Each ``.env`` of the chain, by its absolute path, that the chain's check
-#: refused (`leave_out_env_files_not_own`) or that a settings read left out
-#: because its check refused it or couldn't finish (`_checked_env_file`), in
-#: this process (`settings_may_be_unread`).
+#: Each ``.env`` the settings' check covers, by its absolute path, that the
+#: start's check of the chain refused (`leave_out_env_files_not_own`), or
+#: that a later check left out because it refused the file or couldn't
+#: finish (`_checked_env_file`), in this process (`settings_may_be_unread`).
+#: That is a ``.env`` of the chain, or a workspace's ``.anton/.env`` that
+#: `checked_env_text` reads, such as a project's that ``--folder`` names.
 _ENV_FILES_LEFT_OUT: set[str] = set()
 
 
@@ -209,21 +213,71 @@ def _left_out_until_changed(exc: OSError, *, env_file: Path) -> bool:
     return isinstance(exc, OnOthersFuseMount) and not is_anton_dir(env_file.parent)
 
 
-def left_out_until_changed(env_file: Path) -> bool:
-    """Whether the settings leave ``env_file``, a ``.env`` of the chain, out until it changes (`_left_out_until_changed`), and it hasn't changed since.
+def env_refusal(env_file: Path) -> OSError | None:
+    """Why the settings' check leaves ``env_file`` out now, or None when it takes what the file holds, finds nothing there, or this process never checked the chain.
 
-    Such a file's folder isn't refused, so `anton.workspace.vault_key` asks
-    this too, and lends no key from it, as from a refused folder's, and the
-    writers that rewrite what a ``.anton/.env`` holds refuse it
-    (`refuse_saving_into_left_out_env`).
+    ``env_file`` is a ``.env`` of the chain or a workspace's ``.anton/.env``.
+    The check's last record counts only while the file is still the one it
+    read (`_checked_env_file`). Another account that can write the user's
+    file in place changes it at every write, so a record from before the
+    last write says nothing about the file now, and the file is checked
+    again first. `anton.chat._global_vault` asks this for ``~/.anton/.env``,
+    and keeps what setup saves for the run alone while it holds.
     """
-    record = _CHECKED_ENV_FILES.get(os.path.abspath(env_file))
-    return (
-        record is not None
-        and record.data is None
-        and record.seen is not None
-        and _still_the_file_read(path=env_file, seen=record.seen)
-    )
+    if not _ENV_CHAIN_CHECKED:
+        return None
+    return _checked_env_file(env_file).refusal
+
+
+def env_text_to_rewrite(env_file: Path) -> str:
+    """What ``env_file``, a ``.anton/.env`` a writer rewrites, holds now, as the settings' check reads it; "" when nothing is there.
+
+    `anton.workspace.Workspace.set_secret`, `anton.workspace.Workspace.remove_secret`
+    and `anton.workspace.append_env_flag` save what the file holds, with
+    their change, into a private file that replaces a link at the name. The
+    settings then take that file as a private ``.anton`` file, never by its
+    bits (`_a_private_anton_file`). So once this process checked the chain,
+    they take what a check read, judged now (`_checked_env_file`): another
+    account that can write the user's file in place, as through the user's
+    link from ``~/.anton/.env`` to a file others can write, changes it at
+    every write, so a check from before the last write doesn't count. A file
+    the check leaves out raises PrivateFolderRefused (`_saving_refused`), and
+    nothing is saved. A file at the name that the check found nothing at, as
+    when one appears while it looks, raises `CheckUnfinished`, so the writer
+    never saves an empty file over what it couldn't read. A process that
+    never checked the chain, such as a managed host, reads the file by its
+    name, as before.
+    """
+    if not _ENV_CHAIN_CHECKED:
+        return env_file.read_text(encoding="utf-8") if env_file.is_file() else ""
+    record = _checked_env_file(env_file)
+    if record.refusal is not None:
+        raise _saving_refused(env_file, cause=record.refusal)
+    if record.data is not None:
+        return record.data.decode("utf-8")
+    if env_file.is_file():
+        raise CheckUnfinished(errno.EAGAIN, f"{env_file} changed while anton read it. Try again", str(env_file))
+    return ""
+
+
+def _saving_refused(env_file: Path, *, cause: OSError) -> PrivateFolderRefused:
+    """Why a writer won't save into ``env_file``, which the settings' check left out for ``cause`` (`env_text_to_rewrite`).
+
+    For the user's file that another account can write (`_OthersCanWrite`),
+    the message says to check what it holds and close it first: the lines
+    that account wrote would load from the private file the save makes. A
+    check that couldn't finish stays a `CheckUnfinished`, whose message says
+    to try again. Any other refusal gives its own reason.
+    """
+    if isinstance(cause, _OthersCanWrite):
+        return PrivateFolderRefused(
+            errno.EACCES,
+            f"{env_file} is yours, but another account can write it, so anton won't save into it. Check what it "
+            f"holds, then run chmod go-w {env_file} and try again",
+            str(env_file),
+        )
+    refused = CheckUnfinished if isinstance(cause, CheckUnfinished) else PrivateFolderRefused
+    return refused(cause.errno, f"anton won't save into {env_file}: {cause.strerror}", str(env_file))
 
 
 def env_chain_checked() -> bool:
@@ -248,27 +302,8 @@ def checked_env_text(env_file: Path) -> str | None:
     return None if data is None else data.decode("utf-8")
 
 
-def refuse_saving_into_left_out_env(env_file: Path) -> None:
-    """Raise PrivateFolderRefused when the settings leave ``env_file`` out until it changes (`left_out_until_changed`).
-
-    A writer that rewrites what a ``.anton/.env`` holds, such as
-    `anton.workspace.Workspace.set_secret`, reads the file by its name and
-    saves all of it into a private file, past a link at the name, which the
-    settings would then load: the lines another account wrote into a file
-    others can write would load with it. The message says to check what the
-    file holds and close it first.
-    """
-    if left_out_until_changed(env_file):
-        raise PrivateFolderRefused(
-            errno.EACCES,
-            f"{env_file} is yours, but another account can write it, so anton won't save into it. Check what it "
-            f"holds, then run chmod go-w {env_file} and try again",
-            str(env_file),
-        )
-
-
 def _left_out_record(exc: OSError, *, env_file: Path) -> _CheckedEnvFile:
-    """The record of ``env_file``, which the settings leave out until it changes (`_left_out_until_changed`) for the refusal ``exc``: no data, and the file judged.
+    """The record of ``env_file``, which the settings leave out until it changes (`_left_out_until_changed`) for the refusal ``exc``: no data, the file judged, and ``exc``.
 
     For the user's own file whose bits prove another account can write it
     (`_OthersCanWrite`), that is the file the check read, so a ``chmod``
@@ -277,7 +312,7 @@ def _left_out_record(exc: OSError, *, env_file: Path) -> _CheckedEnvFile:
     it is the file at the name now.
     """
     seen = exc.seen if isinstance(exc, _OthersCanWrite) else _identity_now(env_file)
-    return _CheckedEnvFile(data=None, seen=seen)
+    return _CheckedEnvFile(data=None, seen=seen, refusal=exc)
 
 
 def _identity_now(path: Path) -> tuple[int, ...] | None:
@@ -431,7 +466,9 @@ def _checked_env_file(path: Path) -> _CheckedEnvFile:
     process without its memory, vault and skills. Each of these turns
     analytics and the update check off for the rest of the process
     (`settings_may_be_unread`), since the settings this read builds hold the
-    defaults in place of what the file holds.
+    defaults in place of what the file holds. The record of each of them
+    carries the refusal (`env_refusal`), so a writer saves nothing into a
+    file the check left out (`env_text_to_rewrite`).
     """
     key = os.path.abspath(path)
     record = _CHECKED_ENV_FILES.get(key)
@@ -446,12 +483,12 @@ def _checked_env_file(path: Path) -> _CheckedEnvFile:
         )
         _ENV_FILES_LEFT_OUT.add(key)
         if isinstance(exc, CheckUnfinished):
-            return _CheckedEnvFile(data=None, seen=None)
+            return _CheckedEnvFile(data=None, seen=None, refusal=exc)
         if _left_out_until_changed(exc, env_file=Path(key)):
             record = _left_out_record(exc, env_file=Path(key))
         else:
             refuse_anton_dir_env(Path(key).parent)
-            record = _CheckedEnvFile(data=None, seen=None)
+            record = _CheckedEnvFile(data=None, seen=None, refusal=exc)
     _CHECKED_ENV_FILES[key] = record
     return record
 

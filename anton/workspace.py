@@ -9,6 +9,7 @@ Handles:
 from __future__ import annotations
 
 import errno
+import io
 import os
 import re
 import stat
@@ -19,7 +20,7 @@ from anton.config.settings import (
     AntonSettings,
     checked_env_text,
     env_chain_checked,
-    refuse_saving_into_left_out_env,
+    env_text_to_rewrite,
 )
 from anton.utils.nofollow import create_text_nofollow, make_dirs_nofollow, read_text_nofollow
 from anton.utils.private_dir import (
@@ -90,16 +91,21 @@ def vault_key(env_path: Path, key: str = "ANTON_MINDS_API_KEY") -> str | None:
 
     A folder the CLI's start refused (`refuse_anton_dir_env`), such as a
     ``.anton`` another account owns, or a ``~/.cowork`` whose ``.env`` is not
-    the user's, lends no key: the file is not read. Neither does a ``.env``
-    the settings leave out until it changes, such as the user's own
-    ``~/.cowork/.env`` that another account can write
-    (`anton.config.settings.left_out_until_changed`).
+    the user's, lends no key: the file is not read. Once the process checked
+    the settings' chain, the file is read as that check reads it, judged
+    now (`anton.config.settings.checked_env_text`), as the settings
+    themselves read it, so a ``.env`` the settings leave out lends no key
+    either, such as the user's own ``~/.cowork/.env`` that another account
+    can write, even after that account wrote it again.
     """
     from dotenv import dotenv_values
 
-    from anton.config.settings import left_out_until_changed
-
-    if anton_dir_refused(env_path.parent) or left_out_until_changed(env_path) or not env_path.is_file():
+    if anton_dir_refused(env_path.parent):
+        return None
+    if env_chain_checked():
+        text = checked_env_text(env_path)
+        return None if text is None else dotenv_values(stream=io.StringIO(text)).get(key)
+    if not env_path.is_file():
         return None
     try:
         return dotenv_values(env_path).get(key)
@@ -116,12 +122,14 @@ def append_env_flag(*, env_path: Path, key: str) -> None:
     raises PrivateFolderRefused, naming the file, and nothing is written, as
     it is for a file of root's the check of ``~/.anton`` passed over
     (`left_unread`), and for the user's file the settings leave out because
-    another account can write it (`refuse_saving_into_left_out_env`).
+    another account can write it. What the file holds is read as the
+    settings' check reads it, judged now (`anton.config.settings.env_text_to_rewrite`),
+    so a link at the name to a file another account wrote since saves none
+    of that account's lines.
     """
     if left_unread(env_path):
         raise root_leftover_refused(path=env_path)
-    refuse_saving_into_left_out_env(env_path)
-    existing = env_path.read_text(encoding="utf-8") if env_path.is_file() else ""
+    existing = env_text_to_rewrite(env_path)
     if key in existing:
         return
     line = ("\n" if existing and not existing.endswith("\n") else "") + f"{key}=true\n"
@@ -621,6 +629,12 @@ class Workspace:
         ``_persist_key_best_effort`` currently catches it, so a newline pasted
         at first-run onboarding still surfaces as a traceback. Handling it at
         each prompt is worth doing and is not part of this change.
+
+        Once the process checked the settings' chain, the lines the file
+        holds are read as that check reads them, judged now
+        (`anton.config.settings.env_text_to_rewrite`): a file the check
+        leaves out, such as the user's link to a file another account can
+        write, raises PrivateFolderRefused and nothing is saved.
         """
         if "\n" in value or "\r" in value:
             raise ValueError(f"{key} must not contain a newline")
@@ -632,22 +646,21 @@ class Workspace:
         if left_unread(self._env_file):
             # Root's, and passed over: rewriting it would drop what it holds.
             raise root_leftover_refused(path=self._env_file)
-        # Another account can write it: rewriting it would save that account's lines privately.
-        refuse_saving_into_left_out_env(self._env_file)
 
-        # Read existing lines
+        # Read existing lines, as the settings' check reads them: a file it
+        # leaves out, such as one another account can write, raises, since
+        # the private file this saves would load that account's lines.
         lines: list[str] = []
         replaced = False
-        if self._env_file.is_file():
-            for line in self._env_file.read_text(encoding="utf-8").splitlines():
-                stripped = line.strip()
-                if stripped and not stripped.startswith("#") and "=" in stripped:
-                    existing_key = stripped.partition("=")[0].strip()
-                    if existing_key == key:
-                        lines.append(f"{key}={value}")
-                        replaced = True
-                        continue
-                lines.append(line)
+        for line in env_text_to_rewrite(self._env_file).splitlines():
+            stripped = line.strip()
+            if stripped and not stripped.startswith("#") and "=" in stripped:
+                existing_key = stripped.partition("=")[0].strip()
+                if existing_key == key:
+                    lines.append(f"{key}={value}")
+                    replaced = True
+                    continue
+            lines.append(line)
 
         if not replaced:
             lines.append(f"{key}={value}")
@@ -662,7 +675,9 @@ class Workspace:
 
         Returns True if the key was found and removed, False otherwise.
         A private workspace's ``.anton`` is checked before its ``.env`` is
-        read (`make_anton_dir_private`), as `set_secret` checks it.
+        read (`make_anton_dir_private`), as `set_secret` checks it, and the
+        file is read as `set_secret` reads it
+        (`anton.config.settings.env_text_to_rewrite`).
         """
         if not self._env_file.is_file():
             return False
@@ -670,11 +685,10 @@ class Workspace:
             self.make_anton_dir_private()
         if left_unread(self._env_file):
             raise root_leftover_refused(path=self._env_file)
-        refuse_saving_into_left_out_env(self._env_file)
 
         lines: list[str] = []
         found = False
-        for line in self._env_file.read_text(encoding="utf-8").splitlines():
+        for line in env_text_to_rewrite(self._env_file).splitlines():
             stripped = line.strip()
             if stripped and not stripped.startswith("#") and "=" in stripped:
                 existing_key = stripped.partition("=")[0].strip()
