@@ -110,6 +110,16 @@ async def test_a_cut_off_call_asks_for_a_shorter_part(tmp_path: Path):
     assert "nothing was written" in advice and "SHORTER" in advice and "NEXT REPLY" in advice
 
 
+@pytest.mark.parametrize("content", [None, "", "  \n", 5])
+async def test_a_truncated_reply_without_content_asks_for_a_shorter_part(tmp_path: Path, content):
+    """The cut came before the first argument fragment: re-sending the same
+    size would be cut again, so the advice is the shorter-part one."""
+    call = _write("w", "index.html", content)
+    result, history = await _drive(tmp_path, _resp(call, stop_reason="length"), _resp(_finish()))
+    assert result["files_written"] == []
+    assert _answer(history, "w") == _WRITE_CUT_OFF_MSG
+
+
 async def test_a_cut_off_call_that_could_not_be_parsed_gets_the_same_advice(tmp_path: Path):
     cut = ToolCall(id="w", name="write_file", input={}, parse_error="Unterminated string")
     _, history = await _drive(tmp_path, _resp(cut, stop_reason="length"), _resp(_finish()))

@@ -104,7 +104,9 @@ def _write_file_problem(tc, *, truncated: bool) -> str | None:
     them: the dict parses, but its `content` is the cut-off part of a file,
     and writing it would put a truncated file on disk with nothing saying so.
     It is itself the sign of a cut, so it gets the shorter-part advice even
-    from a provider that reports no usage or finish reason.
+    from a provider that reports no usage or finish reason. A truncated
+    reply whose call has no usable `content` was cut before the first
+    argument fragment, so it gets the same advice rather than "no content".
 
     A failed write inside `sub_tools.write_file` (path outside the artifact,
     bad `mode`) is not covered here, as before.
@@ -115,7 +117,7 @@ def _write_file_problem(tc, *, truncated: bool) -> str | None:
         return _WRITE_CUT_OFF_MSG if truncated else _WRITE_MALFORMED_MSG
     content = (tc.input or {}).get("content")
     if not isinstance(content, str) or not content.strip():
-        return _WRITE_NO_CONTENT_MSG
+        return _WRITE_CUT_OFF_MSG if truncated else _WRITE_NO_CONTENT_MSG
     return None
 
 
