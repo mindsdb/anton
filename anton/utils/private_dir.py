@@ -2825,11 +2825,13 @@ def _proven_exposure_below(*, dir_fd: int, name: str, device: int, compare_owner
     ``compare_owners``, for a filesystem that records no owner, only the
     bits count. Nothing is followed: a link counts for nothing, since its
     mode means nothing, and a folder on another device or mount is not
-    entered. A folder the user can't open or list, and an entry the user
-    can't read, are not proven either way: the answer is
-    `_Proven.NOT_PROVEN` unless another entry is exposed. An entry gone
-    since its folder was listed is passed over. Any other error reading an
-    entry is raised.
+    entered. Each folder, ``name`` included, is judged by its lstat before
+    it is entered, so another account's folder the user can't open, such
+    as one at 0700, is exposed by its owner. What a folder the user can't
+    open or list holds, and an entry the user can't read, are not proven
+    either way: the answer is `_Proven.NOT_PROVEN` unless another entry is
+    exposed. An entry gone since its folder was listed is passed over. Any
+    other error reading an entry is raised.
     """
     unread = False
 
@@ -2843,6 +2845,10 @@ def _proven_exposure_below(*, dir_fd: int, name: str, device: int, compare_owner
         return exposure(st, compare_owner=compare_owners) is not Exposure.NONE
 
     mount = _mount_id(dir_fd)
+    if exposed(os.stat(name, dir_fd=dir_fd, follow_symlinks=False)) and (
+        mount is None or _path_mount(name, dir_fd=dir_fd) == mount
+    ):
+        return _Proven.EXPOSED
     with closing(os.fwalk(name, dir_fd=dir_fd, follow_symlinks=False, onerror=note_denied)) as walk:
         for _folder, folders, files, folder_fd in walk:
             opened = os.fstat(folder_fd)
@@ -2862,10 +2868,10 @@ def _proven_exposure_below(*, dir_fd: int, name: str, device: int, compare_owner
                     continue
                 if stat.S_ISLNK(st.st_mode) or st.st_dev != device:
                     continue
+                if exposed(st) and (mount is None or _path_mount(entry, dir_fd=folder_fd) == mount):
+                    return _Proven.EXPOSED
                 if stat.S_ISDIR(st.st_mode):
                     entered.append(entry)
-                elif exposed(st) and (mount is None or _path_mount(entry, dir_fd=folder_fd) == mount):
-                    return _Proven.EXPOSED
             folders[:] = entered
     return _Proven.NOT_PROVEN if unread else _Proven.NOT_EXPOSED
 

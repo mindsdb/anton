@@ -3683,6 +3683,48 @@ def test_a_project_walk_removes_scratchpad_folders_that_hold_another_accounts_fi
 
 @_posix_only
 @pytest.mark.skipif(os.name != "nt" and os.geteuid() == 0, reason="root reads past every mode")
+@pytest.mark.parametrize(
+    ("name", "mode"),
+    [("conv-2", 0o755), ("conv-2", 0), ("", 0o755)],
+    ids=["one-in-it-can-open", "one-in-it-cannot-open", "the-folder-itself"],
+)
+def test_a_scratchpad_folder_another_account_owns_is_exposed_by_its_owner_before_the_check_opens_it(
+    tmp_path, umask_022, seen_with, caplog, name, mode
+):
+    """Another account can write its own folder, whatever it holds, so the folder's lstat proves the exposure.
+
+    The folders go when the user can remove them. When the user can't open
+    that folder, as with another account's 0700 folder, the removal can't
+    empty it either: the project is refused, and the message says the
+    folders other accounts could write could not be removed, not that anton
+    could not tell whether they could.
+    """
+    anton_dir = tmp_path / ".anton"
+    _scratchpad_folders(anton_dir)
+    theirs = anton_dir / "scratchpad-sessions" / name
+    theirs.mkdir(exist_ok=True)
+    seen_with(theirs, st_uid=os.getuid() + 1)
+    theirs.chmod(mode)
+    try:
+        with caplog.at_level(logging.WARNING, logger=_HELPER):
+            if mode:
+                Workspace(tmp_path).initialize(private=True)
+            else:
+                shown = re.escape(os.path.join(".anton", "scratchpad-sessions"))
+                with pytest.raises(PermissionError, match=f"anton could not remove {shown}, which other accounts could write"):
+                    Workspace(tmp_path).initialize(private=True)
+
+        assert not _scratchpad_kept_unproven(caplog)
+        if mode:
+            assert not os.path.lexists(anton_dir / "scratchpad-sessions")
+            assert len(_scratchpad_removals(caplog)) == 1
+    finally:
+        if theirs.exists():
+            theirs.chmod(0o700)
+
+
+@_posix_only
+@pytest.mark.skipif(os.name != "nt" and os.geteuid() == 0, reason="root reads past every mode")
 @pytest.mark.parametrize("mode", [0, 0o600], ids=["cannot-open", "cannot-search"])
 def test_a_scratchpad_entry_the_walk_cannot_read_is_not_proven_and_keeps_the_folders(tmp_path, umask_022, caplog, mode):
     """A folder the user can't open, or can list but not search, may or may not hold what another account wrote; it is kept, with a warning, and the walk then refuses it by name.
