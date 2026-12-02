@@ -2,9 +2,10 @@
 
 A call with no usable `code` (missing, null, not a string) is a model that did
 not send code, and gets told so instead of the "payload truncated in transit"
-advice an empty string gets. Both kinds are counted across the conversation
-history, because the per-turn error streak resets at every turn and a model
-that keeps announcing progress without code otherwise never meets the breaker.
+advice an empty string gets. Earlier code-less calls are counted from the
+conversation history, because the per-turn error streak resets at every turn
+and a model that keeps announcing progress without code otherwise never meets
+the breaker.
 """
 
 from __future__ import annotations
@@ -21,11 +22,12 @@ from anton.core.utils.scratchpad import (
     CODELESS_NOTE_MARK,
     EMPTY_CODE_MESSAGE,
     MISSING_CODE_MESSAGE,
-    count_codeless_exec_results,
+    count_codeless_execs,
     prepare_scratchpad_exec,
 )
 
 MODEL_HINT = "the current model is not passing code"
+REPEAT = "Earlier scratchpad exec calls in this conversation"
 _ids = itertools.count()
 
 
@@ -50,8 +52,10 @@ def _exec(tc_input: dict, result) -> list[dict]:
     ]
 
 
-def _codeless(message: str = MISSING_CODE_MESSAGE) -> list[dict]:
-    return _exec({"action": "exec", "name": "main"}, message)
+def _codeless(kind: str = "missing") -> list[dict]:
+    if kind == "missing":
+        return _exec({"action": "exec", "name": "main"}, MISSING_CODE_MESSAGE)
+    return _exec({"action": "exec", "name": "main", "code": ""}, EMPTY_CODE_MESSAGE)
 
 
 def _ran() -> list[dict]:
@@ -62,9 +66,9 @@ def _acc_kinds(session) -> list[str]:
     return [call.args[0] for call in session._acc_observe.call_args_list]
 
 
-async def _run(history: list | None = None, code_arg: dict | None = None, **kw) -> ToolOutcome:
+async def _run(history: list | None = None, code_arg: dict | None = None, *, session=None, **kw):
     tc_input = {"action": "exec", "name": "main", **(code_arg or {})}
-    return await prepare_scratchpad_exec(_session(history), tc_input, **kw)
+    return await prepare_scratchpad_exec(session or _session(history), tc_input, **kw)
 
 
 class TestMissingVersusEmpty:
@@ -72,12 +76,11 @@ class TestMissingVersusEmpty:
     @pytest.mark.parametrize("code_arg", [{}, {"code": None}, {"code": 42}, {"code": ["print(1)"]}])
     async def test_no_usable_code_names_the_missing_argument(self, code_arg):
         session = _session()
-        outcome = await prepare_scratchpad_exec(session, {"action": "exec", "name": "main", **code_arg})
+        outcome = await _run(code_arg=code_arg, session=session)
         assert isinstance(outcome, ToolOutcome)
         assert outcome.ok is False
         assert outcome.reason == "scratchpad_missing_code"
         assert outcome.content == MISSING_CODE_MESSAGE
-        assert "truncated" not in outcome.content
         # The ACC oversized-cell lesson is built from `scratchpad_empty_code`;
         # a model that sent no code must not teach "keep cells under 5 KB".
         assert "scratchpad_empty_code" not in _acc_kinds(session)
@@ -86,7 +89,7 @@ class TestMissingVersusEmpty:
     @pytest.mark.parametrize("code", ["", "   \n"])
     async def test_empty_code_keeps_the_truncation_advice(self, code):
         session = _session()
-        outcome = await prepare_scratchpad_exec(session, {"action": "exec", "name": "main", "code": code})
+        outcome = await _run(code_arg={"code": code}, session=session)
         assert outcome.reason == "scratchpad_empty_code"
         assert outcome.content == EMPTY_CODE_MESSAGE
         assert "scratchpad_empty_code" in _acc_kinds(session)
@@ -104,44 +107,48 @@ class TestConversationCount:
 
     @pytest.mark.asyncio
     async def test_earlier_turn_failure_adds_the_note(self):
-        # An earlier turn's result reaches a new ChatSession only through the
+        # An earlier turn's call reaches a new ChatSession only through the
         # replayed history; that is what the count reads.
         history = [{"role": "user", "content": "build the dashboard"}, *_codeless(),
                    {"role": "user", "content": "please proceed"}]
         outcome = await _run(history)
         assert outcome.content.startswith(MISSING_CODE_MESSAGE)
-        assert f"Earlier scratchpad exec calls in this conversation {CODELESS_NOTE_MARK}" in outcome.content
+        assert f"{REPEAT} {CODELESS_NOTE_MARK} missing" in outcome.content
         assert "Do not tell the user" in outcome.content
         assert MODEL_HINT in outcome.content
 
     @pytest.mark.asyncio
+    async def test_counted_by_the_call_not_by_its_result_wording(self):
+        # Before this change a missing `code` was answered "the `code` argument
+        # was empty"; such a call in an older history is still a missing one.
+        history = _exec({"action": "exec", "name": "main"}, EMPTY_CODE_MESSAGE)
+        outcome = await _run(history)
+        assert MODEL_HINT in outcome.content
+
+    @pytest.mark.asyncio
     async def test_empty_code_note_does_not_blame_the_model(self):
-        # An empty `code` is a payload lost in transit; "switch model" and
-        # "send the complete cell" would contradict the size advice before it.
-        outcome = await _run(_codeless(EMPTY_CODE_MESSAGE), {"code": ""})
+        # An empty `code` is a payload lost in transit; "switch model" would
+        # contradict the size advice before it.
+        outcome = await _run(_codeless("empty"), {"code": ""})
         assert outcome.content.startswith(EMPTY_CODE_MESSAGE)
-        assert "Earlier scratchpad exec calls" in outcome.content
+        assert REPEAT in outcome.content
         assert MODEL_HINT not in outcome.content
         assert "smaller" in outcome.content
 
     @pytest.mark.asyncio
     async def test_kinds_are_counted_apart(self):
-        # One cut payload is not evidence that the model leaves `code` out, so
-        # it must not turn a first missing `code` into "switch model".
-        outcome = await _run(_codeless(EMPTY_CODE_MESSAGE))
+        # One cut payload is not evidence that the model leaves `code` out.
+        outcome = await _run(_codeless("empty"))
         assert outcome.content == MISSING_CODE_MESSAGE
-        history = [*_codeless(EMPTY_CODE_MESSAGE), *_codeless(MISSING_CODE_MESSAGE + "\n\nnote")]
-        outcome = await _run(history)
-        assert "Earlier scratchpad exec calls" in outcome.content
+        outcome = await _run([*_codeless("empty"), *_codeless()])
+        assert REPEAT in outcome.content
 
     @pytest.mark.asyncio
     async def test_a_cell_that_carried_code_resets_the_count(self):
-        # One old failure, then cells with code: a later single failure is
-        # not a repeat.
         outcome = await _run([*_codeless(), *_ran(), *_ran()])
         assert CODELESS_NOTE_MARK not in outcome.content
         outcome = await _run([*_codeless(), *_ran(), *_codeless()])
-        assert "Earlier scratchpad exec calls" in outcome.content
+        assert REPEAT in outcome.content
 
     @pytest.mark.asyncio
     async def test_the_result_is_identical_on_every_repeat(self):
@@ -164,21 +171,26 @@ class TestConversationCount:
         session = _session(_codeless())
         session._scratchpads.get_or_create = AsyncMock(side_effect=RuntimeError("reached the pad"))
         with pytest.raises(RuntimeError, match="reached the pad"):
-            await prepare_scratchpad_exec(session, {"action": "exec", "name": "main", "code": "print(1)"})
+            await _run(code_arg={"code": "print(1)"}, session=session)
 
-    def test_count_ignores_other_results_and_odd_shapes(self):
+    def test_count_ignores_other_calls_and_odd_shapes(self):
         history = [
             *_exec({"action": "exec", "name": "main", "code": "x"}, "[error]\nNameError: name 'x' is not defined"),
+            # A result with no scratchpad call to pair with is not counted.
             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "z",
-                                          "content": [{"type": "text", "text": MISSING_CODE_MESSAGE}]}]},
-            {"role": "assistant", "content": MISSING_CODE_MESSAGE},
+                                          "content": MISSING_CODE_MESSAGE}]},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "w", "name": "web_search", "input": {}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "w", "content": "results"}]},
             "not a message",
-            {"role": "user", "content": [{"type": "text", "text": MISSING_CODE_MESSAGE}]},
             *_codeless(),
+            # A call still waiting for its result is not counted yet.
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "p", "name": "scratchpad", "input": {"action": "exec"}},
+            ]},
         ]
-        assert count_codeless_exec_results(history, missing=True) == 1
-        assert count_codeless_exec_results(None, missing=True) == 0
+        assert count_codeless_execs(history, "missing") == 1
+        assert count_codeless_execs(None, "missing") == 0
 
     def test_a_view_call_does_not_reset_the_count(self):
         history = [*_codeless(), *_exec({"action": "view", "name": "main"}, "cells..."), *_codeless()]
-        assert count_codeless_exec_results(history, missing=True) == 2
+        assert count_codeless_execs(history, "missing") == 2
