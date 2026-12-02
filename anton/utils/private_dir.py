@@ -173,8 +173,10 @@ def _another_account(shown: object, *, uid: int | None = None, at_home: bool = F
     (`CHOWN_COMMAND`): the user can't remove an entry from a folder of
     root's. Anywhere else, such as in a project's ``.anton``, where that
     command would be wrong, the message says to remove the entry or make it
-    the user's. A followed link's target gets the link's message instead
-    (`make_private_dir`).
+    the user's. A folder in ``~/.anton`` that `make_private_dir` finds
+    root's, such as the ``data_vault`` that running anton with sudo can
+    leave, is at home too. A followed link's target gets the link's message
+    instead (`_link_to_a_folder_not_the_users`).
     """
     if uid == 0 and at_home:
         return (
@@ -188,6 +190,21 @@ def _another_account(shown: object, *, uid: int | None = None, at_home: bool = F
 def _is_home_anton(path: Path) -> bool:
     """Whether ``path`` is the user's ``~/.anton``, on macOS or Linux, as `_anton_dir_key` compares folders."""
     return not _IS_WINDOWS and _anton_dir_key(path) == _anton_dir_key(Path.home() / ".anton")
+
+
+def _in_home_anton(path: Path) -> bool:
+    """Whether ``path`` is the user's ``~/.anton`` or an entry in it, on macOS or Linux.
+
+    It is compared by `_anton_dir_key` and by the real path of ``~/.anton``,
+    which the user may have linked elsewhere, as `left_unread` compares an
+    entry.
+    """
+    if _IS_WINDOWS:
+        return False
+    home = Path.home() / ".anton"
+    key = _anton_dir_key(path)
+    tops = {_anton_dir_key(home), os.path.normcase(os.path.realpath(home))}
+    return any(key == top or key.startswith(top + os.sep) for top in tops)
 
 
 class _OwnedByAnotherAccount(PrivateFolderRefused):
@@ -460,10 +477,14 @@ def make_private_dir(*, path: Path, windows_acl: bool = False, follow_link: bool
     folder swapped in (ENOTDIR), or a different folder found at the name.
     Raises PrivateFolderRefused for a folder another account owns, for one
     whose owner Windows won't tell, and for one that couldn't take the
-    owner-only list; for a followed link's target another account owns, or
-    whose owner Windows won't tell, the message tells the user to remove the
-    link. It lets any other OSError, such as EMFILE, EIO or EROFS, through:
-    those say nothing about whose folder it is.
+    owner-only list; for a followed link's target another account, root or
+    an administrator owns, or whose owner Windows won't tell, the message
+    tells the user to remove the link, or, for a link root or an
+    administrator made in ``~/.anton``, to run `CHOWN_COMMAND` and then
+    delete it (`_link_to_a_folder_not_the_users`). A folder of root's in
+    ``~/.anton`` names that command too (`_another_account`). It lets any
+    other OSError, such as EMFILE, EIO or EROFS, through: those say nothing
+    about whose folder it is.
 
     A filesystem that keeps no modes, such as WSL's ``/mnt/c``, exFAT or an
     SMB share, leaves the folder as it is, with a warning: no mode can protect
@@ -515,13 +536,7 @@ def _pin_private_dir(*, path: Path, windows_acl: bool, follow_link: bool, marker
                 path=target, windows_acl=windows_acl or outside_profile, follow_link=False, marker=marker
             )
         except _OwnedByAnotherAccount as exc:
-            # The link is the user's to remove; its target is not theirs to change.
-            owner = "root (another account)" if exc.uid == 0 else "another account"
-            raise PrivateFolderRefused(
-                errno.EACCES,
-                f"{path} links to {target}, which belongs to {owner}. Remove the link to let anton make a private folder",
-                exc.filename,
-            ) from exc
+            raise _link_to_a_folder_not_the_users(path=path, target=target, uid=exc.uid, filename=exc.filename) from exc
         except _OwnerUnreadable as exc:
             raise PrivateFolderRefused(
                 errno.EACCES,
@@ -551,7 +566,7 @@ def _pin_private_dir(*, path: Path, windows_acl: bool, follow_link: bool, marker
         if _keeps_no_owner(path=path, st=st):
             _warn_modes_not_kept(path=path, cause="owner_not_kept")
             return _UNCHANGED
-        raise _OwnedByAnotherAccount(path=path, shown=path, uid=st.st_uid, at_home=_is_home_anton(path))
+        raise _OwnedByAnotherAccount(path=path, shown=path, uid=st.st_uid, at_home=_in_home_anton(path))
     if stat.S_IMODE(st.st_mode) == PRIVATE_DIR_MODE:
         return _UNCHANGED
     try:
@@ -569,6 +584,48 @@ def _pin_private_dir(*, path: Path, windows_acl: bool, follow_link: bool, marker
             extra={"event": "private_folder_chmod_failed", "reason": errno.errorcode.get(exc.errno, "unknown")},
         )
         return _NOT_PRIVATE
+
+
+def _link_to_a_folder_not_the_users(
+    *, path: Path, target: Path, uid: int | None, filename: str | None
+) -> PrivateFolderRefused:
+    """Why `make_private_dir` refuses the followed link ``path``, whose target ``target`` the account ``uid`` owns.
+
+    That folder is not the user's to change, so anton can neither make it
+    private nor save into it. The message names its owner: root or an
+    administrator (`anton.utils.account_directory.is_administrator`), who
+    are not another account, or another account. The user's own link is
+    theirs to remove, so the message says to remove it. A link that root or
+    an administrator made in ``~/.anton``, such as the ``data_vault`` link
+    the walk keeps when it leads to root's folder (`_resolve_roots_link`),
+    may sit where the user can't remove it, so the message gives the command
+    that makes everything there the user's (`CHOWN_COMMAND`) and then says
+    to delete the link, as `_roots_link_refused` does. ``uid`` is None on
+    Windows, where the owner is a SID. ``filename`` is the refused folder's,
+    as `_OwnedByAnotherAccount` gave it.
+    """
+    if uid is not None and is_administrator(uid):
+        owner = "root" if uid == 0 else "an administrator"
+    else:
+        owner = "another account"
+    try:
+        maker = None if _IS_WINDOWS else os.lstat(path).st_uid
+    except OSError:
+        maker = None
+    if maker is not None and maker != os.getuid() and is_administrator(maker) and _in_home_anton(path):
+        made_by = "root" if maker == 0 else "an administrator"
+        return PrivateFolderRefused(
+            errno.EACCES,
+            f"{path} is a link {made_by} made in ~/.anton to {target}, which belongs to {owner}, so anton can't "
+            f"save into it. Run {CHOWN_COMMAND} to make the link yours, then delete it to let anton make a private "
+            "folder",
+            filename,
+        )
+    return PrivateFolderRefused(
+        errno.EACCES,
+        f"{path} links to {target}, which belongs to {owner}. Remove the link to let anton make a private folder",
+        filename,
+    )
 
 
 def _set_owner_only_mode(*, fd: int, path: Path, mode: int) -> bool:

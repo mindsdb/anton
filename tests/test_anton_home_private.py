@@ -899,8 +899,8 @@ async def test_the_chat_reads_nothing_from_a_home_linked_into_roots_folder(home,
     off = [line for line in lines if "Global memory, saved connections and skills are off" in line]
     assert len(off) == 1, lines
     # The link is the user's to remove; root's folder is not theirs to remove or take.
-    assert f"links to {theirs}, which belongs to root (another account)" in off[0]
-    assert "Remove the link to let anton make a private folder" in off[0]
+    assert f"links to {theirs}, which belongs to root. Remove the link to let anton make a private folder" in off[0]
+    assert "another account" not in off[0]
     assert "sudo" not in off[0]
     assert "make it yours" not in off[0]
     lessons = seen["config"].cortex.global_hc.entry_file("lesson")
@@ -4371,6 +4371,54 @@ def test_a_custom_engine_save_refuses_a_datasources_file_root_left_that_others_c
         _save_custom_engine()
     assert os.lstat(planted).st_ino == inode and planted.read_text() == planted_text
     assert DatasourceRegistry().get("planted_engine") is None
+
+
+@pytest.mark.parametrize("vault", ["roots-folder", "roots-link-to-roots-folder", "administrators-link-to-their-folder"])
+def test_a_save_into_a_vault_folder_of_roots_in_the_home_names_the_chown(
+    home, tmp_path, seen_with, private_host, account_directory, vault
+):
+    """`sudo anton connect` can leave ~/.anton/data_vault as root's, or root's link there to a folder of root's.
+
+    The start keeps the home, and a save as the user can't write into root's
+    folder. The user can't remove an entry from a folder of root's either,
+    so the refusal gives the command that makes everything in ~/.anton the
+    user's, and for root's link says to delete the link then. An
+    administrator's link to their own folder is taken the same way. The
+    refusal never calls root or an administrator another account.
+    """
+    from anton.core.datasources.data_vault import LocalDataVault
+    from anton.utils.private_dir import PrivateFolderRefused, anton_home
+
+    anton_dir = home / ".anton"
+    anton_dir.mkdir(mode=0o700)
+    folder = anton_dir / "data_vault"
+    if vault == "roots-folder":
+        folder.mkdir(mode=0o755)
+        seen_with(folder, st_uid=0)
+        refusal = (
+            f"{folder} belongs to root, as running anton with sudo can leave it, so anton won't use it. "
+            'Run sudo chown -R "$USER" ~/.anton/ to make it yours, then try again'
+        )
+    else:
+        target = _roots_folder_outside(tmp_path, seen_with, "vault")
+        _roots_link_in_home(home, "data_vault", to=target, seen_with=seen_with)
+        who = "root"
+        if vault == "administrators-link-to-their-folder":
+            administrator = os.getuid() + 7
+            account_directory(members={}, administrator_uids={administrator})
+            seen_with(target, st_uid=administrator)
+            seen_with(folder, st_uid=administrator)
+            who = "an administrator"
+        refusal = (
+            f"{folder} is a link {who} made in ~/.anton to {target}, which belongs to {who}, so anton can't save "
+            'into it. Run sudo chown -R "$USER" ~/.anton/ to make the link yours, then delete it to let anton '
+            "make a private folder"
+        )
+    anton_home()
+
+    with pytest.raises(PrivateFolderRefused, match=re.escape(refusal)) as refused:
+        LocalDataVault().save("postgres", "prod", {"host": "mine.example.test"})
+    assert "another account" not in str(refused.value) and "Remove" not in str(refused.value)
 
 
 def test_a_save_over_a_vault_record_root_left_unread_refuses_and_changes_nothing(home, seen_with, private_host):
