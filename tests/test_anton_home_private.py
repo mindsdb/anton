@@ -2690,7 +2690,9 @@ def test_the_write_bits_count_unless_no_mount_can_write_the_filesystem(
     monkeypatch.setattr(private_dir.os, "open", open_refusing_the_probe)
     asked: list[int] = []
     monkeypatch.setattr(
-        private_dir, "_no_mount_can_write", lambda device: asked.append(device) is None and no_mount_writes
+        private_dir,
+        "_no_mount_can_write",
+        lambda *, dir_fd, device: asked.append(device) is None and no_mount_writes,
     )
 
     bits_count = not (code == errno.EROFS and no_mount_writes)
@@ -8021,10 +8023,14 @@ def test_the_mount_table_names_only_the_fuse_mounts_another_account_made(account
 
 
 def test_the_mount_table_says_which_filesystems_no_mount_can_write():
-    """A read-only bind mount lists ``ro`` among its own mount options, and the writable filesystem's superblock options keep ``rw``; only those count.
+    """A read-only bind mount lists ``ro`` among its own mount options, and the writable filesystem's superblock options keep ``rw``; only those count, and only for a local filesystem.
 
     `write_bits_count_at` lets the bits of a file on a filesystem no mount
-    can write go uncounted, and it reads that from these options.
+    can write go uncounted, and it reads that from these options. An NFS
+    export, an SMB share, an ``sshfs`` mount root made, a virtual machine's
+    9p or virtiofs share and an overlay can each show a read-only
+    superblock here while another machine, that program, the host or a
+    lower folder changes the files, so none of them counts.
     """
     from anton.utils.private_dir import _read_only_superblock_in
 
@@ -8034,6 +8040,12 @@ def test_the_mount_table_says_which_filesystems_no_mount_can_write():
             "40 21 8:1 /srv/shared /home/me/.cowork ro,relatime shared:1 - ext4 /dev/sda1 rw,errors=remount-ro",
             "41 21 7:0 / /mnt/image ro,relatime - squashfs /dev/loop0 ro",
             "42 21 8:2 / /mnt/backup rw,relatime - ext4 /dev/sda2 ro",
+            "50 21 0:50 / /mnt/team ro,relatime - nfs4 server:/export ro,vers=4.2,addr=10.0.0.2",
+            "51 21 0:51 / /mnt/share ro,relatime - cifs //server/share ro,vers=3.1.1",
+            "52 21 0:52 / /mnt/remote ro,nosuid,nodev - fuse.sshfs me@host:/srv ro,user_id=0,group_id=0",
+            "53 21 0:53 / /mnt/host ro,relatime - 9p hostshare ro,trans=virtio",
+            "54 21 0:54 / /mnt/vfs ro,relatime - virtiofs hostfs ro",
+            "55 21 0:55 / /mnt/layered ro,relatime - overlay overlay ro,lowerdir=/srv/lower",
         ]
     )
 
@@ -8041,6 +8053,69 @@ def test_the_mount_table_says_which_filesystems_no_mount_can_write():
     assert _read_only_superblock_in(table, device=os.makedev(7, 0)) is True
     assert _read_only_superblock_in(table, device=os.makedev(8, 2)) is True
     assert _read_only_superblock_in(table, device=os.makedev(9, 9)) is False
+    for minor in range(50, 56):
+        assert _read_only_superblock_in(table, device=os.makedev(0, minor)) is False, minor
+
+
+@pytest.mark.parametrize(
+    ("platform", "table", "fs_type", "no_mount_writes"),
+    [
+        ("linux", None, None, False),
+        ("linux", "60 21 8:1 / / ro,relatime - ext4 /dev/sda1 ro", None, True),
+        ("linux", "60 21 8:1 / / ro,relatime - nfs4 server:/export ro", None, False),
+        ("darwin", None, "apfs", True),
+        ("darwin", None, "smbfs", False),
+        ("darwin", None, None, False),
+        ("freebsd14", None, "ufs", False),
+    ],
+    ids=[
+        "linux-unreadable-table",
+        "linux-local-read-only-superblock",
+        "linux-network-read-only-superblock",
+        "macos-local-volume",
+        "macos-network-volume",
+        "macos-type-unread",
+        "another-system",
+    ],
+)
+def test_no_mount_can_write_only_a_local_filesystem_that_every_mount_reads_only(
+    monkeypatch, tmp_path, platform, table, fs_type, no_mount_writes
+):
+    """`_no_mount_can_write` took a read-only network or FUSE mount for a filesystem no account can write, off Linux any read-only mount at all, and no test reached its own branches.
+
+    A file there loaded unjudged by its bits, though another machine or the
+    mount's program can write it. It now says yes only for a local
+    filesystem: on Linux by the superblock and type the mount table gives
+    (no on a table it can't read), and on macOS by the type ``fstatfs``
+    gives. Any other system says no.
+    """
+    from anton.utils import private_dir
+
+    monkeypatch.setattr(private_dir, "sys", SimpleNamespace(platform=platform))
+
+    def open_mount_table(path, *args, **kwargs):
+        assert path == "/proc/self/mountinfo"
+        if table is None:
+            raise PermissionError(errno.EACCES, "Permission denied", path)
+        return io.StringIO(table)
+
+    monkeypatch.setattr(private_dir, "open", open_mount_table, raising=False)
+    monkeypatch.setattr(private_dir, "_darwin_filesystem_type", lambda dir_fd: fs_type)
+
+    assert private_dir._no_mount_can_write(dir_fd=-1, device=os.makedev(8, 1)) is no_mount_writes
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS's fstatfs")
+def test_on_macos_the_filesystem_type_comes_from_fstatfs_on_the_open_folder(tmp_path):
+    """`_darwin_filesystem_type` reads the type of the volume that holds the open folder: the temporary folder's, and ``devfs`` for ``/dev``."""
+    from anton.utils.private_dir import _darwin_filesystem_type
+
+    for folder, expected in ((tmp_path, "apfs"), (Path("/dev"), "devfs")):
+        dir_fd = os.open(folder, os.O_RDONLY)
+        try:
+            assert _darwin_filesystem_type(dir_fd) == expected
+        finally:
+            os.close(dir_fd)
 
 
 def test_on_linux_the_users_env_others_write_through_another_mount_is_left_out_under_a_read_only_bind_mount(

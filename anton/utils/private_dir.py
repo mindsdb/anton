@@ -859,7 +859,7 @@ def write_bits_count_at(*, dir_fd: int, folder: Path, device: int | None = None)
         try:
             fd = os.open(name, flags, PRIVATE_FILE_MODE, dir_fd=dir_fd)
         except OSError as exc:
-            return exc.errno != errno.EROFS or not _no_mount_can_write(folder_device)
+            return exc.errno != errno.EROFS or not _no_mount_can_write(dir_fd=dir_fd, device=folder_device)
         try:
             return _set_owner_only_mode(fd=fd, path=folder, mode=PRIVATE_FILE_MODE)
         finally:
@@ -869,35 +869,136 @@ def write_bits_count_at(*, dir_fd: int, folder: Path, device: int | None = None)
         return True
 
 
-def _no_mount_can_write(device: int) -> bool:
-    """Whether no mount can write the filesystem on ``device``, whose probe file a mount refused with EROFS (`write_bits_count_at`).
+#: The Linux filesystem types that keep their files on this machine's own
+#: disks or images, as ``/proc/self/mountinfo`` names them. Only there does a
+#: superblock no mount can write mean that no account can write a file
+#: (`_no_mount_can_write`): a network filesystem, such as NFS, SMB or Ceph,
+#: is written from other machines, and a FUSE, 9p or virtiofs filesystem by
+#: its program or the virtual machine's host, whatever this machine mounts.
+#: An overlay is left out too, since its lower folders can change below it.
+_LOCAL_FILESYSTEM_TYPES = frozenset(
+    {
+        "btrfs",
+        "cramfs",
+        "erofs",
+        "exfat",
+        "ext2",
+        "ext3",
+        "ext4",
+        "f2fs",
+        "hfs",
+        "hfsplus",
+        "iso9660",
+        "jfs",
+        "msdos",
+        "nilfs2",
+        "ntfs",
+        "ntfs3",
+        "reiserfs",
+        "romfs",
+        "squashfs",
+        "udf",
+        "vfat",
+        "xfs",
+    }
+)
 
-    On Linux a read-only mount can show a filesystem another mount writes,
-    as a read-only bind mount of a shared folder does, with the same device.
-    Only the filesystem's own superblock options say whether any mount can
-    write it (`_read_only_superblock_in`). A mount table that can't be read
-    says no, so the bits count. macOS mounts a volume once, so a read-only
-    mount there is the volume itself.
+#: The macOS filesystem types, as ``fstatfs`` names them, that keep their
+#: files on this machine's own disks or images (`_no_mount_can_write`). A
+#: network volume, such as ``smbfs``, ``nfs``, ``afpfs`` or ``webdav``, and a
+#: FUSE volume, such as macFUSE's, are left out.
+_LOCAL_DARWIN_FILESYSTEM_TYPES = frozenset({"apfs", "cd9660", "exfat", "hfs", "msdos", "udf"})
+
+
+def _no_mount_can_write(*, dir_fd: int, device: int) -> bool:
+    """Whether no mount can write the filesystem of the folder open at ``dir_fd``, on ``device``, whose probe file a mount refused with EROFS (`write_bits_count_at`).
+
+    That takes a local filesystem, one whose files sit on this machine's
+    own disks or images, that every mount reads only. A network, FUSE, 9p
+    or virtiofs filesystem mounted read-only here can still be written from
+    another machine, by its program or by the host, so it says no for those
+    (`_LOCAL_FILESYSTEM_TYPES`, `_LOCAL_DARWIN_FILESYSTEM_TYPES`). On Linux
+    a read-only mount can show a filesystem another mount writes, as a
+    read-only bind mount of a shared folder does, with the same device, so
+    only the filesystem's own superblock options count
+    (`_read_only_superblock_in`), and a mount table that can't be read says
+    no. macOS mounts a volume once, so there the read-only mount is the
+    volume itself, and its type comes from ``fstatfs`` on ``dir_fd``
+    (`_darwin_filesystem_type`). A type that can't be read, and any other
+    system, say no, so the bits count.
     """
-    if not sys.platform.startswith("linux"):
-        return True
-    try:
-        with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as table:
-            text = table.read()
-    except OSError:
-        return False
-    return _read_only_superblock_in(text, device=device)
+    if sys.platform.startswith("linux"):
+        try:
+            with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as table:
+                text = table.read()
+        except OSError:
+            return False
+        return _read_only_superblock_in(text, device=device)
+    if sys.platform == "darwin":
+        return _darwin_filesystem_type(dir_fd) in _LOCAL_DARWIN_FILESYSTEM_TYPES
+    return False
 
 
 def _read_only_superblock_in(text: str, *, device: int) -> bool:
-    """Whether ``text``, as ``/proc/self/mountinfo`` holds it, lists the filesystem on ``device`` with a read-only superblock.
+    """Whether ``text``, as ``/proc/self/mountinfo`` holds it, lists the filesystem on ``device`` as a local one (`_LOCAL_FILESYSTEM_TYPES`) with a read-only superblock.
 
-    Every mount of one filesystem, bind mounts included, lists the same
-    superblock options, which hold ``ro`` when no mount can write it; a
-    mount's own ``ro`` is in its mount options. A device the table doesn't
-    list says no.
+    Every mount of one filesystem, bind mounts included, lists the same type
+    and the same superblock options, which hold ``ro`` when no mount can
+    write it; a mount's own ``ro`` is in its mount options. A device the
+    table doesn't list says no.
     """
-    return any(mount.device == device and "ro" in mount.super_options for mount in _parse_mount_table(text))
+    return any(
+        mount.device == device and mount.fs_type in _LOCAL_FILESYSTEM_TYPES and "ro" in mount.super_options
+        for mount in _parse_mount_table(text)
+    )
+
+
+def _darwin_filesystem_type(dir_fd: int) -> str | None:
+    """The type of the filesystem that holds the folder open at ``dir_fd``, such as ``apfs`` or ``smbfs``, as macOS's ``fstatfs`` gives it; None when it can't be read.
+
+    An Intel Mac's ``fstatfs`` fills the old layout of ``struct statfs``,
+    and ``fstatfs$INODE64`` the one `_DarwinStatfs` declares; an Apple
+    silicon Mac has only that one, under the plain name.
+    """
+    import ctypes
+
+    class _DarwinStatfs(ctypes.Structure):
+        """macOS's ``struct statfs`` with 64-bit inode numbers (``sys/mount.h``)."""
+
+        _fields_ = [
+            ("f_bsize", ctypes.c_uint32),
+            ("f_iosize", ctypes.c_int32),
+            ("f_blocks", ctypes.c_uint64),
+            ("f_bfree", ctypes.c_uint64),
+            ("f_bavail", ctypes.c_uint64),
+            ("f_files", ctypes.c_uint64),
+            ("f_ffree", ctypes.c_uint64),
+            ("f_fsid", ctypes.c_int32 * 2),
+            ("f_owner", ctypes.c_uint32),
+            ("f_type", ctypes.c_uint32),
+            ("f_flags", ctypes.c_uint32),
+            ("f_fssubtype", ctypes.c_uint32),
+            ("f_fstypename", ctypes.c_char * 16),
+            ("f_mntonname", ctypes.c_char * 1024),
+            ("f_mntfromname", ctypes.c_char * 1024),
+            ("f_flags_ext", ctypes.c_uint32),
+            ("f_reserved", ctypes.c_uint32 * 7),
+        ]
+
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        try:
+            fstatfs = libc["fstatfs$INODE64"]
+        except AttributeError:
+            fstatfs = libc["fstatfs"]
+        fstatfs.argtypes = [ctypes.c_int, ctypes.POINTER(_DarwinStatfs)]
+        fstatfs.restype = ctypes.c_int
+        found = _DarwinStatfs()
+        if fstatfs(dir_fd, ctypes.byref(found)) != 0:
+            return None
+    except (OSError, AttributeError):
+        return None
+    return found.f_fstypename.decode("ascii", errors="replace")
 
 
 _WARNED_MODES_NOT_KEPT: set[str] = set()
