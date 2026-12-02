@@ -166,7 +166,9 @@ from anton.core.interaction.elicit import Elicitor, asks_approvals
 from anton.core.interaction.emitter import TurnEmitter
 from anton.core.utils.scratchpad import (
     CELL_NOT_RUN_REASONS,
+    CODELESS_NOTE_MARK,
     WriteGate,
+    codeless_exec_note,
     render_workspace_discovery,
     valid_workspace_names,
     workspace_discovery_names,
@@ -2896,6 +2898,7 @@ class ChatSession:
         error_streak: dict[str, int],
         resilience_nudged: set[str],
         ok: bool | None = None,
+        reason: str = "",
     ) -> str:
         """Track consecutive errors per tool and append nudge/circuit-breaker messages.
 
@@ -2937,7 +2940,7 @@ class ChatSession:
 
         streak = error_streak.get(tool_name, 0)
         if streak >= self._resilience_nudge_at and tool_name not in resilience_nudged:
-            nudge = self._select_resilience_nudge(tool_name, result_text)
+            nudge = self._select_resilience_nudge(tool_name, result_text, reason)
             if not getattr(self, "_internet_research_enabled", True):
                 nudge = _NO_INTERNET_NUDGES.get(nudge, nudge)
             elif nudge == SCRATCHPAD_INSTALL_NUDGE and not getattr(self, "_scratchpad_web_search_enabled", True):
@@ -2956,7 +2959,7 @@ class ChatSession:
         return result_text
 
     @staticmethod
-    def _select_resilience_nudge(tool_name: str, result_text: str) -> str:
+    def _select_resilience_nudge(tool_name: str, result_text: str, reason: str = "") -> str:
         """Pick the right soft-nudge for a repeated failure.
 
         The generic RESILIENCE_NUDGE is scrape/fetch advice ("try a public
@@ -3004,6 +3007,13 @@ class ChatSession:
         # misfire the chunking advice.
         if "argument was empty" in low:
             return SCRATCHPAD_SIZE_NUDGE
+        # Missing code is not a size problem. The streak counts every
+        # scratchpad failure, so a result without its own note gets the
+        # single-call one, never a claim of repeats.
+        if reason == "scratchpad_missing_code":
+            if CODELESS_NOTE_MARK in low:
+                return ""
+            return codeless_exec_note("missing", repeat=False)
         # Other scratchpad failures (syntax/runtime errors): the generic
         # "you've failed twice, change approach" nudge still applies — only
         # the size/timeout cases get specialised advice.
@@ -8395,7 +8405,7 @@ class ChatSession:
                     )
                     result_text = self._apply_error_tracking(
                         result_text, tc.name, error_streak, resilience_nudged,
-                        ok=tool_ok,
+                        ok=tool_ok, reason=tool_reason,
                     )
                     if repeats >= REPEATS_BEFORE_NOTICE:
                         withhold = repeats >= REPEATS_BEFORE_WITHHOLD
