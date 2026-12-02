@@ -248,63 +248,6 @@ def _with_claude_cache_breakpoints(messages: list[dict], model: str, *, mark_mes
     return out
 
 
-_OPERATOR_MEMORY_HEADING = "## Operator Memory"
-
-
-def _split_minds_session_context(messages: list[dict], model: str) -> list[dict]:
-    """Keep the shared system prefix cacheable on non-Claude MindsHub models.
-
-    Claude/Fable models on MindsHub accept explicit ``cache_control`` marks
-    splitting the system message at ``SESSION_CONTEXT_MARKER`` (see
-    ``_with_claude_cache_breakpoints``). Other MindsHub models cache at the
-    system-message boundary instead, ignore per-block marks inside
-    ``role="system"``, and fold ``role="developer"`` into ``role="system"``.
-    Leaving per-project / per-conversation context inside ``role="system"``
-    therefore misses the entire shared rules + tools prefix whenever project
-    context, memory lessons, or workspace state differs across conversations.
-
-    Moving only the tail from ``SESSION_CONTEXT_MARKER`` onward to the front
-    of the initial ``user`` message keeps ``role="system"`` byte-identical
-    across conversations and projects while leaving conversation history
-    immutable across turns (session context is pinned on turn 1). When
-    ``## Operator Memory`` is present, the prompt stays in ``role="system"``
-    so operator-managed guardrails never lose system-role precedence.
-    """
-    from .prompt_builder import SESSION_CONTEXT_MARKER
-
-    if (
-        len(messages) < 2
-        or any(word in model.lower() for word in _CLAUDE_MODEL_WORDS)
-        or messages[0].get("role") != "system"
-        or messages[1].get("role") != "user"
-    ):
-        return messages
-    system = messages[0].get("content")
-    if not isinstance(system, str) or system.count(SESSION_CONTEXT_MARKER) != 1:
-        return messages
-    static, session = system.split(SESSION_CONTEXT_MARKER, 1)
-    if not static.strip() or not session.strip() or _OPERATOR_MEMORY_HEADING in session:
-        return messages
-
-    session_block = SESSION_CONTEXT_MARKER.lstrip("\n") + session
-    first_user = messages[1]
-    content = first_user.get("content")
-    if content is None or content == "":
-        new_content: str | list[dict] = session_block
-    elif isinstance(content, str):
-        new_content = f"{session_block}\n\n---\n\n{content}"
-    elif isinstance(content, list):
-        new_content = [{"type": "text", "text": session_block}, *content]
-    else:
-        return messages
-
-    return [
-        {**messages[0], "content": static},
-        {**first_user, "content": new_content},
-        *messages[2:],
-    ]
-
-
 def _shared_prompt_input(static: str, session: str) -> list[dict]:
     """The system prompt as two developer messages, the shared part cacheable."""
     return [
@@ -1565,7 +1508,6 @@ class OpenAIProvider(LLMProvider):
             # No mark on the messages: one-off calls (structured output,
             # compaction) never send the same history again.
             oai_messages = _with_claude_cache_breakpoints(oai_messages, model, mark_messages=False)
-            oai_messages = _split_minds_session_context(oai_messages, model)
 
         kwargs = build_chat_completion_kwargs(
             model=model,
@@ -1715,7 +1657,6 @@ class OpenAIProvider(LLMProvider):
             oai_messages = _with_claude_cache_breakpoints(
                 oai_messages, model, mark_messages=mark_messages
             )
-            oai_messages = _split_minds_session_context(oai_messages, model)
 
         kwargs = build_chat_completion_kwargs(
             model=model,
