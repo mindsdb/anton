@@ -385,9 +385,12 @@ class SkillStore:
 
         Built-ins and `extra_roots` are deliberately not searched: this exists
         for callers that copy a skill's files to edit them, and those roots are
-        read-only.
+        read-only. A folder that holds an entry the check of ``~/.anton``
+        passed over (`holds_left_unread`) is None too, as `load` skips it, so
+        no caller copies what it holds.
         """
-        return self._find_dir(label)
+        d = self._find_dir(label)
+        return None if d is None or holds_left_unread(d) else d
 
     def load(self, label: str) -> Skill | None:
         """Read a single skill by label. Returns None if absent or unreadable.
@@ -441,8 +444,15 @@ class SkillStore:
         return None
 
     def _load_stats(self, label: str) -> SkillStats:
-        path = self._skill_dir(label) / "stats.json"
-        if not path.is_file():
+        """The usage counters in the user's folder for `label`, or empty ones.
+
+        A built-in's counters live in the user's folder of the same label
+        too. A folder that holds an entry the check of ``~/.anton`` passed
+        over (`holds_left_unread`) lends none, as `load` skips it.
+        """
+        folder = self._skill_dir(label)
+        path = folder / "stats.json"
+        if holds_left_unread(folder) or not path.is_file():
             return SkillStats()
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -524,12 +534,13 @@ class SkillStore:
         `root`, which on a host can link another person's skill, would
         replace anton's built-in. Here an untrusted folder is passed over and
         the next one in `load`'s order is read: the host roots, then the
-        built-ins.
+        built-ins. So is a folder in `root` that holds an entry the check of
+        ``~/.anton`` passed over (`holds_left_unread`), as `load` skips it.
         """
         candidates: list[Path] = []
         if self._root_listed():
             own = self._find_dir(label)
-            if own is not None:
+            if own is not None and not holds_left_unread(own):
                 candidates.append(own)
         norm = label.replace("_", "-")
         candidates += [base / norm for base in self._readonly_roots()]
@@ -677,9 +688,14 @@ class SkillStore:
     # ── stats updates ───────────────────────────────────────────────
 
     def increment_recommended(self, label: str, *, stage: int = 1) -> None:
-        """Bump the per-stage `recommended` counter. Best-effort, no-ops on error."""
+        """Bump the per-stage `recommended` counter. Best-effort, no-ops on error.
+
+        A folder that holds an entry the check of ``~/.anton`` passed over
+        (`holds_left_unread`) is left as it is: its counters are neither read
+        nor written.
+        """
         d = self._find_dir(label)
-        if d is None:
+        if d is None or holds_left_unread(d):
             return
         stats = self._load_stats(d.name)
         stats.total_recalls += 1
