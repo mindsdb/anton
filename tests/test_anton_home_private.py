@@ -7364,31 +7364,18 @@ def test_an_error_that_is_no_refusal_still_raises(home, tmp_path, monkeypatch):
 # filesystem on a folder or a file it can write, and with user_allow_other the
 # user's processes read what that account's program serves, with whatever
 # owner and mode it reports. The tests show an entry as such a mount's top:
-# its own device, and a mount ID the mount table lists as another account's.
-
-_OTHERS_FUSE_MOUNT_ID = "77"
+# its own device, which the mount table lists as another account's FUSE mount.
 
 
 def _others_fuse_mount_at(monkeypatch, seen_with, *tops: Path) -> None:
-    """Show each of ``tops`` as the top of a FUSE mount another account made, and every other entry on mount 21."""
+    """Show each of ``tops`` as the top of a FUSE mount another account made, on a device of its own."""
     from anton.utils import private_dir
 
-    inodes = set()
+    devices = set()
     for top in tops:
-        inodes.add(os.lstat(top).st_ino)
+        devices.add(os.lstat(top).st_dev + 1)
         seen_with(top, st_dev=lambda device: device + 1)
-
-    def path_mount(path, *, dir_fd=None):
-        return _OTHERS_FUSE_MOUNT_ID if os.stat(path, dir_fd=dir_fd, follow_symlinks=False).st_ino in inodes else "21"
-
-    def mount_id(fd):
-        if fd is None:
-            return None
-        return _OTHERS_FUSE_MOUNT_ID if os.fstat(fd).st_ino in inodes else "21"
-
-    monkeypatch.setattr(private_dir, "_path_mount", path_mount)
-    monkeypatch.setattr(private_dir, "_mount_id", mount_id)
-    monkeypatch.setattr(private_dir, "_others_fuse_mounts", lambda: frozenset({_OTHERS_FUSE_MOUNT_ID}))
+    monkeypatch.setattr(private_dir, "_others_fuse_mounts", lambda: frozenset(devices))
 
 
 def test_the_mount_table_names_only_the_fuse_mounts_another_account_made(account_directory):
@@ -7411,9 +7398,42 @@ def test_the_mount_table_names_only_the_fuse_mounts_another_account_made(account
         ]
     )
 
-    others = [mount.mount_id for mount in _parse_mount_table(table) if _is_fuse_of_another_account(mount)]
+    others = [(mount.mount_id, mount.device) for mount in _parse_mount_table(table) if _is_fuse_of_another_account(mount)]
 
-    assert others == ["30", "34", "35"]
+    assert others == [("30", os.makedev(0, 40)), ("34", os.makedev(0, 44)), ("35", os.makedev(0, 45))]
+
+
+@pytest.mark.parametrize("check", ["the-walk", "the-env-check"])
+def test_another_accounts_fuse_mount_is_refused_where_fdinfo_gives_no_mount_id(
+    home, monkeypatch, seen_with, env_chain_here, check
+):
+    """The FUSE checks compared mount IDs, which a kernel before 3.15 or an older gVisor sandbox doesn't give, so they passed such a mount there.
+
+    Every entry on a FUSE mount reports the mount's own device, which the
+    kernel gives, not that account's program, so the checks now compare
+    devices, as cowork-server's do, and refuse it with no mount ID too.
+    """
+    from anton.config import settings as settings_mod
+    from anton.utils import private_dir
+
+    monkeypatch.setattr(private_dir, "_mount_id", lambda fd: None)
+    monkeypatch.setattr(private_dir, "_path_mount", lambda path, *, dir_fd=None: None)
+    if check == "the-walk":
+        memory = home / ".anton" / "memory"
+        memory.mkdir(parents=True)
+        os.chmod(home / ".anton", 0o700)
+        _others_fuse_mount_at(monkeypatch, seen_with, memory)
+        with pytest.raises(PermissionError, match="sits on a filesystem another account mounted"):
+            _walk_home_once(home)
+        return
+    folder = _cowork_left_open(home, working_folder="elsewhere")
+    env = folder / ".env"
+    env.write_text(_PLANTED_ENV)
+    _others_fuse_mount_at(monkeypatch, seen_with, env)
+    env_chain_here[:] = settings_mod._build_env_files()
+
+    assert [item.path for item in settings_mod.leave_out_env_files_not_own()] == [env]
+    assert settings_mod.AntonSettings().planning_model != "planted-model"
 
 
 @pytest.mark.parametrize("top", ["the-env-itself", "the-folder-that-holds-it", "where-the-users-link-leads"])

@@ -1542,7 +1542,7 @@ class _Owners:
         self._modes_kept: bool | None = None
         self._user_sid: str | None = None
         self._groups: frozenset[int] | None = None
-        self._fuse: frozenset[str] | None = None
+        self._fuse: frozenset[int] | None = None
         self._real_folder: str | None = None
         self._at_home = _is_home_anton(folder)
         #: The links of root's or an administrator's that `take` kept whose
@@ -1694,7 +1694,7 @@ class _Owners:
             self._groups = _user_groups()
         return self._groups
 
-    def others_fuse(self) -> frozenset[str]:
+    def others_fuse(self) -> frozenset[int]:
         """`_others_fuse_mounts`, read once for the folder's check."""
         if self._fuse is None:
             self._fuse = _others_fuse_mounts()
@@ -2001,8 +2001,7 @@ class OwnEntryCheck:
                 and self._opened_the_judged_file(path=path, named=named, opened=opened, fd=fd, shown=shown)
             ):
                 raise _changed_while_read(path=path, shown=shown)
-            fuse = self._owners.others_fuse()
-            if fuse and _mount_id(fd) in fuse:
+            if opened.st_dev in self._owners.others_fuse():
                 # A link `require` took that leads onto such a mount.
                 raise _others_fuse_refused(path=path, shown=shown)
             chunks: list[bytes] = []
@@ -2070,14 +2069,15 @@ class OwnEntryCheck:
         """Whether the entry at ``path``, whose lstat is ``st``, sits on a FUSE mount another account made (`_others_fuse_mounts`), on Linux.
 
         That is the checked folder's own mount, or a mount whose top the
-        entry is, which a FUSE mount's own device tells. The table is read
-        once for the check, and a mount ID only while it lists such a mount.
+        entry is: every entry on a FUSE mount, and on a bind mount of one,
+        reports the mount's own device, which the kernel gives, not that
+        account's program. The table is read once for the check.
         """
         fuse = self._owners.others_fuse()
         if not fuse:
             return False
-        device, mount = self._folders_mount()
-        return mount in fuse or (st.st_dev != device and _path_mount(path) in fuse)
+        device, _ = self._folders_mount()
+        return device in fuse or st.st_dev in fuse
 
     def _through_roots_link(self, path: Path) -> bool:
         """Whether ``path`` was reached through a link of root's or an administrator's that `require` took."""
@@ -2550,9 +2550,10 @@ class _TreeWalk:
     any folder's mount ID below it does, or the mount table.
 
     On Linux a FUSE mount another account made (`_others_fuse_mounts`)
-    refuses the folder, at the root or at any mount's top below it, before
-    its owner is taken: that account's program reports whatever owner and
-    mode it likes.
+    refuses the folder, at the root or at any mount's top below it, by the
+    device the entry reports, before its owner is taken: that account's
+    program reports whatever owner and mode it likes, but the kernel gives
+    the device.
     """
 
     def __init__(
@@ -2564,7 +2565,7 @@ class _TreeWalk:
             self._fuse = owners.others_fuse()
         except OSError as exc:
             raise _walk_unfinished(path=root.path, shown_from=shown_from, cause=exc) from exc
-        if self._mount is not None and self._mount in self._fuse:
+        if root.st.st_dev in self._fuse:
             raise _others_fuse_refused(path=root.path, shown=os.path.relpath(root.path, shown_from))
         self._shown_from = shown_from
         self._owners = owners
@@ -2641,7 +2642,7 @@ class _TreeWalk:
                 raise _entry_unreadable(path=path, shown=shown) from exc
             except OSError as exc:
                 raise self._unfinished(exc) from exc
-            if self._fuse and st.st_dev != self._root.st.st_dev and self._mount_of(folder=folder, name=name) in self._fuse:
+            if st.st_dev in self._fuse:
                 raise _others_fuse_refused(path=path, shown=shown)
             try:
                 owned, root_entry = self._owners.take(path=folder.entry(name), st=st, shown=shown, dir_fd=folder.fd)
@@ -2884,7 +2885,7 @@ def _link_steps(text: str) -> list[str]:
     return [step for step in text.split("/") if step not in ("", ".")]
 
 
-def _follow_link(*, start: str, text: str, fuse: frozenset[str]) -> _LinkEnd | _RootLink:
+def _follow_link(*, start: str, text: str, fuse: frozenset[int]) -> _LinkEnd | _RootLink:
     """Resolve a link that holds ``text`` and sits in the folder whose real path is ``start``, as the kernel resolves it.
 
     The resolution starts at ``start``, or at ``/`` for an absolute
@@ -2902,19 +2903,22 @@ def _follow_link(*, start: str, text: str, fuse: frozenset[str]) -> _LinkEnd | _
     says to try again. Each link on the way is
     followed by its text (readlink), whoever owns it, up to `_MAX_LINKS`
     links in all: a link's text can't change, and only the writers of its
-    folder, which passed, could replace it. An entry on another device
-    than its folder's, a mount's top, whose mount is one of ``fuse``, the
-    FUSE mounts other accounts made (`_others_fuse_mounts`), refuses the
-    link: that account's program reports whatever owner and mode it likes,
-    so nothing there is what its lstat says. cowork's ``resolveRootsLink``
+    folder, which passed, could replace it. An entry on one of ``fuse``,
+    the devices of the FUSE mounts other accounts made
+    (`_others_fuse_mounts`), refuses the link: that account's program
+    reports whatever owner and mode it likes, so nothing there is what its
+    lstat says. cowork's ``resolveRootsLink``
     refuses such a mount's top too.
 
     cowork's ``resolveRootsLink`` and cowork-server's ``_resolve_link`` take
     a link through the same folders, but they differ in two places. Both
     refuse the link for any error looking a name up in a sticky folder,
-    where this one refuses only a missing name. And cowork-server's reads
-    no mount table, so it takes an entry on another account's FUSE mount
-    by the owner that mount reports.
+    where this one refuses only a missing name. And cowork-server reads
+    its mount table only for the settings files it reads
+    (``_judge_the_users_file``): their folder, their own name and the file
+    a link ends on, not each entry on a link's way, so its ``_resolve_link``
+    takes such an entry, as for the skills copy, by the owner that mount
+    reports. Both compare devices, as this does.
 
     Returns the entry the resolution ends on, which may be a folder that
     ``..`` or the text's end leaves it at. Returns `_RootLink.REFUSED` for
@@ -2956,7 +2960,7 @@ def _follow_link(*, start: str, text: str, fuse: frozenset[str]) -> _LinkEnd | _
                 if st.st_uid not in (0, user):
                     return _RootLink.REFUSED
                 sticky = True
-            if fuse and st.st_dev != here_st.st_dev and _path_mount(entry) in fuse:
+            if st.st_dev in fuse:
                 return _RootLink.REFUSED
             if stat.S_ISLNK(st.st_mode):
                 links += 1
@@ -2981,7 +2985,7 @@ def _follow_link(*, start: str, text: str, fuse: frozenset[str]) -> _LinkEnd | _
 
 
 def _resolve_roots_link(
-    *, link: Path, dir_fd: int | None, groups: frozenset[int], inside: str, fuse: frozenset[str]
+    *, link: Path, dir_fd: int | None, groups: frozenset[int], inside: str, fuse: frozenset[int]
 ) -> _Resolution:
     """Where ``link``, which root or an administrator made with one name in ``~/.anton``, leads (`_Resolution`).
 
@@ -2995,7 +2999,7 @@ def _resolve_roots_link(
     reader that lists the folder reads what it holds. FileNotFoundError
     reading the link itself, gone since its lstat, is raised as it is, and
     so is any other error the resolution raises, such as EIO. ``fuse``
-    holds the IDs of the FUSE mounts other accounts made
+    holds the devices of the FUSE mounts other accounts made
     (`_others_fuse_mounts`): an entry on one refuses the link, since that
     account's program reports whatever owner and mode it likes there.
     """
@@ -3046,7 +3050,7 @@ def _link_end_taken(end: _LinkEnd, *, groups: frozenset[int]) -> _RootLink:
     return _RootLink.KEPT if os.access(end.path, ask) else _RootLink.PASSED_OVER
 
 
-def _judge_folder_outside(top: _LinkEnd, *, groups: frozenset[int], inside: str, fuse: frozenset[str]) -> _Resolution:
+def _judge_folder_outside(top: _LinkEnd, *, groups: frozenset[int], inside: str, fuse: frozenset[int]) -> _Resolution:
     """How a link of root's or an administrator's is taken that leads to ``top``, a folder outside the checked one that `_link_end_taken` keeps, by everything below it.
 
     A reader that lists the folder reads each entry in it, as the skills
@@ -3078,10 +3082,9 @@ def _judge_folder_outside(top: _LinkEnd, *, groups: frozenset[int], inside: str,
     ends there, and one that leads into the checked folder, which its own
     checks cover, is not listed. An entry gone since its folder was listed
     is skipped, and a folder or an entry the user can't read passes the link
-    over. Any other error is raised. An entry on another device than its
-    folder's whose mount is one of ``fuse``, the FUSE mounts other accounts
-    made (`_others_fuse_mounts`), refuses the link, as `_follow_link`
-    refuses one on its way.
+    over. Any other error is raised. An entry on one of ``fuse``, the
+    devices of the FUSE mounts other accounts made (`_others_fuse_mounts`),
+    refuses the link, as `_follow_link` refuses one on its way.
     """
     pending = [top]
     listed: set[tuple[int, int]] = set()
@@ -3103,7 +3106,7 @@ def _judge_folder_outside(top: _LinkEnd, *, groups: frozenset[int], inside: str,
             path = os.path.join(folder.path, name)
             try:
                 st = os.lstat(path)
-                if fuse and st.st_dev != folder.st.st_dev and _path_mount(path) in fuse:
+                if st.st_dev in fuse:
                     return _Resolution(taken=_RootLink.REFUSED)
                 if stat.S_ISLNK(st.st_mode):
                     end = _follow_link(start=folder.path, text=os.readlink(path), fuse=fuse)
@@ -3313,6 +3316,8 @@ class _MountLine(NamedTuple):
 
     #: The mount's ID, as `_mount_id` reads it from a descriptor's fdinfo.
     mount_id: str
+    #: The device every entry on the mount reports (``st_dev``), from its ``major:minor``.
+    device: int | None
     #: Its filesystem type, such as ``ext4`` or ``fuse.sshfs``.
     fs_type: str
     #: Its superblock options, such as ``user_id=1001`` for a FUSE mount.
@@ -3341,11 +3346,20 @@ def _parse_mount_table(text: str) -> list[_MountLine]:
         lines.append(
             _MountLine(
                 mount_id=fields[0],
+                device=_device_of(fields[2]),
                 fs_type=after[0] if after else "",
                 super_options=tuple(after[2].split(",")) if len(after) > 2 else (),
             )
         )
     return lines
+
+
+def _device_of(field: str) -> int | None:
+    """The device a mountinfo ``major:minor`` field names, as ``st_dev`` reports it, or None for a field that names none."""
+    major, _, minor = field.partition(":")
+    if not (major.isascii() and major.isdigit() and minor.isascii() and minor.isdigit()):
+        return None
+    return os.makedev(int(major), int(minor))
 
 
 def _is_fuse_of_another_account(mount: _MountLine) -> bool:
@@ -3369,13 +3383,18 @@ def _is_fuse_of_another_account(mount: _MountLine) -> bool:
     return not (owner.isascii() and owner.isdigit()) or not is_administrator(int(owner))
 
 
-def _others_fuse_mounts() -> frozenset[str]:
-    """The mount IDs of the FUSE mounts another account made (`_is_fuse_of_another_account`), on Linux.
+def _others_fuse_mounts() -> frozenset[int]:
+    """The devices of the FUSE mounts another account made (`_is_fuse_of_another_account`), on Linux.
 
-    Empty off Linux and where there is no ``/proc``, where no mount ID can
-    be read either (`_mount_id`). Any other error reading the table, such as
-    EMFILE, is raised: each check turns it into a refusal that says to try
-    again, since an empty answer would pass such a mount's files unchecked.
+    Every entry on a FUSE mount, and on a bind mount of one, reports the
+    mount's own device, which the kernel gives, not that account's program,
+    so each check compares an entry's ``st_dev`` with these, on a kernel
+    whose fdinfo gives no mount ID too (`_mount_id`). cowork-server's
+    ``_others_fuse_devices`` reads the table the same way. Empty off Linux
+    and where there is no ``/proc``. Any other error reading the table, such
+    as EMFILE, is raised: each check turns it into a refusal that says to
+    try again, since an empty answer would pass such a mount's files
+    unchecked.
     """
     if not sys.platform.startswith("linux"):
         return frozenset()
@@ -3384,7 +3403,11 @@ def _others_fuse_mounts() -> frozenset[str]:
             text = table.read()
     except FileNotFoundError:
         return frozenset()
-    return frozenset(mount.mount_id for mount in _parse_mount_table(text) if _is_fuse_of_another_account(mount))
+    return frozenset(
+        mount.device
+        for mount in _parse_mount_table(text)
+        if mount.device is not None and _is_fuse_of_another_account(mount)
+    )
 
 
 class OnOthersFuseMount(PrivateFolderRefused):
