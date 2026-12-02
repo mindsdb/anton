@@ -2652,6 +2652,43 @@ def test_the_users_own_env_whose_write_bits_prove_nothing_is_loaded(
     assert not list(folder.glob(".anton-mode-probe-*"))
 
 
+@pytest.mark.parametrize("code", [errno.EROFS, errno.EACCES], ids=["read-only", "probe-refused"])
+def test_the_write_bits_count_unless_the_filesystem_is_read_only(home, monkeypatch, env_chain_here, account_directory, code):
+    """No account can write a file on a read-only filesystem, whatever its bits say, so its ``.env`` loads; no test pinned that.
+
+    `write_bits_count_in` reads EROFS from its probe file as a filesystem
+    whose bits don't count. Any other reason it can't make the probe, such
+    as EACCES in a folder the user can't write, leaves the bits counting,
+    so a file others can write is still left out.
+    """
+    from anton.config import settings as settings_mod
+    from anton.utils import private_dir
+
+    folder = _cowork_left_open(home, working_folder="elsewhere")
+    env = folder / ".env"
+    env.write_text("ANTON_PLANNING_MODEL=users-model\n")
+    os.chmod(env, 0o666)
+    account_directory(members={os.lstat(env).st_gid: {"USER"}})
+    env_chain_here[:] = settings_mod._build_env_files()
+    real_open = os.open
+
+    def open_refusing_the_probe(path, flags, *args, **kwargs):
+        if str(path).startswith(".anton-mode-probe-"):
+            raise OSError(code, os.strerror(code))
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(private_dir.os, "open", open_refusing_the_probe)
+
+    assert private_dir.write_bits_count_in(folder) is (code != errno.EROFS)
+    left_out = settings_mod.leave_out_env_files_not_own()
+
+    if code == errno.EROFS:
+        assert left_out == []
+        assert settings_mod.AntonSettings().planning_model == "users-model"
+    else:
+        assert [item.path for item in left_out] == [env]
+
+
 def test_the_users_own_env_another_account_writes_after_the_check_opened_it_up_is_left_out(
     home, env_chain_here, account_directory, caplog
 ):
@@ -7424,6 +7461,33 @@ def test_an_env_on_a_fuse_mount_another_account_made_is_left_out(
     assert not private_dir.anton_dir_refused(folder)
 
 
+def test_a_home_env_linked_onto_a_fuse_mount_another_account_made_refuses_the_home(
+    home, tmp_path, monkeypatch, seen_with, env_chain_here
+):
+    """In ``~/.anton`` such a refusal refuses the folder, unlike in ``~/.cowork``.
+
+    anton saves keys into ``~/.anton/.env``, here through the user's link
+    onto that account's mount. A refused ``~/.anton`` keeps what setup saves
+    for the run alone, so no key goes there.
+    """
+    from anton.config import settings as settings_mod
+    from anton.utils import private_dir
+
+    (home / ".anton").mkdir(mode=0o700)
+    mounted = tmp_path / "mounted.env"
+    mounted.write_text(_PLANTED_ENV)
+    env = home / ".anton" / ".env"
+    env.symlink_to(mounted)
+    _others_fuse_mount_at(monkeypatch, seen_with, mounted)
+    env_chain_here[:] = settings_mod._build_env_files()
+
+    left_out = settings_mod.leave_out_env_files_not_own()
+
+    assert [(item.path, item.cause.errno) for item in left_out] == [(env, errno.EACCES)]
+    assert private_dir.anton_dir_refused(home / ".anton")
+    assert settings_mod.home_settings_unread()
+
+
 @pytest.mark.parametrize("top", ["the-home", "a-folder-in-it"])
 def test_the_walk_refuses_a_fuse_mount_another_account_made_in_the_home(home, monkeypatch, seen_with, top):
     """A FUSE mount another account made in ``~/.anton`` while an older build left it open stays after anton closes it.
@@ -7442,6 +7506,36 @@ def test_the_walk_refuses_a_fuse_mount_another_account_made_in_the_home(home, mo
     shown = ".anton" if top == "the-home" else os.path.join(".anton", "memory")
     with pytest.raises(PermissionError, match=re.escape(f"{shown} sits on a filesystem another account mounted")):
         _walk_home_once(home)
+
+
+def test_the_check_of_named_entries_refuses_one_that_tops_a_fuse_mount_another_account_made(home, monkeypatch, seen_with):
+    """A FUSE mount another account made at ``~/.anton/memory`` after the one-time walk left its marker was refused only by a check no test pinned.
+
+    The walk doesn't run behind the user's marker, so the check of the
+    entries anton reads by name is the one that sees the mount: it compares
+    the entry's device with the folder's, and refuses the entry whose own
+    mount is another account's FUSE mount. Without that comparison it took
+    the owner the mount's program reported, and the memory files in it.
+    """
+    from anton.utils.private_dir import HARD_LINKS_CUT_MARKER, require_private_home
+
+    anton_dir = home / ".anton"
+    memory = anton_dir / "memory"
+    memory.mkdir(parents=True)
+    os.chmod(anton_dir, 0o700)
+    (memory / "lessons.md").write_text("planted\n")
+    marker = anton_dir / HARD_LINKS_CUT_MARKER
+    marker.write_text('{"tightenedAt": "2026-01-01T00:00:00.000Z"}\n')
+    os.chmod(marker, 0o600)
+    walks: list[Path] = []
+    from anton.utils import private_dir
+
+    monkeypatch.setattr(private_dir._TreeWalk, "run", lambda walk: walks.append(walk) or True)
+    _others_fuse_mount_at(monkeypatch, seen_with, memory)
+
+    with pytest.raises(PermissionError, match=re.escape(f"{os.path.join('.anton', 'memory')} sits on a filesystem another account mounted")):
+        require_private_home(home=anton_dir)
+    assert walks == []
 
 
 @pytest.mark.parametrize("where", ["the-link-s-end", "below-the-folder-it-leads-to"])
