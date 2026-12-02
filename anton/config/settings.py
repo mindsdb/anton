@@ -5,7 +5,7 @@ import io
 import logging
 import os
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import NamedTuple
 
@@ -22,11 +22,11 @@ from anton.utils.private_dir import (
     OnOthersFuseMount,
     OwnEntryCheck,
     PrivateFolderRefused,
+    ReadFile,
     anton_dir_refused,
     is_anton_dir,
     left_unread,
     refuse_anton_dir,
-    write_bits_count_in,
 )
 
 _log = logging.getLogger(__name__)
@@ -68,10 +68,11 @@ def leave_out_env_files_not_own() -> list[LeftOutEnvFile]:
     one, could set a provider's base URL or key for the user's process, so it
     is left out and its folder refused (`refuse_anton_dir_env`). So is one on
     a FUSE mount another account made, whose folder is refused only in a
-    ``.anton``. The user's own file outside a ``.anton`` whose mode bits
-    prove another account can write it (`_refuse_env_others_can_write`), and
-    one whose check couldn't finish (`OwnEntryCheck`), are left out too, as
-    said below, without refusing their folder. A file with a second name is left as it is:
+    ``.anton``. The user's own file whose mode bits prove another account
+    can write it, outside a ``.anton`` or reached in one through a link or
+    with a second name (`_refuse_env_others_can_write`), and one whose check
+    couldn't finish (`OwnEntryCheck`), are left out too, as said below,
+    without refusing their folder. A file with a second name is left as it is:
     its folder is not anton's to change. Each `.anton/.env` in the chain is
     checked the same way. Its folder gets the full check from the caller
     first when the caller uses it: `anton.cli.main` checks ``~/.anton``, the
@@ -194,8 +195,9 @@ def _left_out_until_changed(exc: OSError, *, env_file: Path) -> bool:
     """Whether the refusal ``exc`` of ``env_file`` leaves only that file out, until it changes, and refuses no folder.
 
     That is the user's own file whose mode bits prove another account can
-    write it (`_OthersCanWrite`), which sits outside a ``.anton`` or is
-    reached through the user's link from one, and a file outside a
+    write it (`_OthersCanWrite`), which sits outside a ``.anton``, or is
+    reached through the user's link from one or has a second name there
+    (`_a_private_anton_file`), and a file outside a
     ``.anton``, such as ``~/.cowork/.env``, on a FUSE mount another account
     made (`anton.utils.private_dir.OnOthersFuseMount`). The file's bits, or
     the mount, say nothing about who can write the folder that holds its
@@ -356,7 +358,9 @@ def _read_checked_env_file(env_file: Path) -> _CheckedEnvFile:
     """Check ``env_file`` and read it through one open that reaches the file the check judged (`OwnEntryCheck.read_file`).
 
     The check is `leave_out_env_files_not_own`'s, with the folder that holds
-    the file as the one checked. A file that changed between the check's
+    the file as the one checked, and the write-bit rule
+    (`_refuse_env_others_can_write`) judges what that open reached before
+    its folder is closed. A file that changed between the check's
     look and its open (EAGAIN), as when another of the user's processes
     saves it by a rename at that moment, is checked and read again, up to
     `_ENV_READ_TRIES` times in all: each try reads only a file it judged.
@@ -368,7 +372,12 @@ def _read_checked_env_file(env_file: Path) -> _CheckedEnvFile:
     while True:
         check = OwnEntryCheck(folder=env_file.parent, shown_from=env_file.parent.parent, cut_names=False)
         try:
-            read = check.read_file(env_file)
+            read = check.read_file(
+                env_file,
+                judge=lambda found, bits_count: _refuse_env_others_can_write(
+                    env_file=env_file, read=found, bits_count=bits_count
+                ),
+            )
             break
         except CheckUnfinished as exc:
             if exc.errno != errno.EAGAIN or tries >= _ENV_READ_TRIES:
@@ -376,59 +385,59 @@ def _read_checked_env_file(env_file: Path) -> _CheckedEnvFile:
             tries += 1
     if read is None:
         return _CheckedEnvFile(data=None, seen=None)
-    _refuse_env_others_can_write(env_file=env_file, st=read.st)
     return _CheckedEnvFile(data=read.data, seen=_file_identity(read.st))
 
 
-def _refuse_env_others_can_write(*, env_file: Path, st: os.stat_result) -> None:
+def _refuse_env_others_can_write(*, env_file: Path, read: ReadFile, bits_count: Callable[[], bool]) -> None:
     """Refuse ``env_file``, which the check passed as the user's and read, when its mode bits prove another account can write it, on macOS and Linux.
 
-    ``st`` is the fstat of the open that read it. Its other-write bit, or
-    its group-write bit when its group has a member other than the user and
-    the administrators, or members that can't be read, is that proof
+    `OwnEntryCheck.read_file` runs this on ``read``, what its one open
+    reached, before it closes the folder that holds that file, and
+    ``bits_count`` runs the write-bit test in that folder
+    (`anton.utils.private_dir.write_bits_count_at`). So every judgment here
+    is of the file read and the way its open took, and none asks the name
+    again: another account that swaps a folder on a link's way once the
+    open is done, so that the name then leads into a ``.anton`` or onto a
+    filesystem that keeps no modes, changes nothing.
+
+    The file's other-write bit, or its group-write bit when its group has a
+    member other than the user and the administrators, or members that
+    can't be read, is the proof
     (`anton.utils.account_directory.exposure`): an older build could leave
     ``~/.cowork/.env`` writable by others, and another account could then
     write a provider's base URL or key into it in place. anton changes no
     mode outside its own folders, so the file is left out until it changes
     (`_OthersCanWrite`), and the message says to check what it holds and
-    close it. A file of a ``.anton`` is not judged by its bits
-    (`_a_private_anton_file`): the start made that folder private before the
-    check, so no other account reaches the file by its name. A link there to
-    a file elsewhere is judged by that file's bits. Neither is a file on a
-    filesystem whose bits say nothing (`write_bits_count_in`), which is used
-    as it is, with a warning. That test runs in the folder that holds the
-    file the open reached, past a link, so the user's link from
-    ``~/.cowork`` to a file on WSL's ``/mnt/c`` is used, and one from a
-    ``.anton`` to a file others can write elsewhere is left out. The name
-    is resolved again after the read, so the test counts only on the
-    device of the file read (``st.st_dev``): another account that can
-    write ``~/.cowork`` could otherwise put a link there to a file on a
-    filesystem that keeps no modes once the read is done, and the bytes it
-    wrote into the user's file would load.
+    close it. A file of a ``.anton`` that the open reached at its own name
+    is not judged by its bits (`_a_private_anton_file`); a file a link
+    there leads to is. Nor is a file on a filesystem whose bits say nothing
+    (``bits_count``), which is used as it is, with a warning: the test runs
+    in the folder that holds the file the open reached, so the user's link
+    from ``~/.cowork`` to a file on WSL's ``/mnt/c`` is used, and one from a
+    ``.anton`` to a file others can write elsewhere is left out.
     """
-    if sys.platform == "win32" or _a_private_anton_file(env_file):
+    if sys.platform == "win32" or _a_private_anton_file(env_file=env_file, read=read):
         return
-    if exposure(st, compare_owner=False) is Exposure.NONE:
+    if exposure(read.st, compare_owner=False) is Exposure.NONE:
         return
-    if not write_bits_count_in(Path(os.path.realpath(env_file)).parent, device=st.st_dev):
+    if not bits_count():
         return
-    raise _OthersCanWrite(env_file, seen=_file_identity(st))
+    raise _OthersCanWrite(env_file, seen=_file_identity(read.st))
 
 
-def _a_private_anton_file(env_file: Path) -> bool:
-    """Whether ``env_file`` is a file of the ``.anton`` that holds it, which the start made private before the check.
+def _a_private_anton_file(*, env_file: Path, read: ReadFile) -> bool:
+    """Whether ``read``, what the check's open reached at ``env_file``, is a file of the ``.anton`` that holds that name, which the start made private before the check.
 
-    It is when its name is no link, or a link to a file in that same
-    ``.anton``. A link of the user's there to a file elsewhere, such as
-    ``~/.anton/.env -> /shared/anton.env``, reaches a file another account
-    may be able to write in place, so `_refuse_env_others_can_write` judges
-    that file's bits, in the folder that holds it.
+    It is when the open reached the file at the name itself, with no link
+    (`anton.utils.private_dir.ReadFile.through_link`), and the file has
+    that one name. A link there, wherever it leads, such as
+    ``~/.anton/.env -> /shared/anton.env``, reaches a file through folders
+    another account may be able to change, and a file with a second name
+    may be written through that name, so `_refuse_env_others_can_write`
+    judges either by its bits. Both facts come from the open, never from
+    the name asked again after the read.
     """
-    if not is_anton_dir(env_file.parent):
-        return False
-    if not os.path.islink(env_file):
-        return True
-    return Path(os.path.realpath(env_file)).is_relative_to(os.path.realpath(env_file.parent))
+    return is_anton_dir(env_file.parent) and not read.through_link and read.st.st_nlink == 1
 
 
 def _still_the_file_read(*, path: Path, seen: tuple[int, ...] | None) -> bool:

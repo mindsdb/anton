@@ -62,6 +62,10 @@ _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _O_BINARY = getattr(os, "O_BINARY", 0)
 _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+# Opens a folder for looking names up in it, with no read access to it:
+# Linux's O_PATH, macOS's O_SEARCH. A folder the user can search but not
+# list, such as one at 0711, still opens.
+_O_SEARCH_FOLDER = getattr(os, "O_PATH", 0) or getattr(os, "O_SEARCH", 0) or os.O_RDONLY
 
 PRIVATE_DIR_MODE = 0o700
 PRIVATE_FILE_MODE = 0o600
@@ -822,10 +826,11 @@ def _keeps_no_owner_in(*, dir_fd: int) -> bool:
         return False
 
 
-def write_bits_count_in(folder: Path, *, device: int | None = None) -> bool:
-    """Whether a file's group and other write bits in ``folder`` say which accounts can write it, on macOS and Linux.
+def write_bits_count_at(*, dir_fd: int, folder: Path, device: int | None = None) -> bool:
+    """Whether a file's group and other write bits in the folder open at ``dir_fd`` say which accounts can write it, on macOS and Linux.
 
-    The test is a file this process makes in the folder and gives mode 0600
+    ``folder`` names that folder in the warning. The test is a file this
+    process makes in the folder and gives mode 0600
     (`_set_owner_only_mode`). They don't count on a filesystem that keeps
     no modes, such as exFAT, an SMB share or WSL's ``/mnt/c``, where every
     file reads 0777 whoever can write it: the file then reads another mode,
@@ -840,14 +845,11 @@ def write_bits_count_in(folder: Path, *, device: int | None = None) -> bool:
     accounts can write still leaves it out.
 
     With ``device``, the device of a file already read, they also count
-    when the folder, as opened, is on another device: the test then says
-    nothing about that file's filesystem, as when another account put a
-    link at the file's name after the read.
+    when the folder is on another device, as for a file mounted at its
+    name: the test then says nothing about that file's filesystem.
+    `OwnEntryCheck.read_file` runs it in the folder that holds the file its
+    open reached, never in one a name leads to after the read.
     """
-    try:
-        dir_fd = os.open(folder, os.O_RDONLY | _O_DIRECTORY | _O_CLOEXEC)
-    except OSError:
-        return True
     try:
         folder_device = os.fstat(dir_fd).st_dev
         if device is not None and folder_device != device:
@@ -865,12 +867,10 @@ def write_bits_count_in(folder: Path, *, device: int | None = None) -> bool:
             os.unlink(name, dir_fd=dir_fd)
     except OSError:
         return True
-    finally:
-        os.close(dir_fd)
 
 
 def _no_mount_can_write(device: int) -> bool:
-    """Whether no mount can write the filesystem on ``device``, whose probe file a mount refused with EROFS (`write_bits_count_in`).
+    """Whether no mount can write the filesystem on ``device``, whose probe file a mount refused with EROFS (`write_bits_count_at`).
 
     On Linux a read-only mount can show a filesystem another mount writes,
     as a read-only bind mount of a shared folder does, with the same device.
@@ -1788,6 +1788,55 @@ class ReadFile(NamedTuple):
     data: bytes
     #: The fstat of the open that read it.
     st: os.stat_result
+    #: Whether the open reached it through a link at the name, as
+    #: `OwnEntryCheck.require` judged the name, rather than at the name itself.
+    through_link: bool = False
+
+
+#: A judgment `OwnEntryCheck.read_file` runs on what it read before it
+#: closes the folder that holds the file: it gets the `ReadFile` and a call
+#: that says whether the file's group and other write bits count in that
+#: folder (`write_bits_count_at`), and raises OSError to refuse the file.
+ReadJudge = Callable[[ReadFile, Callable[[], bool]], None]
+
+
+class _HoldingFolder(NamedTuple):
+    """The folder that holds the file `OwnEntryCheck.read_file` opened, as its open reached it (`_open_through_its_folder`)."""
+
+    #: A descriptor open on it for looking names up; None on Windows, where
+    #: the file is opened by its path.
+    fd: int | None
+    #: The path it was opened by, which a warning names.
+    path: Path
+
+    def write_bits_count(self, *, device: int) -> bool:
+        """`write_bits_count_at` in this folder, for a file on ``device``; True on Windows, which judges no mode bits."""
+        return True if self.fd is None else write_bits_count_at(dir_fd=self.fd, folder=self.path, device=device)
+
+
+def _open_through_its_folder(*, path: Path, link: bool, held: ExitStack) -> tuple[_HoldingFolder, int]:
+    """Open the file at ``path`` to read it through the folder that holds it, for `OwnEntryCheck.read_file`; both descriptors close with ``held``.
+
+    For a name that is no link, that folder is the name's own. For a link
+    (``link``), it is the folder of the link's real path, which
+    `os.path.realpath` resolves before the open, and the file is that
+    path's last name. The file is opened there without following a link,
+    so the folder returned holds the file the open reached, whatever a name
+    on the way leads to once the open is done. A folder the user can search
+    but not list opens too (`_O_SEARCH_FOLDER`). On Windows the file is
+    opened by its path, following a link, and no folder is held.
+    """
+    flags = os.O_RDONLY | _O_NONBLOCK | _O_CLOEXEC | _O_BINARY
+    if _IS_WINDOWS:
+        fd = os.open(path, flags)
+        held.callback(os.close, fd)
+        return _HoldingFolder(fd=None, path=path.parent), fd
+    target = Path(os.path.realpath(path)) if link else path
+    folder_fd = os.open(target.parent, _O_SEARCH_FOLDER | _O_DIRECTORY | _O_CLOEXEC)
+    held.callback(os.close, folder_fd)
+    fd = os.open(target.name, flags | _O_NOFOLLOW, dir_fd=folder_fd)
+    held.callback(os.close, fd)
+    return _HoldingFolder(fd=folder_fd, path=target.parent), fd
 
 
 def _same_entry_and_owner(found: os.stat_result, judged: os.stat_result) -> bool:
@@ -2002,29 +2051,41 @@ class OwnEntryCheck:
                 _give_single_name(path=path, st=st, shown=shown)
         return True
 
-    def read_file(self, path: Path) -> ReadFile | None:
+    def read_file(self, path: Path, *, judge: ReadJudge | None = None) -> ReadFile | None:
         """`require` for ``path``, then the file's bytes, read through one open that reaches the file `require` judged.
 
         None when nothing is at the name, which `require` passes, when the
         file is gone by the time it is opened, and when `require` passes the
         entry over (`_RootEntry.PASSED_OVER`): nothing may read it.
 
-        A name that was no link is opened without following one, and the
-        open must reach the file `require`'s lstat described, by device and
-        inode and with the same owner's uid (`_same_entry_and_owner`), so
-        the owner rule `require` applied to that lstat holds for the bytes
-        read: another account's file made at an inode the user's file freed,
-        as ext4 allows at once, has another owner. On Windows the open's own
-        owner is read too (`_Owners.is_users`). A link `require` took is
-        followed, it must still be that link, by device, inode and owner,
-        once the open returns, and the file it reached
-        must be the user's own, or, for a link of root's or an
-        administrator's, a file `_link_end_taken` keeps. Anything else, such
-        as a file another account renamed over the name since `require`
-        looked, and a name that is no regular file once opened, such as a
-        named pipe, whose open doesn't wait for a writer, refuses with a
-        message that says to try again (`_owner_check_unfinished`), as does
-        any other error opening or reading it.
+        The file is opened through the folder that holds it, without
+        following a link (`_open_through_its_folder`). For a name that was no
+        link, that is the name's own folder, and the open must reach the
+        file `require`'s lstat described, by device and inode and with the
+        same owner's uid (`_same_entry_and_owner`), so the owner rule
+        `require` applied to that lstat holds for the bytes read: another
+        account's file made at an inode the user's file freed, as ext4
+        allows at once, has another owner. On Windows the open's own owner
+        is read too (`_Owners.is_users`). For a link `require` took, it is
+        the folder of the link's real path. The link must still be that
+        link, by device, inode and owner, once the open returns, and the
+        file opened must be the user's own, or, for a link of root's or an
+        administrator's, a file `_link_end_taken` keeps, judged by the
+        open's fstat. Anything else, such as a file another account renamed
+        over the name since `require` looked, and a name that is no regular
+        file once opened, such as a named pipe, whose open doesn't wait for
+        a writer, refuses with a message that says to try again
+        (`_owner_check_unfinished`), as does any other error opening or
+        reading it.
+
+        ``judge``, when given, runs on what was read before the folder that
+        holds the file is closed (`ReadJudge`), so every judgment it makes
+        is of the file the open reached and the folder that holds it: the
+        fstat, whether a link led there (`ReadFile.through_link`), and the
+        write-bit test, which runs in that folder. None of them asks a name
+        again after the read, so a folder another account swaps in on a
+        link's way once the open is done changes nothing. What it raises is
+        raised as it is when it is a PrivateFolderRefused.
 
         `anton.config.settings` reads each ``.env`` of its chain this way and
         hands the settings what it read, so a file renamed over the name
@@ -2037,36 +2098,39 @@ class OwnEntryCheck:
             return None
         shown = os.path.relpath(path, self._shown_from)
         link = stat.S_ISLNK(named.st_mode) or _is_name_surrogate(named)
-        flags = os.O_RDONLY | _O_NONBLOCK | _O_CLOEXEC | _O_BINARY | (0 if link else _O_NOFOLLOW)
-        try:
-            fd = os.open(path, flags)
-        except (FileNotFoundError, NotADirectoryError):
-            return None
-        except OSError as exc:
-            if exc.errno == errno.ELOOP:
-                # A link at a name that was none when `require` looked.
-                raise _changed_while_read(path=path, shown=shown) from exc
-            raise _owner_check_unfinished(path=path, what=shown, cause=exc) from exc
-        try:
-            opened = os.fstat(fd)
-            if not (
-                stat.S_ISREG(opened.st_mode)
-                and self._opened_the_judged_file(path=path, named=named, opened=opened, fd=fd, shown=shown)
-            ):
-                raise _changed_while_read(path=path, shown=shown)
-            if opened.st_dev in self._owners.others_fuse():
-                # A link `require` took that leads onto such a mount.
-                raise _others_fuse_refused(path=path, shown=shown)
-            chunks: list[bytes] = []
-            while chunk := os.read(fd, 1 << 16):
-                chunks.append(chunk)
-            return ReadFile(data=b"".join(chunks), st=opened)
-        except PrivateFolderRefused:
-            raise
-        except OSError as exc:
-            raise _owner_check_unfinished(path=path, what=shown, cause=exc) from exc
-        finally:
-            os.close(fd)
+        with ExitStack() as held:
+            try:
+                folder, fd = _open_through_its_folder(path=path, link=link, held=held)
+            except (FileNotFoundError, NotADirectoryError):
+                return None
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    # A link where the open follows none: at a name that was
+                    # none when `require` looked, or at a link's real path,
+                    # which changed since it was resolved.
+                    raise _changed_while_read(path=path, shown=shown) from exc
+                raise _owner_check_unfinished(path=path, what=shown, cause=exc) from exc
+            try:
+                opened = os.fstat(fd)
+                if not (
+                    stat.S_ISREG(opened.st_mode)
+                    and self._opened_the_judged_file(path=path, named=named, opened=opened, fd=fd, shown=shown)
+                ):
+                    raise _changed_while_read(path=path, shown=shown)
+                if opened.st_dev in self._owners.others_fuse():
+                    # A link `require` took that leads onto such a mount.
+                    raise _others_fuse_refused(path=path, shown=shown)
+                chunks: list[bytes] = []
+                while chunk := os.read(fd, 1 << 16):
+                    chunks.append(chunk)
+                read = ReadFile(data=b"".join(chunks), st=opened, through_link=link)
+                if judge is not None:
+                    judge(read, functools.partial(folder.write_bits_count, device=opened.st_dev))
+                return read
+            except PrivateFolderRefused:
+                raise
+            except OSError as exc:
+                raise _owner_check_unfinished(path=path, what=shown, cause=exc) from exc
 
     def _opened_the_judged_file(
         self, *, path: Path, named: os.stat_result, opened: os.stat_result, fd: int, shown: str
@@ -2087,7 +2151,8 @@ class OwnEntryCheck:
         if self._owners.is_users(path=path, st=opened, shown=shown, follow=True, fd=fd):
             return True
         return path in self._roots_links and (
-            _link_end_taken(_LinkEnd(path=str(path), st=opened), groups=_user_groups()) is _RootLink.KEPT
+            _link_end_taken(_LinkEnd(path=str(path), st=opened), groups=_user_groups(), opened=True)
+            is _RootLink.KEPT
         )
 
     def _inside_folder(self, path: Path) -> bool:
@@ -3077,7 +3142,7 @@ def _outside(path: str, *, inside: str) -> bool:
     return path != inside and not path.startswith(inside.rstrip(os.sep) + os.sep)
 
 
-def _link_end_taken(end: _LinkEnd, *, groups: frozenset[int]) -> _RootLink:
+def _link_end_taken(end: _LinkEnd, *, groups: frozenset[int], opened: bool = False) -> _RootLink:
     """How a link of root's or an administrator's is taken by the entry its resolution ends on (`_follow_link`).
 
     `_RootLink.KEPT` for the user's own entry, and for root's or an
@@ -3091,6 +3156,10 @@ def _link_end_taken(end: _LinkEnd, *, groups: frozenset[int]) -> _RootLink:
     read, and anything but a regular file or folder. cowork's
     ``finalOfLink`` and cowork-server's ``_judge_link_end`` take it the same
     way.
+
+    With ``opened``, ``end.st`` is the fstat of an open that read the file
+    (`OwnEntryCheck.read_file`): the kernel let the user read it then, so
+    no name is asked again.
     """
     st = end.st
     if st.st_uid == os.getuid():
@@ -3105,7 +3174,7 @@ def _link_end_taken(end: _LinkEnd, *, groups: frozenset[int]) -> _RootLink:
         return _RootLink.PASSED_OVER
     if st.st_mode & _SHARED_WRITE_BITS or _users_access(st, groups=groups) & need != need:
         return _RootLink.PASSED_OVER
-    return _RootLink.KEPT if os.access(end.path, ask) else _RootLink.PASSED_OVER
+    return _RootLink.KEPT if opened or os.access(end.path, ask) else _RootLink.PASSED_OVER
 
 
 def _judge_folder_outside(top: _LinkEnd, *, groups: frozenset[int], inside: str, fuse: frozenset[int]) -> _Resolution:

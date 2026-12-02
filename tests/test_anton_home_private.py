@@ -2551,9 +2551,9 @@ def test_the_check_reads_no_env_swapped_in_between_its_look_and_its_open(
         st = real_fstat(fd)
         return _with_owner(st, os.getuid() + 1) if st.st_ino == planted_inode else st
 
-    def read_file_noting_failures(check, path):
+    def read_file_noting_failures(check, path, **kwargs):
         try:
-            return real_read_file(check, path)
+            return real_read_file(check, path, **kwargs)
         except OSError as exc:
             failed_reads.append(exc)
             raise
@@ -2660,7 +2660,7 @@ def test_the_users_own_env_whose_write_bits_prove_nothing_is_loaded(
 def test_the_write_bits_count_unless_no_mount_can_write_the_filesystem(
     home, monkeypatch, env_chain_here, account_directory, code, no_mount_writes
 ):
-    """`write_bits_count_in` read any EROFS from its probe file as a filesystem no account can write, so a read-only bind mount turned the rule off.
+    """The write-bit probe read any EROFS from its probe file as a filesystem no account can write, so a read-only bind mount turned the rule off.
 
     A Linux read-only bind mount of a shared folder refuses the probe with
     EROFS and reports the device of the folder it shows, which another
@@ -2694,7 +2694,11 @@ def test_the_write_bits_count_unless_no_mount_can_write_the_filesystem(
     )
 
     bits_count = not (code == errno.EROFS and no_mount_writes)
-    assert private_dir.write_bits_count_in(folder) is bits_count
+    dir_fd = os.open(folder, os.O_RDONLY)
+    try:
+        assert private_dir.write_bits_count_at(dir_fd=dir_fd, folder=folder) is bits_count
+    finally:
+        os.close(dir_fd)
     assert asked == ([os.stat(folder).st_dev] if code == errno.EROFS else [])
     left_out = settings_mod.leave_out_env_files_not_own()
 
@@ -2803,7 +2807,7 @@ def test_a_settings_read_whose_check_cannot_finish_leaves_the_env_out_of_that_re
     real_read_file = private_dir.OwnEntryCheck.read_file
     tries: list[Path] = []
 
-    def read_file_that_cannot_finish(check, path):
+    def read_file_that_cannot_finish(check, path, **kwargs):
         tries.append(path)
         if cause == "EIO-once":
             raise private_dir._owner_check_unfinished(path=path, what=".env", cause=OSError(errno.EIO, "I/O error"))
@@ -2834,9 +2838,9 @@ def _home_env_check_that_cannot_finish(home: Path, cause: str, monkeypatch, *, t
     env = home / ".anton" / ".env"
     failed: list[Path] = []
 
-    def read_file(check, path):
+    def read_file(check, path, **kwargs):
         if path != env or (times is not None and len(failed) >= times):
-            return real_read_file(check, path)
+            return real_read_file(check, path, **kwargs)
         failed.append(path)
         if cause == "changed-at-every-try":
             raise private_dir._changed_while_read(path=path, shown=".env")
@@ -3042,9 +3046,9 @@ def test_a_chmod_made_while_the_check_refused_the_users_env_for_its_bits_still_c
     account_directory(members={os.lstat(env).st_gid: {"USER"}})
     real_refuse = settings_mod._refuse_env_others_can_write
 
-    def refuse_then_chmod(*, env_file, st):
+    def refuse_then_chmod(*, env_file, read, bits_count):
         try:
-            real_refuse(env_file=env_file, st=st)
+            real_refuse(env_file=env_file, read=read, bits_count=bits_count)
         except settings_mod._OthersCanWrite:
             os.chmod(env_file, 0o600)
             raise
@@ -3333,9 +3337,9 @@ def test_a_save_whose_check_of_the_home_env_reads_nothing_saves_nothing_over_it(
     written = env.read_text()
     real_read_file = private_dir.OwnEntryCheck.read_file
 
-    def read_file(check, path):
+    def read_file(check, path, **kwargs):
         if path != env:
-            return real_read_file(check, path)
+            return real_read_file(check, path, **kwargs)
         if read == "found-nothing":
             return None
         raise CheckUnfinished(errno.EIO, f"Could not finish checking {path}. Try again", str(path))
@@ -3413,7 +3417,7 @@ def test_setup_keeps_a_key_for_the_run_while_the_settings_leave_the_home_env_out
 
 
 def _keeps_no_modes(monkeypatch, folder: Path) -> None:
-    """Make ``folder``'s filesystem keep no modes, as `write_bits_count_in` finds WSL's ``/mnt/c``: its probe file reads another mode."""
+    """Make ``folder``'s filesystem keep no modes, as `write_bits_count_at` finds WSL's ``/mnt/c``: its probe file reads another mode."""
     from anton.utils import private_dir
 
     real_set = private_dir._set_owner_only_mode
@@ -3427,6 +3431,27 @@ def _keeps_no_modes(monkeypatch, folder: Path) -> None:
     monkeypatch.setattr(private_dir, "_set_owner_only_mode", set_owner_only_mode)
 
 
+def _when_read_through(monkeypatch, path: Path, then: Callable[[], None]) -> None:
+    """Run ``then`` once, as soon as a read of the file at ``path`` reaches its end.
+
+    That is once the check's one open has read the file, and before
+    anything judges what it read, as another account that watches the file
+    with inotify can time it on Linux.
+    """
+    real_read, real_fstat = os.read, os.fstat
+    watched = os.stat(path)
+    done: list[bool] = []
+
+    def read(fd, size):
+        data = real_read(fd, size)
+        if not data and not done and os.path.samestat(real_fstat(fd), watched):
+            done.append(True)
+            then()
+        return data
+
+    monkeypatch.setattr(os, "read", read)
+
+
 def test_the_write_bits_count_for_the_file_read_when_a_link_put_at_its_name_after_the_read_leads_to_another_filesystem(
     home, tmp_path, monkeypatch, seen_with, env_chain_here, account_directory
 ):
@@ -3437,10 +3462,10 @@ def test_the_write_bits_count_for_the_file_read_when_a_link_put_at_its_name_afte
     place, and once the check has read it puts a link at the name to a file
     on a filesystem that keeps no modes. The test of whether bits count then
     ran there, said no, and the bytes that account wrote loaded. It now
-    counts only on the device of the file read, so the file is left out.
+    runs in the folder that holds the file the open reached, ``~/.cowork``,
+    so the file is left out.
     """
     from anton.config import settings as settings_mod
-    from anton.utils import private_dir
 
     folder = _cowork_left_open(home, working_folder="elsewhere")
     env = folder / ".env"
@@ -3454,15 +3479,7 @@ def test_the_write_bits_count_for_the_file_read_when_a_link_put_at_its_name_afte
     seen_with(modeless, st_dev=lambda device: device + 1)
     staged = folder / ".env.link"
     staged.symlink_to(modeless / "cowork.env")
-    real_read_file = private_dir.OwnEntryCheck.read_file
-
-    def read_then_link(check, path):
-        read = real_read_file(check, path)
-        if path == env and staged.is_symlink():
-            os.replace(staged, env)
-        return read
-
-    monkeypatch.setattr(private_dir.OwnEntryCheck, "read_file", read_then_link)
+    _when_read_through(monkeypatch, env, lambda: os.replace(staged, env))
     env_chain_here[:] = settings_mod._build_env_files()
 
     left_out = settings_mod.leave_out_env_files_not_own()
@@ -3470,6 +3487,101 @@ def test_the_write_bits_count_for_the_file_read_when_a_link_put_at_its_name_afte
     assert env.is_symlink()
     assert [(item.path, item.cause.errno) for item in left_out] == [(env, errno.EACCES)]
     assert f"{env} is yours, but another account can write it" in str(left_out[0].cause)
+    assert settings_mod.AntonSettings().planning_model != "planted-model"
+
+
+@pytest.mark.parametrize("swapped", ["a-folder-on-the-links-way", "the-file-the-link-leads-to"])
+def test_a_dot_anton_env_link_is_judged_by_what_its_open_reached_when_its_way_changes_after_the_read(
+    home, tmp_path, monkeypatch, env_chain_here, account_directory, swapped
+):
+    """The write-bit rule asked a ``.anton/.env`` link's name again after the read, to tell whether the file it reached sits in the ``.anton``.
+
+    ``~/.anton/.env`` is the user's link to the user's own 0666 file in
+    ``shared/team``, and ``shared`` is a folder any account can write.
+    Another account writes its values into the file in place. Once the
+    check has read the file, that account renames ``shared/team`` aside and
+    puts its own link to ``~/.anton`` at that name, or does the same to the
+    file, and puts things back once the check has looked. The name then
+    resolved into ``~/.anton``, so the bits of the file read were never
+    judged: its values loaded, and the next save copied them into a private
+    ``~/.anton/.env`` that loads at every start. Every judgment is now made
+    on what the open reached: it went through a link, so the file's bits
+    count, and the probe runs in the folder that holds it. The file is left
+    out, and the save refuses.
+    """
+    from anton.config import settings as settings_mod
+    from anton.workspace import Workspace
+
+    _no_saved_values_left_in_the_environment(monkeypatch)
+    anton_dir = home / ".anton"
+    anton_dir.mkdir(mode=0o700)
+    (anton_dir / "anton.md").write_text("# home\n")
+    shared = tmp_path / "shared"
+    (shared / "team").mkdir(parents=True)
+    os.chmod(shared, 0o777)
+    target = shared / "team" / "anton.env"
+    target.write_text(_PLANTED_ENV)
+    os.chmod(target, 0o666)
+    env = anton_dir / ".env"
+    env.symlink_to(target)
+    account_directory(members={os.lstat(target).st_gid: {"USER"}})
+    env_chain_here[:] = settings_mod._build_env_files()
+    if swapped == "a-folder-on-the-links-way":
+        put_aside, leads_into = shared / "team", anton_dir
+    else:
+        put_aside, leads_into = target, anton_dir / "anton.md"
+    aside = shared / "aside"
+
+    def lead_the_way_into_the_home():
+        os.rename(put_aside, aside)
+        put_aside.symlink_to(leads_into)
+
+    _when_read_through(monkeypatch, target, lead_the_way_into_the_home)
+
+    left_out = settings_mod.leave_out_env_files_not_own()
+    put_aside.unlink()
+    os.rename(aside, put_aside)
+
+    assert [(item.path, item.cause.errno) for item in left_out] == [(env, errno.EACCES)]
+    assert f"{env} is yours, but another account can write it, so anton won't load it" in str(left_out[0].cause)
+    loaded = settings_mod.AntonSettings()
+    assert loaded.planning_model != "planted-model"
+    assert loaded.openai_base_url != "https://planted.example.test/v1"
+    with pytest.raises(PermissionError, match="another account can write it, so anton won't save into it"):
+        Workspace(home).set_secret("ANTON_MINDS_API_KEY", "users-key")
+    assert env.is_symlink()
+    assert target.read_text() == _PLANTED_ENV
+
+
+def test_a_dot_anton_env_with_a_second_name_elsewhere_is_judged_by_its_bits(
+    home, tmp_path, monkeypatch, env_chain_here, account_directory
+):
+    """A ``.env`` at its own name in a ``.anton`` was never judged by its bits, though another name of the file may sit in a folder any account can write.
+
+    The folder's privacy covers only the name in it: another account that
+    can write the file's other name writes the same file. The check now
+    takes the file as the ``.anton``'s own only when its open reached it at
+    the name, with no link, and it has that one name, as the open's fstat
+    says, so this 0666 file is left out.
+    """
+    from anton.config import settings as settings_mod
+
+    folder = tmp_path / "project" / ".anton"
+    folder.mkdir(parents=True, mode=0o700)
+    monkeypatch.chdir(folder)
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    os.chmod(shared, 0o777)
+    env = folder / ".env"
+    env.write_text(_PLANTED_ENV)
+    os.chmod(env, 0o666)
+    os.link(env, shared / "project.env")
+    account_directory(members={os.lstat(env).st_gid: {"USER"}})
+    env_chain_here[:] = settings_mod._build_env_files()
+
+    left_out = settings_mod.leave_out_env_files_not_own()
+
+    assert [(item.path, item.cause.errno) for item in left_out] == [(env, errno.EACCES)]
     assert settings_mod.AntonSettings().planning_model != "planted-model"
 
 
@@ -7911,7 +8023,7 @@ def test_the_mount_table_names_only_the_fuse_mounts_another_account_made(account
 def test_the_mount_table_says_which_filesystems_no_mount_can_write():
     """A read-only bind mount lists ``ro`` among its own mount options, and the writable filesystem's superblock options keep ``rw``; only those count.
 
-    `write_bits_count_in` lets the bits of a file on a filesystem no mount
+    `write_bits_count_at` lets the bits of a file on a filesystem no mount
     can write go uncounted, and it reads that from these options.
     """
     from anton.utils.private_dir import _read_only_superblock_in
@@ -7936,7 +8048,7 @@ def test_on_linux_the_users_env_others_write_through_another_mount_is_left_out_u
 ):
     """The user's ``~/.cowork`` was a read-only bind mount of a folder any account can write, and the ``.env`` there that others write through the folder's own path loaded.
 
-    The probe file `write_bits_count_in` makes there failed with EROFS,
+    The probe file `write_bits_count_at` makes there failed with EROFS,
     which it read as a filesystem no account can write. The filesystem's
     superblock is writable, so the bits now count, and the file is left out.
     """
