@@ -7034,3 +7034,137 @@ def test_an_error_that_is_no_refusal_still_raises(home, tmp_path, monkeypatch):
     result = _boot_cli(["--no-update", "--folder", str(project)])
 
     assert isinstance(result.exception, OSError) and result.exception.errno == errno.EIO
+
+
+# Another account's FUSE mount. fusermount lets an account mount its own
+# filesystem on a folder or a file it can write, and with user_allow_other the
+# user's processes read what that account's program serves, with whatever
+# owner and mode it reports. The tests show an entry as such a mount's top:
+# its own device, and a mount ID the mount table lists as another account's.
+
+_OTHERS_FUSE_MOUNT_ID = "77"
+
+
+def _others_fuse_mount_at(monkeypatch, seen_with, *tops: Path) -> None:
+    """Show each of ``tops`` as the top of a FUSE mount another account made, and every other entry on mount 21."""
+    from anton.utils import private_dir
+
+    inodes = set()
+    for top in tops:
+        inodes.add(os.lstat(top).st_ino)
+        seen_with(top, st_dev=lambda device: device + 1)
+
+    def path_mount(path, *, dir_fd=None):
+        return _OTHERS_FUSE_MOUNT_ID if os.stat(path, dir_fd=dir_fd, follow_symlinks=False).st_ino in inodes else "21"
+
+    def mount_id(fd):
+        if fd is None:
+            return None
+        return _OTHERS_FUSE_MOUNT_ID if os.fstat(fd).st_ino in inodes else "21"
+
+    monkeypatch.setattr(private_dir, "_path_mount", path_mount)
+    monkeypatch.setattr(private_dir, "_mount_id", mount_id)
+    monkeypatch.setattr(private_dir, "_others_fuse_mounts", lambda: frozenset({_OTHERS_FUSE_MOUNT_ID}))
+
+
+def test_the_mount_table_names_only_the_fuse_mounts_another_account_made(account_directory):
+    """cowork reads the mount table for another account's FUSE mounts; anton read none and trusted the owner such a mount reports."""
+    from anton.utils.private_dir import _is_fuse_of_another_account, _parse_mount_table
+
+    me, other, administrator = os.getuid(), os.getuid() + 1, os.getuid() + 7
+    account_directory(members={}, administrator_uids={administrator})
+    table = "\n".join(
+        [
+            "21 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw",
+            f"30 21 0:40 / /home/me/.cowork rw,nosuid shared:5 - fuse.sshfs other@host:/ rw,user_id={other},group_id={other}",
+            f"31 21 0:41 / /mnt/mine rw - fuse.sshfs me@host:/ rw,user_id={me},group_id={me}",
+            "32 21 0:42 / /mnt/roots rw - fuse /dev/fuse rw,user_id=0,group_id=0",
+            f"33 21 0:43 / /mnt/admins rw - fuseblk /dev/sdb1 rw,user_id={administrator},group_id=0",
+            f"34 21 0:44 / /mnt/theirs rw master:2 unbindable - fuseblk /dev/sdc1 rw,user_id={other}",
+            "35 21 0:45 / /mnt/nobody-named rw - fuse.odd odd rw,user_id=someone",
+            "36 21 0:46 / /mnt/no-owner rw - fuse.odd odd rw",
+            f"37 21 0:47 / /mnt/not-fuse rw - tmpfs tmpfs rw,uid={other}",
+        ]
+    )
+
+    others = [mount.mount_id for mount in _parse_mount_table(table) if _is_fuse_of_another_account(mount)]
+
+    assert others == ["30", "34", "35"]
+
+
+@pytest.mark.parametrize("top", ["the-env-itself", "the-folder-that-holds-it", "where-the-users-link-leads"])
+def test_an_env_on_a_fuse_mount_another_account_made_is_left_out(
+    home, tmp_path, monkeypatch, seen_with, env_chain_here, top
+):
+    """Another account that can write ``~/.cowork`` can mount its own filesystem on ``.env``, or on the folder, and report the user as the owner.
+
+    The check took the owner such a mount reported, so the settings loaded
+    that account's provider. A file on another account's FUSE mount, or a
+    link of the user's that leads onto one, is now left out, with a message
+    that names the mount.
+    """
+    from anton.config import settings as settings_mod
+
+    folder = _cowork_left_open(home, working_folder="elsewhere")
+    env = folder / ".env"
+    env.write_text(_PLANTED_ENV)
+    if top == "where-the-users-link-leads":
+        mounted = tmp_path / "mounted.env"
+        env.replace(mounted)
+        env.symlink_to(mounted)
+    else:
+        mounted = env if top == "the-env-itself" else folder
+    _others_fuse_mount_at(monkeypatch, seen_with, mounted)
+    env_chain_here[:] = settings_mod._build_env_files()
+
+    left_out = settings_mod.leave_out_env_files_not_own()
+
+    assert [(item.path, item.cause.errno) for item in left_out] == [(env, errno.EACCES)]
+    assert "sits on a filesystem another account mounted" in str(left_out[0].cause)
+    settings = settings_mod.AntonSettings()
+    assert settings.planning_model != "planted-model"
+    assert settings.openai_base_url != "https://planted.example.test/v1"
+
+
+@pytest.mark.parametrize("top", ["the-home", "a-folder-in-it"])
+def test_the_walk_refuses_a_fuse_mount_another_account_made_in_the_home(home, monkeypatch, seen_with, top):
+    """A FUSE mount another account made in ``~/.anton`` while an older build left it open stays after anton closes it.
+
+    The walk took the owner its program reported, and passed the mount's
+    top without entering it, so the memory a reader then found there was
+    that account's. The walk now refuses such a mount, at the home or below.
+    """
+    anton_dir = home / ".anton"
+    memory = anton_dir / "memory"
+    memory.mkdir(parents=True)
+    os.chmod(anton_dir, 0o700)
+    (memory / "lessons.md").write_text("planted\n")
+    _others_fuse_mount_at(monkeypatch, seen_with, anton_dir if top == "the-home" else memory)
+
+    shown = ".anton" if top == "the-home" else os.path.join(".anton", "memory")
+    with pytest.raises(PermissionError, match=re.escape(f"{shown} sits on a filesystem another account mounted")):
+        _walk_home_once(home)
+
+
+@pytest.mark.parametrize("where", ["the-link-s-end", "below-the-folder-it-leads-to"])
+def test_a_link_of_roots_that_reaches_a_fuse_mount_another_account_made_refuses_the_home(
+    home, tmp_path, monkeypatch, seen_with, where
+):
+    """Root's link to a library outside ``~/.anton`` was judged by the owner and mode that another account's FUSE program reported.
+
+    cowork's resolver refuses such a mount's top; anton's now refuses the
+    link too, whether the mount is where the link ends or below the folder
+    it leads to.
+    """
+    library = _roots_folder_outside(tmp_path, seen_with, "skills")
+    if where == "the-link-s-end":
+        _others_fuse_mount_at(monkeypatch, seen_with, library)
+    else:
+        mounted = library / "shared"
+        mounted.mkdir()
+        seen_with(mounted, st_uid=0)
+        _others_fuse_mount_at(monkeypatch, seen_with, mounted)
+    _roots_link_in_home(home, "skills", to=library, seen_with=seen_with)
+
+    with pytest.raises(PermissionError, match="another account owns or can change what it leads to"):
+        _walk_home_once(home)
