@@ -201,8 +201,8 @@ def _left_out_until_changed(exc: OSError, *, env_file: Path) -> bool:
     mount at a ``.anton``'s ``.env`` refuses its folder: anton saves keys
     there (`anton.workspace.Workspace.set_secret`), and a refused
     ``~/.anton`` keeps what setup saves for the run alone
-    (`anton.chat._global_vault`). Every other refusal names who owns the
-    file, and refuses its folder.
+    (`anton.chat._global_vault`). Every other refusal, such as of another
+    account's file, refuses its folder.
     """
     if isinstance(exc, _OthersCanWrite):
         return True
