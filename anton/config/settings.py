@@ -424,7 +424,8 @@ def _refuse_env_others_can_write(*, env_file: Path, read: ReadFile, bits_count: 
     is of the file read and the way its open took, and none asks the name
     again: another account that swaps a folder on a link's way once the
     open is done, so that the name then leads into a ``.anton`` or onto a
-    filesystem that keeps no modes, changes nothing.
+    filesystem that keeps no modes, or that makes the folder holding the
+    file one entry with a ``.anton`` beside it, changes nothing.
 
     The file's other-write bit, or its group-write bit when its group has a
     member other than the user and the administrators, or members that
