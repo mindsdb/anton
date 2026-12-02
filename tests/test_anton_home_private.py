@@ -2652,14 +2652,24 @@ def test_the_users_own_env_whose_write_bits_prove_nothing_is_loaded(
     assert not list(folder.glob(".anton-mode-probe-*"))
 
 
-@pytest.mark.parametrize("code", [errno.EROFS, errno.EACCES], ids=["read-only", "probe-refused"])
-def test_the_write_bits_count_unless_the_filesystem_is_read_only(home, monkeypatch, env_chain_here, account_directory, code):
-    """No account can write a file on a read-only filesystem, whatever its bits say, so its ``.env`` loads; no test pinned that.
+@pytest.mark.parametrize(
+    ("code", "no_mount_writes"),
+    [(errno.EROFS, True), (errno.EROFS, False), (errno.EACCES, True)],
+    ids=["read-only-filesystem", "read-only-mount-of-a-filesystem-another-mount-writes", "probe-refused"],
+)
+def test_the_write_bits_count_unless_no_mount_can_write_the_filesystem(
+    home, monkeypatch, env_chain_here, account_directory, code, no_mount_writes
+):
+    """`write_bits_count_in` read any EROFS from its probe file as a filesystem no account can write, so a read-only bind mount turned the rule off.
 
-    `write_bits_count_in` reads EROFS from its probe file as a filesystem
-    whose bits don't count. Any other reason it can't make the probe, such
-    as EACCES in a folder the user can't write, leaves the bits counting,
-    so a file others can write is still left out.
+    A Linux read-only bind mount of a shared folder refuses the probe with
+    EROFS and reports the device of the folder it shows, which another
+    account still writes through its own path, so the user's ``.env`` there
+    that others can write loaded. The bits now don't count only where no
+    mount can write the filesystem (`_no_mount_can_write`): its superblock
+    is read-only on Linux, or the mount is the volume itself on macOS. Any
+    other reason it can't make the probe, such as EACCES in a folder the
+    user can't write, leaves the bits counting.
     """
     from anton.config import settings as settings_mod
     from anton.utils import private_dir
@@ -2678,11 +2688,17 @@ def test_the_write_bits_count_unless_the_filesystem_is_read_only(home, monkeypat
         return real_open(path, flags, *args, **kwargs)
 
     monkeypatch.setattr(private_dir.os, "open", open_refusing_the_probe)
+    asked: list[int] = []
+    monkeypatch.setattr(
+        private_dir, "_no_mount_can_write", lambda device: asked.append(device) is None and no_mount_writes
+    )
 
-    assert private_dir.write_bits_count_in(folder) is (code != errno.EROFS)
+    bits_count = not (code == errno.EROFS and no_mount_writes)
+    assert private_dir.write_bits_count_in(folder) is bits_count
+    assert asked == ([os.stat(folder).st_dev] if code == errno.EROFS else [])
     left_out = settings_mod.leave_out_env_files_not_own()
 
-    if code == errno.EROFS:
+    if not bits_count:
         assert left_out == []
         assert settings_mod.AntonSettings().planning_model == "users-model"
     else:
@@ -7890,6 +7906,62 @@ def test_the_mount_table_names_only_the_fuse_mounts_another_account_made(account
     others = [(mount.mount_id, mount.device) for mount in _parse_mount_table(table) if _is_fuse_of_another_account(mount)]
 
     assert others == [("30", os.makedev(0, 40)), ("34", os.makedev(0, 44)), ("35", os.makedev(0, 45))]
+
+
+def test_the_mount_table_says_which_filesystems_no_mount_can_write():
+    """A read-only bind mount lists ``ro`` among its own mount options, and the writable filesystem's superblock options keep ``rw``; only those count.
+
+    `write_bits_count_in` lets the bits of a file on a filesystem no mount
+    can write go uncounted, and it reads that from these options.
+    """
+    from anton.utils.private_dir import _read_only_superblock_in
+
+    table = "\n".join(
+        [
+            "21 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw,errors=remount-ro",
+            "40 21 8:1 /srv/shared /home/me/.cowork ro,relatime shared:1 - ext4 /dev/sda1 rw,errors=remount-ro",
+            "41 21 7:0 / /mnt/image ro,relatime - squashfs /dev/loop0 ro",
+            "42 21 8:2 / /mnt/backup rw,relatime - ext4 /dev/sda2 ro",
+        ]
+    )
+
+    assert _read_only_superblock_in(table, device=os.makedev(8, 1)) is False
+    assert _read_only_superblock_in(table, device=os.makedev(7, 0)) is True
+    assert _read_only_superblock_in(table, device=os.makedev(8, 2)) is True
+    assert _read_only_superblock_in(table, device=os.makedev(9, 9)) is False
+
+
+def test_on_linux_the_users_env_others_write_through_another_mount_is_left_out_under_a_read_only_bind_mount(
+    home, tmp_path, env_chain_here, account_directory, bind_mount
+):
+    """The user's ``~/.cowork`` was a read-only bind mount of a folder any account can write, and the ``.env`` there that others write through the folder's own path loaded.
+
+    The probe file `write_bits_count_in` makes there failed with EROFS,
+    which it read as a filesystem no account can write. The filesystem's
+    superblock is writable, so the bits now count, and the file is left out.
+    """
+    from anton.config import settings as settings_mod
+
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    os.chmod(shared, 0o777)
+    (shared / ".env").write_text(_PLANTED_ENV)
+    os.chmod(shared / ".env", 0o666)
+    cowork = home / ".cowork"
+    cowork.mkdir(mode=0o700)
+    bind_mount(shared, cowork, read_only=True)
+    env = cowork / ".env"
+    with pytest.raises(OSError) as refused:
+        (cowork / "probe").write_text("")
+    assert refused.value.errno == errno.EROFS
+    account_directory(members={os.lstat(env).st_gid: {"USER"}})
+    env_chain_here[:] = settings_mod._build_env_files()
+
+    left_out = settings_mod.leave_out_env_files_not_own()
+
+    assert [(item.path, item.cause.errno) for item in left_out] == [(env, errno.EACCES)]
+    assert f"{env} is yours, but another account can write it" in str(left_out[0].cause)
+    assert settings_mod.AntonSettings().planning_model != "planted-model"
 
 
 @pytest.mark.parametrize("check", ["the-walk", "the-env-check"])

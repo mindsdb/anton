@@ -830,10 +830,14 @@ def write_bits_count_in(folder: Path, *, device: int | None = None) -> bool:
     no modes, such as exFAT, an SMB share or WSL's ``/mnt/c``, where every
     file reads 0777 whoever can write it: the file then reads another mode,
     or the chmod fails as such a filesystem fails it, and a warning says so
-    once for the folder. Nor do they count on a read-only filesystem, where
-    no account can write a file whatever its bits say. They count when the
-    file can't be made for any other reason, such as EACCES, so a check
-    that leaves out a file other accounts can write still leaves it out.
+    once for the folder. Nor do they count on a filesystem no mount can
+    write (`_no_mount_can_write`), where no account can write a file
+    whatever its bits say. A read-only mount of a filesystem that another
+    mount writes, such as a Linux read-only bind mount, refuses the probe
+    too, and there they count: another account may write the file through
+    the other mount. They count when the file can't be made for any other
+    reason, such as EACCES, so a check that leaves out a file other
+    accounts can write still leaves it out.
 
     With ``device``, the device of a file already read, they also count
     when the folder, as opened, is on another device: the test then says
@@ -842,21 +846,58 @@ def write_bits_count_in(folder: Path, *, device: int | None = None) -> bool:
     """
     try:
         dir_fd = os.open(folder, os.O_RDONLY | _O_DIRECTORY | _O_CLOEXEC)
+    except OSError:
+        return True
+    try:
+        folder_device = os.fstat(dir_fd).st_dev
+        if device is not None and folder_device != device:
+            return True
+        name = f".anton-mode-probe-{secrets.token_hex(8)}"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC
         try:
-            if device is not None and os.fstat(dir_fd).st_dev != device:
-                return True
-            name = f".anton-mode-probe-{secrets.token_hex(8)}"
-            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC
             fd = os.open(name, flags, PRIVATE_FILE_MODE, dir_fd=dir_fd)
-            try:
-                return _set_owner_only_mode(fd=fd, path=folder, mode=PRIVATE_FILE_MODE)
-            finally:
-                os.close(fd)
-                os.unlink(name, dir_fd=dir_fd)
+        except OSError as exc:
+            return exc.errno != errno.EROFS or not _no_mount_can_write(folder_device)
+        try:
+            return _set_owner_only_mode(fd=fd, path=folder, mode=PRIVATE_FILE_MODE)
         finally:
-            os.close(dir_fd)
-    except OSError as exc:
-        return exc.errno != errno.EROFS
+            os.close(fd)
+            os.unlink(name, dir_fd=dir_fd)
+    except OSError:
+        return True
+    finally:
+        os.close(dir_fd)
+
+
+def _no_mount_can_write(device: int) -> bool:
+    """Whether no mount can write the filesystem on ``device``, whose probe file a mount refused with EROFS (`write_bits_count_in`).
+
+    On Linux a read-only mount can show a filesystem another mount writes,
+    as a read-only bind mount of a shared folder does, with the same device.
+    Only the filesystem's own superblock options say whether any mount can
+    write it (`_read_only_superblock_in`). A mount table that can't be read
+    says no, so the bits count. macOS mounts a volume once, so a read-only
+    mount there is the volume itself.
+    """
+    if not sys.platform.startswith("linux"):
+        return True
+    try:
+        with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as table:
+            text = table.read()
+    except OSError:
+        return False
+    return _read_only_superblock_in(text, device=device)
+
+
+def _read_only_superblock_in(text: str, *, device: int) -> bool:
+    """Whether ``text``, as ``/proc/self/mountinfo`` holds it, lists the filesystem on ``device`` with a read-only superblock.
+
+    Every mount of one filesystem, bind mounts included, lists the same
+    superblock options, which hold ``ro`` when no mount can write it; a
+    mount's own ``ro`` is in its mount options. A device the table doesn't
+    list says no.
+    """
+    return any(mount.device == device and "ro" in mount.super_options for mount in _parse_mount_table(text))
 
 
 _WARNED_MODES_NOT_KEPT: set[str] = set()

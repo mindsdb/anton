@@ -787,7 +787,9 @@ def bind_mount() -> Iterator[Callable[..., None]]:
     """Bind-mount a folder onto another with ``sudo -n mount --bind``, and unmount it afterwards.
 
     A bind mount keeps the device of the filesystem it comes from, so only
-    Linux's mount ID tells it apart, and only root can make one. Linux only.
+    Linux's mount ID tells it apart, and only root can make one. With
+    ``read_only=True`` the mount is then made read-only, which leaves the
+    filesystem itself, and the folder at its own path, writable. Linux only.
     Skips without passwordless sudo, except where ``CI`` is set, where it
     fails (`_passwordless_sudo`).
     """
@@ -798,9 +800,11 @@ def bind_mount() -> Iterator[Callable[..., None]]:
     sudo = _passwordless_sudo(to="bind-mount a folder")
     mounted: list[str] = []
 
-    def mount(source, target) -> None:
+    def mount(source, target, *, read_only: bool = False) -> None:
         subprocess.run([sudo, "-n", "mount", "--bind", str(source), str(target)], check=True)
         mounted.append(str(target))
+        if read_only:
+            subprocess.run([sudo, "-n", "mount", "-o", "remount,bind,ro", str(target)], check=True)
 
     yield mount
     for target in reversed(mounted):
