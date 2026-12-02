@@ -3557,6 +3557,118 @@ def test_a_venv_sudo_anton_made_keeps_the_home(home, tmp_path, seen_with, env_ch
     assert send_event.call_args.args[0].planning_model == "my-model"
 
 
+# The three cases below give entries to root for real (`give_to_root`), where
+# the cases above show them as root's (`seen_with`): only then does the
+# kernel keep the user from writing root's file in place, from listing root's
+# 0700 folder, and from changing anything in root's venv.
+
+
+def test_a_readable_env_root_really_owns_becomes_the_users_copy(home, give_to_root, env_chain_here):
+    """The user can't write root's 0644 .env in place, so each first-run append would fail, but can replace it in ~/.anton."""
+    from anton.chat import _persist_first_run_done
+    from anton.config import settings as settings_mod
+
+    anton_dir = home / ".anton"
+    anton_dir.mkdir(mode=0o700)
+    env = anton_dir / ".env"
+    env.write_text("ANTON_MINDS_API_KEY=abc\n")
+    os.chmod(env, 0o644)
+    roots_inode = os.lstat(env).st_ino
+    give_to_root(env)
+    assert os.lstat(env).st_uid == 0
+    env_chain_here[:] = settings_mod._build_env_files()
+
+    result = _boot_cli(["--no-update", "version"])
+    printed = io.StringIO()
+    _persist_first_run_done(Console(file=printed, width=400), SimpleNamespace(first_run_done=False))
+
+    assert result.exit_code == 0, result.output
+    assert _root_line(result.output) == "", result.output
+    st = os.lstat(env)
+    assert st.st_ino != roots_inode
+    assert st.st_uid == os.getuid()
+    assert _mode(env) == 0o600
+    assert "could not save" not in printed.getvalue()
+    assert env.read_text() == "ANTON_MINDS_API_KEY=abc\nANTON_FIRST_RUN_DONE=true\n"
+
+
+def test_a_data_vault_root_really_owns_that_the_user_cannot_list_is_passed_over(home, give_to_root, env_chain_here):
+    """Root's 0700 data_vault, as `sudo anton` leaves it, keeps the home in use: nothing reads it, and the start names it."""
+    from anton.config import settings as settings_mod
+    from anton.core.datasources.data_vault import LocalDataVault
+    from anton.utils.private_dir import left_unread
+
+    anton_dir = home / ".anton"
+    vault = anton_dir / "data_vault"
+    vault.mkdir(parents=True)
+    os.chmod(anton_dir, 0o700)
+    (anton_dir / ".env").write_text("ANTON_PLANNING_MODEL=my-model\n")
+    (vault / "postgres-prod").write_text(_RECORD)
+    os.chmod(vault, 0o700)
+    give_to_root(vault)
+    with pytest.raises(PermissionError):
+        os.listdir(vault)
+    env_chain_here[:] = settings_mod._build_env_files()
+    send_event = mock.Mock()
+
+    result = _boot_cli(["--no-update", "version"], send_event=send_event)
+
+    assert result.exit_code == 0, result.output
+    assert "Could not make ~/.anton private" not in _flat(result.output)
+    line = _root_line(result.output)
+    assert os.path.join(".anton", "data_vault") in line
+    assert 'sudo chown -R "$USER" ~/.anton/' in line
+    assert send_event.call_args.args[0].planning_model == "my-model"
+    assert left_unread(vault)
+    assert LocalDataVault().list_connections() == []
+
+
+def test_a_venv_sudo_anton_made_with_root_really_its_owner_keeps_the_home(home, tmp_path, give_to_root, env_chain_here):
+    """Root's venv in the scratchpad, with lib64 -> lib and bin/python leading to root's interpreter outside the home."""
+    from anton.config import settings as settings_mod
+
+    anton_dir = home / ".anton"
+    pad = anton_dir / "scratchpad-venvs" / "pad"
+    site = pad / "lib" / "python3.12" / "site-packages"
+    site.mkdir(parents=True)
+    os.chmod(anton_dir, 0o700)
+    (anton_dir / ".env").write_text("ANTON_PLANNING_MODEL=my-model\n")
+    (pad / "pyvenv.cfg").write_text("home = /usr/bin\n")
+    (pad / "lib64").symlink_to("lib")
+    interpreter = tmp_path / "usr" / "bin" / "python3.12"
+    interpreter.parent.mkdir(parents=True)
+    interpreter.write_text("#!/bin/sh\n")
+    os.chmod(interpreter, 0o755)
+    (pad / "bin").mkdir()
+    (pad / "bin" / "python").symlink_to(interpreter)
+    for path in (
+        interpreter.parent.parent,
+        interpreter.parent,
+        interpreter,
+        site,
+        site.parent,
+        pad / "lib",
+        pad / "lib64",
+        pad / "pyvenv.cfg",
+        pad / "bin" / "python",
+        pad / "bin",
+        pad,
+    ):
+        give_to_root(path)
+    env_chain_here[:] = settings_mod._build_env_files()
+    send_event = mock.Mock()
+
+    result = _boot_cli(["--no-update", "version"], send_event=send_event)
+
+    assert result.exit_code == 0, result.output
+    assert "Could not make ~/.anton private" not in _flat(result.output)
+    line = _root_line(result.output)
+    assert os.path.join(".anton", "scratchpad-venvs") in line
+    assert 'sudo chown -R "$USER" ~/.anton/' in line
+    assert send_event.call_args.args[0].planning_model == "my-model"
+    assert os.path.isdir(pad / "lib64")
+
+
 @pytest.mark.parametrize("owner", ["root", "another-account"])
 def test_a_link_root_left_into_a_sticky_folder_counts_only_for_an_entry_root_or_the_user_owns(
     home, tmp_path, seen_with, owner

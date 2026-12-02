@@ -692,6 +692,26 @@ def _no_refused_anton_dirs() -> Iterator[None]:
         local._STAND_IN_VENVS.clear()
 
 
+def _passwordless_sudo(*, to: str) -> str:
+    """The path of ``sudo``, which runs here without a password, for a case that needs root ``to`` do something.
+
+    Skips when the process is root already, which owns past every owner
+    check, and without passwordless sudo, except where ``CI`` is set, where
+    it fails, so the case can't pass by not running.
+    """
+    import shutil
+    import subprocess
+
+    if os.geteuid() == 0:
+        pytest.skip("root owns past every owner check")
+    sudo = shutil.which("sudo")
+    if not sudo or subprocess.run([sudo, "-n", "true"], capture_output=True).returncode != 0:
+        if os.environ.get("CI"):
+            pytest.fail(f"this case needs passwordless sudo to {to}")
+        pytest.skip(f"needs passwordless sudo to {to}")
+    return sudo
+
+
 @pytest.fixture
 def give_to_another_account() -> Iterator[Callable[..., int]]:
     """Hand a path to another account with ``sudo -n chown``, and take it back afterwards.
@@ -700,22 +720,15 @@ def give_to_another_account() -> Iterator[Callable[..., int]]:
     leaves every file the process makes reporting the real uid, which a
     filesystem that records no owner also does. Returns the function that
     gives a path away, which returns the account's uid. Skips without
-    passwordless sudo, except where ``CI`` is set, where it fails, so the case
-    can't pass by not running.
+    passwordless sudo, except where ``CI`` is set, where it fails
+    (`_passwordless_sudo`).
     """
     import pwd
-    import shutil
     import subprocess
 
     if sys.platform == "win32":
         pytest.skip("POSIX owners")
-    if os.geteuid() == 0:
-        pytest.skip("root owns past every owner check")
-    sudo = shutil.which("sudo")
-    if not sudo or subprocess.run([sudo, "-n", "true"], capture_output=True).returncode != 0:
-        if os.environ.get("CI"):
-            pytest.fail("this case needs passwordless sudo to give a file to another account")
-        pytest.skip("needs passwordless sudo to give a file to another account")
+    sudo = _passwordless_sudo(to="give a file to another account")
     other = pwd.getpwnam("nobody").pw_uid
     given: list[str] = []
 
@@ -731,27 +744,48 @@ def give_to_another_account() -> Iterator[Callable[..., int]]:
 
 
 @pytest.fixture
+def give_to_root() -> Iterator[Callable[..., None]]:
+    """Hand a path to root with ``sudo -n chown -h 0``, as running anton with sudo leaves it, and take it back afterwards.
+
+    `seen_with` shows an entry as root's, but the kernel still treats it as
+    the user's: the user can read, write and replace what it holds whatever
+    its mode says. Only a real root owner shows what the root rule meets
+    after ``sudo anton``: a file the user can't write in place, a folder the
+    user can't list, and the kernel's own answer to ``os.access``. Skips
+    without passwordless sudo, except where ``CI`` is set, where it fails
+    (`_passwordless_sudo`). anton's CI runs it on Linux.
+    """
+    import subprocess
+
+    if sys.platform == "win32":
+        pytest.skip("POSIX owners")
+    sudo = _passwordless_sudo(to="give a file to root")
+    given: list[str] = []
+
+    def give(path) -> None:
+        # -h changes a link itself, never the file it leads to.
+        subprocess.run([sudo, "-n", "chown", "-h", "0", str(path)], check=True)
+        given.append(str(path))
+
+    yield give
+    for path in reversed(given):
+        subprocess.run([sudo, "-n", "chown", "-h", str(os.getuid()), path], capture_output=True)
+
+
+@pytest.fixture
 def bind_mount() -> Iterator[Callable[..., None]]:
     """Bind-mount a folder onto another with ``sudo -n mount --bind``, and unmount it afterwards.
 
     A bind mount keeps the device of the filesystem it comes from, so only
     Linux's mount ID tells it apart, and only root can make one. Linux only.
     Skips without passwordless sudo, except where ``CI`` is set, where it
-    fails, so the case can't pass by not running, as `give_to_another_account`
-    does.
+    fails (`_passwordless_sudo`).
     """
-    import shutil
     import subprocess
 
     if not sys.platform.startswith("linux"):
         pytest.skip("Linux bind mounts")
-    if os.geteuid() == 0:
-        pytest.skip("root owns past every owner check")
-    sudo = shutil.which("sudo")
-    if not sudo or subprocess.run([sudo, "-n", "true"], capture_output=True).returncode != 0:
-        if os.environ.get("CI"):
-            pytest.fail("this case needs passwordless sudo to bind-mount a folder")
-        pytest.skip("needs passwordless sudo to bind-mount a folder")
+    sudo = _passwordless_sudo(to="bind-mount a folder")
     mounted: list[str] = []
 
     def mount(source, target) -> None:
