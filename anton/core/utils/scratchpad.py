@@ -438,6 +438,10 @@ def _report_request(write: HttpWrite) -> str:
         return action
     if url.scheme not in ("https", "http") or not url.hostname:
         return action
+    if "@" in write.url and "@" not in url.netloc:
+        # A password with an unescaped `/`, `?` or `#` ends the host early; nothing
+        # after it can be told apart from credentials, so name no target.
+        return action
     target = url._replace(netloc=url.netloc.rsplit("@", 1)[-1], query="", fragment="").geturl()
     return f"{action} to {_code_span(_shown_path(target))}"
 
