@@ -204,13 +204,14 @@ def _how_to_close_the_bits(env_file: Path, *, read_only_here: bool, then: str) -
     bits count there because another machine, a program or another mount
     can still write the filesystem (`anton.utils.private_dir.write_bits_count_at`),
     so the bits must be closed where it is written, such as on the server
-    that shares it.
+    that shares it or in the image file it is read from.
     """
     if read_only_here:
         return (
             "It sits on a filesystem mounted read-only here, which another machine, program or mount can still "
             "write, so chmod can't change it from here. Check what it holds, then remove its group and other "
-            f"write bits where that filesystem is written, such as on the server that shares it{then}"
+            "write bits where that filesystem is written, such as on the server that shares it or in the image "
+            f"file it is read from{then}"
         )
     return f"Check what it holds, then run chmod go-w {env_file}{then}"
 
