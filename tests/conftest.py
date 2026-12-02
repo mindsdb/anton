@@ -665,7 +665,9 @@ def _no_refused_anton_dirs() -> Iterator[None]:
     passed over such an entry and so runs once per process
     (`_WALKED_PAST_UNREAD`). So is the folder that stands in for the home
     in the chat's vault while ``~/.anton/.env`` went unread
-    (`anton.chat._global_vault`).
+    (`anton.chat._global_vault`), and so are the folders that stand in for
+    the scratchpad's venvs while root's entries there went unread
+    (`anton.core.backends.local.default_venvs_base`).
     """
     import shutil
 
@@ -683,6 +685,11 @@ def _no_refused_anton_dirs() -> Iterator[None]:
     if chat is not None and chat._HOME_STAND_IN is not None:
         shutil.rmtree(chat._HOME_STAND_IN, ignore_errors=True)
         chat._HOME_STAND_IN = None
+    local = sys.modules.get("anton.core.backends.local")
+    if local is not None and local._STAND_IN_VENVS:
+        for stand_in in local._STAND_IN_VENVS.values():
+            shutil.rmtree(stand_in.parent, ignore_errors=True)
+        local._STAND_IN_VENVS.clear()
 
 
 @pytest.fixture

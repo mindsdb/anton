@@ -3965,6 +3965,51 @@ async def test_a_private_host_reads_no_memory_file_root_left_that_others_can_wri
         await session.close()
 
 
+def test_the_scratchpad_runs_nothing_a_link_root_left_in_its_venvs_leads_to_once_the_start_passed_it_over(
+    home, tmp_path, seen_with, env_chain_here
+):
+    """Root's venv that `sudo anton` made can link bin/python to root's interpreter that every account can write.
+
+    The start passes that link over and names it, and the user can't remove
+    root's venv for the scratchpad to make it again. So the scratchpad keeps
+    this process's venvs in a folder of its own, outside ~/.anton, and never
+    runs what the link leads to.
+    """
+    from anton.config import settings as settings_mod
+    from anton.core.backends.local import LocalScratchpadRuntime, default_venvs_base
+    from anton.utils.private_dir import left_unread
+
+    ran = tmp_path / "RAN"
+    interpreter = tmp_path / "opt" / "py" / "bin" / "python3"
+    interpreter.parent.mkdir(parents=True)
+    interpreter.write_text(f"#!/bin/sh\ntouch '{ran}'\necho ok\n")
+    os.chmod(interpreter, 0o777)
+    for path in (tmp_path / "opt", tmp_path / "opt" / "py", interpreter.parent, interpreter):
+        seen_with(path, st_uid=0)
+    anton_dir = home / ".anton"
+    pad = anton_dir / "scratchpad-venvs" / "pad"
+    (pad / "bin").mkdir(parents=True)
+    os.chmod(anton_dir, 0o700)
+    (pad / "bin" / "python").symlink_to(interpreter)
+    for path in (pad.parent, pad, pad / "bin", pad / "bin" / "python"):
+        seen_with(path, st_uid=0)
+    env_chain_here[:] = settings_mod._build_env_files()
+
+    result = _boot_cli(["--no-update", "version"])
+
+    assert result.exit_code == 0, result.output
+    assert "Could not make ~/.anton private" not in _flat(result.output)
+    assert left_unread(pad / "bin" / "python")
+    venvs = default_venvs_base(None)
+    assert not _inside(venvs, home) and default_venvs_base(home) == venvs
+    runtime = LocalScratchpadRuntime(
+        "pad", coding_provider="anthropic", coding_model="m", coding_api_key="k", coding_base_url=""
+    )
+    venv_path = runtime._venv_path()
+    assert not venv_path.is_dir() or not runtime._try_recycle_venv(venv_path)
+    assert not ran.exists()
+
+
 def test_a_context_file_root_left_that_others_can_write_is_left_out_and_never_written(home, seen_with, private_host):
     """The self-awareness context reads each file in ~/.anton/context; root's writable one is left out, and an update leaves it as it is."""
     from anton.context.self_awareness import ContextUpdate, SelfAwarenessContext

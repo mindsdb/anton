@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import errno
 import json
 import logging
@@ -79,6 +80,7 @@ from anton.utils.nofollow import (
     unlink_matching_nofollow,
     write_text_nofollow,
 )
+from anton.utils.private_dir import holds_left_unread
 
 logger = logging.getLogger(__name__)
 
@@ -404,11 +406,43 @@ def _inherited_requirements(requirements: list[str]) -> list[str]:
 # turns). Keeping it in one place is the point: if these two disagreed, the guard
 # would silently stop firing again.
 
+#: The folders that stand in for scratchpad venvs folders in this process, by the real one (`default_venvs_base`).
+_STAND_IN_VENVS: dict[Path, Path] = {}
+_STAND_IN_VENVS_GUARD = threading.Lock()
+
+
 def default_venvs_base(workspace_path: Path | None) -> Path:
-    """Where a workspace's scratchpad venvs live."""
+    """Where a workspace's scratchpad venvs live, with the saved sessions beside them (`snapshot_dir`).
+
+    When the check of ``~/.anton`` passed over the venvs folder or the
+    saved sessions' folder as root's, or an entry in one
+    (`anton.utils.private_dir.holds_left_unread`), such as root's link from a
+    venv that ``sudo anton`` made to an interpreter another account can
+    write, this process keeps its venvs and saved sessions in a private
+    temporary folder of its own instead, which it removes at exit: nothing
+    of root's there is run or loaded, and the user can't remove root's
+    entries for the scratchpad to make them again. Every caller in the
+    process gets the same folder, so the runtime and the single-scratchpad
+    guard still agree.
+    """
     if workspace_path is not None:
-        return workspace_path / ".anton" / "scratchpad-venvs"
-    return Path("~/.anton/scratchpad-venvs").expanduser()
+        base = workspace_path / ".anton" / "scratchpad-venvs"
+    else:
+        base = Path("~/.anton/scratchpad-venvs").expanduser()
+    if holds_left_unread(base) or holds_left_unread(base.parent / "scratchpad-sessions"):
+        return _stand_in_venvs_base(base)
+    return base
+
+
+def _stand_in_venvs_base(base: Path) -> Path:
+    """The venvs folder that stands in for ``base`` in this process, in a private temporary folder made once and removed at exit."""
+    with _STAND_IN_VENVS_GUARD:
+        stand_in = _STAND_IN_VENVS.get(base)
+        if stand_in is None:
+            folder = Path(tempfile.mkdtemp(prefix="anton-scratchpad-"))
+            atexit.register(shutil.rmtree, folder, ignore_errors=True)
+            stand_in = _STAND_IN_VENVS[base] = folder / base.name
+        return stand_in
 
 
 def _safe_segment(value: str, fallback: str) -> str:
