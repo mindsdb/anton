@@ -8088,24 +8088,84 @@ def test_the_mount_table_names_only_the_fuse_mounts_another_account_made(account
     assert others == [("30", os.makedev(0, 40)), ("34", os.makedev(0, 44)), ("35", os.makedev(0, 45))]
 
 
-def test_the_mount_table_says_which_filesystems_no_mount_can_write():
-    """A read-only bind mount lists ``ro`` among its own mount options, and the writable filesystem's superblock options keep ``rw``; only those count, and only for a local filesystem.
+def _fake_sysfs(monkeypatch, root: Path, devices: dict[str, tuple[str | None, tuple[str, ...]]]) -> None:
+    """Show Linux's ``/sys`` as ``root``, with a block device folder for each entry of ``devices``, as `_read_from_an_image` reads it.
+
+    Each key is the folder's path below ``root/devices``, such as
+    ``pci/block/sda/sda2``, and its value is the device's ``major:minor``,
+    which ``root/dev/block`` then links to the folder, or None, and the
+    folders, by key, that its ``slaves`` lists. A folder inside another
+    device's is a partition of it. ``root/class/block`` links each by its
+    own name.
+    """
+    from anton.utils import private_dir
+
+    for key, (number, built_on) in devices.items():
+        folder = root / "devices" / key
+        (folder / "slaves").mkdir(parents=True)
+        (folder / "dev").write_text(f"{number or '0:0'}\n")
+        if (root / "devices" / key).parent.name in {Path(other).name for other in devices}:
+            (folder / "partition").write_text("1\n")
+        for other in built_on:
+            (folder / "slaves" / Path(other).name).symlink_to(root / "devices" / other)
+        (root / "class" / "block").mkdir(parents=True, exist_ok=True)
+        (root / "class" / "block" / folder.name).symlink_to(folder)
+        if number is not None:
+            (root / "dev" / "block").mkdir(parents=True, exist_ok=True)
+            (root / "dev" / "block" / number).symlink_to(folder)
+    monkeypatch.setattr(private_dir, "_SYSFS", str(root))
+
+
+def test_the_mount_table_says_which_filesystems_no_mount_can_write(monkeypatch, tmp_path):
+    """A read-only bind mount lists ``ro`` among its own mount options, and the writable filesystem's superblock options keep ``rw``; only those count, and only for a local filesystem on a disk.
 
     `write_bits_count_at` lets the bits of a file on a filesystem no mount
     can write go uncounted, and it reads that from these options. An NFS
     export, an SMB share, an ``sshfs`` mount root made, a virtual machine's
     9p or virtiofs share and an overlay can each show a read-only
     superblock here while another machine, that program, the host or a
-    lower folder changes the files, so none of them counts.
+    lower folder changes the files, so none of them counts. Nor does a
+    filesystem read from an image file or a program through a loop or NBD
+    device, as udisks mounts an image, or through a device-mapper device
+    or a partition built on one, since an account that can write the image
+    file changes it, and nor does one whose device ``/sys`` doesn't show,
+    such as an erofs mounted from a file. btrfs numbers its own devices, so
+    its source names the disk.
     """
     from anton.utils.private_dir import _read_only_superblock_in
 
+    _fake_sysfs(
+        monkeypatch,
+        tmp_path / "sys",
+        {
+            "pci/block/sda": ("8:0", ()),
+            "pci/block/sda/sda2": ("8:2", ()),
+            "pci/block/sda/sda3": ("8:3", ()),
+            "pci/block/sdb": ("8:16", ()),
+            "pci/block/sdb/sdb1": ("8:17", ()),
+            "virtual/block/loop0": ("7:0", ()),
+            "virtual/block/loop0/loop0p1": ("259:0", ()),
+            "virtual/block/loop1": ("7:1", ()),
+            "virtual/block/loop2": ("7:2", ()),
+            "virtual/block/nbd0": ("43:0", ()),
+            "virtual/block/dm-0": ("253:0", ("virtual/block/loop1",)),
+            "virtual/block/dm-1": ("253:1", ("pci/block/sda/sda3",)),
+        },
+    )
     table = "\n".join(
         [
             "21 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw,errors=remount-ro",
             "40 21 8:1 /srv/shared /home/me/.cowork ro,relatime shared:1 - ext4 /dev/sda1 rw,errors=remount-ro",
             "41 21 7:0 / /mnt/image ro,relatime - squashfs /dev/loop0 ro",
             "42 21 8:2 / /mnt/backup rw,relatime - ext4 /dev/sda2 ro",
+            "43 21 259:0 / /mnt/part ro,relatime - ext4 /dev/loop0p1 ro",
+            "44 21 253:0 / /mnt/vault ro,relatime - ext4 /dev/mapper/vault ro",
+            "45 21 253:1 / /mnt/lvm ro,relatime - xfs /dev/mapper/vg-data ro",
+            "46 21 43:0 / /mnt/nbd ro,relatime - ext4 /dev/nbd0 ro",
+            "47 21 0:47 / /mnt/btrfs ro,relatime - btrfs /dev/sdb1 ro,subvol=/",
+            "48 21 0:48 / /mnt/btrfs-image ro,relatime - btrfs /dev/loop2 ro,subvol=/",
+            "49 21 8:4 / /mnt/unseen ro,relatime - ext4 /dev/sda4 ro",
+            "56 21 0:56 / /mnt/file ro,relatime - erofs /srv/shared/image.erofs ro",
             "50 21 0:50 / /mnt/team ro,relatime - nfs4 server:/export ro,vers=4.2,addr=10.0.0.2",
             "51 21 0:51 / /mnt/share ro,relatime - cifs //server/share ro,vers=3.1.1",
             "52 21 0:52 / /mnt/remote ro,nosuid,nodev - fuse.sshfs me@host:/srv ro,user_id=0,group_id=0",
@@ -8116,9 +8176,12 @@ def test_the_mount_table_says_which_filesystems_no_mount_can_write():
     )
 
     assert _read_only_superblock_in(table, device=os.makedev(8, 1)) is False
-    assert _read_only_superblock_in(table, device=os.makedev(7, 0)) is True
     assert _read_only_superblock_in(table, device=os.makedev(8, 2)) is True
+    assert _read_only_superblock_in(table, device=os.makedev(253, 1)) is True
+    assert _read_only_superblock_in(table, device=os.makedev(0, 47)) is True
     assert _read_only_superblock_in(table, device=os.makedev(9, 9)) is False
+    for read_from_an_image in [(7, 0), (259, 0), (253, 0), (43, 0), (0, 48), (8, 4), (0, 56)]:
+        assert _read_only_superblock_in(table, device=os.makedev(*read_from_an_image)) is False, read_from_an_image
     for minor in range(50, 56):
         assert _read_only_superblock_in(table, device=os.makedev(0, minor)) is False, minor
 
@@ -8129,6 +8192,7 @@ def test_the_mount_table_says_which_filesystems_no_mount_can_write():
         ("linux", None, None, False),
         ("linux", "60 21 8:1 / / ro,relatime - ext4 /dev/sda1 ro", None, True),
         ("linux", "60 21 8:1 / / ro,relatime - nfs4 server:/export ro", None, False),
+        ("linux", "60 21 7:0 / / ro,relatime - squashfs /dev/loop0 ro", None, False),
         ("darwin", None, "apfs", True),
         ("darwin", None, "smbfs", False),
         ("darwin", None, None, False),
@@ -8138,6 +8202,7 @@ def test_the_mount_table_says_which_filesystems_no_mount_can_write():
         "linux-unreadable-table",
         "linux-local-read-only-superblock",
         "linux-network-read-only-superblock",
+        "linux-local-read-only-superblock-read-from-an-image",
         "macos-local-volume",
         "macos-network-volume",
         "macos-type-unread",
@@ -8151,12 +8216,18 @@ def test_no_mount_can_write_only_a_local_filesystem_that_every_mount_reads_only(
 
     A file there loaded unjudged by its bits, though another machine or the
     mount's program can write it. It now says yes only for a local
-    filesystem: on Linux by the superblock and type the mount table gives
-    (no on a table it can't read), and on macOS by the type ``fstatfs``
-    gives. Any other system says no.
+    filesystem: on Linux by the superblock and type the mount table gives,
+    on a disk rather than an image file (no on a table it can't read), and
+    on macOS by the type ``fstatfs`` gives. Any other system says no.
     """
     from anton.utils import private_dir
 
+    _fake_sysfs(
+        monkeypatch,
+        tmp_path / "sys",
+        {"pci/block/sda": ("8:0", ()), "pci/block/sda/sda1": ("8:1", ()), "virtual/block/loop0": ("7:0", ())},
+    )
+    device = os.makedev(*map(int, table.split(" ")[2].split(":"))) if table else os.makedev(8, 1)
     monkeypatch.setattr(private_dir, "sys", SimpleNamespace(platform=platform))
 
     def open_mount_table(path, *args, **kwargs):
@@ -8168,7 +8239,7 @@ def test_no_mount_can_write_only_a_local_filesystem_that_every_mount_reads_only(
     monkeypatch.setattr(private_dir, "open", open_mount_table, raising=False)
     monkeypatch.setattr(private_dir, "_darwin_filesystem_type", lambda dir_fd: fs_type)
 
-    assert private_dir._no_mount_can_write(dir_fd=-1, device=os.makedev(8, 1)) is no_mount_writes
+    assert private_dir._no_mount_can_write(dir_fd=-1, device=device) is no_mount_writes
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS's fstatfs")

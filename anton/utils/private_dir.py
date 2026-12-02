@@ -869,13 +869,14 @@ def write_bits_count_at(*, dir_fd: int, folder: Path, device: int | None = None)
         return True
 
 
-#: The Linux filesystem types that keep their files on this machine's own
-#: disks or images, as ``/proc/self/mountinfo`` names them. Only there does a
-#: superblock no mount can write mean that no account can write a file
-#: (`_no_mount_can_write`): a network filesystem, such as NFS, SMB or Ceph,
-#: is written from other machines, and a FUSE, 9p or virtiofs filesystem by
-#: its program or the virtual machine's host, whatever this machine mounts.
-#: An overlay is left out too, since its lower folders can change below it.
+#: The Linux filesystem types that keep their files on a block device, as
+#: ``/proc/self/mountinfo`` names them. Only there, on this machine's own
+#: disk (`_read_from_an_image`), does a superblock no mount can write mean
+#: that no account can write a file (`_no_mount_can_write`): a network
+#: filesystem, such as NFS, SMB or Ceph, is written from other machines,
+#: and a FUSE, 9p or virtiofs filesystem by its program or the virtual
+#: machine's host, whatever this machine mounts. An overlay is left out
+#: too, since its lower folders can change below it.
 _LOCAL_FILESYSTEM_TYPES = frozenset(
     {
         "btrfs",
@@ -904,28 +905,33 @@ _LOCAL_FILESYSTEM_TYPES = frozenset(
 )
 
 #: The macOS filesystem types, as ``fstatfs`` names them, that keep their
-#: files on this machine's own disks or images (`_no_mount_can_write`). A
-#: network volume, such as ``smbfs``, ``nfs``, ``afpfs`` or ``webdav``, and a
-#: FUSE volume, such as macFUSE's, are left out.
+#: files on a disk of this machine's (`_no_mount_can_write`). A network
+#: volume, such as ``smbfs``, ``nfs``, ``afpfs`` or ``webdav``, and a FUSE
+#: volume, such as macFUSE's, are left out. A disk image macOS attached
+#: shows as a disk, so a volume read from one counts, though another
+#: account may be able to write the image file.
 _LOCAL_DARWIN_FILESYSTEM_TYPES = frozenset({"apfs", "cd9660", "exfat", "hfs", "msdos", "udf"})
 
 
 def _no_mount_can_write(*, dir_fd: int, device: int) -> bool:
     """Whether no mount can write the filesystem of the folder open at ``dir_fd``, on ``device``, whose probe file a mount refused with EROFS (`write_bits_count_at`).
 
-    That takes a local filesystem, one whose files sit on this machine's
-    own disks or images, that every mount reads only. A network, FUSE, 9p
-    or virtiofs filesystem mounted read-only here can still be written from
-    another machine, by its program or by the host, so it says no for those
+    That takes a local filesystem, one whose files sit on a disk of this
+    machine's, that every mount reads only. A network, FUSE, 9p or virtiofs
+    filesystem mounted read-only here can still be written from another
+    machine, by its program or by the host, so it says no for those
     (`_LOCAL_FILESYSTEM_TYPES`, `_LOCAL_DARWIN_FILESYSTEM_TYPES`). On Linux
     a read-only mount can show a filesystem another mount writes, as a
     read-only bind mount of a shared folder does, with the same device, so
     only the filesystem's own superblock options count
     (`_read_only_superblock_in`), and a mount table that can't be read says
-    no. macOS mounts a volume once, so there the read-only mount is the
-    volume itself, and its type comes from ``fstatfs`` on ``dir_fd``
-    (`_darwin_filesystem_type`). A type that can't be read, and any other
-    system, say no, so the bits count.
+    no. So does a filesystem read from an image file, or from what a program
+    serves, through a loop, NBD or ublk device (`_read_from_an_image`): an
+    account that can write the image file changes the files whatever the
+    superblock says. macOS mounts a volume once, so there the read-only
+    mount is the volume itself, and its type comes from ``fstatfs`` on
+    ``dir_fd`` (`_darwin_filesystem_type`). A type that can't be read, and
+    any other system, say no, so the bits count.
     """
     if sys.platform.startswith("linux"):
         try:
@@ -940,7 +946,7 @@ def _no_mount_can_write(*, dir_fd: int, device: int) -> bool:
 
 
 def _read_only_superblock_in(text: str, *, device: int) -> bool:
-    """Whether ``text``, as ``/proc/self/mountinfo`` holds it, lists the filesystem on ``device`` as a local one (`_LOCAL_FILESYSTEM_TYPES`) with a read-only superblock.
+    """Whether ``text``, as ``/proc/self/mountinfo`` holds it, lists the filesystem on ``device`` as a local one (`_LOCAL_FILESYSTEM_TYPES`) with a read-only superblock, on a disk of this machine's (`_read_from_an_image`).
 
     Every mount of one filesystem, bind mounts included, lists the same type
     and the same superblock options, which hold ``ro`` when no mount can
@@ -948,9 +954,63 @@ def _read_only_superblock_in(text: str, *, device: int) -> bool:
     table doesn't list says no.
     """
     return any(
-        mount.device == device and mount.fs_type in _LOCAL_FILESYSTEM_TYPES and "ro" in mount.super_options
+        mount.device == device
+        and mount.fs_type in _LOCAL_FILESYSTEM_TYPES
+        and "ro" in mount.super_options
+        and not _read_from_an_image(mount)
         for mount in _parse_mount_table(text)
     )
+
+
+#: Where Linux shows its devices (`_read_from_an_image`).
+_SYSFS = "/sys"
+
+#: The names Linux gives a block device whose disk is a file or what a
+#: program serves: a loop device reads an image file, and an NBD or ublk
+#: device reads what a server or a program serves (`_read_from_an_image`).
+_IMAGE_DEVICE_PREFIXES = ("loop", "nbd", "ublkb")
+
+
+def _read_from_an_image(mount: _MountLine) -> bool:
+    """Whether the filesystem ``mount`` lists may be read from a file or a program rather than a disk of this machine's, on Linux, or whether that can't be told.
+
+    It is when its block device, or one that device is built on, is a
+    loop, NBD or ublk device (`_IMAGE_DEVICE_PREFIXES`), such as a squashfs
+    or ext4 image that udisks mounted read-only: an account that can write
+    the image file, or runs the program, changes the files whatever the
+    superblock says. It is also when no block device can be found, as for
+    a filesystem mounted from a file with none, or ``/sys`` can't be read,
+    so the write bits count. The device is the mount's ``major:minor``, or,
+    for a filesystem that numbers its own devices, as btrfs does with major
+    0, the device its source names. ``/sys/dev/block`` and
+    ``/sys/class/block`` lead to each device's folder: a partition's sits in
+    its disk's, and ``slaves`` lists the devices a device-mapper or RAID
+    device is built on, each judged the same way.
+    """
+    if mount.device is not None and os.major(mount.device) != 0:
+        first = f"{_SYSFS}/dev/block/{os.major(mount.device)}:{os.minor(mount.device)}"
+    else:
+        first = f"{_SYSFS}/class/block/{os.path.basename(os.path.realpath(mount.source))}"
+    pending, seen = [os.path.realpath(first)], set()
+    while pending:
+        folder = pending.pop()
+        if folder in seen:
+            continue
+        seen.add(folder)
+        if not os.path.isfile(os.path.join(folder, "dev")):
+            return True
+        if os.path.basename(folder).startswith(_IMAGE_DEVICE_PREFIXES):
+            return True
+        if os.path.isfile(os.path.join(folder, "partition")):
+            pending.append(os.path.dirname(folder))
+        try:
+            built_on = os.listdir(os.path.join(folder, "slaves"))
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+        pending.extend(os.path.realpath(os.path.join(folder, "slaves", name)) for name in built_on)
+    return False
 
 
 def _darwin_filesystem_type(dir_fd: int) -> str | None:
@@ -3547,6 +3607,8 @@ class _MountLine(NamedTuple):
     device: int | None
     #: Its filesystem type, such as ``ext4`` or ``fuse.sshfs``.
     fs_type: str
+    #: Its source, such as ``/dev/sda1``, ``/dev/loop0`` or ``server:/export``.
+    source: str
     #: Its superblock options, such as ``user_id=1001`` for a FUSE mount.
     super_options: tuple[str, ...]
 
@@ -3575,6 +3637,7 @@ def _parse_mount_table(text: str) -> list[_MountLine]:
                 mount_id=fields[0],
                 device=_device_of(fields[2]),
                 fs_type=after[0] if after else "",
+                source=after[1] if len(after) > 1 else "",
                 super_options=tuple(after[2].split(",")) if len(after) > 2 else (),
             )
         )
