@@ -22,11 +22,11 @@ def _build(**over) -> str:
     return ChatSystemPromptBuilder().build(**{**kwargs, **over})
 
 
-def test_the_setting_is_on_unless_the_env_turns_it_off(monkeypatch):
+def test_the_setting_is_off_unless_the_env_turns_it_on(monkeypatch):
     monkeypatch.delenv("ANTON_LEAN_PROMPT", raising=False)
-    assert AntonSettings(_env_file=None).lean_prompt is True
-    monkeypatch.setenv("ANTON_LEAN_PROMPT", "false")
     assert AntonSettings(_env_file=None).lean_prompt is False
+    monkeypatch.setenv("ANTON_LEAN_PROMPT", "true")
+    assert AntonSettings(_env_file=None).lean_prompt is True
 
 
 @pytest.mark.asyncio
