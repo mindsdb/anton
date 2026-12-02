@@ -194,3 +194,82 @@ class TestConversationCount:
     def test_a_view_call_does_not_reset_the_count(self):
         history = [*_codeless(), *_exec({"action": "view", "name": "main"}, "cells..."), *_codeless()]
         assert count_codeless_execs(history, "missing") == 2
+
+    @pytest.mark.asyncio
+    async def test_calls_anton_answered_itself_are_not_counted(self):
+        # A reply cut before `code` or a round past the time limit is answered
+        # by anton with `is_error`; the model did not leave `code` out there.
+        damaged = _exec({"action": "exec", "name": "main"}, "Tool call arguments arrived incomplete")
+        damaged[1]["content"][0]["is_error"] = True
+        outcome = await _run(damaged)
+        assert outcome.content == MISSING_CODE_MESSAGE
+        assert count_codeless_execs([*_codeless(), *damaged, *_codeless()], "missing") == 2
+
+    def test_unusable_ids_are_skipped_not_fatal(self):
+        history = [
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": {"x": 1}, "name": "scratchpad", "input": {"action": "exec"}},
+            ]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": ["x"], "content": "?"}]},
+            *_codeless(),
+        ]
+        assert count_codeless_execs(history, "missing") == 1
+
+
+def _two_codeless_calls_response():
+    from anton.core.llm.provider import LLMResponse, ToolCall, Usage
+
+    return LLMResponse(
+        content="writing the dashboard",
+        tool_calls=[
+            ToolCall(id=f"tc_{i}", name="scratchpad", input={"action": "exec", "name": "main"})
+            for i in range(2)
+        ],
+        usage=Usage(input_tokens=1, output_tokens=1),
+        stop_reason="tool_use",
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_tool_loop_passes_the_reason_to_the_nudge(tmp_path):
+    # Two calls without code in one reply: the second reaches the streak's
+    # nudge before either result is in the history, so only the reason the
+    # loop hands to `_apply_error_tracking` can pick the single-call note.
+    from unittest.mock import patch
+
+    from tests.conftest import make_mock_llm
+
+    from anton.core.llm.provider import LLMResponse, StreamComplete, Usage
+    from anton.core.session import ChatSession, ChatSessionConfig, _VerifierVerdict
+
+    workspace = MagicMock(base=tmp_path)
+    workspace.artifacts_dir = tmp_path / "artifacts"
+    llm = make_mock_llm()
+    llm.generate_object_code = AsyncMock(return_value=_VerifierVerdict(status="COMPLETE", reason="done"))
+    responses = iter([_two_codeless_calls_response()])
+    seen_by_model: list[str] = []
+
+    def plan_stream(**kwargs):
+        seen_by_model.append(str(kwargs.get("messages")))
+
+        async def gen():
+            yield StreamComplete(response=next(responses, LLMResponse(
+                content="done", tool_calls=[], usage=Usage(input_tokens=1, output_tokens=1),
+                stop_reason="end_turn",
+            )))
+        return gen()
+
+    llm.plan_stream = plan_stream
+    session = ChatSession(ChatSessionConfig(llm_client=llm, workspace=workspace))
+    session._scratchpads.get_or_create = AsyncMock(side_effect=AssertionError("no cell may run"))
+    try:
+        with patch("anton.analytics.send_event"):
+            async for _ in session.turn_stream("build the dashboard"):
+                pass
+    finally:
+        await session.close()
+
+    next_prompt = seen_by_model[1]
+    assert next_prompt.count("arrived without a `code` argument") == 2
+    assert "This scratchpad exec ran no code because `code` was missing" in next_prompt
+    assert "archive.org" not in next_prompt

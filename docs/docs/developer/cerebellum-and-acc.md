@@ -116,7 +116,7 @@ and swallows `ValueError` on unknown kinds so emit-site drift never breaks a tur
 |---|---|---|
 | `scratchpad_call` | After args validation in the `handle_scratchpad` exec branch | `core/tools/tool_handlers.py` |
 | `scratchpad_result` | After `pad.execute()` returns a non-killed cell | `core/tools/tool_handlers.py` |
-| `scratchpad_empty_code` | When `prepare_scratchpad_exec` rejects an empty or whitespace-only `code` | `core/tools/tool_handlers.py` |
+| `scratchpad_empty_code` | When `prepare_scratchpad_exec` rejects an empty or whitespace-only `code` | `core/utils/scratchpad.py` |
 | `scratchpad_reset` | After `pad.reset()` in the reset action | `core/tools/tool_handlers.py` |
 | `scratchpad_killed` | When the cell error starts with `Cancelled` / `Cell timed out` / `Cell killed` | `core/tools/tool_handlers.py` |
 | `tool_call` | Top of the per-tool-call loop in `_stream_and_handle_tools` | `core/session.py` |

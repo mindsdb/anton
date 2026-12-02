@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict
 
 from anton.core.backends.sandbox import cell_sandbox_of, validate_pad_name
 from anton.core.llm.prompts import ANTON_NOTE
+from anton.core.llm.provider import usable_call_id
 from anton.core.settings import UncheckedMode
 from anton.core.tools.registry import ToolOutcome
 from anton.core.utils.write_check import (
@@ -84,11 +85,13 @@ def count_codeless_execs(history: object, kind: str) -> int:
     The per-turn error streak resets every turn and cowork-server builds a new
     ChatSession per message, so only the history shows earlier turns. Best
     effort: rows stored as text only, or tool results removed by compaction or
-    summarisation, are not counted.
+    summarisation, are not counted. A result marked `is_error` is anton's own
+    answer to a call it never dispatched (a reply cut mid-call, a round past
+    the time limit), so it neither counts nor resets.
     """
     if not isinstance(history, list):
         return 0
-    kinds: dict[object, str | None] = {}
+    kinds: dict[str, str | None] = {}
     count = 0
     for message in history:
         blocks = message.get("content") if isinstance(message, dict) else None
@@ -99,9 +102,11 @@ def count_codeless_execs(history: object, kind: str) -> int:
                 continue
             tc_input = block.get("input")
             if (block.get("type") == "tool_use" and block.get("name") == "scratchpad"
-                    and isinstance(tc_input, dict) and scratchpad_action(tc_input) == "exec"):
-                kinds[block.get("id")] = codeless_kind(tc_input.get("code"))
-            elif block.get("type") == "tool_result" and block.get("tool_use_id") in kinds:
+                    and usable_call_id(block.get("id")) and isinstance(tc_input, dict)
+                    and scratchpad_action(tc_input) == "exec"):
+                kinds[block["id"]] = codeless_kind(tc_input.get("code"))
+            elif (block.get("type") == "tool_result" and not block.get("is_error")
+                    and usable_call_id(block.get("tool_use_id")) and block["tool_use_id"] in kinds):
                 found = kinds[block["tool_use_id"]]
                 if found is None:
                     count = 0
