@@ -4939,6 +4939,34 @@ def test_windows_the_owner_only_list_keeps_a_deny_entry_on_the_folder(users_read
 
 
 @_windows_only
+def test_windows_the_apply_leaves_the_list_of_a_folder_a_junction_in_anton_leads_to_alone(users_readable_project, tmp_path):
+    """Windows passes the new list's grants down to every entry below .anton, and a junction there is one of them.
+
+    ``icacls /restore`` sets the folder's list in one call, and Windows then
+    carries the entries it passes down through the tree below
+    (`_apply_owner_only_acl`). A junction the user made inside .anton leads
+    to a folder outside it, whose own list, and its file's, must stay as
+    they were: the apply changes only what .anton holds.
+    """
+    from _winapi import CreateJunction
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _icacls(outside, "/grant", f"*{_LOCAL_SERVICE}:(OI)(CI)R")
+    (outside / "shared.txt").write_text("shared\n")
+    anton_dir = users_readable_project / ".anton"
+    (anton_dir / "artifacts").mkdir(parents=True)
+    CreateJunction(str(outside), str(anton_dir / "artifacts" / "elsewhere"))
+    before = (_saved_list(outside), _saved_list(outside / "shared.txt"))
+    assert not _acl(anton_dir)[0]
+
+    Workspace(users_readable_project).initialize(private=True)
+
+    assert _acl(anton_dir)[0]
+    assert (_saved_list(outside), _saved_list(outside / "shared.txt")) == before
+
+
+@_windows_only
 def test_windows_a_file_anton_makes_is_the_users_and_leaves_nothing(tmp_path, monkeypatch):
     """The test that tells a share that records no owner from a folder another account owns.
 
