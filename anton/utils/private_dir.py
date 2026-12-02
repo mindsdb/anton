@@ -1041,13 +1041,16 @@ class _RootLink(Enum):
     #: its group or others can write, or that is no regular file or folder;
     #: or nowhere, past more than `_MAX_LINKS` links, or where the user
     #: can't look, behind folders no other account can write; or to a folder
-    #: outside the checked folder that holds such an entry. Nothing reads
-    #: through it, and the start names it.
+    #: outside the checked folder whose first entry that doesn't count, in
+    #: the order `_judge_folder_outside` looks, is such an entry. Nothing
+    #: reads through it, and the start names it.
     PASSED_OVER = "passed-over"
     #: Through a folder another account can write, or to an entry another
-    #: account owns, or to a folder outside the checked folder that holds
-    #: one, or a folder another account can write. anton won't use
-    #: ``~/.anton`` (`_roots_link_refused`).
+    #: account owns; or to a folder outside the checked folder whose first
+    #: entry that doesn't count, in the order `_judge_folder_outside` looks,
+    #: is another account's entry or a folder another account can write.
+    #: anton won't use ``~/.anton`` (`_roots_link_refused`). Either way
+    #: nothing is read through the link.
     REFUSED = "refused"
 
 
@@ -2542,15 +2545,18 @@ def _judge_folder_outside(top: _LinkEnd, *, groups: frozenset[int], inside: str)
     like one with a single name, since every folder that holds it passed.
 
     The first entry found that doesn't count decides, each folder's entries
-    taken in sorted order, so the look into a large tree, such as a system
-    folder, stops there: `_RootLink.REFUSED` or `_RootLink.PASSED_OVER`, and
-    either reads nothing through the link. `_RootLink.KEPT` when every entry
-    counts. Each
-    folder is listed once, by its device and inode, so a link that leads
-    back into the tree ends there, and one that leads into the checked
-    folder, which its own checks cover, is not listed. An entry gone since
-    its folder was listed is skipped, and a folder or an entry the user
-    can't read passes the link over. Any other error is raised.
+    taken in sorted order and the folders below taken last listed first, so
+    the look into a large tree, such as a system folder, stops there:
+    `_RootLink.REFUSED` or `_RootLink.PASSED_OVER`. So a folder that holds
+    both root's entry the user can't read and another account's entry is
+    refused or passed over by whichever comes first; either outcome reads
+    nothing through the link, and a refusal would need the whole tree
+    listed. `_RootLink.KEPT` when every entry counts. Each folder is listed
+    once, by its device and inode, so a link that leads back into the tree
+    ends there, and one that leads into the checked folder, which its own
+    checks cover, is not listed. An entry gone since its folder was listed
+    is skipped, and a folder or an entry the user can't read passes the link
+    over. Any other error is raised.
     """
     pending = [top]
     listed: set[tuple[int, int]] = set()

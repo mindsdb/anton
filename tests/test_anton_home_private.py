@@ -3779,6 +3779,64 @@ def test_a_vault_link_root_left_to_a_folder_outside_the_home_that_holds_only_roo
     assert [record["name"] for record in LocalDataVault().list_connections()] == ["prod"]
 
 
+@pytest.mark.parametrize("opened", ["the-folder-itself", "a-folder-in-it"])
+def test_a_vault_link_root_left_to_a_users_folder_outside_the_home_that_every_account_can_write_refuses_the_home(
+    home, tmp_path, seen_with, opened
+):
+    """The user's own folder counts as where the link leads whatever its mode, but another account could add a record there after the check.
+
+    The vault lists and reads every record in it, so each folder the look
+    lists must be one no other account can write.
+    """
+    vault = tmp_path / "srv" / "vault"
+    vault.mkdir(parents=True)
+    open_folder = vault if opened == "the-folder-itself" else vault / "team"
+    open_folder.mkdir(exist_ok=True)
+    os.chmod(open_folder, 0o777)
+    _roots_link_in_home(home, "data_vault", to=vault, seen_with=seen_with)
+
+    shown = os.path.join(".anton", "data_vault")
+    with pytest.raises(PermissionError, match=re.escape(f"{shown} is a link root made in ~/.anton")):
+        _walk_home_once(home)
+
+
+def test_the_look_into_a_folder_outside_the_home_that_roots_link_leads_to_stops_at_its_first_entry_that_doesnt_count(
+    home, tmp_path, seen_with, monkeypatch
+):
+    """Root's link to a large tree, such as a system folder, would otherwise list all of it at every start.
+
+    Root's record the user can't read sorts first here, so the link is
+    passed over there, and the folder below, which holds another account's
+    record, is never listed. Either outcome reads nothing through the link.
+    """
+    from anton.core.datasources.data_vault import LocalDataVault
+    from anton.utils.private_dir import left_unread
+
+    vault = _roots_folder_outside(tmp_path, seen_with, "vault")
+    _roots_record(vault / "a-roots-unreadable", seen_with, mode=0o600)
+    team = vault / "b-team"
+    team.mkdir()
+    seen_with(team, st_uid=0)
+    _roots_record(team / "postgres-prod", seen_with, uid=os.getuid() + 1)
+    link = _roots_link_in_home(home, "data_vault", to=vault, seen_with=seen_with)
+    listed: list[str] = []
+    real_listdir = os.listdir
+
+    def listdir(path="."):
+        if not isinstance(path, int):
+            listed.append(os.path.realpath(path))
+        return real_listdir(path)
+
+    monkeypatch.setattr(os, "listdir", listdir)
+
+    _walk_home_once(home)
+
+    assert os.path.realpath(vault) in listed
+    assert os.path.realpath(team) not in listed
+    assert left_unread(link)
+    assert LocalDataVault().list_connections() == []
+
+
 def test_a_skill_link_root_left_below_the_skills_folder_counts_only_with_what_its_folder_holds(
     home, tmp_path, seen_with, env_chain_here
 ):
