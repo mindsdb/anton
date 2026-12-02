@@ -2555,6 +2555,110 @@ def test_the_check_reads_no_env_swapped_in_between_its_look_and_its_open(
     assert settings_mod.AntonSettings().planning_model not in ("planted-model", "other-model")
 
 
+@pytest.mark.parametrize("entry", ["file", "link"])
+def test_the_check_reads_no_env_another_account_made_at_the_inode_the_users_freed(
+    home, tmp_path, monkeypatch, seen_with, env_chain_here, entry
+):
+    """The check's open had to reach the device and inode its look judged, and nothing more, so another account's file made at the inode the user's file freed passed (review thread r4751505655).
+
+    ext4 gives a freed inode to the next new file at once. Here the entry
+    at the judged inode reports another account as its owner once the look
+    is done, and holds that account's values, as such a file would: a file
+    at the name, or a link of that account's at the name of the user's own
+    link. The read now compares the owner too, so it refuses the entry with
+    a message that says to try again, and the settings load nothing from it.
+    """
+    from anton.config import settings as settings_mod
+    from anton.utils import private_dir
+
+    folder = _cowork_left_open(home, working_folder="elsewhere")
+    env = folder / ".env"
+    env.write_text("ANTON_PLANNING_MODEL=users-model\n")
+    if entry == "link":
+        dotfile = tmp_path / "dotfiles.env"
+        env.replace(dotfile)
+        env.symlink_to(dotfile)
+    env_chain_here[:] = settings_mod._build_env_files()
+    real_require = private_dir.OwnEntryCheck.require
+    judged: list[int] = []
+
+    def require_then_reuse_the_inode(check, path):
+        passed = real_require(check, path)
+        if path == env and not judged:
+            judged.append(os.lstat(env).st_ino)
+            # Another account's entry at the inode the user's freed, holding that account's values.
+            with open(env, "w") as planted:
+                planted.write(_PLANTED_ENV)
+            seen_with(env, st_uid=os.getuid() + 1)
+        return passed
+
+    monkeypatch.setattr(private_dir.OwnEntryCheck, "require", require_then_reuse_the_inode)
+    check = private_dir.OwnEntryCheck(folder=folder, shown_from=home, cut_names=False)
+
+    with pytest.raises(PermissionError) as refused:
+        check.read_file(env)
+
+    assert os.lstat(env).st_ino == judged[0]
+    assert refused.value.errno == errno.EAGAIN
+    assert "changed while anton read it" in str(refused.value)
+    left_out = settings_mod.leave_out_env_files_not_own()
+    assert [item.path for item in left_out] == [env]
+    settings = settings_mod.AntonSettings()
+    assert settings.planning_model != "planted-model"
+    assert settings.openai_base_url != "https://planted.example.test/v1"
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="ext4 and overlayfs give a freed inode out at once")
+def test_on_linux_the_check_reads_no_env_another_account_made_at_the_inode_the_users_freed(
+    home, monkeypatch, env_chain_here, give_to_another_account
+):
+    """The same as above, with a real file of another account's that the kernel gives the freed inode.
+
+    Between the check's look and its open the user's ``.env`` is removed,
+    and a file of ``nobody``'s that holds that account's values is made at
+    the name, as another account that can write ``~/.cowork`` could do. On
+    ext4, as on the CI runners, the new file takes the freed inode. The read
+    refuses it with a message that says to try again, whether or not the
+    inode came back, and the settings, which check the chain afterwards,
+    load nothing from it.
+    """
+    from anton.config import settings as settings_mod
+    from anton.utils import private_dir
+
+    folder = _cowork_left_open(home, working_folder="elsewhere")
+    env = folder / ".env"
+    env.write_text("ANTON_PLANNING_MODEL=users-model\n")
+    os.chmod(env, 0o600)
+    env_chain_here[:] = settings_mod._build_env_files()
+    real_require = private_dir.OwnEntryCheck.require
+    inodes: list[int] = []
+
+    def require_then_replace(check, path):
+        passed = real_require(check, path)
+        if path == env and not inodes:
+            inodes.append(os.lstat(env).st_ino)
+            os.unlink(env)
+            with open(env, "x") as planted:
+                planted.write(_PLANTED_ENV)
+            give_to_another_account(env)
+            inodes.append(os.lstat(env).st_ino)
+        return passed
+
+    monkeypatch.setattr(private_dir.OwnEntryCheck, "require", require_then_replace)
+    check = private_dir.OwnEntryCheck(folder=folder, shown_from=home, cut_names=False)
+
+    with pytest.raises(PermissionError) as refused:
+        check.read_file(env)
+
+    print(f"inode {inodes[0]} -> {inodes[1]}, reused: {inodes[0] == inodes[1]}")
+    assert refused.value.errno == errno.EAGAIN
+    monkeypatch.setattr(private_dir.OwnEntryCheck, "require", real_require)
+    assert [item.path for item in settings_mod.leave_out_env_files_not_own()] == [env]
+    settings = settings_mod.AntonSettings()
+    assert settings.planning_model != "planted-model"
+    assert settings.openai_base_url != "https://planted.example.test/v1"
+
+
 # The settings also read ``.env`` in the working folder, a name pydantic
 # resolves against it. Started from inside a data folder, that is the folder's
 # own .env, which the start checks, or refuses, under its absolute name.

@@ -1667,6 +1667,16 @@ class ReadFile(NamedTuple):
     st: os.stat_result
 
 
+def _same_entry_and_owner(found: os.stat_result, judged: os.stat_result) -> bool:
+    """Whether ``found`` and ``judged`` show the same entry, by device and inode, with the same owner's uid.
+
+    The uid tells another account's entry at an inode the judged one freed
+    from it. A Windows stat reports uid 0 for every entry, where the owner
+    is a SID that `OwnEntryCheck.read_file` reads through its open.
+    """
+    return os.path.samestat(found, judged) and found.st_uid == judged.st_uid
+
+
 def _changed_while_read(*, path: Path, shown: str) -> PrivateFolderRefused:
     """Why `OwnEntryCheck.read_file` reads nothing from ``path`` when its open reached another file than the one `OwnEntryCheck.require` judged."""
     return _owner_check_unfinished(
@@ -1867,10 +1877,13 @@ class OwnEntryCheck:
 
         A name that was no link is opened without following one, and the
         open must reach the file `require`'s lstat described, by device and
-        inode, so the owner rule `require` applied to that lstat holds for
-        the bytes read. On Windows the open's own owner is read too
-        (`_Owners.is_users`). A link `require` took is followed, it must
-        still be that link once the open returns, and the file it reached
+        inode and with the same owner's uid (`_same_entry_and_owner`), so
+        the owner rule `require` applied to that lstat holds for the bytes
+        read: another account's file made at an inode the user's file freed,
+        as ext4 allows at once, has another owner. On Windows the open's own
+        owner is read too (`_Owners.is_users`). A link `require` took is
+        followed, it must still be that link, by device, inode and owner,
+        once the open returns, and the file it reached
         must be the user's own, or, for a link of root's or an
         administrator's, a file `_link_end_taken` keeps. Anything else, such
         as a file another account renamed over the name since `require`
@@ -1921,12 +1934,18 @@ class OwnEntryCheck:
     def _opened_the_judged_file(
         self, *, path: Path, named: os.stat_result, opened: os.stat_result, fd: int, shown: str
     ) -> bool:
-        """Whether the file open at ``fd``, whose fstat is ``opened``, is the one `require` judged at ``path`` by its lstat ``named`` (`read_file`)."""
+        """Whether the file open at ``fd``, whose fstat is ``opened``, is the one `require` judged at ``path`` by its lstat ``named`` (`read_file`).
+
+        A device and inode alone don't tell: Linux filesystems such as ext4
+        give a freed inode to the next new file at once, so another account
+        that removes the user's file can make its own at the same inode. Its
+        owner then differs, so the owner must be the one `require` judged too.
+        """
         if not (stat.S_ISLNK(named.st_mode) or _is_name_surrogate(named)):
-            if not os.path.samestat(opened, named):
+            if not _same_entry_and_owner(opened, named):
                 return False
             return not _IS_WINDOWS or self._owners.is_users(path=path, st=opened, shown=shown, follow=True, fd=fd)
-        if not os.path.samestat(os.lstat(path), named):
+        if not _same_entry_and_owner(os.lstat(path), named):
             return False
         if self._owners.is_users(path=path, st=opened, shown=shown, follow=True, fd=fd):
             return True

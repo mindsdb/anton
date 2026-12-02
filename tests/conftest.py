@@ -804,12 +804,14 @@ def bind_mount() -> Iterator[Callable[..., None]]:
 
 @pytest.fixture
 def seen_with(monkeypatch) -> Callable[..., None]:
-    """Make an entry's lstat and stat report other values, however the entry is reached.
+    """Make an entry's lstat, stat and fstat report other values, however the entry is reached.
 
-    ``seen_with(path, st_uid=1234)`` changes what every ``os.lstat`` and
-    ``os.stat`` of the entry at ``path`` returns: by its path, or by its name
-    in a folder descriptor, as the one-time walk reads entries on macOS and
-    Linux. The entry is told by its device and inode, read now. A value that
+    ``seen_with(path, st_uid=1234)`` changes what every ``os.lstat``,
+    ``os.stat`` and ``os.fstat`` of the entry at ``path`` returns: by its
+    path, by its name in a folder descriptor, as the one-time walk reads
+    entries on macOS and Linux, or through a descriptor open on it, as
+    `OwnEntryCheck.read_file` compares what its open reached with what its
+    lstat showed. The entry is told by its device and inode, read now. A value that
     is a callable gets the real value and returns the new one. Only
     ``st_uid``, ``st_gid`` and ``st_dev`` can change, the fields an owner, a
     group or a mount shows in. ``seen_with(path)`` with no values shows the
@@ -822,8 +824,10 @@ def seen_with(monkeypatch) -> Callable[..., None]:
     import stat
 
     fields_by_entry: dict[tuple[int, int], dict[str, object]] = {}
-    real_lstat, real_stat = os.lstat, os.stat
+    real_lstat, real_stat, real_fstat = os.lstat, os.stat, os.fstat
     indexes = {"st_uid": stat.ST_UID, "st_gid": stat.ST_GID, "st_dev": stat.ST_DEV}
+    # The fields past the first ten, such as st_mtime_ns, which only a name reads.
+    extra = ("st_atime", "st_mtime", "st_ctime", "st_atime_ns", "st_mtime_ns", "st_ctime_ns")
 
     def changed(st: os.stat_result) -> os.stat_result:
         fields = fields_by_entry.get((st.st_dev, st.st_ino))
@@ -833,10 +837,11 @@ def seen_with(monkeypatch) -> Callable[..., None]:
         for name, value in fields.items():
             index = indexes[name]
             values[index] = value(values[index]) if callable(value) else value
-        return os.stat_result(values)
+        return os.stat_result(values, {name: getattr(st, name) for name in extra})
 
     monkeypatch.setattr(os, "lstat", lambda *args, **kwargs: changed(real_lstat(*args, **kwargs)))
     monkeypatch.setattr(os, "stat", lambda *args, **kwargs: changed(real_stat(*args, **kwargs)))
+    monkeypatch.setattr(os, "fstat", lambda fd: changed(real_fstat(fd)))
 
     def seen(path, **fields: object) -> None:
         st = real_lstat(path)
