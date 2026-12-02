@@ -1383,11 +1383,15 @@ def test_a_private_folder_whose_file_keeps_a_second_name_is_refused(
 def test_the_start_refuses_a_home_with_an_entry_another_account_owns_two_levels_down(
     home, give_to_another_account, env_chain_here
 ):
-    """Only the one-time walk looks there, and a file in a scratchpad venv runs as the user."""
+    """Only the one-time walk looks there, and an artifact's script runs as the user.
+
+    Not in a scratchpad folder, which the walk would remove instead of
+    refusing the home.
+    """
     from anton.config import settings as settings_mod
 
     anton_dir = home / ".anton"
-    planted = anton_dir / "scratchpad-venvs" / "pad" / "sitecustomize.py"
+    planted = anton_dir / "artifacts" / "report" / "app.py"
     planted.parent.mkdir(parents=True)
     planted.write_text("import os\n")
     (anton_dir / ".env").write_text("ANTON_PLANNING_MODEL=from-refused-env\n")
@@ -1399,10 +1403,43 @@ def test_the_start_refuses_a_home_with_an_entry_another_account_owns_two_levels_
 
     assert result.exit_code == 0, result.output
     output = " ".join(result.output.split())
-    shown = os.path.join(".anton", "scratchpad-venvs", "pad", "sitecustomize.py")
+    shown = os.path.join(".anton", "artifacts", "report", "app.py")
     assert output.count("Could not make ~/.anton private") == 1, result.output
     assert f"{shown} belongs to another account" in output
     assert send_event.call_args.args[0].planning_model != "from-refused-env"
+
+
+def test_the_start_removes_the_scratchpad_folders_when_another_account_owns_a_file_in_them(
+    home, give_to_another_account, env_chain_here, caplog
+):
+    """A file another account owns in a scratchpad venv is one it can rewrite, and the venv runs it as the user.
+
+    The walk removes both scratchpad folders, which the scratchpad makes
+    again, and keeps the home and its settings in use. The user owns the
+    folder that holds the file, so the user can remove it.
+    """
+    from anton.config import settings as settings_mod
+
+    anton_dir = home / ".anton"
+    planted = anton_dir / "scratchpad-venvs" / "pad" / "sitecustomize.py"
+    planted.parent.mkdir(parents=True)
+    planted.write_text("import os\n")
+    (anton_dir / "scratchpad-sessions").mkdir()
+    (anton_dir / ".env").write_text("ANTON_PLANNING_MODEL=my-model\n")
+    give_to_another_account(planted)
+    env_chain_here[:] = settings_mod._build_env_files()
+    send_event = mock.Mock()
+
+    with caplog.at_level(logging.WARNING, logger="anton.utils.private_dir"):
+        result = _boot_cli(["--no-update", "version"], send_event=send_event)
+
+    assert result.exit_code == 0, result.output
+    assert "Could not make ~/.anton private" not in _flat(result.output)
+    assert not os.path.lexists(anton_dir / "scratchpad-venvs")
+    assert not os.path.lexists(anton_dir / "scratchpad-sessions")
+    removals = [record for record in caplog.records if getattr(record, "event", None) == "scratchpad_folders_removed"]
+    assert [record.count for record in removals] == [2]
+    assert send_event.call_args.args[0].planning_model == "my-model"
 
 
 # ── Second names ────────────────────────────────────────────────────────────
