@@ -72,9 +72,10 @@ PRIVATE_FILE_MODE = 0o600
 #: replaces the folder's own list whole (`owner_only_sddl`). It holds no
 #: OWNER RIGHTS entry, which means "whoever owns this" and which CPython's
 #: os.mkdir(mode=0o700) gives a folder it creates on Windows since 3.12.4,
-#: and no grant to another account, whoever added it. cowork-server's
-#: ``_owner_only_entries`` builds the same list for a project's ``.anton``,
-#: and tests/test_workspace_private.py pins it.
+#: and no grant to another account, whoever added it. cowork's
+#: ``ownerOnlySddl`` builds the same list for the folders it makes private,
+#: and cowork-server's ``_owner_only_entries`` for a project's ``.anton``;
+#: tests/test_workspace_private.py pins it.
 _OWNER_ONLY_SDDL_GRANTEES = ("SY", "BA")
 
 #: SYSTEM and BUILTIN\Administrators. Besides the user, these are the only
@@ -1010,20 +1011,25 @@ class _RootEntry(Enum):
     #: root's entry, naming root.
     NOT_ROOT_MADE = "not-root-made"
     #: Root made it, and the user can use it: a folder the user can list and
-    #: search, a link with one name, or a file with one name the user can
-    #: read and that no group or other account can write. It counts as the
-    #: user's. A link of root's, or of an administrator's, is first judged by
-    #: where it leads (`_resolve_roots_link`), and counts only while that is
+    #: search, a link with one name, or a file with one name, or with a
+    #: second name only the user can have made (`is_own_hard_link`), that
+    #: the user can read and that no group or other account can write. The
+    #: mode bits and the kernel must both let the user use it
+    #: (`_Owners.root_entry`). It counts as the user's. A link of root's, or
+    #: of an administrator's, is first judged by where it leads
+    #: (`_resolve_roots_link`), and counts only while that is
     #: `_RootLink.KEPT`.
     KEPT = "kept"
-    #: Root made it, and the user can't read it: a folder the user can't
-    #: both list and search, or a file with one name the user can't read.
-    #: So is root's file with one name that its group or others can write:
-    #: another account may have written what it holds, and ``sudo`` makes
-    #: files 0644 or 0600, so passing it over costs nothing anton made. So
-    #: is a link of root's or an administrator's that leads where the
-    #: user can't read, or nowhere (`_RootLink.PASSED_OVER`). The checks
-    #: pass over it, and nothing reads it or anything in it (`left_unread`).
+    #: Root made it, and the user can't read it, by its mode bits or by the
+    #: kernel's answer: a folder the user can't both list and search, or such
+    #: a file the user can't read. So is root's file with one name that its
+    #: group or others can write: another account may have written what it
+    #: holds, and ``sudo`` makes files 0644 or 0600, so passing it over costs
+    #: nothing anton made. So is a link of root's or an administrator's that
+    #: leads where the user can't read, to root's or an administrator's entry
+    #: that its group or others can write, or nowhere
+    #: (`_RootLink.PASSED_OVER`). The checks pass over it, and nothing reads
+    #: it or anything in it (`left_unread`).
     PASSED_OVER = "passed-over"
 
 
@@ -1075,12 +1081,16 @@ def _users_access(st: os.stat_result, *, groups: frozenset[int]) -> int:
 def _root_made(st: os.stat_result, *, groups: frozenset[int]) -> _RootEntry:
     """`_Owners.root_entry` for an entry root owns, in ``~/.anton``, by its lstat ``st``, for a user in ``groups``.
 
-    Only root can have made a folder at its name in the user's folder, or a
-    link or a file with one name there. On macOS any account can give root's
-    file or link another name in a folder it can write, as ``~/.anton`` was
-    before anton made it private, so a file with more names counts only
-    where `is_own_hard_link` says no other account can have made them, and
-    a link never does.
+    Only root can have made a folder at its name in the user's folder, so
+    the one-name premise holds for root's folders. A link or a file with one
+    name there holds what root wrote, but not always where root put it. On
+    macOS any account can give root's file or link another name in a folder
+    it can write, as ``~/.anton`` was before anton made it private, so a
+    file with more names counts only where `is_own_hard_link` says no other
+    account can have made them, and a link with more names never does. A
+    file of root's with one name may also have been placed there by an
+    account that could write the folder before anton closed it, such as by
+    a rename from a folder of its own, though its bytes are root's.
 
     A file with one name that its group or others can write is passed over,
     whoever is in its group: another account may have written what it
@@ -1107,17 +1117,19 @@ def _root_made(st: os.stat_result, *, groups: frozenset[int]) -> _RootEntry:
 
 
 class RootLeftover(NamedTuple):
-    """An entry in ``~/.anton`` that root owns and the checks left as it is (`root_leftovers`)."""
+    """An entry in ``~/.anton`` that root owns, or a link an administrator made there, that the checks left as it is (`root_leftovers`)."""
 
     path: Path
     #: How messages name it, from the folder that holds ``.anton``, such as ``.anton/data_vault``.
     shown: str
     #: True for an entry the checks passed over, which nothing reads
     #: (`_RootEntry.PASSED_OVER`): one the user can't read, root's file that
-    #: its group or others can write, or a link of root's that leads where
-    #: the user can't read, or nowhere. False for a folder of root's, which
-    #: anton reads but can't save into, and for a file of root's anton
-    #: couldn't replace with the user's own copy (`_Owners.root_entry`).
+    #: its group or others can write, a link of root's or an administrator's
+    #: that leads where the user can't read, to an entry its group or others
+    #: can write, or nowhere, and root's file whose copy the kernel refused
+    #: (`_keep_roots_entry`). False for a folder of root's, which anton reads
+    #: but can't save into, and for a file of root's anton couldn't replace
+    #: with the user's own copy for another reason, such as a full disk.
     unread: bool
 
 
@@ -1192,7 +1204,7 @@ def _below_a_root_leftover(key: str) -> bool:
 
 
 def root_leftovers() -> list[RootLeftover]:
-    """The entries of root's that this process's checks of ``~/.anton`` left as they are, each below no other one.
+    """The entries of root's, and the links of an administrator's, that this process's checks of ``~/.anton`` left as they are, each below no other one.
 
     `CHOWN_COMMAND` gives them all to the user, so an entry inside a folder
     already listed is not listed again. The CLI's start names them
@@ -1205,8 +1217,10 @@ def left_unread(path: Path) -> bool:
     """Whether a check of ``~/.anton`` passed over the entry at ``path``, or a folder that holds it (`_RootEntry.PASSED_OVER`).
 
     That is root's entry the user can't read, root's file that its group or
-    others can write, or a link of root's or an administrator's that leads
-    where the user can't read, or nowhere.
+    others can write, root's file whose copy the kernel refused
+    (`_keep_roots_entry`), or a link of root's or an administrator's that
+    leads where the user can't read, to an entry its group or others can
+    write, or nowhere (`RootLeftover.unread`).
 
     Every reader of such an entry, or of anything in it, treats it as
     absent, such as the settings' ``.env`` chain (`anton.config.settings`)
@@ -1569,8 +1583,10 @@ class OwnEntryCheck:
 
     In ``~/.anton`` an entry root made there (`_Owners.root_entry`) is taken
     as `_keep_roots_entry` says when the user can use it, and passed over
-    when the user can't read it: `require` then returns False, records it
-    (`left_unread`), and `is_folder` lists nothing in it. A link with one
+    when the user can't read it or, for a file, when its group or others
+    can write it: `require` then returns False, records it (`left_unread`),
+    and `is_folder` lists nothing in it. So is root's file whose copy the
+    kernel refused (`_keep_roots_entry`). A link with one
     name that root or an administrator made there is judged by where it
     leads instead of by the user's link rule (`_resolve_roots_link`): it is
     used when that is `_RootLink.KEPT`, passed over and recorded when that
@@ -1603,12 +1619,15 @@ class OwnEntryCheck:
     def require(self, path: Path) -> bool:
         """Check the entry at ``path``; nothing at the name passes.
 
-        Returns False when the entry is root's in ``~/.anton`` and the user
-        can't read it (`_RootEntry.PASSED_OVER`), a link of root's or an
-        administrator's among them: it is passed over, and nothing may read
-        it. True otherwise, nothing at the name included, and so is an entry
-        outside the checked folder that a link of root's kept with
-        everything below it leads to (`_judge_folder_outside`).
+        Returns False when the entry is root's in ``~/.anton`` and the check
+        passes it over (`_RootEntry.PASSED_OVER`): the user can't read it,
+        it is a file its group or others can write, or it is a link of
+        root's or an administrator's that leads nowhere anton takes. It
+        returns False too for root's file whose copy the kernel refused
+        (`_keep_roots_entry`). Nothing may read such an entry. True
+        otherwise, nothing at the name included, and so is an entry outside
+        the checked folder that a link of root's kept with everything below
+        it leads to (`_judge_folder_outside`).
 
         Any error reading the entry or its owner other than its being gone,
         such as EIO, refuses the folder with a message that says to try again
@@ -1819,15 +1838,16 @@ def check_private_tree_once(
     In ``~/.anton`` an entry root made there counts as the user's when the
     user can use it, and a file of root's in a folder of the user's is
     replaced with the user's own copy (`_keep_roots_entry`); one the user
-    can't read is passed over, never entered or read, and recorded
-    (`left_unread`), so it refuses nothing (`_Owners.root_entry`). A link
-    with one name that root or an administrator made there is never
-    followed either, but where it leads is judged, as `OwnEntryCheck`
-    judges it (`_resolve_roots_link`): the walk takes it when that is the
-    user's own entry, or root's or an administrator's that no group or
-    other account can write and that the user can read, through no folder
-    another account can write; passes it over and records it when it leads
-    where the user can't read, or nowhere; and refuses the folder
+    can't read, and root's file that its group or others can write, is
+    passed over, never entered or read, and recorded (`left_unread`), so it
+    refuses nothing (`_Owners.root_entry`). A link with one name that root
+    or an administrator made there is never followed either, but where it
+    leads is judged, as `OwnEntryCheck` judges it (`_resolve_roots_link`):
+    the walk takes it when that is the user's own entry, or root's or an
+    administrator's that no group or other account can write and that the
+    user can read, through no folder another account can write; passes it
+    over and records it when it leads where the user can't read, to an
+    entry its group or others can write, or nowhere; and refuses the folder
     (`_roots_link_refused`) when it leads through a folder another account
     can write, or to an entry another account owns.
 
@@ -1878,10 +1898,11 @@ def check_private_tree_once(
     another entry has taken since, is passed over, and the walk then leaves
     no marker, so the next visit walks again.
 
-    An entry of root's in ``~/.anton`` the user can't read leaves no marker
-    either, since the walk never saw what it holds: each later process walks
-    again, so the start records the entry (`left_unread`) and names it at
-    every start until the user owns it. A process walks such a folder once
+    An entry of root's in ``~/.anton`` that the walk passes over, or root's
+    file whose copy the kernel refused, leaves no marker either, since the
+    walk never saw what it holds: each later process walks again, so the
+    start records the entry (`left_unread`) and names it at every start
+    until the user owns it. A process walks such a folder once
     (`_WALKED_PAST_UNREAD`). Root's file at a marker's name is no marker, and
     the walk leaves it as it is.
 

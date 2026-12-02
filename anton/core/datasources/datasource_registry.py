@@ -167,7 +167,8 @@ class DatasourceRegistry:
         self._engines = _parse_file(self._BUILTIN_PATH)
         # A ~/.anton the CLI refused may be another account's, and an engine
         # there names packages to install and code to run as the user. A file
-        # of root's the user can't read was passed over, and lends nothing.
+        # of root's the check passed over, such as one the user can't read or
+        # one its group or others can write, lends nothing.
         if anton_dir_refused(self._USER_PATH.parent) or left_unread(self._USER_PATH):
             return
         for slug, engine in _parse_file(

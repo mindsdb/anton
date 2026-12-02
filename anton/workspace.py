@@ -104,7 +104,8 @@ def append_env_flag(*, env_path: Path, key: str) -> None:
     On a filesystem that keeps no modes, or records no owner, the file keeps
     its mode after a warning, and the flag is written. Any other chmod error
     raises PrivateFolderRefused, naming the file, and nothing is written, as
-    it is for a file of root's the user can't read (`left_unread`).
+    it is for a file of root's the check of ``~/.anton`` passed over
+    (`left_unread`).
     """
     if left_unread(env_path):
         raise root_leftover_refused(path=env_path)
@@ -486,8 +487,9 @@ class Workspace:
         ``.anton``, a hard link, or anything but a regular file raises
         OSError: a host that runs unlocked would otherwise read another
         person's file through a link left in the project. A file of root's
-        in ``~/.anton`` that the user can't read, which the check of the
-        folder passed over (`left_unread`), reads as missing.
+        in ``~/.anton`` that the check of the folder passed over
+        (`left_unread`), such as one the user can't read or one its group or
+        others can write, reads as missing.
         """
         if left_unread(path):
             return None
@@ -547,7 +549,8 @@ class Workspace:
         A ``.anton`` the CLI's start refused (`refuse_anton_dir_env`), such as
         one another account owns, lends nothing: its ``.env`` is not read, so
         `apply_env_to_process` promotes nothing from it. Nor does a ``.env``
-        of root's the user can't read (`_read_own_file`).
+        of root's that the check of ``~/.anton`` passed over
+        (`_read_own_file`).
         """
         result: dict[str, str] = {}
         if anton_dir_refused(self._anton_dir):
@@ -602,7 +605,7 @@ class Workspace:
         else:
             self._anton_dir.mkdir(parents=True, exist_ok=True)
         if left_unread(self._env_file):
-            # Root's, and the user can't read it: rewriting it would drop what it holds.
+            # Root's, and passed over: rewriting it would drop what it holds.
             raise root_leftover_refused(path=self._env_file)
 
         # Read existing lines

@@ -13,8 +13,8 @@ class SessionStore:
 
     From the home folder ``sessions`` is ``~/.anton/sessions``, where the
     check of ``~/.anton`` may have passed over a folder or a file of root's
-    the user can't read (`left_unread`). The readers treat such an entry as
-    absent.
+    the user can't read, or a file of root's its group or others can write
+    (`left_unread`). The readers treat such an entry as absent.
     """
 
     def __init__(self, base_dir: Path) -> None:
