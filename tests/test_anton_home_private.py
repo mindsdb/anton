@@ -4369,6 +4369,43 @@ def test_a_link_root_left_to_a_name_missing_from_a_sticky_folder_refuses_the_hom
     assert not left_unread(link)
 
 
+@pytest.mark.parametrize("code", [errno.EIO, errno.EACCES], ids=["EIO", "EACCES"])
+def test_a_failed_look_into_a_sticky_folder_on_the_way_of_roots_link_is_no_refusal_of_the_link(
+    home, tmp_path, seen_with, monkeypatch, code
+):
+    """Only a name missing from a sticky folder is one another account could make, so only that refuses root's link.
+
+    An error such as EIO says nothing about who could change what the link
+    leads to, so the walk says to try again, and the user keeps a working
+    link. One the user can't look past, EACCES, reads nothing, so the link
+    is passed over alone, as behind any other folder.
+    """
+    from anton.utils.private_dir import PrivateFolderRefused, left_unread
+
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    os.chmod(shared, 0o1777)
+    seen_with(shared, st_uid=0)
+    record = _roots_record(shared / "postgres-prod", seen_with)
+    link = _vault_link_root_left(home, to=record, seen_with=seen_with)
+    seen_lstat = os.lstat
+
+    def lstat_failing_at_the_record(path, *args, **kwargs):
+        if not isinstance(path, int) and os.fspath(path) == str(record):
+            raise OSError(code, os.strerror(code), str(path))
+        return seen_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", lstat_failing_at_the_record)
+
+    if code == errno.EIO:
+        with pytest.raises(PrivateFolderRefused, match="Try again") as refused:
+            _walk_home_once(home)
+        assert "chown" not in str(refused.value) and "made in ~/.anton" not in str(refused.value)
+    else:
+        _walk_home_once(home)
+        assert left_unread(link)
+
+
 def test_a_link_root_left_to_an_administrators_entry_in_a_sticky_folder_refuses_the_home(
     home, tmp_path, seen_with, account_directory
 ):

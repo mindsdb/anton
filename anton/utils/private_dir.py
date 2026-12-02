@@ -2644,8 +2644,9 @@ def _follow_link(*, start: str, text: str) -> _LinkEnd | _RootLink:
     write refuses the link, except a sticky folder such as ``/tmp`` that
     only its write bits open, which passes when the entry at the name is
     root's or the user's, since there only an entry's owner can rename or
-    remove it. A name missing from such a sticky folder refuses the link
-    too, since another account could make it. Each link on the way is
+    remove it. A name missing from such a sticky folder (ENOENT or ENOTDIR)
+    refuses the link too, since another account could make it; any other
+    error looking it up there is taken as below. Each link on the way is
     followed by its text (readlink), whoever owns it, up to `_MAX_LINKS`
     links in all: a link's text can't change, and only the writers of its
     folder, which passed, could replace it. cowork's ``resolveRootsLink``
@@ -2680,8 +2681,8 @@ def _follow_link(*, start: str, text: str) -> _LinkEnd | _RootLink:
             entry = os.path.join(here, step)
             try:
                 st = os.lstat(entry)
-            except OSError:
-                if passage is _Passage.STICKY:
+            except OSError as exc:
+                if passage is _Passage.STICKY and exc.errno in (errno.ENOENT, errno.ENOTDIR):
                     # Another account that can write the folder could make what is missing.
                     return _RootLink.REFUSED
                 raise
