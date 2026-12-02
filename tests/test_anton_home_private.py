@@ -8276,8 +8276,8 @@ def test_the_mount_table_says_which_filesystems_no_mount_can_write(monkeypatch, 
     superblock here while another machine, that program, the host or a
     lower folder changes the files, so none of them counts. Nor does a
     filesystem read from an image file or a program through a loop or NBD
-    device, as udisks mounts an image, or through a device-mapper device
-    or a partition built on one, since an account that can write the image
+    device, as udisks mounts an image, or through a device-mapper or RAID
+    device or a partition built on one, since an account that can write the image
     file changes it, and nor does one whose device ``/sys`` doesn't show,
     such as an erofs mounted from a file. btrfs numbers its own devices, so
     its source names the disk.
@@ -8300,6 +8300,9 @@ def test_the_mount_table_says_which_filesystems_no_mount_can_write(monkeypatch, 
             "virtual/block/nbd0": ("43:0", ()),
             "virtual/block/dm-0": ("253:0", ("virtual/block/loop1",)),
             "virtual/block/dm-1": ("253:1", ("pci/block/sda/sda3",)),
+            "virtual/block/loop3": ("7:3", ()),
+            "virtual/block/md0": ("9:0", ("virtual/block/loop3",)),
+            "virtual/block/md0/md0p1": ("259:1", ()),
         },
     )
     table = "\n".join(
@@ -8315,6 +8318,7 @@ def test_the_mount_table_says_which_filesystems_no_mount_can_write(monkeypatch, 
             "47 21 0:47 / /mnt/btrfs ro,relatime - btrfs /dev/sdb1 ro,subvol=/",
             "48 21 0:48 / /mnt/btrfs-image ro,relatime - btrfs /dev/loop2 ro,subvol=/",
             "49 21 8:4 / /mnt/unseen ro,relatime - ext4 /dev/sda4 ro",
+            "57 21 259:1 / /mnt/raid ro,relatime - ext4 /dev/md0p1 ro",
             "56 21 0:56 / /mnt/file ro,relatime - erofs /srv/shared/image.erofs ro",
             "50 21 0:50 / /mnt/team ro,relatime - nfs4 server:/export ro,vers=4.2,addr=10.0.0.2",
             "51 21 0:51 / /mnt/share ro,relatime - cifs //server/share ro,vers=3.1.1",
@@ -8330,7 +8334,7 @@ def test_the_mount_table_says_which_filesystems_no_mount_can_write(monkeypatch, 
     assert _read_only_superblock_in(table, device=os.makedev(253, 1)) is True
     assert _read_only_superblock_in(table, device=os.makedev(0, 47)) is True
     assert _read_only_superblock_in(table, device=os.makedev(9, 9)) is False
-    for read_from_an_image in [(7, 0), (259, 0), (253, 0), (43, 0), (0, 48), (8, 4), (0, 56)]:
+    for read_from_an_image in [(7, 0), (259, 0), (253, 0), (259, 1), (43, 0), (0, 48), (8, 4), (0, 56)]:
         assert _read_only_superblock_in(table, device=os.makedev(*read_from_an_image)) is False, read_from_an_image
     for minor in range(50, 56):
         assert _read_only_superblock_in(table, device=os.makedev(0, minor)) is False, minor
