@@ -42,8 +42,10 @@ def check_and_update(console, settings) -> bool:
     Returns True if an update was applied and the process should restart.
 
     It doesn't check while a ``.env`` of the settings went unread this run,
-    as when the start refused ``~/.anton``, or once a settings read left one
-    out (`anton.config.settings.settings_may_be_unread`):
+    as when the start refused ``~/.anton``, or once the start's check
+    refused one, or a later check of one, for a settings read, the
+    workspace's read or a save, left it out because it refused it or
+    couldn't finish (`anton.config.settings.settings_may_be_unread`):
     ``ANTON_DISABLE_AUTOUPDATES`` saved there would go unseen.
     """
     import os

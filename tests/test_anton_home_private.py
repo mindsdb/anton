@@ -2666,10 +2666,10 @@ def test_the_write_bits_count_unless_no_mount_can_write_the_filesystem(
     EROFS and reports the device of the folder it shows, which another
     account still writes through its own path, so the user's ``.env`` there
     that others can write loaded. The bits now don't count only where no
-    mount can write the filesystem (`_no_mount_can_write`): its superblock
-    is read-only on Linux, or the mount is the volume itself on macOS. Any
-    other reason it can't make the probe, such as EACCES in a folder the
-    user can't write, leaves the bits counting.
+    mount can write the filesystem (`_no_mount_can_write`): a local one
+    whose superblock is read-only on Linux, or a local volume's read-only
+    mount on macOS. Any other reason it can't make the probe, such as
+    EACCES in a folder the user can't write, leaves the bits counting.
     """
     from anton.config import settings as settings_mod
     from anton.utils import private_dir

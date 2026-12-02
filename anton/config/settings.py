@@ -474,8 +474,9 @@ def _checked_env_file(path: Path) -> _CheckedEnvFile:
     A refusal of ``~/.anton`` there would otherwise leave the rest of the
     process without its memory, vault and skills. Each of these turns
     analytics and the update check off for the rest of the process
-    (`settings_may_be_unread`), since the settings this read builds hold the
-    defaults in place of what the file holds. The record of each of them
+    (`settings_may_be_unread`), whichever reader asked: settings built from
+    a read that left the file out hold the defaults in place of what it
+    holds. The record of each of them
     carries the refusal (`env_refusal`), so a writer saves nothing into a
     file the check left out (`env_text_to_rewrite`).
     """
@@ -520,15 +521,22 @@ def home_settings_unread() -> bool:
 def settings_may_be_unread() -> bool:
     """Whether a setting this run uses may have gone unread, so an opt-out saved with it went unseen.
 
-    That holds while `home_settings_unread` does, and once a ``.env`` of the
-    chain was left out in this process (`_ENV_FILES_LEFT_OUT`): by the
-    start's refusal of the file, or by a settings read whose check refused
-    it or couldn't finish. It holds for the rest of the process, even once
-    a later read takes the file: a settings object built from the read that
-    left it out holds the defaults in its place, such as
-    ``analytics_enabled=True``, and `anton.core.memory.cortex` keeps one such
-    object for the whole process. `anton.analytics.send_event` sends nothing
-    and `anton.updater.check_and_update` doesn't check while this holds, so
+    That holds while `home_settings_unread` does, and once a ``.env`` the
+    settings' check covers was left out in this process
+    (`_ENV_FILES_LEFT_OUT`): a ``.env`` of the chain, or a workspace's
+    ``.anton/.env`` that `checked_env_text` reads, such as a project's that
+    ``--folder`` names. That is by the start's refusal of the file, or by a
+    later check of it (`_checked_env_file`) that refused it or couldn't
+    finish, whichever reader asked: a settings read, the workspace's read,
+    `vault_key`, setup's `env_refusal` or a save's `env_text_to_rewrite`. It
+    holds for the rest of the process, even once a later read takes the
+    file: a settings object built from the read that left it out holds the
+    defaults in its place, such as ``analytics_enabled=True``, and
+    `anton.core.memory.cortex` keeps one such object for the whole process.
+    A check made for another reader leaves no settings without the file,
+    but it turns analytics off all the same, which fails safe.
+    `anton.analytics.send_event` sends nothing and
+    `anton.updater.check_and_update` doesn't check while this holds, so
     ``ANTON_ANALYTICS_ENABLED=false`` or ``ANTON_DISABLE_AUTOUPDATES=true``
     in any ``.env`` of the chain, such as ``~/.anton/.env`` or
     ``~/.cowork/.env``, never goes unseen. A check at the start that couldn't

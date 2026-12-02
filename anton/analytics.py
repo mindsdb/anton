@@ -670,13 +670,13 @@ def send_event(settings: "AntonSettings", action: str, **extra: str) -> None:
 
     Nothing is sent while a ``.env`` of the settings went unread this run,
     as when the start refused ``~/.anton``, or once the start's check
-    refused a ``.env`` of the chain, such as ``~/.anton/.env`` or
-    ``~/.cowork/.env``, or a settings read left one out because its check
-    refused it or couldn't finish
-    (`anton.config.settings.settings_may_be_unread`): an opt-out saved
-    there would go unseen, and ``settings`` may come from that read. Every
-    sender goes through here, including the ones that build a fresh
-    ``AntonSettings()``.
+    refused a ``.env`` it covers, such as ``~/.anton/.env`` or
+    ``~/.cowork/.env``, or a later check of one, for a settings read, the
+    workspace's read or a save, left it out because it refused it or
+    couldn't finish (`anton.config.settings.settings_may_be_unread`): an
+    opt-out saved there would go unseen, and ``settings`` may come from
+    that read. Every sender goes through here, including the ones that
+    build a fresh ``AntonSettings()``.
     """
     try:
         if not settings.analytics_enabled:
