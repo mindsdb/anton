@@ -873,10 +873,16 @@ def _say_what_root_left() -> None:
     (`anton.utils.private_dir.CHOWN_COMMAND`), whose trailing slash makes
     chown follow a ``~/.anton`` that is the user's link. Once the user owns
     a file another account could have written, anton reads it like any
-    other, so the line asks the user to check those first. Nothing is said
-    for a ``~/.anton`` the start refused, which has its own line.
+    other, so the line asks the user to check those first. The command also
+    makes the user's each link of root's or an administrator's that the
+    check of the entries anton reads took and that leads outside
+    ``~/.anton`` to an entry that is not the user's
+    (`anton.utils.private_dir.roots_links_out`), and the check takes the
+    user's own link only to the user's own entry, so the line names those
+    links and says to delete or replace them first. Nothing is said for a
+    ``~/.anton`` the start refused, which has its own line.
     """
-    from anton.utils.private_dir import CHOWN_COMMAND, anton_dir_refused, root_leftovers
+    from anton.utils.private_dir import CHOWN_COMMAND, anton_dir_refused, root_leftovers, roots_links_out
 
     leftovers = root_leftovers()
     if not leftovers or anton_dir_refused(Path.home() / ".anton"):
@@ -884,12 +890,23 @@ def _say_what_root_left() -> None:
     names = ", ".join(leftover.shown for leftover in leftovers[:_ROOT_ENTRIES_NAMED])
     if len(leftovers) > _ROOT_ENTRIES_NAMED:
         names += f" and {len(leftovers) - _ROOT_ENTRIES_NAMED} more"
+    links = roots_links_out()
+    before = ""
+    if links:
+        shown_links = ", ".join(links[:_ROOT_ENTRIES_NAMED])
+        if len(links) > _ROOT_ENTRIES_NAMED:
+            shown_links += f" and {len(links) - _ROOT_ENTRIES_NAMED} more"
+        before = (
+            f"The command also makes these links of root's or an administrator's yours: {shown_links}. They lead "
+            "outside ~/.anton to entries that aren't yours, and anton won't use ~/.anton with a link of yours "
+            "that does, so delete or replace them first. "
+        )
     console.print(
         f"[anton.muted]  These entries in ~/.anton belong to root or an administrator, as running anton with sudo can "
         f"leave them: "
         f"{escape(names)}. anton skips the ones you can't read and the ones another account could have written, "
         f"and it can't save into a folder of root's. Check what the ones another account could have written hold "
-        f"before you make them yours, since anton reads them once they are. To make them yours, run: "
+        f"before you make them yours, since anton reads them once they are. {escape(before)}To make them yours, run: "
         f"{escape(CHOWN_COMMAND)}[/]"
     )
 

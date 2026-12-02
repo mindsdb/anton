@@ -4331,6 +4331,45 @@ def test_a_skills_link_root_left_to_a_library_whose_file_has_a_second_name_loads
     assert [summary["label"] for summary in SkillStore(root=home / ".anton" / "skills").list_summaries()] == ["report"]
 
 
+@pytest.mark.parametrize("library", ["roots", "the-users"])
+def test_the_start_line_names_a_link_of_roots_to_a_library_outside_that_its_command_would_make_refused(
+    home, tmp_path, seen_with, env_chain_here, library
+):
+    """The command makes root's links in ~/.anton the user's, and anton takes the user's own link only to the user's own entry.
+
+    Root's link ~/.anton/skills -> /opt/skills counts, but once the command
+    makes it the user's link to root's library, the next start refuses all
+    of ~/.anton for it. So the line that gives the command names that link
+    first. Root's link to the user's own library stays usable after the
+    command, so the line doesn't name it.
+    """
+    from anton.config import settings as settings_mod
+
+    if library == "roots":
+        target = _roots_folder_outside(tmp_path, seen_with, "skills")
+    else:
+        target = tmp_path / "my-skills"
+        target.mkdir()
+    _roots_link_in_home(home, "skills", to=target, seen_with=seen_with)
+    notes = home / ".anton" / "notes.txt"
+    notes.write_text("root's\n")
+    os.chmod(notes, 0o600)
+    seen_with(notes, st_uid=0)
+    env_chain_here[:] = settings_mod._build_env_files()
+
+    result = _boot_cli(["--no-update", "version"])
+
+    assert result.exit_code == 0, result.output
+    line = _root_line(result.output)
+    assert os.path.join(".anton", "notes.txt") in line
+    warning = (
+        "The command also makes these links of root's or an administrator's yours: "
+        f"{os.path.join('.anton', 'skills')}. They lead outside ~/.anton to entries that aren't yours, and anton "
+        "won't use ~/.anton with a link of yours that does, so delete or replace them first."
+    )
+    assert (warning in line) is (library == "roots")
+
+
 def test_a_link_root_left_that_loops_is_passed_over(home, seen_with):
     """Past 40 links the resolution stops, as the kernel's does, and reads nothing."""
     from anton.utils.private_dir import left_unread

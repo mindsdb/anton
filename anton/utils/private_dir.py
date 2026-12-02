@@ -1252,6 +1252,36 @@ def _below_a_root_leftover(key: str) -> bool:
     return False
 
 
+#: The links of root's or an administrator's that `OwnEntryCheck` took in
+#: ``~/.anton`` and that lead outside it to an entry that is not the user's,
+#: by `_anton_dir_key`, with how messages name each (`roots_links_out`).
+_ROOTS_LINKS_OUT: dict[str, str] = {}
+
+
+def _note_roots_link_out(*, path: Path, shown: str) -> None:
+    """Record ``path``, a link of root's or an administrator's that `OwnEntryCheck` took, when it leads outside ``~/.anton`` to an entry that is not the user's (`roots_links_out`)."""
+    try:
+        target = os.stat(path)
+    except OSError:
+        return
+    if target.st_uid != os.getuid() and not _in_home_anton(Path(os.path.realpath(path))):
+        _ROOTS_LINKS_OUT[_anton_dir_key(path)] = shown
+
+
+def roots_links_out() -> list[str]:
+    """How messages name each link of root's or an administrator's that the check of the entries anton reads in ``~/.anton`` took, and that leads outside it to an entry that is not the user's.
+
+    An example is ``~/.anton/skills -> /opt/skills``, a library an
+    administrator installed. `CHOWN_COMMAND` makes such a link the user's,
+    and the check takes the user's own link only when it leads to the
+    user's own entry, so the next start would refuse ``~/.anton`` for it.
+    The CLI's start line names these links beside the command
+    (`anton.cli._say_what_root_left`), so the user can delete or replace
+    them first.
+    """
+    return [shown for _key, shown in sorted(_ROOTS_LINKS_OUT.items())]
+
+
 def root_leftovers() -> list[RootLeftover]:
     """The entries of root's, and the links of an administrator's, that this process's checks of ``~/.anton`` left as they are, each below no other one.
 
@@ -1765,6 +1795,7 @@ class OwnEntryCheck:
             if root_entry is _RootEntry.KEPT:
                 # Root's or an administrator's, and where it leads is kept (`_Owners.take`).
                 self._roots_links.add(path)
+                _note_roots_link_out(path=path, shown=shown)
                 return True
             if not owned and self._owners.at_home and is_administrator(st.st_uid):
                 # Root's or an administrator's link that the root rule doesn't

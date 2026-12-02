@@ -681,6 +681,7 @@ def _no_refused_anton_dirs() -> Iterator[None]:
     settings._CHECKED_ENV_FILES = {}
     settings._ENV_CHAIN_CHECKED = False
     private_dir._WALKED_PAST_UNREAD.clear()
+    private_dir._ROOTS_LINKS_OUT.clear()
     if private_dir._REFUSED_ANTON_DIRS or private_dir._ROOT_LEFTOVERS:
         private_dir._REFUSED_ANTON_DIRS.clear()
         private_dir._ROOT_LEFTOVERS.clear()
