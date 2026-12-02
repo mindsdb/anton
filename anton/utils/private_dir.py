@@ -1348,12 +1348,14 @@ def _keep_roots_entry(
     user can't replace them: anton reads them but can't save into them. So
     is a file in a folder a link of the user's leads to outside
     ``~/.anton``, such as ``~/.anton/memory -> ~/notes``, whose files keep
-    their inode and mode, and a file on another filesystem or mount, such as
-    a folder bind-mounted at ``~/.anton/skills``
-    (`OwnEntryCheck._on_the_folders_mount`), whose file has a name outside
-    ``~/.anton`` too. They are recorded (`root_leftovers`), and so is a
+    their inode and mode. They are recorded (`root_leftovers`), and so is a
     file whose copy couldn't be made, such as on a full disk, after a
-    warning. A copy that fails with EACCES or EPERM says the user can't
+    warning. The checks don't call this for root's entry on another
+    filesystem or mount, such as a folder bind-mounted at
+    ``~/.anton/skills`` (`OwnEntryCheck._on_the_folders_mount`,
+    `_TreeWalk._on_the_walks_mount`): its names sit outside ``~/.anton``
+    too, so they leave it as it is, and out of `root_leftovers`, whose
+    command would change what the mount holds. A copy that fails with EACCES or EPERM says the user can't
     read the file after all, whatever its mode and the kernel's first answer
     said, so that file is recorded as unread (`left_unread`), no reader
     takes it, and this returns True: the one-time walk then leaves no
@@ -1613,8 +1615,9 @@ class OwnEntryCheck:
       is: a link's target outside the folder keeps its inode and mode. So
       is a file on another filesystem or, on Linux, another mount, such as a
       folder from elsewhere bind-mounted at ``~/.anton/skills``
-      (`_on_the_folders_mount`), and root's file there is recorded
-      (`root_leftovers`) instead of copied.
+      (`_on_the_folders_mount`). Root's folder or file there is neither
+      copied nor recorded (`root_leftovers`), since `CHOWN_COMMAND` would
+      change what the mount holds, whose names sit outside the folder.
 
     Who counts as the user is `_Owners`' rule: on a filesystem that records no
     owner, the owner comparisons are skipped, for the reason `make_private_dir`
@@ -1731,13 +1734,20 @@ class OwnEntryCheck:
         if root_entry is _RootEntry.KEPT:
             if self._cut_names:
                 try:
+                    on_the_folders_mount = self._on_the_folders_mount(path=path, st=st)
                     in_users_folder = (
-                        os.stat(path.parent).st_uid == os.getuid()
+                        on_the_folders_mount
+                        and os.stat(path.parent).st_uid == os.getuid()
                         and self._inside_folder(path.parent)
-                        and self._on_the_folders_mount(path=path, st=st)
                     )
                 except OSError as exc:
                     raise _owner_check_unfinished(path=path, what=shown, cause=exc) from exc
+                if not on_the_folders_mount:
+                    # Such as root's folder bind-mounted at ~/.anton/skills, or a
+                    # file in one: left as it is, and out of root_leftovers, since
+                    # the command would change what the mount holds, whose names
+                    # sit outside ~/.anton.
+                    return True
                 if _keep_roots_entry(path=path, st=st, shown=shown, in_users_folder=in_users_folder):
                     # The kernel refused the copy: unread, as an entry passed over is.
                     self._passed_over.add(path)
@@ -1771,9 +1781,10 @@ class OwnEntryCheck:
         ``~/.anton/skills``, keeps the device of the filesystem it comes
         from, so on Linux its mount ID is compared too (`_path_mount`). A
         file there has a name outside the checked folder, which a copy or a
-        cut would change, so `require` leaves such a file as it is. The
-        folder's device and mount are read once, past a link its own name
-        may be.
+        cut would change, so `require` leaves such a file as it is, and
+        leaves root's entry there out of `root_leftovers`, since the command
+        that gives the user root's entries would change it too. The folder's
+        device and mount are read once, past a link its own name may be.
         """
         if self._folder_mount is None:
             real = os.path.realpath(self._folder)
@@ -1883,8 +1894,11 @@ def check_private_tree_once(
     junction, and compares each entry's owner before its device, in this
     order for ``~/.anton`` and a project's ``.anton`` alike: a folder another
     device is mounted on is refused when another account owns its top
-    folder, and otherwise passed but not entered. It refuses, naming the
-    entry:
+    folder, and otherwise passed but not entered. Root's top folder there is
+    left out of `root_leftovers`, and so is one a Linux bind mount of the
+    same device puts there (`_TreeWalk._on_the_walks_mount`): the command
+    that gives the user root's entries would change what the mount holds.
+    It refuses, naming the entry:
 
     - one another account owns; a link counts by its own owner;
     - one it can't read, as possibly another account's: only an account that
@@ -2313,15 +2327,19 @@ class _TreeWalk:
                 # judged by where it leads (`_Owners.take`), and kept.
                 continue
             if stat.S_ISDIR(st.st_mode):
-                if roots:
-                    _keep_roots_entry(path=path, st=st, shown=shown, in_users_folder=False)
                 # After the owner: a mounted folder's top is checked, never entered.
-                if st.st_dev == self._root.st.st_dev:
-                    below.append((name, st))
+                if st.st_dev != self._root.st.st_dev:
+                    continue
+                if roots and self._on_the_walks_mount(folder=folder, name=name):
+                    # Root's folder at a mount's top is left out of root_leftovers:
+                    # the command would change what the mount holds, whose names
+                    # sit outside ~/.anton.
+                    _keep_roots_entry(path=path, st=st, shown=shown, in_users_folder=False)
+                below.append((name, st))
             elif st.st_dev == self._root.st.st_dev and stat.S_ISREG(st.st_mode) and (
                 roots or (st.st_nlink > 1 and not is_own_hard_link(st))
             ):
-                if self._mount is not None and _path_mount(name, dir_fd=folder.fd) != self._mount:
+                if not self._on_the_walks_mount(folder=folder, name=name):
                     continue
                 if roots:
                     in_users_folder = folder.st.st_uid == os.getuid()
@@ -2332,6 +2350,20 @@ class _TreeWalk:
                     _give_single_name(path=folder.entry(name), st=st, shown=shown, folder=folder)
         below.reverse()
         return below
+
+    def _on_the_walks_mount(self, *, folder: _TreeFolder, name: str) -> bool:
+        """Whether the entry ``name`` in ``folder`` sits on the walked folder's own Linux mount, as a bind mount on the same device does not.
+
+        True where the walk's folder has no mount ID (`_mount_id`), where
+        devices alone tell mounts apart. Any error reading the ID refuses the
+        folder with the walk's message that says to try again.
+        """
+        if self._mount is None:
+            return True
+        try:
+            return _path_mount(name, dir_fd=folder.fd) == self._mount
+        except OSError as exc:
+            raise self._unfinished(exc) from exc
 
     def _close_to_other_accounts(self, folder: _TreeFolder) -> None:
         """Take the group and other bits off ``folder``, through its descriptor, before the walk lists it.

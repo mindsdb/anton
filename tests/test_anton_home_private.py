@@ -5086,8 +5086,9 @@ def test_the_named_entry_check_leaves_a_file_on_a_folder_bind_mounted_into_the_h
 
     Its files have names outside the home. A cut of the user's two-name file
     or a copy of root's file would change what that outside name sees, so
-    the check of the entries anton reads leaves the file as it is, and the
-    start names root's file instead of copying it.
+    the check of the entries anton reads leaves the file as it is. The
+    start doesn't name root's file either: the command it would give
+    changes what the mount holds too.
     """
     from anton.utils.private_dir import anton_home, left_unread, root_leftovers
 
@@ -5116,8 +5117,45 @@ def test_the_named_entry_check_leaves_a_file_on_a_folder_bind_mounted_into_the_h
         0o644,
     )
     if owner == "root":
-        assert [leftover.shown for leftover in root_leftovers()] == [os.path.join(".anton", "skills", "report", "SKILL.md")]
+        assert root_leftovers() == []
         assert not left_unread(inside)
+
+
+@pytest.mark.parametrize(
+    ("check", "entry"), [("named-entry", "folder"), ("named-entry", "file"), ("walk", "folder")]
+)
+def test_an_entry_root_left_on_another_mount_in_the_home_is_left_out_of_the_start_line(
+    home, tmp_path, seen_with, check, entry
+):
+    """Root's folder at a mount's top in ~/.anton, or root's file on another mount, is kept, but never named with the command.
+
+    `sudo chown -R "$USER" ~/.anton/` has no option that stops at a mount
+    on Linux, so it would change the owner of what the mount holds, such as
+    a skills folder an administrator mounts there for every account. The
+    device stands in for the mount here; a Linux bind mount of the same
+    device is the bind_mount case above.
+    """
+    from anton.utils.private_dir import OwnEntryCheck, left_unread, root_leftovers
+
+    anton_dir = home / ".anton"
+    (anton_dir / "skills" / "report").mkdir(parents=True)
+    os.chmod(anton_dir, 0o700)
+    skill = anton_dir / "skills" / "report" / "SKILL.md"
+    skill.write_text("---\nname: report\ndescription: Writes the weekly report\n---\nbody\n")
+    os.chmod(skill, 0o644)
+    mounted = anton_dir / "skills" if entry == "folder" else skill
+    before = os.lstat(mounted)
+    seen_with(mounted, st_uid=0, st_dev=lambda device: device + 1)
+
+    if check == "named-entry":
+        assert OwnEntryCheck(folder=anton_dir, shown_from=home).require(mounted) is True
+    else:
+        _walk_home_once(home)
+
+    assert root_leftovers() == []
+    assert not left_unread(mounted)
+    after = os.lstat(mounted)
+    assert (after.st_ino, stat.S_IMODE(after.st_mode)) == (before.st_ino, stat.S_IMODE(before.st_mode))
 
 
 def test_a_second_name_of_roots_hosts_file_stays_refused(home):
