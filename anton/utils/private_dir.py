@@ -3772,8 +3772,8 @@ def _sddl_is_owner_only(*, sddl: str, user_sid: str) -> bool:
     fails the check the same way, wherever it sits: an entry with a
     condition, such as ``XA``, ``ZA`` or ``XD``, which could hold for any
     account, and any other callback entry (`_read_sddl`). So does a list
-    that can't be read whole. cowork-server's ``sddl_is_owner_only`` reads a
-    list by the same rule.
+    that can't be read whole. cowork's ``sddlIsOwnerOnly`` and
+    cowork-server's ``sddl_is_owner_only`` read a list by the same rule.
     """
     read = _read_sddl(sddl)
     if read is None or "P" not in read.flags:

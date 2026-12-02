@@ -793,10 +793,11 @@ def test_windows_leaves_an_owner_only_list_alone(tmp_path, icacls_calls, monkeyp
     assert (tmp_path / ".anton" / ".env").is_file()
 
 
-#: The SDDL fixture cases every repository that applies the owner-only list
-#: pins, so the copies can't drift: cowork's ``sddlIsOwnerOnly`` and
-#: cowork-server's list check read the same strings.
-_OWNER_ONLY = f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})"
+#: The owner-only list for `_USER`, the first of the SDDL rows below. cowork's
+#: ``sddlIsOwnerOnly`` and cowork-server's ``sddl_is_owner_only`` read a list
+#: by the same rule as `_sddl_is_owner_only`, and their own tests pin each of
+#: these rows with the same answer.
+_OWNER_ONLY =f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})"
 
 #: The account-domain SID of the machine the SDDL cases below run on: the
 #: user (`_USER`) is one of its accounts.
@@ -842,6 +843,30 @@ def machine_sid(monkeypatch):
     (f"D:PAI(A;OICI;0x1f01ff;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})", _USER, False),
     # SYSTEM and Administrators by their SIDs rather than the aliases Windows writes.
     (f"D:PAI(A;OICI;FA;;;S-1-5-18)(A;OICI;FA;;;S-1-5-32-544)(A;OICI;FA;;;{_USER})", _USER, True),
+    # An entry with a condition sits in parentheses of its own, and could hold
+    # for any account. The list is read whole, so it fails the check wherever
+    # it sits, whether it allows or denies.
+    (
+        f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})(XA;OICI;FA;;;WD;(Member_of {{SID(WD)}}))",
+        _USER,
+        False,
+    ),
+    (
+        f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})"
+        "(ZA;OICI;FA;bf967aba-0de6-11d0-a285-00aa003049e2;;WD;(Member_of {SID(WD)}))",
+        _USER,
+        False,
+    ),
+    (
+        f"D:PAI(XA;OICI;FA;;;WD;(Member_of {{SID(WD)}}))(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})",
+        _USER,
+        False,
+    ),
+    (
+        f"D:PAI(XD;OICI;FA;;;WD;(Member_of {{SID(WD)}}))(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})",
+        _USER,
+        False,
+    ),
 ])
 def test_an_owner_only_list_is_read_from_its_sddl(machine_sid, sddl, user_sid, expected):
     """Protected, nothing inherited, full control for SYSTEM, Administrators
