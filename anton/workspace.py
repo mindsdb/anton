@@ -15,7 +15,12 @@ import stat
 from datetime import datetime
 from pathlib import Path
 
-from anton.config.settings import AntonSettings
+from anton.config.settings import (
+    AntonSettings,
+    checked_env_text,
+    env_chain_checked,
+    refuse_saving_into_left_out_env,
+)
 from anton.utils.nofollow import create_text_nofollow, make_dirs_nofollow, read_text_nofollow
 from anton.utils.private_dir import (
     OwnEntryCheck,
@@ -110,10 +115,12 @@ def append_env_flag(*, env_path: Path, key: str) -> None:
     its mode after a warning, and the flag is written. Any other chmod error
     raises PrivateFolderRefused, naming the file, and nothing is written, as
     it is for a file of root's the check of ``~/.anton`` passed over
-    (`left_unread`).
+    (`left_unread`), and for the user's file the settings leave out because
+    another account can write it (`refuse_saving_into_left_out_env`).
     """
     if left_unread(env_path):
         raise root_leftover_refused(path=env_path)
+    refuse_saving_into_left_out_env(env_path)
     existing = env_path.read_text(encoding="utf-8") if env_path.is_file() else ""
     if key in existing:
         return
@@ -560,12 +567,20 @@ class Workspace:
         one another account owns, lends nothing: its ``.env`` is not read, so
         `apply_env_to_process` promotes nothing from it. Nor does a ``.env``
         of root's that the check of ``~/.anton`` passed over
-        (`_read_own_file`).
+        (`_read_own_file`). Once the process checked the settings' chain, as
+        the CLI's start and a host with a private workspace do, the file is
+        read as that check reads it (`anton.config.settings.checked_env_text`),
+        so nothing the settings leave out, such as the user's link to a file
+        another account can write, reaches ``os.environ``. A workspace that
+        refuses links keeps its own read, which refuses any link.
         """
         result: dict[str, str] = {}
         if anton_dir_refused(self._anton_dir):
             return result
-        text = self._read_own_file(self._env_file)
+        if env_chain_checked() and not self._refuse_links:
+            text = checked_env_text(self._env_file)
+        else:
+            text = self._read_own_file(self._env_file)
         if text is None:
             return result
         for line in text.splitlines():
@@ -617,6 +632,8 @@ class Workspace:
         if left_unread(self._env_file):
             # Root's, and passed over: rewriting it would drop what it holds.
             raise root_leftover_refused(path=self._env_file)
+        # Another account can write it: rewriting it would save that account's lines privately.
+        refuse_saving_into_left_out_env(self._env_file)
 
         # Read existing lines
         lines: list[str] = []
@@ -653,6 +670,7 @@ class Workspace:
             self.make_anton_dir_private()
         if left_unread(self._env_file):
             raise root_leftover_refused(path=self._env_file)
+        refuse_saving_into_left_out_env(self._env_file)
 
         lines: list[str] = []
         found = False

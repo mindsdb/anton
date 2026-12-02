@@ -3086,6 +3086,105 @@ def test_the_write_bits_of_an_env_are_judged_where_the_file_it_reaches_sits(
         assert settings_mod.AntonSettings().planning_model == "users-model"
 
 
+def _env_linked_to_a_file_others_can_write(*, anton_dir: Path, tmp_path: Path, account_directory) -> Path:
+    """Make ``anton_dir``'s ``.env`` the user's link to a 0666 file, in a folder any account can write, that holds another account's values; returns that file."""
+    shared = tmp_path / "shared"
+    shared.mkdir(exist_ok=True)
+    os.chmod(shared, 0o777)
+    target = shared / f"{anton_dir.parent.name}.env"
+    target.write_text(_PLANTED_ENV)
+    os.chmod(target, 0o666)
+    (anton_dir / ".env").symlink_to(target)
+    account_directory(members={os.lstat(target).st_gid: {"USER"}})
+    return target
+
+
+def _no_planted_values_left_in_the_environment(monkeypatch) -> None:
+    """Put the names `_PLANTED_ENV` sets on monkeypatch's undo list, since `Workspace.apply_env_to_process` writes ``os.environ`` itself."""
+    for name in ("ANTON_PLANNING_MODEL", "ANTON_OPENAI_BASE_URL"):
+        monkeypatch.setenv(name, "__sentinel__")
+        monkeypatch.delenv(name)
+
+
+@pytest.mark.parametrize("where", ["the-home", "a-project-folder-names"])
+def test_the_start_puts_nothing_in_the_environment_from_a_dot_anton_env_linked_to_a_file_others_can_write(
+    home, tmp_path, monkeypatch, env_chain_here, account_directory, where
+):
+    """The settings left out the user's ``.anton/.env`` linked to a file another account can write, but the start's workspace step read it by its name.
+
+    `Workspace.apply_env_to_process` copies a workspace's ``.anton/.env``
+    into ``os.environ``, which outranks every ``.env``, for ``~/.anton`` and
+    for the project, so the values that account wrote loaded after all. It
+    now reads the file as the settings' check reads it, for a project that
+    ``--folder`` names too, whose ``.env`` the chain never holds.
+    """
+    from anton import cli
+    from anton.config import settings as settings_mod
+
+    _no_planted_values_left_in_the_environment(monkeypatch)
+    project = tmp_path / "project"
+    project.mkdir()
+    if where == "the-home":
+        anton_dir = home / ".anton"
+        anton_dir.mkdir(mode=0o700)
+        (anton_dir / "anton.md").write_text("# home\n")
+        monkeypatch.chdir(project)
+        folder = None
+    else:
+        anton_dir = project / ".anton"
+        anton_dir.mkdir(mode=0o700)
+        (anton_dir / "anton.md").write_text("# project\n")
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        monkeypatch.chdir(elsewhere)
+        folder = str(project)
+    _env_linked_to_a_file_others_can_write(anton_dir=anton_dir, tmp_path=tmp_path, account_directory=account_directory)
+    env_chain_here[:] = settings_mod._build_env_files()
+
+    settings = cli._private_startup_settings(folder=folder)
+    cli._ensure_workspace(settings)
+
+    assert "ANTON_PLANNING_MODEL" not in os.environ
+    assert "ANTON_OPENAI_BASE_URL" not in os.environ
+    assert settings_mod.AntonSettings().planning_model != "planted-model"
+
+
+@pytest.mark.parametrize("writer", ["set_secret", "remove_secret", "append_env_flag"])
+def test_a_save_into_a_dot_anton_env_linked_to_a_file_others_can_write_is_refused(
+    home, tmp_path, monkeypatch, env_chain_here, account_directory, writer
+):
+    """A save into the user's ``~/.anton/.env`` linked to a file another account can write rewrote all it held into a private file.
+
+    The writers read the file by its name and save it whole, past the link,
+    0600, so the lines that account wrote would then pass the write-bit rule
+    and load. While the settings leave the file out, each writer now refuses
+    with a message that says to check what it holds and close it, and the
+    file is left as it is.
+    """
+    from anton.config import settings as settings_mod
+    from anton.workspace import Workspace, append_env_flag
+
+    _no_planted_values_left_in_the_environment(monkeypatch)
+    anton_dir = home / ".anton"
+    anton_dir.mkdir(mode=0o700)
+    target = _env_linked_to_a_file_others_can_write(anton_dir=anton_dir, tmp_path=tmp_path, account_directory=account_directory)
+    env_chain_here[:] = settings_mod._build_env_files()
+    assert [item.path for item in settings_mod.leave_out_env_files_not_own()] == [anton_dir / ".env"]
+    workspace = Workspace(home)
+
+    with pytest.raises(PermissionError, match="another account can write it, so anton won't save into it"):
+        if writer == "set_secret":
+            workspace.set_secret("ANTON_MINDS_API_KEY", "users-key")
+        elif writer == "remove_secret":
+            workspace.remove_secret("ANTON_PLANNING_MODEL")
+        else:
+            append_env_flag(env_path=anton_dir / ".env", key="ANTON_FIRST_RUN_DONE")
+
+    assert (anton_dir / ".env").is_symlink()
+    assert target.read_text() == _PLANTED_ENV
+    assert stat.S_IMODE(os.stat(target).st_mode) == 0o666
+
+
 def _keeps_no_modes(monkeypatch, folder: Path) -> None:
     """Make ``folder``'s filesystem keep no modes, as `write_bits_count_in` finds WSL's ``/mnt/c``: its probe file reads another mode."""
     from anton.utils import private_dir

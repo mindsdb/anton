@@ -213,7 +213,9 @@ def left_out_until_changed(env_file: Path) -> bool:
     """Whether the settings leave ``env_file``, a ``.env`` of the chain, out until it changes (`_left_out_until_changed`), and it hasn't changed since.
 
     Such a file's folder isn't refused, so `anton.workspace.vault_key` asks
-    this too, and lends no key from it, as from a refused folder's.
+    this too, and lends no key from it, as from a refused folder's, and the
+    writers that rewrite what a ``.anton/.env`` holds refuse it
+    (`refuse_saving_into_left_out_env`).
     """
     record = _CHECKED_ENV_FILES.get(os.path.abspath(env_file))
     return (
@@ -222,6 +224,47 @@ def left_out_until_changed(env_file: Path) -> bool:
         and record.seen is not None
         and _still_the_file_read(path=env_file, seen=record.seen)
     )
+
+
+def env_chain_checked() -> bool:
+    """Whether this process checked the chain (`leave_out_env_files_not_own`), as the CLI's start and a host with a private workspace do."""
+    return _ENV_CHAIN_CHECKED
+
+
+def checked_env_text(env_file: Path) -> str | None:
+    """What ``env_file``, a workspace's ``.anton/.env``, holds, as the settings' check reads it (`_checked_env_file`); None when nothing is there or the check leaves it out.
+
+    `anton.workspace.Workspace.load_env` reads the file this way once the
+    process checked the chain (`env_chain_checked`), so
+    `anton.workspace.Workspace.apply_env_to_process` puts nothing in
+    ``os.environ``, which outranks every ``.env``, from a file the settings
+    leave out, such as the user's link from ``~/.anton/.env`` to a file
+    another account can write (`_refuse_env_others_can_write`). A project
+    that ``--folder`` names, whose ``.env`` the chain doesn't hold, gets the
+    same check. A check that couldn't finish leaves the file out of this
+    read only, with the settings' warning.
+    """
+    data = _checked_env_file(env_file).data
+    return None if data is None else data.decode("utf-8")
+
+
+def refuse_saving_into_left_out_env(env_file: Path) -> None:
+    """Raise PrivateFolderRefused when the settings leave ``env_file`` out until it changes (`left_out_until_changed`).
+
+    A writer that rewrites what a ``.anton/.env`` holds, such as
+    `anton.workspace.Workspace.set_secret`, reads the file by its name and
+    saves all of it into a private file, past a link at the name, which the
+    settings would then load: the lines another account wrote into a file
+    others can write would load with it. The message says to check what the
+    file holds and close it first.
+    """
+    if left_out_until_changed(env_file):
+        raise PrivateFolderRefused(
+            errno.EACCES,
+            f"{env_file} is yours, but another account can write it, so anton won't save into it. Check what it "
+            f"holds, then run chmod go-w {env_file} and try again",
+            str(env_file),
+        )
 
 
 def _left_out_record(exc: OSError, *, env_file: Path) -> _CheckedEnvFile:
