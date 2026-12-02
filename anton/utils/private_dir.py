@@ -2476,15 +2476,17 @@ def _judge_folder_outside(top: _LinkEnd, *, groups: frozenset[int], inside: str)
     changed: no mode, no copy, no record. A file with a second name counts
     like one with a single name, since every folder that holds it passed.
 
-    `_RootLink.REFUSED` as soon as one entry is, `_RootLink.PASSED_OVER`
-    when one entry is and none is refused, and `_RootLink.KEPT` otherwise.
-    Each folder is listed once, by its device and inode, so a link that
-    leads back into the tree ends there, and one that leads into the checked
+    The first entry found that doesn't count decides, each folder's entries
+    taken in sorted order, so the look into a large tree, such as a system
+    folder, stops there: `_RootLink.REFUSED` or `_RootLink.PASSED_OVER`, and
+    either reads nothing through the link. `_RootLink.KEPT` when every entry
+    counts. Each
+    folder is listed once, by its device and inode, so a link that leads
+    back into the tree ends there, and one that leads into the checked
     folder, which its own checks cover, is not listed. An entry gone since
-    its folder was listed is passed over, and a folder or an entry the user
+    its folder was listed is skipped, and a folder or an entry the user
     can't read passes the link over. Any other error is raised.
     """
-    found = _RootLink.KEPT
     pending = [top]
     listed: set[tuple[int, int]] = set()
     while pending:
@@ -2499,8 +2501,7 @@ def _judge_folder_outside(top: _LinkEnd, *, groups: frozenset[int], inside: str)
         except (FileNotFoundError, NotADirectoryError):
             continue
         except PermissionError:
-            found = _RootLink.PASSED_OVER
-            continue
+            return _RootLink.PASSED_OVER
         for name in names:
             path = os.path.join(folder.path, name)
             try:
@@ -2509,16 +2510,15 @@ def _judge_folder_outside(top: _LinkEnd, *, groups: frozenset[int], inside: str)
             except FileNotFoundError:
                 continue
             except PermissionError:
-                found = _RootLink.PASSED_OVER
-                continue
-            taken = end if isinstance(end, _RootLink) else _link_end_taken(end, groups=groups)
-            if taken is _RootLink.REFUSED:
+                return _RootLink.PASSED_OVER
+            if isinstance(end, _RootLink):
+                return end
+            taken = _link_end_taken(end, groups=groups)
+            if taken is not _RootLink.KEPT:
                 return taken
-            if taken is _RootLink.PASSED_OVER:
-                found = taken
-            elif isinstance(end, _LinkEnd) and stat.S_ISDIR(end.st.st_mode) and _outside(end.path, inside=inside):
+            if stat.S_ISDIR(end.st.st_mode) and _outside(end.path, inside=inside):
                 pending.append(end)
-    return found
+    return _RootLink.KEPT
 
 
 def _entry_unreadable(*, path: Path, shown: str) -> PrivateFolderRefused:
