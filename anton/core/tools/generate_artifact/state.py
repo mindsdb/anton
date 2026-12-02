@@ -97,13 +97,12 @@ GEN_WRITE_MAX_TOKENS: int = 20480
 # condition by following the concrete splitting recipe underneath it instead,
 # cutting a 33 687-character file that would have fit.
 #
-# Derived from the ratios measured on real bodies: the planning model, which
-# writes round 0, ran 1.57 / 1.78 / 1.99 characters per token across three runs;
-# the coding model 2.62 and 2.91. Taken at the planning model's worst,
-# 20480 * 1.57 is about 32 100, rounded down for the preamble and the tool call.
-# Deliberately conservative: overshooting costs the whole part (a body with no
-# end marker writes nothing), undershooting costs one extra round.
-REPLY_BODY_CHARS: int = 30_000
+# Measured 2026-12-02 through the gateway with the body in `write_file`'s
+# `content` argument, where JSON escaping costs tokens: Claude wrote 1.35-1.70
+# characters per output token, luna 2.93-3.10. 20480 * 1.35 is about 27 600;
+# rounded down with ~13% margin. Overshooting costs the whole part (a cut
+# `write_file` writes nothing), undershooting costs one extra round.
+REPLY_BODY_CHARS: int = 24_000
 
 # The builder's own model and effort, which the host passes in the process
 # environment.
