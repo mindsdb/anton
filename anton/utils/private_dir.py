@@ -2648,7 +2648,11 @@ def _remove_folders_others_could_write(*, root: _TreeFolder, names: tuple[str, .
     One warning names the removal. A folder that can't be removed, such as
     one holding an entry another account owns, refuses ``root`` with a
     message that names it and says to remove it, and the walk then leaves no
-    marker, so the next visit tries again.
+    marker, so the next visit tries again. In ``~/.anton``, when a folder of
+    root's in it stops the removal (`_RemovalBlocked`), as running anton
+    with sudo can leave one that holds a file every account can write, the
+    user can't remove it either, so the message gives the command that makes
+    it the user's (`CHOWN_COMMAND`) instead: the next start then removes it.
 
     In ``~/.anton`` a folder of root's that the user can't read
     (`_RootEntry.PASSED_OVER`), as running anton with sudo can leave it, is
@@ -2704,10 +2708,18 @@ def _remove_folders_others_could_write(*, root: _TreeFolder, names: tuple[str, .
             _remove_tree_at(parent=root, name=name)
         except OSError as exc:
             reason = exc.strerror or str(exc)
+            if owners.at_home and isinstance(exc, _RemovalBlocked) and exc.owner == 0:
+                # The user can't change root's folder, and can't remove it to try again.
+                what_to_do = (
+                    "It holds a folder of root's, as running anton with sudo can leave it. "
+                    f"Run {CHOWN_COMMAND} to make it yours, then try again"
+                )
+            else:
+                what_to_do = "Remove it, then try again"
             raise PrivateFolderRefused(
                 exc.errno or errno.EIO,
                 f"anton could not remove {os.path.relpath(path, shown_from)}, which other accounts could write "
-                f"({reason}), so it won't use this folder. Remove it, then try again",
+                f"({reason}), so it won't use this folder. {what_to_do}",
                 str(path),
             ) from exc
     _log.warning(
@@ -2755,8 +2767,21 @@ def _path_mount(path: Path | str, *, dir_fd: int | None = None) -> str | None:
         os.close(fd)
 
 
+class _RemovalBlocked(PermissionError):
+    """`_remove_tree_at` could not open the folder ``filename``, or remove an entry from it; ``owner`` is its uid, by the lstat the removal read."""
+
+    def __init__(self, cause: PermissionError, *, folder: Path, owner: int) -> None:
+        super().__init__(cause.errno, cause.strerror, str(folder))
+        self.owner = owner
+
+
 def _remove_tree_at(*, parent: _TreeFolder, name: str) -> None:
-    """Remove entries relative to each opened parent, stopping at mounted filesystems."""
+    """Remove entries relative to each opened parent, stopping at mounted filesystems.
+
+    A folder the user can't open, or remove an entry from, raises
+    `_RemovalBlocked`, which names it and its owner, so the refusal can say
+    when it is root's.
+    """
     device = parent.st.st_dev
     mount = _mount_id(parent.fd)
     stack: list[tuple[_TreeFolder, str, _TreeFolder, Iterator[str]]] = []
@@ -2764,7 +2789,10 @@ def _remove_tree_at(*, parent: _TreeFolder, name: str) -> None:
     def enter(folder: _TreeFolder, entry: str, seen: os.stat_result) -> None:
         if _is_name_surrogate(seen) or not stat.S_ISDIR(seen.st_mode):
             raise OSError(errno.ENOTDIR, "Expected an ordinary directory", str(folder.path / entry))
-        child = folder.child(entry, seen)
+        try:
+            child = folder.child(entry, seen)
+        except PermissionError as exc:
+            raise _RemovalBlocked(exc, folder=folder.path / entry, owner=seen.st_uid) from exc
         if child is None:
             raise OSError(errno.EBUSY, "Directory changed during cleanup", entry)
         try:
@@ -2783,10 +2811,13 @@ def _remove_tree_at(*, parent: _TreeFolder, name: str) -> None:
             if entry is None:
                 if not os.path.samestat(above.lstat(basename), current.st):
                     raise OSError(errno.EBUSY, "Directory changed during cleanup", str(current.path))
-                if above.fd is None:
-                    os.rmdir(above.entry(basename))
-                else:
-                    os.rmdir(basename, dir_fd=above.fd)
+                try:
+                    if above.fd is None:
+                        os.rmdir(above.entry(basename))
+                    else:
+                        os.rmdir(basename, dir_fd=above.fd)
+                except PermissionError as exc:
+                    raise _RemovalBlocked(exc, folder=above.path, owner=above.st.st_uid) from exc
                 stack.pop()
                 current.close()
                 continue
@@ -2797,7 +2828,10 @@ def _remove_tree_at(*, parent: _TreeFolder, name: str) -> None:
                 if stat.S_ISDIR(seen.st_mode):
                     enter(current, entry, seen)
                 else:
-                    current.unlink(entry)
+                    try:
+                        current.unlink(entry)
+                    except PermissionError as exc:
+                        raise _RemovalBlocked(exc, folder=current.path, owner=current.st.st_uid) from exc
             except FileNotFoundError:
                 continue
     finally:

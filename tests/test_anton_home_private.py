@@ -4230,6 +4230,41 @@ def test_the_installation_id_root_left_that_others_can_write_is_neither_lent_nor
     assert planted.read_text() == "feedfacefeedface\n"
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes past every mode")
+def test_a_scratchpad_removal_that_a_folder_of_roots_stops_names_the_chown(home, seen_with):
+    """`sudo anton` under umask 0 can leave a file every account can write in a venv folder of root's.
+
+    The start removes the scratchpad's folders for that file, but it can't
+    empty root's folder, and the user can't remove it either. So the
+    refusal gives the command that makes it the user's, after which the
+    next start removes the folders, rather than saying to remove it.
+    """
+    anton_dir = home / ".anton"
+    pad = anton_dir / "scratchpad-venvs" / "pad"
+    pad.mkdir(parents=True)
+    os.chmod(anton_dir, 0o700)
+    planted = pad / "x.py"
+    planted.write_text("print(1)\n")
+    os.chmod(planted, 0o666)
+    seen_with(planted, st_uid=0)
+    seen_with(pad, st_uid=0)
+    os.chmod(pad, 0o555)
+    try:
+        result = _boot_cli(["--no-update", "version"])
+    finally:
+        os.chmod(pad, 0o755)
+
+    shown = os.path.join(".anton", "scratchpad-venvs")
+    output = _flat(result.output)
+    assert f"anton could not remove {shown}, which other accounts could write" in output, result.output
+    assert (
+        "It holds a folder of root's, as running anton with sudo can leave it. "
+        'Run sudo chown -R "$USER" ~/.anton/ to make it yours, then try again'
+    ) in output
+    assert "Remove it, then try again" not in output
+    assert planted.read_text() == "print(1)\n"
+
+
 def test_the_scratchpad_runs_nothing_a_link_root_left_in_its_venvs_leads_to_once_the_start_passed_it_over(
     home, tmp_path, seen_with, env_chain_here
 ):
