@@ -473,7 +473,7 @@ Every push to `staging` publishes a **release candidate** through [`.github/work
 
 ### Running the test suite
 
-CI runs four unit-test shards on separate runners while stub E2E runs alongside them. Each shard collects the full unit suite, then selects whole files using a stable hash of their repository-relative paths. Separate checkouts keep the shared scratchpad workspaces isolated. The `run-tests` check requires every shard, stub E2E and the Windows job (the installer tests and the `.anton` access-list check) to succeed; failed or skipped jobs cannot pass the gate. Test durations are printed for the slowest 20 cases.
+CI runs four unit-test shards on separate runners while stub E2E runs alongside them. Each shard collects the full unit suite, then selects whole files using a stable hash of their repository-relative paths. Separate checkouts keep the shared scratchpad workspaces isolated. The `run-tests` check requires every shard, stub E2E, the sandbox-packages job, which also runs the backend verifier tests, and the Windows job (the installer tests, the `.anton` access-list check, and a check that a standard account's start leaves a project's `.anton` with full control for SYSTEM, Administrators and that account alone) to succeed; failed or skipped jobs cannot pass the gate. Test durations are printed for the slowest 20 cases.
 
 Without shard options, pytest still runs the full selected suite. To reproduce one CI shard:
 
