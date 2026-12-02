@@ -2742,7 +2742,7 @@ def test_a_settings_read_whose_check_cannot_finish_leaves_the_env_out_of_that_re
     from anton.utils import private_dir
 
     (home / ".anton").mkdir(mode=0o700)
-    env = _saved_home_env(home, "ANTON_PLANNING_MODEL=users-model\n")
+    _saved_home_env(home, "ANTON_PLANNING_MODEL=users-model\n")
     env_chain_here[:] = settings_mod._build_env_files()
     assert settings_mod.leave_out_env_files_not_own() == []
 
