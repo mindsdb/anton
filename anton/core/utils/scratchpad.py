@@ -9,6 +9,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict
 
@@ -392,7 +393,7 @@ def _request_summary(write: HttpWrite) -> str:
     return text
 
 
-def _describe_files(writes: CellWrites) -> list[str]:
+def _describe_files(writes: CellWrites, *, include_code: bool = True) -> list[str]:
     """Each held file change for the refusal: the first paths it names, or
     the code that picks the path when it runs. The card names every path.
     A change to a SQLite or DuckDB file reads as a change, as the card says,
@@ -408,7 +409,8 @@ def _describe_files(writes: CellWrites) -> list[str]:
             more = len(change.paths) - _REFUSAL_PATHS
             out.append(f"{action} {named}" + (f" and {more} more" if more > 0 else ""))
         if not (wholes or change.paths):
-            out.append(f"{action} a file or folder it picks when it runs, in {_code_span(change.call)}")
+            detail = f", in {_code_span(change.call)}" if include_code else ""
+            out.append(f"{action} a file or folder it picks when it runs{detail}")
     return out
 
 
@@ -422,6 +424,36 @@ def _summary(writes: CellWrites) -> str:
     if writes.unchecked:
         parts.append("run code the check couldn't read")
     return "; ".join(parts)
+
+
+def _report_request(write: HttpWrite) -> str:
+    action = "send a request"
+    if write.method_code is None and write.method.isascii() and write.method.isalpha():
+        action = f"send {write.method}"
+    if write.url_code is not None or write.run_time_parts:
+        return action
+    try:
+        url = urlsplit(write.url)
+    except ValueError:
+        return action
+    if url.scheme not in ("https", "http") or not url.hostname:
+        return action
+    target = url._replace(netloc=url.netloc.rsplit("@", 1)[-1], query="", fragment="").geturl()
+    return f"{action} to {_code_span(_shown_path(target))}"
+
+
+def _report_summary(writes: CellWrites) -> str:
+    """Name operations and known targets for the run record. Source code can contain row values."""
+    parts = ["change data in a connected source"] if writes.sql else []
+    parts.extend(dict.fromkeys(_CALL_VIA[call.via] for call in writes.calls))
+    parts.extend(_describe_files(writes, include_code=False))
+    parts.extend(_report_request(write) for write in writes.http[:_REFUSAL_PATHS])
+    if len(writes.http) > _REFUSAL_PATHS:
+        parts.append(f"send {len(writes.http) - _REFUSAL_PATHS} more such requests")
+    if writes.unchecked:
+        parts.append("run code the check couldn't read")
+    summary = "; ".join(parts)
+    return summary if len(summary) <= 400 else summary[:399].rstrip() + "…"
 
 
 def _statement_text(write: SqlWrite) -> str:
@@ -658,7 +690,7 @@ async def _ask_approval(session: ChatSession, writes: CellWrites, code: str) -> 
     return await ask_approval_card(
         session, _card_prompt(writes, code),
         approve_detail="Run this step once", cancel_detail="Leave the data and files as they are",
-        summary=_summary(writes),
+        summary=_report_summary(writes),
     )
 
 

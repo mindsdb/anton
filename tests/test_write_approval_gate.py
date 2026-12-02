@@ -494,7 +494,12 @@ async def test_a_rename_of_an_existing_file_waits_and_names_it(project):
 @pytest.mark.parametrize(("cell", "summary"), [
     (RENAME_CELL, "rename `report.pdf`"),
     (PUT_CELL, "send PUT to `https://erp.example.com/api/suppliers/S005`"),
-], ids=["file", "request"])
+    ("db.users.insert_one(\n    {'note': 'private sample'}\n)", "change data in MongoDB"),
+    ("import requests\nrequests.put('https://user:private@api.example/jobs?note=private#draft')",
+     "send PUT to `https://api.example/jobs`"),
+    ("import requests\nrequests.put(select_url('private sample'))", "send PUT"),
+    ("import os\nos.remove(select_path('private sample'))", "delete a file or folder it picks when it runs"),
+], ids=["file", "request", "multiline database arguments", "URL parameters", "dynamic URL", "dynamic path"])
 async def test_a_card_names_its_change_in_one_line_for_a_host_that_reports_it_later(project, cell, summary):
     seen = await _run(harness=_session(project, cell), answers=[TIMEOUT])
     assert seen.cards[0].request.summary == summary
