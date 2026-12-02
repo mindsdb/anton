@@ -5491,6 +5491,32 @@ def test_the_named_entry_check_leaves_a_file_on_a_folder_bind_mounted_into_the_h
         assert not left_unread(inside)
 
 
+def test_the_walk_leaves_a_folder_of_roots_bind_mounted_into_the_home_out_of_the_start_line(
+    home, tmp_path, seen_with, bind_mount
+):
+    """Root's folder the user can list and search, bind-mounted at ~/.anton/skills, keeps the device of the filesystem it comes from.
+
+    Only its mount ID tells the walk that it sits on another mount, and the
+    walk then leaves it out of the start line, whose command would change
+    what the mount holds. The device case is the test below.
+    """
+    from anton.utils.private_dir import left_unread, root_leftovers
+
+    outside = tmp_path / "outside-skills"
+    (outside / "report").mkdir(parents=True)
+    os.chmod(outside, 0o755)
+    anton_dir = home / ".anton"
+    (anton_dir / "skills").mkdir(parents=True)
+    os.chmod(anton_dir, 0o700)
+    bind_mount(outside, anton_dir / "skills")
+    seen_with(anton_dir / "skills", st_uid=0)
+
+    _walk_home_once(home)
+
+    assert root_leftovers() == []
+    assert not left_unread(anton_dir / "skills")
+
+
 @pytest.mark.parametrize(
     ("check", "entry"), [("named-entry", "folder"), ("named-entry", "file"), ("walk", "folder")]
 )
