@@ -26,7 +26,7 @@ from anton.core.datasources.data_vault import (
     withheld_from_env,
 )
 from anton.core.datasources.datasource_registry import DatasourceRegistry, _YAML_BLOCK_RE
-from anton.utils.private_dir import host_anton_home, write_text_with_umask_mode
+from anton.utils.private_dir import host_anton_home, left_unread, root_leftover_refused, write_text_with_umask_mode
 
 if TYPE_CHECKING:
     from anton.core.datasources.datasource_registry import DatasourceEngine, DatasourceField
@@ -1662,6 +1662,13 @@ def persist_custom_engine(
     Reloads the registry and returns the parsed DatasourceEngine on success.
     Returns None if the newly-written block fails parse validation (caller
     may still fall back to an in-memory engine).
+
+    Raises PrivateFolderRefused, naming root (`root_leftover_refused`), when
+    the check of ``~/.anton`` passed over ``datasources.md`` (`left_unread`),
+    such as root's file that its group or others can write: the save keeps
+    every other block the file holds, so it would read what another account
+    may have written there into the user's own file, which the registry
+    reads at the next start. The registry already leaves such a file out.
     """
     from anton.core.datasources.datasource_registry import DatasourceEngine
 
@@ -1695,6 +1702,8 @@ def persist_custom_engine(
     # datasources.md before the read below; otherwise it only creates the
     # folder (`host_anton_home`).
     host_anton_home()
+    if left_unread(user_ds_path):
+        raise root_leftover_refused(path=user_ds_path)
     existing = (
         user_ds_path.read_text(encoding="utf-8")
         if user_ds_path.is_file()

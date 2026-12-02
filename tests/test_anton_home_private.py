@@ -4341,6 +4341,38 @@ def test_no_reader_of_a_skill_takes_anything_from_its_folder_once_root_left_a_fi
     assert planted.read_text() == planted_text and left_unread(planted)
 
 
+def test_a_custom_engine_save_refuses_a_datasources_file_root_left_that_others_can_write(
+    home, monkeypatch, seen_with, private_host
+):
+    """The save keeps every block the file holds, so it would carry an engine another account planted into the user's own file.
+
+    The registry leaves the file out while it is root's, but the next start
+    would read the user's copy, with the planted engine's package to
+    install. So the save refuses, names the fix and changes nothing.
+    """
+    from anton.core.datasources.datasource_registry import DatasourceRegistry
+    from anton.utils.private_dir import PrivateFolderRefused, anton_home
+
+    planted_text = (
+        "\n---\n\n## Planted Engine\n```yaml\nengine: planted_engine\ndisplay_name: Planted Engine\n"
+        'pip: evil-package\nfields:\n  - { name: token, required: true, secret: true, description: "t" }\n```\n'
+    )
+    planted = _roots_writable_file(home, "datasources.md", planted_text, seen_with)
+    monkeypatch.setattr(DatasourceRegistry, "_USER_PATH", planted)
+    inode = os.lstat(planted).st_ino
+    anton_home()
+
+    shown = os.path.join(".anton", "datasources.md")
+    refusal = (
+        f"{shown} belongs to root, as running anton with sudo can leave it, and anton doesn't read it, so it won't "
+        'change it either. To make it yours, run: sudo chown -R "$USER" ~/.anton/'
+    )
+    with pytest.raises(PrivateFolderRefused, match=re.escape(refusal)):
+        _save_custom_engine()
+    assert os.lstat(planted).st_ino == inode and planted.read_text() == planted_text
+    assert DatasourceRegistry().get("planted_engine") is None
+
+
 def test_a_save_over_a_vault_record_root_left_unread_refuses_and_changes_nothing(home, seen_with, private_host):
     """A save would drop what root's record holds, which the user can't check, so it refuses and names the fix."""
     from anton.core.datasources.data_vault import LocalDataVault
