@@ -4377,7 +4377,7 @@ def test_a_host_logs_each_entry_root_left_with_the_command(home, seen_with, priv
         if record.name == "anton.utils.private_dir" and getattr(record, "event", None) == "root_entries_kept"
     ]
     assert kept == [
-        f'Left an entry root owns in ~/.anton as it is: {shown}. To make it yours, run: sudo chown -R "$USER" ~/.anton/'
+        f'Left an entry root or an administrator owns in ~/.anton as it is: {shown}. To make it yours, run: sudo chown -R "$USER" ~/.anton/'
         for shown in (os.path.join(".anton", ".env"), os.path.join(".anton", "artifacts", "report"))
     ]
 

@@ -1080,7 +1080,8 @@ def _keep_root_leftover(*, path: Path, shown: str, unread: bool) -> None:
     leftover = RootLeftover(path=path, shown=shown, unread=unread)
     if _ROOT_LEFTOVERS.get(key) != leftover and not _below_a_root_leftover(key):
         _log.warning(
-            "Left an entry root owns in ~/.anton as it is: %s. To make it yours, run: " + CHOWN_COMMAND,
+            "Left an entry root or an administrator owns in ~/.anton as it is: %s. To make it yours, run: "
+            + CHOWN_COMMAND,
             shown,
             extra={"event": "root_entries_kept", "reason": "unreadable" if unread else "root_owned"},
         )
@@ -2146,7 +2147,9 @@ class _TreeWalk:
                 continue
             if not owned:
                 if root_entry is _RootEntry.PASSED_OVER:
-                    # Root's, in ~/.anton, and the user can't read it: never entered or read.
+                    # Root's or an administrator's in ~/.anton, passed over: one the user
+                    # can't read, a file others can write, or a link that leads nowhere
+                    # anton takes. Never entered or read.
                     _keep_root_leftover(path=path, shown=shown, unread=True)
                     self.passed_over = True
                     continue
