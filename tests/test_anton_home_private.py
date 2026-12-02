@@ -5524,6 +5524,31 @@ def _run_only_line(output: str) -> int:
     return _flat(output).count("so what you set up here holds for this run only")
 
 
+@pytest.mark.parametrize("mode", [0o600, 0o666], ids=["unreadable", "others-can-write"])
+def test_the_run_only_line_says_anton_doesnt_read_the_env_root_left(home, seen_with, env_chain_here, mode):
+    """The start passes over root's .env that its group or others can write too, which the user can read, so the line says anton doesn't read it."""
+    import anton.chat as chat
+    import anton.cli as cli_mod
+    from anton.config import settings as settings_mod
+
+    anton_dir = home / ".anton"
+    anton_dir.mkdir(mode=0o700)
+    env = anton_dir / ".env"
+    env.write_text("ANTON_ANTHROPIC_API_KEY=old\n")
+    os.chmod(env, mode)
+    seen_with(env, st_uid=0)
+    env_chain_here[:] = settings_mod._build_env_files()
+    cli_mod._private_startup_settings(folder=None)
+    printed = io.StringIO()
+
+    chat._global_vault(Console(file=printed, width=400))
+
+    assert _flat(printed.getvalue()) == (
+        "~/.anton/.env belongs to root, as running anton with sudo can leave it, and anton doesn't read it, "
+        "so what you set up here holds for this run only."
+    )
+
+
 def test_onboarding_into_a_home_whose_env_went_unread_keeps_the_key_for_the_run(
     home_env_unread, setup_answers, monkeypatch, capsys, tmp_path
 ):
