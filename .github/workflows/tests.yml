@@ -104,6 +104,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           uv run --locked --python 3.12 --group dev pytest -v -rs tests/test_workspace_private.py tests/test_backend_launcher_env.py::test_windows_imports_use_the_profile_despite_configured_temp tests/test_backend_launcher_env.py::test_windows_imports_follow_a_junctioned_home tests/test_sandbox_off_capture.py::test_the_verifier_checks_are_unchanged tests/test_sandbox_off_capture.py::test_the_backend_launch_is_unchanged
 
+      # The runner's account is an administrator, so the step above never
+      # shows what anton's owner-only list is when a standard account sets it.
+      - name: Check the access list a standard account's .anton gets on Windows
+        run: ./.github/scripts/check_windows_standard_user_list.ps1
+
   # Preserve the required check name, and fail even if a dependency was skipped.
   run-tests:
     if: always()
