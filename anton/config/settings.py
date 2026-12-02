@@ -66,7 +66,9 @@ def leave_out_env_files_not_own() -> list[LeftOutEnvFile]:
     another account could write. A `.env` another account owns, or a link to
     one, could set a provider's base URL or key for the user's process, so it
     is left out (`refuse_anton_dir_env`), and so is one whose owner couldn't
-    be read (`OwnEntryCheck`). A file with a second name is left as it is:
+    be read (`OwnEntryCheck`), one on a FUSE mount another account made, and
+    the user's own file outside a ``.anton`` whose mode bits prove another
+    account can write it (`_refuse_env_others_can_write`). A file with a second name is left as it is:
     its folder is not anton's to change. Each `.anton/.env` in the chain is
     checked the same way. Its folder gets the full check from the caller
     first when the caller uses it: `anton.cli.main` checks ``~/.anton``, the
@@ -91,7 +93,9 @@ def leave_out_env_files_not_own() -> list[LeftOutEnvFile]:
     what that read found (`_EnvChainSource`). A file another account renames
     over the name afterwards is never read by its name: from then on, each
     file this check covers is checked and read again only once it is no
-    longer the file the check read (`_checked_env_file`).
+    longer the file the check read (`_checked_env_file`). A file that
+    changed between the check's look and its open is checked and read
+    again, a few times at most (`_read_checked_env_file`).
     """
     global _CHECKED_ENV_FILES, _ENV_CHAIN_CHECKED
     left_out: list[LeftOutEnvFile] = []
