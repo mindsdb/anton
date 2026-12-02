@@ -166,7 +166,9 @@ from anton.core.interaction.elicit import Elicitor, asks_approvals
 from anton.core.interaction.emitter import TurnEmitter
 from anton.core.utils.scratchpad import (
     CELL_NOT_RUN_REASONS,
+    CODELESS_NOTE_MARK,
     WriteGate,
+    codeless_exec_note,
     render_workspace_discovery,
     valid_workspace_names,
     workspace_discovery_names,
@@ -2995,11 +2997,16 @@ class ChatSession:
         # misfire the chunking advice.
         if "argument was empty" in low:
             return SCRATCHPAD_SIZE_NUDGE
-        # No `code` at all is not a size problem, and the result already
-        # carries its own repeat note (`codeless_exec_note`); the generic
-        # nudge below would send the model to look for another data source.
+        # No `code` at all is not a size problem; the generic nudge below
+        # would send the model to look for another data source. A result that
+        # already carries the repeat note needs nothing more. One without it
+        # gets the single-call note: the streak counts every scratchpad
+        # failure, so this may be the first call without code, and a repeat
+        # within one reply reaches the history only after the round.
         if "without a `code` argument" in low:
-            return ""
+            if CODELESS_NOTE_MARK.lower() in low:
+                return ""
+            return codeless_exec_note(repeat=False, missing=True)
         # Other scratchpad failures (syntax/runtime errors): the generic
         # "you've failed twice, change approach" nudge still applies — only
         # the size/timeout cases get specialised advice.
