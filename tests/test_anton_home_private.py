@@ -5822,14 +5822,16 @@ def test_the_run_only_line_says_anton_doesnt_read_the_env_root_left(
     cli_mod._say_what_root_left()
 
     lines = _flat(printed.getvalue())
-    assert lines.startswith(
+    # The start line's tail, after the names, is the start line's own tests' to pin.
+    head, _, tail = lines.partition(" anton skips the ones you can't read")
+    assert head == (
         "~/.anton/.env belongs to root or an administrator, as running anton with sudo can leave it, and anton "
-        "doesn't read it, so what you set up here holds for this run only."
-    )
-    assert (
+        "doesn't read it, so what you set up here holds for this run only. "
         "These entries in ~/.anton belong to root or an administrator, as running anton with sudo can leave them: "
         f"{os.path.join('.anton', '.env')}."
-    ) in lines
+    )
+    assert tail
+    assert "holds for this run only" not in tail
 
 
 def test_onboarding_into_a_home_whose_env_went_unread_keeps_the_key_for_the_run(
