@@ -22,6 +22,7 @@ from anton.utils.account_directory import (
     names_accounts_unlisted,
     searches_another_directory,
 )
+from anton.utils.account_directory import _read_directory as _host_read_directory
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX accounts")
 
@@ -198,3 +199,26 @@ def test_the_directory_is_read_once_and_only_when_a_check_needs_it(monkeypatch):
     exposure(_st(mode=stat.S_IFREG | 0o664, uid=0))
     exposure(_st(mode=stat.S_IFREG | 0o644, uid=os.getuid() + 1))
     assert reads == [1]
+
+
+@pytest.mark.skipif(
+    not (sys.platform.startswith("linux") or sys.platform == "darwin"), reason="reads macOS's dscl or Linux's name services"
+)
+def test_the_hosts_own_directory_reads_the_user_in_their_group_and_root_as_an_administrator():
+    """The suite reads no host directory (`_no_host_account_directory`), so this case alone runs the real read.
+
+    It reads dscl on macOS, and /etc/nsswitch.conf and the name services on
+    Linux. A read that fails there, or a slip in its parse, would leave
+    every real run with no directory: every group-writable entry would then
+    count as open to another account, under a umask of 002 too. The
+    reader was taken before the suite's fixture replaced it.
+    """
+    import pwd
+
+    found = _host_read_directory()
+
+    assert found is not None
+    assert found.user == pwd.getpwuid(os.getuid()).pw_name
+    members = found.members.get(os.getgid())
+    assert members is not None and found.user in members
+    assert 0 in found.administrator_uids and "root" in found.administrators

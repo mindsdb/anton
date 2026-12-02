@@ -4504,6 +4504,25 @@ def _acl(path: Path) -> tuple[bool, set[str]]:
 _windows_only = pytest.mark.skipif(sys.platform != "win32", reason="reads a real Windows access list")
 
 
+@_windows_only
+def test_windows_the_machine_account_domain_is_the_local_accounts_sid_without_its_rid():
+    """Every real apply reads an LA or LG grant by this SID, so a failed read shows here first, with its cause.
+
+    Windows writes the grant of a machine's own administrator or guest
+    account back as LA or LG, and the apply's read-back takes them as the
+    user only when the user's SID sits in this domain
+    (`_machine_account_domain_sid`). A local account's SID is that domain
+    plus its RID.
+    """
+    from anton.utils.private_dir import _current_user_sid, _machine_account_domain_sid
+
+    if os.environ.get("USERDOMAIN", "").upper() != os.environ.get("COMPUTERNAME", "").upper():
+        pytest.skip("the account is not one of this machine's own")
+    user = _current_user_sid()
+    assert user is not None
+    assert _machine_account_domain_sid() == user.rsplit("-", 1)[0]
+
+
 @pytest.fixture
 def users_readable_project(tmp_path) -> Path:
     """A project folder that grants Users read, as a folder under ``C:\\`` does."""
