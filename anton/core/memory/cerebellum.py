@@ -270,6 +270,16 @@ class Cerebellum:
             return
         self._buffered.append(cell)
 
+    def has_buffered(self, cell: Cell) -> bool:
+        """Whether `cell` is queued for an active end-of-turn diff pass.
+
+        Returns False when cortex or llm is missing, because `flush()` is a
+        no-op in that configuration and cannot cover the cell.
+        """
+        if self._cortex is None or self._llm is None:
+            return False
+        return any(buffered is cell for buffered in self._buffered)
+
     async def flush(self) -> list[CerebellumLesson]:
         """Run the batched diff pass and encode any extracted lessons.
 

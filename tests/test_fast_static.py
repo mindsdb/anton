@@ -115,6 +115,45 @@ async def test_only_the_canonical_handoff_is_embedded(tmp_path, monkeypatch):
     assert calls[0]["max_tokens"] == fast_static.WRITER_TOKENS
 
 
+@pytest.mark.parametrize("one_call", [True, False])
+async def test_prepare_reminds_model_to_conclude_gathering_on_both_paths(tmp_path, monkeypatch, one_call):
+    from anton.core.tools.generate_artifact import static_gathering
+    from anton.core.tools.generate_artifact.discovery import engine
+
+    monkeypatch.setattr(static_gathering, "enabled", lambda state: one_call)
+    state = GenState(session=SimpleNamespace(history=[]), artifact_type="html-app",
+                     artifact_path=tmp_path, slug="totals", act_first=True)
+    seen = {}
+
+    async def gather(received):
+        seen["system"] = received.pipeline_system
+        received.gathering_complete = True
+        received.final_artifact_type = "html-app"
+
+    monkeypatch.setattr(engine, "run_gathering_loop", gather)
+    assert await fast_static.prepare(state) is True
+    assert "rather than replying with plain text" in seen["system"]
+    assert "finish_gathering" in seen["system"]
+
+
+async def test_prepare_does_not_bypass_incomplete_gathering_even_if_handoff_exists(tmp_path, monkeypatch):
+    import json
+    from anton.core.tools.generate_artifact.discovery import engine
+
+    state = GenState(session=SimpleNamespace(history=[]), artifact_type="html-app",
+                     artifact_path=tmp_path, slug="totals", act_first=True)
+
+    async def gather(received):
+        received.scratchpad_execs.append({"name": "g", "code": "save()", "output": "ok"})
+        (tmp_path / "observed-data.json").write_text(json.dumps({"rows": [{"x": 1}]}))
+        # Gathering aborted/truncated/exhausted without calling finish_gathering
+        received.gathering_complete = False
+
+    monkeypatch.setattr(engine, "run_gathering_loop", gather)
+    assert await fast_static.prepare(state) is False
+    assert state.gathering_complete is False
+
+
 async def test_without_a_handoff_nothing_from_the_conversation_is_embedded(tmp_path, monkeypatch):
     import json
     from anton.core.tools.generate_artifact import observed_data
@@ -504,3 +543,131 @@ async def test_an_edit_whose_gathering_marks_nothing_keeps_the_pages_data(tmp_pa
     assert (await fast_static.run(state))["status"] == "generated"
     assert observed_data.previous_data((tmp_path / "index.html").read_text()) == {observed_data.identity(bound): bound}
     assert not any("replaces that data with the caller-provided data" in call["system"] for call in calls)
+
+
+async def test_fast_static_prepare_uses_focused_system_prompt_and_preserves_rules_at_end(tmp_path, monkeypatch):
+    from anton.core.tools.generate_artifact.discovery import engine
+    from anton.core.tools.generate_artifact.discovery.prompts import (
+        DATE_WINDOWS_GUIDANCE,
+        PLACE_NAMES_GUIDANCE,
+        build_pipeline_system_prompt,
+    )
+
+    state = GenState(
+        session=SimpleNamespace(history=[]),
+        artifact_type="html-app",
+        artifact_path=tmp_path,
+        slug="report",
+        act_first=True,
+        project_rules="Always report values in EUR.",
+    )
+    full_len = len(build_pipeline_system_prompt(state))
+    seen = {}
+
+    async def gather(received):
+        seen["system"] = received.pipeline_system
+        received.gathering_complete = True
+        received.final_artifact_type = "html-app"
+
+    monkeypatch.setattr(engine, "run_gathering_loop", gather)
+    assert await fast_static.prepare(state) is True
+    sys_prompt = seen["system"]
+    # Drops frontend JS CDN recipes and 4-phase brief/PRD/tech_spec preamble
+    assert "cdn.jsdelivr.net" not in sys_prompt
+    assert "d3.geoNaturalEarth1" not in sys_prompt
+    assert "`draft_brief`" not in sys_prompt
+    assert len(sys_prompt) < full_len
+    # Reuses shared DATE WINDOWS and PLACE NAMES guidance + geography safeguard
+    assert DATE_WINDOWS_GUIDANCE in sys_prompt
+    assert PLACE_NAMES_GUIDANCE in sys_prompt
+    assert "do not invent coastlines or coordinates" in sys_prompt
+    assert "do not download world atlases in Python" in sys_prompt
+    assert "Choosing between the two fullstack types" in sys_prompt
+    assert str(tmp_path / "observed-data.json") in sys_prompt
+    # Trust-boundary & prefix-caching invariant: project_rules must appear AFTER host completion protocol
+    assert sys_prompt.index("Always conclude gathering") < sys_prompt.index("Always report values in EUR.")
+    assert sys_prompt.rstrip().endswith("Always report values in EUR.")
+
+
+async def test_fast_static_system_prompt_handles_html_only_and_fullstack_one_call_off(tmp_path, monkeypatch):
+    from anton.core.tools.generate_artifact.discovery import engine
+
+    # 1. HTML-only session (_fullstack_offered=False): omits fullstack choice text
+    html_only_state = GenState(
+        session=SimpleNamespace(history=[], _fullstack_offered=False),
+        artifact_type="html-app",
+        artifact_path=tmp_path,
+        slug="report",
+        act_first=True,
+        project_rules="Rule A",
+    )
+    seen = {}
+
+    async def gather_ok(received):
+        seen["system"] = received.pipeline_system
+        received.gathering_complete = True
+        received.final_artifact_type = "html-app"
+
+    monkeypatch.setattr(engine, "run_gathering_loop", gather_ok)
+    assert await fast_static.prepare(html_only_state) is True
+    assert "Choosing between the two fullstack types" not in seen["system"]
+    assert seen["system"].rstrip().endswith("Rule A")
+
+    # 2. Fullstack-registered artifact (real production one_call=False trigger):
+    # uses the non-one-call completion block, still ordered ahead of project_rules
+    fs_state = GenState(
+        session=SimpleNamespace(history=[]),
+        artifact_type="fullstack-stateless-app",
+        artifact_path=tmp_path,
+        slug="app",
+        act_first=True,
+        project_rules="Rule B",
+    )
+
+    async def gather_fs(received):
+        seen["fs_system"] = received.pipeline_system
+        received.gathering_complete = True
+        received.final_artifact_type = "fullstack-stateless-app"
+
+    monkeypatch.setattr(engine, "run_gathering_loop", gather_fs)
+    assert await fast_static.prepare(fs_state) is False
+    fs_sys = seen["fs_system"]
+    assert "issue scratchpad and finish_gathering together in the same response" in fs_sys
+    assert "one-call completion" not in fs_sys
+    assert fs_sys.index("Always conclude gathering") < fs_sys.index("Rule B")
+    assert fs_sys.rstrip().endswith("Rule B")
+
+
+def test_fast_static_system_prompt_shares_byte_identical_static_prefix_across_artifacts(tmp_path):
+    from anton.core.llm.prompt_builder import SESSION_CONTEXT_MARKER
+
+    state_a = GenState(
+        session=SimpleNamespace(history=[]),
+        artifact_type="html-app",
+        artifact_path=tmp_path / "alpha",
+        slug="alpha-dashboard",
+        act_first=True,
+        project_rules="Always report values in EUR.",
+    )
+    state_b = GenState(
+        session=SimpleNamespace(history=[]),
+        artifact_type="html-app",
+        artifact_path=tmp_path / "beta",
+        slug="beta-report",
+        act_first=True,
+        project_rules="Always report values in USD.",
+    )
+    prompt_a = fast_static._build_fast_static_system_prompt(state_a, one_call=False)
+    prompt_b = fast_static._build_fast_static_system_prompt(state_b, one_call=False)
+
+    assert prompt_a.count(SESSION_CONTEXT_MARKER) == 1
+    assert prompt_b.count(SESSION_CONTEXT_MARKER) == 1
+    static_a, tail_a = prompt_a.split(SESSION_CONTEXT_MARKER, 1)
+    static_b, tail_b = prompt_b.split(SESSION_CONTEXT_MARKER, 1)
+    assert static_a == static_b
+    assert "alpha-dashboard" not in static_a
+    assert "beta-report" not in static_b
+    assert "alpha-dashboard" in tail_a and str(tmp_path / "alpha" / "observed-data.json") in tail_a
+    assert "beta-report" in tail_b and str(tmp_path / "beta" / "observed-data.json") in tail_b
+    assert tail_a.rstrip().endswith("Always report values in EUR.")
+    assert tail_b.rstrip().endswith("Always report values in USD.")

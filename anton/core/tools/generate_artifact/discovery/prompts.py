@@ -15,6 +15,33 @@ from ..prompts import KNOWN_DATA_HEADER, READ_ONLY_CELLS, datasources_or_none, w
 from .state import PrdState
 
 
+# Shared gathering guidance reused by both the full discovery pipeline and the
+# direct static-page gathering path so rule updates cannot silently drift.
+# Generated pages cut day-dated rows at the last week's start and lost that week.
+DATE_WINDOWS_GUIDANCE = (
+    "DATE WINDOWS. For a period counted in weeks or months, set the window "
+    "end to the start of the period after the last one and filter with a "
+    "strict `<`. Example: weeks starting 2026-10-05 ... 2026-10-26 -> "
+    "end = 2026-11-02, filter `col < '2026-11-02'`. This works the same "
+    "for weekly, daily and timestamp columns. Never use the last period's "
+    "start as an inclusive end; if a date-only API parameter is inclusive "
+    "(such as `to` or `end_date`), pass the day before that next period's "
+    "start (e.g., `2026-11-01`) or omit the upper API filter and apply "
+    "strict `<` in code. Always inspect actual date ranges and pagination "
+    "metadata first: retrieve every page of paginated endpoints, and do not "
+    "impose an unrequested date cut on a table already scoped to the "
+    "requested subject."
+)
+
+PLACE_NAMES_GUIDANCE = (
+    "PLACE NAMES. When source records already provide recognizable place "
+    "names (towns, cities, ports, or a town with its region/country), "
+    "preserve those source place names directly rather than calling "
+    "external web geocoders during gathering; the page builder resolves "
+    "unambiguous place names offline."
+)
+
+
 def build_pipeline_system_prompt(state: PrdState) -> str:
     """The ONE system prompt for phases A-D.
 
@@ -66,24 +93,9 @@ def build_pipeline_system_prompt(state: PrdState) -> str:
         "pipeline; a tool being listed does NOT mean it is available on the "
         "current step. Calling one that is not available wastes a round and "
         "is answered with a refusal naming the step.\n\n"
-        # Generated pages cut day-dated rows at the last week's start and lost that week.
-        "DATE WINDOWS. For a period counted in weeks or months, set the window "
-        "end to the start of the period after the last one and filter with a "
-        "strict `<`. Example: weeks starting 2026-10-05 ... 2026-10-26 -> "
-        "end = 2026-11-02, filter `col < '2026-11-02'`. This works the same "
-        "for weekly, daily and timestamp columns. Never use the last period's "
-        "start as an inclusive end; if a date-only API parameter is inclusive "
-        "(such as `to` or `end_date`), pass the day before that next period's "
-        "start (e.g., `2026-11-01`) or omit the upper API filter and apply "
-        "strict `<` in code. Always inspect actual date ranges and pagination "
-        "metadata first: retrieve every page of paginated endpoints, and do not "
-        "impose an unrequested date cut on a table already scoped to the "
-        "requested subject.\n\n"
-        "PLACE NAMES. When source records already provide recognizable place "
-        "names (towns, cities, ports, or a town with its region/country), "
-        "preserve those source place names directly rather than calling "
-        "external web geocoders during gathering; the page builder resolves "
-        "unambiguous place names offline."
+        + DATE_WINDOWS_GUIDANCE
+        + "\n\n"
+        + PLACE_NAMES_GUIDANCE
         + fullstack_choice
         + "\n\n" + GEOGRAPHY_GUIDANCE,
         state.project_rules,

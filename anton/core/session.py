@@ -2532,6 +2532,10 @@ class ChatSession:
         # comparison of each page with it, and the pages anton put back
         # (`page_copies.TurnPages`). Reset every turn.
         self._turn_pages = TurnPages()
+        # Cells actually executed during the current turn, keyed by pad name,
+        # so end-of-turn consolidation replays only new cells rather than
+        # historical cells hydrated from prior turns via `config.cells`.
+        self._turn_executed_cells: dict[str, list] = {}
         # Set once the model refused a request carrying render-check
         # screenshots and took it without them
         # (`_confirm_render_screenshots_refused`). From then on the checks'
@@ -6541,6 +6545,10 @@ class ChatSession:
         self._out_of_repairs = set()
         self._failed_views = {}
         self._turn_pages = TurnPages()
+        # Cells actually executed during the current turn, keyed by pad name,
+        # so end-of-turn consolidation replays only new cells rather than
+        # historical cells hydrated from prior turns via `config.cells`.
+        self._turn_executed_cells: dict[str, list] = {}
         # What the project held when this turn began: a cell may delete or
         # rename a file it wrote this turn without asking, not one from before.
         if self._write_gate is not None:
@@ -7296,6 +7304,7 @@ class ChatSession:
                 cerebellum = getattr(self, "_cerebellum", None)
                 if cerebellum is not None:
                     cerebellum.reset()
+                self._turn_executed_cells = {}
             # Closed before the books, with no await in between, so work that
             # outlives the turn (memory consolidation, a late finalizer) can
             # neither keep a host's wait line alive nor latch a deadline.
@@ -9288,14 +9297,33 @@ class ChatSession:
             self._maybe_consolidate_scratchpads()
 
     def _maybe_consolidate_scratchpads(self) -> None:
-        """Check if any scratchpad sessions warrant consolidation and fire it off."""
+        """Check if any scratchpad sessions with cells executed THIS turn warrant consolidation.
+
+        Replays only cells executed during the current turn (never historical cells
+        seeded from prior turns via `config.cells`, which would otherwise re-consolidate
+        on every subsequent turn of a multi-turn conversation). Skips consolidation on
+        cancelled turns (including clean-break cancellation paths that reach here before
+        `_turn_stream_inner`'s `finally:` runs), and delegates short-turn Cerebellum
+        coverage gating to `Consolidator.should_replay(cells, covered=...)`.
+        """
         from anton.core.memory.consolidator import Consolidator
 
+        turn_cells = self._turn_executed_cells
+        self._turn_executed_cells = {}
+        if not turn_cells:
+            return
+        cancel_event = getattr(self, "_cancel_event", None)
+        if cancel_event is not None and cancel_event.is_set():
+            return
+
+        cb = getattr(self, "_cerebellum", None)
+        covered = getattr(cb, "has_buffered", None) if cb is not None else None
+        if not callable(covered):
+            covered = None
         consolidator = Consolidator()
-        for pad in self._scratchpads.pads.values():
-            cells = list(pad.cells)
-            if consolidator.should_replay(cells):
-                asyncio.create_task(self._consolidate(cells))
+        for cells in turn_cells.values():
+            if consolidator.should_replay(cells, covered=covered):
+                asyncio.create_task(self._consolidate(list(cells)))
 
     async def _consolidate(self, cells: list) -> None:
         """Run offline consolidation on a completed scratchpad session."""

@@ -106,15 +106,22 @@ def contract(value, depth=0):
         result = {"array_length": len(value), "sample": [contract(v, depth + 1) for v in value[:2]]}
         if all(isinstance(v, dict) for v in value):
             result["record_keys"] = list(dict.fromkeys(k for v in value for k in v))
-            # Column descriptors and other small enumerations need their names
-            # as well as their schema. Large/free-text fields remain sampled.
+            # Column descriptors and other small categorical enumerations need
+            # their names as well as their schema; continuous floats and
+            # high-cardinality numeric measurements do not belong here.
             enumerations = {}
             for key in result["record_keys"]:
                 entries = [v.get(key) for v in value]
-                if all(isinstance(v, (str, int, float, bool, type(None))) for v in entries):
-                    distinct = list(dict.fromkeys(entries))
-                    if len(distinct) <= 64 and sum(len(str(v)) for v in distinct) < 800:
+                if not all(isinstance(v, (str, int, bool, type(None))) for v in entries):
+                    continue
+                has_int = any(isinstance(v, int) and not isinstance(v, bool) for v in entries)
+                distinct = list(dict.fromkeys(entries))
+                if has_int:
+                    non_null_count = sum(1 for v in distinct if v is not None)
+                    if non_null_count <= 12 and sum(len(str(v)) for v in distinct) < 200:
                         enumerations[key] = distinct
+                elif len(distinct) <= 64 and sum(len(str(v)) for v in distinct) < 800:
+                    enumerations[key] = distinct
             if enumerations:
                 result["distinct_values"] = enumerations
         return result

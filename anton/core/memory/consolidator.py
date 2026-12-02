@@ -23,6 +23,7 @@ Like sleep, consolidation is:
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, Field
@@ -104,7 +105,24 @@ class Consolidator:
     long-term storage.
     """
 
-    def should_replay(self, cells: list[Cell]) -> bool:
+    LONG_SESSION_CELLS = 5
+
+    @staticmethod
+    def _is_error_or_cancelled(cell: Cell) -> bool:
+        if cell.error:
+            return True
+        if cell.stderr:
+            lowered = cell.stderr.lower()
+            if "cancelled" in lowered or "killed" in lowered:
+                return True
+        return False
+
+    def should_replay(
+        self,
+        cells: list[Cell],
+        *,
+        covered: Callable[[Cell], bool] | None = None,
+    ) -> bool:
         """Heuristic gate — determines if this session warrants consolidation.
 
         Like the amygdala tagging experiences for priority replay:
@@ -112,28 +130,25 @@ class Consolidator:
         are preferentially consolidated. No LLM call needed.
 
         Triggers when:
-          - Any cell had an error (negative emotional valence)
           - Session was long (>=5 cells — rich experience to mine)
-          - Any cell was cancelled (interrupted action — what went wrong?)
+          - Any cell had an error (negative emotional valence) or cancellation
+            marker in stderr that is not already covered by another error-diff
+            pass (i.e. `covered(cell) is not True`).
         """
         if len(cells) < 2:
             return False
 
-        # Long sessions are worth reviewing
-        if len(cells) >= 5:
+        # Long sessions are worth reviewing for workflow-level patterns even
+        # when an error-diff pass covers individual failed cells.
+        if len(cells) >= self.LONG_SESSION_CELLS:
             return True
 
-        # Errors are high-signal learning opportunities
+        # Errors and cancellations are high-signal learning opportunities unless
+        # every triggered cell is already covered by Cerebellum's end-of-turn pass.
         for cell in cells:
-            if cell.error:
-                return True
-
-        # Check for cancellation markers in stderr
-        for cell in cells:
-            if cell.stderr and (
-                "cancelled" in cell.stderr.lower() or "killed" in cell.stderr.lower()
-            ):
-                return True
+            if self._is_error_or_cancelled(cell):
+                if covered is None or covered(cell) is not True:
+                    return True
 
         return False
 

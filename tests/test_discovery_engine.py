@@ -793,3 +793,146 @@ async def test_a_web_call_is_refused_when_the_session_offers_no_web_tools(monkey
     fetch.assert_not_awaited()
     assert state.web_calls == []
     assert any("Fetch pages and APIs with code in the scratchpad" in str(m.get("content")) for m in state.messages)
+
+
+async def test_nudge_finish_recovers_plain_text_exit_after_scratchpad_exec(monkeypatch):
+    from anton.core.tools.registry import ToolOutcome
+    import anton.core.tools.tool_handlers as handlers
+
+    monkeypatch.setattr(handlers, "handle_scratchpad", AsyncMock(return_value=ToolOutcome("saved rows", ok=True)))
+    session = _session_with_plan_sequence(
+        _response(tool_calls=[_tc("scratchpad", {"action": "exec", "name": "g", "code": "print('ok')"})]),
+        _response(content="I saved the data to observed-data.json."),
+        _response(tool_calls=[_tc("finish_gathering", {
+            "artifact_type": "html-app", "summary": "all metrics verified", "data_sources": ["sales"],
+        })]),
+    )
+    state = _state(session)
+    await engine.run_gathering_loop(state)
+    assert state.gathering_complete is True
+    assert state.final_artifact_type == "html-app"
+    assert session._llm.code.call_count == 2
+    assert any(
+        m["role"] == "user" and "without calling `finish_gathering`" in str(m.get("content"))
+        for m in state.messages
+    )
+
+
+async def test_nudge_finish_fires_at_most_once(monkeypatch):
+    from anton.core.tools.registry import ToolOutcome
+    import anton.core.tools.tool_handlers as handlers
+
+    monkeypatch.setattr(handlers, "handle_scratchpad", AsyncMock(return_value=ToolOutcome("saved rows", ok=True)))
+    session = _session_with_plan_sequence(
+        _response(tool_calls=[_tc("scratchpad", {"action": "exec", "name": "g", "code": "print('ok')"})]),
+        _response(content="First plain text exit."),
+        _response(content="Second plain text exit."),
+    )
+    state = _state(session)
+    await engine.run_gathering_loop(state)
+    assert state.gathering_complete is False
+    assert state.gathering_notes == "Second plain text exit."
+    assert session._llm.code.call_count == 2
+
+
+async def test_nudge_finish_recovers_empty_reply_without_breaking_role_alternation(monkeypatch):
+    from anton.core.llm.openai import (
+        _translate_messages,
+        _translate_messages_to_responses_input,
+    )
+    from anton.core.tools.registry import ToolOutcome
+    import anton.core.tools.tool_handlers as handlers
+
+    monkeypatch.setattr(handlers, "handle_scratchpad", AsyncMock(return_value=ToolOutcome("saved rows", ok=True)))
+
+    # Case 1: empty text after source call -> merges nudge into preceding user/tool_result turn and recovers
+    session_recover = _session_with_plan_sequence(
+        _response(tool_calls=[_tc("scratchpad", {"action": "exec", "name": "g", "code": "print('ok')"})]),
+        _response(content=""),
+        _response(tool_calls=[_tc("finish_gathering", {
+            "artifact_type": "html-app", "summary": "recovered after empty stop", "data_sources": ["sales"],
+        })]),
+    )
+    state_recover = _state(session_recover)
+    await engine.run_gathering_loop(state_recover)
+    assert state_recover.gathering_complete is True
+    assert state_recover.final_artifact_type == "html-app"
+    assert session_recover._llm.code.call_count == 2
+    roles = [m["role"] for m in state_recover.messages]
+    assert all(a != b for a, b in zip(roles, roles[1:])), f"consecutive roles: {roles}"
+    # Verify OpenAI Chat Completions and Responses translators accept the merged message cleanly
+    chat_msgs = _translate_messages("sys", state_recover.messages)
+    assert any(m.get("role") == "user" and "without calling `finish_gathering`" in str(m.get("content")) for m in chat_msgs)
+    resp_items = _translate_messages_to_responses_input(state_recover.messages)
+    assert any(it.get("role") == "user" and "without calling `finish_gathering`" in str(it.get("content")) for it in resp_items)
+
+    # Case 2: empty text twice -> nudges at most once, still preserves strict role alternation
+    session_twice = _session_with_plan_sequence(
+        _response(tool_calls=[_tc("scratchpad", {"action": "exec", "name": "g", "code": "print('ok')"})]),
+        _response(content=""),
+        _response(content=""),
+    )
+    state_twice = _state(session_twice)
+    await engine.run_gathering_loop(state_twice)
+    assert state_twice.gathering_complete is False
+    assert state_twice.gathering_notes == ""
+    assert session_twice._llm.code.call_count == 2
+    roles_twice = [m["role"] for m in state_twice.messages]
+    assert all(a != b for a, b in zip(roles_twice, roles_twice[1:])), f"consecutive roles: {roles_twice}"
+
+
+async def test_nudge_finish_skips_when_no_source_calls(monkeypatch):
+    # No source calls -> no nudge even with non-empty plain text or empty text
+    session_no_src = _session_with_plan_sequence(_response(content="Nothing to fetch."))
+    state_no_src = _state(session_no_src)
+    await engine.run_gathering_loop(state_no_src)
+    assert session_no_src._llm.plan.call_count == 1
+    assert session_no_src._llm.code.call_count == 0
+
+    session_empty_no_src = _session_with_plan_sequence(_response(content=""))
+    state_empty_no_src = _state(session_empty_no_src)
+    await engine.run_gathering_loop(state_empty_no_src)
+    assert session_empty_no_src._llm.plan.call_count == 1
+    assert session_empty_no_src._llm.code.call_count == 0
+
+
+async def test_nudge_finish_skips_on_last_round_and_unanswered_question(monkeypatch):
+    from anton.core.tools.registry import ToolOutcome
+    import anton.core.tools.tool_handlers as handlers
+
+    monkeypatch.setattr(handlers, "handle_scratchpad", AsyncMock(return_value=ToolOutcome("ok", ok=True)))
+    # Last round boundary: MAX_ROUNDS=2 -> round 1 is last round, must not nudge
+    monkeypatch.setattr(engine, "MAX_ROUNDS", 2)
+    session_last = _session_with_plan_sequence(
+        _response(tool_calls=[_tc("scratchpad", {"action": "exec", "name": "g", "code": "print('ok')"})]),
+        _response(content="Done on last round."),
+    )
+    state_last = _state(session_last)
+    await engine.run_gathering_loop(state_last)
+    assert session_last._llm.code.call_count == 1
+    assert state_last.gathering_notes == "Done on last round."
+
+    # Unanswered question guard
+    monkeypatch.setattr(engine, "MAX_ROUNDS", 5)
+    session_unanswered = _session_with_plan_sequence(
+        _response(tool_calls=[_tc("scratchpad", {"action": "exec", "name": "g", "code": "print('ok')"})]),
+        _response(content="Waiting on user."),
+    )
+    state_unanswered = _state(session_unanswered)
+    state_unanswered.question_unanswered = True
+    await engine.run_gathering_loop(state_unanswered)
+    assert session_unanswered._llm.code.call_count == 1
+    assert state_unanswered.gathering_notes == "Waiting on user."
+
+    # Winding-down guard: must not append dangling nudge when budget is already spent
+    session_winding = _session_with_plan_sequence(
+        _response(tool_calls=[_tc("scratchpad", {"action": "exec", "name": "g", "code": "print('ok')"})]),
+        _response(content="Partial notes before budget hit."),
+    )
+    state_winding = _state(session_winding)
+    checks = iter([False, False, True])
+    state_winding.winding_down = lambda: next(checks, True)
+    await engine.run_gathering_loop(state_winding)
+    assert session_winding._llm.code.call_count == 1
+    assert state_winding.gathering_notes == "Partial notes before budget hit."
+    assert state_winding.messages[-1] == {"role": "assistant", "content": "Partial notes before budget hit."}

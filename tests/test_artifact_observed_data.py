@@ -168,3 +168,33 @@ def test_figure_facts_are_embedded_only_when_asked_and_stripped_with_the_data():
     assert 2 * 6 * 235 in [item["value"] for item in facts["doubleCounts"]]
     assert observed_data.previous_data(checked) == data
     assert observed_data.strip_binding(checked) == page
+
+
+def test_contract_distinct_values_keeps_categorical_and_small_ints_but_omits_floats_and_large_int_series():
+    rows = [
+        {
+            "region": ["North", "South", "East"][i % 3],
+            "active": None if i == 0 else (i % 2 == 0),
+            "month_nullable": None if i == 0 else ((i - 1) % 12) + 1,
+            "thirteen_ints": (i % 13) + 1,
+            "long_int_ids": 10**19 + (i % 12),
+            "mixed_small": "N/A" if i == 0 else (i % 4) + 1,
+            "dirty_numeric": "N/A" if i == 0 else 100 + i,
+            "revenue": None if i == 0 else round(100.25 + i * 13.7, 2),
+            "int_and_float": 1 if i == 0 else 1.5,
+            "units": None if i == 0 else 1000 + i * 7,
+        }
+        for i in range(30)
+    ]
+    summary = observed_data.contract(rows)
+    dv = summary["distinct_values"]
+    assert dv["region"] == ["North", "South", "East"]
+    assert dv["active"] == [None, False, True]
+    assert dv["month_nullable"] == [None, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    assert dv["mixed_small"] == ["N/A", 2, 3, 4, 1]
+    assert "thirteen_ints" not in dv
+    assert "long_int_ids" not in dv
+    assert "dirty_numeric" not in dv
+    assert "revenue" not in dv
+    assert "int_and_float" not in dv
+    assert "units" not in dv

@@ -157,6 +157,7 @@ async def run_gathering_loop(state: "PrdState") -> None:
 
     state.step_started(sub_tools.STEP_GATHERING)
     questions_asked = 0
+    nudged_to_finish = False
 
     for round_idx in range(MAX_ROUNDS):
         if state.winding_down():
@@ -184,7 +185,44 @@ async def run_gathering_loop(state: "PrdState") -> None:
             return
 
         if not response.tool_calls:
-            state.gathering_notes = (response.content or "").strip()
+            text = (response.content or "").strip()
+            if (
+                (state.scratchpad_execs or state.web_calls)
+                and not nudged_to_finish
+                and not state.question_unanswered
+                and not state.winding_down()
+                and round_idx < MAX_ROUNDS - 1
+            ):
+                nudge = (
+                    "You finished running source steps without calling `finish_gathering`. "
+                    "Call `finish_gathering` now with the confirmed `artifact_type`, "
+                    "`summary`, and `data_sources` so the build can proceed (or run "
+                    "`scratchpad` if more data is still needed)."
+                )
+                nudged_to_finish = True
+                if text:
+                    state.messages.append({"role": "assistant", "content": text})
+                    state.messages.append({"role": "user", "content": nudge})
+                elif state.messages and state.messages[-1].get("role") == "user":
+                    # Merge into the preceding user/tool_result turn so strict
+                    # user/assistant alternation holds on every provider (never
+                    # emitting an empty assistant turn or consecutive user turns).
+                    last = state.messages[-1]
+                    prev_content = last.get("content")
+                    if isinstance(prev_content, list):
+                        state.messages[-1] = {
+                            **last,
+                            "content": [*prev_content, {"type": "text", "text": nudge}],
+                        }
+                    else:
+                        prefix = str(prev_content or "")
+                        merged = f"{prefix}\n\n{nudge}" if prefix else nudge
+                        state.messages[-1] = {**last, "content": merged}
+                else:
+                    state.messages.append({"role": "user", "content": nudge})
+                state.trace_log.node("gathering", "nudge_finish", detail=text[:120] or "(empty)")
+                continue
+            state.gathering_notes = text
             # Recorded in `messages` too, not just `gathering_notes` — phase
             # 2 (`draft_brief`, `write_prd`) reads only `state.messages`, so
             # without this the model's entire best-effort summary would be

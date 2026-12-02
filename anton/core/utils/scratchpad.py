@@ -1131,16 +1131,20 @@ def build_workspace_discovery_context(manager) -> str:
 
 
 def observe_scratchpad_cell(session, name: str, cell) -> None:
-    """Emit the post-execute ACC event for a finished cell.
+    """Record a finished cell for current-turn consolidation and emit its ACC event.
 
-    Distinguishes a kill (timeout/cancel/OOM) from a plain runtime error so
+    Records `cell` into `session._turn_executed_cells[name]` (when present as a
+    dict) so end-of-turn consolidation replays only cells run during this turn,
+    and distinguishes a kill (timeout/cancel/OOM) from a plain runtime error so
     detect_kill_loop sees `scratchpad_killed`. Shared by both exec paths —
     `handle_scratchpad` (CLI `turn()`) and the inline streaming exec in
-    `ChatSession.turn_stream` — so the ACC instrumentation is identical
-    regardless of which path ran the cell.
+    `ChatSession.turn_stream` — so instrumentation is identical on both paths.
     """
     if cell is None:
         return
+    turn_cells = getattr(session, "_turn_executed_cells", None)
+    if isinstance(turn_cells, dict):
+        turn_cells.setdefault(name, []).append(cell)
     err = (cell.error or "").strip()
     if err.startswith(KILL_ERROR_PREFIXES):
         _acc_observe(session, "scratchpad_killed", {"name": name, "reason": err[:120]}, severity=6)
