@@ -773,11 +773,13 @@ def test_a_vault_folder_outside_the_home_linked_into_another_accounts_folder_is_
     """The vault's own owner check, which no check of ~/.anton's entries runs before for a folder outside the home.
 
     The folder is a link to another account's folder that only its owner
-    can write, so its mode alone says nothing against it. A save there would
-    put the connection where that account reads and changes it, so the
-    vault takes the link only when the folder it leads to is the user's
-    (`LocalDataVault._ensure_dir`), and refuses it otherwise, before
-    anything is written.
+    can write, so its mode alone says nothing against it. The vault takes
+    the link only when the folder it leads to is the user's
+    (`LocalDataVault._ensure_dir`, which only a save runs), and refuses it
+    otherwise, with its own message, before anything is written. Here the
+    kernel would refuse the write too, since the user can't write that
+    folder; the case below, whose folder the user can write, is the one
+    only the owner check stops.
     """
     from anton.core.datasources.data_vault import LocalDataVault
     from anton.utils.private_dir import PrivateFolderRefused
@@ -788,6 +790,34 @@ def test_a_vault_folder_outside_the_home_linked_into_another_accounts_folder_is_
     link = tmp_path / "vault"
     link.symlink_to(target, target_is_directory=True)
     give_to_another_account(target)
+
+    with pytest.raises(PrivateFolderRefused, match="is a link, or changed while anton made it private") as raised:
+        LocalDataVault(vault_dir=link).save("postgres", "private", {"host": "db.internal"})
+
+    assert raised.value.filename == str(link)
+    assert os.listdir(target) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX owners")
+def test_a_vault_folder_outside_the_home_linked_to_another_accounts_folder_the_user_can_write_is_refused(
+    tmp_path, seen_with
+):
+    """An access list can let the user write another account's 0755 folder with no mode bit to show it, as macOS's ``chmod +a`` can.
+
+    A save there would put the connection where that account reads and
+    changes it. The folder here is the test's own, seen as another
+    account's, so the kernel lets the user write it, as such a list would:
+    only the vault's comparison of the folder's owner keeps the record out.
+    """
+    from anton.core.datasources.data_vault import LocalDataVault
+    from anton.utils.private_dir import PrivateFolderRefused
+
+    target = tmp_path / "their-vault"
+    target.mkdir()
+    os.chmod(target, 0o755)
+    link = tmp_path / "vault"
+    link.symlink_to(target, target_is_directory=True)
+    seen_with(target, st_uid=os.getuid() + 1)
 
     with pytest.raises(PrivateFolderRefused, match="is a link, or changed while anton made it private") as raised:
         LocalDataVault(vault_dir=link).save("postgres", "private", {"host": "db.internal"})
