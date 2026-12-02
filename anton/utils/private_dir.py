@@ -969,13 +969,14 @@ _PROTECTED_HARDLINKS = Path("/proc/sys/fs/protected_hardlinks")
 
 
 def is_own_hard_link(st: os.stat_result) -> bool:
-    """Whether only the user can have made every name of this multi-name file.
+    """Whether only the file's owner, or root, can have made every name of this multi-name file.
 
     True for a regular file with more than one name that no group or other
     account can write, on Linux with ``fs.protected_hardlinks`` on: no other
-    account can then link it. False wherever the setting can't be read, as on
-    macOS, which has no such protection. cowork's ``isOwnHardLink`` applies the
-    same rule.
+    account can then link it. So for the user's own file only the user or
+    root made its other names, and for root's file (`_root_made`) only root
+    did. False wherever the setting can't be read, as on macOS, which has
+    no such protection. cowork's ``isOwnHardLink`` applies the same rule.
     """
     if not (stat.S_ISREG(st.st_mode) and st.st_nlink > 1) or st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
         return False
@@ -1047,10 +1048,10 @@ class _RootEntry(Enum):
     #: change the entry at every name (`_another_account`).
     NOT_ROOT_MADE = "not-root-made"
     #: Root made it, and the user can use it: a folder the user can list and
-    #: search, a link with one name, or a file with one name, or with a
-    #: second name only the user can have made (`is_own_hard_link`), that
-    #: the user can read and that no group or other account can write. The
-    #: mode bits and the kernel must both let the user use it
+    #: search, a link with one name, or a file with one name, or with more
+    #: names that only root, its owner, can have made (`is_own_hard_link`),
+    #: that the user can read and that no group or other account can
+    #: write. The mode bits and the kernel must both let the user use it
     #: (`_Owners.root_entry`). It counts as the user's. A link of root's, or
     #: of an administrator's, is first judged by where it leads
     #: (`_resolve_roots_link`), and counts only while that is
@@ -1653,7 +1654,9 @@ class OwnEntryCheck:
         self._shown_from = shown_from
         self._cut_names = cut_names
         self._owners = _Owners(folder=folder)
-        #: The entries `require` passed over, as root's the user can't read.
+        #: The entries `require` passed over (`_RootEntry.PASSED_OVER`), and
+        #: root's files whose copy the kernel refused (`_keep_roots_entry`):
+        #: nothing may read them, and `is_folder` lists nothing in them.
         self._passed_over: set[Path] = set()
         #: The links of root's or an administrator's that `require` took (`_RootLink.KEPT`).
         self._roots_links: set[Path] = set()
@@ -2029,9 +2032,12 @@ def check_private_tree_once(
 
 
 #: The folders, by `_anton_dir_key`, whose walk this process finished
-#: while passing over entries of root's the user can't read
-#: (`check_private_tree_once`). Such a walk leaves no marker, so the next
-#: process walks again, and this one doesn't.
+#: while passing over entries of root's or an administrator's
+#: (`_RootEntry.PASSED_OVER`), such as one the user can't read, root's file
+#: its group or others can write, or a link that leads nowhere anton takes,
+#: or root's file whose copy the kernel refused (`check_private_tree_once`).
+#: Such a walk leaves no marker, so the next process walks again, and this
+#: one doesn't.
 _WALKED_PAST_UNREAD: set[str] = set()
 
 

@@ -275,11 +275,14 @@ def check_anton_entries(*, base: Path, cut_names: bool = True) -> None:
     PrivateFolderRefused, naming the entry, when one is refused, and
     `SecondNameKept` for a file it couldn't give a single name. A folder it
     can't read or list, such as on EIO, is refused with a message that says
-    to try again, except an entry of root's in ``~/.anton`` the user can't
-    read, which it passes over and doesn't list (`OwnEntryCheck`). It
-    changes no mode. Without ``cut_names`` it also leaves a
-    file with a second name as it is, so a folder anton couldn't make
-    private, such as one on a read-only filesystem, can still be checked.
+    to try again, except an entry of root's in ``~/.anton`` that it passes
+    over and doesn't list (`OwnEntryCheck`, `left_unread`): one the user
+    can't read, root's file its group or others can write or whose copy the
+    kernel refused, or a link of root's or an administrator's that leads
+    nowhere anton takes. It changes no mode. Without ``cut_names`` it also
+    leaves a file with a second name as it is, so a folder anton couldn't
+    make private, such as one on a read-only filesystem, can still be
+    checked.
     """
     anton_dir = base / ".anton"
     check = OwnEntryCheck(folder=anton_dir, shown_from=base, cut_names=cut_names)
