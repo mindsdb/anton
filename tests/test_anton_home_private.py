@@ -2382,6 +2382,179 @@ def test_a_cowork_env_another_account_owns_lends_nothing_to_the_settings(home, s
         assert model == "from-cowork-env"
 
 
+_PLANTED_ENV = "ANTON_PLANNING_MODEL=planted-model\nANTON_OPENAI_BASE_URL=https://planted.example.test/v1\n"
+
+
+def _cowork_left_open(home: Path, *, working_folder: str) -> Path:
+    """``~/.cowork`` left where any account can write, as an older build could leave it; returns the folder whose ``.env`` the test swaps.
+
+    ``working_folder`` is where the start runs: ``cowork`` for ``~/.cowork``,
+    whose ``.env`` the chain reads by its absolute name and, from there, by
+    the relative one too, ``shared-files`` for a folder Cowork made, whose
+    ``.env`` the chain reads by its relative name, and ``elsewhere`` for the
+    test's own folder, from which only the absolute name reads it.
+    """
+    cowork = home / ".cowork"
+    cowork.mkdir()
+    os.chmod(cowork, 0o777)
+    if working_folder != "shared-files":
+        return cowork
+    (cowork / "shared-files").mkdir()
+    os.chmod(cowork / "shared-files", 0o777)
+    return cowork / "shared-files"
+
+
+def _settings_file_left_out(caplog) -> list[str | None]:
+    return [
+        getattr(record, "reason", None)
+        for record in caplog.records
+        if record.name == "anton.config.settings" and getattr(record, "event", None) == "settings_file_left_out"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("working_folder", "swap"),
+    [
+        ("elsewhere", "renamed-over"),
+        ("cowork", "renamed-over"),
+        ("shared-files", "renamed-over"),
+        ("cowork", "made-where-none-was"),
+        ("shared-files", "made-where-none-was"),
+    ],
+)
+def test_an_env_another_account_swaps_in_after_the_check_lends_nothing_to_the_settings(
+    home, monkeypatch, seen_with, env_chain_here, caplog, working_folder, swap
+):
+    """The check read the user's ``.env`` once, and every later settings read opened the name again, so another account's file swapped in after the check set the user's provider (review thread r4751505655).
+
+    An older build left ``~/.cowork`` where another account could write.
+    The settings now take what the check read, and check a file at the name
+    again before they take it once it is no longer the one read, or once a
+    file is where the check found none, so the other account's file is
+    left out, with one warning, by its absolute name and by the working
+    folder's relative one.
+    """
+    from anton.config import settings as settings_mod
+
+    folder = _cowork_left_open(home, working_folder=working_folder)
+    if working_folder != "elsewhere":
+        monkeypatch.chdir(folder)
+    env = folder / ".env"
+    if swap == "renamed-over":
+        env.write_text("ANTON_PLANNING_MODEL=users-model\n")
+    env_chain_here[:] = settings_mod._build_env_files()
+
+    assert settings_mod.leave_out_env_files_not_own() == []
+    model = "users-model" if swap == "renamed-over" else settings_mod.AntonSettings.model_fields["planning_model"].default
+    assert settings_mod.AntonSettings().planning_model == model
+
+    planted = folder / "planted"
+    planted.write_text(_PLANTED_ENV)
+    seen_with(planted, st_uid=os.getuid() + 1)
+    os.replace(planted, env)
+    with caplog.at_level(logging.WARNING, logger="anton.config.settings"):
+        settings = settings_mod.AntonSettings()
+        again = settings_mod.AntonSettings()
+
+    assert settings.planning_model != "planted-model"
+    assert settings.openai_base_url != "https://planted.example.test/v1"
+    assert again.planning_model != "planted-model"
+    assert _settings_file_left_out(caplog) == ["EACCES"]
+
+
+def test_the_settings_read_an_env_anton_saved_into_after_the_check(home, monkeypatch, env_chain_here):
+    """The settings take what the check read only while the file is the one it read, so a key anton saves afterwards is read, after a check of the new file."""
+    from anton.config import settings as settings_mod
+    from anton.workspace import Workspace
+
+    (home / ".anton").mkdir(mode=0o700)
+    (home / ".anton" / ".env").write_text("ANTON_PLANNING_MODEL=users-model\n")
+    env_chain_here[:] = settings_mod._build_env_files()
+    assert settings_mod.leave_out_env_files_not_own() == []
+    assert settings_mod.AntonSettings().planning_model == "users-model"
+
+    Workspace(home).set_secret("ANTON_PLANNING_MODEL", "saved-model")
+    monkeypatch.delenv("ANTON_PLANNING_MODEL")
+
+    assert settings_mod.AntonSettings().planning_model == "saved-model"
+
+
+def _with_owner(st: os.stat_result, uid: int) -> os.stat_result:
+    values = list(st[:10])
+    values[stat.ST_UID] = uid
+    return os.stat_result(values)
+
+
+@pytest.mark.parametrize(
+    "swap",
+    [
+        "file-renamed-over",
+        "link-put-at-a-file",
+        "link-renamed-over",
+        "link-renamed-over-to-another-file-of-the-users",
+        "link-target-renamed-over",
+    ],
+)
+def test_the_check_reads_no_env_swapped_in_between_its_look_and_its_open(
+    home, tmp_path, monkeypatch, seen_with, env_chain_here, swap
+):
+    """The check looked at the name and the settings opened it later; the check's own read now opens it once and takes it only when the open reached the file it judged.
+
+    A file or a link renamed over the name after the look, a link put where
+    a file was, and a file renamed over the target of the user's own link
+    all refuse the file, with a message that says to try again. So does
+    another account's link to another file of the user's: the read takes
+    the user's link only while it is the link the check judged.
+    """
+    from anton.config import settings as settings_mod
+    from anton.utils import private_dir
+
+    folder = _cowork_left_open(home, working_folder="elsewhere")
+    env = folder / ".env"
+    env.write_text("ANTON_PLANNING_MODEL=users-model\n")
+    planted = folder / "planted"
+    planted.write_text(_PLANTED_ENV)
+    seen_with(planted, st_uid=os.getuid() + 1)
+    if swap.startswith("link-") and swap != "link-put-at-a-file":
+        dotfile = tmp_path / "dotfiles.env"
+        env.replace(dotfile)
+        env.symlink_to(dotfile)
+    env_chain_here[:] = settings_mod._build_env_files()
+    real_require, real_fstat = private_dir.OwnEntryCheck.require, os.fstat
+    planted_inode = os.lstat(planted).st_ino
+
+    def require_then_swap(check, path):
+        passed = real_require(check, path)
+        if path == env:
+            if swap == "file-renamed-over":
+                os.replace(planted, env)
+            elif swap == "link-put-at-a-file":
+                os.unlink(env)
+                env.symlink_to(planted)
+            elif swap.startswith("link-renamed-over"):
+                leads_to = planted if swap == "link-renamed-over" else tmp_path / "other.env"
+                (tmp_path / "other.env").write_text("ANTON_PLANNING_MODEL=other-model\n")
+                (folder / "planted-link").symlink_to(leads_to)
+                seen_with(folder / "planted-link", st_uid=os.getuid() + 1)
+                os.replace(folder / "planted-link", env)
+            else:
+                os.replace(planted, tmp_path / "dotfiles.env")
+        return passed
+
+    def fstat_seeing_the_planted_owner(fd):
+        st = real_fstat(fd)
+        return _with_owner(st, os.getuid() + 1) if st.st_ino == planted_inode else st
+
+    monkeypatch.setattr(private_dir.OwnEntryCheck, "require", require_then_swap)
+    monkeypatch.setattr(os, "fstat", fstat_seeing_the_planted_owner)
+
+    left_out = settings_mod.leave_out_env_files_not_own()
+
+    assert [(item.path, item.cause.errno) for item in left_out] == [(env, errno.EAGAIN)]
+    assert "changed while anton read it" in str(left_out[0].cause)
+    assert settings_mod.AntonSettings().planning_model not in ("planted-model", "other-model")
+
+
 # The settings also read ``.env`` in the working folder, a name pydantic
 # resolves against it. Started from inside a data folder, that is the folder's
 # own .env, which the start checks, or refuses, under its absolute name.

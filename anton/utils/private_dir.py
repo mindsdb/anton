@@ -1507,22 +1507,29 @@ class _Owners:
                 return _RootEntry.PASSED_OVER
         return made
 
-    def is_users(self, *, path: Path, st: os.stat_result, shown: str, follow: bool) -> bool:
+    def is_users(self, *, path: Path, st: os.stat_result, shown: str, follow: bool, fd: int | None = None) -> bool:
         """Whether the entry at ``path``, whose lstat, or stat with ``follow``, is ``st``, is the user's own.
 
-        On Windows an owner Windows denies the user reading (ERROR_ACCESS_DENIED)
-        raises `_OwnerUnreadable`, naming ``shown``, except where the folder's
-        filesystem records no owner, where that entry counts as the user's like
-        every other. Any other error reading the owner, such as
-        FileNotFoundError for an entry gone since its lstat, is raised as it is.
-        A marker counts only by this rule (`_holds_own_marker`), never by
-        `root_entry`, as cowork's ``isOwnMarker`` reads it.
+        With ``fd``, a descriptor open on the entry, ``st`` is its fstat, and
+        Windows reads the owner through that open instead of by ``path``
+        (`_opened_owner_sid`), so the answer is about the file the open
+        reached. On Windows an owner Windows denies the user reading
+        (ERROR_ACCESS_DENIED) raises `_OwnerUnreadable`, naming ``shown``,
+        except where the folder's filesystem records no owner, where that
+        entry counts as the user's like every other. Any other error reading
+        the owner, such as FileNotFoundError for an entry gone since its
+        lstat, is raised as it is. A marker counts only by this rule
+        (`_holds_own_marker`), never by `root_entry`, as cowork's
+        ``isOwnMarker`` reads it.
         """
         if _IS_WINDOWS:
             if not self._volume_keeps_acls():
                 return True
             try:
-                owner_sid = _windows_owner_sid(path=path, follow=follow)
+                if fd is None:
+                    owner_sid = _windows_owner_sid(path=path, follow=follow)
+                else:
+                    owner_sid = _opened_owner_sid(fd=fd, path=path)
             except OSError as exc:
                 if not _is_access_denied(exc):
                     raise
@@ -1598,6 +1605,22 @@ class _Owners:
         return self._user_sid
 
 
+class ReadFile(NamedTuple):
+    """A file `OwnEntryCheck.read_file` read."""
+
+    #: What it holds.
+    data: bytes
+    #: The fstat of the open that read it.
+    st: os.stat_result
+
+
+def _changed_while_read(*, path: Path, shown: str) -> PrivateFolderRefused:
+    """Why `OwnEntryCheck.read_file` reads nothing from ``path`` when its open reached another file than the one `OwnEntryCheck.require` judged."""
+    return _owner_check_unfinished(
+        path=path, what=shown, cause=OSError(errno.EAGAIN, "it changed while anton read it")
+    )
+
+
 class OwnEntryCheck:
     """Checks what an earlier run left in a private folder, before anything reads or writes it.
 
@@ -1647,6 +1670,10 @@ class OwnEntryCheck:
     for a folder anton uses as it is because it couldn't make it private, such
     as one on a read-only filesystem: no one can write such a file, so its
     other name sees nothing new. A file of root's is left as it is too.
+
+    `read_file` checks a file and reads it through one open that reaches
+    the file the check judged, for a reader that must not open the name a
+    second time, such as the settings' ``.env`` chain.
     """
 
     def __init__(self, *, folder: Path, shown_from: Path, cut_names: bool = True) -> None:
@@ -1662,6 +1689,8 @@ class OwnEntryCheck:
         self._roots_links: set[Path] = set()
         #: The checked folder's device and Linux mount ID (`_on_the_folders_mount`), read once.
         self._folder_mount: tuple[int, str | None] | None = None
+        #: The lstat each `require` judged its entry by, for `read_file`.
+        self._judged: dict[Path, os.stat_result] = {}
 
     def require(self, path: Path) -> bool:
         """Check the entry at ``path``; nothing at the name passes.
@@ -1682,6 +1711,7 @@ class OwnEntryCheck:
         any such error reading where a link of root's leads.
         """
         shown = os.path.relpath(path, self._shown_from)
+        self._judged.pop(path, None)
         if self._through_roots_link(path) and not self._inside_folder(path.parent):
             # Outside the folder, through a link of root's that was kept with
             # everything below it (`_judge_folder_outside`).
@@ -1692,6 +1722,7 @@ class OwnEntryCheck:
             return True
         except OSError as exc:
             raise _owner_check_unfinished(path=path, what=shown, cause=exc) from exc
+        self._judged[path] = st
         try:
             owned, root_entry = self._owners.take(path=path, st=st, shown=shown)
         except FileNotFoundError:
@@ -1770,6 +1801,82 @@ class OwnEntryCheck:
             if on_the_folders_mount:
                 _give_single_name(path=path, st=st, shown=shown)
         return True
+
+    def read_file(self, path: Path) -> ReadFile | None:
+        """`require` for ``path``, then the file's bytes, read through one open that reaches the file `require` judged.
+
+        None when nothing is at the name, which `require` passes, when the
+        file is gone by the time it is opened, and when `require` passes the
+        entry over (`_RootEntry.PASSED_OVER`): nothing may read it.
+
+        A name that was no link is opened without following one, and the
+        open must reach the file `require`'s lstat described, by device and
+        inode, so the owner rule `require` applied to that lstat holds for
+        the bytes read. On Windows the open's own owner is read too
+        (`_Owners.is_users`). A link `require` took is followed, it must
+        still be that link once the open returns, and the file it reached
+        must be the user's own, or, for a link of root's or an
+        administrator's, a file `_link_end_taken` keeps. Anything else, such
+        as a file another account renamed over the name since `require`
+        looked, and a name that is no regular file once opened, such as a
+        named pipe, whose open doesn't wait for a writer, refuses with a
+        message that says to try again (`_owner_check_unfinished`), as does
+        any other error opening or reading it.
+
+        `anton.config.settings` reads each ``.env`` of its chain this way and
+        hands the settings what it read, so a file renamed over the name
+        after the check is never read without it.
+        """
+        if not self.require(path):
+            return None
+        named = self._judged.get(path)
+        if named is None:
+            return None
+        shown = os.path.relpath(path, self._shown_from)
+        link = stat.S_ISLNK(named.st_mode) or _is_name_surrogate(named)
+        flags = os.O_RDONLY | _O_NONBLOCK | _O_CLOEXEC | _O_BINARY | (0 if link else _O_NOFOLLOW)
+        try:
+            fd = os.open(path, flags)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                # A link at a name that was none when `require` looked.
+                raise _changed_while_read(path=path, shown=shown) from exc
+            raise _owner_check_unfinished(path=path, what=shown, cause=exc) from exc
+        try:
+            opened = os.fstat(fd)
+            if not (
+                stat.S_ISREG(opened.st_mode)
+                and self._opened_the_judged_file(path=path, named=named, opened=opened, fd=fd, shown=shown)
+            ):
+                raise _changed_while_read(path=path, shown=shown)
+            chunks: list[bytes] = []
+            while chunk := os.read(fd, 1 << 16):
+                chunks.append(chunk)
+            return ReadFile(data=b"".join(chunks), st=opened)
+        except PrivateFolderRefused:
+            raise
+        except OSError as exc:
+            raise _owner_check_unfinished(path=path, what=shown, cause=exc) from exc
+        finally:
+            os.close(fd)
+
+    def _opened_the_judged_file(
+        self, *, path: Path, named: os.stat_result, opened: os.stat_result, fd: int, shown: str
+    ) -> bool:
+        """Whether the file open at ``fd``, whose fstat is ``opened``, is the one `require` judged at ``path`` by its lstat ``named`` (`read_file`)."""
+        if not (stat.S_ISLNK(named.st_mode) or _is_name_surrogate(named)):
+            if not os.path.samestat(opened, named):
+                return False
+            return not _IS_WINDOWS or self._owners.is_users(path=path, st=opened, shown=shown, follow=True, fd=fd)
+        if not os.path.samestat(os.lstat(path), named):
+            return False
+        if self._owners.is_users(path=path, st=opened, shown=shown, follow=True, fd=fd):
+            return True
+        return path in self._roots_links and (
+            _link_end_taken(_LinkEnd(path=str(path), st=opened), groups=_user_groups()) is _RootLink.KEPT
+        )
 
     def _inside_folder(self, path: Path) -> bool:
         """Whether ``path`` is the checked folder or one below it, past every link, as a named folder the user linked elsewhere is not."""
@@ -3380,6 +3487,17 @@ def _windows_owner_sid(*, path: Path, follow: bool) -> str:
         return _handle_owner_sid(win=win, handle=handle, path=path)
     finally:
         win.kernel32.CloseHandle(handle)
+
+
+def _opened_owner_sid(*, fd: int, path: Path) -> str:
+    """The SID that owns the file open at the descriptor ``fd``, which ``path`` names, read through that open (`_handle_owner_sid`).
+
+    ``os.open`` asks for read access, which includes the right to read the
+    file's owner.
+    """
+    import msvcrt
+
+    return _handle_owner_sid(win=_win32(), handle=msvcrt.get_osfhandle(fd), path=path)
 
 
 def _windows_probe_owner_sid(*, folder: Path, st: os.stat_result) -> str | None:

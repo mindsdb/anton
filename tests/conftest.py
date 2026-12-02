@@ -663,7 +663,9 @@ def _no_refused_anton_dirs() -> Iterator[None]:
     (`root_leftovers`) are process state too, and an unreadable one keeps
     its readers away from it (`left_unread`), as are the folders whose walk
     passed over such an entry and so runs once per process
-    (`_WALKED_PAST_UNREAD`). So is the folder that stands in for the home
+    (`_WALKED_PAST_UNREAD`). So are the `.env` files the start's check read,
+    which later settings reads take in place of the files
+    (`anton.config.settings._CHECKED_ENV_FILES`). So is the folder that stands in for the home
     in the chat's vault while ``~/.anton/.env`` went unread
     (`anton.chat._global_vault`), and so are the folders that stand in for
     the scratchpad's venvs while root's entries there went unread
@@ -676,6 +678,8 @@ def _no_refused_anton_dirs() -> Iterator[None]:
 
     files = list(settings._ENV_FILES)
     yield
+    settings._CHECKED_ENV_FILES = {}
+    settings._ENV_CHAIN_CHECKED = False
     private_dir._WALKED_PAST_UNREAD.clear()
     if private_dir._REFUSED_ANTON_DIRS or private_dir._ROOT_LEFTOVERS:
         private_dir._REFUSED_ANTON_DIRS.clear()

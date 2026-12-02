@@ -4052,6 +4052,95 @@ def test_windows_a_project_walk_removes_scratchpad_folders_only_outside_the_prof
     assert (anton_dir / _TREE_MARKER).is_file()
 
 
+# ── Reads that must reach the file the check judged ─────────────────────────
+
+
+def test_the_named_entry_check_reads_a_file_through_the_open_it_judged(tmp_path, monkeypatch):
+    """`OwnEntryCheck.read_file` gives the user's own file's bytes, and refuses a file renamed over the name between its look and its open.
+
+    The settings' ``.env`` chain reads each file this way, once (review
+    thread r4751505655). On Windows the open's owner is read through the
+    open itself (`_opened_owner_sid`), which this case runs on the Windows
+    runner.
+    """
+    from anton.utils import private_dir
+
+    folder = tmp_path / ".cowork"
+    folder.mkdir()
+    env = folder / ".env"
+    env.write_bytes(b"ANTON_PLANNING_MODEL=users-model\r\n")
+    check = private_dir.OwnEntryCheck(folder=folder, shown_from=tmp_path, cut_names=False)
+
+    read = check.read_file(env)
+
+    assert read is not None
+    assert read.data == b"ANTON_PLANNING_MODEL=users-model\r\n"
+    assert os.path.samestat(read.st, os.stat(env))
+    assert check.read_file(folder / "none.env") is None
+
+    other = folder / "other"
+    other.write_bytes(b"ANTON_PLANNING_MODEL=other-model\n")
+    real_require = private_dir.OwnEntryCheck.require
+
+    def require_then_rename(check, path):
+        passed = real_require(check, path)
+        os.replace(other, env)
+        return passed
+
+    monkeypatch.setattr(private_dir.OwnEntryCheck, "require", require_then_rename)
+
+    with pytest.raises(private_dir.PrivateFolderRefused, match="changed while anton read it") as raised:
+        check.read_file(env)
+    assert raised.value.errno == errno.EAGAIN
+
+
+@pytest.mark.parametrize("opened_owner", [_USER, _STRANGER])
+def test_on_windows_the_named_entry_check_reads_a_file_only_when_its_open_is_the_users(tmp_path, monkeypatch, opened_owner):
+    """Windows reads an owner by path at the look, so the read compares the owner of the file its open reached too."""
+    from anton.utils import private_dir
+
+    monkeypatch.setattr(f"{_HELPER}._IS_WINDOWS", True)
+    monkeypatch.setattr(f"{_HELPER}._volume_keeps_acls", lambda *, path: True)
+    monkeypatch.setattr(f"{_HELPER}._windows_keeps_no_owner", lambda *, folder, st: False)
+    monkeypatch.setattr(f"{_HELPER}._current_user_sid", lambda: _USER)
+    monkeypatch.setattr(f"{_HELPER}._windows_owner_sid", lambda *, path, follow: _USER)
+    monkeypatch.setattr(f"{_HELPER}._opened_owner_sid", lambda *, fd, path: opened_owner)
+    folder = tmp_path / "project" / ".anton"
+    folder.mkdir(parents=True)
+    env = folder / ".env"
+    env.write_text("ANTON_PLANNING_MODEL=users-model\n")
+    check = private_dir.OwnEntryCheck(folder=folder, shown_from=folder.parent, cut_names=False)
+
+    if opened_owner == _USER:
+        assert check.read_file(env).data == b"ANTON_PLANNING_MODEL=users-model\n"
+    else:
+        with pytest.raises(private_dir.PrivateFolderRefused, match="changed while anton read it"):
+            check.read_file(env)
+
+
+@_posix_only
+def test_the_named_entry_check_never_waits_on_a_named_pipe_put_at_a_file(tmp_path, monkeypatch):
+    """A named pipe at the name, put there after the check's look, is refused at once: its open doesn't wait for a writer."""
+    from anton.utils import private_dir
+
+    folder = tmp_path / ".cowork"
+    folder.mkdir()
+    env = folder / ".env"
+    env.write_text("ANTON_PLANNING_MODEL=users-model\n")
+    real_require = private_dir.OwnEntryCheck.require
+
+    def require_then_pipe(check, path):
+        passed = real_require(check, path)
+        os.unlink(env)
+        os.mkfifo(env)
+        return passed
+
+    monkeypatch.setattr(private_dir.OwnEntryCheck, "require", require_then_pipe)
+
+    with pytest.raises(private_dir.PrivateFolderRefused, match="changed while anton read it"):
+        private_dir.OwnEntryCheck(folder=folder, shown_from=tmp_path, cut_names=False).read_file(env)
+
+
 # ── Writes that must not reach another name ────────────────────────────────
 
 

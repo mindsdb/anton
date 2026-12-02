@@ -1,14 +1,23 @@
 from __future__ import annotations
 
+import errno
+import io
+import logging
 import os
+from collections.abc import Mapping
 from pathlib import Path
 from typing import NamedTuple
 
+from dotenv import dotenv_values
 from pydantic import PrivateAttr, ValidationInfo, field_validator, model_validator
+from pydantic_settings import BaseSettings, DotEnvSettingsSource, PydanticBaseSettingsSource
+from pydantic_settings.sources.utils import parse_env_vars
 
 from anton.core.llm.endpoints import mindshub_url_over_https
 from anton.core.settings import CoreSettings
 from anton.utils.private_dir import OwnEntryCheck, anton_dir_refused, is_anton_dir, left_unread, refuse_anton_dir
+
+_log = logging.getLogger(__name__)
 
 
 def refuse_anton_dir_env(anton_dir: Path) -> None:
@@ -65,8 +74,17 @@ def leave_out_env_files_not_own() -> list[LeftOutEnvFile]:
     the working folder's ``.env``, with no other entry added, and
     `anton.cli` names it with the other entries root left there. The folder
     is not refused.
+
+    The check reads each file it passes once, through an open that reaches
+    the file it judged (`OwnEntryCheck.read_file`), and the settings take
+    what that read found (`_EnvChainSource`). A file another account renames
+    over the name afterwards is never read by its name: from then on, each
+    file this check covers is checked and read again only once it is no
+    longer the file the check read (`_checked_env_file`).
     """
+    global _CHECKED_ENV_FILES, _ENV_CHAIN_CHECKED
     left_out: list[LeftOutEnvFile] = []
+    checked: dict[str, _CheckedEnvFile] = {}
     chain = list(_ENV_FILES)
     for name in chain:
         env_file = Path(name)
@@ -75,12 +93,101 @@ def leave_out_env_files_not_own() -> list[LeftOutEnvFile]:
                 continue
             env_file = Path.cwd() / name
         try:
-            OwnEntryCheck(folder=env_file.parent, shown_from=env_file.parent.parent, cut_names=False).require(env_file)
+            checked[os.path.abspath(env_file)] = _read_checked_env_file(env_file)
         except OSError as exc:
             refuse_anton_dir_env(env_file.parent)
             left_out.append(LeftOutEnvFile(path=env_file, cause=exc))
+    # Replaced whole, never emptied first, so a settings read in another
+    # thread never finds a checked file without its record.
+    _CHECKED_ENV_FILES = checked
+    _ENV_CHAIN_CHECKED = True
     _ENV_FILES[:] = [name for name in _ENV_FILES if not left_unread(Path.cwd() / name)]
     return left_out
+
+
+class _CheckedEnvFile(NamedTuple):
+    """One ``.env`` of the chain as its check read it (`_read_checked_env_file`)."""
+
+    #: What it held, or None when nothing was at the name or the check passed it over.
+    data: bytes | None
+    #: The file read (`_file_identity`), or None when there was none.
+    seen: tuple[int, ...] | None
+
+
+#: Each ``.env`` the chain's check read, by its absolute path (`_checked_env_file`).
+_CHECKED_ENV_FILES: dict[str, _CheckedEnvFile] = {}
+
+#: Whether this process checked the chain (`leave_out_env_files_not_own`), as
+#: the CLI's start and a host with a private workspace do. From then on every
+#: file that check covers is read only through it (`_EnvChainSource`). A
+#: managed host that leaves its workspace unprivate never checks the chain,
+#: and its settings read each file by its name, as before.
+_ENV_CHAIN_CHECKED = False
+
+
+def _file_identity(st: os.stat_result) -> tuple[int, ...]:
+    """What tells a file, as it was when read, from any other: its device, inode, owner, size, and modification and change times.
+
+    Another account's file never matches the user's, by its owner, even at
+    an inode the user's file freed. Every write to a file changes its
+    change time, which no account can set.
+    """
+    return (st.st_dev, st.st_ino, st.st_uid, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _read_checked_env_file(env_file: Path) -> _CheckedEnvFile:
+    """Check ``env_file`` and read it through one open that reaches the file the check judged (`OwnEntryCheck.read_file`).
+
+    The check is `leave_out_env_files_not_own`'s, with the folder that holds
+    the file as the one checked. Raises OSError, a PrivateFolderRefused that
+    says why among them, when the check refuses the file.
+    """
+    check = OwnEntryCheck(folder=env_file.parent, shown_from=env_file.parent.parent, cut_names=False)
+    read = check.read_file(env_file)
+    if read is None:
+        return _CheckedEnvFile(data=None, seen=None)
+    return _CheckedEnvFile(data=read.data, seen=_file_identity(read.st))
+
+
+def _still_the_file_read(*, path: Path, seen: tuple[int, ...] | None) -> bool:
+    """Whether the file at ``path`` is the one a check read, ``seen`` (`_file_identity`), or, with ``seen`` None, whether nothing is there still.
+
+    Any other error looking, such as EIO, says no, so the file is checked again.
+    """
+    try:
+        return _file_identity(os.stat(path)) == seen
+    except (FileNotFoundError, NotADirectoryError):
+        return seen is None
+    except OSError:
+        return False
+
+
+def _checked_env_file(path: Path) -> _CheckedEnvFile:
+    """The ``.env`` at ``path``, which the chain's check covers, as a check read it.
+
+    The record of the last check holds while ``path`` is still the file it
+    read (`_still_the_file_read`). Otherwise, as after anton saves a key
+    there (`anton.workspace.Workspace.set_secret`), after another account
+    renamed its own file over it, or for a file the check never saw, the file
+    is checked and read again first (`_read_checked_env_file`). A file that
+    check refuses gives nothing and is left out from then on
+    (`refuse_anton_dir_env`), with a warning.
+    """
+    key = os.path.abspath(path)
+    record = _CHECKED_ENV_FILES.get(key)
+    if record is not None and _still_the_file_read(path=path, seen=record.seen):
+        return record
+    try:
+        record = _read_checked_env_file(Path(key))
+    except OSError as exc:
+        refuse_anton_dir_env(Path(key).parent)
+        _log.warning(
+            "Left a settings file out of the settings",
+            extra={"event": "settings_file_left_out", "reason": errno.errorcode.get(exc.errno or 0, "unknown")},
+        )
+        record = _CheckedEnvFile(data=None, seen=None)
+    _CHECKED_ENV_FILES[key] = record
+    return record
 
 
 def home_settings_unread() -> bool:
@@ -113,10 +220,15 @@ def _checks_working_folder_env(*, cwd: Path, chain: list[str]) -> bool:
     which the loop checks under its absolute name, and a refusal of it
     leaves the relative name out too (`_working_folder_env_left_out`).
     """
-    if any(_same_folder(cwd, Path(name).parent) for name in chain if Path(name).is_absolute()):
+    if _absolute_entry_in(cwd=cwd, chain=chain):
         return False
     homes = _cowork_homes()
     return is_anton_dir(cwd) or any(_same_folder(folder, home) for folder in (cwd, *cwd.parents) for home in homes)
+
+
+def _absolute_entry_in(*, cwd: Path, chain: list[str]) -> bool:
+    """Whether an absolute entry of ``chain`` sits in ``cwd``, so the chain's relative ``.env`` is that same file, as from ``~/.cowork``."""
+    return any(_same_folder(cwd, Path(name).parent) for name in chain if Path(name).is_absolute())
 
 
 #: The folders in the user's home that Cowork's builds keep their data in:
@@ -157,6 +269,8 @@ def _build_env_files() -> list[str]:
     The list is also built ONCE at import, from the files that existed then and
     against the then-current `Path.cwd()`. A file created later is not in the
     chain until something rebuilds it, and `--folder` does not re-evaluate it.
+    The settings read it through `_EnvChainSource`, which takes each file the
+    chain's check covers from what that check read.
 
     A `.anton` the CLI refused (`refuse_anton_dir_env`), such as one another
     account owns, keeps its `.env` out of the chain, and so do a
@@ -213,8 +327,71 @@ def _same_folder(first: Path, second: Path) -> bool:
 _ENV_FILES = _build_env_files()
 
 
+class _EnvChain(tuple):
+    """`AntonSettings`' ``env_file``, which names no file.
+
+    pydantic's own dotenv source then reads nothing, and
+    `AntonSettings.settings_customise_sources` reads the chain
+    (`_ENV_FILES`) through `_EnvChainSource` in its place. A caller that
+    names its own files (``_env_file``), or none, gets pydantic's source as
+    it is.
+    """
+
+
+_ENV_CHAIN = _EnvChain()
+
+
+class _EnvChainSource(DotEnvSettingsSource):
+    """The settings' ``.env`` chain (`_ENV_FILES`), read as pydantic reads it, except for the files the chain's check covers.
+
+    Once this process checked the chain (`leave_out_env_files_not_own`),
+    each file that check covers is taken from what a check read
+    (`_checked_env_file`), never read by its name. The working folder's
+    ``.env`` that is also an absolute entry of the chain, such as ``.env``
+    from ``~/.cowork``, is that same file, so it is taken once, under the
+    absolute name, which the chain reads later and which wins anyway. Any
+    other file, such as a project's own ``.env``, and every file of a chain
+    no check read, as a managed host's, is read by its name.
+    """
+
+    def _read_env_files(self) -> Mapping[str, str | None]:
+        chain = list(_ENV_FILES)
+        values: dict[str, str | None] = {}
+        for name in chain:
+            path = Path(name).expanduser()
+            if _ENV_CHAIN_CHECKED and not path.is_absolute() and _absolute_entry_in(cwd=Path.cwd(), chain=chain):
+                continue
+            if _ENV_CHAIN_CHECKED and (path.is_absolute() or _checks_working_folder_env(cwd=Path.cwd(), chain=chain)):
+                data = _checked_env_file(path).data
+                if data is not None:
+                    values.update(self._parsed(data))
+            elif path.is_file() or path.is_fifo():
+                values.update(self._read_env_file(path))
+        return values
+
+    def _parsed(self, data: bytes) -> Mapping[str, str | None]:
+        """``data``, a ``.env`` a check read, parsed as `DotEnvSettingsSource` parses a file it opens itself."""
+        with io.TextIOWrapper(io.BytesIO(data), encoding=self.env_file_encoding or "utf8") as text:
+            found = dotenv_values(stream=text)
+        return parse_env_vars(found, self.case_sensitive, self.env_ignore_empty, self.env_parse_none_str)
+
+
 class AntonSettings(CoreSettings):
-    model_config = {"env_prefix": "ANTON_", "env_file": _ENV_FILES, "env_file_encoding": "utf-8", "extra": "ignore"}
+    model_config = {"env_prefix": "ANTON_", "env_file": _ENV_CHAIN, "env_file_encoding": "utf-8", "extra": "ignore"}
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        """Read the ``.env`` chain through `_EnvChainSource`, unless the caller named its own files, or none (``_env_file``)."""
+        if isinstance(dotenv_settings, DotEnvSettingsSource) and dotenv_settings.env_file is _ENV_CHAIN:
+            dotenv_settings = _EnvChainSource(settings_cls, env_file=_ENV_FILES)
+        return init_settings, env_settings, dotenv_settings, file_secret_settings
 
     planning_provider: str = "anthropic"
     planning_model: str = "claude-sonnet-4-6"

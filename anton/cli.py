@@ -623,9 +623,8 @@ def _reconcile_publish_identity(settings) -> bool:
     # (config/settings.py). Creating ~/.anton/.env a moment ago does not add it,
     # so the caller's re-resolve would read a chain that no longer describes the
     # disk and come back with no key at all — right after we told the user we
-    # had moved theirs there. Refresh in place: AntonSettings.model_config holds
-    # a reference to this list object, so rebinding the module global would not
-    # reach it.
+    # had moved theirs there. Refresh in place: other modules import this list
+    # object, so rebinding the module global would not reach them.
     from anton.config.settings import _ENV_FILES, _build_env_files
 
     _ENV_FILES[:] = _build_env_files()
