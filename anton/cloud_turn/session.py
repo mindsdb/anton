@@ -1014,8 +1014,9 @@ def _scan_files(base: Path, dirname: str, *, skip_hidden: bool) -> _ScannedFiles
     unreadable: list[Path] = []
     examined = 0
     truncated = False
+    capped = False                    # only the entry cap ends the whole walk
     pending: list[tuple[str, ...]] = [(dirname,)]
-    while pending and not truncated:
+    while pending and not capped:
         parts = pending.pop()
         try:
             listed = _list_entries(base, parts)
@@ -1029,7 +1030,7 @@ def _scan_files(base: Path, dirname: str, *, skip_hidden: bool) -> _ScannedFiles
             continue
         for item in sorted(listed):
             if examined == _SCAN_MAX_ENTRIES:
-                truncated = True
+                truncated = capped = True
                 break
             examined += 1
             if skip_hidden and item.name.startswith("."):
@@ -1040,7 +1041,7 @@ def _scan_files(base: Path, dirname: str, *, skip_hidden: bool) -> _ScannedFiles
                 unreadable.append(Path(base, *parts, item.name))
             elif item.kind == "dir":
                 if len(parts) > _SCAN_MAX_DEPTH:
-                    truncated = True
+                    truncated = True      # this branch is cut; siblings still scan
                 else:
                     pending.append((*parts, item.name))
     return _ScannedFiles(sorted(files), sorted(unreadable), unlisted=False, truncated=truncated)

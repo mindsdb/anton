@@ -20,8 +20,24 @@ def test_empty_string_passes_through():
     assert _stamp_user_content("", _NOW) == ""
 
 
-def test_list_content_passes_through_unchanged():
-    blocks = [{"type": "text", "text": "hi"}, {"type": "image", "source": {}}]
+def test_list_content_stamps_first_text_block_only():
+    blocks = [
+        {"type": "image", "source": {}},
+        {"type": "text", "text": "hi"},
+        {"type": "text", "text": "listing"},
+    ]
+    stamped = _stamp_user_content(blocks, _NOW)
+    assert stamped == [
+        {"type": "image", "source": {}},
+        {"type": "text", "text": "[2026-07-28 13:33] hi"},
+        {"type": "text", "text": "listing"},
+    ]
+    # The caller's blocks are not mutated.
+    assert blocks[1]["text"] == "hi"
+
+
+def test_list_without_text_passes_through_unchanged():
+    blocks = [{"type": "image", "source": {}}]
     assert _stamp_user_content(blocks, _NOW) == blocks
 
 

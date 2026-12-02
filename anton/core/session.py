@@ -501,11 +501,17 @@ def _stamp_user_content(
     MUST pass a UTC ``now`` to match that history stamp (built from the DB's
     UTC ``created_at``); a local-time stamp would drift by the TZ offset.
 
-    Only string content is stamped; mixed image/file turns pass through
-    unchanged, mirroring cowork-server's behaviour.
+    A block list (an attachment or project-file turn) is stamped on its first
+    text block, so those turns carry the live clock too. Image blocks and the
+    rest of the list are left as they are.
     """
-    if isinstance(user_input, str) and user_input:
-        return f"[{now.strftime('%Y-%m-%d %H:%M')}] {user_input}"
+    stamp = f"[{now.strftime('%Y-%m-%d %H:%M')}]"
+    if isinstance(user_input, str):
+        return f"{stamp} {user_input}" if user_input else user_input
+    for i, block in enumerate(user_input):
+        if block.get("type") == "text" and block.get("text"):
+            stamped = {**block, "text": f"{stamp} {block['text']}"}
+            return [*user_input[:i], stamped, *user_input[i + 1 :]]
     return user_input
 
 

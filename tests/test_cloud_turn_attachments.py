@@ -625,6 +625,19 @@ def test_the_scan_stops_at_its_depth_bound(tmp_path, monkeypatch):
     assert f"  - the listing stopped here; {folder} holds more" in text
 
 
+def test_a_too_deep_branch_does_not_hide_sibling_folders(tmp_path, monkeypatch):
+    """Folders pop in reverse order, so the deep ``z`` chain is reached first:
+    ``a`` and ``b`` must still be scanned."""
+    monkeypatch.setattr(cloud_session, "_SCAN_MAX_DEPTH", 2)
+    folder = _project_files(tmp_path, "a/one.md", "b/two.md", "z/y/x/too-deep.md")
+
+    text = _text(cloud_session.build_turn_content(tmp_path, "look"))
+    assert str(folder / "a" / "one.md") in text
+    assert str(folder / "b" / "two.md") in text
+    assert "too-deep.md" not in text
+    assert f"  - the listing stopped here; {folder} holds more" in text
+
+
 def test_the_listing_is_rebuilt_every_turn(tmp_path):
     """A warm pod runs many turns: a file deleted from the project, and pruned
     from the mirror, is gone from the next turn's message."""
