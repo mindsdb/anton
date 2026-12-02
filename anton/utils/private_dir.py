@@ -2075,10 +2075,11 @@ class OwnEntryCheck:
     def _sits_on_others_fuse(self, *, path: Path, st: os.stat_result) -> bool:
         """Whether the entry at ``path``, whose lstat is ``st``, sits on a FUSE mount another account made (`_others_fuse_mounts`), on Linux.
 
-        That is the checked folder's own mount, or a mount whose top the
-        entry is: every entry on a FUSE mount, and on a bind mount of one,
-        reports the mount's own device, which the kernel gives, not that
-        account's program. The table is read once for the check.
+        That is when the checked folder is on such a mount, or the entry
+        is, such as a mount's top: every entry on a FUSE mount, and on a
+        bind mount of one, reports the mount's own device, which the kernel
+        gives, not that account's program. The table is read once for the
+        check.
         """
         fuse = self._owners.others_fuse()
         if not fuse:
@@ -2914,18 +2915,20 @@ def _follow_link(*, start: str, text: str, fuse: frozenset[int]) -> _LinkEnd | _
     the devices of the FUSE mounts other accounts made
     (`_others_fuse_mounts`), refuses the link: that account's program
     reports whatever owner and mode it likes, so nothing there is what its
-    lstat says. cowork's ``resolveRootsLink``
-    refuses such a mount's top too.
+    lstat says. The device comes from that lstat, so a program that never
+    answers it stalls the check.
 
     cowork's ``resolveRootsLink`` and cowork-server's ``_resolve_link`` take
-    a link through the same folders, but they differ in two places. Both
+    a link through the same folders, but they differ in three places. Both
     refuse the link for any error looking a name up in a sticky folder,
-    where this one refuses only a missing name. And cowork-server reads
-    its mount table only for the settings files it reads
-    (``_judge_the_users_file``): their folder, their own name and the file
-    a link ends on, not each entry on a link's way, so its ``_resolve_link``
-    takes such an entry, as for the skills copy, by the owner that mount
-    reports. Both compare devices, as this does.
+    where this one refuses only a missing name. cowork's refuses such a
+    mount's top by its path in the mount table, before it looks at the
+    entry, so a program that never answers stalls nothing there. And
+    cowork-server reads its mount table only for the settings files it
+    reads (``_judge_the_users_file``), by device as this does: their
+    folder, their own name and the file a link ends on, not each entry on
+    a link's way, so its ``_resolve_link`` takes such an entry, as for the
+    skills copy, by the owner that mount reports.
 
     Returns the entry the resolution ends on, which may be a folder that
     ``..`` or the text's end leaves it at. Returns `_RootLink.REFUSED` for

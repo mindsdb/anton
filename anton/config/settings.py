@@ -441,7 +441,10 @@ def settings_may_be_unread() -> bool:
     object for the whole process. `anton.analytics.send_event` sends nothing
     and `anton.updater.check_and_update` doesn't check while this holds, so
     ``ANTON_ANALYTICS_ENABLED=false`` or ``ANTON_DISABLE_AUTOUPDATES=true``
-    in ``~/.anton/.env`` or ``~/.cowork/.env`` never goes unseen.
+    in any ``.env`` of the chain, such as ``~/.anton/.env`` or
+    ``~/.cowork/.env``, never goes unseen. A check at the start that couldn't
+    finish records nothing here: the settings read that follows checks the
+    file again, and records it only when that read leaves it out too.
     """
     return home_settings_unread() or bool(_ENV_FILES_LEFT_OUT)
 

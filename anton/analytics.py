@@ -669,11 +669,11 @@ def send_event(settings: "AntonSettings", action: str, **extra: str) -> None:
     rather than sent, so it can't pollute the product funnel (no PII either way).
 
     Nothing is sent while a ``.env`` of the settings went unread this run,
-    as when the start refused ``~/.anton``, or once a settings read left
-    out ``~/.anton/.env`` or ``~/.cowork/.env`` because its check refused it
-    or couldn't finish (`anton.config.settings.settings_may_be_unread`): an
-    opt-out saved there would go unseen, and ``settings`` may come from
-    that read. Every sender goes through here, including the ones that
+    as when the start refused ``~/.anton``, or once the start or a settings
+    read left out a ``.env`` of the chain, such as ``~/.anton/.env`` or
+    ``~/.cowork/.env``, because its check refused it or couldn't finish
+    (`anton.config.settings.settings_may_be_unread`): an opt-out saved there
+    would go unseen, and ``settings`` may come from that read. Every sender goes through here, including the ones that
     build a fresh ``AntonSettings()``.
     """
     try:
