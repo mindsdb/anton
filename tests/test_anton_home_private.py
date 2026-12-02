@@ -2694,6 +2694,8 @@ def test_the_write_bits_count_unless_no_mount_can_write_the_filesystem(
         "_no_mount_can_write",
         lambda *, dir_fd, device: asked.append(device) is None and no_mount_writes,
     )
+    # A mount that refuses the probe with EROFS is read-only here.
+    monkeypatch.setattr(private_dir, "_on_read_only_mount", lambda fd: code == errno.EROFS)
 
     bits_count = not (code == errno.EROFS and no_mount_writes)
     dir_fd = os.open(folder, os.O_RDONLY)
@@ -2709,6 +2711,54 @@ def test_the_write_bits_count_unless_no_mount_can_write_the_filesystem(
         assert settings_mod.AntonSettings().planning_model == "users-model"
     else:
         assert [item.path for item in left_out] == [env]
+        said = str(left_out[0].cause)
+        if code == errno.EROFS:
+            assert "It sits on a filesystem mounted read-only here" in said
+            assert "where that filesystem is written" in said
+            assert "chmod go-w" not in said
+        else:
+            assert f"chmod go-w {env}" in said
+
+
+@pytest.mark.parametrize("read_only_here", [False, True], ids=["writable-mount", "read-only-mount"])
+def test_the_advice_for_the_users_env_others_can_write_fits_the_mount_it_sits_on(home, read_only_here):
+    """The leave-out and a save's refusal said to run ``chmod go-w`` on a file the check read through a read-only mount, where chmod fails with EROFS.
+
+    The bits count on such a mount when another machine, a program or
+    another mount can still write the filesystem, as for an NFS export
+    mounted read-only here. The advice is now to close them where that
+    filesystem is written, and ``chmod go-w`` stays for every other mount.
+    """
+    from anton.config import settings as settings_mod
+
+    env = home / ".anton" / ".env"
+    left_out = settings_mod._OthersCanWrite(env, seen=(), read_only_here=read_only_here)
+    save = settings_mod._saving_refused(env, cause=left_out)
+
+    for refusal, then in ((left_out, ", and anton loads it at its next read"), (save, " and try again")):
+        said = refusal.strerror
+        assert said.endswith(then)
+        if read_only_here:
+            assert "It sits on a filesystem mounted read-only here" in said
+            assert "remove its group and other write bits where that filesystem is written" in said
+            assert "chmod go-w" not in said
+        else:
+            assert f"Check what it holds, then run chmod go-w {env}{then}" in said
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS's sealed system volume is a read-only mount")
+def test_a_read_only_mount_is_told_from_the_open_file(tmp_path):
+    """`_on_read_only_mount` reads ``fstatvfs`` on the open file: macOS's system volume is mounted read-only, and the temporary folder's volume isn't."""
+    from anton.utils.private_dir import _on_read_only_mount
+
+    for path, read_only in ((Path("/System/Library/CoreServices/SystemVersion.plist"), True), (tmp_path / "f", False)):
+        if not read_only:
+            path.write_text("")
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            assert _on_read_only_mount(fd) is read_only, path
+        finally:
+            os.close(fd)
 
 
 def test_the_users_own_env_another_account_writes_after_the_check_opened_it_up_is_left_out(
@@ -8285,6 +8335,8 @@ def test_on_linux_the_users_env_others_write_through_another_mount_is_left_out_u
 
     assert [(item.path, item.cause.errno) for item in left_out] == [(env, errno.EACCES)]
     assert f"{env} is yours, but another account can write it" in str(left_out[0].cause)
+    assert "It sits on a filesystem mounted read-only here" in str(left_out[0].cause)
+    assert "chmod go-w" not in str(left_out[0].cause)
     assert settings_mod.AntonSettings().planning_model != "planted-model"
 
 

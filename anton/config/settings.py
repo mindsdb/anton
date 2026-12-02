@@ -177,18 +177,42 @@ class _OthersCanWrite(PrivateFolderRefused):
     It refuses the file, not its folder: the file's bits say nothing about
     who can write the folder. The settings leave it out until it changes, as
     the ``chmod`` the message gives changes it, and then check it again
-    (`_left_out_record`, `_checked_env_file`).
+    (`_left_out_record`, `_checked_env_file`). On a mount that is read-only
+    here (``read_only_here``), where ``chmod`` fails, the message says to
+    close the bits where the filesystem is written instead
+    (`_how_to_close_the_bits`).
     """
 
-    def __init__(self, env_file: Path, *, seen: tuple[int, ...]) -> None:
+    def __init__(self, env_file: Path, *, seen: tuple[int, ...], read_only_here: bool = False) -> None:
         super().__init__(
             errno.EACCES,
-            f"{env_file} is yours, but another account can write it, so anton won't load it. Check what it "
-            f"holds, then run chmod go-w {env_file}, and anton loads it at its next read",
+            f"{env_file} is yours, but another account can write it, so anton won't load it. "
+            + _how_to_close_the_bits(env_file, read_only_here=read_only_here, then=", and anton loads it at its next read"),
             str(env_file),
         )
         #: The file the check read (`_file_identity`).
         self.seen = seen
+        #: Whether the check read it through a mount that is read-only here.
+        self.read_only_here = read_only_here
+
+
+def _how_to_close_the_bits(env_file: Path, *, read_only_here: bool, then: str) -> str:
+    """What the user does about ``env_file``, their own file that another account can write (`_OthersCanWrite`), followed by ``then``.
+
+    They check what it holds and remove its group and other write bits. On
+    a mount that is read-only here, ``chmod`` fails with EROFS, though the
+    bits count there because another machine, a program or another mount
+    can still write the filesystem (`anton.utils.private_dir.write_bits_count_at`),
+    so the bits must be closed where it is written, such as on the server
+    that shares it.
+    """
+    if read_only_here:
+        return (
+            "It sits on a filesystem mounted read-only here, which another machine, program or mount can still "
+            "write, so chmod can't change it from here. Check what it holds, then remove its group and other "
+            f"write bits where that filesystem is written, such as on the server that shares it{then}"
+        )
+    return f"Check what it holds, then run chmod go-w {env_file}{then}"
 
 
 def _left_out_until_changed(exc: OSError, *, env_file: Path) -> bool:
@@ -266,16 +290,17 @@ def _saving_refused(env_file: Path, *, cause: OSError) -> PrivateFolderRefused:
     """Why a writer won't save into ``env_file``, which the settings' check left out for ``cause`` (`env_text_to_rewrite`).
 
     For the user's file that another account can write (`_OthersCanWrite`),
-    the message says to check what it holds and close it first: the lines
-    that account wrote would load from the private file the save makes. A
-    check that couldn't finish stays a `CheckUnfinished`, whose message says
-    to try again. Any other refusal gives its own reason.
+    the message says to check what it holds and close it first
+    (`_how_to_close_the_bits`): the lines that account wrote would load
+    from the private file the save makes. A check that couldn't finish
+    stays a `CheckUnfinished`, whose message says to try again. Any other
+    refusal gives its own reason.
     """
     if isinstance(cause, _OthersCanWrite):
         return PrivateFolderRefused(
             errno.EACCES,
-            f"{env_file} is yours, but another account can write it, so anton won't save into it. Check what it "
-            f"holds, then run chmod go-w {env_file} and try again",
+            f"{env_file} is yours, but another account can write it, so anton won't save into it. "
+            + _how_to_close_the_bits(env_file, read_only_here=cause.read_only_here, then=" and try again"),
             str(env_file),
         )
     refused = CheckUnfinished if isinstance(cause, CheckUnfinished) else PrivateFolderRefused
@@ -422,7 +447,7 @@ def _refuse_env_others_can_write(*, env_file: Path, read: ReadFile, bits_count: 
         return
     if not bits_count():
         return
-    raise _OthersCanWrite(env_file, seen=_file_identity(read.st))
+    raise _OthersCanWrite(env_file, seen=_file_identity(read.st), read_only_here=read.on_read_only_mount)
 
 
 def _a_private_anton_file(*, env_file: Path, read: ReadFile) -> bool:

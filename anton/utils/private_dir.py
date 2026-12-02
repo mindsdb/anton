@@ -1952,6 +1952,9 @@ class ReadFile(NamedTuple):
     #: Whether the open reached it through a link at the name, as
     #: `OwnEntryCheck.require` judged the name, rather than at the name itself.
     through_link: bool = False
+    #: Whether the mount the open reached it through is read-only
+    #: (`_on_read_only_mount`), so ``chmod`` can't change it there.
+    on_read_only_mount: bool = False
 
 
 #: A judgment `OwnEntryCheck.read_file` runs on what it read before it
@@ -1998,6 +2001,14 @@ def _open_through_its_folder(*, path: Path, link: bool, held: ExitStack) -> tupl
     fd = os.open(target.name, flags | _O_NOFOLLOW, dir_fd=folder_fd)
     held.callback(os.close, fd)
     return _HoldingFolder(fd=folder_fd, path=target.parent), fd
+
+
+def _on_read_only_mount(fd: int) -> bool:
+    """Whether the file open at ``fd`` sits on a mount that is read-only, as ``fstatvfs`` says; False when it can't tell, and on Windows, which has no ``fstatvfs``."""
+    try:
+        return bool(os.fstatvfs(fd).f_flag & os.ST_RDONLY)
+    except (OSError, AttributeError):
+        return False
 
 
 def _same_entry_and_owner(found: os.stat_result, judged: os.stat_result) -> bool:
@@ -2284,7 +2295,9 @@ class OwnEntryCheck:
                 chunks: list[bytes] = []
                 while chunk := os.read(fd, 1 << 16):
                     chunks.append(chunk)
-                read = ReadFile(data=b"".join(chunks), st=opened, through_link=link)
+                read = ReadFile(
+                    data=b"".join(chunks), st=opened, through_link=link, on_read_only_mount=_on_read_only_mount(fd)
+                )
                 if judge is not None:
                     judge(read, functools.partial(folder.write_bits_count, device=opened.st_dev))
                 return read
