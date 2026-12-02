@@ -491,6 +491,15 @@ async def test_a_rename_of_an_existing_file_waits_and_names_it(project):
     assert harness.pad.ran == [RENAME_CELL]
 
 
+@pytest.mark.parametrize(("cell", "summary"), [
+    (RENAME_CELL, "rename `report.pdf`"),
+    (PUT_CELL, "send PUT to `https://erp.example.com/api/suppliers/S005`"),
+], ids=["file", "request"])
+async def test_a_card_names_its_change_in_one_line_for_a_host_that_reports_it_later(project, cell, summary):
+    seen = await _run(harness=_session(project, cell), answers=[TIMEOUT])
+    assert seen.cards[0].request.summary == summary
+
+
 @pytest.mark.parametrize("answer", [CANCEL, TIMEOUT], ids=["cancel", "timeout"])
 async def test_a_rename_without_approve_never_runs(project, answer):
     harness = _session(project, RENAME_CELL)

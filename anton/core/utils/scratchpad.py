@@ -658,6 +658,7 @@ async def _ask_approval(session: ChatSession, writes: CellWrites, code: str) -> 
     return await ask_approval_card(
         session, _card_prompt(writes, code),
         approve_detail="Run this step once", cancel_detail="Leave the data and files as they are",
+        summary=_summary(writes),
     )
 
 
@@ -668,6 +669,7 @@ async def ask_approval_card(
     approve_detail: str,
     cancel_detail: str,
     log_label: str = "write approval",
+    summary: str = "",
 ) -> RefusalCause | None:
     """Ask the gate's Approve or Cancel card with `prompt`. None when the user
     picks Approve, else why not. The live-app launch card asks through it too.
@@ -681,7 +683,7 @@ async def ask_approval_card(
     choice = await ask_approval_choice(
         session, prompt,
         options=(AskOption(value="approve", label="Approve", detail=approve_detail),),
-        cancel_detail=cancel_detail, log_label=log_label,
+        cancel_detail=cancel_detail, log_label=log_label, summary=summary,
     )
     return choice.cause
 
@@ -702,6 +704,7 @@ async def ask_approval_choice(
     cancel_detail: str = "Leave things as they are",
     log_label: str = "write approval",
     question_id: str | None = None,
+    summary: str = "",
 ) -> ApprovalChoice:
     """Choose one host-built action, or return why none was approved.
 
@@ -709,6 +712,7 @@ async def ask_approval_choice(
     Cancel is always explicit, and no default or typed answer authorizes work.
     `question_id` names the card when the host reads it, as the recording
     proxy reads a held request's (`write_hold`); else a fresh `write:` id.
+    `summary` is the change in one line (ApprovalRequest.summary).
     """
     from anton.core.interaction.elicit import ApprovalRequest, AskOption, elicit
 
@@ -719,6 +723,7 @@ async def ask_approval_choice(
         prompt=prompt,
         options=(*options, AskOption(value="cancel", label="Cancel", detail=cancel_detail)),
         timeout_s=getattr(session.elicitor, "timeout_s", None),
+        summary=summary,
     )
     try:
         answer = await elicit(session, question_id or f"write:{uuid.uuid4().hex}", request, counted=False)
