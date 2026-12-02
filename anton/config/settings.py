@@ -436,8 +436,16 @@ def _a_private_anton_file(*, env_file: Path, read: ReadFile) -> bool:
     may be written through that name, so `_refuse_env_others_can_write`
     judges either by its bits. Both facts come from the open, never from
     the name asked again after the read.
+
+    The ``.anton`` is told by the name of the folder the open went through,
+    never by a look at the disk after the read. `anton.utils.private_dir.is_anton_dir`
+    also takes a folder whose entry is the ``.anton`` beside it, which it
+    looks up: another account that can write the folder holding both
+    names, such as an open ``~/.cowork`` that holds ``shared-files``, could
+    make them one entry for that moment. That look exists for a Windows 8.3
+    short name, and Windows judges no bits.
     """
-    return is_anton_dir(env_file.parent) and not read.through_link and read.st.st_nlink == 1
+    return env_file.parent.name == ".anton" and not read.through_link and read.st.st_nlink == 1
 
 
 def _still_the_file_read(*, path: Path, seen: tuple[int, ...] | None) -> bool:

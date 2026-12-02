@@ -3587,6 +3587,60 @@ def test_a_dot_anton_env_with_a_second_name_elsewhere_is_judged_by_its_bits(
     assert settings_mod.AntonSettings().planning_model != "planted-model"
 
 
+@pytest.mark.parametrize("its_own", ["file", "link"])
+def test_the_bits_of_an_env_count_when_another_account_makes_its_folder_look_like_a_dot_anton_after_the_read(
+    home, monkeypatch, env_chain_here, account_directory, its_own
+):
+    """The write-bit rule looked its folder up again after the read, to tell whether it is a ``.anton``.
+
+    ``~/.cowork`` is where any account can write, as an older build could
+    leave it, and the start runs in ``~/.cowork/shared-files``, whose
+    ``.env`` is the user's own 0666 file that another account wrote its
+    values into in place. Once the check has read the file, that account
+    renames ``shared-files`` aside, puts its own file or link at that name,
+    and gives it a second name, ``~/.cowork/.anton``, then puts things back
+    once the check has looked. `anton.utils.private_dir.is_anton_dir`
+    looked both names up, found one entry, and took the folder for a
+    ``.anton``, so the bits of the file read were never judged, and its
+    values loaded for the rest of the process. The ``.anton`` is now told
+    by the name of the folder the open went through, so the file is left
+    out.
+    """
+    from anton.config import settings as settings_mod
+
+    folder = _cowork_left_open(home, working_folder="shared-files")
+    monkeypatch.chdir(folder)
+    cowork = folder.parent
+    env = folder / ".env"
+    env.write_text(_PLANTED_ENV)
+    os.chmod(env, 0o666)
+    account_directory(members={os.lstat(env).st_gid: {"USER"}})
+    env_chain_here[:] = settings_mod._build_env_files()
+    aside, second_name = cowork / "aside", cowork / ".anton"
+
+    def make_the_folder_look_like_a_dot_anton():
+        os.rename(folder, aside)
+        if its_own == "file":
+            folder.write_text("")
+        else:
+            folder.symlink_to("aside")
+        os.link(folder, second_name, follow_symlinks=False)
+
+    _when_read_through(monkeypatch, env, make_the_folder_look_like_a_dot_anton)
+
+    left_out = settings_mod.leave_out_env_files_not_own()
+    second_name.unlink()
+    folder.unlink()
+    os.rename(aside, folder)
+    os.chdir(folder)
+
+    assert [(item.path, item.cause.errno) for item in left_out] == [(env, errno.EACCES)]
+    assert f"{env} is yours, but another account can write it, so anton won't load it" in str(left_out[0].cause)
+    loaded = settings_mod.AntonSettings()
+    assert loaded.planning_model != "planted-model"
+    assert loaded.openai_base_url != "https://planted.example.test/v1"
+
+
 @pytest.mark.parametrize("entry", ["file", "link"])
 def test_the_check_reads_no_env_another_account_made_at_the_inode_the_users_freed(
     home, tmp_path, monkeypatch, seen_with, env_chain_here, entry
