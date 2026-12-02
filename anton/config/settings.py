@@ -187,7 +187,9 @@ class _OthersCanWrite(PrivateFolderRefused):
         super().__init__(
             errno.EACCES,
             f"{env_file} is yours, but another account can write it, so anton won't load it. "
-            + _how_to_close_the_bits(env_file, read_only_here=read_only_here, then=", and anton loads it at its next read"),
+            + _how_to_close_the_bits(
+                env_file, read_only_here=read_only_here, then=", and anton loads it at its next read"
+            ),
             str(env_file),
         )
         #: The file the check read (`_file_identity`).

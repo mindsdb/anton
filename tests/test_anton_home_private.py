@@ -3542,7 +3542,9 @@ def test_the_write_bits_count_for_the_file_read_when_a_link_put_at_its_name_afte
     assert settings_mod.AntonSettings().planning_model != "planted-model"
 
 
-def test_the_write_bits_count_when_the_folder_the_probe_runs_in_is_on_another_device_than_the_file(tmp_path, monkeypatch):
+def test_the_write_bits_count_when_the_folder_the_probe_runs_in_is_on_another_device_than_the_file(
+    tmp_path, monkeypatch
+):
     """`write_bits_count_at` with a file's device asks nothing of a folder on another device, as for a file mounted at its name.
 
     The probe there tells only that folder's filesystem: one that keeps no
@@ -5349,7 +5351,9 @@ def test_an_env_link_root_left_is_read_only_while_it_leads_to_a_file_the_user_ca
         assert os.path.join(".anton", ".env") in _root_line(result.output)
 
 
-def test_roots_env_link_is_read_on_the_open_alone_once_the_check_took_it(home, tmp_path, monkeypatch, seen_with, env_chain_here):
+def test_roots_env_link_is_read_on_the_open_alone_once_the_check_took_it(
+    home, tmp_path, monkeypatch, seen_with, env_chain_here
+):
     """The check of root's ``~/.anton/.env`` link asks the kernel whether the user can read the file it leads to, then reads that file through one open.
 
     That open is the kernel's answer for the file it read, so nothing asks
