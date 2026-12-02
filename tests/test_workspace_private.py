@@ -955,6 +955,21 @@ def test_a_list_with_an_entry_that_has_a_condition_is_not_owner_only_until_the_a
     assert _sddl_is_owner_only(sddl=f".anton\r\n{built}\r\n", user_sid=_USER) is True
 
 
+@pytest.mark.parametrize(
+    "sddl",
+    [f"D:PAI(D;OICI;;;;WD){_OWNER_ONLY.removeprefix('D:PAI')}", f"D:PX{_OWNER_ONLY.removeprefix('D:PAI')}"],
+    ids=["deny-with-no-rights", "unknown-list-flag"],
+)
+def test_a_list_only_anton_s_check_fails_gets_the_three_grants_once(sddl):
+    """cowork's and cowork-server's checks pass these lists and anton's fails them; anton's apply then writes a list all three pass, so the applies don't alternate."""
+    from anton.utils.private_dir import _sddl_is_owner_only, owner_only_sddl
+
+    assert _sddl_is_owner_only(sddl=sddl, user_sid=_USER) is False
+    built = owner_only_sddl(current=sddl, user_sid=_USER)
+    assert built == _OWNER_ONLY
+    assert _sddl_is_owner_only(sddl=built, user_sid=_USER) is True
+
+
 @pytest.mark.parametrize("kind", ["XD", "XA"])
 def test_a_plain_deny_entry_after_an_entry_with_a_condition_stays(kind):
     """The list is read whole, so a plain deny entry after an entry with a condition is kept like any other."""
