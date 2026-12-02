@@ -825,7 +825,7 @@ def _exit_refused_project(*, anton_dir: Path, exc: PrivateFolderRefused) -> NoRe
 
 def _private_startup_settings(*, folder: str | None) -> AntonSettings:
     from anton.config.settings import AntonSettings, leave_out_env_files_not_own, refuse_anton_dir_env
-    from anton.utils.private_dir import is_anton_dir, set_private_home
+    from anton.utils.private_dir import CheckUnfinished, is_anton_dir, set_private_home
 
     # The terminal app keeps the user's data private; the writers that only
     # add to ~/.anton follow this.
@@ -846,7 +846,16 @@ def _private_startup_settings(*, folder: str | None) -> AntonSettings:
         if not _secure_project_anton(folder=anton_dir.parent):
             refuse_anton_dir_env(anton_dir)
     for left_out in leave_out_env_files_not_own():
-        console.print(f"[anton.muted]  Did not load {escape(str(left_out.path))}: {escape(str(left_out.cause))}[/]")
+        shown = escape(str(left_out.path))
+        if isinstance(left_out.cause, CheckUnfinished):
+            # Not refused: the settings read below checks it again.
+            reason = escape(left_out.cause.reason)
+            console.print(
+                f"[anton.muted]  Could not finish checking {shown} ({reason}), "
+                "so anton checks it again before it loads it.[/]"
+            )
+        else:
+            console.print(f"[anton.muted]  Did not load {shown}: {escape(str(left_out.cause))}[/]")
     _say_what_root_left()
     settings = AntonSettings()
     settings.resolve_workspace(folder)

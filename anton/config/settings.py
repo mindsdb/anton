@@ -19,6 +19,7 @@ from anton.core.settings import CoreSettings
 from anton.utils.account_directory import Exposure, exposure
 from anton.utils.private_dir import (
     CheckUnfinished,
+    OnOthersFuseMount,
     OwnEntryCheck,
     PrivateFolderRefused,
     anton_dir_refused,
@@ -65,10 +66,12 @@ def leave_out_env_files_not_own() -> list[LeftOutEnvFile]:
     makes private, and an older build may have left ``~/.cowork`` where
     another account could write. A `.env` another account owns, or a link to
     one, could set a provider's base URL or key for the user's process, so it
-    is left out (`refuse_anton_dir_env`), and so is one whose owner couldn't
-    be read (`OwnEntryCheck`), one on a FUSE mount another account made, and
-    the user's own file outside a ``.anton`` whose mode bits prove another
-    account can write it (`_refuse_env_others_can_write`). A file with a second name is left as it is:
+    is left out and its folder refused (`refuse_anton_dir_env`). So is one on
+    a FUSE mount another account made, whose folder is refused only in a
+    ``.anton``. The user's own file outside a ``.anton`` whose mode bits
+    prove another account can write it (`_refuse_env_others_can_write`), and
+    one whose check couldn't finish (`OwnEntryCheck`), are left out too, as
+    said below, without refusing their folder. A file with a second name is left as it is:
     its folder is not anton's to change. Each `.anton/.env` in the chain is
     checked the same way. Its folder gets the full check from the caller
     first when the caller uses it: `anton.cli.main` checks ``~/.anton``, the
@@ -96,6 +99,21 @@ def leave_out_env_files_not_own() -> list[LeftOutEnvFile]:
     longer the file the check read (`_checked_env_file`). A file that
     changed between the check's look and its open is checked and read
     again, a few times at most (`_read_checked_env_file`).
+
+    A check that couldn't finish (`CheckUnfinished`), such as on EIO, says
+    nothing about who owns the file: the file is named in what this returns,
+    but its folder isn't refused and nothing is recorded, so the next
+    settings read checks it again. A host such as Cowork's runs this at
+    every session (`anton.core.runtime._check_settings_folders`), so a
+    refusal there would last until the host restarts. The user's own file
+    whose mode bits prove another account can write it, and a file outside
+    a ``.anton`` on another account's FUSE mount, are left out until they
+    change, as after the ``chmod`` the first message gives, and their folder
+    isn't refused either (`_left_out_until_changed`). Every other refusal
+    refuses the file's folder for the rest of the process
+    (`refuse_anton_dir_env`). Each file this leaves out for its owner, its
+    mount or its mode bits turns analytics and the update check off for the
+    rest of the process (`settings_may_be_unread`).
     """
     global _CHECKED_ENV_FILES, _ENV_CHAIN_CHECKED
     left_out: list[LeftOutEnvFile] = []
@@ -107,10 +125,19 @@ def leave_out_env_files_not_own() -> list[LeftOutEnvFile]:
             if not _checks_working_folder_env(cwd=Path.cwd(), chain=chain):
                 continue
             env_file = Path.cwd() / name
+        key = os.path.abspath(env_file)
         try:
-            checked[os.path.abspath(env_file)] = _read_checked_env_file(env_file)
+            checked[key] = _read_checked_env_file(env_file)
+        except CheckUnfinished as exc:
+            # Says nothing about who owns the file: no record, so the next
+            # settings read checks it again (`_checked_env_file`).
+            left_out.append(LeftOutEnvFile(path=env_file, cause=exc))
         except OSError as exc:
-            refuse_anton_dir_env(env_file.parent)
+            if _left_out_until_changed(exc, env_file=env_file):
+                checked[key] = _CheckedEnvFile(data=None, seen=_identity_now(env_file))
+            else:
+                refuse_anton_dir_env(env_file.parent)
+            _ENV_FILES_LEFT_OUT.add(key)
             left_out.append(LeftOutEnvFile(path=env_file, cause=exc))
     # Replaced whole, never emptied first, so a settings read in another
     # thread never finds a checked file without its record.
@@ -131,6 +158,81 @@ class _CheckedEnvFile(NamedTuple):
 
 #: Each ``.env`` the chain's check read, by its absolute path (`_checked_env_file`).
 _CHECKED_ENV_FILES: dict[str, _CheckedEnvFile] = {}
+
+#: Each ``.env`` of the chain, by its absolute path, that the chain's check
+#: refused (`leave_out_env_files_not_own`) or that a settings read left out
+#: because its check refused it or couldn't finish (`_checked_env_file`), in
+#: this process (`settings_may_be_unread`).
+_ENV_FILES_LEFT_OUT: set[str] = set()
+
+
+class _OthersCanWrite(PrivateFolderRefused):
+    """PrivateFolderRefused for the user's own ``.env`` whose mode bits prove another account can write it (`_refuse_env_others_can_write`).
+
+    It refuses the file, not its folder: the file's bits say nothing about
+    who can write the folder. The settings leave it out until it changes, as
+    the ``chmod`` the message gives changes it, and then check it again
+    (`_identity_now`, `_checked_env_file`).
+    """
+
+    def __init__(self, env_file: Path) -> None:
+        super().__init__(
+            errno.EACCES,
+            f"{env_file} is yours, but another account can write it, so anton won't load it. Check what it "
+            f"holds, then run chmod go-w {env_file}, and anton loads it at its next read",
+            str(env_file),
+        )
+
+
+def _left_out_until_changed(exc: OSError, *, env_file: Path) -> bool:
+    """Whether the refusal ``exc`` of ``env_file`` leaves only that file out, until it changes, and refuses no folder.
+
+    That is the user's own file whose mode bits prove another account can
+    write it (`_OthersCanWrite`), which sits outside a ``.anton`` or is
+    reached through the user's link from one, and a file outside a
+    ``.anton``, such as ``~/.cowork/.env``, on a FUSE mount another account
+    made (`anton.utils.private_dir.OnOthersFuseMount`). The file's bits, or
+    the mount, say nothing about who can write the folder that holds its
+    name. The ``chmod`` the first message gives, or the mount's
+    removal, changes what sits at the name, and the next settings read
+    checks it again, in a long-lived host too (`_identity_now`). A FUSE
+    mount at a ``.anton``'s ``.env`` refuses its folder: anton saves keys
+    there (`anton.workspace.Workspace.set_secret`), and a refused
+    ``~/.anton`` keeps what setup saves for the run alone
+    (`anton.chat._global_vault`). Every other refusal names who owns the
+    file, and refuses its folder.
+    """
+    if isinstance(exc, _OthersCanWrite):
+        return True
+    return isinstance(exc, OnOthersFuseMount) and not is_anton_dir(env_file.parent)
+
+
+def left_out_until_changed(env_file: Path) -> bool:
+    """Whether the settings leave ``env_file``, a ``.env`` of the chain, out until it changes (`_left_out_until_changed`), and it hasn't changed since.
+
+    Such a file's folder isn't refused, so `anton.workspace.vault_key` asks
+    this too, and lends no key from it, as from a refused folder's.
+    """
+    record = _CHECKED_ENV_FILES.get(os.path.abspath(env_file))
+    return (
+        record is not None
+        and record.data is None
+        and record.seen is not None
+        and _still_the_file_read(path=env_file, seen=record.seen)
+    )
+
+
+def _identity_now(path: Path) -> tuple[int, ...] | None:
+    """The file at ``path`` now (`_file_identity`), for a ``.env`` left out until it changes (`_left_out_until_changed`).
+
+    None when it can't be read, so a file there is checked again at every
+    read (`_still_the_file_read`).
+    """
+    try:
+        return _file_identity(os.stat(path))
+    except OSError:
+        return None
+
 
 #: Whether this process checked the chain (`leave_out_env_files_not_own`), as
 #: the CLI's start and a host with a private workspace do. From then on every
@@ -191,23 +293,41 @@ def _refuse_env_others_can_write(*, env_file: Path, st: os.stat_result) -> None:
     (`anton.utils.account_directory.exposure`): an older build could leave
     ``~/.cowork/.env`` writable by others, and another account could then
     write a provider's base URL or key into it in place. anton changes no
-    mode outside its own folders, so the file is left out, and the message
-    says to check what it holds and close it. A file in a ``.anton`` is
-    not judged by its bits: the start made that folder private before the
-    check, so no other account reaches the file by its name. Neither is a
-    file on a filesystem whose bits say nothing (`write_bits_count_in`),
-    which is used as it is, with a warning.
+    mode outside its own folders, so the file is left out until it changes
+    (`_OthersCanWrite`), and the message says to check what it holds and
+    close it. A file of a ``.anton`` is not judged by its bits
+    (`_a_private_anton_file`): the start made that folder private before the
+    check, so no other account reaches the file by its name. A link there to
+    a file elsewhere is judged by that file's bits. Neither is a file on a
+    filesystem whose bits say nothing (`write_bits_count_in`), which is used
+    as it is, with a warning. That test runs in the folder that holds the
+    file the open reached, past a link, so the user's link from
+    ``~/.cowork`` to a file on WSL's ``/mnt/c`` is used, and one from a
+    ``.anton`` to a file others can write elsewhere is left out.
     """
-    if sys.platform == "win32" or is_anton_dir(env_file.parent):
+    if sys.platform == "win32" or _a_private_anton_file(env_file):
         return
-    if exposure(st, compare_owner=False) is Exposure.NONE or not write_bits_count_in(env_file.parent):
+    if exposure(st, compare_owner=False) is Exposure.NONE:
         return
-    raise PrivateFolderRefused(
-        errno.EACCES,
-        f"{env_file} is yours, but another account can write it, so anton won't load it. Check what it holds, "
-        f"then run chmod go-w {env_file} and try again",
-        str(env_file),
-    )
+    if not write_bits_count_in(Path(os.path.realpath(env_file)).parent):
+        return
+    raise _OthersCanWrite(env_file)
+
+
+def _a_private_anton_file(env_file: Path) -> bool:
+    """Whether ``env_file`` is a file of the ``.anton`` that holds it, which the start made private before the check.
+
+    It is when its name is no link, or a link to a file in that same
+    ``.anton``. A link of the user's there to a file elsewhere, such as
+    ``~/.anton/.env -> /shared/anton.env``, reaches a file another account
+    may be able to write in place, so `_refuse_env_others_can_write` judges
+    that file's bits, in the folder that holds it.
+    """
+    if not is_anton_dir(env_file.parent):
+        return False
+    if not os.path.islink(env_file):
+        return True
+    return Path(os.path.realpath(env_file)).is_relative_to(os.path.realpath(env_file.parent))
 
 
 def _still_the_file_read(*, path: Path, seen: tuple[int, ...] | None) -> bool:
@@ -232,13 +352,20 @@ def _checked_env_file(path: Path) -> _CheckedEnvFile:
     renamed its own file over it, or for a file the check never saw, the file
     is checked and read again first (`_read_checked_env_file`). A file that
     check refuses gives nothing and is left out from then on
-    (`refuse_anton_dir_env`), with a warning. A check that couldn't finish
-    (`CheckUnfinished`), such as on EIO, or for a file that changed at every
-    try, as saves racing this read can make it, says nothing about who owns
-    the file: it leaves the file out of this read only, with the same
-    warning, and refuses no folder, so the next read checks it again. A
-    refusal of ``~/.anton`` there would otherwise leave the rest of the
-    process without its memory, vault and skills.
+    (`refuse_anton_dir_env`), with a warning. The user's own file whose mode
+    bits prove another account can write it, and a file outside a ``.anton``
+    on another account's FUSE mount, are left out, with the same warning,
+    until they change, and their folder isn't refused
+    (`_left_out_until_changed`). A check that couldn't
+    finish (`CheckUnfinished`), such as on EIO, or for a file that changed
+    at every try, as saves racing this read can make it, says nothing about
+    who owns the file: it leaves the file out of this read only, with the
+    same warning, and refuses no folder, so the next read checks it again.
+    A refusal of ``~/.anton`` there would otherwise leave the rest of the
+    process without its memory, vault and skills. Each of these turns
+    analytics and the update check off for the rest of the process
+    (`settings_may_be_unread`), since the settings this read builds hold the
+    defaults in place of what the file holds.
     """
     key = os.path.abspath(path)
     record = _CHECKED_ENV_FILES.get(key)
@@ -251,10 +378,14 @@ def _checked_env_file(path: Path) -> _CheckedEnvFile:
             "Left a settings file out of the settings",
             extra={"event": "settings_file_left_out", "reason": errno.errorcode.get(exc.errno or 0, "unknown")},
         )
+        _ENV_FILES_LEFT_OUT.add(key)
         if isinstance(exc, CheckUnfinished):
             return _CheckedEnvFile(data=None, seen=None)
-        refuse_anton_dir_env(Path(key).parent)
-        record = _CheckedEnvFile(data=None, seen=None)
+        if _left_out_until_changed(exc, env_file=Path(key)):
+            record = _CheckedEnvFile(data=None, seen=_identity_now(Path(key)))
+        else:
+            refuse_anton_dir_env(Path(key).parent)
+            record = _CheckedEnvFile(data=None, seen=None)
     _CHECKED_ENV_FILES[key] = record
     return record
 
@@ -272,6 +403,24 @@ def home_settings_unread() -> bool:
     """
     home_anton = Path.home() / ".anton"
     return anton_dir_refused(home_anton) or left_unread(home_anton / ".env")
+
+
+def settings_may_be_unread() -> bool:
+    """Whether a setting this run uses may have gone unread, so an opt-out saved with it went unseen.
+
+    That holds while `home_settings_unread` does, and once a ``.env`` of the
+    chain was left out in this process (`_ENV_FILES_LEFT_OUT`): by the
+    start's refusal of the file, or by a settings read whose check refused
+    it or couldn't finish. It holds for the rest of the process, even once
+    a later read takes the file: a settings object built from the read that
+    left it out holds the defaults in its place, such as
+    ``analytics_enabled=True``, and `anton.core.memory.cortex` keeps one such
+    object for the whole process. `anton.analytics.send_event` sends nothing
+    and `anton.updater.check_and_update` doesn't check while this holds, so
+    ``ANTON_ANALYTICS_ENABLED=false`` or ``ANTON_DISABLE_AUTOUPDATES=true``
+    in ``~/.anton/.env`` or ``~/.cowork/.env`` never goes unseen.
+    """
+    return home_settings_unread() or bool(_ENV_FILES_LEFT_OUT)
 
 
 def _checks_working_folder_env(*, cwd: Path, chain: list[str]) -> bool:

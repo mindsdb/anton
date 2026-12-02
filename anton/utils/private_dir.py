@@ -168,8 +168,11 @@ class CheckUnfinished(PrivateFolderRefused):
     """PrivateFolderRefused for a check that couldn't finish, such as on EIO, or for a file that changed while `OwnEntryCheck.read_file` read it (EAGAIN).
 
     It says nothing about who owns the entry, so a later try can pass, and
-    the message says to try again (`_owner_check_unfinished`).
+    the message says to try again (`_owner_check_unfinished`). ``reason``
+    says what stopped it, such as "Input/output error".
     """
+
+    reason: str = ""
 
 
 def _owner_named(uid: int | None) -> str:
@@ -3120,11 +3123,13 @@ def _owner_check_unfinished(*, path: Path, what: str, cause: OSError) -> CheckUn
     pass; a later run can read it.
     """
     reason = cause.strerror or str(cause)
-    return CheckUnfinished(
+    unfinished = CheckUnfinished(
         cause.errno or errno.EIO,
         f"anton could not finish checking {what} ({reason}), so it won't use this folder yet. Try again",
         str(path),
     )
+    unfinished.reason = reason
+    return unfinished
 
 
 #: The mode bits that let the group or others write an entry.
@@ -3355,12 +3360,25 @@ def _others_fuse_mounts() -> frozenset[str]:
     return frozenset(mount.mount_id for mount in _parse_mount_table(text) if _is_fuse_of_another_account(mount))
 
 
-def _others_fuse_refused(*, path: Path, shown: str) -> PrivateFolderRefused:
-    """Why anton won't use ``path``, which sits on a FUSE mount another account made (`_is_fuse_of_another_account`)."""
-    return PrivateFolderRefused(
+class OnOthersFuseMount(PrivateFolderRefused):
+    """PrivateFolderRefused for an entry on a FUSE mount another account made (`_others_fuse_refused`).
+
+    Once that mount is gone, another file sits at the name, so a reader that
+    leaves a refused file out only until it changes, as the settings'
+    ``.env`` chain does, takes it again without a restart.
+    """
+
+
+def _others_fuse_refused(*, path: Path, shown: str) -> OnOthersFuseMount:
+    """Why anton won't use ``path``, which sits on a FUSE mount another account made (`_is_fuse_of_another_account`).
+
+    Only root and the account that made such a mount can unmount it, so the
+    message says to unmount it with sudo, or to ask an administrator to.
+    """
+    return OnOthersFuseMount(
         errno.EACCES,
         f"{shown} sits on a filesystem another account mounted, whose program reports whatever owner and mode it "
-        "likes, so anton won't use it. Unmount it, then try again",
+        "likes, so anton won't use it. Unmount it with sudo, or ask an administrator to, then try again",
         str(path),
     )
 

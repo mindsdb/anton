@@ -666,7 +666,9 @@ def _no_refused_anton_dirs() -> Iterator[None]:
     (`_WALKED_PAST_UNREAD`), or kept a link of root's through a sticky
     folder (`_WALKED_THROUGH_STICKY`). So are the `.env` files the start's check read,
     which later settings reads take in place of the files
-    (`anton.config.settings._CHECKED_ENV_FILES`). So is the folder that stands in for the home
+    (`anton.config.settings._CHECKED_ENV_FILES`), and the ones a check left
+    out, which keep analytics off (`anton.config.settings._ENV_FILES_LEFT_OUT`).
+    So is the folder that stands in for the home
     in the chat's vault while ``~/.anton/.env`` went unread
     (`anton.chat._global_vault`), and so are the folders that stand in for
     the scratchpad's venvs while root's entries there went unread
@@ -681,6 +683,7 @@ def _no_refused_anton_dirs() -> Iterator[None]:
     yield
     settings._CHECKED_ENV_FILES = {}
     settings._ENV_CHAIN_CHECKED = False
+    settings._ENV_FILES_LEFT_OUT.clear()
     private_dir._WALKED_PAST_UNREAD.clear()
     private_dir._WALKED_THROUGH_STICKY.clear()
     private_dir._ROOTS_LINKS_OUT.clear()

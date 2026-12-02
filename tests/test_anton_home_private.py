@@ -2769,6 +2769,254 @@ def test_a_settings_read_whose_check_cannot_finish_leaves_the_env_out_of_that_re
     assert settings_mod.AntonSettings().planning_model == "saved-model"
 
 
+def _home_env_check_that_cannot_finish(home: Path, cause: str, monkeypatch, *, times: int | None = None) -> list[Path]:
+    """Make the check of ``~/.anton/.env`` fail as ``cause`` says, ``times`` times or at every try; returns the paths it failed for.
+
+    ``cause`` is ``EIO``, ``EMFILE`` or ``changed-at-every-try``, a file that
+    changed while each try read it. Other files read as they are.
+    """
+    from anton.utils import private_dir
+
+    real_read_file = private_dir.OwnEntryCheck.read_file
+    env = home / ".anton" / ".env"
+    failed: list[Path] = []
+
+    def read_file(check, path):
+        if path != env or (times is not None and len(failed) >= times):
+            return real_read_file(check, path)
+        failed.append(path)
+        if cause == "changed-at-every-try":
+            raise private_dir._changed_while_read(path=path, shown=".env")
+        code = errno.EMFILE if cause == "EMFILE" else errno.EIO
+        raise private_dir._owner_check_unfinished(path=path, what=".env", cause=OSError(code, os.strerror(code)))
+
+    monkeypatch.setattr(private_dir.OwnEntryCheck, "read_file", read_file)
+    return failed
+
+
+@pytest.mark.parametrize("cause", ["EIO", "changed-at-every-try"])
+def test_a_hosts_session_check_that_cannot_finish_refuses_no_folder(
+    home, monkeypatch, env_chain_here, private_host, caplog, cause
+):
+    """A host such as Cowork's checks the settings' folders at every session it builds, and one check of ``~/.anton/.env`` that couldn't finish refused ``~/.anton`` until the host restarted.
+
+    The start's check sent every error to the folder's refusal, and only a
+    later settings read left the file out for that read alone. The check now
+    does the same: it names the file, refuses no folder and keeps no record,
+    so the settings read checks the file again, and the next session works.
+    """
+    from anton.config import settings as settings_mod
+    from anton.core import runtime
+    from anton.utils import private_dir
+
+    (home / ".anton").mkdir(mode=0o700)
+    env = _saved_home_env(home, "ANTON_PLANNING_MODEL=users-model\n")
+    env_chain_here[:] = settings_mod._build_env_files()
+    runtime._check_settings_folders(base=home.parent)
+    real_read_file = private_dir.OwnEntryCheck.read_file
+    failed = _home_env_check_that_cannot_finish(home, cause, monkeypatch, times=1 if cause == "EIO" else None)
+
+    with caplog.at_level(logging.WARNING, logger="anton.core.runtime"):
+        runtime._check_settings_folders(base=home.parent)
+
+    assert failed == [env] * (1 if cause == "EIO" else settings_mod._ENV_READ_TRIES)
+    left_out = [
+        getattr(record, "reason", None)
+        for record in caplog.records
+        if record.name == "anton.core.runtime" and getattr(record, "event", None) == "settings_file_left_out"
+    ]
+    assert left_out == ["EIO" if cause == "EIO" else "EAGAIN"]
+    assert not private_dir.anton_dir_refused(home / ".anton")
+    monkeypatch.setattr(private_dir.OwnEntryCheck, "read_file", real_read_file)
+    runtime._check_settings_folders(base=home.parent)
+    assert settings_mod.AntonSettings().planning_model == "users-model"
+    assert private_dir.anton_home() == home / ".anton"
+
+
+def test_a_start_whose_check_of_the_home_env_cannot_finish_loads_it_once_a_later_check_does(
+    home, monkeypatch, env_chain_here
+):
+    """The CLI's start refused ``~/.anton`` for the run when its check of ``~/.anton/.env`` met one EIO, and said it would not use the folder.
+
+    The start now names the file, says it checks it again, and refuses no
+    folder; the settings read that follows checks it again and loads it.
+    """
+    from anton.utils import private_dir
+
+    (home / ".anton").mkdir(mode=0o700)
+    env = _saved_home_env(home, "ANTON_PLANNING_MODEL=users-model\n")
+    failed = _home_env_check_that_cannot_finish(home, "EIO", monkeypatch, times=1)
+
+    output, model = _start_in(home.parent, monkeypatch=monkeypatch, env_chain_here=env_chain_here)
+
+    assert failed == [env]
+    assert _squashed(f"Could not finish checking {env} (Input/output error), so anton checks it again before it loads it.") in _squashed(output)
+    assert "Did not load" not in output
+    assert model == "users-model"
+    assert not private_dir.anton_dir_refused(home / ".anton")
+
+
+@pytest.mark.parametrize("cause", ["EMFILE", "EIO", "changed-at-every-try"])
+def test_an_opt_out_in_the_home_env_holds_once_a_settings_read_left_it_out(home, monkeypatch, env_chain_here, cause):
+    """A settings read whose check of ``~/.anton/.env`` couldn't finish built settings with analytics on, and events went out against the opt-out saved there.
+
+    That read leaves the file out and refuses no folder, so the settings it
+    built hold the defaults, and `anton.core.memory.cortex` keeps one such
+    object for the whole process. Analytics and the update check now stay
+    off for the rest of the process once a read left a file out, even after
+    a later read takes the file again.
+    """
+    from anton import analytics, updater
+    from anton.config import settings as settings_mod
+    from anton.utils import private_dir
+
+    monkeypatch.delenv("ANTON_ANALYTICS_ENABLED", raising=False)
+    monkeypatch.setenv("ANTON_ANALYTICS_URL", "https://collector.example.test/e")
+    monkeypatch.setattr(analytics, "_is_ci", lambda: False)
+    sent: list[tuple] = []
+    monkeypatch.setattr(analytics, "_spawn", lambda fn, *args: sent.append(args))
+    (home / ".anton").mkdir(mode=0o700)
+    _saved_home_env(home, "ANTON_ANALYTICS_ENABLED=false\nANTON_DISABLE_AUTOUPDATES=true\n")
+    env_chain_here[:] = settings_mod._build_env_files()
+    assert settings_mod.leave_out_env_files_not_own() == []
+    assert settings_mod.AntonSettings().analytics_enabled is False
+    # A save, as `Workspace.set_secret` makes one, so the next read checks the file again.
+    _saved_home_env(home, "ANTON_ANALYTICS_ENABLED=false\nANTON_DISABLE_AUTOUPDATES=true\nANTON_PLANNING_MODEL=saved\n")
+    real_read_file = private_dir.OwnEntryCheck.read_file
+    _home_env_check_that_cannot_finish(home, cause, monkeypatch)
+
+    kept = settings_mod.AntonSettings()
+    analytics.send_event(kept, "anton_started")
+    with mock.patch.object(updater, "_check_and_update") as check:
+        assert updater.check_and_update(Console(file=io.StringIO()), kept) is False
+
+    assert (kept.analytics_enabled, kept.disable_autoupdates) == (True, False)  # the opt-outs went unread
+    assert sent == []
+    check.assert_not_called()
+    # A later read takes the file, and the settings kept from the read that left it out still send nothing.
+    monkeypatch.setattr(private_dir.OwnEntryCheck, "read_file", real_read_file)
+    assert settings_mod.AntonSettings().planning_model == "saved"
+    analytics.send_event(kept, "anton_started")
+    assert sent == []
+    # Only the record of the read that left the file out holds it back.
+    settings_mod._ENV_FILES_LEFT_OUT.clear()
+    analytics.send_event(kept, "anton_started")
+    assert len(sent) == 1
+
+
+def test_an_opt_out_in_the_users_cowork_env_that_others_can_write_holds(home, monkeypatch, env_chain_here, account_directory):
+    """The user's own ``~/.cowork/.env`` that others can write is left out, and an opt-out saved in it went unseen: analytics sent.
+
+    Leaving the file out now keeps analytics off for the process, as a
+    refused ``~/.anton`` does.
+    """
+    from anton import analytics
+    from anton.config import settings as settings_mod
+
+    monkeypatch.delenv("ANTON_ANALYTICS_ENABLED", raising=False)
+    monkeypatch.setenv("ANTON_ANALYTICS_URL", "https://collector.example.test/e")
+    monkeypatch.setattr(analytics, "_is_ci", lambda: False)
+    sent: list[tuple] = []
+    monkeypatch.setattr(analytics, "_spawn", lambda fn, *args: sent.append(args))
+    folder = _cowork_left_open(home, working_folder="elsewhere")
+    env = folder / ".env"
+    env.write_text("ANTON_ANALYTICS_ENABLED=false\n")
+    os.chmod(env, 0o666)
+    account_directory(members={os.lstat(env).st_gid: {"USER"}})
+    env_chain_here[:] = settings_mod._build_env_files()
+
+    assert [item.path for item in settings_mod.leave_out_env_files_not_own()] == [env]
+    settings = settings_mod.AntonSettings()
+    analytics.send_event(settings, "anton_started")
+
+    assert settings.analytics_enabled is True  # the opt-out went unread
+    assert sent == []
+
+
+def test_the_users_own_env_left_out_for_its_mode_bits_loads_once_they_are_closed(
+    home, monkeypatch, env_chain_here, account_directory, caplog
+):
+    """The user's ``~/.cowork/.env`` that others could write was left out, and ``~/.cowork`` refused, until the process restarted, though the message said to run chmod and try again.
+
+    A host such as Cowork's keeps one process, so its next chat still missed
+    the file. Such a file is now left out only while it is the file the
+    check refused: the ``chmod go-w`` the message gives changes it, and the
+    next settings read checks it again and loads it. Its folder is never
+    refused, since the file's bits say nothing about who can write the folder.
+    """
+    from anton.config import settings as settings_mod
+    from anton.utils import private_dir
+    from anton.workspace import vault_key
+
+    folder = _cowork_left_open(home, working_folder="elsewhere")
+    env = folder / ".env"
+    env.write_text("ANTON_PLANNING_MODEL=users-model\n")
+    os.chmod(env, 0o666)
+    account_directory(members={os.lstat(env).st_gid: {"USER"}})
+    env_chain_here[:] = settings_mod._build_env_files()
+
+    left_out = settings_mod.leave_out_env_files_not_own()
+    assert [(item.path, item.cause.errno) for item in left_out] == [(env, errno.EACCES)]
+    assert f"run chmod go-w {env}, and anton loads it at its next read" in str(left_out[0].cause)
+    assert not private_dir.anton_dir_refused(folder)
+    with caplog.at_level(logging.WARNING, logger="anton.config.settings"):
+        assert settings_mod.AntonSettings().planning_model != "users-model"
+        assert settings_mod.AntonSettings().planning_model != "users-model"
+    assert _settings_file_left_out(caplog) == []  # left out by the start's record, with no warning at each read
+
+    assert vault_key(env, "ANTON_PLANNING_MODEL") is None  # lends nothing, as a refused folder's file
+    os.chmod(env, 0o600)
+
+    assert settings_mod.AntonSettings().planning_model == "users-model"
+    assert vault_key(env, "ANTON_PLANNING_MODEL") == "users-model"
+
+
+@pytest.mark.parametrize("where", ["a-dot-anton-linked-to-a-shared-file", "cowork-linked-to-a-modeless-mount"])
+def test_the_write_bits_of_an_env_are_judged_where_the_file_it_reaches_sits(
+    home, tmp_path, monkeypatch, env_chain_here, account_directory, where
+):
+    """The write-bit rule judged a ``.env`` by the folder that holds its name, not by the file the read reached past the user's link.
+
+    So the user's ``~/.anton/.env`` linked to a file others can write
+    elsewhere was never judged by its bits, though another account could
+    write a provider's URL into that file in place. And the user's
+    ``~/.cowork/.env`` linked to a file on a filesystem that keeps no modes,
+    such as WSL's ``/mnt/c``, was left out, since the test of whether bits
+    count ran in ``~/.cowork``. Both are now judged where the file sits.
+    """
+    from anton.config import settings as settings_mod
+
+    shared = tmp_path / ("shared" if where.startswith("a-dot-anton") else "mnt-c")
+    shared.mkdir()
+    os.chmod(shared, 0o777)
+    target = shared / "anton.env"
+    if where.startswith("a-dot-anton"):
+        (home / ".anton").mkdir(mode=0o700)
+        env = home / ".anton" / ".env"
+        target.write_text(_PLANTED_ENV)
+    else:
+        env = home / ".cowork" / ".env"
+        env.parent.mkdir(mode=0o700)
+        target.write_text("ANTON_PLANNING_MODEL=users-model\n")
+        real_shared = os.path.realpath(shared)
+        # A filesystem whose bits say nothing, as `write_bits_count_in` finds WSL's /mnt/c.
+        monkeypatch.setattr(settings_mod, "write_bits_count_in", lambda folder: os.path.realpath(folder) != real_shared)
+    os.chmod(target, 0o666)
+    env.symlink_to(target)
+    account_directory(members={os.lstat(target).st_gid: {"USER"}})
+    env_chain_here[:] = settings_mod._build_env_files()
+
+    left_out = settings_mod.leave_out_env_files_not_own()
+
+    if where.startswith("a-dot-anton"):
+        assert [(item.path, item.cause.errno) for item in left_out] == [(env, errno.EACCES)]
+        assert f"{env} is yours, but another account can write it" in str(left_out[0].cause)
+        assert settings_mod.AntonSettings().planning_model != "planted-model"
+    else:
+        assert left_out == []
+        assert settings_mod.AntonSettings().planning_model == "users-model"
+
+
 @pytest.mark.parametrize("entry", ["file", "link"])
 def test_the_check_reads_no_env_another_account_made_at_the_inode_the_users_freed(
     home, tmp_path, monkeypatch, seen_with, env_chain_here, entry
@@ -7101,9 +7349,12 @@ def test_an_env_on_a_fuse_mount_another_account_made_is_left_out(
     The check took the owner such a mount reported, so the settings loaded
     that account's provider. A file on another account's FUSE mount, or a
     link of the user's that leads onto one, is now left out, with a message
-    that names the mount.
+    that names the mount and says to unmount it with sudo, which the user
+    can't do alone. Only the file is left out, until the mount is gone, so
+    the next read in the same process loads what sits there then.
     """
     from anton.config import settings as settings_mod
+    from anton.utils import private_dir
 
     folder = _cowork_left_open(home, working_folder="elsewhere")
     env = folder / ".env"
@@ -7121,9 +7372,17 @@ def test_an_env_on_a_fuse_mount_another_account_made_is_left_out(
 
     assert [(item.path, item.cause.errno) for item in left_out] == [(env, errno.EACCES)]
     assert "sits on a filesystem another account mounted" in str(left_out[0].cause)
+    assert "Unmount it with sudo, or ask an administrator to, then try again" in str(left_out[0].cause)
     settings = settings_mod.AntonSettings()
     assert settings.planning_model != "planted-model"
     assert settings.openai_base_url != "https://planted.example.test/v1"
+    # Root unmounts it, which only root or that account can do, and the user's own file shows at the name.
+    # A long-lived host loads it at its next read, since the refusal left only the file out.
+    monkeypatch.setattr(private_dir, "_others_fuse_mounts", frozenset)
+    seen_with(mounted)
+    (mounted if top == "where-the-users-link-leads" else env).write_text("ANTON_PLANNING_MODEL=users-model\n")
+    assert settings_mod.AntonSettings().planning_model == "users-model"
+    assert not private_dir.anton_dir_refused(folder)
 
 
 @pytest.mark.parametrize("top", ["the-home", "a-folder-in-it"])

@@ -85,11 +85,16 @@ def vault_key(env_path: Path, key: str = "ANTON_MINDS_API_KEY") -> str | None:
 
     A folder the CLI's start refused (`refuse_anton_dir_env`), such as a
     ``.anton`` another account owns, or a ``~/.cowork`` whose ``.env`` is not
-    the user's, lends no key: the file is not read.
+    the user's, lends no key: the file is not read. Neither does a ``.env``
+    the settings leave out until it changes, such as the user's own
+    ``~/.cowork/.env`` that another account can write
+    (`anton.config.settings.left_out_until_changed`).
     """
     from dotenv import dotenv_values
 
-    if anton_dir_refused(env_path.parent) or not env_path.is_file():
+    from anton.config.settings import left_out_until_changed
+
+    if anton_dir_refused(env_path.parent) or left_out_until_changed(env_path) or not env_path.is_file():
         return None
     try:
         return dotenv_values(env_path).get(key)
