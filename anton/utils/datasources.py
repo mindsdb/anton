@@ -1663,9 +1663,10 @@ def persist_custom_engine(
     Returns None if the newly-written block fails parse validation (caller
     may still fall back to an in-memory engine).
 
-    Raises PrivateFolderRefused, naming root (`root_leftover_refused`), when
-    the check of ``~/.anton`` passed over ``datasources.md`` (`left_unread`),
-    such as root's file that its group or others can write: the save keeps
+    Raises PrivateFolderRefused, naming root or an administrator
+    (`root_leftover_refused`), when the check of ``~/.anton`` passed over
+    ``datasources.md`` (`left_unread`), such as root's file that its group
+    or others can write: the save keeps
     every other block the file holds, so it would read what another account
     may have written there into the user's own file, which the registry
     reads at the next start. The registry already leaves such a file out.

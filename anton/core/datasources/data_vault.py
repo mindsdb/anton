@@ -238,8 +238,8 @@ class LocalDataVault:
     root's record that its group or others can write, or root's link to a
     file the user can't read, as running anton with sudo can leave them,
     reads as missing: it lends no field, isn't listed, and isn't deleted. A
-    save over it refuses, naming root (`root_leftover_refused`), since the
-    save would drop what it holds.
+    save over it refuses, naming root or an administrator
+    (`root_leftover_refused`), since the save would drop what it holds.
     """
 
     def __init__(self, vault_dir: Path | None = None) -> None:
