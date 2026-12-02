@@ -4044,6 +4044,7 @@ def test_a_file_root_left_that_its_group_or_others_can_write_is_passed_over_and_
     line = _root_line(result.output)
     assert os.path.join(".anton", *entry.split("/")) in line
     assert "anton skips the ones you can't read and the ones another account could have written" in line
+    assert "Check what the ones another account could have written hold before you make them yours" in line
     assert left_unread(path)
     assert not _what_the_chat_read(seen, entry=entry, anton_dir=home / ".anton")
     assert os.lstat(path).st_ino == inode
