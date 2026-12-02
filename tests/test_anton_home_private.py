@@ -4763,11 +4763,41 @@ def test_a_walk_that_keeps_roots_link_through_a_sticky_folder_leaves_no_marker(h
         return
     assert not (home / ".anton" / HARD_LINKS_CUT_MARKER).exists()
     # The next process walks again: root's record is gone, and another account's took its name.
-    private_dir._WALKED_PAST_UNREAD.clear()
+    private_dir._WALKED_THROUGH_STICKY.clear()
     record.unlink()
     _roots_record(shared / "postgres-prod", seen_with, uid=os.getuid() + 1)
     with pytest.raises(PermissionError, match="another account owns or can change what it leads to"):
         _walk_home_once(home)
+
+
+def test_a_long_lived_host_walks_a_home_whose_kept_link_passes_a_sticky_folder_once(home, tmp_path, seen_with):
+    """A host such as cowork-server walked the whole ``~/.anton`` again at every call once a kept link of root's passed a sticky folder.
+
+    The walk recorded no unread entry for such a link, so each call's
+    forgetting of root's changed entries let the next call walk again. The
+    process now walks it once, as the walk's docstring says; the next
+    process judges the link again, since no marker was left.
+    """
+    from anton.utils.private_dir import HARD_LINKS_CUT_MARKER, require_private_home
+
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    os.chmod(shared, 0o1777)
+    seen_with(shared, st_uid=0)
+    _roots_record(shared / "postgres-prod", seen_with)
+    _vault_link_root_left(home, to=os.path.join("..", "..", "..", "shared", "postgres-prod"), seen_with=seen_with)
+    anton_dir = home / ".anton"
+
+    require_private_home(home=anton_dir)
+    assert not (anton_dir / HARD_LINKS_CUT_MARKER).exists()
+    # Only a walk would find this entry, so the next call refuses it only if it walks again.
+    planted = anton_dir / "artifacts" / "notes.md"
+    planted.parent.mkdir()
+    planted.write_text("notes\n")
+    seen_with(planted, st_uid=os.getuid() + 1)
+
+    require_private_home(home=anton_dir)
+    require_private_home(home=anton_dir)
 
 
 @pytest.mark.parametrize("code", [errno.EIO, errno.EACCES], ids=["EIO", "EACCES"])
