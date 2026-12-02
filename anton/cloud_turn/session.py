@@ -976,8 +976,8 @@ def _classify(entry: os.DirEntry) -> _Listed:
         return _Listed(entry.name, "unreadable")
 
 
-def _list_entries(base: Path, parts: tuple[str, ...]) -> list[_Listed]:
-    """The entries of ``base/<parts...>``, at most one past _SCAN_MAX_ENTRIES.
+def _list_entries(base: Path, parts: tuple[str, ...], remaining: int) -> tuple[list[_Listed], bool]:
+    """Classify up to ``remaining`` entries and report if the directory contains more.
 
     Each folder below *base* is opened without following a link, so a link
     the pod puts at any level is refused rather than listed. Raises OSError
@@ -985,7 +985,9 @@ def _list_entries(base: Path, parts: tuple[str, ...]) -> list[_Listed]:
     """
     with opened_dir_nofollow(base, parts) as fd:
         with os.scandir(fd if fd is not None else Path(base, *parts)) as entries:
-            return [_classify(entry) for entry in itertools.islice(entries, _SCAN_MAX_ENTRIES + 1)]
+            iterator = iter(entries)
+            listed = [_classify(entry) for entry in itertools.islice(iterator, remaining)]
+            return listed, next(iterator, None) is not None
 
 
 class _ScannedFiles(NamedTuple):
@@ -1012,14 +1014,13 @@ def _scan_files(base: Path, dirname: str, *, skip_hidden: bool) -> _ScannedFiles
     """
     files: list[Path] = []
     unreadable: list[Path] = []
-    examined = 0
+    remaining = _SCAN_MAX_ENTRIES
     truncated = False
-    capped = False                    # only the entry cap ends the whole walk
     pending: list[tuple[str, ...]] = [(dirname,)]
-    while pending and not capped:
+    while pending:
         parts = pending.pop()
         try:
-            listed = _list_entries(base, parts)
+            listed, has_more = _list_entries(base, parts, remaining)
         except (FileNotFoundError, NotADirectoryError):
             continue                      # absent, or gone since its parent was listed
         except OSError:
@@ -1028,11 +1029,8 @@ def _scan_files(base: Path, dirname: str, *, skip_hidden: bool) -> _ScannedFiles
                 return _ScannedFiles([], [], unlisted=True, truncated=False)
             unreadable.append(Path(base, *parts))
             continue
+        remaining -= len(listed)
         for item in sorted(listed):
-            if examined == _SCAN_MAX_ENTRIES:
-                truncated = capped = True
-                break
-            examined += 1
             if skip_hidden and item.name.startswith("."):
                 continue
             if item.kind == "file":
@@ -1044,6 +1042,9 @@ def _scan_files(base: Path, dirname: str, *, skip_hidden: bool) -> _ScannedFiles
                     truncated = True      # this branch is cut; siblings still scan
                 else:
                     pending.append((*parts, item.name))
+        if has_more:
+            truncated = True
+            break
     return _ScannedFiles(sorted(files), sorted(unreadable), unlisted=False, truncated=truncated)
 
 

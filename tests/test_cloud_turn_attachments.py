@@ -508,10 +508,10 @@ def test_a_non_utf8_name_shows_as_a_mark_and_the_turn_encodes(tmp_path, monkeypa
         ("project-files",): [cloud_session._Listed("e\udce9.md", "file")],
     }
 
-    def list_entries(base, parts):
+    def list_entries(base, parts, remaining):
         if parts not in listing:
             raise FileNotFoundError(errno.ENOENT, "No such file or directory")
-        return listing[parts]
+        return listing[parts][:remaining], len(listing[parts]) > remaining
 
     def image_block(path):
         if not path.name.startswith("b"):
@@ -569,9 +569,9 @@ def test_dot_folders_in_the_mirror_are_not_descended(tmp_path, monkeypatch):
     listed = []
     real = cloud_session._list_entries
 
-    def recording(base, parts):
+    def recording(base, parts, remaining):
         listed.append(parts)
-        return real(base, parts)
+        return real(base, parts, remaining)
 
     monkeypatch.setattr(cloud_session, "_list_entries", recording)
     cloud_session.build_turn_content(tmp_path, "look")
@@ -613,6 +613,26 @@ def test_the_scan_stops_at_its_entry_bound(tmp_path, monkeypatch):
     listed = [line for line in text.splitlines() if line.startswith(f"  - {folder}{os.sep}")]
     assert len(listed) == 10
     assert f"  - the listing stopped here; {folder} holds more" in text
+
+
+def test_entry_budget_includes_work_in_previous_folders(tmp_path, monkeypatch):
+    monkeypatch.setattr(cloud_session, "_SCAN_MAX_ENTRIES", 5)
+    folder = _project_files(
+        tmp_path, *(f"chapter-{i}.txt" for i in range(4)), *(f"notes/note-{i}.txt" for i in range(4)),
+    )
+    classified = []
+    classify = cloud_session._classify
+
+    def record(entry):
+        classified.append(entry.name)
+        return classify(entry)
+
+    monkeypatch.setattr(cloud_session, "_classify", record)
+    text = _text(cloud_session.build_turn_content(tmp_path, "look"))
+
+    assert len(classified) == 5
+    assert all(str(folder / f"chapter-{i}.txt") in text for i in range(4))
+    assert f"the listing stopped here; {folder} holds more" in text
 
 
 def test_the_scan_stops_at_its_depth_bound(tmp_path, monkeypatch):
