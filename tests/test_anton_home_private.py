@@ -3543,12 +3543,16 @@ def test_a_link_root_left_below_the_named_entries_is_taken_by_where_it_leads(hom
     assert LocalDataVault().list_connections() == []
 
 
-def test_a_save_into_a_vault_link_root_left_that_leads_nowhere_refuses_with_the_command(home, tmp_path, seen_with):
+@pytest.mark.parametrize("maker", ["root", "administrator"])
+def test_a_save_into_a_vault_link_root_left_that_leads_nowhere_refuses_with_the_command(
+    home, tmp_path, seen_with, account_directory, maker
+):
     """Root's ~/.anton/data_vault link to a missing folder reads nothing, so the start passes it over.
 
     A save there must not write through it, nor fail with the bare error of
     the link's missing target: it refuses and gives the command that makes
-    the link the user's.
+    the link the user's. The checks take an administrator's link as root's,
+    so the message names root or an administrator, never root alone.
     """
     from anton.core.datasources.data_vault import LocalDataVault
     from anton.utils.private_dir import left_unread
@@ -3558,13 +3562,19 @@ def test_a_save_into_a_vault_link_root_left_that_leads_nowhere_refuses_with_the_
     missing = tmp_path / "elsewhere" / "vault"
     link = anton_dir / "data_vault"
     link.symlink_to(missing, target_is_directory=True)
-    seen_with(link, st_uid=0)
+    if maker == "root":
+        seen_with(link, st_uid=0)
+    else:
+        administrator = os.getuid() + 7
+        account_directory(members={}, administrator_uids={administrator})
+        seen_with(link, st_uid=administrator)
     _walk_home_once(home)
     assert left_unread(link)
 
     refusal = (
-        f"{os.path.join('.anton', 'data_vault')} belongs to root, as running anton with sudo can leave it, and anton "
-        "doesn't read it, so it won't change it either. To make it yours, run: sudo chown -R \"$USER\" ~/.anton/"
+        f"{os.path.join('.anton', 'data_vault')} belongs to root or an administrator, as running anton with sudo can "
+        "leave it, and anton doesn't read it, so it won't change it either. To make it yours, run: "
+        'sudo chown -R "$USER" ~/.anton/'
     )
     with pytest.raises(PermissionError, match=re.escape(refusal)):
         LocalDataVault().save("postgres", "prod", {"host": "mine.example.test"})
@@ -4748,8 +4758,8 @@ def test_a_custom_engine_save_refuses_a_datasources_file_root_left_that_others_c
 
     shown = os.path.join(".anton", "datasources.md")
     refusal = (
-        f"{shown} belongs to root, as running anton with sudo can leave it, and anton doesn't read it, so it won't "
-        'change it either. To make it yours, run: sudo chown -R "$USER" ~/.anton/'
+        f"{shown} belongs to root or an administrator, as running anton with sudo can leave it, and anton doesn't "
+        'read it, so it won\'t change it either. To make it yours, run: sudo chown -R "$USER" ~/.anton/'
     )
     with pytest.raises(PrivateFolderRefused, match=re.escape(refusal)):
         _save_custom_engine()
@@ -4821,8 +4831,8 @@ def test_a_save_over_a_vault_record_root_left_unread_refuses_and_changes_nothing
 
     shown = os.path.join(".anton", "data_vault", "postgres-prod")
     refusal = (
-        f"{shown} belongs to root, as running anton with sudo can leave it, and anton doesn't read it, so it won't "
-        'change it either. To make it yours, run: sudo chown -R "$USER" ~/.anton/'
+        f"{shown} belongs to root or an administrator, as running anton with sudo can leave it, and anton doesn't "
+        'read it, so it won\'t change it either. To make it yours, run: sudo chown -R "$USER" ~/.anton/'
     )
     with pytest.raises(PrivateFolderRefused, match=re.escape(refusal)):
         LocalDataVault().save("postgres", "prod", {"host": "mine.example.test"})
@@ -4954,15 +4964,56 @@ def test_a_named_pipe_root_left_with_one_name_refuses_the_home_with_the_command(
         _walk_home_once(home)
 
 
+@pytest.mark.parametrize("folder", ["home", "project"])
+def test_an_administrators_file_is_refused_as_an_administrators_never_as_another_accounts(
+    home, tmp_path, seen_with, account_directory, folder
+):
+    """An administrator can already act as root, so the refusal of its file names it as an administrator.
+
+    Only root's files count as the user's in ~/.anton, so an
+    administrator's file there, as in a project's .anton, is still refused,
+    and the user may remove it or make it theirs.
+    """
+    from anton.workspace import Workspace
+
+    base = home if folder == "home" else tmp_path / "project"
+    anton_dir = base / ".anton"
+    (anton_dir / "artifacts").mkdir(parents=True)
+    os.chmod(anton_dir, 0o700)
+    if folder == "project":
+        (anton_dir / "anton.md").write_text("# mine\n")
+    planted = anton_dir / "artifacts" / "notes.md"
+    planted.write_text("notes\n")
+    os.chmod(planted, 0o644)
+    administrator = os.getuid() + 7
+    account_directory(members={}, administrator_uids={administrator})
+    seen_with(planted, st_uid=administrator)
+
+    refusal = (
+        f"{os.path.join('.anton', 'artifacts', 'notes.md')} belongs to an administrator, so anton won't use it. "
+        "Remove it, or make it yours, then try again"
+    )
+    with pytest.raises(PermissionError, match=re.escape(refusal)):
+        if folder == "home":
+            _walk_home_once(home)
+        else:
+            Workspace(base).initialize(private=True)
+
+
+@pytest.mark.parametrize("maker", ["root", "administrator"])
 @pytest.mark.parametrize("check", ["named-entry", "walk"])
-def test_a_link_root_left_with_a_second_name_refuses_the_home_and_says_to_delete_that_name(home, tmp_path, seen_with, check):
+def test_a_link_root_left_with_a_second_name_refuses_the_home_and_says_to_delete_that_name(
+    home, tmp_path, seen_with, account_directory, check, maker
+):
     """Root's link with a second name is no entry the root rule takes, so it refuses ~/.anton, and both checks say the same.
 
     On macOS any account can give root's link another name in a folder it
     can write. The message says to delete the name, with sudo when root's
     folder holds it, since the user can't remove an entry from a folder of
     root's otherwise, and never says "Remove the link" alone or gives the
-    chown command, which would change the link at its other name too.
+    chown command, which would change the link at its other name too. An
+    administrator's link is named as an administrator's, never as another
+    account's.
     """
     from anton.utils.private_dir import OwnEntryCheck
 
@@ -4973,9 +5024,15 @@ def test_a_link_root_left_with_a_second_name_refuses_the_home_and_says_to_delete
     link.symlink_to("settings.env")
     os.link(link, tmp_path / "elsewhere.env", follow_symlinks=False)
     assert os.lstat(link).st_nlink == 2
-    seen_with(link, st_uid=0)
+    if maker == "root":
+        seen_with(link, st_uid=0)
+    else:
+        administrator = os.getuid() + 7
+        account_directory(members={}, administrator_uids={administrator})
+        seen_with(link, st_uid=administrator)
 
-    refusal = _second_name_refusal(os.path.join(".anton", ".env"), owner="root", at_home=True)
+    owner = "root" if maker == "root" else "an administrator"
+    refusal = _second_name_refusal(os.path.join(".anton", ".env"), owner=owner, at_home=True)
     with pytest.raises(PermissionError, match=re.escape(refusal)):
         if check == "named-entry":
             OwnEntryCheck(folder=anton_dir, shown_from=home).require(link)

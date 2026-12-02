@@ -164,6 +164,18 @@ class PrivateFolderRefused(PermissionError):
     """
 
 
+def _owner_named(uid: int | None) -> str:
+    """How a message names the account ``uid``: root, an administrator (`is_administrator`), who is not another account, or another account.
+
+    ``uid`` is None on Windows, where the owner is a SID.
+    """
+    if uid == 0:
+        return "root"
+    if uid is not None and is_administrator(uid):
+        return "an administrator"
+    return "another account"
+
+
 def _has_other_names(st: os.stat_result) -> bool:
     """Whether the entry whose lstat is ``st`` is no folder and has more than one name, so a change of its owner changes it at every name."""
     return not stat.S_ISDIR(st.st_mode) and st.st_nlink > 1
@@ -173,15 +185,17 @@ def _another_account(shown: object, *, uid: int | None = None, at_home: bool = F
     """Why an entry another account owns is refused, and what to do about it.
 
     ``uid`` 0 is root, which owns what ``sudo anton`` left behind, so the
-    message names that case. In ``~/.anton`` (``at_home``), root's entry
-    that the checks still refuse, such as a named pipe, gets the command that
-    makes everything there the user's (`CHOWN_COMMAND`): the user can't
-    remove an entry from a folder of root's. Anywhere else, such as in a
-    project's ``.anton``, where that command would be wrong, the message says
-    to remove the entry or make it the user's. A folder in ``~/.anton`` that
-    `make_private_dir` finds root's, such as the ``data_vault`` that running
-    anton with sudo can leave, is at home too. A followed link's target gets
-    the link's message instead (`_link_to_a_folder_not_the_users`).
+    message names that case, and it names an administrator as one, never as
+    another account (`_owner_named`). In ``~/.anton`` (``at_home``), root's
+    entry that the checks still refuse, such as a named pipe, gets the
+    command that makes everything there the user's (`CHOWN_COMMAND`): the
+    user can't remove an entry from a folder of root's. Anywhere else, such
+    as in a project's ``.anton``, where that command would be wrong, and for
+    an administrator's entry, the message says to remove the entry or make it
+    the user's. A folder in ``~/.anton`` that `make_private_dir` finds
+    root's, such as the ``data_vault`` that running anton with sudo can
+    leave, is at home too. A followed link's target gets the link's message
+    instead (`_link_to_a_folder_not_the_users`).
 
     An entry with more than one name (``other_names``, `_has_other_names`)
     gets neither, whoever owns it. Another account may have made its other
@@ -192,7 +206,7 @@ def _another_account(shown: object, *, uid: int | None = None, at_home: bool = F
     holds it, and to change no owner.
     """
     if other_names:
-        owner = "root" if uid == 0 else "another account"
+        owner = _owner_named(uid)
         where = ", with sudo if root owns the folder that holds it," if at_home else ","
         how = ", with sudo chown on ~/.anton or otherwise" if at_home else ""
         return (
@@ -205,7 +219,7 @@ def _another_account(shown: object, *, uid: int | None = None, at_home: bool = F
             f"{shown} belongs to root, as running anton with sudo can leave it, so anton won't use it. "
             f"Run {CHOWN_COMMAND} to make it yours, then try again"
         )
-    owner = "root, as running anton with sudo can leave it," if uid == 0 else "another account,"
+    owner = "root, as running anton with sudo can leave it," if uid == 0 else f"{_owner_named(uid)},"
     return f"{shown} belongs to {owner} so anton won't use it. Remove it, or make it yours, then try again"
 
 
@@ -626,16 +640,13 @@ def _link_to_a_folder_not_the_users(
     Windows, where the owner is a SID. ``filename`` is the refused folder's,
     as `_OwnedByAnotherAccount` gave it.
     """
-    if uid is not None and is_administrator(uid):
-        owner = "root" if uid == 0 else "an administrator"
-    else:
-        owner = "another account"
+    owner = _owner_named(uid)
     try:
         maker = None if _IS_WINDOWS else os.lstat(path).st_uid
     except OSError:
         maker = None
     if maker is not None and maker != os.getuid() and is_administrator(maker) and _in_home_anton(path):
-        made_by = "root" if maker == 0 else "an administrator"
+        made_by = _owner_named(maker)
         return PrivateFolderRefused(
             errno.EACCES,
             f"{path} is a link {made_by} made in ~/.anton to {target}, which belongs to {owner}, so anton can't "
@@ -1303,14 +1314,17 @@ def root_leftover_refused(*, path: Path) -> PrivateFolderRefused:
 
     The entry may be one the user can't read, or root's file that its group
     or others can write, which the user can read but anton doesn't, so the
-    message says anton doesn't read it rather than that the user can't.
+    message says anton doesn't read it rather than that the user can't. It
+    may also be a link an administrator made there, which the checks take as
+    root's link (`_resolve_roots_link`), so the message names root or an
+    administrator, as the start line does.
     """
     leftover = _ROOT_LEFTOVERS.get(_anton_dir_key(path))
     shown = str(path) if leftover is None else leftover.shown
     return PrivateFolderRefused(
         errno.EACCES,
-        f"{shown} belongs to root, as running anton with sudo can leave it, and anton doesn't read it, so it won't "
-        f"change it either. To make it yours, run: {CHOWN_COMMAND}",
+        f"{shown} belongs to root or an administrator, as running anton with sudo can leave it, and anton doesn't "
+        f"read it, so it won't change it either. To make it yours, run: {CHOWN_COMMAND}",
         str(path),
     )
 
@@ -1621,9 +1635,9 @@ class OwnEntryCheck:
     everything below it (`_judge_folder_outside`), so an entry `require`
     reaches through it there passes without another check: nothing there is
     copied or recorded, and ``sudo chown -R`` on ``~/.anton`` doesn't reach
-    it. Root's link with a second name is refused as the walk refuses it,
-    with the message that says to delete that name and change no owner
-    (`_another_account`).
+    it. Root's or an administrator's link with a second name is refused as
+    the walk refuses it, with the message that says to delete that name and
+    change no owner (`_another_account`).
 
     Without ``cut_names`` a file with a second name is left as it is. That is
     for a folder anton uses as it is because it couldn't make it private, such
@@ -1690,14 +1704,15 @@ class OwnEntryCheck:
                 # Root's or an administrator's, and where it leads is kept (`_Owners.take`).
                 self._roots_links.add(path)
                 return True
-            if not owned and self._owners.at_home and st.st_uid == 0:
-                # Root's link that the root rule doesn't take, which has a second
-                # name: the walk's refusal, which says to delete that name, with
-                # sudo when it sits in a folder of root's, and never to change the
-                # link's owner, which would change it at every name.
+            if not owned and self._owners.at_home and is_administrator(st.st_uid):
+                # Root's or an administrator's link that the root rule doesn't
+                # take, which has a second name: the walk's refusal, which says to
+                # delete that name, with sudo when it sits in a folder of root's,
+                # and never to change the link's owner, which would change it at
+                # every name.
                 raise PrivateFolderRefused(
                     errno.EACCES,
-                    _another_account(shown, uid=0, at_home=True, other_names=_has_other_names(st)),
+                    _another_account(shown, uid=st.st_uid, at_home=True, other_names=_has_other_names(st)),
                     str(path),
                 )
             if not (owned and self._owns_target(path=path, shown=shown)):
@@ -2380,10 +2395,11 @@ def _link_not_confirmed(*, path: Path, shown: str) -> PrivateFolderRefused:
     """Why a folder is refused for a link of the user's, or of another account's, whose target isn't the user's own (`OwnEntryCheck`).
 
     A link with one name that root or an administrator made in ``~/.anton``
-    gets `_roots_link_refused` instead, and root's link there that the root
-    rule doesn't take, which has a second name, gets the walk's message
-    (`_another_account`), which says to delete that name, with sudo when it
-    sits in a folder of root's, and to change no owner.
+    gets `_roots_link_refused` instead, and root's or an administrator's
+    link there that the root rule doesn't take, which has a second name,
+    gets the walk's message (`_another_account`), which says to delete that
+    name, with sudo when it sits in a folder of root's, and to change no
+    owner.
     """
     return PrivateFolderRefused(
         errno.EACCES,
