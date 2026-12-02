@@ -15,21 +15,7 @@ from anton.core.llm.provider import (
 from anton.core.llm.client import LLMClient
 from anton.core.tools.generate_artifact.engine import _run_loop
 from anton.core.tools.generate_artifact.state import GEN_WRITE_MAX_TOKENS
-from anton.core.tools.generate_artifact.sub_tools import (
-    FILE_BEGIN_MARKER,
-    FILE_END_MARKER,
-)
-
-
-def _body(text: str, *, closed: bool = True) -> str:
-    """A file body the way the model sends it: plain text between the markers.
-
-    `closed=False` reproduces a reply cut off before the end marker — the only
-    signal that a body is incomplete, and the reason the protocol can tell a
-    truncated file from a finished one at all.
-    """
-    tail = f"\n{FILE_END_MARKER}" if closed else ""
-    return f"{FILE_BEGIN_MARKER}\n{text}{tail}"
+from anton.core.tools.generate_artifact.engine import _WRITE_CUT_OFF_MSG
 
 
 def _resp(tool_calls, body: str | None = None):
@@ -280,7 +266,7 @@ def _resp_capped(tool_calls, *, output_tokens: int, body: str | None = None):
 
 
 async def test_run_loop_rejects_write_file_without_content(tmp_path: Path):
-    """Cut off before `content`: the key is absent. This used to write a 0-byte file and report success."""
+    """A call without `content` writes nothing; an empty file must not be reported as written."""
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
     session._llm.plan_stream = _stream_mock(
@@ -316,24 +302,18 @@ async def test_run_loop_rejects_write_file_with_empty_content(tmp_path: Path):
     assert not (tmp_path / "index.html").exists()
 
 
-async def test_a_truncated_body_writes_nothing(tmp_path: Path):
-    """Replaces the old "reject only the LAST tool call of a truncated reply".
-
-    That rule existed because truncation cut a tool argument and the earlier
-    calls of the same reply had still landed. With the body in the text there is
-    one body per reply, so there is no "earlier call" to preserve: a reply cut
-    off before the end marker carries a half-file and must write nothing at all.
-    Writing it would put a truncated file on disk with nothing saying so, which
-    is the failure this protocol exists to prevent.
-    """
+async def test_a_cut_off_write_writes_nothing(tmp_path: Path):
+    """A reply cut off inside `write_file` carries a half-file; the call writes
+    nothing even though its JSON was repaired into a valid dict."""
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
     session._llm.max_tokens = 100
     session._llm.plan_stream = _stream_mock(
         _resp_capped(
-            [ToolCall(id="1", name="write_file", input={"path": "d.html"})],
+            [ToolCall(id="1", name="write_file",
+                      input={"path": "d.html", "content": "<head></head><body><div"},
+                      repaired=True)],
             output_tokens=100,
-            body=_body("<head></head><body><div", closed=False),
         )
     )
     session._llm.code_stream = _stream_mock(
@@ -348,83 +328,6 @@ async def test_a_truncated_body_writes_nothing(tmp_path: Path):
     assert not (tmp_path / "d.html").exists()
 
 
-async def test_a_body_without_write_file_still_answers_the_reply_s_other_tool_calls(tmp_path: Path):
-    """The reply "final chunk + finish, write_file forgotten" put an
-    assistant turn with a `finish` tool_use into the history and answered it
-    with a bare user text. The next request was
-    rejected by the provider (tool_use without tool_result) and the whole
-    run ended as "generator crashed". Every tool_use of that reply gets a
-    tool_result — `finish` a refusal, not an acceptance — and the advice
-    rides as a text block in the same message."""
-    from anton.core.tools.generate_artifact.engine import (
-        _BODY_WITHOUT_CALL_MSG, _FINISH_REFUSED_BODY_UNWRITTEN_MSG,
-    )
-
-    session = AsyncMock()
-    session._scratchpads.cell_sandbox = None
-    session._llm.max_tokens = None
-    session._llm.plan_stream = _stream_mock(
-        _resp([ToolCall(id="f1", name="finish", input={"summary": "done"})], body=_body("<h1>Hi</h1>"))
-    )
-    session._llm.code_stream = _stream_mock(
-        _resp([ToolCall(id="w1", name="write_file", input={"path": "index.html", "mode": "w"})]),
-        _resp([ToolCall(id="f2", name="finish", input={"summary": "done"})]),
-    )
-    result = await _run_loop(
-        session=session, system="s", kickoff="k", artifact_path=tmp_path,
-        node_label="generate_frontend", skipped_steps=[],
-    )
-    assert isinstance(result, dict) and result["files_written"] == ["index.html"]
-    assert (tmp_path / "index.html").read_text() == "<h1>Hi</h1>"
-
-    # The message that answered round 0. The loop passes ONE list object to
-    # every call and keeps appending to it, so the recorded argument holds the
-    # whole history by now; find the answer by the tool_use id it closes.
-    history = session._llm.code_stream.call_args_list[0].kwargs["messages"]
-    [reply] = [
-        m for m in history
-        if m["role"] == "user" and isinstance(m["content"], list)
-        and any(b.get("type") == "tool_result" and b.get("tool_use_id") == "f1" for b in m["content"])
-    ]
-    [answer] = [b for b in reply["content"] if b.get("type") == "tool_result"]
-    assert answer["content"] == _FINISH_REFUSED_BODY_UNWRITTEN_MSG
-    assert reply["content"][-1] == {"type": "text", "text": _BODY_WITHOUT_CALL_MSG}
-
-
-async def test_a_cut_off_body_and_a_forgotten_marker_get_different_advice(tmp_path: Path):
-    """Same symptom, opposite fixes: re-send it smaller vs. add one line.
-
-    Telling a model that merely forgot the marker that its reply was "cut off"
-    makes it regenerate the whole file to recover a single missing line.
-    """
-    from anton.core.tools.generate_artifact.sub_tools import extract_file_body
-
-    _, cut_off, _ = extract_file_body(_body("x", closed=False), looks_truncated=True)
-    _, forgot, _ = extract_file_body(_body("x", closed=False), looks_truncated=False)
-
-    # Cut off: the fix is less content, so the advice is to split — and it must
-    # say the shorter part goes in the NEXT REPLY, body included. A live run
-    # answered the earlier wording, "emit the first part now, then
-    # append the rest on the next turn", by announcing the part and calling
-    # write_file with no body at all: it read the sentence as a two-turn plan.
-    assert "was cut off" in cut_off
-    assert "SHORTER" in cut_off
-    assert "NEXT REPLY" in cut_off
-    assert "announce" in cut_off
-
-    # Forgot the line: the fix is one line, and the message says so plainly —
-    # including that the reply was NOT cut off, so the model does not start
-    # regenerating a file that is already complete.
-    assert "not cut off" in forgot
-    assert "smaller" not in forgot
-    assert FILE_END_MARKER in forgot
-
-    # Both must state the outcome: what the model does next depends on whether
-    # the file moved, and leaving that to inference is how `mode="a"` doubles.
-    assert "nothing was written" in cut_off.lower()
-    assert "nothing was written" in forgot.lower()
-
-
 async def test_run_loop_writes_when_response_is_not_capped(tmp_path: Path):
     """The same call goes through when the output is not capped — the detection must not be blanket."""
     session = AsyncMock()
@@ -432,9 +335,8 @@ async def test_run_loop_writes_when_response_is_not_capped(tmp_path: Path):
     session._llm.max_tokens = 100
     session._llm.plan_stream = _stream_mock(
         _resp_capped(
-            [ToolCall(id="1", name="write_file", input={"path": "index.html"})],
+            [ToolCall(id="1", name="write_file", input={"path": "index.html", "content": "<html></html>"})],
             output_tokens=42,
-            body=_body("<html></html>"),
         )
     )
     session._llm.code_stream = _stream_mock(
@@ -457,8 +359,7 @@ async def test_run_loop_ignores_unknown_token_cap(tmp_path: Path):
     """
     session = AsyncMock()  # max_tokens will be a mock, not a number
     session._llm.plan_stream = _stream_mock(
-        _resp([ToolCall(id="1", name="write_file", input={"path": "index.html"})],
-              body=_body("<html></html>"))
+        _resp([ToolCall(id="1", name="write_file", input={"path": "index.html", "content": "<html></html>"})])
     )
     session._llm.code_stream = _stream_mock(
         _resp([ToolCall(id="2", name="finish", input={"summary": "ok"})])
@@ -472,22 +373,14 @@ async def test_run_loop_ignores_unknown_token_cap(tmp_path: Path):
 
 
 async def test_append_mode_builds_a_file_across_rounds(tmp_path: Path):
-    """Chunked assembly, one part per round.
-
-    Both parts used to ride in a single reply ("several small calls in one reply
-    cost one round together"). A reply now carries one body, so each part is its
-    own round — and the measured habit that rule encouraged, splitting a file
-    that would have fit, goes away with it.
-    """
+    """Chunked assembly, one part per round: `mode="a"` appends to the file."""
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
     session._llm.plan_stream = _stream_mock(
-        _resp([ToolCall(id="1", name="write_file", input={"path": "d.html", "mode": "w"})],
-              body=_body("<head>"))
+        _resp([ToolCall(id="1", name="write_file", input={"path": "d.html", "mode": "w", "content": "<head>"})])
     )
     session._llm.code_stream = _stream_mock(
-        _resp([ToolCall(id="2", name="write_file", input={"path": "d.html", "mode": "a"})],
-              body=_body("<body></body>")),
+        _resp([ToolCall(id="2", name="write_file", input={"path": "d.html", "mode": "a", "content": "<body></body>"})]),
         _resp([ToolCall(id="3", name="finish", input={"summary": "chunked"})]),
     )
     result = await _run_loop(
@@ -497,33 +390,6 @@ async def test_append_mode_builds_a_file_across_rounds(tmp_path: Path):
     assert isinstance(result, dict)
     assert result["files_written"] == ["d.html"]
     assert (tmp_path / "d.html").read_text(encoding="utf-8") == "<head><body></body>"
-
-
-async def test_a_second_write_in_one_reply_is_refused(tmp_path: Path):
-    """One body per reply, so the second call has nothing to write.
-
-    Refuse both rather than pick one: guessing which call the body belonged to
-    is guessing what lands on disk.
-    """
-    session = AsyncMock()
-    session._scratchpads.cell_sandbox = None
-    session._llm.plan_stream = _stream_mock(
-        _resp([
-            ToolCall(id="1", name="write_file", input={"path": "a.html"}),
-            ToolCall(id="2", name="write_file", input={"path": "b.html"}),
-        ], body=_body("<html></html>"))
-    )
-    session._llm.code_stream = _stream_mock(
-        _resp([ToolCall(id="3", name="finish", input={"summary": "gave up"})])
-    )
-    result = await _run_loop(
-        session=session, system="s", kickoff="k", artifact_path=tmp_path,
-        require_files=False, node_label="generate_frontend", skipped_steps=[],
-    )
-    assert isinstance(result, dict)
-    assert result["files_written"] == []
-    assert not (tmp_path / "a.html").exists()
-    assert not (tmp_path / "b.html").exists()
 
 
 def test_round_budget_leaves_headroom_for_chunked_writes():
@@ -538,17 +404,14 @@ def test_round_budget_leaves_headroom_for_chunked_writes():
 
 
 async def test_truncation_is_caught_by_stop_reason_when_no_cap_is_readable(tmp_path: Path):
-    """`stop_reason: "length"` with no readable cap still has to be recognised.
-
-    The body is unclosed either way, so nothing is written regardless; what
-    `stop_reason` decides is WHICH advice the model gets back — see
-    `test_a_cut_off_body_and_a_forgotten_marker_get_different_advice`.
-    """
+    """`stop_reason: "length"` with no readable cap still selects the cut-off advice."""
     session = AsyncMock()  # max_tokens is a mock → cap is unknown
     session._llm.plan_stream = _stream_mock(
         LLMResponse(
-            content=_body("<head></head><body><div", closed=False),
-            tool_calls=[ToolCall(id="1", name="write_file", input={"path": "d.html"})],
+            content="",
+            tool_calls=[ToolCall(id="1", name="write_file",
+                                 input={"path": "d.html", "content": "<head></head><body><div"},
+                                 repaired=True)],
             usage=Usage(input_tokens=1, output_tokens=50), stop_reason="length",
         )
     )
@@ -561,6 +424,14 @@ async def test_truncation_is_caught_by_stop_reason_when_no_cap_is_readable(tmp_p
     )
     assert isinstance(result, dict)
     assert not (tmp_path / "d.html").exists()
+    history = session._llm.code_stream.call_args_list[0].kwargs["messages"]
+    [answer] = [
+        block for m in history
+        if m["role"] == "user" and isinstance(m["content"], list)
+        for block in m["content"]
+        if block.get("type") == "tool_result" and block.get("tool_use_id") == "1"
+    ]
+    assert answer["content"] == _WRITE_CUT_OFF_MSG
 
 
 async def test_round_budget_with_files_hands_them_to_the_caller(tmp_path: Path):
@@ -573,8 +444,7 @@ async def test_round_budget_with_files_hands_them_to_the_caller(tmp_path: Path):
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
     write_resp = _resp([ToolCall(id="1", name="write_file",
-                                 input={"path": "d.html", "mode": "a"})],
-                       body=_body("x"))
+                                 input={"path": "d.html", "mode": "a", "content": "x"})])
     session._llm.plan_stream = _stream_mock(write_resp)
     session._llm.code_stream = Mock(side_effect=lambda **kw: _one_event_stream(write_resp))
 
@@ -642,9 +512,9 @@ async def test_finished_flag_is_true_on_a_clean_finish(tmp_path: Path):
     session._scratchpads.cell_sandbox = None
     session._llm.plan_stream = _stream_mock(
         _resp([
-            ToolCall(id="1", name="write_file", input={"path": "d.html"}),
+            ToolCall(id="1", name="write_file", input={"path": "d.html", "content": "<html></html>"}),
             ToolCall(id="2", name="finish", input={"summary": "ok"}),
-        ], body=_body("<html></html>"))
+        ])
     )
     result = await _run_loop(
         session=session, system="s", kickoff="k", artifact_path=tmp_path,
@@ -698,22 +568,22 @@ async def test_every_round_gets_the_raised_budget_including_round_zero(
     """Round 0 used to be held at the client default, and that is worth
     remembering rather than silently reversing.
 
-    The reason was real while the body rode in a tool argument: round 0 runs on
-    the slower planning model, a tool argument is not streamed, and at the
-    raised budget such a call stayed silent long enough to be dropped — 4
-    failures out of 4, measured 2026-08-28. At 8192 the same write merely
-    truncated, which the loop survives.
+    The reason was real while a file body rode in a buffered tool argument:
+    round 0 runs on the slower planning model, and at the raised budget such a
+    call stayed silent long enough to be dropped — 4 failures out of 4,
+    measured 2026-08-28. At 8192 the same write merely truncated.
 
-    The body is streamed text now, so there is no silence to survive, and the
-    cap only cost rounds: measured 2026-09-15, round 0 hit exactly 8192 output
-    tokens mid-body and bought nothing. If a future change puts bulk content
-    back into a tool argument, this lock is the one to revisit first.
+    The body is back in a tool argument (`write_file`'s `content`), and the
+    lock was revisited for it: arguments stream now (`eager_input_streaming`
+    on Anthropic, natively on OpenAI) and the gateway keeps a quiet stream
+    alive with SSE keepalives, so silence no longer drops the connection. The
+    low cap would only cut files: measured 2026-09-15, round 0 hit exactly
+    8192 output tokens mid-body.
     """
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
     session._llm.plan_stream = _stream_mock(
-        _resp([ToolCall(id="1", name="write_file", input={"path": "index.html"})],
-              body=_body("<html></html>"))
+        _resp([ToolCall(id="1", name="write_file", input={"path": "index.html", "content": "<html></html>"})])
     )
     session._llm.code_stream = _stream_mock(
         _resp([ToolCall(id="2", name="finish", input={"summary": "ok"})])
@@ -752,8 +622,7 @@ async def test_a_top_effort_raises_each_rounds_budget_to_its_roles_write_budget(
     session._scratchpads.cell_sandbox = None
     session._llm.stream_budget = client.stream_budget
     session._llm.plan_stream = _stream_mock(
-        _resp([ToolCall(id="1", name="write_file", input={"path": "index.html"})],
-              body=_body("<html></html>"))
+        _resp([ToolCall(id="1", name="write_file", input={"path": "index.html", "content": "<html></html>"})])
     )
     session._llm.code_stream = _stream_mock(
         _resp([ToolCall(id="2", name="finish", input={"summary": "ok"})])
@@ -786,9 +655,8 @@ async def test_truncation_on_a_write_round_is_judged_against_its_own_budget(
     )
     session._llm.code_stream = _stream_mock(
         _resp_capped(
-            [ToolCall(id="1", name="write_file", input={"path": "index.html"})],
+            [ToolCall(id="1", name="write_file", input={"path": "index.html", "content": "<html></html>"})],
             output_tokens=12_000,           # > default, < GEN_WRITE_MAX_TOKENS
-            body=_body("<html></html>"),
         ),
         _resp([ToolCall(id="2", name="finish", input={"summary": "ok"})]),
     )
@@ -818,11 +686,10 @@ def _dropping_stream():
 async def test_dropped_stream_is_retried_once_with_a_halved_budget(tmp_path: Path):
     """A mid-stream drop must not kill the generation.
 
-    Large tool-call arguments are not streamed incrementally, so the connection
-    is silent for the whole generation and can be dropped outright. Retrying on
-    the same budget would mostly reproduce it, so the retry halves the budget:
-    a shorter call is less likely to be dropped, and if it truncates instead the
-    loop already recovers from that.
+    A long generation can lose its connection outright. Retrying on the same
+    budget would mostly reproduce it, so the retry halves the budget: a shorter
+    call is less likely to be dropped, and if it truncates instead the loop
+    already recovers from that.
     """
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
@@ -832,8 +699,7 @@ async def test_dropped_stream_is_retried_once_with_a_halved_budget(tmp_path: Pat
         _resp([ToolCall(id="0", name="read_text_file", input={"path": "absent.html"})])
     )
     good = _one_event_stream(
-        _resp([ToolCall(id="1", name="write_file", input={"path": "index.html"})],
-              body=_body("<html></html>"))
+        _resp([ToolCall(id="1", name="write_file", input={"path": "index.html", "content": "<html></html>"})])
     )
     finish = _one_event_stream(
         _resp([ToolCall(id="2", name="finish", input={"summary": "ok"})])

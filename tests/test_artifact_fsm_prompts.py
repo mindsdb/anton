@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from anton.core.datasources.data_vault import LocalDataVault
-from anton.core.tools.generate_artifact import prompts
+from anton.core.tools.generate_artifact import engine, prompts, sub_tools
 from anton.core.tools.generate_artifact.state import GenState
 from anton.utils.datasources import DATASOURCES_HEADER, collect_datasource_catalog
 
@@ -865,9 +865,9 @@ def test_the_size_rules_no_longer_state_a_character_limit():
     """The limit was derived from how long a silent connection survives, and
     tool arguments stream now, so there is no silence to survive.
 
-    Keeping the number would make the model split files that fit — and under
-    one-body-per-reply every needless split costs a whole round. The ceiling
-    that remains is the reply's own output budget, which needs no number here.
+    Keeping the number would make the model split files that fit — and every
+    needless split costs a whole round. The ceiling that remains is the reply's
+    own output budget, which needs no number here.
     """
     d = prompts._GEN_SIZE_RULES
     assert "characters of `content`" not in d
@@ -913,15 +913,18 @@ def test_splitting_is_described_as_the_exception_not_the_recipe():
 
 
 _OLD_PROTOCOL = ("ANTON_FILE", "between the markers", "closing marker", "marker lines",
-                 "body of THIS reply", "plus one `write_file`")
+                 "body of THIS reply", "plus one `write_file`", "one more body")
 
 
-def test_no_prompt_or_kickoff_describes_the_marker_protocol():
+def test_no_prompt_or_kickoff_describes_the_marker_protocol(tmp_path: Path):
     surfaces = {
         **_generator_prompts(),
         "html kickoff": prompts.build_user_kickoff("## Brief\nx"),
         "frontend kickoff": prompts.build_frontend_kickoff("ctx", "{}"),
         "backend kickoff": prompts.build_backend_kickoff("ctx", "{}"),
+        "write_file schema": sub_tools.WRITE_FILE_SCHEMA["description"],
+        "wind-down": engine._WIND_DOWN_MSG,
+        "write result": sub_tools.write_file(tmp_path, "a.html", "x")["message"],
     }
     for name, text in surfaces.items():
         for phrase in _OLD_PROTOCOL:
@@ -1034,7 +1037,7 @@ def test_html_prompt_carries_no_leftovers_from_other_builders():
     assert "api()" not in s
     assert "backend" not in s.lower()
     # The old DATA INTO FILES block told the model to append the data as its
-    # own part — contradicting the whole-file-in-one-body default.
+    # own part — contradicting the whole-file-in-one-call default.
     assert "DATA INTO FILES" not in s
     assert "as its own\n  part" not in s
 

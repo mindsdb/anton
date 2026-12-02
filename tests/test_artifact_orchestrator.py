@@ -2405,7 +2405,6 @@ def _writer_model(*, session, writes: str | None) -> None:
     """Each attempt's round 0 runs a cell the gate refuses; round 1 writes
     `writes` and finishes, or, with `writes` None, finishes with no file."""
     from anton.core.llm.provider import LLMResponse, ToolCall, Usage
-    from anton.core.tools.generate_artifact.sub_tools import FILE_BEGIN_MARKER, FILE_END_MARKER
 
     def reply(*, tool_calls, body=""):
         return LLMResponse(content=body, tool_calls=tool_calls, usage=Usage(input_tokens=1, output_tokens=1),
@@ -2418,8 +2417,9 @@ def _writer_model(*, session, writes: str | None) -> None:
     if writes is None:
         last = reply(tool_calls=[finish])
     else:
-        last = reply(tool_calls=[ToolCall(id="write", name="write_file", input={"path": writes}), finish],
-                     body=f"{FILE_BEGIN_MARKER}\n<html><body>sites</body></html>\n{FILE_END_MARKER}")
+        last = reply(tool_calls=[ToolCall(id="write", name="write_file",
+                                          input={"path": writes, "content": "<html><body>sites</body></html>"}),
+                                 finish])
     session._llm.plan_stream = _stream_mock(load)
     session._llm.code_stream = _stream_mock(last)
 
