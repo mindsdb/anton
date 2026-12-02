@@ -438,11 +438,12 @@ def _report_request(write: HttpWrite) -> str:
         return action
     if url.scheme not in ("https", "http") or not url.hostname:
         return action
-    if "@" in write.url and "@" not in url.netloc:
-        # A password with an unescaped `/`, `?` or `#` ends the host early; nothing
-        # after it can be told apart from credentials, so name no target.
+    if "@" in write.url:
+        # Credentials can sit in the userinfo, or spill into the path when a
+        # password holds a `/`, `?` or `#`. With an `@` anywhere, name no target.
         return action
-    target = url._replace(netloc=url.netloc.rsplit("@", 1)[-1], query="", fragment="").geturl()
+    # Only scheme and host: a path can hold a token (a webhook URL, a bot path).
+    target = f"{url.scheme}://{url.netloc}"
     return f"{action} to {_code_span(_shown_path(target))}"
 
 
