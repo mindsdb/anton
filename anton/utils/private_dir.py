@@ -2252,8 +2252,7 @@ class OwnEntryCheck:
         if self._owners.is_users(path=path, st=opened, shown=shown, follow=True, fd=fd):
             return True
         return path in self._roots_links and (
-            _link_end_taken(_LinkEnd(path=str(path), st=opened), groups=_user_groups(), opened=True)
-            is _RootLink.KEPT
+            _link_end_taken(_LinkEnd(path=str(path), st=opened), groups=_user_groups(), opened=True) is _RootLink.KEPT
         )
 
     def _inside_folder(self, path: Path) -> bool:
