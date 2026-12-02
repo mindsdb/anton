@@ -5527,6 +5527,92 @@ def test_a_long_lived_host_judges_a_kept_link_through_a_sticky_folder_again_at_e
     assert not left_unread(link)
 
 
+@pytest.mark.parametrize("changed", ["another-accounts-record", "the-passed-over-entry-made-the-users"])
+def test_a_long_lived_host_judges_a_kept_link_through_a_sticky_folder_again_beside_an_entry_it_passed_over(
+    home, tmp_path, seen_with, changed
+):
+    """A walk that kept root's link through a sticky folder and also passed an entry over recorded only the entry, so a long-lived host never judged the link again.
+
+    `sudo anton` leaves both: a 0600 file of root's the walk passes over,
+    and root's link in ``data_vault`` to root's record in ``/tmp``. Once a
+    cleaner removed that record, another account's record at its name went
+    to the host's vault until the host restarted. The walk now records the
+    links it kept through a sticky folder whether or not it passed an entry
+    over, and each call judges them again. Once the user owns the entry it
+    passed over, the folder is walked again, not only those links judged.
+    """
+    from anton.utils.private_dir import HARD_LINKS_CUT_MARKER, left_unread, require_private_home
+
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    os.chmod(shared, 0o1777)
+    seen_with(shared, st_uid=0)
+    record = _roots_record(shared / "postgres-prod", seen_with)
+    _vault_link_root_left(home, to=os.path.join("..", "..", "..", "shared", "postgres-prod"), seen_with=seen_with)
+    anton_dir = home / ".anton"
+    leftover = anton_dir / "artifacts" / "root-notes.md"
+    leftover.parent.mkdir()
+    leftover.write_text("root's notes\n")
+    os.chmod(leftover, 0o600)
+    seen_with(leftover, st_uid=0)
+    require_private_home(home=anton_dir)
+    assert left_unread(leftover)
+    require_private_home(home=anton_dir)
+    assert not (anton_dir / HARD_LINKS_CUT_MARKER).exists()
+
+    if changed == "another-accounts-record":
+        record.unlink()
+        _roots_record(shared / "postgres-prod", seen_with, uid=os.getuid() + 1)
+        with pytest.raises(PermissionError, match="another account owns or can change what it leads to"):
+            require_private_home(home=anton_dir)
+    else:
+        # Only a walk would find this entry, so the call refuses it only if it walks again.
+        seen_with(leftover, st_uid=os.getuid())
+        planted = anton_dir / "artifacts" / "notes.md"
+        planted.write_text("notes\n")
+        seen_with(planted, st_uid=os.getuid() + 1)
+        with pytest.raises(PermissionError, match="belongs to another account"):
+            require_private_home(home=anton_dir)
+
+
+def test_a_long_lived_host_walks_again_when_it_cannot_judge_a_kept_link_through_a_sticky_folder(
+    home, tmp_path, seen_with, monkeypatch
+):
+    """An error judging a link the walk kept through a sticky folder, such as EIO, makes the host walk the folder again; no test pinned that.
+
+    The walk then reads every entry, so it refuses one another account
+    left, or says to try again when the error stays.
+    """
+    from anton.utils.private_dir import require_private_home
+
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    os.chmod(shared, 0o1777)
+    seen_with(shared, st_uid=0)
+    _roots_record(shared / "postgres-prod", seen_with)
+    link = _vault_link_root_left(home, to=os.path.join("..", "..", "..", "shared", "postgres-prod"), seen_with=seen_with)
+    anton_dir = home / ".anton"
+    require_private_home(home=anton_dir)
+    planted = anton_dir / "artifacts" / "notes.md"
+    planted.parent.mkdir()
+    planted.write_text("notes\n")
+    seen_with(planted, st_uid=os.getuid() + 1)
+    real_lstat = os.lstat
+    failed: list[str] = []
+
+    def lstat_failing_once_on_the_link(path, *args, **kwargs):
+        if not failed and kwargs.get("dir_fd") is None and os.fspath(path) == os.fspath(link):
+            failed.append(os.fspath(path))
+            raise OSError(errno.EIO, "Input/output error")
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", lstat_failing_once_on_the_link)
+
+    with pytest.raises(PermissionError, match="belongs to another account"):
+        require_private_home(home=anton_dir)
+    assert failed == [os.fspath(link)]
+
+
 @pytest.mark.parametrize("code", [errno.EIO, errno.EACCES], ids=["EIO", "EACCES"])
 def test_a_failed_look_into_a_sticky_folder_on_the_way_of_roots_link_is_no_refusal_of_the_link(
     home, tmp_path, seen_with, monkeypatch, code

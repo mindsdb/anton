@@ -1290,7 +1290,9 @@ def _forget_root_leftovers_since_changed(*, home: Path) -> None:
     that follow refuse it. One whose lstat fails for another reason, such as
     EIO, stays recorded. Once no entry under ``home`` is recorded as unread,
     the folder is walked again (`_WALKED_PAST_UNREAD`), since the walk that
-    passed over such an entry left no marker.
+    passed over such an entry left no marker. The links that walk kept
+    through a sticky folder are forgotten with it (`_WALKED_THROUGH_STICKY`),
+    so the walk runs again, not only their judgment.
     """
     if not _ROOT_LEFTOVERS and not _WALKED_PAST_UNREAD:
         return
@@ -1308,8 +1310,11 @@ def _forget_root_leftovers_since_changed(*, home: Path) -> None:
             continue
         if st.st_uid == os.getuid() or not is_administrator(st.st_uid):
             del _ROOT_LEFTOVERS[key]
-    if not any(key.startswith(below) and leftover.unread for key, leftover in _ROOT_LEFTOVERS.items()):
+    if walked in _WALKED_PAST_UNREAD and not any(
+        key.startswith(below) and leftover.unread for key, leftover in _ROOT_LEFTOVERS.items()
+    ):
         _WALKED_PAST_UNREAD.discard(walked)
+        _WALKED_THROUGH_STICKY.pop(walked, None)
 
 
 def _below_a_root_leftover(key: str) -> bool:
@@ -2282,9 +2287,9 @@ def check_private_tree_once(
     (`_WALKED_PAST_UNREAD`); a long-lived host walks it again only once no
     entry under it is recorded as unread
     (`_forget_root_leftovers_since_changed`). One whose walk kept links
-    through a sticky folder judges only those links again at each later
-    call, and walks the folder again once one is no longer kept
-    (`_WALKED_THROUGH_STICKY`).
+    through a sticky folder, whether or not it passed an entry over too,
+    judges only those links again at each later call, and walks the folder
+    again once one is no longer kept (`_WALKED_THROUGH_STICKY`).
     Root's file at a marker's name is no marker, and the walk leaves it as
     it is. On Linux a FUSE mount another account made refuses the folder,
     at the folder itself or at any mount's top below it (`_TreeWalk`), and
@@ -2323,12 +2328,13 @@ def check_private_tree_once(
             _drop_markers(folder=root, names=names, shown_from=shown_from, owners=owners)
         elif any(_is_own_marker(folder=root, name=name, shown_from=shown_from, owners=owners) for name in names):
             return
-        elif walked in _WALKED_PAST_UNREAD:
-            return
-        elif walked in _WALKED_THROUGH_STICKY:
-            if _links_still_kept(_WALKED_THROUGH_STICKY[walked], owners=owners, shown_from=shown_from):
+        elif walked in _WALKED_PAST_UNREAD or walked in _WALKED_THROUGH_STICKY:
+            # A walk that passed an entry over can keep such links too, as
+            # `sudo anton` leaves both: its links are judged all the same.
+            if _links_still_kept(_WALKED_THROUGH_STICKY.get(walked, ()), owners=owners, shown_from=shown_from):
                 return
-            del _WALKED_THROUGH_STICKY[walked]
+            _WALKED_PAST_UNREAD.discard(walked)
+            _WALKED_THROUGH_STICKY.pop(walked, None)
         removal_passed_over = bool(rebuilt_folders) and _remove_folders_others_could_write(
             root=root, names=rebuilt_folders, shown_from=shown_from, owners=owners
         )
@@ -2341,11 +2347,11 @@ def check_private_tree_once(
         )
         if not walk.run():
             return
+        if owners.links_through_sticky:
+            _WALKED_THROUGH_STICKY[walked] = tuple(owners.links_through_sticky)
         if walk.passed_over or removal_passed_over:
             _WALKED_PAST_UNREAD.add(walked)
-        elif owners.links_through_sticky:
-            _WALKED_THROUGH_STICKY[walked] = tuple(owners.links_through_sticky)
-        else:
+        elif not owners.links_through_sticky:
             _write_marker(folder=root, marker=marker, shown_from=shown_from, owners=owners)
 
 
@@ -2379,14 +2385,15 @@ def _links_still_kept(links: tuple[Path, ...], *, owners: _Owners, shown_from: P
 #: (`_forget_root_leftovers_since_changed`).
 _WALKED_PAST_UNREAD: set[str] = set()
 
-#: The folders, by `_anton_dir_key`, whose walk this process finished, with
-#: nothing passed over, while keeping links of root's or an
-#: administrator's whose way took an entry in a sticky folder
-#: (`_Owners.links_through_sticky`), and those links. Such a walk leaves no
-#: marker, so the next process walks again. This one judges only those
-#: links again at each call (`_links_still_kept`), and walks the folder
-#: again once one of them is no longer kept: a long-lived host such as
-#: cowork-server would otherwise walk the whole folder at every call
+#: The folders, by `_anton_dir_key`, whose walk this process finished while
+#: keeping links of root's or an administrator's whose way took an entry in
+#: a sticky folder (`_Owners.links_through_sticky`), and those links, whether
+#: or not that walk also passed an entry over (`_WALKED_PAST_UNREAD`). Such
+#: a walk leaves no marker, so the next process walks again. This one judges
+#: only those links again at each call (`_links_still_kept`), and walks the
+#: folder again once one of them is no longer kept: a long-lived host such
+#: as cowork-server would otherwise walk the whole folder at every call, or,
+#: with an entry passed over beside such a link, never judge the link again
 #: (`check_private_tree_once`).
 _WALKED_THROUGH_STICKY: dict[str, tuple[Path, ...]] = {}
 
