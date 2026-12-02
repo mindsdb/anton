@@ -611,6 +611,32 @@ def test_windows_a_restore_that_exits_0_and_changes_nothing_refuses_the_folder_a
     assert not [name for name in os.listdir(anton_dir) if name.startswith(_TREE_MARKER)]
 
 
+def test_windows_a_list_it_cannot_read_back_after_the_restore_refuses_the_folder_and_leaves_no_marker(
+    tmp_path, icacls_calls, monkeypatch
+):
+    """The apply counts only once the list it set reads back as owner-only, so a list it can't read back refuses the folder."""
+    from anton.utils import private_dir
+
+    calls, _ = icacls_calls
+    anton_dir = tmp_path / ".anton"
+    anton_dir.mkdir()
+    (anton_dir / _TREE_MARKER).write_text(_MARKER_BODY)
+    real_save = private_dir._save_own_list
+    saves: list[Path] = []
+
+    def save(*, path, saved):
+        saves.append(path)
+        return real_save(path=path, saved=saved) if len(saves) == 1 else None
+
+    monkeypatch.setattr(f"{_HELPER}._save_own_list", save)
+
+    with pytest.raises(PermissionError, match="its list could not be read back"):
+        Workspace(tmp_path).make_anton_dir_private()
+
+    assert len(calls) == 1
+    assert not [name for name in os.listdir(anton_dir) if name.startswith(_TREE_MARKER)]
+
+
 def test_windows_a_list_it_cannot_read_refuses_the_folder_before_any_change(tmp_path, icacls_calls, monkeypatch):
     """The list that replaces it keeps the folder's deny entries, so it is built only from a list anton read."""
     calls, _ = icacls_calls
@@ -3657,13 +3683,19 @@ def test_a_project_walk_removes_scratchpad_folders_that_hold_another_accounts_fi
 
 @_posix_only
 @pytest.mark.skipif(os.name != "nt" and os.geteuid() == 0, reason="root reads past every mode")
-def test_a_scratchpad_entry_the_walk_cannot_read_is_not_proven_and_keeps_the_folders(tmp_path, umask_022, caplog):
-    """A folder the user can't open may or may not hold what another account wrote; it is kept, with a warning, and the walk then refuses it by name."""
+@pytest.mark.parametrize("mode", [0, 0o600], ids=["cannot-open", "cannot-search"])
+def test_a_scratchpad_entry_the_walk_cannot_read_is_not_proven_and_keeps_the_folders(tmp_path, umask_022, caplog, mode):
+    """A folder the user can't open, or can list but not search, may or may not hold what another account wrote; it is kept, with a warning, and the walk then refuses it by name.
+
+    In the folder the user can list but not search, the check sees each
+    entry's name and can't read who owns it or its mode.
+    """
     anton_dir = tmp_path / ".anton"
     session, _ = _scratchpad_folders(anton_dir)
     locked = session.parent / "locked"
     locked.mkdir()
-    locked.chmod(0)
+    (locked / "inside.pkl").write_bytes(b"saved namespace")
+    locked.chmod(mode)
     try:
         with caplog.at_level(logging.WARNING, logger=_HELPER), pytest.raises(PermissionError, match="anton could not read"):
             Workspace(tmp_path).initialize(private=True)

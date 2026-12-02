@@ -3879,6 +3879,58 @@ def test_a_link_root_left_to_a_name_missing_from_a_sticky_folder_refuses_the_hom
     assert not left_unread(link)
 
 
+def test_a_link_root_left_to_an_administrators_entry_in_a_sticky_folder_refuses_the_home(
+    home, tmp_path, seen_with, account_directory
+):
+    """In a sticky folder only root's entry and the user's pass, as cowork and cowork-server read the rule.
+
+    An administrator's record there is refused with the rest, though the
+    same record in a folder no other account can write is kept.
+    """
+    administrator = os.getuid() + 7
+    account_directory(members={}, administrator_uids={administrator})
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    os.chmod(shared, 0o1777)
+    seen_with(shared, st_uid=0)
+    record = _roots_record(shared / "postgres-prod", seen_with, uid=administrator)
+    _vault_link_root_left(home, to=record, seen_with=seen_with)
+
+    with pytest.raises(PermissionError, match=re.escape(f"{_ROOTS_VAULT_LINK} is a link root made in ~/.anton")):
+        _walk_home_once(home)
+
+
+def test_a_link_root_left_to_roots_file_the_kernel_wont_let_the_user_read_is_passed_over_and_named(
+    home, tmp_path, seen_with, env_chain_here, monkeypatch
+):
+    """The mode bits let the user read root's 0644 record, and an access list or a security module can still say no.
+
+    The kernel's answer decides, so the link is passed over and named
+    rather than kept for a read that fails.
+    """
+    from anton.config import settings as settings_mod
+    from anton.utils.private_dir import left_unread
+
+    record = _roots_record(tmp_path / "elsewhere" / "postgres-prod", seen_with)
+    link = _vault_link_root_left(home, to=record, seen_with=seen_with)
+    real_access = os.access
+
+    def access(path, mode, **options):
+        if options.get("dir_fd") is None and os.fspath(path) == os.path.realpath(record):
+            return False
+        return real_access(path, mode, **options)
+
+    monkeypatch.setattr(os, "access", access)
+    env_chain_here[:] = settings_mod._build_env_files()
+
+    result = _boot_cli(["--no-update", "version"])
+
+    assert result.exit_code == 0, result.output
+    assert "Could not make ~/.anton private" not in _flat(result.output)
+    assert _ROOTS_VAULT_LINK in _root_line(result.output)
+    assert left_unread(link)
+
+
 def test_a_link_another_account_left_on_the_way_is_followed_where_no_other_account_can_write_its_folder(
     home, tmp_path, seen_with
 ):
