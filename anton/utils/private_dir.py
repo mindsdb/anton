@@ -2866,8 +2866,10 @@ def _follow_link(*, start: str, text: str, fuse: frozenset[str]) -> _LinkEnd | _
     only its write bits open, which passes when the entry at the name is
     root's or the user's, since there only an entry's owner can rename or
     remove it. A name missing from such a sticky folder (ENOENT or ENOTDIR)
-    refuses the link too, since another account could make it; any other
-    error looking it up there is taken as below. Each link on the way is
+    refuses the link too, since another account could make it. Any other
+    error looking it up there is taken as below: EACCES or ELOOP passes the
+    link over, and any other error, such as EIO, is raised, so the check
+    says to try again. Each link on the way is
     followed by its text (readlink), whoever owns it, up to `_MAX_LINKS`
     links in all: a link's text can't change, and only the writers of its
     folder, which passed, could replace it. An entry on another device
@@ -2876,6 +2878,13 @@ def _follow_link(*, start: str, text: str, fuse: frozenset[str]) -> _LinkEnd | _
     link: that account's program reports whatever owner and mode it likes,
     so nothing there is what its lstat says. cowork's ``resolveRootsLink``
     refuses such a mount's top too.
+
+    cowork's ``resolveRootsLink`` and cowork-server's ``_resolve_link`` take
+    a link through the same folders, but they differ in two places. Both
+    refuse the link for any error looking a name up in a sticky folder,
+    where this one refuses only a missing name. And cowork-server's reads
+    no mount table, so it takes an entry on another account's FUSE mount
+    by the owner that mount reports.
 
     Returns the entry the resolution ends on, which may be a folder that
     ``..`` or the text's end leaves it at. Returns `_RootLink.REFUSED` for
