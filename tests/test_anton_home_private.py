@@ -3358,6 +3358,42 @@ def test_a_key_in_a_left_out_env_another_account_wrote_again_since_is_lent_to_no
     assert vault_key(env) is None
 
 
+@pytest.mark.parametrize("since", ["as-checked", "written-again"])
+def test_setup_keeps_a_key_for_the_run_while_the_settings_leave_the_home_env_out(
+    home, tmp_path, monkeypatch, env_chain_here, account_directory, since
+):
+    """Setup stopped on a traceback while the settings left the user's linked ``~/.anton/.env`` out: its vault was the real ``~/.anton``, whose save refused.
+
+    `anton.chat._global_vault` stood in for the home only while the start
+    refused ``~/.anton`` or passed its ``.env`` over. It now stands in too
+    while the settings' check, judged now, leaves that file out, so the key
+    setup saves holds for the run, as for a refused home, and the file
+    another account can write is left as it is.
+    """
+    from anton import chat
+    from anton.config import settings as settings_mod
+
+    _no_saved_values_left_in_the_environment(monkeypatch)
+    anton_dir = home / ".anton"
+    anton_dir.mkdir(mode=0o700)
+    target = _env_linked_to_a_file_others_can_write(anton_dir=anton_dir, tmp_path=tmp_path, account_directory=account_directory)
+    env_chain_here[:] = settings_mod._build_env_files()
+    assert [item.path for item in settings_mod.leave_out_env_files_not_own()] == [anton_dir / ".env"]
+    if since == "written-again":
+        with open(target, "a") as handle:
+            handle.write("ANTON_CODING_MODEL=planted-coder\n")
+    written = target.read_text()
+    out = io.StringIO()
+
+    vault = chat._global_vault(Console(file=out, width=1000))
+    vault.set_secret("ANTON_MINDS_API_KEY", "users-key")
+
+    assert vault.base != home
+    assert os.environ["ANTON_MINDS_API_KEY"] == "users-key"
+    assert (anton_dir / ".env").is_symlink()
+    assert target.read_text() == written
+    assert "another account can write it" in out.getvalue()
+    assert "What you set up here holds for this run only." in out.getvalue()
 
 
 def _keeps_no_modes(monkeypatch, folder: Path) -> None:

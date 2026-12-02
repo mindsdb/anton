@@ -471,28 +471,37 @@ def _global_vault(console: Console):
     written to the refused folder or to a shared name in the temp folder.
     One line on ``console`` says so, once, as the terms and first-run steps
     say they saved nothing.
+
+    It does the same while the settings leave ``~/.anton/.env`` out, judged
+    now (`env_refusal`), such as the user's link to a file another account
+    can write, which a save refuses
+    (`anton.config.settings.env_text_to_rewrite`): setup would otherwise
+    stop on that refusal.
     """
-    from anton.config.settings import home_settings_unread
+    from anton.config.settings import env_refusal, home_settings_unread
     from anton.utils.private_dir import anton_dir_refused
     from anton.workspace import Workspace as _W
 
     global _HOME_STAND_IN
-    if not home_settings_unread():
+    home_env_refused = env_refusal(Path.home() / ".anton" / ".env")
+    if not home_settings_unread() and home_env_refused is None:
         return _W(Path.home())
     if _HOME_STAND_IN is None:
         _HOME_STAND_IN = Path(tempfile.mkdtemp(prefix="anton-home-"))
         atexit.register(shutil.rmtree, _HOME_STAND_IN, ignore_errors=True)
         if anton_dir_refused(Path.home() / ".anton"):
-            why = "~/.anton was refused when anton started"
-        else:
+            line = "~/.anton was refused when anton started, so what you set up here holds for this run only."
+        elif home_settings_unread():
             # Passed over (`left_unread`): the user may be able to read it, as
             # root's file that its group or others can write, and it may be a
             # link an administrator made, which the checks take as root's.
-            why = (
+            line = (
                 "~/.anton/.env belongs to root or an administrator, as running anton with sudo can leave it, "
-                "and anton doesn't read it"
+                "and anton doesn't read it, so what you set up here holds for this run only."
             )
-        console.print(f"[anton.muted]  {why}, so what you set up here holds for this run only.[/]")
+        else:
+            line = f"{escape(str(home_env_refused.strerror))}. What you set up here holds for this run only."
+        console.print(f"[anton.muted]  {line}[/]")
     return _W(_HOME_STAND_IN)
 
 
