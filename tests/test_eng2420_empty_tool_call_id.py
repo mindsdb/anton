@@ -285,11 +285,9 @@ class TestAnthropicReaderIsGuardedToo:
         with patch("anton.core.llm.anthropic.anthropic") as mock_anthropic:
             client = AsyncMock()
             mock_anthropic.AsyncAnthropic.return_value = client
-            # Reuses the canonical stand-in: `messages.stream()` is NOT
-            # awaited, it is used as `async with ... as stream`.
             from tests.test_provider import _FakeAnthropicStream
 
-            client.messages.stream = MagicMock(return_value=_FakeAnthropicStream(events))
+            client.messages.create = AsyncMock(return_value=_FakeAnthropicStream(events))
             provider = AnthropicProvider(api_key="k")
             out = [e async for e in provider.stream(
                 model="claude", system="s", messages=[{"role": "user", "content": "hi"}])]

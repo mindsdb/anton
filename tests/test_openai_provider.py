@@ -1014,11 +1014,11 @@ class TestSessionAffinityAndStreamedSummarize:
                 except StopIteration:
                     raise StopAsyncIteration
 
-        def fake_stream(**kwargs):
+        async def fake_create(**kwargs):
             captured.update(kwargs)
             return _FakeStreamCtx()
 
-        provider._client = SimpleNamespace(messages=SimpleNamespace(stream=fake_stream))
+        provider._client = SimpleNamespace(messages=SimpleNamespace(create=fake_create))
         msgs = [{"role": "user", "content": "long transcript"}]
         with call_role("router"):
             events = [e async for e in provider.stream(model="claude-sonnet-4-6", system="s", messages=msgs)]
