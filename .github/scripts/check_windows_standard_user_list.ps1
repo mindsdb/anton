@@ -82,7 +82,12 @@ try {
             throw "The standard account's start did not finish within 3 minutes"
         }
         Start-Sleep -Seconds 2
-        if (Test-Path -LiteralPath $exitFile) { $status = (Get-Content -LiteralPath $exitFile -Raw).Trim() }
+        if (Test-Path -LiteralPath $exitFile) {
+            # cmd makes the file before it writes the status, so a read in between finds it
+            # empty, which Get-Content returns as null: the next poll reads it again.
+            $text = Get-Content -LiteralPath $exitFile -Raw
+            if ($text) { $status = $text.Trim() }
+        }
     }
     Get-Content -LiteralPath $log
     if ($status -ne '0') { throw "The standard account's start exited with status $status" }
