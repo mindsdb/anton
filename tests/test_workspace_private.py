@@ -796,8 +796,10 @@ def test_windows_leaves_an_owner_only_list_alone(tmp_path, icacls_calls, monkeyp
 #: The owner-only list for `_USER`, the first of the SDDL rows below. cowork's
 #: ``sddlIsOwnerOnly`` and cowork-server's ``sddl_is_owner_only`` give the same
 #: answer as `_sddl_is_owner_only` for each of these rows, and their own tests
-#: pin each row. They differ only for a callback entry written without a
-#: condition, which no row here holds (`_sddl_is_owner_only`).
+#: pin each row. They differ on lists no row here holds, which anton's check
+#: fails and theirs pass, for example a callback entry written without a
+#: condition, a deny entry with an empty rights field, or a list flag anton
+#: doesn't know (`_sddl_is_owner_only`).
 _OWNER_ONLY = f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})"
 
 #: The account-domain SID of the machine the SDDL cases below run on: the
