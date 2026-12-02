@@ -808,7 +808,7 @@ class TestWebFetchDoesNotPoisonTheErrorStreak:
         return SimpleNamespace(
             _resilience_nudge_at=2,
             _max_consecutive_errors=5,
-            _select_resilience_nudge=lambda name, text: RESILIENCE_NUDGE,
+            _select_resilience_nudge=lambda name, text, reason="": RESILIENCE_NUDGE,
         )
 
     def _run(self, results):

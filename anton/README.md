@@ -951,7 +951,7 @@ The memory + skills + cerebellum + ACC systems are wired into `ChatSession` (def
 |---|---|---|
 | `scratchpad_call` | After args validation in `handle_scratchpad` exec branch | `core/tools/tool_handlers.py` |
 | `scratchpad_result` | After `pad.execute()` returns a non-killed cell | `core/tools/tool_handlers.py` |
-| `scratchpad_empty_code` | When `prepare_scratchpad_exec` rejects the call | `core/tools/tool_handlers.py` |
+| `scratchpad_empty_code` | When `prepare_scratchpad_exec` rejects an empty or whitespace-only `code` | `core/utils/scratchpad.py` |
 | `scratchpad_reset` | After `pad.reset()` in the reset action | `core/tools/tool_handlers.py` |
 | `scratchpad_killed` | After `pad.execute()` returns a cell whose `error` starts with `Cancelled`/`Cell timed out`/`Cell killed`. Host task cancellation ends the turn after recording the cell, without firing this event. The CLI returns the killed cell and continues, so the event still fires | `core/tools/tool_handlers.py` |
 | `tool_call` | At top of per-tc loop in `_stream_and_handle_tools` | `core/session.py` |
