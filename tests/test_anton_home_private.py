@@ -4369,6 +4369,49 @@ def test_a_link_root_left_to_a_name_missing_from_a_sticky_folder_refuses_the_hom
     assert not left_unread(link)
 
 
+@pytest.mark.parametrize("through", ["the-link-s-own-way", "a-link-below-its-folder", "no-sticky-folder"])
+def test_a_walk_that_keeps_roots_link_through_a_sticky_folder_leaves_no_marker(home, tmp_path, seen_with, through):
+    """Root's entry in a sticky folder such as /tmp counts only while it exists; once a cleaner removes it, another account can make its own there.
+
+    The walk kept root's link and left its marker, so no later start judged
+    the link again, and the vault read the other account's record. Now
+    such a walk leaves no marker, as one that passed an entry over does, so
+    the next start judges the link again and refuses it. The links hold
+    relative paths, so their way passes no sticky folder above the test's
+    own, such as /tmp itself, and a walk whose links pass none leaves its
+    marker as before.
+    """
+    from anton.utils import private_dir
+    from anton.utils.private_dir import HARD_LINKS_CUT_MARKER
+
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    os.chmod(shared, 0o755 if through == "no-sticky-folder" else 0o1777)
+    seen_with(shared, st_uid=0)
+    record = _roots_record(shared / "postgres-prod", seen_with)
+    if through == "a-link-below-its-folder":
+        # Root's link to root's folder outside ~/.anton, whose own link leads into the sticky folder.
+        outside = _roots_folder_outside(tmp_path, seen_with, "vault")
+        (outside / "postgres-prod").symlink_to(os.path.join("..", "..", "shared", "postgres-prod"))
+        seen_with(outside / "postgres-prod", st_uid=0)
+        _roots_link_in_home(home, "data_vault", to=os.path.join("..", "..", "opt", "vault"), seen_with=seen_with)
+    else:
+        _vault_link_root_left(home, to=os.path.join("..", "..", "..", "shared", "postgres-prod"), seen_with=seen_with)
+
+    _walk_home_once(home)
+
+    if through == "no-sticky-folder":
+        assert (home / ".anton" / HARD_LINKS_CUT_MARKER).is_file()
+        return
+    assert not (home / ".anton" / HARD_LINKS_CUT_MARKER).exists()
+    # The next process walks again: root's record is gone, and another account's took its name.
+    private_dir._WALKED_PAST_UNREAD.clear()
+    record.unlink()
+    _roots_record(shared / "postgres-prod", seen_with, uid=os.getuid() + 1)
+    with pytest.raises(PermissionError, match="another account owns or can change what it leads to"):
+        _walk_home_once(home)
+
+
 @pytest.mark.parametrize("code", [errno.EIO, errno.EACCES], ids=["EIO", "EACCES"])
 def test_a_failed_look_into_a_sticky_folder_on_the_way_of_roots_link_is_no_refusal_of_the_link(
     home, tmp_path, seen_with, monkeypatch, code

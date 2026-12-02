@@ -1451,6 +1451,10 @@ class _Owners:
         self._groups: frozenset[int] | None = None
         self._real_folder: str | None = None
         self._at_home = _is_home_anton(folder)
+        #: Whether `take` kept a link of root's or an administrator's whose
+        #: resolution took an entry in a sticky folder (`_Resolution`): the
+        #: one-time walk then leaves no marker (`check_private_tree_once`).
+        self.kept_through_sticky = False
 
     @property
     def at_home(self) -> bool:
@@ -1483,9 +1487,12 @@ class _Owners:
             leads_to = _resolve_roots_link(
                 link=path, dir_fd=dir_fd, groups=self._user_groups(), inside=self._inside()
             )
-            if leads_to is _RootLink.REFUSED:
+            if leads_to.taken is _RootLink.REFUSED:
                 raise _roots_link_refused(path=path, shown=shown, uid=st.st_uid)
-            root = _RootEntry.KEPT if leads_to is _RootLink.KEPT else _RootEntry.PASSED_OVER
+            root = _RootEntry.KEPT if leads_to.taken is _RootLink.KEPT else _RootEntry.PASSED_OVER
+            self.kept_through_sticky = self.kept_through_sticky or (
+                root is _RootEntry.KEPT and leads_to.through_sticky
+            )
         return _Taken(owned=root is _RootEntry.KEPT, root=root)
 
     def root_entry(self, st: os.stat_result, *, entry: Path | str, dir_fd: int | None = None) -> _RootEntry:
@@ -2106,9 +2113,14 @@ def check_private_tree_once(
     file whose copy the kernel refused, leaves no marker either, since the
     walk never saw what it holds: each later process walks again, so the
     start records the entry (`left_unread`) and names it at every start
-    until the user owns it. A process walks such a folder once
-    (`_WALKED_PAST_UNREAD`). Root's file at a marker's name is no marker, and
-    the walk leaves it as it is.
+    until the user owns it. So does a walk that keeps a link of root's or
+    an administrator's whose way took an entry in a sticky folder such as
+    ``/tmp`` (`_Owners.kept_through_sticky`): that entry is root's or the
+    user's while it exists, but once a cleaner removes it another account
+    can make its own at the name, so each later process judges the link
+    again. A process walks such a folder once (`_WALKED_PAST_UNREAD`).
+    Root's file at a marker's name is no marker, and the walk leaves it as
+    it is.
 
     Once it has seen every entry it leaves ``marker`` in the folder
     (`HARD_LINKS_CUT_MARKER` in ``~/.anton``, `PRIVATE_TREE_MARKER` in a
@@ -2157,7 +2169,7 @@ def check_private_tree_once(
         )
         if not walk.run():
             return
-        if walk.passed_over or removal_passed_over:
+        if walk.passed_over or removal_passed_over or owners.kept_through_sticky:
             _WALKED_PAST_UNREAD.add(walked)
         else:
             _write_marker(folder=root, marker=marker, shown_from=shown_from, owners=owners)
@@ -2637,6 +2649,22 @@ class _LinkEnd(NamedTuple):
     path: str
     #: Its lstat.
     st: os.stat_result
+    #: Whether the resolution took an entry in a sticky folder another
+    #: account can write, such as ``/tmp`` (`_Passage.STICKY`). That entry
+    #: is root's or the user's while it exists, but once it is gone, another
+    #: account can make its own at the name.
+    through_sticky: bool = False
+
+
+class _Resolution(NamedTuple):
+    """Where a link of root's or an administrator's leads (`_resolve_roots_link`)."""
+
+    taken: _RootLink
+    #: Whether a `_RootLink.KEPT` resolution, or one of the links below the
+    #: folder it leads to (`_judge_folder_outside`), took an entry in a
+    #: sticky folder (`_LinkEnd.through_sticky`): the judgment holds only
+    #: while that entry exists, so the one-time walk leaves no marker.
+    through_sticky: bool = False
 
 
 def _link_steps(text: str) -> list[str]:
@@ -2678,6 +2706,7 @@ def _follow_link(*, start: str, text: str) -> _LinkEnd | _RootLink:
     """
     user = os.getuid()
     links = 1
+    sticky = False
     here = "/" if text.startswith("/") else start
     pending = deque(_link_steps(text))
     try:
@@ -2697,8 +2726,10 @@ def _follow_link(*, start: str, text: str) -> _LinkEnd | _RootLink:
                     # Another account that can write the folder could make what is missing.
                     return _RootLink.REFUSED
                 raise
-            if passage is _Passage.STICKY and st.st_uid not in (0, user):
-                return _RootLink.REFUSED
+            if passage is _Passage.STICKY:
+                if st.st_uid not in (0, user):
+                    return _RootLink.REFUSED
+                sticky = True
             if stat.S_ISLNK(st.st_mode):
                 links += 1
                 if links > _MAX_LINKS:
@@ -2709,20 +2740,20 @@ def _follow_link(*, start: str, text: str) -> _LinkEnd | _RootLink:
                     here = "/"
                 continue
             if not pending:
-                return _LinkEnd(path=entry, st=st)
+                return _LinkEnd(path=entry, st=st, through_sticky=sticky)
             if not stat.S_ISDIR(st.st_mode):
                 return _RootLink.PASSED_OVER
             here = entry
         # The text ends at a folder, after ``..`` or with no name at all.
-        return _LinkEnd(path=here, st=os.lstat(here))
+        return _LinkEnd(path=here, st=os.lstat(here), through_sticky=sticky)
     except OSError as exc:
         if exc.errno in _LEADS_NOWHERE_ERRNOS:
             return _RootLink.PASSED_OVER
         raise
 
 
-def _resolve_roots_link(*, link: Path, dir_fd: int | None, groups: frozenset[int], inside: str) -> _RootLink:
-    """Where ``link``, which root or an administrator made with one name in ``~/.anton``, leads (`_RootLink`).
+def _resolve_roots_link(*, link: Path, dir_fd: int | None, groups: frozenset[int], inside: str) -> _Resolution:
+    """Where ``link``, which root or an administrator made with one name in ``~/.anton``, leads (`_Resolution`).
 
     The link is read (readlink) by its name in the folder ``dir_fd`` when
     one is given, and by its path otherwise, and resolved from its own
@@ -2738,11 +2769,12 @@ def _resolve_roots_link(*, link: Path, dir_fd: int | None, groups: frozenset[int
     text = os.readlink(link.name, dir_fd=dir_fd) if dir_fd is not None else os.readlink(link)
     end = _follow_link(start=os.path.realpath(link.parent), text=text)
     if isinstance(end, _RootLink):
-        return end
+        return _Resolution(taken=end)
     taken = _link_end_taken(end, groups=groups)
     if taken is _RootLink.KEPT and stat.S_ISDIR(end.st.st_mode) and _outside(end.path, inside=inside):
-        return _judge_folder_outside(end, groups=groups, inside=inside)
-    return taken
+        below = _judge_folder_outside(end, groups=groups, inside=inside)
+        return below._replace(through_sticky=below.through_sticky or end.through_sticky)
+    return _Resolution(taken=taken, through_sticky=end.through_sticky)
 
 
 def _outside(path: str, *, inside: str) -> bool:
@@ -2781,7 +2813,7 @@ def _link_end_taken(end: _LinkEnd, *, groups: frozenset[int]) -> _RootLink:
     return _RootLink.KEPT if os.access(end.path, ask) else _RootLink.PASSED_OVER
 
 
-def _judge_folder_outside(top: _LinkEnd, *, groups: frozenset[int], inside: str) -> _RootLink:
+def _judge_folder_outside(top: _LinkEnd, *, groups: frozenset[int], inside: str) -> _Resolution:
     """How a link of root's or an administrator's is taken that leads to ``top``, a folder outside the checked one that `_link_end_taken` keeps, by everything below it.
 
     A reader that lists the folder reads each entry in it, as the skills
@@ -2807,7 +2839,8 @@ def _judge_folder_outside(top: _LinkEnd, *, groups: frozenset[int], inside: str)
     both root's entry the user can't read and another account's entry is
     refused or passed over by whichever comes first; either outcome reads
     nothing through the link, and a refusal would need the whole tree
-    listed. `_RootLink.KEPT` when every entry counts. Each folder is listed
+    listed. `_RootLink.KEPT` when every entry counts, with whether a link
+    below took an entry in a sticky folder (`_Resolution`). Each folder is listed
     once, by its device and inode, so a link that leads back into the tree
     ends there, and one that leads into the checked folder, which its own
     checks cover, is not listed. An entry gone since its folder was listed
@@ -2816,19 +2849,20 @@ def _judge_folder_outside(top: _LinkEnd, *, groups: frozenset[int], inside: str)
     """
     pending = [top]
     listed: set[tuple[int, int]] = set()
+    sticky = False
     while pending:
         folder = pending.pop()
         if (folder.st.st_dev, folder.st.st_ino) in listed:
             continue
         listed.add((folder.st.st_dev, folder.st.st_ino))
         if exposure(folder.st) is not Exposure.NONE:
-            return _RootLink.REFUSED
+            return _Resolution(taken=_RootLink.REFUSED)
         try:
             names = sorted(os.listdir(folder.path))
         except (FileNotFoundError, NotADirectoryError):
             continue
         except PermissionError:
-            return _RootLink.PASSED_OVER
+            return _Resolution(taken=_RootLink.PASSED_OVER)
         for name in names:
             path = os.path.join(folder.path, name)
             try:
@@ -2837,15 +2871,16 @@ def _judge_folder_outside(top: _LinkEnd, *, groups: frozenset[int], inside: str)
             except FileNotFoundError:
                 continue
             except PermissionError:
-                return _RootLink.PASSED_OVER
+                return _Resolution(taken=_RootLink.PASSED_OVER)
             if isinstance(end, _RootLink):
-                return end
+                return _Resolution(taken=end)
             taken = _link_end_taken(end, groups=groups)
             if taken is not _RootLink.KEPT:
-                return taken
+                return _Resolution(taken=taken)
+            sticky = sticky or end.through_sticky
             if stat.S_ISDIR(end.st.st_mode) and _outside(end.path, inside=inside):
                 pending.append(end)
-    return _RootLink.KEPT
+    return _Resolution(taken=_RootLink.KEPT, through_sticky=sticky)
 
 
 def _entry_unreadable(*, path: Path, shown: str) -> PrivateFolderRefused:
