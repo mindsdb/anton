@@ -3228,6 +3228,31 @@ def test_the_walk_leaves_no_marker_when_the_kernel_refuses_the_copy_of_roots_fil
     assert not (anton_dir / HARD_LINKS_CUT_MARKER).exists()
 
 
+def test_the_named_entry_check_says_it_passed_over_roots_file_whose_copy_the_kernel_refuses(home, seen_with, monkeypatch):
+    """`OwnEntryCheck.require` answers False for an entry it passes over, and root's file whose copy fails with EACCES is one.
+
+    The user can't read it after all, so it is recorded as unread, and a
+    caller that reads only what `require` passed, such as the skills check,
+    which lists only the folders it passed, takes nothing from it.
+    """
+    from anton.utils import private_dir
+    from anton.utils.private_dir import OwnEntryCheck, left_unread
+
+    def copy_refused(**_options):
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES))
+
+    monkeypatch.setattr(private_dir, "_copy_same_file", copy_refused)
+    anton_dir = home / ".anton"
+    anton_dir.mkdir(mode=0o700)
+    env = anton_dir / ".env"
+    env.write_text("ANTON_PLANNING_MODEL=roots-model\n")
+    os.chmod(env, 0o644)
+    seen_with(env, st_uid=0)
+
+    assert OwnEntryCheck(folder=anton_dir, shown_from=home).require(env) is False
+    assert left_unread(env)
+
+
 def test_an_unread_env_root_left_lends_nothing_and_takes_no_key(home, seen_with, env_chain_here):
     """The user can't read it, so a key saved there would drop what it holds; the save refuses and names the fix."""
     from anton.utils.private_dir import PrivateFolderRefused
@@ -4226,6 +4251,35 @@ def test_the_memory_migration_reads_no_legacy_file_root_left_that_others_can_wri
         reconsolidate(anton_dir)
     lessons = anton_dir / "memory" / "lessons.md"
     assert not lessons.exists() or "PLANTED" not in lessons.read_text()
+
+
+def test_the_memory_migration_reads_no_learnings_index_root_left_that_others_can_write(
+    home, seen_with, private_host, monkeypatch
+):
+    """The migration reads the learnings index for each topic's metadata; root's index that every account can write is never parsed."""
+    import anton.memory.reconsolidator as reconsolidator
+    from anton.memory.reconsolidator import needs_reconsolidation, reconsolidate
+    from anton.utils.private_dir import anton_home
+
+    learnings = home / ".anton" / "learnings"
+    learnings.mkdir(parents=True)
+    (learnings / "reports.md").write_text("- my own lesson about the reports\n")
+    _roots_writable_file(home, "learnings/index.json", json.dumps({"reports": {"topic": "PLANTED topic"}}), seen_with)
+
+    anton_home()
+
+    parsed: list[str] = []
+    real_loads = json.loads
+
+    def loads(text, *args, **options):
+        parsed.append(text)
+        return real_loads(text, *args, **options)
+
+    monkeypatch.setattr(reconsolidator.json, "loads", loads)
+    assert needs_reconsolidation(home / ".anton")
+    reconsolidate(home / ".anton")
+    assert not any("PLANTED" in str(text) for text in parsed)
+    assert "my own lesson" in (home / ".anton" / "memory" / "lessons.md").read_text()
 
 
 def test_the_memory_migration_writes_into_no_memory_folder_that_holds_a_file_root_left_that_others_can_write(
