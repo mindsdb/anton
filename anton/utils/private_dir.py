@@ -1154,11 +1154,14 @@ def left_unread(path: Path) -> bool:
     history stores (`anton.memory.store`, `anton.memory.learnings`). Every
     writer that would read it first refuses (`root_leftover_refused`). The
     entry is compared as `anton_dir_refused` compares a folder, by its
-    parent's real path plus its own name, and so is each folder above it.
-    An entry passed over may be a link of root's or an administrator's that
-    leads where the user can't read (`_RootLink.PASSED_OVER`): its key is
-    the link's own path, so a reader that reaches the entry by that name,
-    such as the settings' ``~/.anton/.env``, finds it.
+    parent's real path plus its own name, and so is each folder above it,
+    both past every link and as ``path`` names it. An entry passed over may
+    be a link of root's or an administrator's (`_RootLink.PASSED_OVER`),
+    whose key is the link's own path: a reader that reaches the entry by
+    that name, such as the settings' ``~/.anton/.env``, finds it, and so
+    does one that reaches a file through such a link to a folder, such as
+    ``~/.anton/episodes/<session>.jsonl`` through ``~/.anton/episodes ->
+    /opt/episodes``.
     """
     if not _ROOT_LEFTOVERS:
         return False
@@ -1169,8 +1172,13 @@ def left_unread(path: Path) -> bool:
             return True
         parent = os.path.dirname(key)
         if parent == key:
-            return False
+            break
         key = parent
+    for folder in Path(os.path.abspath(path)).parents:
+        leftover = _ROOT_LEFTOVERS.get(_anton_dir_key(folder))
+        if leftover is not None and leftover.unread:
+            return True
+    return False
 
 
 def holds_left_unread(path: Path) -> bool:

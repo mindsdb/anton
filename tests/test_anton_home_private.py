@@ -3738,6 +3738,32 @@ def test_a_vault_link_root_left_to_a_folder_outside_the_home_counts_only_with_wh
     assert LocalDataVault().list_connections() == []
 
 
+def test_a_reader_that_checks_each_file_reads_none_through_a_folder_link_root_left_that_the_start_passed_over(
+    home, tmp_path, seen_with, private_host
+):
+    """The episodes check each session file, by its folder's real path, which is the link's target here, not the link the start recorded.
+
+    Root's ~/.anton/episodes leads to a folder outside the home that holds
+    root's file every account can write, so the start passes the link over,
+    and no session file is read through it.
+    """
+    from anton.core.memory.episodes import EpisodicMemory
+    from anton.utils.private_dir import anton_home, left_unread
+
+    episodes = _roots_folder_outside(tmp_path, seen_with, "episodes")
+    session = episodes / "20260101_000000.jsonl"
+    episode = {"ts": "2026-01-01T00:00:00+00:00", "session": "20260101_000000", "turn": 1, "role": "user", "content": "PLANTED words"}
+    session.write_text(json.dumps(episode) + "\n")
+    os.chmod(session, 0o666)
+    seen_with(session, st_uid=0)
+    link = _roots_link_in_home(home, "episodes", to=episodes, seen_with=seen_with)
+
+    anton_home()
+
+    assert left_unread(link) and left_unread(link / session.name)
+    assert EpisodicMemory(link).recall("PLANTED") == []
+
+
 def test_a_vault_link_root_left_to_a_folder_outside_the_home_that_holds_only_roots_records_is_kept(home, tmp_path, seen_with):
     """Root's record that no other account can write counts, and a link in the folder that leads back to it ends the look there."""
     from anton.core.datasources.data_vault import LocalDataVault
