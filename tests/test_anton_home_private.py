@@ -3195,6 +3195,39 @@ def test_roots_file_whose_copy_the_kernel_refuses_is_passed_over(home, seen_with
     assert os.path.join(".anton", ".env") in _root_line(result.output)
 
 
+def test_the_walk_leaves_no_marker_when_the_kernel_refuses_the_copy_of_roots_file(home, seen_with, monkeypatch):
+    """The walk records such a file as unread, as it records an entry it passes over, so it leaves no marker either.
+
+    With a marker, the next start would neither walk the folder nor record
+    the file, and its readers would read it again.
+    """
+    from anton.utils import private_dir
+    from anton.utils.private_dir import HARD_LINKS_CUT_MARKER, left_unread
+
+    anton_dir = home / ".anton"
+    record = anton_dir / "data_vault" / "postgres-prod"
+    record.parent.mkdir(parents=True)
+    os.chmod(anton_dir, 0o700)
+    record.write_text(_RECORD)
+    seen_with(record, st_uid=0)
+    real_access = os.access
+
+    def access(path, mode, **options):
+        named = os.path.basename(path) == record.name
+        return True if named else real_access(path, mode, **options)
+
+    def copy_refused(**_options):
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES))
+
+    monkeypatch.setattr(os, "access", access)
+    monkeypatch.setattr(private_dir, "_copy_same_file", copy_refused)
+
+    _walk_home_once(home)
+
+    assert left_unread(record)
+    assert not (anton_dir / HARD_LINKS_CUT_MARKER).exists()
+
+
 def test_an_unread_env_root_left_lends_nothing_and_takes_no_key(home, seen_with, env_chain_here):
     """The user can't read it, so a key saved there would drop what it holds; the save refuses and names the fix."""
     from anton.utils.private_dir import PrivateFolderRefused

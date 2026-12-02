@@ -1209,8 +1209,8 @@ def root_leftover_refused(*, path: Path) -> PrivateFolderRefused:
 
 def _keep_roots_entry(
     *, path: Path, st: os.stat_result, shown: str, in_users_folder: bool, folder: _TreeFolder | None = None
-) -> None:
-    """Take an entry root made in ``~/.anton`` that the user can use (`_RootEntry.KEPT`), whose lstat is ``st``.
+) -> bool:
+    """Take an entry root made in ``~/.anton`` that the user can use (`_RootEntry.KEPT`), whose lstat is ``st``, and return whether it was recorded as unread.
 
     A file of root's in a folder the user owns inside ``~/.anton``
     (``in_users_folder``) is replaced with the user's own copy of the same
@@ -1233,12 +1233,14 @@ def _keep_roots_entry(
     file whose copy couldn't be made, such as on a full disk, after a
     warning. A copy that fails with EACCES or EPERM says the user can't
     read the file after all, whatever its mode and the kernel's first answer
-    said, so that file is recorded as unread (`left_unread`), and no reader
-    takes it. A link of root's is used as it is: the checks take it only
-    while where it leads is `_RootLink.KEPT` (`_resolve_roots_link`).
+    said, so that file is recorded as unread (`left_unread`), no reader
+    takes it, and this returns True: the one-time walk then leaves no
+    marker, as for every entry it passes over, so the next start records it
+    again. A link of root's is used as it is: the checks take it only while
+    where it leads is `_RootLink.KEPT` (`_resolve_roots_link`).
     """
     if stat.S_ISLNK(st.st_mode):
-        return
+        return False
     unread = False
     if stat.S_ISREG(st.st_mode) and in_users_folder:
         try:
@@ -1246,7 +1248,7 @@ def _keep_roots_entry(
                 cut_extra_names(path=path, st=st)
             else:
                 folder.cut_extra_names(path.name, st=st)
-            return
+            return False
         except PrivateFolderRefused:
             raise
         except OSError as exc:
@@ -1256,6 +1258,7 @@ def _keep_roots_entry(
             )
             unread = exc.errno in (errno.EACCES, errno.EPERM)
     _keep_root_leftover(path=path, shown=shown, unread=unread)
+    return unread
 
 
 class _Taken(NamedTuple):
@@ -1591,7 +1594,10 @@ class OwnEntryCheck:
                     )
                 except OSError as exc:
                     raise _owner_check_unfinished(path=path, what=shown, cause=exc) from exc
-                _keep_roots_entry(path=path, st=st, shown=shown, in_users_folder=in_users_folder)
+                if _keep_roots_entry(path=path, st=st, shown=shown, in_users_folder=in_users_folder):
+                    # The kernel refused the copy: unread, as an entry passed over is.
+                    self._passed_over.add(path)
+                    return False
             return True
         if (
             self._cut_names
@@ -2051,9 +2057,10 @@ class _TreeWalk:
         #: False once an entry or a folder was gone by the time the walk read
         #: it, or another entry had taken a folder's name.
         self._saw_every_entry = True
-        #: True once the walk passed over an entry of root's in ~/.anton that
-        #: the user can't read (`_RootEntry.PASSED_OVER`), whose insides it
-        #: never saw.
+        #: True once the walk passed over an entry of root's in ~/.anton
+        #: (`_RootEntry.PASSED_OVER`), whose insides it never saw, or
+        #: recorded root's file as unread because the kernel refused its copy
+        #: (`_keep_roots_entry`).
         self.passed_over = False
 
     def run(self) -> bool:
@@ -2166,7 +2173,9 @@ class _TreeWalk:
                     continue
                 if roots:
                     in_users_folder = folder.st.st_uid == os.getuid()
-                    _keep_roots_entry(path=path, st=st, shown=shown, in_users_folder=in_users_folder, folder=folder)
+                    if _keep_roots_entry(path=path, st=st, shown=shown, in_users_folder=in_users_folder, folder=folder):
+                        # The kernel refused the copy: unread, as an entry passed over is.
+                        self.passed_over = True
                 else:
                     _give_single_name(path=folder.entry(name), st=st, shown=shown, folder=folder)
         below.reverse()
