@@ -58,11 +58,13 @@ def leave_out_env_files_not_own() -> list[LeftOutEnvFile]:
     project's own file, as before. Callers run this before they build
     `AntonSettings`.
 
-    A ``~/.anton/.env`` of root's that the user can't read, as running anton
-    with sudo can leave it, is passed over (`left_unread`): it leaves the
-    chain, under its own name and as the working folder's ``.env``, with no
-    other entry added, and `anton.cli` names it with the other entries root
-    left there. The folder is not refused.
+    A ``~/.anton/.env`` the check passes over (`left_unread`), such as
+    root's file that the user can't read or that its group or others can
+    write, as running anton with sudo can leave it, or a link of root's that
+    leads nowhere anton takes, leaves the chain, under its own name and as
+    the working folder's ``.env``, with no other entry added, and
+    `anton.cli` names it with the other entries root left there. The folder
+    is not refused.
     """
     left_out: list[LeftOutEnvFile] = []
     chain = list(_ENV_FILES)
@@ -85,8 +87,9 @@ def home_settings_unread() -> bool:
     """Whether this run may have missed settings saved in ``~/.anton/.env``.
 
     It has when the start refused ``~/.anton`` (`refuse_anton_dir_env`), with
-    or without a ``.env`` there, and when it passed over that ``.env`` as
-    root's and unreadable (`left_unread`). An opt-out saved there, such as
+    or without a ``.env`` there, and when it passed over that ``.env``
+    (`left_unread`), such as root's file that the user can't read or that
+    its group or others can write. An opt-out saved there, such as
     ``ANTON_ANALYTICS_ENABLED=false`` or ``ANTON_DISABLE_AUTOUPDATES=true``,
     went unread with it, so `anton.analytics.send_event` sends nothing and
     `anton.updater.check_and_update` doesn't check while this holds.
@@ -158,10 +161,11 @@ def _build_env_files() -> list[str]:
     A `.anton` the CLI refused (`refuse_anton_dir_env`), such as one another
     account owns, keeps its `.env` out of the chain, and so do a
     ``~/.cowork/.env`` that is not the user's (`leave_out_env_files_not_own`)
-    and a ``~/.anton/.env`` of root's the user can't read (`left_unread`),
-    under its own name and, from the home folder, as the working folder's
-    ``.anton/.env``. The working folder's own ``.env``, the relative name,
-    stays out where it is such a folder's `.env`
+    and a ``~/.anton/.env`` the check passed over (`left_unread`), such as
+    root's file that the user can't read or that its group or others can
+    write, under its own name and, from the home folder, as the working
+    folder's ``.anton/.env``. The working folder's own ``.env``, the
+    relative name, stays out where it is such a folder's `.env`
     (`_working_folder_env_left_out`).
     """
     left_out_here = _working_folder_env_left_out(Path.cwd()) or left_unread(Path.cwd() / ".env")

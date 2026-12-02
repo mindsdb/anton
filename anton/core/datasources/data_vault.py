@@ -253,13 +253,15 @@ class LocalDataVault:
         return self._dir / f"{_sanitize(engine)}-{_sanitize(name)}"
 
     def _lends_nothing(self) -> bool:
-        """Whether the default folder sits in a ~/.anton the CLI refused, or is root's and unreadable.
+        """Whether the default folder sits in a ~/.anton the CLI refused, or the check of ~/.anton passed it over.
 
         A folder in a refused ~/.anton may be another account's, so it lends
         no record and loses none; a save there refuses (`host_anton_home`).
-        One of root's that the user can't read, as running anton with sudo
-        can leave it, was passed over (`left_unread`), so it lends nothing
-        either; a save there refuses, naming root (`require_private_dir`).
+        One the check passed over (`left_unread`), such as root's folder that
+        the user can't read, as running anton with sudo can leave it, or a
+        link of root's or an administrator's that leads nowhere anton takes,
+        lends nothing either. A save into root's folder refuses with the
+        command that makes it the user's (`require_private_dir`).
         """
         return self._in_anton_home and (anton_dir_refused(self._dir.parent) or left_unread(self._dir))
 

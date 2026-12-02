@@ -295,7 +295,9 @@ def check_anton_entries(*, base: Path, cut_names: bool = True) -> None:
     if check.is_folder(skills):
         for dirpath, dirnames, filenames in os.walk(skills, onerror=check.refuse_unlisted):
             readable = [name for name in sorted([*dirnames, *filenames]) if check.require(Path(dirpath, name))]
-            # A folder the check passed over, root's and unreadable, is not listed.
+            # An entry the check passed over (`left_unread`), such as root's folder
+            # the user can't read or root's link that leads nowhere anton takes, is
+            # not walked into.
             dirnames[:] = [name for name in dirnames if name in readable]
 
 

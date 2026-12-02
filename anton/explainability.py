@@ -60,8 +60,9 @@ class ExplainabilityStore:
     """Each turn's explanation, under the workspace's ``.anton/explainability``.
 
     From the home folder that is ``~/.anton/explainability``, which the check
-    of ``~/.anton`` may have passed over as root's and unreadable
-    (`left_unread`): nothing is saved there, and nothing is read from it.
+    of ``~/.anton`` may have passed over (`left_unread`), such as root's
+    folder that the user can't read or a link of root's that leads nowhere
+    anton takes: nothing is saved there, and nothing is read from it.
     """
 
     def __init__(self, workspace_path: Path) -> None:

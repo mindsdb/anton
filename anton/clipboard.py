@@ -379,8 +379,9 @@ def cleanup_old_uploads(uploads_dir: Path, max_age_days: int = 7) -> int:
     """Delete uploads older than *max_age_days*.  Returns count of files removed.
 
     Nothing is removed from a folder the check of ``~/.anton``, which is the
-    project's folder from the home folder, passed over as root's and
-    unreadable (`left_unread`), and no entry it passed over in the folder
+    project's folder from the home folder, passed over (`left_unread`), such
+    as root's folder that the user can't read or a link of root's that leads
+    nowhere anton takes, and no entry it passed over in the folder
     is removed either: such an entry stays as root left it until the user
     makes it theirs.
     """

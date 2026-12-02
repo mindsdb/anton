@@ -629,9 +629,10 @@ class SkillStore:
     def _root_listed(self) -> bool:
         """Whether `root` is a folder the store reads.
 
-        A ``~/.anton/skills`` of root's that the user can't read, as running
-        anton with sudo can leave it, was passed over by the check of
-        ``~/.anton`` (`left_unread`), so it holds no skill here.
+        A ``~/.anton/skills`` the check of ``~/.anton`` passed over
+        (`left_unread`), such as root's folder that the user can't read, as
+        running anton with sudo can leave it, or a link of root's or an
+        administrator's that leads nowhere anton takes, holds no skill here.
         """
         return self.root.is_dir() and not left_unread(self.root)
 

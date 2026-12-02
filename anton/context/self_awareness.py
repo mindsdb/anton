@@ -24,8 +24,9 @@ class SelfAwarenessContext:
     def build(self) -> dict[str, str]:
         """Read all non-dotfiles from the context directory.
 
-        A folder the check of ``~/.anton`` passed over as root's and
-        unreadable (`left_unread`), as the project's folder from the home
+        A folder the check of ``~/.anton`` passed over (`left_unread`), such
+        as root's folder that the user can't read or a link of root's that
+        leads nowhere anton takes, as the project's folder from the home
         folder can be, reads as empty, and so does a file in it that the
         check passed over, such as root's file that its group or others can
         write: it is left out.

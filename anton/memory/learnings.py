@@ -12,9 +12,10 @@ class LearningStore:
     """Manages learning files and the recall index under ~/.anton/learnings/.
 
     From the home folder ``learnings`` is ``~/.anton/learnings``, where the
-    check of ``~/.anton`` may have passed over a folder or a file of root's
-    the user can't read (`left_unread`). The readers treat such an entry as
-    absent.
+    check of ``~/.anton`` may have passed over an entry (`left_unread`), such
+    as root's folder or file that the user can't read, root's file that its
+    group or others can write, or a link of root's that leads nowhere anton
+    takes. The readers treat such an entry as absent.
     """
 
     def __init__(self, base_dir: Path) -> None:

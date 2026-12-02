@@ -1006,9 +1006,11 @@ def _give_single_name(*, path: Path, st: os.stat_result, shown: str, folder: _Tr
 class _RootEntry(Enum):
     """How the checks of ``~/.anton`` take an entry root owns there (`_Owners.root_entry`)."""
 
-    #: Not root's, outside ``~/.anton``, or one whose other name another
-    #: account may have made: the usual owner rule decides, which refuses
-    #: root's entry, naming root.
+    #: Not root's, outside ``~/.anton``, one whose other name another
+    #: account may have made, or one that is neither a file, a folder nor a
+    #: link, such as a named pipe: the usual owner rule decides, which
+    #: refuses root's entry, naming root, and in ``~/.anton`` gives the
+    #: command that makes it the user's (`_another_account`).
     NOT_ROOT_MADE = "not-root-made"
     #: Root made it, and the user can use it: a folder the user can list and
     #: search, a link with one name, or a file with one name, or with a
