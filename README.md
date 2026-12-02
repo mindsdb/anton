@@ -204,19 +204,18 @@ We really enjoyed the show *Silicon Valley*. Gilfoyle's AI — Son of Anton — 
 ---
 
 ## Analytics
-Anton collects anonymous usage events (e.g. session started, first query) to help us understand how the product is used. No personal data or query content is sent.
 
-To disable analytics, set the environment variable:
+Anton sends usage events with an installation ID. When you're signed in to MindsHub Cowork, completed turns also carry your account and organization IDs, so MindsDB can tie them to your account. Agent events omit messages and file contents. Browser events omit page text and visited URLs. Datasource and model names are sent as supplied, so an address or file path used as a name can appear in an event.
+
+To turn off CLI usage events, run this in your shell before starting Anton:
 
 ```bash
 export ANTON_ANALYTICS_ENABLED=false
 ```
 
-Or add it to your workspace config (`.anton/.env`):
+If you use a config file, the CLI reads `.anton/.env` from the directory where you launch it, even with `--folder`. Global files can override it at startup. See the [configuration order](docs/docs/configure/env-vars.md#the-env-loading-chain).
 
-```
-ANTON_ANALYTICS_ENABLED=false
-```
+In Cowork desktop, turn off agent usage events in Settings and restart the app. The desktop app continues sending its own analytics.
 
 ---
 
