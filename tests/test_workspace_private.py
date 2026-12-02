@@ -4127,6 +4127,37 @@ def test_windows_a_project_walk_removes_scratchpad_folders_only_outside_the_prof
 # ── Reads that must reach the file the check judged ─────────────────────────
 
 
+def test_a_projects_env_is_read_and_saved_through_the_settings_check_once_the_chain_is_checked(tmp_path, monkeypatch):
+    """Once the start checked the settings' chain, the workspace reads and rewrites its ``.anton/.env`` through that check.
+
+    `Workspace.load_env` reads the file as the check reads it
+    (`anton.config.settings.checked_env_text`), and `Workspace.set_secret`
+    keeps the lines that read gives (`anton.config.settings.env_text_to_rewrite`).
+    A project that ``--folder`` names is outside the chain, so only these
+    reads check its file. The cases that pin what they leave out are in
+    tests/test_anton_home_private.py; this one runs on the Windows runner
+    too, where the check reads the owner through the open's handle.
+    """
+    from anton.config import settings as settings_mod
+
+    monkeypatch.setattr(settings_mod, "_ENV_FILES", [])
+    monkeypatch.setenv("ANTON_TEST_SAVED", "__sentinel__")
+    monkeypatch.delenv("ANTON_TEST_SAVED")
+    project = tmp_path / "project"
+    project.mkdir()
+    workspace = Workspace(project)
+    workspace.initialize(private=True)
+    env = project / ".anton" / ".env"
+    env.write_text("ANTON_TEST_KEPT=1\n")
+    assert settings_mod.leave_out_env_files_not_own() == []
+    assert settings_mod.env_chain_checked()
+
+    assert workspace.load_env() == {"ANTON_TEST_KEPT": "1"}
+    workspace.set_secret("ANTON_TEST_SAVED", "2")
+    assert workspace.load_env() == {"ANTON_TEST_KEPT": "1", "ANTON_TEST_SAVED": "2"}
+    assert settings_mod.env_refusal(env) is None
+
+
 def test_the_named_entry_check_reads_a_file_through_the_open_it_judged(tmp_path, monkeypatch):
     """`OwnEntryCheck.read_file` gives the user's own file's bytes, and refuses a file renamed over the name between its look and its open.
 
