@@ -8294,15 +8294,15 @@ def test_the_mount_table_says_which_filesystems_no_mount_can_write(monkeypatch, 
             "pci/block/sdb": ("8:16", ()),
             "pci/block/sdb/sdb1": ("8:17", ()),
             "virtual/block/loop0": ("7:0", ()),
-            "virtual/block/loop0/loop0p1": ("259:0", ()),
-            "virtual/block/loop1": ("7:1", ()),
-            "virtual/block/loop2": ("7:2", ()),
+            "virtual/block/loop0/loop0p1": ("7:1", ()),
+            "virtual/block/loop1": ("7:16", ()),
+            "virtual/block/loop2": ("7:32", ()),
             "virtual/block/nbd0": ("43:0", ()),
             "virtual/block/dm-0": ("253:0", ("virtual/block/loop1",)),
             "virtual/block/dm-1": ("253:1", ("pci/block/sda/sda3",)),
-            "virtual/block/loop3": ("7:3", ()),
-            "virtual/block/md0": ("9:0", ("virtual/block/loop3",)),
-            "virtual/block/md0/md0p1": ("259:1", ()),
+            "virtual/block/loop3": ("7:48", ()),
+            "virtual/block/md_d0": ("254:0", ("virtual/block/loop3",)),
+            "virtual/block/md_d0/md_d0p1": ("254:1", ()),
         },
     )
     table = "\n".join(
@@ -8311,14 +8311,14 @@ def test_the_mount_table_says_which_filesystems_no_mount_can_write(monkeypatch, 
             "40 21 8:1 /srv/shared /home/me/.cowork ro,relatime shared:1 - ext4 /dev/sda1 rw,errors=remount-ro",
             "41 21 7:0 / /mnt/image ro,relatime - squashfs /dev/loop0 ro",
             "42 21 8:2 / /mnt/backup rw,relatime - ext4 /dev/sda2 ro",
-            "43 21 259:0 / /mnt/part ro,relatime - ext4 /dev/loop0p1 ro",
+            "43 21 7:1 / /mnt/part ro,relatime - ext4 /dev/loop0p1 ro",
             "44 21 253:0 / /mnt/vault ro,relatime - ext4 /dev/mapper/vault ro",
             "45 21 253:1 / /mnt/lvm ro,relatime - xfs /dev/mapper/vg-data ro",
             "46 21 43:0 / /mnt/nbd ro,relatime - ext4 /dev/nbd0 ro",
             "47 21 0:47 / /mnt/btrfs ro,relatime - btrfs /dev/sdb1 ro,subvol=/",
             "48 21 0:48 / /mnt/btrfs-image ro,relatime - btrfs /dev/loop2 ro,subvol=/",
             "49 21 8:4 / /mnt/unseen ro,relatime - ext4 /dev/sda4 ro",
-            "57 21 259:1 / /mnt/raid ro,relatime - ext4 /dev/md0p1 ro",
+            "57 21 254:1 / /mnt/raid ro,relatime - ext4 /dev/md_d0p1 ro",
             "56 21 0:56 / /mnt/file ro,relatime - erofs /srv/shared/image.erofs ro",
             "50 21 0:50 / /mnt/team ro,relatime - nfs4 server:/export ro,vers=4.2,addr=10.0.0.2",
             "51 21 0:51 / /mnt/share ro,relatime - cifs //server/share ro,vers=3.1.1",
@@ -8334,7 +8334,8 @@ def test_the_mount_table_says_which_filesystems_no_mount_can_write(monkeypatch, 
     assert _read_only_superblock_in(table, device=os.makedev(253, 1)) is True
     assert _read_only_superblock_in(table, device=os.makedev(0, 47)) is True
     assert _read_only_superblock_in(table, device=os.makedev(9, 9)) is False
-    for read_from_an_image in [(7, 0), (259, 0), (253, 0), (259, 1), (43, 0), (0, 48), (8, 4), (0, 56)]:
+    # Majors stay below 256, which a macOS device number can hold.
+    for read_from_an_image in [(7, 0), (7, 1), (253, 0), (254, 1), (43, 0), (0, 48), (8, 4), (0, 56)]:
         assert _read_only_superblock_in(table, device=os.makedev(*read_from_an_image)) is False, read_from_an_image
     for minor in range(50, 56):
         assert _read_only_superblock_in(table, device=os.makedev(0, minor)) is False, minor
