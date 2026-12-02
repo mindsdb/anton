@@ -164,6 +164,14 @@ class PrivateFolderRefused(PermissionError):
     """
 
 
+class CheckUnfinished(PrivateFolderRefused):
+    """PrivateFolderRefused for a check that couldn't finish, such as on EIO, or for a file that changed while `OwnEntryCheck.read_file` read it (EAGAIN).
+
+    It says nothing about who owns the entry, so a later try can pass, and
+    the message says to try again (`_owner_check_unfinished`).
+    """
+
+
 def _owner_named(uid: int | None) -> str:
     """How a message names the account ``uid``: root, an administrator (`is_administrator`), who is not another account, or another account.
 
@@ -1694,7 +1702,7 @@ def _same_entry_and_owner(found: os.stat_result, judged: os.stat_result) -> bool
     return os.path.samestat(found, judged) and found.st_uid == judged.st_uid
 
 
-def _changed_while_read(*, path: Path, shown: str) -> PrivateFolderRefused:
+def _changed_while_read(*, path: Path, shown: str) -> CheckUnfinished:
     """Why `OwnEntryCheck.read_file` reads nothing from ``path`` when its open reached another file than the one `OwnEntryCheck.require` judged."""
     return _owner_check_unfinished(
         path=path, what=shown, cause=OSError(errno.EAGAIN, "it changed while anton read it")
@@ -2969,14 +2977,14 @@ def _walk_unfinished(*, path: Path, shown_from: Path, cause: OSError) -> Private
     )
 
 
-def _owner_check_unfinished(*, path: Path, what: str, cause: OSError) -> PrivateFolderRefused:
+def _owner_check_unfinished(*, path: Path, what: str, cause: OSError) -> CheckUnfinished:
     """Why `OwnEntryCheck` refuses a folder, for now, when reading ``what``'s owner failed for another reason.
 
     An error such as EIO says nothing about who owns the entry, so it can't
     pass; a later run can read it.
     """
     reason = cause.strerror or str(cause)
-    return PrivateFolderRefused(
+    return CheckUnfinished(
         cause.errno or errno.EIO,
         f"anton could not finish checking {what} ({reason}), so it won't use this folder yet. Try again",
         str(path),

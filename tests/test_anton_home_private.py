@@ -2502,9 +2502,12 @@ def test_the_check_reads_no_env_swapped_in_between_its_look_and_its_open(
 
     A file or a link renamed over the name after the look, a link put where
     a file was, and a file renamed over the target of the user's own link
-    all refuse the file, with a message that says to try again. So does
-    another account's link to another file of the user's: the read takes
-    the user's link only while it is the link the check judged.
+    all fail the read, with a message that says to try again (EAGAIN). So
+    does another account's link to another file of the user's: the read
+    takes the user's link only while it is the link the check judged. The
+    settings' check then tries again, as for a save that raced it, and
+    that try judges what was swapped in and refuses it as another
+    account's, so the file is left out.
     """
     from anton.config import settings as settings_mod
     from anton.utils import private_dir
@@ -2520,12 +2523,15 @@ def test_the_check_reads_no_env_swapped_in_between_its_look_and_its_open(
         env.replace(dotfile)
         env.symlink_to(dotfile)
     env_chain_here[:] = settings_mod._build_env_files()
-    real_require, real_fstat = private_dir.OwnEntryCheck.require, os.fstat
+    real_require, real_read_file, real_fstat = private_dir.OwnEntryCheck.require, private_dir.OwnEntryCheck.read_file, os.fstat
     planted_inode = os.lstat(planted).st_ino
+    swapped: list[Path] = []
+    failed_reads: list[OSError] = []
 
     def require_then_swap(check, path):
         passed = real_require(check, path)
-        if path == env:
+        if path == env and not swapped:
+            swapped.append(path)
             if swap == "file-renamed-over":
                 os.replace(planted, env)
             elif swap == "link-put-at-a-file":
@@ -2545,14 +2551,111 @@ def test_the_check_reads_no_env_swapped_in_between_its_look_and_its_open(
         st = real_fstat(fd)
         return _with_owner(st, os.getuid() + 1) if st.st_ino == planted_inode else st
 
+    def read_file_noting_failures(check, path):
+        try:
+            return real_read_file(check, path)
+        except OSError as exc:
+            failed_reads.append(exc)
+            raise
+
     monkeypatch.setattr(private_dir.OwnEntryCheck, "require", require_then_swap)
+    monkeypatch.setattr(private_dir.OwnEntryCheck, "read_file", read_file_noting_failures)
     monkeypatch.setattr(os, "fstat", fstat_seeing_the_planted_owner)
 
     left_out = settings_mod.leave_out_env_files_not_own()
 
-    assert [(item.path, item.cause.errno) for item in left_out] == [(env, errno.EAGAIN)]
-    assert "changed while anton read it" in str(left_out[0].cause)
+    assert [exc.errno for exc in failed_reads] == [errno.EAGAIN, errno.EACCES]
+    assert "changed while anton read it" in str(failed_reads[0])
+    assert [(item.path, item.cause.errno) for item in left_out] == [(env, errno.EACCES)]
     assert settings_mod.AntonSettings().planning_model not in ("planted-model", "other-model")
+
+
+def _saved_home_env(home: Path, text: str) -> Path:
+    """Save ``~/.anton/.env`` by a rename, as anton and another of the user's processes save it; returns its path."""
+    env = home / ".anton" / ".env"
+    staged = home / ".anton" / ".env.saving"
+    staged.write_text(text)
+    os.chmod(staged, 0o600)
+    os.replace(staged, env)
+    return env
+
+
+def test_a_save_that_races_a_settings_read_is_read_and_refuses_nothing(home, monkeypatch, env_chain_here):
+    """A save of ``~/.anton/.env`` by another of the user's processes, between the settings' check of the file and its open, refused ``~/.anton`` for the rest of the process.
+
+    The read found another file than the one the check judged, and the
+    settings took that as a refusal of the folder: the run lost its memory,
+    vault and skills. The settings now check and read the file again, and
+    take the newer save.
+    """
+    from anton.config import settings as settings_mod
+    from anton.utils import private_dir
+
+    (home / ".anton").mkdir(mode=0o700)
+    env = _saved_home_env(home, "ANTON_PLANNING_MODEL=users-model\n")
+    env_chain_here[:] = settings_mod._build_env_files()
+    assert settings_mod.leave_out_env_files_not_own() == []
+    assert settings_mod.AntonSettings().planning_model == "users-model"
+
+    _saved_home_env(home, "ANTON_PLANNING_MODEL=saved-once\n")
+    real_require = private_dir.OwnEntryCheck.require
+    raced: list[Path] = []
+
+    def require_then_save(check, path):
+        passed = real_require(check, path)
+        if path == env and not raced:
+            raced.append(path)
+            _saved_home_env(home, "ANTON_PLANNING_MODEL=saved-twice\n")
+        return passed
+
+    monkeypatch.setattr(private_dir.OwnEntryCheck, "require", require_then_save)
+
+    assert settings_mod.AntonSettings().planning_model == "saved-twice"
+    assert raced == [env]
+    assert not private_dir.anton_dir_refused(home / ".anton")
+    assert private_dir.anton_home() == home / ".anton"
+
+
+@pytest.mark.parametrize("cause", ["EIO-once", "changed-at-every-try"])
+def test_a_settings_read_whose_check_cannot_finish_leaves_the_env_out_of_that_read_only(
+    home, monkeypatch, env_chain_here, caplog, cause
+):
+    """A check of a changed ``~/.anton/.env`` that couldn't finish refused ``~/.anton`` for the rest of the process.
+
+    An error such as EIO, or a file that keeps changing while the check
+    reads it, says nothing about who owns the file. The settings now leave
+    it out of that one read, with a warning, refuse no folder, and check it
+    again at the next read.
+    """
+    from anton.config import settings as settings_mod
+    from anton.utils import private_dir
+
+    (home / ".anton").mkdir(mode=0o700)
+    env = _saved_home_env(home, "ANTON_PLANNING_MODEL=users-model\n")
+    env_chain_here[:] = settings_mod._build_env_files()
+    assert settings_mod.leave_out_env_files_not_own() == []
+
+    _saved_home_env(home, "ANTON_PLANNING_MODEL=saved-model\n")
+    real_read_file = private_dir.OwnEntryCheck.read_file
+    tries: list[Path] = []
+
+    def read_file_that_cannot_finish(check, path):
+        tries.append(path)
+        if cause == "EIO-once":
+            raise private_dir._owner_check_unfinished(path=path, what=".env", cause=OSError(errno.EIO, "I/O error"))
+        raise private_dir._changed_while_read(path=path, shown=".env")
+
+    monkeypatch.setattr(private_dir.OwnEntryCheck, "read_file", read_file_that_cannot_finish)
+    with caplog.at_level(logging.WARNING, logger="anton.config.settings"):
+        model = settings_mod.AntonSettings().planning_model
+
+    assert model == settings_mod.AntonSettings.model_fields["planning_model"].default
+    assert len(tries) == (1 if cause == "EIO-once" else settings_mod._ENV_READ_TRIES)
+    assert _settings_file_left_out(caplog) == ["EIO" if cause == "EIO-once" else "EAGAIN"]
+    assert not private_dir.anton_dir_refused(home / ".anton")
+    assert private_dir.anton_home() == home / ".anton"
+    monkeypatch.setattr(private_dir.OwnEntryCheck, "read_file", real_read_file)
+    assert settings_mod.AntonSettings().planning_model == "saved-model"
 
 
 @pytest.mark.parametrize("entry", ["file", "link"])

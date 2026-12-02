@@ -15,7 +15,14 @@ from pydantic_settings.sources.utils import parse_env_vars
 
 from anton.core.llm.endpoints import mindshub_url_over_https
 from anton.core.settings import CoreSettings
-from anton.utils.private_dir import OwnEntryCheck, anton_dir_refused, is_anton_dir, left_unread, refuse_anton_dir
+from anton.utils.private_dir import (
+    CheckUnfinished,
+    OwnEntryCheck,
+    anton_dir_refused,
+    is_anton_dir,
+    left_unread,
+    refuse_anton_dir,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -135,15 +142,32 @@ def _file_identity(st: os.stat_result) -> tuple[int, ...]:
     return (st.st_dev, st.st_ino, st.st_uid, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
+#: How many times `_read_checked_env_file` checks and reads a file that keeps changing while it reads it.
+_ENV_READ_TRIES = 3
+
+
 def _read_checked_env_file(env_file: Path) -> _CheckedEnvFile:
     """Check ``env_file`` and read it through one open that reaches the file the check judged (`OwnEntryCheck.read_file`).
 
     The check is `leave_out_env_files_not_own`'s, with the folder that holds
-    the file as the one checked. Raises OSError, a PrivateFolderRefused that
-    says why among them, when the check refuses the file.
+    the file as the one checked. A file that changed between the check's
+    look and its open (EAGAIN), as when another of the user's processes
+    saves it by a rename at that moment, is checked and read again, up to
+    `_ENV_READ_TRIES` times in all: each try reads only a file it judged.
+    Raises OSError, a PrivateFolderRefused that says why among them, when
+    the check refuses the file, and `CheckUnfinished` when it couldn't
+    finish, such as on EIO or a file that changed at every try.
     """
-    check = OwnEntryCheck(folder=env_file.parent, shown_from=env_file.parent.parent, cut_names=False)
-    read = check.read_file(env_file)
+    tries = 1
+    while True:
+        check = OwnEntryCheck(folder=env_file.parent, shown_from=env_file.parent.parent, cut_names=False)
+        try:
+            read = check.read_file(env_file)
+            break
+        except CheckUnfinished as exc:
+            if exc.errno != errno.EAGAIN or tries >= _ENV_READ_TRIES:
+                raise
+            tries += 1
     if read is None:
         return _CheckedEnvFile(data=None, seen=None)
     return _CheckedEnvFile(data=read.data, seen=_file_identity(read.st))
@@ -171,7 +195,13 @@ def _checked_env_file(path: Path) -> _CheckedEnvFile:
     renamed its own file over it, or for a file the check never saw, the file
     is checked and read again first (`_read_checked_env_file`). A file that
     check refuses gives nothing and is left out from then on
-    (`refuse_anton_dir_env`), with a warning.
+    (`refuse_anton_dir_env`), with a warning. A check that couldn't finish
+    (`CheckUnfinished`), such as on EIO, or for a file that changed at every
+    try, as saves racing this read can make it, says nothing about who owns
+    the file: it leaves the file out of this read only, with the same
+    warning, and refuses no folder, so the next read checks it again. A
+    refusal of ``~/.anton`` there would otherwise leave the rest of the
+    process without its memory, vault and skills.
     """
     key = os.path.abspath(path)
     record = _CHECKED_ENV_FILES.get(key)
@@ -180,11 +210,13 @@ def _checked_env_file(path: Path) -> _CheckedEnvFile:
     try:
         record = _read_checked_env_file(Path(key))
     except OSError as exc:
-        refuse_anton_dir_env(Path(key).parent)
         _log.warning(
             "Left a settings file out of the settings",
             extra={"event": "settings_file_left_out", "reason": errno.errorcode.get(exc.errno or 0, "unknown")},
         )
+        if isinstance(exc, CheckUnfinished):
+            return _CheckedEnvFile(data=None, seen=None)
+        refuse_anton_dir_env(Path(key).parent)
         record = _CheckedEnvFile(data=None, seen=None)
     _CHECKED_ENV_FILES[key] = record
     return record
