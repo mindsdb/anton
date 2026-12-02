@@ -1,4 +1,4 @@
-"""Tests for the anonymous analytics layer (ENG-385).
+"""Tests for agent usage events.
 
 CI/automation traffic is dropped entirely rather than sent. ``send_event`` fires
 a daemon thread doing an HTTP GET; both are stubbed so we can assert what (if
@@ -193,21 +193,19 @@ def test_scratchpad_package_installed_goes_to_posthog_not_the_collector(monkeypa
 
 
 def test_the_browser_events_go_to_posthog_with_every_property(monkeypatch):
-    """The collector keeps five property names, so the browser's shadow
-    agreement would arrive there with none of its own."""
+    """The collector keeps five property names, so the browser's events would
+    arrive there with none of their own."""
     _clear_ci(monkeypatch)
     captured = _capture_posthog(monkeypatch)
 
-    props = {"jev_action": "click", "llm_action": "click", "agree_action": "True",
-             "agree_target": "False", "p_action": "0.95", "p_target": "0.40"}
-    analytics.send_event(_PosthogSettings(), "browser_jev_shadow", **props)
     analytics.send_event(_PosthogSettings(), "browser_jev_step", jev_action="click", p_action="0.91", ms="12")
     analytics.send_event(_PosthogSettings(), "browser_human_check", kind="Cloudflare")
+    analytics.send_event(_PosthogSettings(), "browser_hand_over_waits", state="checked")
 
-    assert [body["event"] for _, body in captured] == ["browser_jev_shadow", "browser_jev_step", "browser_human_check"]
-    assert props.items() <= captured[0][1]["properties"].items()
-    assert {"jev_action": "click", "p_action": "0.91", "ms": "12"}.items() <= captured[1][1]["properties"].items()
-    assert captured[2][1]["properties"]["kind"] == "Cloudflare"
+    assert [body["event"] for _, body in captured] == ["browser_jev_step", "browser_human_check", "browser_hand_over_waits"]
+    assert {"jev_action": "click", "p_action": "0.91", "ms": "12"}.items() <= captured[0][1]["properties"].items()
+    assert captured[1][1]["properties"]["kind"] == "Cloudflare"
+    assert captured[2][1]["properties"]["state"] == "checked"
 
 
 @pytest.mark.parametrize("event", sorted(analytics._POSTHOG_EVENTS))
@@ -363,7 +361,7 @@ def test_distinct_id_is_the_account_when_the_host_supplied_one(monkeypatch):
 def test_an_empty_account_falls_back_to_the_install(monkeypatch):
     """The emit site sends "" when the host said nothing (CLI, older hosts).
     That must read as "no account", never as a distinct_id of "", which would
-    merge every anonymous turn into one identity."""
+    merge turns from different installations into one identity."""
     _clear_ci(monkeypatch)
     monkeypatch.setattr(analytics, "_cached_aid", "abc123def456abcd")
     captured = _capture_posthog(monkeypatch)

@@ -10,7 +10,9 @@ entry's text in the form cowork-server compares too (normalize_entry_text).
 from __future__ import annotations
 
 import json
+import logging
 import re
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -22,7 +24,12 @@ from anton.core.session import ChatSession, ChatSessionConfig
 from anton.core.tools.tool_handlers import handle_forget, handle_memorize
 from anton.workspace import Workspace
 
-from tests.test_cloud_turn_session import _MEMORY, _mock_llm, _real_cloud_session, memory_dir  # noqa: F401
+from tests.test_cloud_turn_session import (
+    _MEMORY,
+    _mock_llm,
+    _real_cloud_session,
+    memory_dir,  # noqa: F401 - pytest discovers the imported fixture in this module
+)
 
 CONV = "0f4a7c9e-0000-4000-8000-00000000f001"
 OTHER_CONV = "0f4a7c9e-0000-4000-8000-00000000f002"
@@ -70,6 +77,93 @@ def _files(memory_dirs) -> dict[str, str]:
         f"{tier.name}/{path.name}": path.read_text()
         for tier in memory_dirs for path in sorted(tier.glob("*.md"))
     }
+
+
+async def test_failed_locked_profile_read_preserves_every_fact(tmp_path, memory_dirs, monkeypatch):
+    _save(memory_dirs)
+    session = _session(tmp_path, memory_dirs)
+    profile = memory_dirs[0] / "profile.md"
+    before = profile.read_bytes()
+    read_text = Path.read_text
+    profile_reads = 0
+
+    def fail_on_locked_read(path, *args, **kwargs):
+        nonlocal profile_reads
+        if path == profile:
+            profile_reads += 1
+            if profile_reads == 2:
+                raise OSError("temporarily unreadable")
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", fail_on_locked_read)
+    result = await handle_forget(session, {"entries": [{"text": "Name: Ada", "scope": "global"}]})
+
+    assert not result.ok
+    assert result.reason == "store_unavailable"
+    assert "Could not remove" in result.content
+    assert profile.read_bytes() == before
+
+
+async def test_shared_store_keeps_its_provenance_without_branding(tmp_path, memory_dirs):
+    _save(memory_dirs)
+    session = _session(tmp_path, memory_dirs, learned_memory_scope="shared")
+    await session._build_system_prompt("Build a page")
+    preferences = session.recalled_preferences()
+
+    assert "Learned memory is shared across people" in preferences
+    assert "## Shared Memory — Identity" in preferences
+    assert "Name: Ada" in preferences
+    assert "Your Memory" not in preferences
+
+
+@pytest.mark.parametrize("cloud", [False, True])
+async def test_removal_record_counts_the_result_without_the_text(tmp_path, memory_dirs, memory_dir, monkeypatch, caplog, cloud):
+    memory = {"global": {"profile": "# Profile\n- Name: Ada\n- Timezone: PST\n"}}
+    if cloud:
+        session = _real_cloud_session(tmp_path, monkeypatch, memory=memory)
+    else:
+        _save(memory_dirs)
+        session = _session(tmp_path, memory_dirs)
+    caplog.set_level(logging.INFO, logger="anton.core.tools.tool_handlers")
+    result = await handle_forget(session, {"entries": [
+        {"text": "Name: Ada", "scope": "global"}, {"text": "Timezone: PST", "scope": "global"},
+    ]})
+
+    assert result.ok
+    records = [r for r in caplog.records if getattr(r, "event", None) == "memory_forget"]
+    assert [(r.action, r.tier, r.slot, r.count) for r in records] == [
+        ("requested" if cloud else "removed", "global", "profile", 2)
+    ]
+    assert "Ada" not in repr(records[0].__dict__) and "PST" not in repr(records[0].__dict__)
+
+
+@pytest.mark.parametrize("seeded", [False, True])
+@pytest.mark.parametrize("forget_first", [False, True])
+async def test_cloud_memory_applies_the_last_action_for_each_tier(
+    tmp_path, monkeypatch, memory_dir, seeded, forget_first,
+):
+    from anton.cloud_turn.session import drain_pending_forget, drain_pending_memory
+
+    memory = {"global": {"rules": f"# Rules\n## Always\n- {TEAL}\n"}} if seeded else {}
+    session = _real_cloud_session(tmp_path, monkeypatch, memory=memory)
+    save = {"entries": [{"text": TEAL, "kind": "always", "scope": scope} for scope in ("global", "project")]}
+    forget = {"entries": [{"text": TEAL, "scope": "global"}]}
+    if forget_first:
+        result = await handle_forget(session, forget)
+        await handle_memorize(session, save)
+    else:
+        await handle_memorize(session, save)
+        result = await handle_forget(session, forget)
+
+    await session.settle_memory_writes()
+    assert result.ok == (seeded or not forget_first)
+    if not forget_first:
+        assert "Cancelled saves" in result.content
+        assert "Not found" not in result.content
+    assert [entry["scope"] for entry in drain_pending_memory(session)] == (
+        ["global", "project"] if forget_first else ["project"]
+    )
+    assert [entry["scope"] for entry in drain_pending_forget(session)] == (["global"] if seeded else [])
 
 
 def _prompt_line(prompt: str, phrase: str) -> str:

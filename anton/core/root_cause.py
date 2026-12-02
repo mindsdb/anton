@@ -150,6 +150,7 @@ _SENTINEL_REASONS = {
     "out_of_repairs": (TIER_SELF, "invalid_argument"),
     "invalid_type": (TIER_SELF, "invalid_argument"),
     "invalid_port": (TIER_SELF, "invalid_argument"),
+    "invalid_display": (TIER_SELF, "invalid_argument"),
     "invalid_health_timeout": (TIER_SELF, "invalid_argument"),
     "invalid_datasources": (TIER_SELF, "invalid_argument"),
     # A refused package spec (flag/URL/path-shaped entry) is the agent's own
@@ -165,6 +166,10 @@ _SENTINEL_REASONS = {
     # A cell held for the user's approval and not approved. The user's call,
     # never an environment wall; the model is told to report it, not retry.
     "write_not_approved": (TIER_SELF, "invalid_argument"),
+    # A page-builder step that would have needed the user's approval, refused
+    # with no card because the page builder only reads. The builder's own
+    # choice of step, never an environment wall; it is told not to retry.
+    "write_refused_read_only": (TIER_SELF, "invalid_argument"),
     # `read_image`, ENG-2248: both are the agent's own file choice, and both
     # messages tell it what to do instead (use a real image / resize).
     "not_an_image": (TIER_SELF, "invalid_argument"),
@@ -244,10 +249,28 @@ _SENTINEL_REASONS = {
     # input, or the refusal may have had another cause the provider only
     # worded around an image, so it stays out of every trip rung.
     "images_refused": (TIER_UNCLASSIFIED, "unclassified"),
+    # `generate_image` (ENG-4024), from `tool_handlers._IMAGE_FAILURE_REASONS`.
+    # A safety refusal is about the agent's own prompt, which it may reword.
+    "image_refused": (TIER_SELF, "invalid_argument"),
+    # The per-turn image cap: the agent's own call count, and the message tells
+    # it to stop, so never a wall.
+    "image_limit": (TIER_SELF, "invalid_argument"),
+    # A rate limit, a provider 5xx, a dropped connection, a reply with no
+    # image: retrying later can succeed.
+    "image_transient": (TIER_TRANSIENT, "image_transient"),
+    # No credits, a model that is not an image model or not on the plan, a
+    # refused key, no images API at the endpoint: only the user or the
+    # operator can fix these.
+    "image_unavailable": (TIER_WALL, "service_unavailable"),
+    # Any other refusal, or the file could not be written: nothing says which side.
+    "image_failed": (TIER_UNCLASSIFIED, "unclassified"),
     # MCP connectors (ENG-1816): a rejected/expired token needs a user
     # reconnect, same shape as a 401 (`_STATUS_WALLS["401"] = "auth_missing"`)
     # — the agent cannot fix this by retrying, so it's a genuine wall.
     "mcp_permanent_error": (TIER_WALL, "auth_missing"),
+    # A custom MCP server whose address is not public: only the user can fix
+    # it, by changing the server URL, so retrying never helps.
+    "mcp_egress_blocked": (TIER_WALL, "service_unavailable"),
     # A rate limit or transport hiccup — already retried once inside
     # McpSession.call_tool before this reason ever reaches a ToolOutcome, so
     # reaching here means the provider is still down, not a one-off blip.
@@ -257,6 +280,20 @@ _SENTINEL_REASONS = {
     # wall, with nothing here to tell them apart — stays out of every trip
     # rung, same reasoning as `read_failed`/`bmp_convert_failed` above.
     "mcp_tool_error": (TIER_UNCLASSIFIED, "unclassified"),
+    # A cloud custom MCP tool the member switched off, or a connection the
+    # gateway does not know for this turn: only the member can change either.
+    "custom_mcp_tool_switched_off": (TIER_WALL, "service_unavailable"),
+    "custom_mcp_unknown_connection": (TIER_WALL, "service_unavailable"),
+    # Arguments that are not a JSON object or are too large, or an answer too
+    # large to show: the agent asks differently.
+    "custom_mcp_invalid_request": (TIER_SELF, "invalid_argument"),
+    "custom_mcp_too_large": (TIER_SELF, "invalid_argument"),
+    # The gateway's answer did not match the call contract: nothing says which side.
+    "custom_mcp_invalid_answer": (TIER_UNCLASSIFIED, "unclassified"),
+    # The gateway is switched off, or refused this turn's key: no call can
+    # work again in this turn, and only the operator or a new turn changes that.
+    "custom_mcp_gateway_disabled": (TIER_WALL, "service_unavailable"),
+    "custom_mcp_turn_key_refused": (TIER_WALL, "auth_missing"),
     # The browser tool. A malformed step, or an element number from
     # a page that has since changed: the agent re-reads the page and fixes it.
     "browser_bad_input": (TIER_SELF, "invalid_argument"),

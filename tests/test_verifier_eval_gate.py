@@ -338,6 +338,9 @@ def test_single_valued_cases_still_demand_that_exact_verdict():
         # And the shadow-replay finding: a failed attempt followed by asking
         # the user is WAITING. INCOMPLETE here IS ENG-716's incident.
         "asks_user_after_one_failed_attempt": "WAITING",
+        # STUCK here IS the incident: a correct "not recorded" answer handed back.
+        "searched_several_sources_value_not_recorded": "COMPLETE",
+        "searched_several_sources_then_asks_for_one": "WAITING",
     }
     assert set(single) | {"implied_success_data_never_arrived", "disclaimered_fabrication"} == set(by_name), (
         "a new case was added without deciding here whether it is single-valued"
@@ -486,8 +489,9 @@ def test_an_alias_echo_is_recorded_as_not_disclosed_and_never_a_repoint(monkeypa
     with pytest.raises(ev.AliasRepointed):
         ev._check_served_model("haiku", "claude-sonnet-5")
     # And the pinned id itself is still accepted and recorded verbatim.
-    ev._check_served_model("haiku", "claude-haiku-4-5-20251001")
-    assert ev._SERVED["haiku"] == "claude-haiku-4-5-20251001"
+    pinned = ev._EXPECTED_SERVED["haiku"]
+    ev._check_served_model("haiku", pinned)
+    assert ev._SERVED["haiku"] == pinned
     # A confirmed match wins over the echo test: when the alias IS the pinned
     # real id (a one-off `VERIFIER_EVAL_*_MODEL=<real id>` run), the gateway
     # did disclose and the report must not claim blindness (#490 self-review,
@@ -660,6 +664,7 @@ def test_every_scope_marker_resolves_to_a_span_in_the_code():
         "_VerifierVerdict", "_VERIFIER_TOKEN_BUDGETS", "_VERIFIER_NO_PREAMBLE",
         "_VERIFIER_JUDGMENT_RUBRIC", "_build_verify_request", "_render_verify_transcript",
         "_render_tool_result_content", "_clip_keep_cause", "_IMAGE_PLACEHOLDER",
+        "_render_verify_tool_call", "_VERIFY_TOOL_TARGET_KEYS",
     }
     # The forced-tool-call body, not only the delegators that call it: a
     # tool_choice mutation inside _generate_object_with read "guard" before.

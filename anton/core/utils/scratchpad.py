@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple
 from pydantic import BaseModel, ConfigDict
 
 from anton.core.backends.sandbox import cell_sandbox_of, validate_pad_name
+from anton.core.settings import UncheckedMode
 from anton.core.tools.registry import ToolOutcome
 from anton.core.utils.write_check import (
     PACKAGE_FILE_SUFFIXES,
@@ -23,9 +24,11 @@ from anton.core.utils.write_check import (
     HttpWriteRule,
     ProjectSnapshot,
     SqlWrite,
+    UncheckedCause,
     find_cell_writes,
     snapshot_project_files,
 )
+from anton.utils.datasources import scrub_output
 
 if TYPE_CHECKING:
     from anton.core.backends.manager import ScratchpadManager
@@ -34,11 +37,16 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# The reason a page-builder step carries when it did not run: an exec the
+# write check would have held for a card, refused because the page builder
+# only reads (`hold_unapproved_write`), or a reset or removal of a
+# scratchpad, refused whatever the setting (`handle_scratchpad`).
+WRITE_REFUSED_READ_ONLY = "write_refused_read_only"
 # Reasons a scratchpad exec result carries when its cell never ran, so a
 # caller that records executed cells can tell them from a cell that did
 # (`discovery.engine`, `generate_artifact.engine._run_loop` and the turn's
 # hand-back report).
-CELL_NOT_RUN_REASONS = frozenset({"new_scratchpad_challenged", "write_not_approved"})
+CELL_NOT_RUN_REASONS = frozenset({"new_scratchpad_challenged", "write_not_approved", WRITE_REFUSED_READ_ONLY})
 
 # Every `action` the scratchpad tool takes, in the order its schema lists them.
 SCRATCHPAD_ACTIONS: tuple[str, ...] = ("exec", "view", "reset", "remove", "dump", "install")
@@ -70,9 +78,17 @@ def fill_in_scratchpad_action(tc_input: dict) -> None:
 
 
 RefusalCause = Literal["cancelled", "timeout", "unavailable", "error", "unanswered_earlier"]
+# Whose step a scratchpad call runs: the chat agent's, or the page builder's
+# (`generate_artifact`), which only reads. Only the builder's own loops pass
+# "page_builder"; nothing reads it from a tool call's input.
+CardOrigin = Literal["chat", "page_builder"]
 # What a logged decision says came of a held cell: "stopped" when the turn
-# ended while its card waited, so no refusal went back to the model.
-DecisionStatus = RefusalCause | Literal["approved", "not_held", "stopped"]
+# ended while its card waited, so no refusal went back to the model;
+# "not_held_unchecked" when `write_approval_unchecked` let it run with no card;
+# "refused_read_only" when a page-builder cell would have needed a card and
+# was refused with none, or the page builder's reset or removal of a
+# scratchpad was refused (`log_builder_pad_refusal`).
+DecisionStatus = RefusalCause | Literal["approved", "not_held", "not_held_unchecked", "stopped", "refused_read_only"]
 
 _WHY = {
     "cancelled": "they declined it",
@@ -80,6 +96,22 @@ _WHY = {
     "unavailable": "there is no way to ask them here",
     "error": "the approval request failed",
     "unanswered_earlier": "an earlier approval request in this turn went unanswered",
+}
+
+
+# What the refusal tells the model to tell the user. The card of an approval
+# no one gave in time is closed and can't be approved any more, so the user
+# asks again when they can answer it.
+_ASK_AGAIN = (
+    "Tell the user what the step would change, that no one approved it in time so it didn't run, and that "
+    "they can ask again when they can answer the approval card."
+)
+_NEXT: dict[RefusalCause, str] = {
+    "cancelled": "Tell the user what the step would change and that it needs their approval.",
+    "timeout": _ASK_AGAIN,
+    "unavailable": "Tell the user what the step would change and that it needs their approval.",
+    "error": "Tell the user what the step would change and that it needs their approval.",
+    "unanswered_earlier": _ASK_AGAIN,
 }
 
 
@@ -113,6 +145,8 @@ class WriteGate:
     unanswered: bool = False
     http_rules: tuple[HttpWriteRule, ...] = ()
     relayed_hosts: frozenset[str] = frozenset()
+    # Which cells that run code the check can't read wait (`write_approval_unchecked`).
+    unchecked: UncheckedMode = "all"
 
     async def begin_turn(self, *, manager: ScratchpadManager) -> None:
         self.unanswered = False
@@ -132,14 +166,20 @@ class WriteGate:
 
 
 class WriteApprovalDecision(BaseModel):
-    """One logged decision: what a held cell would change and what came of it.
-    Never the code or the statement itself."""
+    """One logged decision: what a held cell would change, what came of it,
+    and whose step it was (`origin`). Never the code or the statement itself."""
 
     model_config = ConfigDict(frozen=True)
 
     kinds: tuple[str, ...]
     count: int
     status: DecisionStatus
+    # No default, so the logged line names it on every decision.
+    origin: CardOrigin
+    # For "not_held_unchecked": the setting's value, and the kinds of the
+    # reasons the card would have given.
+    mode: UncheckedMode | None = None
+    causes: tuple[str, ...] = ()
 
 
 def _inert(text: str) -> str:
@@ -177,6 +217,21 @@ def _shown_path(path: str) -> str:
     if path.isprintable() and "\\" not in path and not path.startswith(("'", '"')):
         return path
     return repr(path)
+
+
+def _script_span(name: str) -> str:
+    """A script's name as the card's prose names it: as a path is named
+    (`_shown_path`), with its comment marks split (`_inert`), in a code
+    span. The agent picks the name, the path of the script it saves, so a
+    line break in it would end the span and write prose of its own, and a
+    `<!--` in it would hide the rest of the card."""
+    return _code_span(_inert(_shown_path(name)))
+
+
+def _script_in(name: str) -> list[str]:
+    """The card's line for the script a write sits in, after the code or
+    the statement it quotes; none for a write the step's own code makes."""
+    return [f"It's in {_script_span(name)}.", ""] if name else []
 
 
 def _wholes(change: FileChange) -> str:
@@ -279,7 +334,8 @@ def _file_lines(change: FileChange, *, also: bool = False) -> list[str]:
     path it names, or the code that picks the path when it runs. With
     `also`, the change raises no card on its own, but the Approve runs it
     too. A change to a SQLite or DuckDB file names the file and quotes each
-    statement it runs, as a SQL write's statements are quoted."""
+    statement it runs, as a SQL write's statements are quoted. When a script
+    the step saves makes the change, the card names it (`FileChange.script`)."""
     would = "This step would also" if also else "This step would"
     if change.statements:
         files = "this database file" if len(change.paths) == 1 else "these database files"
@@ -287,7 +343,7 @@ def _file_lines(change: FileChange, *, also: bool = False) -> list[str]:
                  "It would run:", ""]
         for write in change.statements:
             lines += [_fence(_statement_text(write)), ""]
-        return lines
+        return lines + _script_in(change.script)
     lead = f"{would} {'append to' if change.action == 'append' else change.action}"
     lines: list[str] = []
     wholes = _wholes(change)
@@ -297,6 +353,9 @@ def _file_lines(change: FileChange, *, also: bool = False) -> list[str]:
         lines += [f"{lead}:", "", _fence("\n".join(_shown_path(p) for p in change.paths)), ""]
     if not (wholes or change.paths):
         lines += [f"{lead} a file or folder it picks when it runs, in this code:", "", _fence(change.call), ""]
+        lines += _script_in(change.script)
+    elif change.script:
+        lines += [f"It's this line in {_script_span(change.script)}:", "", _fence(change.call), ""]
     return lines
 
 
@@ -320,24 +379,30 @@ def _request_lines(request: HttpWrite) -> list[str]:
         lines = [f"This step would send {method} to:", "", _fence(_shown_path(request.url)), "", _fence(request.call), ""]
     if request.method_code is not None:
         lines += [f"The code decides the request's method when it runs{_run_time_from(request.method_code)}.", ""]
-    return lines
+    return lines + _script_in(request.script)
 
 
-def _card_prompt(writes: CellWrites) -> str:
+def _card_prompt(writes: CellWrites, code: str = "") -> str:
     """The card: every statement, file change and request the step would
     make, whole, since one Approve runs them all. Statements, paths, URLs and
-    code go in fences, so Cowork's Markdown shows them as written."""
+    code go in fences, so Cowork's Markdown shows them as written. A script's
+    name goes in a code span, written as a path is (`_script_span`). A step
+    the check can't read also shows its `code`, so the person can judge it."""
     lines = ["**Approve this change?**", ""]
+    if writes.scripts and not writes.unchecked:
+        lines += [_scripts_line(writes.scripts), ""]
     if writes.sql:
         lines += ["This step would change data in a connected source:", ""]
         for write in writes.sql:
             lines += [_fence(_statement_text(write)), ""]
+            lines += _script_in(write.script)
         if any(write.run_time_parts for write in writes.sql):
             lines += ["A part in braces, `{...}`, is the code that fills in that value when the step runs.", ""]
     for call in writes.calls:
         lines += [f"This step would {_CALL_VIA[call.via]}:", "", _fence(call.call), ""]
         if call.runs and call.runs != call.call:
             lines += ["That call runs:", "", _fence(call.runs), ""]
+        lines += _script_in(call.script)
     for change in writes.held_files:
         lines += _file_lines(change)
     # An append, or an overwrite of a file the agent owns, raises no card on
@@ -349,14 +414,70 @@ def _card_prompt(writes: CellWrites) -> str:
     later = [*writes.http, *(w for change in writes.files for w in change.statements)]
     if any(w.run_time_parts for w in later) and not any(w.run_time_parts for w in writes.sql):
         lines += ["A part in braces, `{...}`, is the code that fills in that value when the step runs.", ""]
-    shown = [*(p for change in writes.files for p in change.paths), *(r.url for r in writes.http)]
+    shown = [*(p for change in writes.files for p in change.paths), *(r.url for r in writes.http),
+             *_card_scripts(writes)]
     if any(_shown_path(p) != p for p in shown):
         lines += ["A name in quotes is written with escapes, as Python writes it: `\\n` is a line break "
                   "and `\\\\` a backslash.", ""]
     if writes.unchecked:
         lines += ["This step can't be checked before it runs.", ""]
+        lines += _cause_lines(writes)
+        try:
+            shown = _fence(scrub_output(code)) if code.strip() else ""
+        except Exception as exc:
+            # Leave the code off rather than lose the card or show it unscrubbed.
+            logger.warning("write approval: the card's code failed (%s)", type(exc).__name__)
+            shown = ""
+        if shown:
+            lines += ["The step's code:", "", shown, ""]
     lines.append("It runs only if you approve. Cancel, Skip or no answer stops it.")
     return "\n".join(lines)
+
+
+def _scripts_line(scripts: tuple[str, ...]) -> str:
+    """The card's line for the scripts a step saves and runs whose text the
+    check read (`CellWrites.scripts`)."""
+    if len(scripts) == 1:
+        return (f"This step saves the script {_script_span(scripts[0])} and runs it. The check read the script, "
+                "so this card shows what it would change.")
+    names = ", ".join(_script_span(s) for s in scripts[:-1]) + f" and {_script_span(scripts[-1])}"
+    return (f"This step saves the scripts {names} and runs them. The check read the scripts, "
+            "so this card shows what they would change.")
+
+
+def _card_scripts(writes: CellWrites) -> list[str]:
+    """Every script name the card shows: in its scripts line, which a step
+    the check can't read whole doesn't get, and in the line under each write
+    a script makes."""
+    lined = () if writes.unchecked else writes.scripts
+    return [*lined, *(w.script for w in (*writes.sql, *writes.calls, *writes.files, *writes.http) if w.script)]
+
+
+_WHOLE_STEP_CAUSES = {
+    "restart": "The scratchpad starts again before this step, and an earlier step may have written a file "
+               "Python runs as it starts.",
+    "limit": "Its code goes too deep for the check to follow all of it.",
+    "failed": "The check failed on this step.",
+}
+
+
+def _cause_lines(writes: CellWrites) -> list[str]:
+    """Why the check couldn't read the step, each with the line it quotes."""
+    lines: list[str] = []
+    for cause in writes.causes:
+        if cause.kind in _WHOLE_STEP_CAUSES:
+            lines += [_WHOLE_STEP_CAUSES[cause.kind], ""]
+            if cause.code:
+                lines += ["The check stopped at:", "", _fence(cause.code), ""]
+        elif cause.kind == "uses" and cause.name and cause.earlier:
+            lines += [f"It uses {_code_span(cause.name)}, which code an earlier step ran may have set. "
+                      "The check couldn't read that code:", "", _fence(cause.earlier), ""]
+        elif cause.kind == "uses" and cause.name:
+            lines += [f"It uses {_code_span(cause.name)}, which code an earlier step ran may have set. "
+                      "The check couldn't read that code.", ""]
+        elif cause.code:
+            lines += ["It runs code the check can't read:", "", _fence(cause.code), ""]
+    return lines
 
 
 def _refusal(writes: CellWrites, cause: RefusalCause) -> ToolOutcome:
@@ -368,18 +489,74 @@ def _refusal(writes: CellWrites, cause: RefusalCause) -> ToolOutcome:
             f"Not run: this step would {_summary(writes)}. That needs the user's approval, "
             f"and {_WHY[cause]}. Nothing in this cell ran. The user didn't approve this "
             "change, so it must not be made another way: don't rewrite the cell, build the "
-            "statement, path or URL at run time, or use another tool for it. Tell the user what "
-            "the step would change and that it needs their approval."
+            f"statement, path or URL at run time, or use another tool for it. {_NEXT[cause]}"
         ),
         ok=True,
         reason="write_not_approved",
     )
 
 
-async def _ask_approval(session: ChatSession, writes: CellWrites) -> RefusalCause | None:
+@dataclass
+class ReadOnlyRefusal(ToolOutcome):
+    """The gate's refusal of a page-builder cell that would have needed a
+    card (`_read_only_refusal`). `change` is what the cell would have
+    changed, in the refusal's words, so the builder's result can name the
+    step it skipped."""
+
+    change: str = ""
+
+
+def _carried_over_only(*, writes: CellWrites) -> bool:
+    """Whether every reason the check held the cell is carried over from an
+    earlier step: the cell uses a name that code an earlier step ran may
+    have set, and the check couldn't read that code (`UncheckedCause` kind
+    `uses`). Nothing else holds it: no write it reads, no code it runs
+    itself, no restart and no depth limit."""
+    return (
+        bool(writes.causes)
+        and all(cause.kind == "uses" for cause in writes.causes)
+        and not (writes.unread_here or writes.stopped)
+        and not writes.model_copy(update={"unchecked": False, "causes": ()}).needs_approval()
+    )
+
+
+def _read_only_refusal(*, writes: CellWrites) -> ReadOnlyRefusal:
+    """A page-builder cell that would have needed a card, refused with no
+    card and no wait: the page builder only reads. It names what the cell
+    would change as the chat's refusal does (`_summary`). A hold carried
+    over from an earlier step (`_carried_over_only`) leaves the builder a
+    way to read the same data again; any other hold doesn't. "Not run:"
+    opens it, as it opens every cell that never ran."""
+    change = _summary(writes)
+    if _carried_over_only(writes=writes):
+        names = ", ".join(dict.fromkeys(_code_span(cause.name) for cause in writes.causes if cause.name))
+        uses = "what code an earlier step ran may have set" + (f" ({names})" if names else "")
+        next_step = (
+            f"The check held it only because it uses {uses}, and the check couldn't read that code. You may "
+            "read the same data again in code that doesn't call into that earlier code."
+        )
+    else:
+        next_step = (
+            "Don't rewrite or retry this step another way: don't build the statement, path or URL at run "
+            "time, and don't use another tool for it."
+        )
+    return ReadOnlyRefusal(
+        content=(
+            f"Not run: the page builder only reads data, and this step would {change}, which needs the "
+            f"user's approval. Nothing in this cell ran. {next_step} Continue from the data already "
+            "gathered or available from the chat, and name any data you couldn't get when you finish."
+        ),
+        # ok=True: as for a refused card, a refusal is no tool failure.
+        ok=True,
+        reason=WRITE_REFUSED_READ_ONLY,
+        change=change,
+    )
+
+
+async def _ask_approval(session: ChatSession, writes: CellWrites, code: str) -> RefusalCause | None:
     """Ask Approve or Cancel for a held cell. None when the user picks Approve, else why not."""
     return await ask_approval_card(
-        session, _card_prompt(writes),
+        session, _card_prompt(writes, code),
         approve_detail="Run this step once", cancel_detail="Leave the data and files as they are",
     )
 
@@ -462,29 +639,79 @@ async def ask_approval_choice(
     return ApprovalChoice(None, "error")
 
 
-def _log_decision(*, writes: CellWrites, status: DecisionStatus) -> None:
-    """Log what came of a cell: for one that ran with no card, the changes
-    it was let make (appends, and overwrites of the agent's own files);
-    otherwise what its card held."""
-    if status == "not_held":
+def _log_decision(
+    *, writes: CellWrites, status: DecisionStatus, origin: CardOrigin, mode: UncheckedMode | None = None,
+) -> None:
+    """Log what came of a cell and whose step it was (`origin`): for one
+    that ran with no card, the changes it was let make (appends, and
+    overwrites of the agent's own files), and, for one
+    `write_approval_unchecked` let run (`mode`), the setting and the kinds
+    of its reasons; otherwise what its card held, or would have held for a
+    page-builder cell refused with no card."""
+    if status in ("not_held", "not_held_unchecked"):
         kinds = tuple(sorted({f.action for f in writes.not_held_files}))
         count = len(writes.not_held_files)
     else:
         kinds, count = writes.kinds(), len(writes.sql) + len(writes.calls) + len(writes.held_files) + len(writes.http)
-    decision = WriteApprovalDecision(kinds=kinds, count=count, status=status)
-    # WARNING: hosts log at WARNING by default, and this line is the record of
-    # a held write.
-    logger.warning("write approval: %s", decision.model_dump_json())
+    causes = tuple(dict.fromkeys(c.kind for c in writes.causes)) if mode is not None else ()
+    _write_decision_line(decision=WriteApprovalDecision(
+        kinds=kinds, count=count, status=status, origin=origin, mode=mode, causes=causes,
+    ))
 
 
-async def hold_unapproved_write(session: ChatSession, *, pad, code: str) -> ToolOutcome | None:
+def _write_decision_line(*, decision: WriteApprovalDecision) -> None:
+    """Log one decision. WARNING: hosts log at WARNING by default, and this
+    line is the record of a held write. `origin` shows on every line; `mode`
+    and `causes` only on a "not_held_unchecked" line."""
+    logger.warning("write approval: %s", decision.model_dump_json(exclude_defaults=True))
+
+
+def log_builder_pad_refusal(*, action: str) -> None:
+    """Log a page-builder reset or removal of a scratchpad, which
+    `handle_scratchpad` refuses whatever the write approval setting, on the
+    line a refused page-builder cell gets (`_log_decision`)."""
+    _write_decision_line(decision=WriteApprovalDecision(
+        kinds=(action,), count=1, status="refused_read_only", origin="page_builder",
+    ))
+
+
+def _unchecked_hold_dropped(writes: CellWrites, mode: UncheckedMode) -> bool:
+    """Whether `write_approval_unchecked` lets a cell held because the check
+    can't read all of it run with no card: under `own`, when the hold is
+    carried from code an earlier cell ran or from a restart, not code the
+    cell itself runs; under `off`, whatever it comes from. Never when the
+    check stopped short (`CellWrites.stopped`) or the cell writes a startup
+    hook, which every later Python process runs unchecked, and never when
+    the cell holds for anything else, so a card that shows, shows whole."""
+    if mode == "all" or not writes.unchecked or writes.stopped or writes.writes_startup_hook:
+        return False
+    if mode == "own" and writes.unread_here:
+        return False
+    return not writes.model_copy(update={"unchecked": False, "causes": ()}).needs_approval()
+
+
+async def hold_unapproved_write(
+    session: ChatSession, *, pad, code: str, origin: CardOrigin = "chat",
+) -> ToolOutcome | None:
     """Hold a cell that changes a database, existing files, or data behind
     an HTTP API until the user approves it. None when the cell may run;
     otherwise the refusal to return in its place, before any of it runs.
 
     Only sessions with a `WriteGate` (the `write_approval` setting) check
     anything. A check that fails asks too, since it can't clear the cell.
+    `write_approval_unchecked` lets a cell held only because the check
+    can't read all of it run (`_unchecked_hold_dropped`).
+
+    `origin` says whose step it is. The page builder only reads, so where a
+    chat cell would get its card, a page-builder cell is refused with none
+    (`_read_only_refusal`): no question, no wait, and `gate.unanswered`
+    neither read nor set. A builder cell that a chat cell's checks would let
+    run with no card still runs.
     """
+    # Drop code to run that an earlier check left for a cell that never ran.
+    expect = getattr(pad, "expect_run", None)
+    if callable(expect):
+        expect(code, None)
     gate = getattr(session, "_write_gate", None)
     if not isinstance(gate, WriteGate):
         return None
@@ -495,15 +722,19 @@ async def hold_unapproved_write(session: ChatSession, *, pad, code: str) -> Tool
         # that failed stopped is the line the boot read from the traceback, not
         # from its text, which the cell shapes; None where the runtime doesn't
         # say. A cell whose process ended has the pad start a new one before
-        # the next cell. Built inside the try: a value `EarlierCell` refuses
-        # gets the card too.
+        # the next cell. A cell that gives the line it stopped at stopped on
+        # an error, whatever its `error` says. A cell the pad ran as the code
+        # its check handed it says so (`Cell.ran_checked`). Built inside the
+        # try: a value `EarlierCell` refuses gets the card too.
         earlier = (
             *(EarlierCell(code=cell.code, errored=cell.errored, stopped_at=cell.stopped_at,
-                          ended_process=cell.ended_process)
+                          ended_process=cell.ended_process, ran_checked=cell.ran_checked)
               for cell in getattr(pad, "compacted_cells", ())),
-            *(EarlierCell(code=cell.code, errored=bool(getattr(cell, "error", None)),
+            *(EarlierCell(code=cell.code,
+                          errored=bool(getattr(cell, "error", None)) or getattr(cell, "stopped_at", None) is not None,
                           stopped_at=getattr(cell, "stopped_at", None),
-                          ended_process=getattr(cell, "ended_process", False) is True)
+                          ended_process=getattr(cell, "ended_process", False) is True,
+                          ran_checked=getattr(cell, "ran_checked", False) is True)
               for cell in getattr(pad, "cells", ()) or ()),
         )
         if earlier and getattr(pad, "process_running", True) is False:
@@ -513,11 +744,17 @@ async def hold_unapproved_write(session: ChatSession, *, pad, code: str) -> Tool
             earlier = (*earlier[:-1], earlier[-1].model_copy(update={"ended_process": True}))
         writes = await asyncio.to_thread(
             find_cell_writes, code=code, earlier=earlier, snapshots=gate.snapshots, http_rules=gate.http_rules,
+            swaps=getattr(pad, "runs_checked_code", False) is True,
         )
     except Exception as exc:
         # The type only, as for a failed question.
         logger.warning("write approval: the check failed (%s)", type(exc).__name__)
-        writes = CellWrites(unchecked=True)
+        # `stopped`: a check that read nothing can't clear the cell, whatever the setting.
+        writes = CellWrites(unchecked=True, stopped=True, causes=(UncheckedCause(kind="failed"),))
+    # The pad runs only the script text the check read, whether the cell
+    # runs with no card or on an Approve.
+    if callable(expect):
+        expect(code, writes.run_code)
     if gate.relayed_hosts and writes.http:
         # The write relay holds a request to a host it relays and raises its
         # own card through approve_held_write, so a second card here would
@@ -528,17 +765,27 @@ async def hold_unapproved_write(session: ChatSession, *, pad, code: str) -> Tool
 
         kept = tuple(w for w in writes.http if not held_by_relay(w, gate.relayed_hosts))
         writes = writes.model_copy(update={"http": kept})
+    # After the relay's requests are left out: a request the relay holds
+    # doesn't keep the cell's card on its own.
+    if _unchecked_hold_dropped(writes, gate.unchecked):
+        _log_decision(writes=writes, status="not_held_unchecked", origin=origin, mode=gate.unchecked)
+        return None
     if not writes.needs_approval():
         if writes.not_held_files:
-            _log_decision(writes=writes, status="not_held")
+            _log_decision(writes=writes, status="not_held", origin=origin)
         return None
+    if origin == "page_builder":
+        # The point a chat cell's card is asked, after every waiver above and
+        # before the turn's unanswered-card memory (`ask_approval_choice`).
+        _log_decision(writes=writes, status="refused_read_only", origin=origin)
+        return _read_only_refusal(writes=writes)
     try:
-        cause = await _ask_approval(session, writes)
+        cause = await _ask_approval(session, writes, code)
     except asyncio.CancelledError:
         # Stop, or the host ending the turn, while the card waited.
-        _log_decision(writes=writes, status="stopped")
+        _log_decision(writes=writes, status="stopped", origin=origin)
         raise
-    _log_decision(writes=writes, status=cause or "approved")
+    _log_decision(writes=writes, status=cause or "approved", origin=origin)
     if cause is None:
         return None
     return _refusal(writes, cause)
@@ -812,7 +1059,7 @@ def observe_scratchpad_cell(session, name: str, cell) -> None:
         )
 
 
-async def prepare_scratchpad_exec(session: ChatSession, tc_input: dict):
+async def prepare_scratchpad_exec(session: ChatSession, tc_input: dict, *, origin: CardOrigin = "chat"):
     """Validate and prepare a scratchpad exec call.
 
     Returns (pad, code, description, estimated_time, estimated_seconds) or
@@ -826,7 +1073,9 @@ async def prepare_scratchpad_exec(session: ChatSession, tc_input: dict):
     (CLI) and the inline streaming exec in `ChatSession.turn_stream` (cowork)
     both call it — so the single-scratchpad guard and the pre-execute ACC
     events live here, not in `handle_scratchpad` (which the streaming path
-    bypasses).
+    bypasses). `origin` says whose step it is: the page builder's loops
+    pass "page_builder" through `handle_scratchpad`; every other path,
+    the streaming one included, is the chat's.
     """
     name = tc_input.get("name", "")
     code = tc_input.get("code", "")
@@ -929,7 +1178,7 @@ async def prepare_scratchpad_exec(session: ChatSession, tc_input: dict):
     pad = await session._scratchpads.get_or_create(name)
 
     # Before the installs, so a refused cell installs nothing either.
-    held = await hold_unapproved_write(session, pad=pad, code=code)
+    held = await hold_unapproved_write(session, pad=pad, code=code, origin=origin)
     if held is not None:
         return held
 

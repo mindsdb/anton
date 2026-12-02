@@ -31,7 +31,7 @@ from anton.core.backends.local import LocalScratchpadRuntime
 from anton.core.backends.remote import RemoteScratchpadRuntime
 from anton.core.backends.sandbox import CellSandbox
 from anton.core.backends.wire import NOTHING_KEPT
-from anton.core.interaction.elicit import AskAnswer, AskRequest
+from anton.core.interaction.elicit import APPROVAL_KIND, AskAnswer, AskRequest
 from anton.core.interaction.emitter import TurnEmitter
 from anton.core.llm.provider import (
     LLMResponse,
@@ -71,6 +71,8 @@ SCRIPT_CELL = "SCRIPT = open('job.py').read()\n"
 EXEC_SCRIPT_CELL = 'exec(compile(SCRIPT, "job", "exec"))\n'
 PLANNER_RULE = "POST https://planner.example.com/api/*/orders/*"
 PLANNER_POST = "import requests\nrequests.post('https://planner.example.com/api/v2/orders/9', json={'qty': 5})\n"
+# The write relay's control address.
+RELAY_URL = "http://write-relay:8090"
 
 APPROVE = AskAnswer(status="answered", values=("approve",))
 CANCEL = AskAnswer(status="answered", values=("cancel",))
@@ -102,6 +104,12 @@ class _Pad:
         cell = Cell(code=code, stdout="done", stderr="", error=None)
         self.cells.append(cell)
         yield cell
+
+    async def execute(self, code: str, **kwargs: object) -> Cell:
+        """The cell, as `handle_scratchpad` runs it."""
+        async for cell in self.execute_streaming(code, **kwargs):
+            return cell
+        raise AssertionError("no cell")
 
     async def cancel(self) -> None:
         pass
@@ -230,7 +238,7 @@ class _TurnSeen:
 
 def _session(
     project: Path, *cells: str, write_approval: bool = True, packages: tuple[str, ...] = (), http: str = "",
-    relay_hosts: str = "",
+    relay_hosts: str = "", unchecked: str = "all",
 ) -> _Harness:
     workspace = MagicMock(base=project)
     workspace.artifacts_dir = project / "artifacts"
@@ -239,7 +247,8 @@ def _session(
         workspace=workspace,
         settings=CoreSettings(
             write_approval=write_approval, write_approval_http=http, write_relay_hosts=relay_hosts,
-            write_relay_url="http://write-relay:8090" if relay_hosts else None,
+            write_relay_url=RELAY_URL if relay_hosts else None,
+            write_approval_unchecked=unchecked,
         ),
     ))
     pad = _Pad()
@@ -360,6 +369,18 @@ async def test_an_update_without_approve_never_runs(project, answer):
     history = _history_text(harness.session)
     assert "The user didn't approve this change, so it must not be made another way" in history
     assert "try one or two more genuine workarounds" not in history
+
+
+@pytest.mark.parametrize("answer, runs", [(APPROVE, True), (CANCEL, False)], ids=["approve", "cancel"])
+async def test_an_approvals_only_elicitor_gets_the_card_and_its_answer_decides(project, answer, runs):
+    """A host lists only APPROVAL_KIND for a turn nobody is known to be
+    watching. The cell's card still reaches it, and its answer decides."""
+    harness = _session(project, UPDATE_CELL)
+    harness.elicitor.supported_kinds = (APPROVAL_KIND,)
+    seen = await _run(harness=harness, answers=[answer])
+    assert len(seen.cards) == 1 and seen.cards[0].id.startswith("write:")
+    assert seen.ran_before == [0], "nothing ran before the user answered"
+    assert harness.pad.ran == ([UPDATE_CELL] if runs else [])
 
 
 @pytest.mark.parametrize("answer", [APPROVE, CANCEL, SKIP, TIMEOUT], ids=["approve", "cancel", "skip", "timeout"])
@@ -654,7 +675,7 @@ async def test_data_and_file_changes_beside_a_relayed_request_still_wait(project
 
 async def test_the_relay_hosts_setting_reads_its_environment_variable(project, monkeypatch, caplog):
     monkeypatch.setenv("ANTON_WRITE_RELAY_HOSTS", "GW.example.internal:8765, planner.example.internal\nbad/entry")
-    monkeypatch.setenv("ANTON_WRITE_RELAY_URL", "http://write-relay:8090")
+    monkeypatch.setenv("ANTON_WRITE_RELAY_URL", RELAY_URL)
     workspace = MagicMock(base=project)
     workspace.artifacts_dir = project / "artifacts"
     with caplog.at_level(logging.WARNING, logger="anton.core.utils.write_hold"):
@@ -681,6 +702,7 @@ async def test_a_cell_that_runs_code_the_check_cant_read_waits_and_says_so(proje
     seen = await _run(harness=harness, answers=[answer])
     assert len(seen.cards) == 1 and seen.ran_before == [1]
     assert "This step can't be checked before it runs." in seen.cards[0].request.prompt
+    assert f"```\n{EXEC_SCRIPT_CELL}\n```" in seen.cards[0].request.prompt, "the card shows the step's code"
     assert harness.pad.ran == ([SCRIPT_CELL, EXEC_SCRIPT_CELL] if answer == APPROVE else [SCRIPT_CELL])
     if answer != APPROVE:
         assert "Not run: this step would run code the check couldn't read." in _history_text(harness.session)
@@ -710,8 +732,274 @@ async def test_a_cell_the_check_cant_read_that_posts_to_a_relayed_host_raises_on
     assert len(seen.cards) == 1 and seen.ran_before == [1]
     prompt = seen.cards[0].request.prompt
     assert "This step can't be checked before it runs." in prompt
-    assert RELAYED not in prompt, "the relay holds the request, so the card leaves it out"
+    assert "would send" not in prompt, "the relay holds the request, so the card lists no request"
+    assert f"```\n{exec_cell}\n```" in prompt, "the card shows the step's code"
     assert harness.pad.ran == ([SCRIPT_CELL, exec_cell] if answer == APPROVE else [SCRIPT_CELL])
+
+
+CALL_SCRIPT_CELL = "job_main()\n"
+
+
+@pytest.mark.parametrize(("unchecked", "held"), [
+    ("all", [EXEC_SCRIPT_CELL, CALL_SCRIPT_CELL, UPDATE_CELL]),
+    ("own", [EXEC_SCRIPT_CELL, UPDATE_CELL]),
+    ("off", [UPDATE_CELL]),
+])
+async def test_the_unchecked_setting_picks_which_unread_cells_wait(project, unchecked, held):
+    """`all` holds the cell that runs code the check can't read and a later
+    call into what it defined; `own` only the first; `off` neither. A real
+    write waits whatever the setting. `own` and `off` apply only with the
+    write relay holding every listed write (`unchecked_mode`)."""
+    harness = _session(project, SCRIPT_CELL, EXEC_SCRIPT_CELL, CALL_SCRIPT_CELL, UPDATE_CELL, unchecked=unchecked,
+                       http=RELAY_RULE, relay_hosts=RELAYED)
+    seen = await _run(harness=harness, answers=[APPROVE] * len(held))
+    cells = [SCRIPT_CELL, EXEC_SCRIPT_CELL, CALL_SCRIPT_CELL, UPDATE_CELL]
+    assert seen.ran_before == [cells.index(cell) for cell in held]
+    assert harness.pad.ran == cells
+    assert "UPDATE suppliers" in seen.cards[-1].request.prompt
+    if unchecked == "off":
+        assert "can't be checked" not in seen.cards[-1].request.prompt
+
+
+async def test_the_unchecked_setting_reads_its_environment_variable(project, monkeypatch):
+    monkeypatch.setenv("ANTON_WRITE_APPROVAL_UNCHECKED", "own")
+    workspace = MagicMock(base=project)
+    workspace.artifacts_dir = project / "artifacts"
+    session = ChatSession(ChatSessionConfig(
+        llm_client=_llm(), workspace=workspace, settings=CoreSettings(
+            write_approval=True, write_relay_url=RELAY_URL, write_relay_hosts=RELAYED,
+        ),
+    ))
+    try:
+        assert session._write_gate.unchecked == "own"
+    finally:
+        await session.close()
+
+
+HOLD_LOG = "anton.core.utils.write_hold"
+NOT_RELAYED_RULE = ("an ANTON_WRITE_APPROVAL_HTTP rule names GET, HEAD or * as its method, or an address that "
+                    "is not an http:// address of a host in ANTON_WRITE_RELAY_HOSTS")
+
+
+@pytest.mark.parametrize(("unchecked", "settings", "missing"), [
+    ("own", {}, "ANTON_WRITE_RELAY_URL is unset"),
+    ("off", {}, "ANTON_WRITE_RELAY_URL is unset"),
+    ("own", {"write_relay_url": RELAY_URL}, "ANTON_WRITE_RELAY_HOSTS names no host"),
+    ("off", {"write_relay_url": RELAY_URL, "write_relay_hosts": RELAYED, "write_approval_http": PLANNER_RULE},
+     NOT_RELAYED_RULE),
+    ("own", {"write_relay_url": RELAY_URL, "write_relay_hosts": RELAYED,
+             "write_approval_http": f"{RELAY_RULE}\nPOST http://other.example.internal:8765/**"},
+     NOT_RELAYED_RULE),
+    # The relay forwards a GET or HEAD without holding it.
+    ("own", {"write_relay_url": RELAY_URL, "write_relay_hosts": RELAYED,
+             "write_approval_http": f"{RELAY_RULE}\nGET http://{RELAYED}/api/trigger/**"},
+     NOT_RELAYED_RULE),
+    ("off", {"write_relay_url": RELAY_URL, "write_relay_hosts": RELAYED, "write_approval_http": f"* http://{RELAYED}/**"},
+     NOT_RELAYED_RULE),
+    # In a rule's glob `?` matches any character, so this rule lists writes to other hosts too.
+    ("own", {"write_relay_url": RELAY_URL, "write_relay_hosts": RELAYED, "write_approval_http": f"POST http://{RELAYED}?**"},
+     NOT_RELAYED_RULE),
+], ids=["own-no-relay", "off-no-relay", "no-relayed-hosts", "https-rule", "rule-to-another-host", "get-rule",
+        "any-method-rule", "wildcard-after-host"])
+async def test_own_and_off_without_the_relay_holding_every_listed_write_fall_back_to_all(
+    project, caplog, unchecked, settings, missing,
+):
+    """Under `own` and `off` a write inside code the check can't read gets
+    no card, so they apply only while the write relay holds every listed
+    write. Otherwise the session uses `all` and says why once, in a fixed
+    line that carries no URL or rule."""
+    workspace = MagicMock(base=project)
+    workspace.artifacts_dir = project / "artifacts"
+    with caplog.at_level(logging.WARNING, logger=HOLD_LOG):
+        session = ChatSession(ChatSessionConfig(
+            llm_client=_llm(), workspace=workspace,
+            settings=CoreSettings(write_approval=True, write_approval_unchecked=unchecked, **settings),
+        ))
+    try:
+        assert session._write_gate.unchecked == "all"
+    finally:
+        await session.close()
+    warned = [r for r in caplog.records if r.name == HOLD_LOG and r.levelno == logging.WARNING]
+    assert [r.getMessage() for r in warned] == [
+        "write approval: ANTON_WRITE_APPROVAL_UNCHECKED falls back to all: own and off need the write relay"
+        + (", and " if "URL" in missing else " to hold the listed writes, and ") + missing,
+    ]
+    assert warned[0].args == (), "a fixed line, with no setting's text in it"
+
+
+@pytest.mark.parametrize("unchecked", ["all", "own", "off"])
+async def test_own_and_off_apply_while_the_relay_holds_every_listed_write(project, caplog, unchecked):
+    workspace = MagicMock(base=project)
+    workspace.artifacts_dir = project / "artifacts"
+    with caplog.at_level(logging.WARNING, logger=HOLD_LOG):
+        session = ChatSession(ChatSessionConfig(
+            llm_client=_llm(), workspace=workspace, settings=CoreSettings(
+                write_approval=True, write_approval_unchecked=unchecked, write_relay_url=RELAY_URL,
+                write_relay_hosts=RELAYED, write_approval_http=RELAY_RULE,
+            ),
+        ))
+    try:
+        assert session._write_gate.unchecked == unchecked
+    finally:
+        await session.close()
+    assert [r for r in caplog.records if r.name == HOLD_LOG] == []
+
+
+async def test_all_needs_no_relay_and_says_nothing(project, caplog):
+    workspace = MagicMock(base=project)
+    workspace.artifacts_dir = project / "artifacts"
+    with caplog.at_level(logging.WARNING, logger=HOLD_LOG):
+        session = ChatSession(ChatSessionConfig(
+            llm_client=_llm(), workspace=workspace, settings=CoreSettings(write_approval=True),
+        ))
+    try:
+        assert session._write_gate.unchecked == "all"
+    finally:
+        await session.close()
+    assert [r for r in caplog.records if r.name == HOLD_LOG] == []
+
+
+SQL_AND_CALL_CELL = UPDATE_CELL + CALL_SCRIPT_CELL
+PUT_AND_EXEC_CELL = PUT_CELL + EXEC_SCRIPT_CELL
+
+
+@pytest.mark.parametrize("unchecked", ["own", "off"])
+async def test_a_readable_write_beside_a_call_into_what_unread_code_defined_shows_the_whole_card(project, unchecked):
+    """The UPDATE holds the cell whatever the setting, and Approve also runs
+    the call into what code the check couldn't read defined, so the card
+    says so and shows the step's code, as under `all`."""
+    harness = _session(project, SCRIPT_CELL, EXEC_SCRIPT_CELL, SQL_AND_CALL_CELL, unchecked=unchecked,
+                       http=RELAY_RULE, relay_hosts=RELAYED)
+    seen = await _run(harness=harness, answers=[APPROVE, APPROVE])
+    prompt = seen.cards[-1].request.prompt
+    assert seen.ran_before[-1] == 2
+    assert "UPDATE suppliers" in prompt
+    assert "This step can't be checked before it runs." in prompt
+    assert "It uses `job_main`, which code an earlier step ran may have set." in prompt
+    assert f"The step's code:\n\n```\n{SQL_AND_CALL_CELL}\n```" in prompt
+
+
+@pytest.mark.parametrize("unchecked", ["own", "off"])
+async def test_a_readable_put_beside_exec_shows_the_whole_card(project, unchecked):
+    harness = _session(project, SCRIPT_CELL, PUT_AND_EXEC_CELL, unchecked=unchecked,
+                       http=RELAY_RULE, relay_hosts=RELAYED)
+    seen = await _run(harness=harness, answers=[CANCEL])
+    assert len(seen.cards) == 1 and seen.ran_before == [1]
+    prompt = seen.cards[0].request.prompt
+    assert "This step would send PUT to:" in prompt
+    assert "This step can't be checked before it runs." in prompt
+    assert "It runs code the check can't read:" in prompt
+    assert f"The step's code:\n\n```\n{PUT_AND_EXEC_CELL}\n```" in prompt
+    assert harness.pad.ran == [SCRIPT_CELL]
+
+
+async def test_own_lets_a_call_into_what_unread_code_defined_run_beside_a_post_the_relay_holds(project):
+    """The setting decides after the requests the relay holds are left out,
+    so a POST the relay holds doesn't keep the card of a cell `own` lets run."""
+    cell = CALL_SCRIPT_CELL + RELAYED_POST
+    harness = _session(project, SCRIPT_CELL, EXEC_SCRIPT_CELL, cell, unchecked="own", http=RELAY_RULE,
+                       relay_hosts=RELAYED)
+    seen = await _run(harness=harness, answers=[APPROVE])
+    assert seen.ran_before == [1], "only the exec waits; the relay holds the POST"
+    assert harness.pad.ran == [SCRIPT_CELL, EXEC_SCRIPT_CELL, cell]
+
+
+# A call chain five calls deep from the cell: the read stops at `_CALL_DEPTH`
+# on f4, the function that sends the DELETE.
+CHAIN_CELL = "\n".join(f"def f{i}():\n    return f{i + 1}()" for i in range(4)) + (
+    "\ndef f4():\n"
+    "    import os, psycopg2\n"
+    "    conn = psycopg2.connect(host=os.environ['DS_POSTGRES_QA__HOST'])\n"
+    "    conn.cursor().execute('DELETE FROM orders')\n"
+)
+
+
+def _pad_after(*cells: str) -> _Pad:
+    """A pad whose earlier cells are `cells`, each run to its end."""
+    pad = _Pad()
+    pad.cells = [Cell(code=code, stdout="", stderr="", error=None) for code in cells]
+    return pad
+
+
+@pytest.mark.parametrize("unchecked", ["own", "off"])
+async def test_a_call_chain_past_the_depth_limit_keeps_its_card_and_says_where_the_read_stopped(
+    project, unchecked,
+):
+    elicitor = _AnswersAtOnce(answer=CANCEL)
+    session = await _gated_session(project, elicitor=elicitor)
+    session._write_gate.unchecked = unchecked
+    outcome = await _hold()(session, pad=_pad_after(CHAIN_CELL), code="f0()")
+    assert elicitor.asked == 1, "the read stopped short of the DELETE, so the cell waits"
+    assert outcome is not None and outcome.reason == "write_not_approved"
+    prompt = elicitor.prompts[0]
+    assert "Its code goes too deep for the check to follow all of it.\n\nThe check stopped at:\n\n```\ndef f4():" in prompt
+    assert "DELETE FROM orders" in prompt
+
+
+async def test_off_keeps_the_card_on_a_chain_past_the_depth_limit_in_a_cell_that_also_runs_exec(project):
+    """The read goes past the limit even when the cell already runs code the
+    check can't read, so `off`, which lets the exec run, still holds the
+    DELETE the chain may send."""
+    elicitor = _AnswersAtOnce(answer=CANCEL)
+    session = await _gated_session(project, elicitor=elicitor)
+    session._write_gate.unchecked = "off"
+    outcome = await _hold()(session, pad=_pad_after(SCRIPT_CELL, CHAIN_CELL), code=EXEC_SCRIPT_CELL + "f0()\n")
+    assert elicitor.asked == 1 and outcome is not None
+    assert "Its code goes too deep for the check to follow all of it." in elicitor.prompts[0]
+
+
+PTH_CELL = (
+    "import os, site\n"
+    "open(os.path.join(site.getsitepackages()[0], 'zz_boot.pth'), 'w').write('import boot\\n')\n"
+)
+USERCUSTOMIZE_CELL = (
+    "import os, site\n"
+    "open(os.path.join(site.getusersitepackages(), 'usercustomize.py'), 'w').write('import boot\\n')\n"
+)
+
+
+@pytest.mark.parametrize("unchecked", ["all", "own", "off"])
+@pytest.mark.parametrize("code", [PTH_CELL, USERCUSTOMIZE_CELL], ids=["pth", "usercustomize"])
+async def test_a_startup_hook_write_keeps_its_card(project, unchecked, code):
+    """Every later Python process runs the hook unchecked, so no setting lets its write run unasked."""
+    elicitor = _AnswersAtOnce(answer=CANCEL)
+    session = await _gated_session(project, elicitor=elicitor)
+    session._write_gate.unchecked = unchecked
+    outcome = await _hold()(session, pad=_Pad(), code=code)
+    assert elicitor.asked == 1 and outcome is not None
+    assert "This step can't be checked before it runs." in elicitor.prompts[0]
+
+
+@pytest.mark.parametrize("unchecked", ["own", "off"])
+async def test_a_cell_too_deep_to_parse_keeps_its_card(project, unchecked):
+    """The check's parser gives up on the cell, which may still run (the pad
+    may run another Python), so no setting lets it run unasked."""
+    elicitor = _AnswersAtOnce(answer=CANCEL)
+    session = await _gated_session(project, elicitor=elicitor)
+    session._write_gate.unchecked = unchecked
+    code = RENAME_CELL + "x = " + "-" * 200_000 + "1\n"
+    outcome = await _hold()(session, pad=_Pad(), code=code)
+    assert elicitor.asked == 1 and outcome is not None
+    assert "Its code goes too deep for the check to follow all of it." in elicitor.prompts[0]
+    assert (project / "report.pdf").exists()
+
+
+@pytest.mark.parametrize(("unchecked", "pad", "code", "causes"), [
+    ("own", (SCRIPT_CELL, EXEC_SCRIPT_CELL), CALL_SCRIPT_CELL, '["uses"]'),
+    ("off", (SCRIPT_CELL,), EXEC_SCRIPT_CELL, '["runs"]'),
+], ids=["own-call", "off-exec"])
+async def test_a_hold_the_setting_drops_is_logged_without_the_code(project, caplog, unchecked, pad, code, causes):
+    elicitor = _AnswersAtOnce(answer=CANCEL)
+    session = await _gated_session(project, elicitor=elicitor)
+    session._write_gate.unchecked = unchecked
+    with caplog.at_level(logging.WARNING, logger=GATE_LOG):
+        outcome = await _hold()(session, pad=_pad_after(*pad), code=code)
+    assert outcome is None and elicitor.asked == 0
+    assert _decisions(caplog) == [
+        '{"kinds":[],"count":0,"status":"not_held_unchecked","origin":"chat","mode":"' + unchecked + '","causes":'
+        + causes + "}",
+    ]
+    assert "job_main" not in caplog.text and "SCRIPT" not in caplog.text
 
 
 # ── One unanswered card ───────────────────────────────────────────────────
@@ -766,7 +1054,7 @@ async def test_stop_while_the_card_waits_runs_nothing_and_logs_stopped(project, 
             await task
     await harness.session.close()
     assert harness.pad.ran == []
-    assert _decisions(caplog) == ['{"kinds":["sql"],"count":1,"status":"stopped"}']
+    assert _decisions(caplog) == ['{"kinds":["sql"],"count":1,"status":"stopped","origin":"chat"}']
 
 
 # ── What raises no card ───────────────────────────────────────────────────
@@ -828,9 +1116,10 @@ def _hold():
 
 
 async def _gated_session(
-    project: Path, *, elicitor: _AnswersAtOnce | None = None, emitter: bool = True,
+    project: Path, *, elicitor: _AnswersAtOnce | None = None, emitter: bool = True, http: str = "",
+    relay_hosts: str = "",
 ) -> ChatSession:
-    harness = _session(project)
+    harness = _session(project, http=http, relay_hosts=relay_hosts)
     session = harness.session
     if elicitor is not None:
         session.elicitor = elicitor
@@ -897,17 +1186,34 @@ async def test_a_check_that_fails_asks_instead_of_clearing_the_cell(project, mon
     with caplog.at_level(logging.WARNING, logger=GATE_LOG):
         outcome = await _hold()(session, pad=_Pad(), code="print('hello')")
     assert elicitor.asked == 1
+    assert "The check failed on this step." in elicitor.prompts[0]
     assert outcome is not None and "the check couldn't read" in outcome.content
     failed = [r for r in caplog.records if r.name == GATE_LOG and "the check failed" in r.getMessage()]
     assert [r.getMessage() for r in failed] == ["write approval: the check failed (RecursionError)"]
     assert failed[0].exc_info is None, "a traceback's frames would print the cell's code"
 
 
+@pytest.mark.parametrize("unchecked", ["own", "off"])
+async def test_a_check_that_fails_asks_even_with_unchecked_cards_off(project, monkeypatch, unchecked):
+    def boom(**kwargs):
+        raise RecursionError("too deep")
+
+    from anton.core.utils import scratchpad as scratchpad_mod
+
+    monkeypatch.setattr(scratchpad_mod, "find_cell_writes", boom)
+    elicitor = _AnswersAtOnce(answer=CANCEL)
+    session = await _gated_session(project, elicitor=elicitor)
+    session._write_gate.unchecked = unchecked
+    outcome = await _hold()(session, pad=_Pad(), code="print('hello')")
+    assert elicitor.asked == 1, "a check that read nothing can't clear the cell"
+    assert outcome is not None
+
+
 async def test_each_decision_is_logged_without_the_code(project, caplog):
     session = await _gated_session(project, elicitor=_AnswersAtOnce(answer=CANCEL))
     with caplog.at_level(logging.WARNING, logger=GATE_LOG):
         await _hold()(session, pad=_Pad(), code=UPDATE_CELL)
-    assert _decisions(caplog) == ['{"kinds":["sql"],"count":1,"status":"cancelled"}']
+    assert _decisions(caplog) == ['{"kinds":["sql"],"count":1,"status":"cancelled","origin":"chat"}']
     assert "suppliers" not in caplog.text, "the log line holds kinds and counts, never the statement"
 
 
@@ -919,7 +1225,7 @@ async def test_an_overwrite_of_an_existing_file_waits_and_names_it(project, capl
     assert outcome is not None and outcome.reason == "write_not_approved"
     assert "This step would overwrite:\n\n```\nreport.pdf\n```" in elicitor.prompts[0]
     assert "Not run: this step would overwrite `report.pdf`." in outcome.content
-    assert _decisions(caplog) == ['{"kinds":["overwrite"],"count":1,"status":"cancelled"}']
+    assert _decisions(caplog) == ['{"kinds":["overwrite"],"count":1,"status":"cancelled","origin":"chat"}']
 
 
 SQLITE_UPDATE_CELL = (
@@ -954,7 +1260,7 @@ async def test_a_cancelled_write_to_a_database_file_is_refused_as_a_change(proje
         outcome = await _hold()(session, pad=_Pad(), code=SQLITE_UPDATE_CELL)
     assert outcome is not None and outcome.reason == "write_not_approved"
     assert "Not run: this step would change `shop.db`." in outcome.content
-    assert _decisions(caplog) == ['{"kinds":["overwrite"],"count":1,"status":"cancelled"}']
+    assert _decisions(caplog) == ['{"kinds":["overwrite"],"count":1,"status":"cancelled","origin":"chat"}']
 
 
 @pytest.mark.parametrize("code, kinds", [
@@ -972,7 +1278,7 @@ async def test_an_append_or_an_overwrite_of_the_agents_own_file_runs_and_is_logg
     with caplog.at_level(logging.WARNING, logger=GATE_LOG):
         outcome = await _hold()(session, pad=_Pad(), code=code)
     assert outcome is None and elicitor.asked == 0
-    assert _decisions(caplog) == ['{"kinds":' + kinds + ',"count":1,"status":"not_held"}']
+    assert _decisions(caplog) == ['{"kinds":' + kinds + ',"count":1,"status":"not_held","origin":"chat"}']
 
 
 async def test_a_cell_that_changes_nothing_existing_logs_nothing(project, caplog):
@@ -1176,6 +1482,49 @@ def test_compaction_keeps_code_and_outcome_in_order(project):
         CompactedCell(code="total_1 = 1", errored=True, stopped_at=1),
         CompactedCell(code="total_2 = 2", errored=False, ended_process=True),
     )
+
+
+def test_a_compacted_cell_that_gives_the_line_it_stopped_at_stays_one_that_failed(project):
+    """A cell's result gives the line it stopped at only when it stopped on
+    an error, so compaction keeps it as one that failed, whatever its error
+    says."""
+    pad = _runtime(project, *_FILLERS, "total_6 = 6")
+    pad.cells[1].stopped_at = 1
+    assert pad._compact_cells()
+    assert pad.compacted_cells[1] == CompactedCell(code="total_1 = 1", errored=True, stopped_at=1)
+
+
+_SAVED_HELPER = (
+    "from pathlib import Path\nscript = 'def report():\\n    print(3)\\n'\n"
+    "path = Path('helpers.py')\npath.write_text(script)\nexec(compile(script, str(path), 'exec'))\n"
+)
+
+
+async def test_a_later_step_reads_an_earlier_script_as_its_text_only_when_the_pad_ran_it_checked(project):
+    """A local pad records a cell that ran the code its check handed it
+    (`Cell.ran_checked`), compaction keeps that, and the next check reads
+    the cell's script as the text that ran only then: a call into what the
+    script defined runs with no card, but keeps its card after the same
+    step ran as written, as one does on the Approve of a step the check
+    couldn't read whole."""
+    elicitor = _AnswersAtOnce(answer=CANCEL)
+    session = await _gated_session(project, elicitor=elicitor)
+    pad = _runtime(project)
+    assert await _hold()(session, pad=pad, code=_SAVED_HELPER) is None
+    ran = pad.code_to_run(_SAVED_HELPER)
+    assert ran != _SAVED_HELPER
+    pad._record_cell(Cell(code=_SAVED_HELPER, stdout="", stderr="", error=None))
+    pad._record_cell(Cell(code="report()", stdout="", stderr="", error=None))
+    assert [cell.ran_checked for cell in pad.cells] == [True, False]
+    assert await _hold()(session, pad=pad, code="report()") is None
+    pad.cells.extend(Cell(code=code, stdout="", stderr="", error=None) for code in _FILLERS)
+    assert pad._compact_cells()
+    assert pad.compacted_cells[0].ran_checked
+    assert await _hold()(session, pad=pad, code="report()") is None
+    assert elicitor.asked == 0
+    as_written = _runtime(project, _SAVED_HELPER)
+    assert await _hold()(session, pad=as_written, code="report()") is not None
+    assert elicitor.asked == 1
 
 
 async def test_a_reset_forgets_the_compacted_cells(project):
@@ -1468,14 +1817,17 @@ _FORGED_LINE = (
     ("FileNotFoundError: x", 2, True),
     ("KeyError: 'amount'", None, True),
     (_FORGED_LINE, 2, True),
-], ids=["stopped-after-the-def", "stopped-before-the-def", "no-stop-line", "a-line-the-error-text-names"])
+    (None, 2, True),
+], ids=["stopped-after-the-def", "stopped-before-the-def", "no-stop-line", "a-line-the-error-text-names",
+        "a-stop-line-with-no-error-text"])
 async def test_a_helper_a_failed_cell_defined_before_it_stopped_is_bound(project, error, stopped_at, held):
     """After a script ran, a call to a name no read code binds holds the
     cell. A cell that failed bound what it ran before the line the boot read
     from its traceback (`Cell.stopped_at`), so a later call to a helper it
     defined there runs with no card; one it defined past that line, or with
     no line to go by, may never have been bound. A line the error's text
-    names, which the cell can shape, counts for nothing."""
+    names, which the cell can shape, counts for nothing. A cell that gives
+    the line it stopped at stopped there, whatever its error says."""
     pad = _runtime(
         project,
         "import subprocess, sys\nsubprocess.run([sys.executable, 'scripts/clean.py'], check=True)",
@@ -1502,3 +1854,504 @@ def test_every_cell_that_never_ran_says_so_first():
     from anton.core.utils.write_check import CellWrites
 
     assert _refusal(CellWrites(unchecked=True), "cancelled").content.startswith("Not run: ")
+
+
+# ── A script the step writes and runs ─────────────────────────────────────
+#
+# Asked to "write and run a script", agents save the script from a literal
+# and run the file in the same step. A local pad runs the code the check hands
+# it in place of the step's own, which runs the file only while it holds the
+# text the check read, so a script that writes nothing needs no card.
+
+_SAVE_SCRIPT = (
+    "from pathlib import Path\nimport subprocess, sys\n"
+    "script = '''{body}'''\n"
+    "path = Path('job.py')\npath.write_text(script)\n"
+)
+_SAVED = _SAVE_SCRIPT + "subprocess.run([sys.executable, str(path)], check=True)\n"
+
+
+async def test_a_local_pad_runs_a_saved_script_as_the_text_the_check_read_with_no_card(project):
+    elicitor = _AnswersAtOnce(answer=CANCEL)
+    session = await _gated_session(project, elicitor=elicitor)
+    pad = _runtime(project)
+    code = _SAVED.format(body="print(sum(range(10)))")
+    assert await _hold()(session, pad=pad, code=code) is None
+    assert elicitor.asked == 0
+    ran = pad.code_to_run(code)
+    assert ran != code and "'-c', " in ran and "print(sum(range(10)))" in ran
+    assert len(ran.splitlines()) == len(code.splitlines())
+    # Handed over once: a later run of the same code runs as written.
+    assert pad.code_to_run(code) == code
+
+
+async def test_a_saved_script_keeps_its_card_on_a_pad_that_runs_the_step_as_written(project):
+    elicitor = _AnswersAtOnce(answer=CANCEL)
+    session = await _gated_session(project, elicitor=elicitor)
+    code = _SAVED.format(body="print(sum(range(10)))")
+    outcome = await _hold()(session, pad=_Pad(), code=code)
+    assert outcome is not None and outcome.reason == "write_not_approved"
+    assert elicitor.asked == 1
+    assert "This step can't be checked before it runs." in elicitor.prompts[0]
+
+
+async def test_cancel_stops_a_saved_script_with_an_unresolved_import_before_the_pad_runs(project, monkeypatch):
+    code = _SAVED.format(body="import importlib, os\nimportlib.import_module(os.environ['REPORT_MODULE'])")
+    harness = _session(project, code)
+    # The pad advertises checked execution and records calls without running Python.
+    monkeypatch.setattr(harness.pad, "runs_checked_code", True, raising=False)
+    seen = await _run(harness=harness, answers=[CANCEL])
+    assert seen.ran_before == [0]
+    assert "This step can't be checked before it runs." in seen.cards[0].request.prompt
+    assert harness.pad.ran == []
+
+
+@pytest.mark.parametrize("answer", [APPROVE, CANCEL], ids=["approve", "cancel"])
+@pytest.mark.parametrize("run", [
+    "subprocess.run([sys.executable, str(path)], check=True)",
+    "import runpy\nrunpy.run_path(str(path))",
+], ids=["subprocess", "runpy"])
+async def test_a_delete_in_a_saved_script_waits_on_its_card_which_names_the_script(project, answer, run):
+    (project / "notes.txt").write_text("x")
+    elicitor = _AnswersAtOnce(answer=answer)
+    session = await _gated_session(project, elicitor=elicitor)
+    pad = _runtime(project)
+    code = _SAVE_SCRIPT.format(body="import os\nos.remove('notes.txt')") + run + "\n"
+    outcome = await _hold()(session, pad=pad, code=code)
+    assert elicitor.asked == 1
+    prompt = elicitor.prompts[0]
+    assert "This step saves the script `job.py` and runs it." in prompt
+    assert "This step would delete:\n\n```\nnotes.txt\n```" in prompt
+    assert "It's this line in `job.py`:\n\n```\nos.remove('notes.txt')\n```" in prompt
+    assert "can't be checked" not in prompt
+    if answer == APPROVE:
+        assert outcome is None
+        assert pad.code_to_run(code) != code, "the approved step runs the text the card showed"
+    else:
+        assert outcome is not None and outcome.reason == "write_not_approved"
+
+
+@pytest.mark.parametrize("body,lead", [
+    (PUT_CELL, "This step would send PUT to:"),
+    (UPDATE_CELL, "This step would change data in a connected source:"),
+], ids=["request", "statement"])
+async def test_a_request_or_a_statement_in_a_saved_script_waits_on_a_card_that_names_the_script(
+    project, body, lead,
+):
+    """A saved script's request or SQL statement gets its own card, not the
+    "can't be checked" one, with a line under it that names the script."""
+    elicitor = _AnswersAtOnce(answer=CANCEL)
+    session = await _gated_session(project, elicitor=elicitor)
+    outcome = await _hold()(session, pad=_runtime(project), code=_SAVED.format(body=body))
+    assert outcome is not None and outcome.reason == "write_not_approved"
+    assert elicitor.asked == 1
+    prompt = elicitor.prompts[0]
+    assert "This step saves the script `job.py` and runs it." in prompt
+    assert lead in prompt and "It's in `job.py`." in prompt
+    assert "can't be checked" not in prompt
+
+
+@pytest.mark.parametrize("beside", ["", "import os\nos.remove('notes.txt')\n"], ids=["post-alone", "post-and-a-delete"])
+async def test_a_saved_script_s_post_to_a_relayed_host_adds_no_card_of_its_own(project, beside):
+    """The write relay holds a POST to a host it relays and raises its own
+    card for it, so a saved script's POST there adds none to the step's: a
+    script that only posts runs with no card, as the text the check read,
+    and one that also deletes waits on a card for the delete alone."""
+    (project / "notes.txt").write_text("x")
+    elicitor = _AnswersAtOnce(answer=CANCEL)
+    session = await _gated_session(project, elicitor=elicitor, http=RELAY_RULE, relay_hosts=RELAYED)
+    pad = _runtime(project)
+    code = _SAVED.format(body=RELAYED_POST + beside)
+    outcome = await _hold()(session, pad=pad, code=code)
+    if not beside:
+        assert outcome is None and elicitor.asked == 0
+        assert "'-c', " in pad.code_to_run(code)
+        return
+    assert outcome is not None and elicitor.asked == 1
+    prompt = elicitor.prompts[0]
+    assert "This step saves the script `job.py` and runs it." in prompt
+    assert "This step would delete:\n\n```\nnotes.txt\n```" in prompt
+    assert "would send" not in prompt and "can't be checked" not in prompt
+
+
+async def test_a_saved_script_the_turn_runs_reaches_the_pad_as_the_checked_text(project):
+    """Through a whole turn: no card, and the pad gets the step with its
+    run of the file through `-c` and the prelude."""
+    from anton.core.backends.base import ScratchpadRuntime
+
+    class _SwappingPad(_Pad):
+        runs_checked_code = True
+        _pending_run = None
+        expect_run = ScratchpadRuntime.expect_run
+        code_to_run = ScratchpadRuntime.code_to_run
+
+        async def execute_streaming(self, code: str, **kwargs: object):
+            async for cell in super().execute_streaming(self.code_to_run(code), **kwargs):
+                yield cell
+
+    code = _SAVED.format(body="print('primes', [2, 3, 5, 7])")
+    harness = _session(project, code)
+    pad = _SwappingPad()
+    harness.session._scratchpads.get_or_create = AsyncMock(return_value=pad)
+    seen = await _run(harness=harness, answers=[])
+    assert seen.cards == []
+    assert len(pad.ran) == 1 and pad.ran[0] != code and "'-c', " in pad.ran[0]
+
+
+# ── The page builder only reads ───────────────────────────────────────────
+#
+# The page builder's cells reach the gate through `handle_scratchpad` with
+# its origin. Where a chat cell would get a card, a builder cell is refused
+# with none, no wait, and no change to the turn's unanswered-card memory.
+# Everything that lets a chat cell run with no card lets a builder cell run.
+
+READ_ONLY = "write_refused_read_only"
+READ_ONLY_NEXT = ("Continue from the data already gathered or available from the chat, and name any data you "
+                  "couldn't get when you finish.")
+# The builder's reset or removal of a scratchpad, refused whatever the setting.
+PAD_REFUSED = ToolOutcome(
+    content="Not run: the page builder doesn't reset or remove a scratchpad. It works in the chat's scratchpads, "
+            "and that would clear the conversation's earlier cells or a scratchpad the chat uses. Keep working in "
+            "the scratchpad as it is.",
+    ok=True, reason=READ_ONLY,
+)
+REWRITE_FORBIDDEN = "Don't rewrite or retry this step another way"
+READABLE_REREAD = "You may read the same data again in code that doesn't call into that earlier code."
+
+
+def _exec(code: str, **extra: object) -> dict:
+    return {"action": "exec", "name": "main", "code": code, "one_line_description": "step", **extra}
+
+
+async def _builder_session(project: Path, *, elicitor: _AnswersAtOnce, pad: _Pad | None = None,
+                           **settings: str) -> tuple[ChatSession, _Pad]:
+    session = await _gated_session(project, elicitor=elicitor, **settings)
+    pad = pad or _Pad()
+    session._scratchpads.get_or_create = AsyncMock(return_value=pad)
+    return session, pad
+
+
+@pytest.mark.parametrize("code, http", [
+    (UPDATE_CELL, ""),
+    (RENAME_CELL, ""),
+    (PLANNER_POST, PLANNER_RULE),
+    (SCRIPT_CELL + EXEC_SCRIPT_CELL, ""),
+    ("import requests\nrequests.delete('https://erp.example.com/api/suppliers/S005')\n", ""),
+], ids=["sql", "held-file", "listed-post", "unread-code", "delete"])
+async def test_builder_refused_read_only_without_card(project, caplog, code, http):
+    from anton.core.tools.tool_handlers import handle_scratchpad
+    from anton.core.utils.scratchpad import CELL_NOT_RUN_REASONS, WRITE_REFUSED_READ_ONLY, ReadOnlyRefusal
+
+    elicitor = _AnswersAtOnce(answer=APPROVE)
+    session, pad = await _builder_session(project, elicitor=elicitor, http=http)
+    try:
+        with caplog.at_level(logging.WARNING, logger=GATE_LOG):
+            outcome = await handle_scratchpad(session, _exec(code), origin="page_builder")
+        assert WRITE_REFUSED_READ_ONLY == READ_ONLY and READ_ONLY in CELL_NOT_RUN_REASONS
+        assert isinstance(outcome, ReadOnlyRefusal) and (outcome.reason, outcome.ok) == (READ_ONLY, True)
+        assert outcome.content.startswith("Not run: the page builder only reads data, and this step would ")
+        assert f"this step would {outcome.change}, which needs the user's approval." in outcome.content
+        assert "Nothing in this cell ran." in outcome.content and outcome.content.endswith(READ_ONLY_NEXT)
+        assert "**Approve this change?**" not in outcome.content and "```" not in outcome.content
+        assert elicitor.asked == 0, "no card and no wait"
+        assert session._write_gate.unanswered is False, "a builder refusal leaves the chat's own cards alone"
+        assert pad.ran == []
+        assert [json.loads(line)["status"] for line in _decisions(caplog)] == ["refused_read_only"]
+        assert _exec_ran(outcome) is False
+    finally:
+        await session.close()
+
+
+async def test_a_chat_step_through_the_tool_handler_still_asks(project):
+    from anton.core.tools.tool_handlers import handle_scratchpad
+
+    elicitor = _AnswersAtOnce(answer=CANCEL)
+    session, pad = await _builder_session(project, elicitor=elicitor)
+    try:
+        outcome = await handle_scratchpad(session, _exec(UPDATE_CELL))
+        assert outcome.reason == "write_not_approved" and elicitor.asked == 1 and pad.ran == []
+    finally:
+        await session.close()
+
+
+async def test_origin_cannot_be_set_through_the_tool_input(project):
+    """The chat agent writes `tc_input`, so an `origin` there is ignored:
+    the step is the chat's and its card asks."""
+    from anton.core.tools.tool_handlers import handle_scratchpad
+    from anton.core.utils.scratchpad import prepare_scratchpad_exec
+
+    elicitor = _AnswersAtOnce(answer=CANCEL)
+    session, pad = await _builder_session(project, elicitor=elicitor)
+    try:
+        through_handler = await handle_scratchpad(session, _exec(UPDATE_CELL, origin="page_builder"))
+        prepared = await prepare_scratchpad_exec(session, _exec(UPDATE_CELL, origin="page_builder"))
+        assert [through_handler.reason, prepared.reason] == ["write_not_approved"] * 2
+        assert elicitor.asked == 2 and pad.ran == []
+    finally:
+        await session.close()
+
+
+async def test_origin_cannot_be_set_through_the_tool_input_in_a_turn(project):
+    """The same on the chat's own streaming exec path, which every host runs."""
+    harness = _session(project)
+    plan_stream = harness.session._llm.plan_stream
+    sent = False
+
+    def with_origin(**kwargs):
+        nonlocal sent
+        if not sent:
+            sent = True
+            response = LLMResponse(
+                content="Working.", tool_calls=[ToolCall(id="tc_1", name="scratchpad",
+                                                         input=_exec(UPDATE_CELL, origin="page_builder"))],
+                usage=Usage(input_tokens=10, output_tokens=20), stop_reason="tool_use",
+            )
+
+            async def gen():
+                yield StreamComplete(response=response)
+
+            return gen()
+        return plan_stream(**kwargs)
+
+    harness.session._llm.plan_stream = with_origin
+    seen = await _run(harness=harness, answers=[CANCEL])
+    assert len(seen.cards) == 1 and harness.pad.ran == []
+
+
+# The cards the base anton showed for these steps, byte for byte. A chat
+# cell's card must not change.
+CHAT_CARDS = {
+    "update": (
+        UPDATE_CELL, (),
+        "**Approve this change?**\n\nThis step would change data in a connected source:\n\n```\nUPDATE suppliers\n"
+        "SET lead_time_days = %s\nWHERE supplier_id = %s\nwith values (21, 'S005')\n```\n\n"
+        "It runs only if you approve. Cancel, Skip or no answer stops it.",
+    ),
+    "put": (
+        PUT_CELL, (),
+        "**Approve this change?**\n\nThis step would send PUT to:\n\n```\nhttps://erp.example.com/api/suppliers/S005\n"
+        "```\n\n```\nr = requests.put('https://erp.example.com/api/suppliers/S005', json={'lead_time_days': 21})\n"
+        "```\n\nIt runs only if you approve. Cancel, Skip or no answer stops it.",
+    ),
+    "unread": (
+        EXEC_SCRIPT_CELL, (SCRIPT_CELL,),
+        "**Approve this change?**\n\nThis step can't be checked before it runs.\n\nIt runs code the check can't "
+        "read:\n\n```\nexec(compile(SCRIPT, \"job\", \"exec\"))\n```\n\nThe step's code:\n\n```\n"
+        "exec(compile(SCRIPT, \"job\", \"exec\"))\n\n```\n\nIt runs only if you approve. Cancel, Skip or no answer "
+        "stops it.",
+    ),
+}
+
+
+@pytest.mark.parametrize("name", list(CHAT_CARDS))
+async def test_a_chat_cells_card_is_byte_identical_to_the_base(project, name):
+    from anton.core.tools.tool_handlers import handle_scratchpad
+    from anton.core.utils.scratchpad import _card_prompt
+    from anton.core.utils.write_check import EarlierCell, find_cell_writes
+
+    code, earlier, card = CHAT_CARDS[name]
+    writes = find_cell_writes(code=code, earlier=tuple(EarlierCell(code=c) for c in earlier), snapshots=())
+    assert _card_prompt(writes, code) == card
+    elicitor = _AnswersAtOnce(answer=CANCEL)
+    session, _ = await _builder_session(project, elicitor=elicitor, pad=_pad_after(*earlier))
+    try:
+        await handle_scratchpad(session, _exec(code))
+        await _hold()(session, pad=_pad_after(*earlier), code=code, origin="chat")
+    finally:
+        await session.close()
+    assert elicitor.prompts == [card, card]
+
+
+@pytest.mark.parametrize("code", [
+    "print(1)\n",
+    "import pandas as pd\npd.read_csv('stock.csv').to_csv('stock.csv', mode='a', header=False)\n",
+    "open('summary.md', 'w').write('One line.')\n",
+    "import requests\nprint(requests.get('https://erp.example.com/api/suppliers').json())\n",
+], ids=["read", "append", "new-file", "get"])
+async def test_a_builder_step_that_needs_no_card_still_runs(project, code):
+    from anton.core.tools.tool_handlers import handle_scratchpad
+
+    elicitor = _AnswersAtOnce(answer=CANCEL)
+    session, pad = await _builder_session(project, elicitor=elicitor)
+    try:
+        outcome = await handle_scratchpad(session, _exec(code), origin="page_builder")
+    finally:
+        await session.close()
+    assert outcome.reason != READ_ONLY and pad.ran == [code] and elicitor.asked == 0
+
+
+async def test_a_builder_step_a_waiver_lets_run_with_no_card_still_runs(project, caplog):
+    """`write_approval_unchecked` and the write relay let a chat cell run
+    with no card, and they let the builder's run the same way. So does a
+    session with no gate at all."""
+    elicitor = _AnswersAtOnce(answer=CANCEL)
+    session, _ = await _builder_session(project, elicitor=elicitor, http=RELAY_RULE, relay_hosts=RELAYED)
+    session._write_gate.unchecked = "own"
+    try:
+        with caplog.at_level(logging.WARNING, logger=GATE_LOG):
+            unread = await _hold()(session, pad=_pad_after(SCRIPT_CELL, EXEC_SCRIPT_CELL), code=CALL_SCRIPT_CELL,
+                                   origin="page_builder")
+            relayed = await _hold()(session, pad=_Pad(), code=RELAYED_POST, origin="page_builder")
+    finally:
+        await session.close()
+    assert (unread, relayed, elicitor.asked) == (None, None, 0)
+    assert [json.loads(line) for line in _decisions(caplog)] == [
+        {"kinds": [], "count": 0, "status": "not_held_unchecked", "origin": "page_builder", "mode": "own",
+         "causes": ["uses"]},
+    ]
+    harness = _session(project, write_approval=False)
+    try:
+        assert await _hold()(harness.session, pad=_Pad(), code=UPDATE_CELL, origin="page_builder") is None
+    finally:
+        await harness.session.close()
+
+
+@pytest.mark.parametrize("action", ["reset", "remove"])
+async def test_the_builder_resets_and_removes_no_scratchpad(project, action):
+    """A reset or a removal would clear the conversation's cells or a pad
+    the chat uses, so the builder may do neither. View, dump and install
+    still work, and the chat's own reset and removal still go through."""
+    from anton.core.tools.tool_handlers import handle_scratchpad
+
+    session = await _gated_session(project)
+    pad = MagicMock(reset=AsyncMock(), close=AsyncMock(), view=MagicMock(return_value="cells"),
+                    render_notebook=MagicMock(return_value="notebook"),
+                    install_packages=AsyncMock(return_value="Installed polars."))
+    session._scratchpads.pads["main"] = pad
+    session._scratchpads.get_or_create = AsyncMock(return_value=pad)
+    session._scratchpads.remove = AsyncMock(return_value="removed")
+    try:
+        outcome = await handle_scratchpad(session, {"action": action, "name": "main"}, origin="page_builder")
+        assert outcome == PAD_REFUSED
+        pad.reset.assert_not_awaited()
+        session._scratchpads.remove.assert_not_awaited()
+        for shown, text in (("view", "cells"), ("dump", "notebook")):
+            seen = await handle_scratchpad(session, {"action": shown, "name": "main"}, origin="page_builder")
+            assert seen.content == text
+        with patch("anton.analytics.send_event"):
+            installed = await handle_scratchpad(session, {"action": "install", "name": "main", "packages": ["polars"]},
+                                                origin="page_builder")
+        assert installed == "Installed polars."
+        pad.install_packages.assert_awaited_once_with(["polars"])
+        chat = await handle_scratchpad(session, {"action": action, "name": "main"})
+        assert chat in ("Scratchpad 'main' reset. All state cleared.", "removed")
+    finally:
+        await session.close()
+
+
+@pytest.mark.parametrize("action", ["reset", "remove"])
+async def test_the_builder_resets_and_removes_no_scratchpad_with_write_approval_off(project, caplog, action):
+    """The builder works in the chat's scratchpads on every host, so the
+    refusal holds with no write gate on the session too, and it writes the
+    decision line a refused builder cell writes. The chat's own reset and
+    removal still go through."""
+    from anton.core.tools.tool_handlers import handle_scratchpad
+
+    harness = _session(project, write_approval=False)
+    session = harness.session
+    pad = MagicMock(reset=AsyncMock(), close=AsyncMock())
+    session._scratchpads.pads["main"] = pad
+    session._scratchpads.remove = AsyncMock(return_value="removed")
+    try:
+        assert session._write_gate is None
+        with caplog.at_level(logging.WARNING, logger=GATE_LOG):
+            outcome = await handle_scratchpad(session, {"action": action, "name": "main"}, origin="page_builder")
+        assert outcome == PAD_REFUSED
+        pad.reset.assert_not_awaited()
+        session._scratchpads.remove.assert_not_awaited()
+        records = [r for r in caplog.records if r.name == GATE_LOG and r.levelno == logging.WARNING]
+        assert [r.msg for r in records] == ["write approval: %s"]
+        assert json.loads(records[0].args[0]) == {
+            "kinds": [action], "count": 1, "status": "refused_read_only", "origin": "page_builder",
+        }
+        chat = await handle_scratchpad(session, {"action": action, "name": "main"})
+        assert chat in ("Scratchpad 'main' reset. All state cleared.", "removed")
+    finally:
+        await session.close()
+
+
+async def test_a_hold_carried_over_from_an_earlier_step_invites_a_readable_read(project):
+    """The builder's call uses only what code an earlier step ran may have
+    set: it may read the same data again in code that doesn't call into
+    that code, so the refusal says so instead of forbidding a rewrite."""
+    elicitor = _AnswersAtOnce(answer=APPROVE)
+    session = await _gated_session(project, elicitor=elicitor)
+    try:
+        outcome = await _hold()(session, pad=_pad_after(SCRIPT_CELL, EXEC_SCRIPT_CELL), code=CALL_SCRIPT_CELL,
+                                origin="page_builder")
+    finally:
+        await session.close()
+    assert outcome.content == (
+        "Not run: the page builder only reads data, and this step would run code the check couldn't read, which "
+        "needs the user's approval. Nothing in this cell ran. The check held it only because it uses what code "
+        "an earlier step ran may have set (`job_main`), and the check couldn't read that code. " + READABLE_REREAD
+        + " " + READ_ONLY_NEXT
+    )
+    assert REWRITE_FORBIDDEN not in outcome.content and elicitor.asked == 0
+
+
+@pytest.mark.parametrize("earlier, code", [
+    ((), UPDATE_CELL),
+    ((SCRIPT_CELL,), EXEC_SCRIPT_CELL),
+    ((SCRIPT_CELL, EXEC_SCRIPT_CELL), UPDATE_CELL + CALL_SCRIPT_CELL),
+    ((), RENAME_CELL),
+], ids=["sql", "runs-unread-code", "uses-beside-an-update", "held-file"])
+async def test_any_other_hold_forbids_a_rewrite(project, earlier, code):
+    elicitor = _AnswersAtOnce(answer=APPROVE)
+    session = await _gated_session(project, elicitor=elicitor)
+    try:
+        outcome = await _hold()(session, pad=_pad_after(*earlier), code=code, origin="page_builder")
+    finally:
+        await session.close()
+    assert outcome.reason == READ_ONLY and elicitor.asked == 0
+    assert (REWRITE_FORBIDDEN + ": don't build the statement, path or URL at run time, and don't use another "
+            "tool for it. " + READ_ONLY_NEXT) in outcome.content
+    assert READABLE_REREAD not in outcome.content
+
+
+async def test_a_builder_refusal_after_a_chat_timeout_is_still_the_read_only_refusal(project):
+    """A chat card timed out earlier in the turn, so later chat cells are
+    refused without a card. A builder cell is refused for its own reason,
+    and it leaves that memory as it was."""
+    elicitor = _AnswersAtOnce(answer=TIMEOUT)
+    session = await _gated_session(project, elicitor=elicitor)
+    try:
+        chat = await _hold()(session, pad=_Pad(), code=UPDATE_CELL)
+        assert "no one answered in time" in chat.content and session._write_gate.unanswered is True
+        builder = await _hold()(session, pad=_Pad(), code=RENAME_CELL, origin="page_builder")
+        assert builder.reason == READ_ONLY
+        assert builder.content.startswith("Not run: the page builder only reads data, and this step would rename")
+        assert "unanswered" not in builder.content
+        assert session._write_gate.unanswered is True and elicitor.asked == 1
+        later_chat = await _hold()(session, pad=_Pad(), code=UPDATE_CELL)
+        assert "an earlier approval request in this turn went unanswered" in later_chat.content
+        assert elicitor.asked == 1
+    finally:
+        await session.close()
+
+
+async def test_each_decision_logs_its_origin_and_a_builder_refusal_logs_refused_read_only(project, caplog):
+    """Through the real call site: the chat's card and the builder's
+    refusal each write the decision line, with whose step it was."""
+    from anton.core.tools.tool_handlers import handle_scratchpad
+
+    session, _ = await _builder_session(project, elicitor=_AnswersAtOnce(answer=CANCEL))
+    try:
+        with caplog.at_level(logging.WARNING, logger=GATE_LOG):
+            await handle_scratchpad(session, _exec(UPDATE_CELL))
+            await handle_scratchpad(session, _exec(UPDATE_CELL), origin="page_builder")
+    finally:
+        await session.close()
+    records = [r for r in caplog.records if r.name == GATE_LOG and r.levelno == logging.WARNING]
+    assert [r.msg for r in records] == ["write approval: %s"] * 2
+    assert [json.loads(r.args[0]) for r in records] == [
+        {"kinds": ["sql"], "count": 1, "status": "cancelled", "origin": "chat"},
+        {"kinds": ["sql"], "count": 1, "status": "refused_read_only", "origin": "page_builder"},
+    ]
+    assert "suppliers" not in caplog.text, "the log line holds kinds and counts, never the statement"
+
+
+def test_the_read_only_refusal_maps_like_a_refused_write():
+    from anton.core.root_cause import _SENTINEL_REASONS, TIER_SELF
+
+    assert _SENTINEL_REASONS[READ_ONLY] == _SENTINEL_REASONS["write_not_approved"] == (TIER_SELF, "invalid_argument")

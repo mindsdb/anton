@@ -13,6 +13,15 @@ CELL_DELIM = "__ANTON_CELL_END__"
 CELL_TRACE_MARKER = "__ANTON_CELL_TRACE__"
 RESULT_START = "__ANTON_RESULT__"
 RESULT_END = "__ANTON_RESULT_END__"
+# Optional first line of a cell, host to pad: a token the host makes for the
+# cell, which the pad writes after the start and end lines of the cell's
+# result (`result_markers`). A child process the cell starts writes to the
+# pad's stdout too, so the host reads only the result block that carries
+# the cell's token: a block a child prints, or the one the pad wrote for an
+# earlier cell, can't end the cell's read early or stand in for its result,
+# whose error and `stopped_at` the write check reads. Code that reads the
+# token out of the pad's own process can still write one.
+CELL_TOKEN_MARKER = "__ANTON_CELL_TOKEN__"
 PROGRESS_MARKER = "__ANTON_PROGRESS__"
 HEARTBEAT_MARKER = "__ANTON_HEARTBEAT__"
 STDOUT_CHUNK_MARKER = "__ANTON_STDOUT_CHUNK__"
@@ -24,9 +33,28 @@ USAGE_MARKER_ENV = "ANTON_SCRATCHPAD_USAGE"
 # "off" when the session has internet research turned off: the pad's
 # web_search() then raises instead of searching.
 INTERNET_RESEARCH_ENV = "ANTON_SCRATCHPAD_INTERNET_RESEARCH"
+# "off" when the session does not label texts with Jev: the pad's classify()
+# and classify_yes_no() then raise instead of calling it.
+CLASSIFY_ENV = "ANTON_SCRATCHPAD_CLASSIFY"
+# The image model the pad's generate_image() asks for (ENG-4024). Unset: the
+# pad resolves it itself, from ANTON_IMAGE_MODEL or the MindsHub catalogue.
+IMAGE_MODEL_ENV = "ANTON_SCRATCHPAD_IMAGE_MODEL"
+# Optional cell line, host to pad: {"allowed": n}, the images generate_image()
+# may still make this turn. Absent, the helper is not offered for the cell.
+CELL_IMAGES_MARKER = "__ANTON_CELL_IMAGES__"
+# Pad to host, one line per image call: {"event": "sent"} as its request goes
+# out, then {"event": "usage", "model", ...counts} once it is billed.
+IMAGE_MARKER = "__ANTON_IMAGE__"
+# The project's artifacts folder when it is not <workspace>/.anton/artifacts
+# (a cloud pod's mount), where generate_image() saves an image by default.
+ARTIFACTS_ROOT_ENV = "ANTON_SCRATCHPAD_ARTIFACTS_ROOT"
 # A cell's stdout limit, and how much more the worker sends for the parent to
 # scrub before it cuts, so a secret across the limit can still match whole.
 MAX_OUTPUT = 10_000
+# How the limit splits when output is cut: the end often holds the traceback
+# or the test summary, so it is kept too.
+HEAD_OUTPUT = 6_000
+TAIL_OUTPUT = MAX_OUTPUT - HEAD_OUTPUT
 STDOUT_SCRUB_MARGIN = 4_096
 
 
@@ -37,7 +65,7 @@ TRUNCATION_PREFIX = "\n\n... (truncated, "
 def truncation_note(total: int) -> str:
     """Appended where printed output is cut. The model tends to re-run code to
     print the rest in slices; this points it at the tool that returns files whole."""
-    return (f"{TRUNCATION_PREFIX}{total} chars total) Printed output stops at {MAX_OUTPUT:,} characters: "
+    return (f"{TRUNCATION_PREFIX}{total} chars total) Printed output is cut to {MAX_OUTPUT:,} characters: "
             "read text files with read_text_file (end_line=-1 returns a whole file), or print only the part you need.")
 
 
@@ -63,7 +91,10 @@ MISSING_MODULE_HINT = (
 # cell runs, by name. The host's write check reads a call to one as a call
 # to a name the pad binds.
 INJECTED_HELPER_NAMES = frozenset(
-    {"get_llm", "agentic_loop", "web_search", "query_minds_data", "progress", "sample"}
+    {
+        "get_llm", "agentic_loop", "classify", "classify_yes_no", "web_search",
+        "generate_image", "query_minds_data", "call_minds_api", "progress", "sample",
+    }
 )
 # The list the boot binds in the cell namespace for the data helpers to
 # record their queries in.
@@ -83,6 +114,15 @@ BOOT_IMPORTS = frozenset({"anton", "contextlib", "dill", "io", "json", "logging"
 # line, so the host's write check (`_Reader.ran_before_stop`) reads none of
 # its names as bound, nor those of a cell that doesn't compile.
 NOTHING_KEPT = 1
+
+
+def result_markers(token: str | None) -> tuple[str, str]:
+    """The start and end lines of a cell's result block: each with the
+    cell's `token` after it (`CELL_TOKEN_MARKER`), or bare for a cell sent
+    without one."""
+    if not token:
+        return RESULT_START, RESULT_END
+    return f"{RESULT_START} {token}", f"{RESULT_END} {token}"
 
 
 def cell_stopped_at(tb: TracebackType | None, code: CodeType | None) -> int | None:

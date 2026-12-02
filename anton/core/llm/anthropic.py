@@ -86,7 +86,8 @@ def _raise_for_status_error(
     - 401 → ProviderAuthError (canonical provider-credential refusal).
     - 402/429 with an M3 gate billing code (``wallet_empty`` /
       ``included_allowance_exhausted`` / ``free_air_daily_spend_fuse_exceeded`` /
-      ``budget_exceeded``, body or X-MindsHub-Reason header) → the matching TokenLimitExceeded
+      ``budget_exceeded`` / ``window_allowance_exhausted``, body or X-MindsHub-Reason
+      header), and a 403 ``model_not_in_tier`` → the matching TokenLimitExceeded
       subclass from ``mindshub_billing_stop`` (ENG-1169). Code-exact: BYOK
       402s stay generic.
     - 403 with the gateway's ``model_restricted`` deny detail
@@ -295,6 +296,10 @@ class AnthropicProvider(LLMProvider):
     def accepts_large_output(self) -> bool:
         return True
 
+    @property
+    def supports_streamed_summarize(self) -> bool:
+        return True
+
     def native_web_tools(self) -> set[str]:
         # Anthropic's Messages API ships both server-side web_search and
         # web_fetch tools; we route both through the provider when enabled.
@@ -436,14 +441,19 @@ class AnthropicProvider(LLMProvider):
         native_web_tools: set[str] | None = None,
         reasoning_effort: str | None = None,
     ) -> AsyncIterator[StreamEvent]:
+        from .tracing import get_call_role
+
         web_entries, beta_headers = _build_native_web_tools(native_web_tools)
         merged_tools = list(tools or []) + web_entries
 
+        # One-off compaction calls (`router` role) never resend the same
+        # transcript, so skip message-level cache breakpoints (matching `complete`).
+        is_router_call = (get_call_role() or self.trace_role) == "router"
         kwargs: dict = {
             "model": model,
             "max_tokens": max_tokens,
             "system": _cached_system(system),
-            "messages": _cached_messages(messages),
+            "messages": messages if is_router_call else _cached_messages(messages),
         }
         if merged_tools:
             kwargs["tools"] = merged_tools

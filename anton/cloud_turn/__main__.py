@@ -40,6 +40,7 @@ from anton.cloud_turn.elicitor import (
     ask_user_event,
 )
 from anton.cloud_turn.history_rows import split_turn_into_rows
+from anton.cloud_turn.launcher import forbid_same_user_access
 from anton.cloud_turn.session import (
     build_cloud_chat_session,
     build_turn_content,
@@ -50,8 +51,10 @@ from anton.cloud_turn.session import (
     drain_pending_skills,
     remove_staged_skills,
 )
+from anton.cloud_turn.host_tools import CloudHostTools
 from anton.cloud_turn.preview_check import CloudPreviewChecks
 from anton.cloud_turn.stdin import start_answer_reader
+from anton.core.browser.tool import tidy_after_turn
 from anton.core.llm.liveness import MODEL_WAIT_PHASE, MODEL_WAIT_TICK_S
 from anton.core.llm.provider import ProviderErrorFilter
 
@@ -245,6 +248,12 @@ def _accepts(builder, name: str) -> bool:
     return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
+def _run_all(callbacks: list[Callable[[], None]]) -> None:
+    """Run each callback in order (stdin EOF closes every bridge that waits on it)."""
+    for callback in callbacks:
+        callback()
+
+
 async def stream_turn(
     raw_line: str, emit, session_builder=None, stdin: BinaryIO | None = None
 ) -> None:
@@ -261,7 +270,10 @@ async def _stream_turn(
     a ``turn_completed`` naming the artifacts the turn touched. Any failure
     (parse or turn) -> one ``turn_failed`` with a scrubbed error string, plus
     ``reset_at`` when the failure is a MindsHub billing stop that knows when
-    its limit lifts.
+    its limit lifts, ``budget_scope`` / ``budget_period`` / ``budget_model`` when it is a spent
+    budget whose scope or period the gateway named, ``window`` when it is a spent plan
+    window the gateway named, and ``required_tier`` when it is a model outside the plan's
+    tier and the gateway named the tier that covers it.
 
     A background ticker emits a bare ``heartbeat`` event every
     ``ANTON_CLOUD_TURN_HEARTBEAT_SECONDS`` (default 5) so long-but-alive turns
@@ -274,7 +286,9 @@ async def _stream_turn(
     interleave mid-line - no lock needed.
     """
     from anton.core.llm.provider import (
+        BudgetExceededError,
         MindsHubBillingStop,
+        ModelNotInTierError,
         StreamAskUser,
         StreamAskUserAnswered,
         StreamBrowserSession,
@@ -287,6 +301,7 @@ async def _stream_turn(
         StreamToolUseEnd,
         StreamToolUseStart,
         StreamTurnEnded,
+        WindowAllowanceExhaustedError,
     )
 
     builder = session_builder or build_cloud_chat_session
@@ -312,6 +327,7 @@ async def _stream_turn(
     terminal_emitted = False
     elicitor = None
     preview_checks = None
+    host_tools = None
     addons = CloudAddons(wire)
     try:
         req = TurnRequestV1.from_json(raw_line)
@@ -327,14 +343,29 @@ async def _stream_turn(
             # answers on stdin (cloud_turn/preview_check.py).
             preview_checks = CloudPreviewChecks(wire)
             build = functools.partial(build, preview_checker=preview_checks)
+        if req.host_tools and stdin is not None and _accepts(builder, "host_tools"):
+            # Tools the host runs; their progress and results come back on
+            # stdin (cloud_turn/host_tools.py), so there are none without it.
+            host_tools = CloudHostTools(wire)
+            build = functools.partial(build, host_tools=host_tools)
         if stdin is not None:
             # For every turn, not only interactive ones: a message the user
             # adds mid-task (ENG-4194) arrives here too. Lines that land before
             # `addons.attach` below are refused (see cloud_turn/addons.py).
-            checks = ({"deliver_check": preview_checks.deliver, "on_close": preview_checks.close}
-                      if preview_checks is not None else {})
+            # Only the hooks this turn has go in as keywords, so a turn
+            # without them calls the reader exactly as before.
+            hooks: dict = {}
+            closers: list[Callable[[], None]] = []
+            if preview_checks is not None:
+                hooks["deliver_check"] = preview_checks.deliver
+                closers.append(preview_checks.close)
+            if host_tools is not None:
+                hooks["deliver_host_tool"] = host_tools.deliver
+                closers.append(host_tools.close)
+            if closers:
+                hooks["on_close"] = functools.partial(_run_all, closers)
             start_answer_reader(stdin, asyncio.get_running_loop(),
-                                elicitor.deliver if elicitor else None, addons.deliver, **checks)
+                                elicitor.deliver if elicitor else None, addons.deliver, **hooks)
         # build_cloud_chat_session() can block synchronously for several
         # seconds (a turn-key OAuth token fetch per connector) — run it off
         # the event loop thread so the heartbeat ticker above keeps firing
@@ -522,6 +553,10 @@ async def _stream_turn(
             if rows:
                 logger.info("emitting %d turn-history row(s)", len(rows))
                 wire({"kind": "history", "rows": rows})
+        # Before the terminal: the browser tidy asks its decision with the
+        # turn key, which the host revokes once `turn_completed` arrives.
+        # Bounded by TIDY_TIMEOUT_S and never raises; close() then skips it.
+        await tidy_after_turn(session)
         logger.info("cloud turn completed")
         completed = {"kind": "turn_completed"}
         # The folders this turn's tools and cells touched, so the host stats
@@ -546,6 +581,18 @@ async def _stream_turn(
         # no instant that parses, and then the key is left off.
         if isinstance(exc, MindsHubBillingStop) and exc.reset_at:
             failed["reset_at"] = exc.reset_at
+        # A spent budget's scope rides the same way, so the host can say whose budget it is.
+        if isinstance(exc, BudgetExceededError) and exc.budget_scope:
+            failed["budget_scope"] = exc.budget_scope
+        if isinstance(exc, BudgetExceededError) and exc.budget_period:
+            failed["budget_period"] = exc.budget_period
+        if isinstance(exc, BudgetExceededError) and exc.budget_model:
+            failed["budget_model"] = exc.budget_model
+        # Name the spent plan window and the tier that covers the model on the failure frame.
+        if isinstance(exc, WindowAllowanceExhaustedError) and exc.window:
+            failed["window"] = exc.window
+        if isinstance(exc, ModelNotInTierError) and exc.required_tier:
+            failed["required_tier"] = exc.required_tier
         with contextlib.suppress(Exception):
             addons.return_unread()  # before the terminal: cowork stops reading at it
         wire(failed)
@@ -553,6 +600,8 @@ async def _stream_turn(
     finally:
         if preview_checks is not None:
             preview_checks.close()  # a check still waiting reads as unanswered
+        if host_tools is not None:
+            host_tools.close()  # a call still waiting reads as unanswered
         # No terminal yet = BaseException/teardown path; emit one (guarded — a
         # broken pipe here must not mask the original error).
         if not terminal_emitted:
@@ -578,6 +627,15 @@ async def _stream_turn(
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Before the request is read: it carries the turn's credentials, and cell
+    # code runs as this process's user. A turn the launcher hands to the
+    # resident already has this; one exec'd directly has not, since exec resets it.
+    if sys.platform == "linux":
+        try:
+            forbid_same_user_access()
+        except OSError as exc:
+            # The launcher makes the same choice: losing it is not worth losing the turn.
+            print(f"cloud turn: could not close /proc access: {exc}", file=sys.stderr, flush=True)
     with _isolated_protocol_stdout() as emit:
         # A private reader over a dup of fd 0, never `sys.stdin` (why: see the
         # cloud_turn/stdin.py docstring).

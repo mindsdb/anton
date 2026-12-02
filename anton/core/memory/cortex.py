@@ -25,7 +25,7 @@ import asyncio
 import logging
 import re
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
@@ -480,17 +480,21 @@ class MemoryMatch(NamedTuple):
     entry: Engram
 
 
-class ForgetResult(NamedTuple):
+@dataclass
+class ForgetResult:
     """What Cortex.forget did with a list of requests.
 
     `removed` holds the entries it deleted. `pending` holds the entries it
     matched and left for the host to delete after the turn (a cloud turn's
-    cortex). `not_found` holds the requests that matched no saved entry.
+    cortex). `cancelled` holds withdrawn saves from this turn. `failed`
+    holds entries whose deletion failed. `not_found` holds unmatched requests.
     """
 
     removed: list[MemoryMatch]
     pending: list[MemoryMatch]
     not_found: list[ForgetRequest]
+    cancelled: list[MemoryMatch] = field(default_factory=list)
+    failed: list[MemoryMatch] = field(default_factory=list)
 
 
 #: A learned tier's section heading in the preferences build_memory_context
@@ -1074,15 +1078,26 @@ Do NOT add, modify, or summarize rules — return them verbatim.
         encodes only outside it.
         """
         matches, not_found = self._find_saved(requests)
+        result = ForgetResult(removed=[], pending=[], not_found=not_found)
         for match in matches:
             hc = self.global_hc if match.tier == "global" else self.project_hc
-            if match.slot == "rule":
-                hc.del_rule(match.entry.id)
-            elif match.slot == "lesson":
-                hc.del_lesson(match.entry.id)
+            try:
+                if match.slot == "rule":
+                    deleted = hc.del_rule(match.entry.id)
+                elif match.slot == "lesson":
+                    deleted = hc.del_lesson(match.entry.id)
+                else:
+                    deleted = hc.del_identity(match.entry.id)
+            except (OSError, UnicodeError):
+                result.failed.append(match)
             else:
-                hc.del_identity(match.entry.id)
-        return ForgetResult(removed=matches, pending=[], not_found=not_found)
+                if deleted is False:
+                    # Another writer removed this entry after the initial match.
+                    result.not_found.append(ForgetRequest(text=f"- {match.entry.text}", scope=match.tier))
+                else:
+                    # Legacy stores return None after a successful mutation.
+                    result.removed.append(match)
+        return result
 
     def _find_saved(
         self, requests: list[ForgetRequest]
