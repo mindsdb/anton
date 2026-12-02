@@ -80,7 +80,7 @@ class SelfAwarenessContext:
 
             target = self._dir / safe_name
             if left_unread(target):
-                actions.append(f"Skipped {safe_name}: it belongs to root, and anton left it unread")
+                actions.append(f"Skipped {safe_name}: it belongs to root or an administrator, and anton left it unread")
                 continue
 
             if update.content is None:

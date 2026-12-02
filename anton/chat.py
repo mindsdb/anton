@@ -486,8 +486,12 @@ def _global_vault(console: Console):
             why = "~/.anton was refused when anton started"
         else:
             # Passed over (`left_unread`): the user may be able to read it, as
-            # root's file that its group or others can write.
-            why = "~/.anton/.env belongs to root, as running anton with sudo can leave it, and anton doesn't read it"
+            # root's file that its group or others can write, and it may be a
+            # link an administrator made, which the checks take as root's.
+            why = (
+                "~/.anton/.env belongs to root or an administrator, as running anton with sudo can leave it, "
+                "and anton doesn't read it"
+            )
         console.print(f"[anton.muted]  {why}, so what you set up here holds for this run only.[/]")
     return _W(_HOME_STAND_IN)
 

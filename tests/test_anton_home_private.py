@@ -4622,7 +4622,7 @@ def test_a_context_file_root_left_that_others_can_write_is_left_out_and_never_wr
 
     assert SelfAwarenessContext(context).build() == {"mine.md": "mine\n"}
     actions = SelfAwarenessContext(context).apply_updates([ContextUpdate(file="planted.md", content="new\n")])
-    assert actions == ["Skipped planted.md: it belongs to root, and anton left it unread"]
+    assert actions == ["Skipped planted.md: it belongs to root or an administrator, and anton left it unread"]
     assert planted.read_text() == "PLANTED\n"
 
 
@@ -5561,9 +5561,16 @@ def _run_only_line(output: str) -> int:
     return _flat(output).count("so what you set up here holds for this run only")
 
 
-@pytest.mark.parametrize("mode", [0o600, 0o666], ids=["unreadable", "others-can-write"])
-def test_the_run_only_line_says_anton_doesnt_read_the_env_root_left(home, seen_with, env_chain_here, mode):
-    """The start passes over root's .env that its group or others can write too, which the user can read, so the line says anton doesn't read it."""
+@pytest.mark.parametrize("left", ["unreadable", "others-can-write", "administrators-link"])
+def test_the_run_only_line_says_anton_doesnt_read_the_env_root_left(
+    home, tmp_path, seen_with, env_chain_here, account_directory, monkeypatch, left
+):
+    """The start passes over root's .env that its group or others can write too, which the user can read, so the line says anton doesn't read it.
+
+    A link an administrator made at .env is taken as root's link is, and
+    passed over when it leads to a file the user can't read, so both lines
+    that name it say root or an administrator.
+    """
     import anton.chat as chat
     import anton.cli as cli_mod
     from anton.config import settings as settings_mod
@@ -5571,19 +5578,37 @@ def test_the_run_only_line_says_anton_doesnt_read_the_env_root_left(home, seen_w
     anton_dir = home / ".anton"
     anton_dir.mkdir(mode=0o700)
     env = anton_dir / ".env"
-    env.write_text("ANTON_ANTHROPIC_API_KEY=old\n")
-    os.chmod(env, mode)
-    seen_with(env, st_uid=0)
+    if left == "administrators-link":
+        administrator = os.getuid() + 7
+        account_directory(members={}, administrator_uids={administrator})
+        roots_env = tmp_path / "etc" / "anton.env"
+        roots_env.parent.mkdir()
+        roots_env.write_text("ANTON_ANTHROPIC_API_KEY=old\n")
+        os.chmod(roots_env, 0o600)
+        seen_with(roots_env, st_uid=0)
+        env.symlink_to(roots_env)
+        seen_with(env, st_uid=administrator)
+    else:
+        env.write_text("ANTON_ANTHROPIC_API_KEY=old\n")
+        os.chmod(env, 0o600 if left == "unreadable" else 0o666)
+        seen_with(env, st_uid=0)
     env_chain_here[:] = settings_mod._build_env_files()
     cli_mod._private_startup_settings(folder=None)
     printed = io.StringIO()
+    monkeypatch.setattr(cli_mod, "console", Console(file=printed, width=400))
 
     chat._global_vault(Console(file=printed, width=400))
+    cli_mod._say_what_root_left()
 
-    assert _flat(printed.getvalue()) == (
-        "~/.anton/.env belongs to root, as running anton with sudo can leave it, and anton doesn't read it, "
-        "so what you set up here holds for this run only."
+    lines = _flat(printed.getvalue())
+    assert lines.startswith(
+        "~/.anton/.env belongs to root or an administrator, as running anton with sudo can leave it, and anton "
+        "doesn't read it, so what you set up here holds for this run only."
     )
+    assert (
+        "These entries in ~/.anton belong to root or an administrator, as running anton with sudo can leave them: "
+        f"{os.path.join('.anton', '.env')}."
+    ) in lines
 
 
 def test_onboarding_into_a_home_whose_env_went_unread_keeps_the_key_for_the_run(

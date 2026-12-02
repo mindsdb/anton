@@ -864,7 +864,7 @@ _ROOT_ENTRIES_NAMED = 5
 
 
 def _say_what_root_left() -> None:
-    """Name, in one line, the entries of root's that the checks of ``~/.anton`` left as they are, and how to make them the user's.
+    """Name, in one line, the entries of root's, and the links of an administrator's, that the checks of ``~/.anton`` left as they are, and how to make them the user's.
 
     Running anton with sudo can leave them (`anton.utils.private_dir.root_leftovers`).
     anton passes over the ones the user can't read and the ones another
@@ -886,7 +886,8 @@ def _say_what_root_left() -> None:
     if len(leftovers) > _ROOT_ENTRIES_NAMED:
         names += f" and {len(leftovers) - _ROOT_ENTRIES_NAMED} more"
     console.print(
-        f"[anton.muted]  These entries in ~/.anton belong to root, as running anton with sudo can leave them: "
+        f"[anton.muted]  These entries in ~/.anton belong to root or an administrator, as running anton with sudo can "
+        f"leave them: "
         f"{escape(names)}. anton skips the ones you can't read and the ones another account could have written, "
         f"and it can't save into a folder of root's. Check what the ones another account could have written hold "
         f"before you make them yours, since anton reads them once they are. To make them yours, run: "
