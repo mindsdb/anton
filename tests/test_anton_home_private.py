@@ -3042,6 +3042,29 @@ def test_a_chmod_made_while_the_check_refused_the_users_env_for_its_bits_still_c
     assert settings_mod.AntonSettings().planning_model == "users-model"
 
 
+def test_a_chmod_alone_changes_what_the_settings_take_for_another_file(tmp_path):
+    """A ``chmod go-w`` must count as a change of a ``.env`` left out for its bits, also where it leaves the change time as it was.
+
+    A filesystem can keep change times by a coarse tick of the clock, so a
+    ``chmod`` within the tick of the last write leaves every time as it
+    was. The settings' record of a file holds its mode too, so such a
+    ``chmod`` still makes the next read check the file again.
+    """
+    from anton.config.settings import _file_identity
+
+    env = tmp_path / ".env"
+    env.write_text("ANTON_PLANNING_MODEL=users-model\n")
+    os.chmod(env, 0o666)
+    before = os.stat(env)
+    fields = list(before)
+    fields[stat.ST_MODE] = before.st_mode & ~0o022
+    times = ("st_atime", "st_mtime", "st_ctime", "st_atime_ns", "st_mtime_ns", "st_ctime_ns")
+    after = os.stat_result(fields, {name: getattr(before, name) for name in times})
+
+    assert after.st_ctime_ns == before.st_ctime_ns
+    assert _file_identity(after) != _file_identity(before)
+
+
 @pytest.mark.parametrize("where", ["a-dot-anton-linked-to-a-shared-file", "cowork-linked-to-a-modeless-mount"])
 def test_the_write_bits_of_an_env_are_judged_where_the_file_it_reaches_sits(
     home, tmp_path, monkeypatch, env_chain_here, account_directory, where
