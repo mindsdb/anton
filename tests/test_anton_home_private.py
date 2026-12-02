@@ -4799,39 +4799,103 @@ def test_the_scratchpad_keeps_its_saved_sessions_elsewhere_once_the_start_passed
     assert not _inside(snapshot_dir(venvs, "conv-1"), home)
 
 
+def _scratchpad_folder_root_left(anton_dir: Path, seen_with, *, stopped_at: str) -> tuple[Path, Path]:
+    """``scratchpad-venvs/pad`` in ``anton_dir``, a folder of root's that stops the removal of a scratchpad folder other accounts could write.
+
+    ``stopped_at`` is where: ``unlink``, root's 0555 folder holding root's
+    file every account can write, as ``sudo anton`` under umask 0 leaves it;
+    ``rmdir``, root's 0555 folder holding an empty folder, beside a file of
+    the user's that every account can write; ``open``, root's folder the
+    user can't open, beside such a file. Returns that folder and the file
+    other accounts could write.
+    """
+    venvs = anton_dir / "scratchpad-venvs"
+    pad = venvs / "pad"
+    pad.mkdir(parents=True)
+    if stopped_at == "unlink":
+        planted = pad / "x.py"
+    else:
+        planted = venvs / "x.py"
+        if stopped_at == "rmdir":
+            (pad / "inner").mkdir()
+    planted.write_text("print(1)\n")
+    os.chmod(planted, 0o666)
+    if stopped_at == "unlink":
+        seen_with(planted, st_uid=0)
+    seen_with(pad, st_uid=0)
+    os.chmod(pad, 0o000 if stopped_at == "open" else 0o555)
+    return pad, planted
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="root writes past every mode")
-def test_a_scratchpad_removal_that_a_folder_of_roots_stops_names_the_chown(home, seen_with):
+@pytest.mark.parametrize("stopped_at", ["unlink", "rmdir", "open"])
+def test_a_folder_of_roots_that_stops_the_scratchpad_removal_in_the_home_is_passed_over_and_named(
+    home, seen_with, env_chain_here, stopped_at
+):
     """`sudo anton` under umask 0 can leave a file every account can write in a venv folder of root's.
 
     The start removes the scratchpad's folders for that file, but it can't
-    empty root's folder, and the user can't remove it either. So the
-    refusal gives the command that makes it the user's, after which the
-    next start removes the folders, rather than saying to remove it.
+    empty or open root's folder, and the user can't remove it either. That
+    refused all of ~/.anton, with its settings, memory and vault, though
+    nothing in the folder is read or run. So the folder is passed over
+    alone and named with the command that makes it the user's, the
+    scratchpad keeps its venvs in a folder of its own, and the walk leaves
+    no marker, so the next start tries the removal again.
     """
+    from anton.config import settings as settings_mod
+    from anton.core.backends.local import default_venvs_base
+    from anton.utils.private_dir import HARD_LINKS_CUT_MARKER, left_unread
+
     anton_dir = home / ".anton"
-    pad = anton_dir / "scratchpad-venvs" / "pad"
-    pad.mkdir(parents=True)
-    os.chmod(anton_dir, 0o700)
-    planted = pad / "x.py"
-    planted.write_text("print(1)\n")
-    os.chmod(planted, 0o666)
-    seen_with(planted, st_uid=0)
-    seen_with(pad, st_uid=0)
-    os.chmod(pad, 0o555)
+    anton_dir.mkdir(mode=0o700)
+    (anton_dir / ".env").write_text("ANTON_PLANNING_MODEL=my-model\n")
+    env_chain_here[:] = settings_mod._build_env_files()
+    pad, planted = _scratchpad_folder_root_left(anton_dir, seen_with, stopped_at=stopped_at)
+    send_event = mock.Mock()
     try:
-        result = _boot_cli(["--no-update", "version"])
+        result = _boot_cli(["--no-update", "version"], send_event=send_event)
+        assert result.exit_code == 0, result.output
+        assert "could not remove" not in result.output
+        assert send_event.call_args.args[0].planning_model == "my-model"
+        line = _root_line(result.output)
+        assert os.path.join(".anton", "scratchpad-venvs", "pad") in line
+        assert 'sudo chown -R "$USER" ~/.anton/' in line
+        assert left_unread(pad)
+        assert not _inside(default_venvs_base(None), home)
+        assert not (anton_dir / HARD_LINKS_CUT_MARKER).exists()
     finally:
         os.chmod(pad, 0o755)
+    if stopped_at == "unlink":
+        assert planted.read_text() == "print(1)\n"
 
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes past every mode")
+def test_a_folder_of_roots_that_stops_the_scratchpad_removal_in_a_project_still_refuses_it(home, tmp_path, seen_with):
+    """A project's .anton keeps the strict rule: the removal's refusal says to remove the folder, never the ~/.anton command."""
+    from anton.utils.private_dir import PRIVATE_TREE_MARKER, PrivateFolderRefused, check_private_tree_once
+    from anton.workspace import SCRATCHPAD_FOLDERS
+
+    anton_dir = tmp_path / "project" / ".anton"
+    anton_dir.mkdir(parents=True, mode=0o700)
+    pad, _planted = _scratchpad_folder_root_left(anton_dir, seen_with, stopped_at="unlink")
     shown = os.path.join(".anton", "scratchpad-venvs")
-    output = _flat(result.output)
-    assert f"anton could not remove {shown}, which other accounts could write" in output, result.output
-    assert (
-        "It holds a folder of root's, as running anton with sudo can leave it. "
-        'Run sudo chown -R "$USER" ~/.anton/ to make it yours, then try again'
-    ) in output
-    assert "Remove it, then try again" not in output
-    assert planted.read_text() == "print(1)\n"
+    refusal = (
+        f"anton could not remove {shown}, which other accounts could write (Permission denied), so it won't use "
+        "this folder. Remove it, then try again"
+    )
+    try:
+        with pytest.raises(PrivateFolderRefused, match=re.escape(refusal)) as refused:
+            check_private_tree_once(
+                folder=anton_dir,
+                shown_from=anton_dir.parent,
+                marker=PRIVATE_TREE_MARKER,
+                closed_this_run=False,
+                close_folders=True,
+                rebuilt_folders=SCRATCHPAD_FOLDERS,
+            )
+    finally:
+        os.chmod(pad, 0o755)
+    assert "chown" not in str(refused.value)
 
 
 def test_the_scratchpad_runs_nothing_a_link_root_left_in_its_venvs_leads_to_once_the_start_passed_it_over(

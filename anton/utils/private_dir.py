@@ -1188,11 +1188,18 @@ def _keep_root_leftover(*, path: Path, shown: str, unread: bool) -> None:
     the screen (`anton.cli._say_what_root_left`); the warning is what names
     them for a host that uses anton as a library, such as cowork-server, in
     whose log the entry shows. anton's own log keeps the message's template,
-    as it does for every value it doesn't list (`anton.diagnostics`).
+    as it does for every value it doesn't list (`anton.diagnostics`). An
+    entry recorded as unread stays unread for the process, whatever a later
+    check records for it, until `_forget_root_leftovers_since_changed`
+    forgets it.
     """
     key = _anton_dir_key(path)
-    leftover = RootLeftover(path=path, shown=shown, unread=unread)
-    if _ROOT_LEFTOVERS.get(key) != leftover and not _below_a_root_leftover(key):
+    recorded = _ROOT_LEFTOVERS.get(key)
+    # Passed over once, it stays unread for the process: a later check that
+    # can read it, such as the walk after the scratchpad's removal stopped
+    # at root's folder, doesn't make it read.
+    leftover = RootLeftover(path=path, shown=shown, unread=unread or (recorded is not None and recorded.unread))
+    if recorded != leftover and not _below_a_root_leftover(key):
         _log.warning(
             "Left an entry root or an administrator owns in ~/.anton as it is: %s. To make it yours, run: "
             + CHOWN_COMMAND,
@@ -2086,7 +2093,10 @@ def check_private_tree_once(
     other than the user and the administrators, or members that can't be
     read. An entry that can't be read is not proven, so the folders stay,
     after a warning. That removal changes no mode, so it runs without
-    ``close_folders`` too.
+    ``close_folders`` too. In ``~/.anton`` a folder of root's that stops the
+    removal is passed over and recorded instead of refusing the folder, and
+    the walk then leaves no marker, so the next start tries the removal
+    again.
 
     An entry or folder gone since it was listed, or a folder whose name
     another entry has taken since, is passed over, and the walk then leaves
@@ -2135,8 +2145,9 @@ def check_private_tree_once(
             return
         elif walked in _WALKED_PAST_UNREAD:
             return
-        if rebuilt_folders:
-            _remove_folders_others_could_write(root=root, names=rebuilt_folders, shown_from=shown_from, owners=owners)
+        removal_passed_over = bool(rebuilt_folders) and _remove_folders_others_could_write(
+            root=root, names=rebuilt_folders, shown_from=shown_from, owners=owners
+        )
         walk = _TreeWalk(
             root=root,
             shown_from=shown_from,
@@ -2146,7 +2157,7 @@ def check_private_tree_once(
         )
         if not walk.run():
             return
-        if walk.passed_over:
+        if walk.passed_over or removal_passed_over:
             _WALKED_PAST_UNREAD.add(walked)
         else:
             _write_marker(folder=root, marker=marker, shown_from=shown_from, owners=owners)
@@ -2874,7 +2885,7 @@ def _owner_check_unfinished(*, path: Path, what: str, cause: OSError) -> Private
 _SHARED_WRITE_BITS = stat.S_IWGRP | stat.S_IWOTH
 
 
-def _remove_folders_others_could_write(*, root: _TreeFolder, names: tuple[str, ...], shown_from: Path, owners: _Owners) -> None:
+def _remove_folders_others_could_write(*, root: _TreeFolder, names: tuple[str, ...], shown_from: Path, owners: _Owners) -> bool:
     """Remove every folder of ``names`` in ``root`` when another account can write one of them, or an entry below it.
 
     `check_private_tree_once` calls it before its walk. Each name is read by
@@ -2902,8 +2913,16 @@ def _remove_folders_others_could_write(*, root: _TreeFolder, names: tuple[str, .
     marker, so the next visit tries again. In ``~/.anton``, when a folder of
     root's in it stops the removal (`_RemovalBlocked`), as running anton
     with sudo can leave one that holds a file every account can write, the
-    user can't remove it either, so the message gives the command that makes
-    it the user's (`CHOWN_COMMAND`) instead: the next start then removes it.
+    user can't remove it either. That folder is passed over and recorded
+    (`left_unread`) instead, as the walk passes over root's entries it
+    can't take, and ``~/.anton`` is kept: the scratchpad then keeps its
+    venvs and saved sessions in a folder of its own
+    (`anton.core.backends.local.default_venvs_base`), so nothing in it runs.
+    The walk that follows still refuses another account's entry it finds
+    there, and the start names root's folder with `CHOWN_COMMAND`, after
+    which the next start removes it. Returns True when it passed a folder
+    over this way, so the walk leaves no marker and the next start tries
+    the removal again.
 
     In ``~/.anton`` a folder of root's that the user can't read
     (`_RootEntry.PASSED_OVER`), as running anton with sudo can leave it, is
@@ -2926,10 +2945,10 @@ def _remove_folders_others_could_write(*, root: _TreeFolder, names: tuple[str, .
         if stat.S_ISDIR(st.st_mode) and not _is_name_surrogate(st) and st.st_dev == root.st.st_dev:
             present.append(name)
     if not present:
-        return
+        return False
     if root.fd is None:
         if keeps_profile_list(path=root.path):
-            return
+            return False
     else:
         proven = _Proven.NOT_EXPOSED
         try:
@@ -2952,32 +2971,36 @@ def _remove_folders_others_could_write(*, root: _TreeFolder, names: tuple[str, .
                 extra={"event": "scratchpad_folders_not_proven"},
             )
         if proven is not _Proven.EXPOSED:
-            return
+            return False
+    removed = 0
+    passed_over = False
     for name in present:
         path = root.path / name
         try:
             _remove_tree_at(parent=root, name=name)
         except OSError as exc:
+            if owners.at_home and isinstance(exc, _RemovalBlocked) and exc.owner == 0 and exc.filename:
+                # The user can neither empty nor remove root's folder: passed
+                # over, as the walk passes over root's entries it can't take.
+                blocked = Path(os.fsdecode(exc.filename))
+                _keep_root_leftover(path=blocked, shown=os.path.relpath(blocked, shown_from), unread=True)
+                passed_over = True
+                continue
             reason = exc.strerror or str(exc)
-            if owners.at_home and isinstance(exc, _RemovalBlocked) and exc.owner == 0:
-                # The user can't change root's folder, and can't remove it to try again.
-                what_to_do = (
-                    "It holds a folder of root's, as running anton with sudo can leave it. "
-                    f"Run {CHOWN_COMMAND} to make it yours, then try again"
-                )
-            else:
-                what_to_do = "Remove it, then try again"
             raise PrivateFolderRefused(
                 exc.errno or errno.EIO,
                 f"anton could not remove {os.path.relpath(path, shown_from)}, which other accounts could write "
-                f"({reason}), so it won't use this folder. {what_to_do}",
+                f"({reason}), so it won't use this folder. Remove it, then try again",
                 str(path),
             ) from exc
-    _log.warning(
-        "Removed the scratchpad's saved sessions and environments from a .anton folder, which other accounts "
-        "could write; the scratchpad makes them again",
-        extra={"event": "scratchpad_folders_removed", "count": len(present)},
-    )
+        removed += 1
+    if removed:
+        _log.warning(
+            "Removed the scratchpad's saved sessions and environments from a .anton folder, which other accounts "
+            "could write; the scratchpad makes them again",
+            extra={"event": "scratchpad_folders_removed", "count": removed},
+        )
+    return passed_over
 
 
 def _mount_id(fd: int | None) -> str | None:
