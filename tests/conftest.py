@@ -812,6 +812,38 @@ def bind_mount() -> Iterator[Callable[..., None]]:
 
 
 @pytest.fixture
+def image_mount(tmp_path) -> Iterator[Callable[..., None]]:
+    """Mount an ext4 image file, made from a folder's entries, read-only onto another folder with ``sudo -n mount -o ro,loop``, and unmount it afterwards.
+
+    The kernel reads such a filesystem through a loop device, and an
+    account that can write the image file changes what it holds, whatever
+    its superblock says. The entries keep their owners and modes. Linux
+    only, with ``mkfs.ext4``. Skips without passwordless sudo, except where
+    ``CI`` is set, where it fails (`_passwordless_sudo`).
+    """
+    import shutil
+    import subprocess
+
+    if not sys.platform.startswith("linux"):
+        pytest.skip("Linux loop devices")
+    mkfs = shutil.which("mkfs.ext4") or shutil.which("mkfs.ext4", path="/usr/sbin:/sbin")
+    if mkfs is None:
+        pytest.skip("needs mkfs.ext4")
+    sudo = _passwordless_sudo(to="mount an image file")
+    mounted: list[str] = []
+
+    def mount(source, target) -> None:
+        image = tmp_path / f"image-{len(mounted)}.ext4"
+        subprocess.run([mkfs, "-q", "-F", "-d", str(source), str(image), "8M"], check=True)
+        subprocess.run([sudo, "-n", "mount", "-o", "ro,loop", str(image), str(target)], check=True)
+        mounted.append(str(target))
+
+    yield mount
+    for target in reversed(mounted):
+        subprocess.run([sudo, "-n", "umount", target], capture_output=True)
+
+
+@pytest.fixture
 def seen_with(monkeypatch) -> Callable[..., None]:
     """Make an entry's lstat, stat and fstat report other values, however the entry is reached.
 

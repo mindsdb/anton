@@ -8445,6 +8445,42 @@ def test_on_linux_the_users_env_others_write_through_another_mount_is_left_out_u
     assert settings_mod.AntonSettings().planning_model != "planted-model"
 
 
+def test_on_linux_the_users_env_in_an_image_file_mounted_read_only_is_left_out(
+    home, tmp_path, env_chain_here, account_directory, image_mount
+):
+    """The user's 0666 ``.env`` on an ext4 image file mounted read-only at ``~/.cowork`` loaded unjudged by its bits.
+
+    The filesystem's superblock is read-only, so the probe's EROFS read as
+    a filesystem no mount can write, though an account that can write the
+    image file, as when it sits in a folder others can write, changes what
+    it holds. The kernel reads it through a loop device, so the bits now
+    count, the file is left out, and the message says where to close them,
+    since chmod fails on that mount.
+    """
+    from anton.config import settings as settings_mod
+
+    source = tmp_path / "image-source"
+    source.mkdir()
+    (source / ".env").write_text(_PLANTED_ENV)
+    os.chmod(source / ".env", 0o666)
+    cowork = home / ".cowork"
+    cowork.mkdir(mode=0o700)
+    image_mount(source, cowork)
+    env = cowork / ".env"
+    assert os.lstat(env).st_uid == os.getuid()
+    with pytest.raises(OSError) as refused:
+        (cowork / "probe").write_text("")
+    assert refused.value.errno == errno.EROFS
+    account_directory(members={os.lstat(env).st_gid: {"USER"}})
+    env_chain_here[:] = settings_mod._build_env_files()
+
+    left_out = settings_mod.leave_out_env_files_not_own()
+
+    assert [(item.path, item.cause.errno) for item in left_out] == [(env, errno.EACCES)]
+    assert "It sits on a filesystem mounted read-only here" in str(left_out[0].cause)
+    assert settings_mod.AntonSettings().planning_model != "planted-model"
+
+
 @pytest.mark.parametrize("check", ["the-walk", "the-env-check"])
 def test_another_accounts_fuse_mount_is_refused_where_fdinfo_gives_no_mount_id(
     home, monkeypatch, seen_with, env_chain_here, check
