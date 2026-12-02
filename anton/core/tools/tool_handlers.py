@@ -2820,6 +2820,7 @@ async def handle_memorize(
     # under a guessed kind: a "forget" kind saved as a lesson would save again
     # the line the user asked to drop.
     wrong_kind: list[str] = []
+    invalid_profiles: list[str] = []
     for entry in raw_entries:
         if not isinstance(entry, dict) or "text" not in entry:
             continue
@@ -2829,7 +2830,12 @@ async def handle_memorize(
             wrong_kind.append(f"{entry['text']!r} (kind {kind!r})")
             continue
 
-        scope = entry.get("scope", "project")
+        # Older callers omitted scope for identity facts, which live in the
+        # personal profile. An explicit project request must stay in its project.
+        scope = entry.get("scope", "global" if kind == "profile" else "project")
+        if kind == "profile" and scope != "global":
+            invalid_profiles.append(f"{entry['text']!r} (scope {scope!r})")
+            continue
         if scope not in ("global", "project"):
             scope = "project"
 
@@ -2852,6 +2858,14 @@ async def handle_memorize(
             + ", ".join(MEMORY_ENTRY_KINDS) + ". memorize only adds; to remove a "
             "saved entry, call forget."
         )
+
+    if invalid_profiles:
+        correction = (
+            "Not saved: " + "; ".join(invalid_profiles) + ". For a project-only preference, "
+            "retry with kind='always' and scope='project'. Use kind='profile' with "
+            "scope='global' only for personal identity facts."
+        )
+        refused = f"{refused} {correction}".strip()
 
     if not engrams:
         # Tier 2: every entry was rejected by the shape checks above, so the

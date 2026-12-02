@@ -177,7 +177,7 @@ And the Hipocampus also is controlled as follows:
 └── .env                               Secrets (unchanged)
 ```
 
-Profile (`profile.md`) is global-only — identity is singular. Rules and lessons exist at both scopes. Skills live globally (one library across projects) at `~/.anton/skills/`. `anton.md` stays as the user-written instruction file and is not managed by the memory system.
+Personal profile facts live in the global `profile.md`. Save project-only preferences as project rules. A `memorize` call that pairs a profile fact with project scope receives instructions to retry that entry. Rules and lessons exist at both scopes. Skills live globally (one library across projects) at `~/.anton/skills/`. `anton.md` stays as the user-written instruction file and is not managed by the memory system.
 
 ## Memory Entry Format
 

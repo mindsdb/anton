@@ -137,6 +137,79 @@ async def test_removal_record_counts_the_result_without_the_text(tmp_path, memor
     assert "Ada" not in repr(records[0].__dict__) and "PST" not in repr(records[0].__dict__)
 
 
+@pytest.mark.parametrize("forget_first", [False, True])
+async def test_project_preference_retry_and_forget_stay_in_one_project(tmp_path, memory_dirs, forget_first):
+    session = _session(tmp_path, memory_dirs)
+    global_hc, project_hc = session._cortex.global_hc, session._cortex.project_hc
+    invalid = await handle_memorize(session, {"entries": [{"kind": "profile", "scope": "project", "text": TEAL}]})
+    assert not invalid.ok and invalid.reason == "invalid_type"
+    assert "retry with kind='always' and scope='project'" in invalid.content
+    assert "scope='global' only for personal identity facts" in invalid.content
+    await session.settle_memory_writes()
+    assert not global_hc.get_identities() and not project_hc.get_rules()
+
+    siblings = await handle_memorize(session, {"entries": [
+        {"kind": "profile", "scope": "global", "text": "Name: Ada"},
+        {"kind": "profile", "text": "Timezone: PST"},
+        {"kind": "profile", "scope": "team", "text": "Unscoped identity"},
+        {"kind": "when", "scope": "team", "text": "Use EUR for invoices"},
+    ]})
+    assert siblings.ok and "Not saved: 'Unscoped identity'" in siblings.content
+    save = {"entries": [{"text": TEAL, "kind": "always", "scope": "project"}]}
+    forget = {"entries": [{"text": TEAL, "scope": "project"}]}
+    if forget_first:
+        await handle_memorize(session, save)
+        assert (await handle_forget(session, forget)).ok
+    assert (await handle_memorize(session, save)).ok
+    await session.settle_memory_writes()
+
+    assert TEAL in {entry.text for entry in project_hc.get_rules()}
+    await session._build_system_prompt("Build a chart")
+    assert TEAL in session.recalled_preferences()
+    other = _session(tmp_path, (memory_dirs[0], tmp_path / "other"), session_id=OTHER_CONV)
+    await other._build_system_prompt("Build a chart")
+    assert TEAL not in other.recalled_preferences()
+
+    if not forget_first:
+        assert (await handle_forget(session, forget)).ok
+    rules = {entry.text for entry in project_hc.get_rules()}
+    assert (TEAL in rules) == forget_first
+    assert "Use EUR for invoices" in rules
+    assert {entry.text for entry in global_hc.get_identities()} == {"Name: Ada", "Timezone: PST"}
+    assert not global_hc.get_rules() and not project_hc.get_identities()
+
+
+@pytest.mark.parametrize("forget_first", [False, True])
+async def test_cloud_project_preference_retry_and_forget_keep_the_requested_tier(
+    tmp_path, monkeypatch, memory_dir, forget_first,
+):
+    from anton.cloud_turn.session import drain_pending_forget, drain_pending_memory
+
+    session = _real_cloud_session(tmp_path, monkeypatch, memory={"project": {"rules": f"## Always\n- {TEAL}"}})
+    result = await handle_memorize(session, {"entries": [
+        {"text": TEAL, "kind": "profile", "scope": "project"},
+        {"text": "Name: Ada", "kind": "profile", "scope": "global"},
+        {"text": "Timezone: PST", "kind": "profile"},
+    ]})
+    assert result.ok and f"Not saved: {TEAL!r}" in result.content
+    assert "retry with kind='always' and scope='project'" in result.content
+    save = {"entries": [{"text": TEAL, "kind": "always", "scope": "project"}]}
+    forget = {"entries": [{"text": TEAL, "scope": "project"}]}
+    if forget_first:
+        assert (await handle_forget(session, forget)).ok
+        assert (await handle_memorize(session, save)).ok
+    else:
+        assert (await handle_memorize(session, save)).ok
+        assert (await handle_forget(session, forget)).ok
+
+    await session.settle_memory_writes()
+    expected = [("Name: Ada", "profile", "global"), ("Timezone: PST", "profile", "global")]
+    if forget_first:
+        expected.append((TEAL, "always", "project"))
+    assert [(e["text"], e["kind"], e["scope"]) for e in drain_pending_memory(session)] == expected
+    assert drain_pending_forget(session) == [{"text": normalize_entry_text(TEAL), "scope": "project"}]
+
+
 @pytest.mark.parametrize("seeded", [False, True])
 @pytest.mark.parametrize("forget_first", [False, True])
 async def test_cloud_memory_applies_the_last_action_for_each_tier(
@@ -442,6 +515,7 @@ async def test_memorize_in_memory_mode_off_points_at_setup_only_in_the_cli(
 
     result = await handle_memorize(session, {"entries": [
         {"text": "Answer in French", "kind": "always", "scope": "global"},
+        {"text": TEAL, "kind": "profile", "scope": "project"},
     ]})
 
     # Tier 3, a configured state, on every surface.
@@ -1001,6 +1075,7 @@ async def _run_memory_tools_turn(tmp_path, monkeypatch, **fields):
             ]})
             replies["memorize"] = await handle_memorize(session, {"entries": [
                 {"text": "Answer in French", "kind": "always", "scope": "global"},
+                {"text": TEAL, "kind": "profile", "scope": "project"},
             ]})
             yield StreamTextDelta(text="ok")
 

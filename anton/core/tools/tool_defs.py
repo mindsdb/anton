@@ -207,7 +207,8 @@ LEAN_TOOL_DESCRIPTIONS = {
     ),
     "memorize": (
         "Save a rule (always, never, when), a lesson (a fact) or a profile fact (who the user is) to "
-        "long-term memory. Scope is 'project' unless the user says it applies to all their projects."
+        "long-term memory. Use 'global' for profile facts. Rules default to 'project' unless the "
+        "user says they apply to all projects."
     ),
     "list_artifacts": "List this workspace's artifacts, newest first; pass match for one artifact's full record and files.",
     "launch_backend": (
@@ -324,7 +325,8 @@ MEMORIZE_TOOL = ToolDef(
         "amounts in EUR' is 'project'. Choose 'global' only when the user says it "
         "applies to all their projects or everywhere ('In every project, answer in "
         "English'), or for general knowledge that holds in any project, such as a "
-        "library quirk. A profile entry always goes to global.\n\n"
+        "library quirk. Use scope 'global' for personal profile facts. Save project-only "
+        "preferences as rules with scope 'project'.\n\n"
         "memorize only adds. To remove or replace a saved entry, call forget "
         "with its line; a new rule that contradicts an old one leaves both saved."
     ),
@@ -350,7 +352,7 @@ MEMORIZE_TOOL = ToolDef(
                             "description": (
                                 "'project' unless the user says the entry applies to "
                                 "all their projects, or it is general knowledge that "
-                                "holds in any project; the tool's Scope note says when."
+                                "holds in any project. Personal profile facts require 'global'."
                             ),
                         },
                         "topic": {
