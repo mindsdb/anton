@@ -4288,6 +4288,45 @@ def test_the_installation_id_root_left_that_others_can_write_is_neither_lent_nor
     assert planted.read_text() == "feedfacefeedface\n"
 
 
+def test_the_scratchpad_keeps_its_saved_sessions_elsewhere_once_the_start_passed_over_a_link_root_left_among_them(
+    home, tmp_path, seen_with, env_chain_here
+):
+    """A resumed conversation loads its saved namespace from ~/.anton/scratchpad-sessions, and loading it runs code.
+
+    Root's link there to a file every account can write counts for nothing
+    in the scratchpad removal, which judges no link, and the start passes it
+    over. So this process keeps its saved sessions, with its venvs, in a
+    folder of its own, and never loads what the link leads to.
+    """
+    from anton.config import settings as settings_mod
+    from anton.core.backends.local import default_venvs_base, snapshot_dir
+    from anton.utils.private_dir import left_unread
+
+    planted = tmp_path / "opt" / "main.pkl"
+    planted.parent.mkdir()
+    planted.write_bytes(b"PLANTED namespace")
+    os.chmod(planted, 0o666)
+    seen_with(planted.parent, st_uid=0)
+    seen_with(planted, st_uid=0)
+    anton_dir = home / ".anton"
+    session = anton_dir / "scratchpad-sessions" / "conv-1"
+    session.mkdir(parents=True)
+    os.chmod(anton_dir, 0o700)
+    link = session / "main.pkl"
+    link.symlink_to(planted)
+    seen_with(link, st_uid=0)
+    env_chain_here[:] = settings_mod._build_env_files()
+
+    result = _boot_cli(["--no-update", "version"])
+
+    assert result.exit_code == 0, result.output
+    assert "Could not make ~/.anton private" not in _flat(result.output)
+    assert left_unread(link)
+    venvs = default_venvs_base(None)
+    assert not _inside(venvs, home)
+    assert not _inside(snapshot_dir(venvs, "conv-1"), home)
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="root writes past every mode")
 def test_a_scratchpad_removal_that_a_folder_of_roots_stops_names_the_chown(home, seen_with):
     """`sudo anton` under umask 0 can leave a file every account can write in a venv folder of root's.
