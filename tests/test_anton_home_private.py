@@ -5366,6 +5366,40 @@ def test_an_entry_root_left_on_another_mount_in_the_home_is_left_out_of_the_star
     assert (after.st_ino, stat.S_IMODE(after.st_mode)) == (before.st_ino, stat.S_IMODE(before.st_mode))
 
 
+@pytest.mark.parametrize("check", ["named-entry", "walk"])
+def test_a_folder_of_roots_on_another_mount_that_anton_skips_is_still_named_with_the_command(
+    home, seen_with, monkeypatch, check
+):
+    """Only an entry of root's on another mount that anton keeps is left out of the start line; one it skips is named, like any skipped entry.
+
+    Root's 0700 folder at a mount's top in ~/.anton is one the user can't
+    read, so anton reads nothing in it and records it before any look at its
+    mount. The README says the line then names it, and that the command
+    reaches into the mount, so the user unmounts it first.
+    """
+    import anton.cli as cli_mod
+    from anton.utils.private_dir import OwnEntryCheck, RootLeftover, left_unread, root_leftovers
+
+    anton_dir = home / ".anton"
+    skills = anton_dir / "skills"
+    skills.mkdir(parents=True, mode=0o700)
+    os.chmod(anton_dir, 0o700)
+    seen_with(skills, st_uid=0, st_dev=lambda device: device + 1)
+
+    if check == "named-entry":
+        assert OwnEntryCheck(folder=anton_dir, shown_from=home).require(skills) is False
+    else:
+        _walk_home_once(home)
+
+    assert root_leftovers() == [RootLeftover(path=skills, shown=os.path.join(".anton", "skills"), unread=True)]
+    assert left_unread(skills)
+    printed = io.StringIO()
+    monkeypatch.setattr(cli_mod, "console", Console(file=printed, width=400))
+    cli_mod._say_what_root_left()
+    assert _squashed(f"{os.path.join('.anton', 'skills')}. anton skips") in _squashed(printed.getvalue())
+    assert 'sudo chown -R "$USER" ~/.anton/' in printed.getvalue()
+
+
 def test_a_second_name_of_roots_hosts_file_stays_refused(home):
     """The same, with root's real /etc/hosts, where the system lets any account link it, as macOS does."""
     from anton import cli

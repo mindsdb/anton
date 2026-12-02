@@ -1356,12 +1356,16 @@ def _keep_roots_entry(
     ``~/.anton``, such as ``~/.anton/memory -> ~/notes``, whose files keep
     their inode and mode. They are recorded (`root_leftovers`), and so is a
     file whose copy couldn't be made, such as on a full disk, after a
-    warning. The checks don't call this for root's entry on another
-    filesystem or mount, such as a folder bind-mounted at
-    ``~/.anton/skills`` (`OwnEntryCheck._on_the_folders_mount`,
-    `_TreeWalk._on_the_walks_mount`): its names sit outside ``~/.anton``
-    too, so they leave it as it is, and out of `root_leftovers`, whose
-    command would change what the mount holds. A copy that fails with EACCES or EPERM says the user can't
+    warning. The checks don't call this for root's entry they keep on
+    another filesystem or mount, such as a folder bind-mounted at
+    ``~/.anton/skills`` that the user can list and search
+    (`OwnEntryCheck._on_the_folders_mount`, `_TreeWalk._on_the_walks_mount`):
+    its names sit outside ``~/.anton`` too, so they leave it as it is, and
+    out of `root_leftovers`, whose command would change what the mount
+    holds. Root's entry there that they pass over (`_RootEntry.PASSED_OVER`),
+    such as a mounted folder the user can't read, is recorded before any
+    look at its mount (`_keep_root_leftover`), so the start names it with
+    the command. A copy that fails with EACCES or EPERM says the user can't
     read the file after all, whatever its mode and the kernel's first answer
     said, so that file is recorded as unread (`left_unread`), no reader
     takes it, and this returns True: the one-time walk then leaves no
@@ -1644,9 +1648,11 @@ class OwnEntryCheck:
       is: a link's target outside the folder keeps its inode and mode. So
       is a file on another filesystem or, on Linux, another mount, such as a
       folder from elsewhere bind-mounted at ``~/.anton/skills``
-      (`_on_the_folders_mount`). Root's folder or file there is neither
-      copied nor recorded (`root_leftovers`), since `CHOWN_COMMAND` would
-      change what the mount holds, whose names sit outside the folder.
+      (`_on_the_folders_mount`). Root's folder or file there that the
+      check keeps is neither copied nor recorded (`root_leftovers`), since
+      `CHOWN_COMMAND` would change what the mount holds, whose names sit
+      outside the folder. One it passes over, such as root's mounted folder
+      the user can't read, is recorded like any other, below.
 
     Who counts as the user is `_Owners`' rule: on a filesystem that records no
     owner, the owner comparisons are skipped, for the reason `make_private_dir`
@@ -1897,8 +1903,8 @@ class OwnEntryCheck:
         from, so on Linux its mount ID is compared too (`_path_mount`). A
         file there has a name outside the checked folder, which a copy or a
         cut would change, so `require` leaves such a file as it is, and
-        leaves root's entry there out of `root_leftovers`, since the command
-        that gives the user root's entries would change it too. The folder's
+        leaves root's entry it keeps there out of `root_leftovers`, since the
+        command that gives the user root's entries would change it too. The folder's
         device and mount are read once, past a link its own name may be.
         """
         if self._folder_mount is None:
@@ -2009,10 +2015,13 @@ def check_private_tree_once(
     junction, and compares each entry's owner before its device, in this
     order for ``~/.anton`` and a project's ``.anton`` alike: a folder another
     device is mounted on is refused when another account owns its top
-    folder, and otherwise passed but not entered. Root's top folder there is
-    left out of `root_leftovers`, and so is one a Linux bind mount of the
-    same device puts there (`_TreeWalk._on_the_walks_mount`): the command
-    that gives the user root's entries would change what the mount holds.
+    folder, and otherwise passed but not entered. Root's top folder there
+    that the walk keeps, one the user can list and search, is left out of
+    `root_leftovers`, and so is one a Linux bind mount of the same device
+    puts there (`_TreeWalk._on_the_walks_mount`): the command that gives the
+    user root's entries would change what the mount holds. Root's top folder
+    there that the walk passes over, such as one the user can't read, is
+    recorded like any entry it passes over, and the start names it.
     It refuses, naming the entry:
 
     - one another account owns; a link counts by its own owner;
