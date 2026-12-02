@@ -797,7 +797,7 @@ def test_windows_leaves_an_owner_only_list_alone(tmp_path, icacls_calls, monkeyp
 #: ``sddlIsOwnerOnly`` and cowork-server's ``sddl_is_owner_only`` read a list
 #: by the same rule as `_sddl_is_owner_only`, and their own tests pin each of
 #: these rows with the same answer.
-_OWNER_ONLY =f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})"
+_OWNER_ONLY = f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})"
 
 #: The account-domain SID of the machine the SDDL cases below run on: the
 #: user (`_USER`) is one of its accounts.
