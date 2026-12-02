@@ -5048,6 +5048,45 @@ def test_a_long_lived_host_walks_a_home_whose_kept_link_passes_a_sticky_folder_o
     require_private_home(home=anton_dir)
 
 
+@pytest.mark.parametrize("changed", ["another-accounts-entry", "the-link-itself"])
+def test_a_long_lived_host_judges_a_kept_link_through_a_sticky_folder_again_at_every_call(
+    home, tmp_path, seen_with, changed
+):
+    """A host such as cowork-server walked such a ``~/.anton`` once per process, so it never judged root's link again.
+
+    Once a cleaner removed root's record in the sticky folder, another
+    account could make its own at the name, and the host's vault read it
+    until the host restarted. Each call now judges the links kept through a
+    sticky folder again, and walks the folder again once one is no longer
+    kept, which refuses it, as it refuses root's link changed to a name
+    missing from that folder.
+    """
+    from anton.utils.private_dir import left_unread, require_private_home
+
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    os.chmod(shared, 0o1777)
+    seen_with(shared, st_uid=0)
+    record = _roots_record(shared / "postgres-prod", seen_with)
+    link = _vault_link_root_left(home, to=os.path.join("..", "..", "..", "shared", "postgres-prod"), seen_with=seen_with)
+    anton_dir = home / ".anton"
+    require_private_home(home=anton_dir)
+    require_private_home(home=anton_dir)
+
+    if changed == "another-accounts-entry":
+        record.unlink()
+        _roots_record(shared / "postgres-prod", seen_with, uid=os.getuid() + 1)
+        with pytest.raises(PermissionError, match="another account owns or can change what it leads to"):
+            require_private_home(home=anton_dir)
+    else:
+        link.unlink()
+        link.symlink_to(os.path.join("..", "..", "..", "shared", "missing-now"))
+        seen_with(link, st_uid=0)
+        with pytest.raises(PermissionError, match="another account owns or can change what it leads to"):
+            require_private_home(home=anton_dir)
+    assert not left_unread(link)
+
+
 @pytest.mark.parametrize("code", [errno.EIO, errno.EACCES], ids=["EIO", "EACCES"])
 def test_a_failed_look_into_a_sticky_folder_on_the_way_of_roots_link_is_no_refusal_of_the_link(
     home, tmp_path, seen_with, monkeypatch, code

@@ -1545,10 +1545,11 @@ class _Owners:
         self._fuse: frozenset[str] | None = None
         self._real_folder: str | None = None
         self._at_home = _is_home_anton(folder)
-        #: Whether `take` kept a link of root's or an administrator's whose
+        #: The links of root's or an administrator's that `take` kept whose
         #: resolution took an entry in a sticky folder (`_Resolution`): the
-        #: one-time walk then leaves no marker (`check_private_tree_once`).
-        self.kept_through_sticky = False
+        #: one-time walk then leaves no marker, and a later call in the same
+        #: process judges each of them again (`check_private_tree_once`).
+        self.links_through_sticky: list[Path] = []
 
     @property
     def at_home(self) -> bool:
@@ -1584,9 +1585,8 @@ class _Owners:
             if leads_to.taken is _RootLink.REFUSED:
                 raise _roots_link_refused(path=path, shown=shown, uid=st.st_uid)
             root = _RootEntry.KEPT if leads_to.taken is _RootLink.KEPT else _RootEntry.PASSED_OVER
-            self.kept_through_sticky = self.kept_through_sticky or (
-                root is _RootEntry.KEPT and leads_to.through_sticky
-            )
+            if root is _RootEntry.KEPT and leads_to.through_sticky:
+                self.links_through_sticky.append(path)
         return _Taken(owned=root is _RootEntry.KEPT, root=root)
 
     def root_entry(self, st: os.stat_result, *, entry: Path | str, dir_fd: int | None = None) -> _RootEntry:
@@ -2267,14 +2267,16 @@ def check_private_tree_once(
     start records the entry (`left_unread`) and names it at every start
     until the user owns it. So does a walk that keeps a link of root's or
     an administrator's whose way took an entry in a sticky folder such as
-    ``/tmp`` (`_Owners.kept_through_sticky`): that entry is root's or the
+    ``/tmp`` (`_Owners.links_through_sticky`): that entry is root's or the
     user's while it exists, but once a cleaner removes it another account
     can make its own at the name, so each later process judges the link
-    again. A process walks such a folder once (`_WALKED_PAST_UNREAD`,
-    `_WALKED_THROUGH_STICKY`); a long-lived host walks it again only once
-    no entry under it is recorded as unread
-    (`_forget_root_leftovers_since_changed`), never for the sticky folder
-    alone.
+    again. A process walks a folder whose walk passed an entry over once
+    (`_WALKED_PAST_UNREAD`); a long-lived host walks it again only once no
+    entry under it is recorded as unread
+    (`_forget_root_leftovers_since_changed`). One whose walk kept links
+    through a sticky folder judges only those links again at each later
+    call, and walks the folder again once one is no longer kept
+    (`_WALKED_THROUGH_STICKY`).
     Root's file at a marker's name is no marker, and the walk leaves it as
     it is. On Linux a FUSE mount another account made refuses the folder,
     at the folder itself or at any mount's top below it (`_TreeWalk`), and
@@ -2313,8 +2315,12 @@ def check_private_tree_once(
             _drop_markers(folder=root, names=names, shown_from=shown_from, owners=owners)
         elif any(_is_own_marker(folder=root, name=name, shown_from=shown_from, owners=owners) for name in names):
             return
-        elif walked in _WALKED_PAST_UNREAD or walked in _WALKED_THROUGH_STICKY:
+        elif walked in _WALKED_PAST_UNREAD:
             return
+        elif walked in _WALKED_THROUGH_STICKY:
+            if _links_still_kept(_WALKED_THROUGH_STICKY[walked], owners=owners, shown_from=shown_from):
+                return
+            del _WALKED_THROUGH_STICKY[walked]
         removal_passed_over = bool(rebuilt_folders) and _remove_folders_others_could_write(
             root=root, names=rebuilt_folders, shown_from=shown_from, owners=owners
         )
@@ -2329,10 +2335,30 @@ def check_private_tree_once(
             return
         if walk.passed_over or removal_passed_over:
             _WALKED_PAST_UNREAD.add(walked)
-        elif owners.kept_through_sticky:
-            _WALKED_THROUGH_STICKY.add(walked)
+        elif owners.links_through_sticky:
+            _WALKED_THROUGH_STICKY[walked] = tuple(owners.links_through_sticky)
         else:
             _write_marker(folder=root, marker=marker, shown_from=shown_from, owners=owners)
+
+
+def _links_still_kept(links: tuple[Path, ...], *, owners: _Owners, shown_from: Path) -> bool:
+    """Whether each of ``links``, which a walk kept through a sticky folder (`_WALKED_THROUGH_STICKY`), is kept still, judged again by where it leads (`_Owners.take`).
+
+    Once a cleaner removes root's entry in such a folder, another account
+    can make its own at the name, so a long-lived host judges these links
+    at each call, which costs one resolution each, instead of the whole
+    walk. Any change, an error included, says no, and the folder is walked
+    again, which refuses such a link or says to try again.
+    """
+    for link in links:
+        try:
+            st = os.lstat(link)
+            taken = owners.take(path=link, st=st, shown=os.path.relpath(link, shown_from))
+        except OSError:
+            return False
+        if taken.root is not _RootEntry.KEPT:
+            return False
+    return True
 
 
 #: The folders, by `_anton_dir_key`, whose walk this process finished
@@ -2346,14 +2372,15 @@ def check_private_tree_once(
 _WALKED_PAST_UNREAD: set[str] = set()
 
 #: The folders, by `_anton_dir_key`, whose walk this process finished, with
-#: nothing passed over, while keeping a link of root's or an
+#: nothing passed over, while keeping links of root's or an
 #: administrator's whose way took an entry in a sticky folder
-#: (`_Owners.kept_through_sticky`). Such a walk leaves no marker, so the
-#: next process judges the link again. This one doesn't walk the folder
-#: again: nothing recorded tells it the link changed, and a long-lived host
-#: such as cowork-server would otherwise walk the whole folder at every
-#: call (`check_private_tree_once`).
-_WALKED_THROUGH_STICKY: set[str] = set()
+#: (`_Owners.links_through_sticky`), and those links. Such a walk leaves no
+#: marker, so the next process walks again. This one judges only those
+#: links again at each call (`_links_still_kept`), and walks the folder
+#: again once one of them is no longer kept: a long-lived host such as
+#: cowork-server would otherwise walk the whole folder at every call
+#: (`check_private_tree_once`).
+_WALKED_THROUGH_STICKY: dict[str, tuple[Path, ...]] = {}
 
 
 class _TreeFolder:
