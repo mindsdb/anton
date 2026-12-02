@@ -520,9 +520,9 @@ def test_windows_grants_the_user_by_sid_and_not_owner_rights(tmp_path, icacls_ca
 def test_windows_the_owner_only_list_replaces_every_grant_and_keeps_the_folders_deny_entries(tmp_path, icacls_calls, monkeypatch):
     """A grant to another account goes, whoever added it, and so does OWNER RIGHTS.
 
-    The folder's own deny entries stay, first, since they only take access
-    away; an inherited one goes with the list it came from, and so does a
-    deny entry of another kind, as in cowork-server.
+    The folder's own plain deny entries stay, first, since they only take
+    access away; an inherited one goes with the list it came from, and so
+    does an object deny entry, as in cowork and cowork-server.
     """
     calls, _ = icacls_calls
     _current_list(
@@ -4924,7 +4924,7 @@ def test_windows_a_grant_added_to_an_owner_only_anton_goes_at_its_next_use(users
 
 @_windows_only
 def test_windows_the_owner_only_list_keeps_a_deny_entry_on_the_folder(users_readable_project):
-    """A deny entry only takes access away, so it stays; the grant beside it goes."""
+    """A plain deny entry only takes access away, so it stays; the grant beside it goes."""
     anton_dir = users_readable_project / ".anton"
     anton_dir.mkdir()
     _icacls(anton_dir, "/deny", f"*{_LOCAL_SERVICE}:(OI)(CI)(W)")

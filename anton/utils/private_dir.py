@@ -3763,8 +3763,9 @@ def _sddl_is_owner_only(*, sddl: str, user_sid: str) -> bool:
     That is: inheritance is off (``D:P``), no entry is inherited (``ID``),
     SYSTEM, Administrators and the user each have full control that every
     entry below inherits, and no entry allows anything to any other account
-    or group, OWNER RIGHTS (``OW``) included, whoever added it. A deny entry
-    may name anyone, since it only takes rights away. SDDL writes some SIDs
+    or group, OWNER RIGHTS (``OW``) included, whoever added it. A plain or
+    object deny entry may name anyone, since it only takes rights away, and
+    the apply drops the object one (`owner_only_sddl`). SDDL writes some SIDs
     by an alias, such as ``LS``, ``AU``, ``BU``, ``WD``, ``NS`` or ``OW``:
     only ``SY``, ``BA`` and the user's own forms (`_sddl_forms`) name one of
     the three, so any other alias counts as another account, and the apply
