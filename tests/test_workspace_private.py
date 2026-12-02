@@ -794,9 +794,10 @@ def test_windows_leaves_an_owner_only_list_alone(tmp_path, icacls_calls, monkeyp
 
 
 #: The owner-only list for `_USER`, the first of the SDDL rows below. cowork's
-#: ``sddlIsOwnerOnly`` and cowork-server's ``sddl_is_owner_only`` read a list
-#: by the same rule as `_sddl_is_owner_only`, and their own tests pin each of
-#: these rows with the same answer.
+#: ``sddlIsOwnerOnly`` and cowork-server's ``sddl_is_owner_only`` give the same
+#: answer as `_sddl_is_owner_only` for each of these rows, and their own tests
+#: pin each row. They differ only for a callback entry written without a
+#: condition, which no row here holds (`_sddl_is_owner_only`).
 _OWNER_ONLY = f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})"
 
 #: The account-domain SID of the machine the SDDL cases below run on: the
@@ -919,12 +920,15 @@ def test_the_owner_only_list_passes_its_own_check(current):
 
 #: Entries with a condition, as Windows writes them: a grant to Everyone
 #: that holds for members of Administrators, its object form, and a deny;
-#: and a callback deny written without its condition, which is no plain deny.
+#: and a callback deny, and a callback grant to SYSTEM, written without
+#: their condition, which are no plain deny and no plain grant. cowork and
+#: cowork-server read those two by their kind and pass them.
 _CONDITIONAL_ENTRIES = {
     "XA": "(XA;OICI;FA;;;WD;(Member_of {SID(BA)}))",
     "ZA": "(ZA;OICI;FA;bf967aba-0de6-11d0-a285-00aa003049e2;;WD;(Member_of {SID(BA)}))",
     "XD": "(XD;OICI;0x2;;;S-1-5-21-9-9-9-1500;(Member_of {SID(BU)}))",
     "XD-without-its-condition": "(XD;OICI;0x2;;;S-1-5-21-9-9-9-1500)",
+    "XA-without-its-condition": "(XA;OICI;FA;;;SY)",
 }
 
 

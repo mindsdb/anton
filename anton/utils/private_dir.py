@@ -3896,8 +3896,16 @@ def _sddl_is_owner_only(*, sddl: str, user_sid: str) -> bool:
     fails the check the same way, wherever it sits: an entry with a
     condition, such as ``XA``, ``ZA`` or ``XD``, which could hold for any
     account, and any other callback entry (`_read_sddl`). So does a list
-    that can't be read whole. cowork's ``sddlIsOwnerOnly`` and
-    cowork-server's ``sddl_is_owner_only`` read a list by the same rule.
+    that can't be read whole.
+
+    cowork's ``sddlIsOwnerOnly`` and cowork-server's ``sddl_is_owner_only``
+    give the same answer for every row of the SDDL table in
+    tests/test_workspace_private.py, and their own tests pin those rows.
+    They differ for a callback entry written without a condition, such as
+    ``(XD;OICI;FA;;;WD)``: they read it by its kind, as a deny or as a
+    grant to the account it names, where this check fails on it. The apply
+    here then drops it (`owner_only_sddl`), and all three pass the list it
+    writes, so the applies don't alternate.
     """
     read = _read_sddl(sddl)
     if read is None or "P" not in read.flags:
