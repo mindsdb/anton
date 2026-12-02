@@ -4683,7 +4683,8 @@ def test_the_start_line_names_a_link_of_roots_to_a_library_outside_that_its_comm
     warning = (
         "The command also makes these links of root's or an administrator's yours: "
         f"{os.path.join('.anton', 'skills')}. They lead outside ~/.anton to entries that aren't yours, and anton "
-        "won't use ~/.anton with a link of yours that does, so delete or replace them first."
+        "won't use ~/.anton with a link of yours that does, so delete or replace them first, with sudo where root "
+        "owns the folder that holds one."
     )
     assert (warning in line) is (library == "roots")
 

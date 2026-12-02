@@ -879,7 +879,9 @@ def _say_what_root_left() -> None:
     ``~/.anton`` to an entry that is not the user's
     (`anton.utils.private_dir.roots_links_out`), and the check takes the
     user's own link only to the user's own entry, so the line names those
-    links and says to delete or replace them first. Nothing is said for a
+    links and says to delete or replace them first, with sudo where root
+    owns the folder that holds one, since the user can't remove an entry
+    from a folder of root's. Nothing is said for a
     ``~/.anton`` the start refused, which has its own line.
     """
     from anton.utils.private_dir import CHOWN_COMMAND, anton_dir_refused, root_leftovers, roots_links_out
@@ -899,7 +901,7 @@ def _say_what_root_left() -> None:
         before = (
             f"The command also makes these links of root's or an administrator's yours: {shown_links}. They lead "
             "outside ~/.anton to entries that aren't yours, and anton won't use ~/.anton with a link of yours "
-            "that does, so delete or replace them first. "
+            "that does, so delete or replace them first, with sudo where root owns the folder that holds one. "
         )
     console.print(
         f"[anton.muted]  These entries in ~/.anton belong to root or an administrator, as running anton with sudo can "
