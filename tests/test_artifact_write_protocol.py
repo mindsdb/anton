@@ -172,6 +172,19 @@ async def test_finish_next_to_a_refused_write_is_refused(tmp_path: Path):
     assert result["rounds_used"] == 3
 
 
+async def test_finish_before_a_refused_write_is_refused(tmp_path: Path):
+    result, history = await _drive(
+        tmp_path,
+        _resp(_write("w1", "index.html", "<head>")),
+        _resp(_finish("f1"), _write("w2", "index.html", "")),
+        _resp(_finish("f2")),
+    )
+    assert _answer(history, "f1") == _FINISH_REFUSED_WRITE_FAILED_MSG
+    assert _answer(history, "w2") == _WRITE_NO_CONTENT_MSG
+    assert result["finished"] is True
+    assert result["rounds_used"] == 3
+
+
 async def test_a_reply_with_no_calls_still_ends_the_loop(tmp_path: Path):
     session = AsyncMock()
     session._llm.plan_stream = Mock(side_effect=lambda **k: _one(_resp()))

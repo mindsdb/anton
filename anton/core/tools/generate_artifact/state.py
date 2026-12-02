@@ -80,12 +80,14 @@ SPEC_MAX_TOKENS_RETRY: int = 20480
 # failures out of 4 at 131-143s, measured 2026-08-28. The client default of
 # 8192 turned that into a plain truncation, which the loop survives.
 #
-# The body is streamed text since the text-then-tool protocol, so there is no
-# silence left to survive and the low cap only cost rounds: measured
-# 2026-09-15, round 0 hit exactly 8192 output tokens in the middle of a body.
-# The planning model is also less token-efficient on this content (1.57
-# characters per token against the coding model's 2.62), so 8192 bought it
-# ~12 800 characters — under the size of an average artifact.
+# A file body is a tool argument again (`write_file`'s `content`), and the lock
+# was revisited for it: arguments stream now (`eager_input_streaming` on
+# Anthropic, natively on OpenAI) and the gateway keeps a quiet stream alive
+# with SSE keepalives, so there is no silence left to survive and the low cap
+# only cost rounds: measured 2026-09-15, round 0 hit exactly 8192 output tokens
+# in the middle of a body. The planning model is also less token-efficient on
+# this content (1.57 characters per token against the coding model's 2.62), so
+# 8192 bought it ~12 800 characters — under the size of an average artifact.
 #
 # A top effort's larger streamed budget replaces it (engine._budget_for_effort).
 GEN_WRITE_MAX_TOKENS: int = 20480

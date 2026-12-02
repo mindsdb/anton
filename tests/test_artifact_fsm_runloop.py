@@ -15,7 +15,7 @@ from anton.core.llm.provider import (
 from anton.core.llm.client import LLMClient
 from anton.core.tools.generate_artifact.engine import _run_loop
 from anton.core.tools.generate_artifact.state import GEN_WRITE_MAX_TOKENS
-from anton.core.tools.generate_artifact.engine import _WRITE_CUT_OFF_MSG
+from anton.core.tools.generate_artifact.engine import _WRITE_CUT_OFF_MSG, _WRITE_MALFORMED_MSG
 
 
 def _resp(tool_calls, body: str | None = None):
@@ -326,10 +326,19 @@ async def test_a_cut_off_write_writes_nothing(tmp_path: Path):
     assert isinstance(result, dict)
     assert result["files_written"] == []
     assert not (tmp_path / "d.html").exists()
+    history = session._llm.code_stream.call_args_list[0].kwargs["messages"]
+    [answer] = [
+        block for m in history
+        if m["role"] == "user" and isinstance(m["content"], list)
+        for block in m["content"]
+        if block.get("type") == "tool_result" and block.get("tool_use_id") == "1"
+    ]
+    assert answer["content"] == _WRITE_CUT_OFF_MSG
 
 
 async def test_run_loop_writes_when_response_is_not_capped(tmp_path: Path):
-    """The same call goes through when the output is not capped — the detection must not be blanket."""
+    """A complete call is written in a reply that hit the output cap too: only a
+    repaired or unparsable call is refused, not every call in a capped reply."""
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
     session._llm.max_tokens = 100
@@ -352,10 +361,10 @@ async def test_run_loop_writes_when_response_is_not_capped(tmp_path: Path):
 
 
 async def test_run_loop_ignores_unknown_token_cap(tmp_path: Path):
-    """session is an AsyncMock: max_tokens is not an int, output_tokens unknown → no flag.
+    """session is an AsyncMock: max_tokens is not an int, so the cap is unknown.
 
-    This protects every other test in the repo: they drive _run_loop with an
-    AsyncMock session and must not suddenly start getting write rejections.
+    A complete call is written regardless; this protects every other test in
+    the repo, which drive _run_loop with an AsyncMock session.
     """
     session = AsyncMock()  # max_tokens will be a mock, not a number
     session._llm.plan_stream = _stream_mock(
@@ -635,16 +644,20 @@ async def test_a_top_effort_raises_each_rounds_budget_to_its_roles_write_budget(
     assert session._llm.code_stream.call_args.kwargs["max_tokens"] == 32768
 
 
-async def test_truncation_on_a_write_round_is_judged_against_its_own_budget(
-    tmp_path: Path,
-):
-    """A big chunk must not be mistaken for a truncated one.
+def _answer_to(session, call_id: str) -> str:
+    history = session._llm.code_stream.call_args_list[0].kwargs["messages"]
+    [block] = [
+        block for m in history
+        if m["role"] == "user" and isinstance(m["content"], list)
+        for block in m["content"]
+        if block.get("type") == "tool_result" and block.get("tool_use_id") == call_id
+    ]
+    return block["content"]
 
-    The write rounds run on GEN_WRITE_MAX_TOKENS, so a reply well above the
-    client's default is normal. Judging it against the default instead would
-    reject the last tool call of every large chunk — the exact failure the
-    raised budget exists to remove.
-    """
+
+async def _unparsable_write_at(tmp_path: Path, output_tokens: int):
+    """Run a round-1 `write_file` whose arguments failed to parse, in a reply
+    that used `output_tokens` under the raised budget; return the session."""
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
     session._llm.max_tokens = 8192          # client default, far below the round's
@@ -655,18 +668,40 @@ async def test_truncation_on_a_write_round_is_judged_against_its_own_budget(
     )
     session._llm.code_stream = _stream_mock(
         _resp_capped(
-            [ToolCall(id="1", name="write_file", input={"path": "index.html", "content": "<html></html>"})],
-            output_tokens=12_000,           # > default, < GEN_WRITE_MAX_TOKENS
+            [ToolCall(id="1", name="write_file", input={}, parse_error="Expecting value")],
+            output_tokens=output_tokens,
         ),
         _resp([ToolCall(id="2", name="finish", input={"summary": "ok"})]),
     )
-    result = await _run_loop(
+    await _run_loop(
         session=session, system="s", kickoff="k", artifact_path=tmp_path,
-        node_label="generate_frontend", skipped_steps=[],
+        require_files=False, node_label="generate_frontend", skipped_steps=[],
     )
-    assert isinstance(result, dict)
-    assert result["files_written"] == ["index.html"]
-    assert (tmp_path / "index.html").read_text(encoding="utf-8") == "<html></html>"
+    return session
+
+
+async def test_truncation_on_a_write_round_is_judged_against_its_own_budget(
+    tmp_path: Path,
+):
+    """A big reply must not be mistaken for a cut-off one.
+
+    The write rounds run on GEN_WRITE_MAX_TOKENS, so a reply well above the
+    client's default is normal. Judging it against the default would call every
+    unparsable large call "cut off" and ask for a shorter part. Here a call with
+    broken arguments used 12 000 tokens, under the round's own budget, so it is
+    malformed rather than cut off.
+    """
+    session = await _unparsable_write_at(tmp_path, 12_000)
+    assert _answer_to(session, "1") == _WRITE_MALFORMED_MSG
+
+
+async def test_a_reply_that_used_the_whole_write_budget_is_called_cut_off(
+    tmp_path: Path,
+):
+    """The same unparsable call, but the reply used the round's entire budget:
+    that is truncation, and the advice is a shorter part."""
+    session = await _unparsable_write_at(tmp_path, GEN_WRITE_MAX_TOKENS)
+    assert _answer_to(session, "1") == _WRITE_CUT_OFF_MSG
 
 
 def _dropping_stream():
