@@ -164,21 +164,42 @@ class PrivateFolderRefused(PermissionError):
     """
 
 
-def _another_account(shown: object, *, uid: int | None = None, at_home: bool = False) -> str:
+def _has_other_names(st: os.stat_result) -> bool:
+    """Whether the entry whose lstat is ``st`` is no folder and has more than one name, so a change of its owner changes it at every name."""
+    return not stat.S_ISDIR(st.st_mode) and st.st_nlink > 1
+
+
+def _another_account(shown: object, *, uid: int | None = None, at_home: bool = False, other_names: bool = False) -> str:
     """Why an entry another account owns is refused, and what to do about it.
 
     ``uid`` 0 is root, which owns what ``sudo anton`` left behind, so the
     message names that case. In ``~/.anton`` (``at_home``), root's entry
-    that the checks still refuse, such as root's file with a second name,
-    gets the command that makes everything there the user's
-    (`CHOWN_COMMAND`): the user can't remove an entry from a folder of
-    root's. Anywhere else, such as in a project's ``.anton``, where that
-    command would be wrong, the message says to remove the entry or make it
-    the user's. A folder in ``~/.anton`` that `make_private_dir` finds
-    root's, such as the ``data_vault`` that running anton with sudo can
-    leave, is at home too. A followed link's target gets the link's message
-    instead (`_link_to_a_folder_not_the_users`).
+    that the checks still refuse, such as a named pipe, gets the command that
+    makes everything there the user's (`CHOWN_COMMAND`): the user can't
+    remove an entry from a folder of root's. Anywhere else, such as in a
+    project's ``.anton``, where that command would be wrong, the message says
+    to remove the entry or make it the user's. A folder in ``~/.anton`` that
+    `make_private_dir` finds root's, such as the ``data_vault`` that running
+    anton with sudo can leave, is at home too. A followed link's target gets
+    the link's message instead (`_link_to_a_folder_not_the_users`).
+
+    An entry with more than one name (``other_names``, `_has_other_names`)
+    gets neither, whoever owns it. Another account may have made its other
+    name, as any account can on macOS in a folder it can write, for a file
+    such as ``/etc/sudoers``, and chown changes the owner at every name, so
+    the command would give the user that file too. The message says to
+    delete the name, with sudo in ``~/.anton`` when root owns the folder that
+    holds it, and to change no owner.
     """
+    if other_names:
+        owner = "root" if uid == 0 else "another account"
+        where = ", with sudo if root owns the folder that holds it," if at_home else ","
+        how = ", with sudo chown on ~/.anton or otherwise" if at_home else ""
+        return (
+            f"{shown} belongs to {owner} and has another name, which another account may have made, so anton won't "
+            f"use it. Delete {shown}{where} then try again. Don't change its owner{how}: that would change it at "
+            "every name"
+        )
     if uid == 0 and at_home:
         return (
             f"{shown} belongs to root, as running anton with sudo can leave it, so anton won't use it. "
@@ -1009,8 +1030,10 @@ class _RootEntry(Enum):
     #: Not root's, outside ``~/.anton``, one whose other name another
     #: account may have made, or one that is neither a file, a folder nor a
     #: link, such as a named pipe: the usual owner rule decides, which
-    #: refuses root's entry, naming root, and in ``~/.anton`` gives the
-    #: command that makes it the user's (`_another_account`).
+    #: refuses root's entry, naming root. In ``~/.anton`` the message gives
+    #: the command that makes it the user's, and for an entry with another
+    #: name it says to delete that name instead, since the command would
+    #: change the entry at every name (`_another_account`).
     NOT_ROOT_MADE = "not-root-made"
     #: Root made it, and the user can use it: a folder the user can list and
     #: search, a link with one name, or a file with one name, or with a
@@ -1599,7 +1622,8 @@ class OwnEntryCheck:
     reaches through it there passes without another check: nothing there is
     copied or recorded, and ``sudo chown -R`` on ``~/.anton`` doesn't reach
     it. Root's link with a second name is refused as the walk refuses it,
-    with the command that makes it the user's (`_another_account`).
+    with the message that says to delete that name and change no owner
+    (`_another_account`).
 
     Without ``cut_names`` a file with a second name is left as it is. That is
     for a folder anton uses as it is because it couldn't make it private, such
@@ -1667,11 +1691,15 @@ class OwnEntryCheck:
                 self._roots_links.add(path)
                 return True
             if not owned and self._owners.at_home and st.st_uid == 0:
-                # Root's link that the root rule doesn't take, such as one with a
-                # second name: the walk's refusal, which gives the command that
-                # makes it the user's, since the user can't remove it from a
-                # folder of root's.
-                raise PrivateFolderRefused(errno.EACCES, _another_account(shown, uid=0, at_home=True), str(path))
+                # Root's link that the root rule doesn't take, which has a second
+                # name: the walk's refusal, which says to delete that name, with
+                # sudo when it sits in a folder of root's, and never to change the
+                # link's owner, which would change it at every name.
+                raise PrivateFolderRefused(
+                    errno.EACCES,
+                    _another_account(shown, uid=0, at_home=True, other_names=_has_other_names(st)),
+                    str(path),
+                )
             if not (owned and self._owns_target(path=path, shown=shown)):
                 raise _link_not_confirmed(path=path, shown=shown)
             return True
@@ -1679,7 +1707,11 @@ class OwnEntryCheck:
             # A Windows lstat reports uid 0 for every file; the owner there is a SID.
             uid = None if _IS_WINDOWS else st.st_uid
             raise PrivateFolderRefused(
-                errno.EACCES, _another_account(shown, uid=uid, at_home=self._owners.at_home), str(path)
+                errno.EACCES,
+                _another_account(
+                    shown, uid=uid, at_home=self._owners.at_home, other_names=_has_other_names(st)
+                ),
+                str(path),
             )
         if root_entry is _RootEntry.KEPT:
             if self._cut_names:
@@ -2254,7 +2286,11 @@ class _TreeWalk:
                 # A Windows lstat reports uid 0 for every file; the owner there is a SID.
                 uid = None if _IS_WINDOWS else st.st_uid
                 raise PrivateFolderRefused(
-                    errno.EACCES, _another_account(shown, uid=uid, at_home=self._owners.at_home), str(path)
+                    errno.EACCES,
+                    _another_account(
+                        shown, uid=uid, at_home=self._owners.at_home, other_names=_has_other_names(st)
+                    ),
+                    str(path),
                 )
             roots = root_entry is _RootEntry.KEPT
             if stat.S_ISLNK(st.st_mode) or _is_name_surrogate(st):
@@ -2345,9 +2381,9 @@ def _link_not_confirmed(*, path: Path, shown: str) -> PrivateFolderRefused:
 
     A link with one name that root or an administrator made in ``~/.anton``
     gets `_roots_link_refused` instead, and root's link there that the root
-    rule doesn't take, such as one with a second name, gets the walk's
-    message (`_another_account`), which gives the command that makes it the
-    user's.
+    rule doesn't take, which has a second name, gets the walk's message
+    (`_another_account`), which says to delete that name, with sudo when it
+    sits in a folder of root's, and to change no owner.
     """
     return PrivateFolderRefused(
         errno.EACCES,

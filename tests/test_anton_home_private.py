@@ -4853,13 +4853,28 @@ def test_a_second_name_of_a_file_root_owns_stays_refused(home, seen_with, hard_l
     assert os.lstat(planted).st_ino == inode
 
 
-@pytest.mark.parametrize("folder", ["home", "project"])
-def test_a_refusal_of_roots_file_names_the_chown_only_in_the_home(home, tmp_path, seen_with, hard_links_unprotected, folder):
-    """Root's file with a second name still refuses its folder; in ~/.anton the message gives the command that makes it the user's.
+def _second_name_refusal(shown: str, *, owner: str, at_home: bool) -> str:
+    """The refusal for an entry with a second name, which says to delete that name and never to change its owner."""
+    where = ", with sudo if root owns the folder that holds it," if at_home else ","
+    how = ", with sudo chown on ~/.anton or otherwise" if at_home else ""
+    return (
+        f"{shown} belongs to {owner} and has another name, which another account may have made, so anton won't use "
+        f"it. Delete {shown}{where} then try again. Don't change its owner{how}: that would change it at every name"
+    )
 
-    The user can't remove an entry from a folder of root's, so "Remove it"
-    alone would leave them stuck. In a project's .anton the command would
-    be wrong, so that message stays as it was.
+
+@pytest.mark.parametrize("folder", ["home", "project"])
+def test_a_refusal_of_roots_file_with_a_second_name_says_to_delete_that_name_and_gives_no_chown(
+    home, tmp_path, seen_with, hard_links_unprotected, folder
+):
+    """Root's file with a second name still refuses its folder, and the message says to delete that name, never to chown it.
+
+    On macOS any account can hard-link a file it can't even read, such as
+    /etc/sudoers, into a folder it can write, as ~/.anton or a project's
+    .anton was before anton closed it. chown changes a file's owner at every
+    name, so `sudo chown -R "$USER" ~/.anton/` would give the user the file
+    at its other name too, and sudo refuses to run once /etc/sudoers isn't
+    root's. Deleting the name in .anton changes nothing at the other one.
     """
     base = home if folder == "home" else tmp_path / "project"
     anton_dir = base / ".anton"
@@ -4877,23 +4892,77 @@ def test_a_refusal_of_roots_file_names_the_chown_only_in_the_home(home, tmp_path
 
     flat = _flat(result.output)
     shown = os.path.join(".anton", "memory", "lessons.md")
-    assert f"{shown} belongs to root, as running anton with sudo can leave it, so anton won't use it." in flat
-    if folder == "home":
-        assert 'Run sudo chown -R "$USER" ~/.anton/ to make it yours, then try again' in flat
-        assert "Remove it, or make it yours" not in flat
-    else:
-        assert "Remove it, or make it yours, then try again" in flat
-        assert "sudo chown" not in flat
+    assert _second_name_refusal(shown, owner="root", at_home=folder == "home") in flat
+    assert "chown -R" not in flat
+    assert "make it yours" not in flat
+
+
+def test_the_walk_refuses_a_file_root_left_with_a_second_name_with_the_same_message(home, tmp_path, seen_with, hard_links_unprotected):
+    """A deep file only the one-time walk sees gets the same message as a file anton reads by name."""
+    anton_dir = home / ".anton"
+    planted = anton_dir / "artifacts" / "report" / "notes.md"
+    planted.parent.mkdir(parents=True)
+    os.chmod(anton_dir, 0o700)
+    planted.write_text("planted\n")
+    os.chmod(planted, 0o644)
+    os.link(planted, tmp_path / "elsewhere.md")
+    seen_with(planted, st_uid=0)
+
+    shown = os.path.join(".anton", "artifacts", "report", "notes.md")
+    with pytest.raises(PermissionError, match=re.escape(_second_name_refusal(shown, owner="root", at_home=True))):
+        _walk_home_once(home)
+
+
+def test_another_accounts_file_with_a_second_name_says_to_delete_that_name_never_to_make_it_yours(
+    tmp_path, seen_with, hard_links_unprotected
+):
+    """The same holds whoever owns the entry: "make it yours" would change its owner at every name too."""
+    from anton.workspace import Workspace
+
+    project = tmp_path / "project"
+    anton_dir = project / ".anton"
+    (anton_dir / "memory").mkdir(parents=True)
+    os.chmod(anton_dir, 0o700)
+    (anton_dir / "anton.md").write_text("# mine\n")
+    planted = anton_dir / "memory" / "lessons.md"
+    planted.write_text("- PLANTED\n")
+    os.chmod(planted, 0o644)
+    os.link(planted, tmp_path / "elsewhere.md")
+    seen_with(planted, st_uid=4242)
+
+    shown = os.path.join(".anton", "memory", "lessons.md")
+    with pytest.raises(
+        PermissionError, match=re.escape(_second_name_refusal(shown, owner="another account", at_home=False))
+    ):
+        Workspace(project).initialize(private=True)
+
+
+def test_a_named_pipe_root_left_with_one_name_refuses_the_home_with_the_command(home, seen_with):
+    """An entry of root's with one name that the root rule doesn't take still gets the chown command, which changes nothing outside ~/.anton."""
+    anton_dir = home / ".anton"
+    (anton_dir / "artifacts").mkdir(parents=True)
+    os.chmod(anton_dir, 0o700)
+    pipe = anton_dir / "artifacts" / "pipe"
+    os.mkfifo(pipe)
+    seen_with(pipe, st_uid=0)
+
+    refusal = (
+        f"{os.path.join('.anton', 'artifacts', 'pipe')} belongs to root, as running anton with sudo can leave it, so "
+        'anton won\'t use it. Run sudo chown -R "$USER" ~/.anton/ to make it yours, then try again'
+    )
+    with pytest.raises(PermissionError, match=re.escape(refusal)):
+        _walk_home_once(home)
 
 
 @pytest.mark.parametrize("check", ["named-entry", "walk"])
-def test_a_link_root_left_with_a_second_name_refuses_the_home_with_the_command(home, tmp_path, seen_with, check):
-    """Root's link with a second name is no entry the root rule takes, so it refuses ~/.anton, and both checks give the command.
+def test_a_link_root_left_with_a_second_name_refuses_the_home_and_says_to_delete_that_name(home, tmp_path, seen_with, check):
+    """Root's link with a second name is no entry the root rule takes, so it refuses ~/.anton, and both checks say the same.
 
     On macOS any account can give root's link another name in a folder it
-    can write. The user can't remove an entry from a folder of root's, so
-    the named-entry check, which reads .env before the walk runs, must not
-    say "Remove the link" there, and says what the walk says.
+    can write. The message says to delete the name, with sudo when root's
+    folder holds it, since the user can't remove an entry from a folder of
+    root's otherwise, and never says "Remove the link" alone or gives the
+    chown command, which would change the link at its other name too.
     """
     from anton.utils.private_dir import OwnEntryCheck
 
@@ -4906,10 +4975,7 @@ def test_a_link_root_left_with_a_second_name_refuses_the_home_with_the_command(h
     assert os.lstat(link).st_nlink == 2
     seen_with(link, st_uid=0)
 
-    refusal = (
-        f"{os.path.join('.anton', '.env')} belongs to root, as running anton with sudo can leave it, so anton won't "
-        'use it. Run sudo chown -R "$USER" ~/.anton/ to make it yours, then try again'
-    )
+    refusal = _second_name_refusal(os.path.join(".anton", ".env"), owner="root", at_home=True)
     with pytest.raises(PermissionError, match=re.escape(refusal)):
         if check == "named-entry":
             OwnEntryCheck(folder=anton_dir, shown_from=home).require(link)
@@ -4921,6 +4987,7 @@ def test_a_link_root_left_with_a_second_name_refuses_the_home_with_the_command(h
         flat = _flat(result.output)
         assert refusal in flat
         assert "Remove the link" not in flat
+        assert "chown -R" not in flat
 
 
 def test_a_host_logs_each_entry_root_left_with_the_command(home, seen_with, private_host, caplog):
