@@ -814,6 +814,36 @@ def _keeps_no_owner_in(*, dir_fd: int) -> bool:
         return False
 
 
+def write_bits_count_in(folder: Path) -> bool:
+    """Whether a file's group and other write bits in ``folder`` say which accounts can write it, on macOS and Linux.
+
+    The test is a file this process makes in the folder and gives mode 0600
+    (`_set_owner_only_mode`). They don't count on a filesystem that keeps
+    no modes, such as exFAT, an SMB share or WSL's ``/mnt/c``, where every
+    file reads 0777 whoever can write it: the file then reads another mode,
+    or the chmod fails as such a filesystem fails it, and a warning says so
+    once for the folder. Nor do they count on a read-only filesystem, where
+    no account can write a file whatever its bits say. They count when the
+    file can't be made for any other reason, such as EACCES, so a check
+    that leaves out a file other accounts can write still leaves it out.
+    """
+    try:
+        dir_fd = os.open(folder, os.O_RDONLY | _O_DIRECTORY | _O_CLOEXEC)
+        try:
+            name = f".anton-mode-probe-{secrets.token_hex(8)}"
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC
+            fd = os.open(name, flags, PRIVATE_FILE_MODE, dir_fd=dir_fd)
+            try:
+                return _set_owner_only_mode(fd=fd, path=folder, mode=PRIVATE_FILE_MODE)
+            finally:
+                os.close(fd)
+                os.unlink(name, dir_fd=dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError as exc:
+        return exc.errno != errno.EROFS
+
+
 _WARNED_MODES_NOT_KEPT: set[str] = set()
 
 

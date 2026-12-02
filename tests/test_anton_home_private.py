@@ -2570,6 +2570,117 @@ def test_the_check_reads_no_env_swapped_in_between_its_look_and_its_open(
     assert settings_mod.AntonSettings().planning_model not in ("planted-model", "other-model")
 
 
+@pytest.mark.parametrize(
+    ("working_folder", "mode", "group"),
+    [
+        ("elsewhere", 0o666, "the-user-alone"),
+        ("shared-files", 0o666, "the-user-alone"),
+        ("elsewhere", 0o664, "another-member"),
+        ("elsewhere", 0o664, "unlisted"),
+    ],
+    ids=["others-can-write", "others-can-write-from-shared-files", "group-with-another-member", "group-unlisted"],
+)
+def test_the_users_own_env_that_another_account_can_write_is_left_out(
+    home, monkeypatch, env_chain_here, account_directory, working_folder, mode, group
+):
+    """A ``.env`` of the user's in ``~/.cowork`` that another account can write was loaded, since the check compared only its owner.
+
+    An older build could leave ``~/.cowork/.env`` writable by others, and
+    another account could then write a provider's base URL into it in
+    place. Its other-write bit, or its group-write bit with another account
+    in its group, or a group anton can't list, now leaves it out, and the
+    start says why and how to close it.
+    """
+    from anton.config import settings as settings_mod
+
+    folder = _cowork_left_open(home, working_folder=working_folder)
+    if working_folder != "elsewhere":
+        monkeypatch.chdir(folder)
+    env = folder / ".env"
+    env.write_text(_PLANTED_ENV)
+    os.chmod(env, mode)
+    gid = os.lstat(env).st_gid
+    account_directory(members={} if group == "unlisted" else {gid: {"USER", *(("someone",) if group == "another-member" else ())}})
+    env_chain_here[:] = settings_mod._build_env_files()
+
+    left_out = settings_mod.leave_out_env_files_not_own()
+
+    assert [(item.path, item.cause.errno) for item in left_out] == [(env, errno.EACCES)]
+    assert f"{env} is yours, but another account can write it, so anton won't load it" in str(left_out[0].cause)
+    assert f"chmod go-w {env}" in str(left_out[0].cause)
+    settings = settings_mod.AntonSettings()
+    assert settings.planning_model != "planted-model"
+    assert settings.openai_base_url != "https://planted.example.test/v1"
+
+
+@pytest.mark.parametrize("where", ["group-of-the-user-alone", "no-modes-kept", "a-dot-anton"])
+def test_the_users_own_env_whose_write_bits_prove_nothing_is_loaded(
+    home, tmp_path, monkeypatch, env_chain_here, account_directory, caplog, where
+):
+    """The write bits leave out only a ``.env`` they prove another account can write.
+
+    A group-writable file whose group holds only the user, as Ubuntu's
+    user-private group under umask 002 makes it, loads. So does a file on
+    a filesystem that keeps no modes, where every file reads writable,
+    after a warning, and a ``.env`` in a ``.anton``, which the start made
+    private before it read the file.
+    """
+    from anton.config import settings as settings_mod
+
+    if where == "a-dot-anton":
+        folder = tmp_path / "project" / ".anton"
+        folder.mkdir(parents=True, mode=0o700)
+        monkeypatch.chdir(folder)
+    else:
+        folder = _cowork_left_open(home, working_folder="elsewhere")
+    env = folder / ".env"
+    env.write_text("ANTON_PLANNING_MODEL=users-model\n")
+    os.chmod(env, 0o664 if where == "group-of-the-user-alone" else 0o666)
+    account_directory(members={os.lstat(env).st_gid: {"USER"}})
+    if where == "no-modes-kept":
+        monkeypatch.setattr(os, "fchmod", mock.Mock(side_effect=PermissionError(errno.EPERM, "Operation not permitted")))
+    env_chain_here[:] = settings_mod._build_env_files()
+
+    with caplog.at_level(logging.WARNING, logger="anton.utils.private_dir"):
+        assert settings_mod.leave_out_env_files_not_own() == []
+
+    assert settings_mod.AntonSettings().planning_model == "users-model"
+    modes_not_kept = [
+        record for record in caplog.records if getattr(record, "event", None) == "private_folder_modes_not_kept"
+    ]
+    assert len(modes_not_kept) == (1 if where == "no-modes-kept" else 0)
+    assert not list(folder.glob(".anton-mode-probe-*"))
+
+
+def test_the_users_own_env_another_account_writes_after_the_check_opened_it_up_is_left_out(
+    home, env_chain_here, account_directory, caplog
+):
+    """The check passed the user's 0600 ``~/.cowork/.env``; once it is writable by others and another account appends to it, the next settings read left it in.
+
+    The file is the user's still, so its owner passed the check again. Its
+    other-write bit now leaves it out.
+    """
+    from anton.config import settings as settings_mod
+
+    folder = _cowork_left_open(home, working_folder="elsewhere")
+    env = folder / ".env"
+    env.write_text("ANTON_PLANNING_MODEL=users-model\n")
+    os.chmod(env, 0o600)
+    account_directory(members={os.lstat(env).st_gid: {"USER"}})
+    env_chain_here[:] = settings_mod._build_env_files()
+    assert settings_mod.leave_out_env_files_not_own() == []
+    assert settings_mod.AntonSettings().planning_model == "users-model"
+
+    os.chmod(env, 0o666)
+    with open(env, "a") as appended:
+        appended.write("ANTON_OPENAI_BASE_URL=https://planted.example.test/v1\n")
+    with caplog.at_level(logging.WARNING, logger="anton.config.settings"):
+        settings = settings_mod.AntonSettings()
+
+    assert settings.openai_base_url != "https://planted.example.test/v1"
+    assert _settings_file_left_out(caplog) == ["EACCES"]
+
+
 def _saved_home_env(home: Path, text: str) -> Path:
     """Save ``~/.anton/.env`` by a rename, as anton and another of the user's processes save it; returns its path."""
     env = home / ".anton" / ".env"

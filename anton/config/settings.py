@@ -4,6 +4,7 @@ import errno
 import io
 import logging
 import os
+import sys
 from collections.abc import Mapping
 from pathlib import Path
 from typing import NamedTuple
@@ -15,13 +16,16 @@ from pydantic_settings.sources.utils import parse_env_vars
 
 from anton.core.llm.endpoints import mindshub_url_over_https
 from anton.core.settings import CoreSettings
+from anton.utils.account_directory import Exposure, exposure
 from anton.utils.private_dir import (
     CheckUnfinished,
     OwnEntryCheck,
+    PrivateFolderRefused,
     anton_dir_refused,
     is_anton_dir,
     left_unread,
     refuse_anton_dir,
+    write_bits_count_in,
 )
 
 _log = logging.getLogger(__name__)
@@ -170,7 +174,36 @@ def _read_checked_env_file(env_file: Path) -> _CheckedEnvFile:
             tries += 1
     if read is None:
         return _CheckedEnvFile(data=None, seen=None)
+    _refuse_env_others_can_write(env_file=env_file, st=read.st)
     return _CheckedEnvFile(data=read.data, seen=_file_identity(read.st))
+
+
+def _refuse_env_others_can_write(*, env_file: Path, st: os.stat_result) -> None:
+    """Refuse ``env_file``, which the check passed as the user's and read, when its mode bits prove another account can write it, on macOS and Linux.
+
+    ``st`` is the fstat of the open that read it. Its other-write bit, or
+    its group-write bit when its group has a member other than the user and
+    the administrators, or members that can't be read, is that proof
+    (`anton.utils.account_directory.exposure`): an older build could leave
+    ``~/.cowork/.env`` writable by others, and another account could then
+    write a provider's base URL or key into it in place. anton changes no
+    mode outside its own folders, so the file is left out, and the message
+    says to check what it holds and close it. A file in a ``.anton`` is
+    not judged by its bits: the start made that folder private before the
+    check, so no other account reaches the file by its name. Neither is a
+    file on a filesystem whose bits say nothing (`write_bits_count_in`),
+    which is used as it is, with a warning.
+    """
+    if sys.platform == "win32" or is_anton_dir(env_file.parent):
+        return
+    if exposure(st, compare_owner=False) is Exposure.NONE or not write_bits_count_in(env_file.parent):
+        return
+    raise PrivateFolderRefused(
+        errno.EACCES,
+        f"{env_file} is yours, but another account can write it, so anton won't load it. Check what it holds, "
+        f"then run chmod go-w {env_file} and try again",
+        str(env_file),
+    )
 
 
 def _still_the_file_read(*, path: Path, seen: tuple[int, ...] | None) -> bool:
