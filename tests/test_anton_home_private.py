@@ -769,6 +769,33 @@ def test_a_vault_linked_into_another_accounts_folder_is_refused(home, tmp_path, 
     assert raised.value.filename == str(link)
 
 
+def test_a_vault_folder_outside_the_home_linked_into_another_accounts_folder_is_refused(tmp_path, give_to_another_account):
+    """The vault's own owner check, which no check of ~/.anton's entries runs before for a folder outside the home.
+
+    The folder is a link to another account's folder that only its owner
+    can write, so its mode alone says nothing against it. A save there would
+    put the connection where that account reads and changes it, so the
+    vault takes the link only when the folder it leads to is the user's
+    (`LocalDataVault._ensure_dir`), and refuses it otherwise, before
+    anything is written.
+    """
+    from anton.core.datasources.data_vault import LocalDataVault
+    from anton.utils.private_dir import PrivateFolderRefused
+
+    target = tmp_path / "their-vault"
+    target.mkdir()
+    os.chmod(target, 0o755)
+    link = tmp_path / "vault"
+    link.symlink_to(target, target_is_directory=True)
+    give_to_another_account(target)
+
+    with pytest.raises(PrivateFolderRefused, match="is a link, or changed while anton made it private") as raised:
+        LocalDataVault(vault_dir=link).save("postgres", "private", {"host": "db.internal"})
+
+    assert raised.value.filename == str(link)
+    assert os.listdir(target) == []
+
+
 def test_tightening_leaves_a_file_another_account_owns_alone(tmp_path, give_to_another_account, caplog):
     from anton.utils.private_dir import tighten_private_file
 
