@@ -965,6 +965,38 @@ def test_a_spelling_of_another_accounts_fuse_mount_its_folder_doesnt_list_byte_f
     )
 
 
+def test_the_listing_refusal_names_the_top_whose_own_name_the_folder_doesnt_list_among_two_in_one_folder(
+    tmp_path, linux_table, monkeypatch
+):
+    """A shared folder that lists ``aaa``, ``zzz`` and ``work``, where the table names one of another account's mounts at ``aaa`` and one at ``zzz.``, a spelling vfat takes for ``zzz``, and the gated folder sits in ``work``.
+
+    The listing can't tell whether ``work`` is ``zzz.``'s entry, since it
+    doesn't show that name, while it shows ``aaa``, which ``work`` isn't.
+    So the start is refused, naming ``zzz.``, the mount that may sit on the
+    way, rather than the first of the folder's mounts, which can't.
+    """
+    from anton.utils.private_dir import StartRefused
+
+    folder = Path(os.path.realpath(tmp_path)) / "shared"
+    for name in ("aaa", "zzz", "work"):
+        (folder / name).mkdir(parents=True)
+    listed_top, unlisted_top = folder / "aaa", folder / "zzz."
+    gated = folder / "work" / ".anton"
+    linux_table(
+        _table(
+            _fuse_line(40, str(listed_top), uid=os.getuid() + 1),
+            _fuse_line(41, str(unlisted_top), uid=os.getuid() + 1),
+        )
+    )
+    _no_look_at_or_below(monkeypatch, listed_top, unlisted_top, folder / "zzz")
+
+    with pytest.raises(StartRefused) as refused:
+        _gate_folder(gated)
+
+    assert refused.value.filename == str(unlisted_top)
+    assert refused.value.strerror == _refused_by_the_listing(top=unlisted_top, folder=gated)
+
+
 #: Folders a filesystem finds by another spelling of their name, each as the
 #: folder's own name and the other spelling: a case variant on a disk that
 #: ignores case, a name with a dot at its end on vfat or exFAT, and an 8.3
