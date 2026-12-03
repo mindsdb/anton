@@ -232,7 +232,12 @@ def _scalar_family(v):
 
 
 def _key_sets_homogeneous(key_sets):
-    """Order-independent schema similarity for keyed collections using Jaccard overlap."""
+    """Order-independent schema similarity for keyed collections using Jaccard overlap.
+
+    Requires every entry to share a strict majority of its own keys with the modal
+    anchor (preventing disjoint sibling dicts like `metadata`/`totals` or distinct
+    tables sharing only `date` from being swallowed) AND >=80% to meet Jaccard >= 0.5.
+    """
     if len(key_sets) < 2:
         return True
     counts = Counter(key_sets)
@@ -245,37 +250,111 @@ def _key_sets_homogeneous(key_sets):
     union_len = len(set().union(*key_sets))
     if union_len > 2 * median_len:
         return False
+    if not all(len(ks & anchor) * 2 > len(ks) for ks in key_sets):
+        return False
     similar = sum(1 for ks in key_sets if len(ks & anchor) * 2 >= len(ks | anchor))
     return similar * 5 >= len(key_sets) * 4
 
 
+def _dict_container_consistent(dicts):
+    """Ensure shared keys don't mix container (list/dict) and scalar types across entries."""
+    seen_kind = {}
+    for d in dicts:
+        for k, v in d.items():
+            if v is None:
+                continue
+            kind = "list" if isinstance(v, list) else "dict" if isinstance(v, dict) else "scalar"
+            prev = seen_kind.get(k)
+            if prev is None:
+                seen_kind[k] = kind
+            elif prev != kind:
+                return False
+    return True
+
+
+def _inner_map_signature(value):
+    """Classify a dict as a uniform keyed map (without key-count gate) and return (kind, sig)."""
+    if not isinstance(value, dict) or not value:
+        return None
+    non_null = [v for v in value.values() if v is not None]
+    if not non_null:
+        return ("scalar", None)
+    if all(not isinstance(v, (dict, list)) for v in non_null):
+        fams = {_scalar_family(v) for v in non_null}
+        if len(fams) == 1:
+            return ("scalar", next(iter(fams)))
+        return None
+    if all(isinstance(v, dict) for v in non_null):
+        non_empty = [v for v in non_null if v]
+        if not non_empty:
+            return ("dict", frozenset())
+        key_sets = [frozenset(v) for v in non_empty]
+        if _key_sets_homogeneous(key_sets) and _dict_container_consistent(non_empty):
+            return ("dict", frozenset().union(*key_sets))
+        return None
+    if all(isinstance(v, list) for v in non_null):
+        non_empty = [v for v in non_null if v]
+        if not non_empty:
+            return ("list_scalar", None)
+        if all(not isinstance(item, (dict, list)) for lst in non_empty for item in lst):
+            fams = {_scalar_family(item) for lst in non_empty for item in lst if item is not None}
+            if len(fams) <= 1:
+                return ("list_scalar", next(iter(fams)) if fams else None)
+            return None
+        if all(isinstance(item, dict) for lst in non_empty for item in lst):
+            list_schemas = [frozenset(k for r in lst for k in r) for lst in non_empty]
+            if all(list_schemas) and _key_sets_homogeneous(list_schemas):
+                return ("list_dict", frozenset().union(*list_schemas))
+    return None
+
+
 def _classify_homogeneous_keyed_map(value):
     """Classify a large dict (>12 keys) as a homogeneous keyed map, or None if heterogeneous."""
-    if len(value) <= 12:
+    if not isinstance(value, dict) or len(value) <= 12:
         return None
     non_null = [v for v in value.values() if v is not None]
     if not non_null:
         return "scalar"
     if all(not isinstance(v, (dict, list)) for v in non_null):
-        if len(value) > 24 or len({_scalar_family(v) for v in non_null}) == 1:
+        if len({_scalar_family(v) for v in non_null}) == 1:
             return "scalar"
         return None
     if all(isinstance(v, dict) for v in non_null):
         non_empty = [v for v in non_null if v]
         if not non_empty:
             return "dict"
-        sample_inner = non_empty[:8]
-        if sum(1 for v in sample_inner if _classify_homogeneous_keyed_map(v) is not None) * 2 >= len(sample_inner):
-            return "nested_map"
-        if _key_sets_homogeneous([frozenset(v) for v in non_empty]):
+        # Check nested homogeneous maps across ALL non-empty entries (order-independent).
+        # Every non-empty outer entry must share the same inner map kind AND homogeneous leaf schema,
+        # and at least 80% of non-empty outer entries must themselves have >12 keys.
+        large_inner = sum(1 for v in non_empty if len(v) > 12)
+        if large_inner * 5 >= len(non_empty) * 4:
+            sigs = [_inner_map_signature(v) for v in non_empty]
+            if all(s is not None for s in sigs):
+                inner_kinds = {s[0] for s in sigs}
+                if len(inner_kinds) == 1:
+                    ik = next(iter(inner_kinds))
+                    if ik in ("scalar", "list_scalar"):
+                        fams = {s[1] for s in sigs if s[1] is not None}
+                        if len(fams) <= 1 and _key_sets_homogeneous([frozenset(v) for v in non_empty]):
+                            return "nested_map"
+                    elif ik in ("dict", "list_dict"):
+                        leaf_sets = [s[1] for s in sigs if s[1]]
+                        if not leaf_sets or _key_sets_homogeneous(leaf_sets):
+                            return "nested_map"
+        if _key_sets_homogeneous([frozenset(v) for v in non_empty]) and _dict_container_consistent(non_empty):
             return "dict"
         return None
     if all(isinstance(v, list) for v in non_null):
         non_empty = [v for v in non_null if v]
         if not non_empty:
-            return "list_scalar"
+            return "list_scalar" if len(value) > 24 else None
         if all(not isinstance(item, (dict, list)) for lst in non_empty for item in lst):
-            return "list_scalar"
+            if len(value) <= 24:
+                return None
+            fams = {_scalar_family(item) for lst in non_empty for item in lst if item is not None}
+            if len(fams) <= 1:
+                return "list_scalar"
+            return None
         if all(isinstance(item, dict) for lst in non_empty for item in lst):
             list_schemas = [frozenset(k for r in lst for k in r) for lst in non_empty]
             if all(list_schemas) and _key_sets_homogeneous(list_schemas):
@@ -310,6 +389,27 @@ def _format_total_row_warning(marker):
     )
 
 
+def _select_map_sample_keys(value, keys, map_kind):
+    """Pick up to 2 representative non-empty sample keys without letting leading empties hide schema."""
+    non_empty_keys = [k for k in keys if value[k] is not None and value[k] != {} and value[k] != []]
+    if not non_empty_keys:
+        return keys[:2]
+    if map_kind == "dict":
+        # Prefer entries whose nested list/dict fields are also populated so sub-array schemas aren't hidden.
+        rich_keys = [
+            k for k in non_empty_keys
+            if isinstance(value[k], dict)
+            and any(isinstance(fv, (list, dict)) for fv in value[k].values())
+            and all((fv != [] and fv != {}) for fv in value[k].values() if isinstance(fv, (list, dict)))
+        ]
+        if len(rich_keys) >= 2:
+            return rich_keys[:2]
+        if rich_keys:
+            rest = [k for k in non_empty_keys if k not in rich_keys]
+            return (rich_keys + rest)[:2]
+    return non_empty_keys[:2]
+
+
 def runtime_contract(value, path, depth=0, *, compact=False):
     """Describe actual access expressions without making arrays look like wrapper objects."""
     if depth > 6:
@@ -331,27 +431,32 @@ def runtime_contract(value, path, depth=0, *, compact=False):
                 keys_desc = f"{len(keys)} keys starting with {shown_json} ({omitted} more omitted)"
             else:
                 keys_desc = f"keys {shown_json}"
-            lines = [f"{path} is an OBJECT map with {keys_desc}. All entries are retained in full at runtime; sample entries:"]
+            null_note = " Some entries are null." if any(v is None for v in value.values()) else ""
+            lines = [f"{path} is an OBJECT map with {keys_desc}.{null_note} All entries are retained in full at runtime; sample entries:"]
             if map_kind == "dict":
-                all_fields = list(dict.fromkeys(
-                    k for v in value.values() if isinstance(v, dict) for k in v
-                ))
+                mapped_dicts = [v for v in value.values() if isinstance(v, dict) and v]
+                all_fields = list(dict.fromkeys(k for v in mapped_dicts for k in v))
                 if all_fields:
                     fields_json, f_omitted = _format_string_list_preview(all_fields, max_count=48, max_chars=800)
                     suffix = f" (+{f_omitted} more)" if f_omitted > 0 else ""
                     lines.append(f"Each mapped object has source fields {fields_json}{suffix}.")
+                    _, enumerations = _record_list_summary(mapped_dicts)
+                    if enumerations:
+                        lines.append("Observed low-cardinality field values: " + json.dumps(enumerations, ensure_ascii=False, separators=(",", ":")))
             elif map_kind == "list_dict":
-                all_fields = list(dict.fromkeys(
-                    k for lst in value.values() if isinstance(lst, list)
-                    for r in lst if isinstance(r, dict) for k in r
-                ))
+                mapped_rows = [
+                    r for lst in value.values() if isinstance(lst, list)
+                    for r in lst if isinstance(r, dict)
+                ]
+                all_fields = list(dict.fromkeys(k for r in mapped_rows for k in r))
                 if all_fields:
                     fields_json, f_omitted = _format_string_list_preview(all_fields, max_count=48, max_chars=800)
                     suffix = f" (+{f_omitted} more)" if f_omitted > 0 else ""
                     lines.append(f"Each mapped array element has source fields {fields_json}{suffix}.")
-            # Pick up to 2 representative non-empty sample keys so leading []/{}/None don't hide schema.
-            non_empty_keys = [k for k in keys if value[k] is not None and value[k] != {} and value[k] != []]
-            sample_keys = non_empty_keys[:2] if non_empty_keys else keys[:2]
+                    _, enumerations = _record_list_summary(mapped_rows)
+                    if enumerations:
+                        lines.append("Observed low-cardinality field values: " + json.dumps(enumerations, ensure_ascii=False, separators=(",", ":")))
+            sample_keys = _select_map_sample_keys(value, keys, map_kind)
             emitted_total_warnings = set()
             for key in sample_keys:
                 sub_lines = runtime_contract(value[key], path + "[" + json.dumps(key, ensure_ascii=False) + "]", depth + 1, compact=compact)
@@ -359,17 +464,18 @@ def runtime_contract(value, path, depth=0, *, compact=False):
                     if sl.startswith("TOTAL ROWS: "):
                         emitted_total_warnings.add(sl)
                 lines.extend(sub_lines)
-            # Keep TOTAL ROWS guidance in sync with double_counts() across all non-sampled mapped arrays.
-            if map_kind == "list_dict":
+            # Keep TOTAL ROWS guidance in sync with double_counts() across all non-sampled nested record arrays.
+            if map_kind in ("dict", "list_dict", "nested_map"):
                 sampled_set = set(sample_keys)
-                for key, lst in value.items():
-                    if key in sampled_set or not isinstance(lst, list):
+                for key, item in value.items():
+                    if key in sampled_set:
                         continue
-                    for marker in total_rows(lst):
-                        warn = _format_total_row_warning(marker)
-                        if warn not in emitted_total_warnings:
-                            emitted_total_warnings.add(warn)
-                            lines.append(warn)
+                    for _, rows in _record_arrays(item, path + "[" + json.dumps(key, ensure_ascii=False) + "]", depth=depth + 1):
+                        for marker in total_rows(rows):
+                            warn = _format_total_row_warning(marker)
+                            if warn not in emitted_total_warnings:
+                                emitted_total_warnings.add(warn)
+                                lines.append(warn)
             return lines
         lines = [f"{path} is an object with keys {json.dumps(list(value), ensure_ascii=False, separators=(',', ':'))}."]
         for key, item in value.items():
@@ -383,7 +489,7 @@ def runtime_contract(value, path, depth=0, *, compact=False):
         lines = [f"{path} is an ARRAY with {len(value)} elements; iterate this array directly. "
                  f"Example elements (descriptive only): {rendered[:2400]}" +
                  (" [example excerpt truncated]" if truncated else "")]
-        if value and all(isinstance(v, dict) for v in value) and (len(value) > 8 or not full_shown or truncated):
+        if value and all(isinstance(v, dict) for v in value) and (not full_shown or truncated):
             record_keys, enumerations = _record_list_summary(value)
             if record_keys:
                 lines.append("Each object element has source fields " + json.dumps(record_keys, ensure_ascii=False, separators=(",", ":")) + ".")

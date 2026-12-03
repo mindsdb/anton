@@ -82,8 +82,9 @@ multi-step AI workflows like extraction or analysis with structured outputs.
   - web_search(query) answers a natural-language query (e.g. "latest SpaceX IPO news") using \
 the configured LLM's native web search and returns the model's narrative answer with source \
 links as a string. Use it for current/real-time information from within scratchpad code.
-  - classify(texts, categories, *, question=...) labels each text (string or dict of \
-named fields such as {{"title": ..., "body": ...}}) with one category (pass a dict of \
+  - classify(texts, categories, *, question=...) labels each text on its own (string or, \
+when an item has separate fields, prefer a dict such as {{"title": ..., "body": ...}} over \
+joining them) with one category (pass a dict of \
 `name -> description` with clear inclusion/exclusion boundaries, matching source definitions \
 when provided; add an "Other" fallback if needed) and returns one dict per text in order \
 with keys `label`, `p`, and `probabilities` (`label: None` + `error` on failure).

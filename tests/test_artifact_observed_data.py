@@ -359,3 +359,143 @@ def test_runtime_contract_samples_non_empty_entries_and_surfaces_total_rows_from
     assert '["Region-00"] is an ARRAY' not in text
     # Must surface TOTAL ROWS warning from non-sampled Region-18 to match double_counts()
     assert 'TOTAL ROWS: elements where "category" = "Total"' in text
+    assert "Some entries are null." in text
+
+
+def test_runtime_contract_preserves_multi_section_root_and_distinct_lookup_tables():
+    # 15-key dashboard root: meta + kpis + 13 distinct large (>6KB) lookup maps (different schemas)
+    root = {
+        "meta": {"source": "erp", "currency": "USD"},
+        "kpis": {"total_orders": 1200, "on_time_pct": 94.2},
+        **{
+            f"by_entity_{i}": {
+                f"E{i}-{j:03d}": {f"field_{i}_a": j, f"field_{i}_b": f"val-{j}-" + ("x" * 60)}
+                for j in range(100)
+            }
+            for i in range(13)
+        },
+    }
+    _, text = observed_data.collect(root)
+    assert 'window.ARTIFACT_DATA[' in text
+    # Outer root must NOT collapse to OBJECT map; every section stays visible while inner maps collapse
+    assert '["meta"]' in text and '["kpis"]' in text
+    for i in range(13):
+        assert f'["by_entity_{i}"] is an OBJECT map with 100 keys' in text
+        assert f'"field_{i}_a"' in text
+
+    # 13 distinct large (>6KB) numeric lookup maps with disjoint key spaces must NOT collapse outer dict
+    distinct_numeric = {
+        f"metric_map_{i}": {f"NAMESPACE_{i}_ITEM_IDENTIFIER_{j:04d}": j * 1.5 for j in range(250)}
+        for i in range(13)
+    }
+    _, num_text = observed_data.collect(distinct_numeric)
+    for i in range(13):
+        assert f'["metric_map_{i}"] is an OBJECT map with 250 keys' in num_text
+
+
+def test_runtime_contract_rejects_disjoint_sibling_metadata_totals_and_tables():
+    # 40 homogeneous large (>6KB total) site dicts + 1 disjoint 'metadata' + 1 disjoint 'totals'
+    mixed_sites = {
+        **{
+            f"SITE-{i:03d}": {
+                "rev": i * 100,
+                "cost": i * 60,
+                "margin": 0.4,
+                "units": i * 5,
+                "desc": f"Regional fulfillment hub {i:03d} " + ("d" * 140),
+            }
+            for i in range(40)
+        },
+        "metadata": {"currency": "USD", "as_of": "2026-12-01", "source": "ledger", "notes": "audited"},
+        "totals": {"grand_rev": 78000, "grand_cost": 46800, "avg_margin": 0.4, "total_units": 3900},
+    }
+    _, text = observed_data.collect({"sites": mixed_sites})
+    assert "OBJECT map" not in text
+    assert '["metadata"]' in text and '["totals"]' in text
+
+    # 12 homogeneous tables + 3 disjoint-schema tables must NOT collapse
+    mixed_tables = {
+        **{f"region_{i}": [{"id": j, "rev": j * 10, "cost": j * 6, "units": j} for j in range(5)] for i in range(12)},
+        "alerts": [{"alert_id": "A1", "severity": "high", "owner": "ops", "open_days": 4}],
+        "targets": [{"target_id": "T1", "goal": 99.0, "quarter": "Q4", "status": "on_track"}],
+        "notes": [{"note_id": "N1", "author": "pm", "topic": "risk", "body": "monitor"}],
+    }
+    _, tbl_text = observed_data.collect({"tables": mixed_tables})
+    assert "OBJECT map" not in tbl_text
+    assert '["alerts"] is an ARRAY' in tbl_text
+    assert '["targets"] is an ARRAY' in tbl_text
+    assert '["notes"] is an ARRAY' in tbl_text
+
+
+def test_runtime_contract_preserves_columnar_tables_and_large_mixed_scalar_kpis():
+    # 14-column pandas df.to_dict(orient='list') with mixed scalar families
+    columnar = {
+        "order_id": [f"ORD-{i}" for i in range(10)],
+        "customer": [f"Cust-{i}" for i in range(10)],
+        "order_date": [f"2026-01-{i+1:02d}" for i in range(10)],
+        "status": ["open", "closed"] * 5,
+        "region": ["North", "South"] * 5,
+        "channel": ["web", "direct"] * 5,
+        "revenue": [100.0 * (i + 1) for i in range(10)],
+        "cost": [60.0 * (i + 1) for i in range(10)],
+        "margin_pct": [0.4 for _ in range(10)],
+        "discount_pct": [0.05 for _ in range(10)],
+        "units": [i + 1 for i in range(10)],
+        "lead_days": [3 + i for i in range(10)],
+        "is_rush": [i % 2 == 0 for i in range(10)],
+        "is_billed": [True] * 10,
+    }
+    _, col_text = observed_data.collect({"orders_col": columnar})
+    assert "OBJECT map" not in col_text
+    assert '["discount_pct"] is an ARRAY' in col_text
+    assert '["is_rush"] is an ARRAY' in col_text
+
+    # 30-key mixed-type scalar summary with a >6KB methodology string (exceeding compact 6000 cap)
+    large_kpis = {
+        **{f"metric_{i}": i * 2.5 for i in range(15)},
+        **{f"label_{i}": f"val-{i}" for i in range(13)},
+        "is_audited": True,
+        "methodology_note": "M" * 6500,
+    }
+    _, kpi_text = observed_data.collect({"summary": large_kpis})
+    assert "OBJECT map" not in kpi_text
+    assert '["is_audited"] = true' in kpi_text
+
+
+def test_runtime_contract_syncs_total_rows_and_categoricals_for_dict_and_nested_maps():
+    # 'dict' map: leading entries have empty sub-array 'rows': []; later entry has TOTAL ROWS
+    by_region = {
+        "Region-00": {"region": "West", "rows": []},
+        "Region-01": {"region": "West", "rows": []},
+        **{
+            f"Region-{i:02d}": {
+                "region": "East" if i % 2 == 0 else "West",
+                "rows": [{"month": "2030-01", "store": "North", "category": "Books", "sales": 100, "returns": 2, "margin_pct": 30.0}],
+            }
+            for i in range(2, 17)
+        },
+        "Region-17": {"region": "North", "rows": _sales_with_totals()},
+    }
+    _, text = observed_data.collect({"by_region": by_region})
+    assert "OBJECT map with" in text
+    # Prefers rich entry with non-empty 'rows' over empty Region-00/Region-01
+    assert '["Region-02"]' in text
+    # Surfaces categorical 'North' / 'East' / 'West' from non-sampled entries
+    assert '"North"' in text and '"East"' in text
+    # Surfaces TOTAL ROWS warning from non-sampled Region-17 to stay in sync with double_counts()
+    assert 'TOTAL ROWS: elements where "category" = "Total"' in text
+
+    # 'nested_map': non-sampled outer entry contains inner list_dict with TOTAL ROWS
+    nested_with_totals = {
+        f"2026-{(m % 12) + 1:02d}-{m:02d}": {
+            f"STORE-{s:02d}": (
+                _sales_with_totals() if (m == 15 and s == 14)
+                else [{"month": "2030-01", "store": f"S{s}", "category": "Books", "sales": 100, "returns": 2, "margin_pct": 30.0}]
+            )
+            for s in range(16)
+        }
+        for m in range(18)
+    }
+    _, nested_text = observed_data.collect({"by_month_store": nested_with_totals})
+    assert "OBJECT map with" in nested_text
+    assert 'TOTAL ROWS: elements where "category" = "Total"' in nested_text
