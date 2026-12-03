@@ -4,6 +4,7 @@ import errno
 import io
 import logging
 import os
+import stat
 import sys
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -223,8 +224,9 @@ def _left_out_until_changed(exc: OSError, *, env_file: Path) -> bool:
 
     That is the user's own file whose mode bits prove another account can
     write it (`_OthersCanWrite`), which sits outside a ``.anton``, or is
-    reached through the user's link from one or has a second name there
-    (`_a_private_anton_file`), and a file outside a
+    reached through the user's link from one, has a second name there, or
+    sits in one the start couldn't make private (`_a_private_anton_file`),
+    and a file outside a
     ``.anton``, such as ``~/.cowork/.env``, on a FUSE mount another account
     made (`anton.utils.private_dir.OnOthersFuseMount`). The file's bits, or
     the mount, say nothing about who can write the folder that holds its
@@ -437,9 +439,10 @@ def _refuse_env_others_can_write(*, env_file: Path, read: ReadFile, bits_count: 
     write a provider's base URL or key into it in place. anton changes no
     mode outside its own folders, so the file is left out until it changes
     (`_OthersCanWrite`), and the message says to check what it holds and
-    close it. A file of a ``.anton`` that the open reached at its own name
-    is not judged by its bits (`_a_private_anton_file`); a file a link
-    there leads to is. Nor is a file on a filesystem whose bits say nothing
+    close it. A file of a ``.anton`` that the open reached at its own name,
+    in a folder the open found private, is not judged by its bits
+    (`_a_private_anton_file`); a file a link there leads to is, and so is
+    one in a ``.anton`` the start couldn't make private. Nor is a file on a filesystem whose bits say nothing
     (``bits_count``), which is used as it is, with a warning: the test runs
     in the folder that holds the file the open reached, so the user's link
     from ``~/.cowork`` to a file on WSL's ``/mnt/c`` is used, and one from a
@@ -455,16 +458,21 @@ def _refuse_env_others_can_write(*, env_file: Path, read: ReadFile, bits_count: 
 
 
 def _a_private_anton_file(*, env_file: Path, read: ReadFile) -> bool:
-    """Whether ``read``, what the check's open reached at ``env_file``, is a file of the ``.anton`` that holds that name, which the start made private before the check.
+    """Whether ``read``, what the check's open reached at ``env_file``, is a file of the ``.anton`` that holds that name, in a folder only the user can reach.
 
     It is when the open reached the file at the name itself, with no link
-    (`anton.utils.private_dir.ReadFile.through_link`), and the file has
-    that one name. A link there, wherever it leads, such as
-    ``~/.anton/.env -> /shared/anton.env``, reaches a file through folders
-    another account may be able to change, and a file with a second name
-    may be written through that name, so `_refuse_env_others_can_write`
-    judges either by its bits. Both facts come from the open, never from
-    the name asked again after the read.
+    (`anton.utils.private_dir.ReadFile.through_link`), the file has that
+    one name, and the folder the open held is the user's with no group or
+    other bits (`anton.utils.private_dir.ReadFile.folder_st`). The start
+    makes a ``.anton`` private before the check, but where it couldn't, as
+    on a read-only mount (`anton.cli._used_as_it_is`), the folder keeps its
+    old mode, and another account may write the file through another mount,
+    so the file is judged by its bits there. A link there, wherever it
+    leads, such as ``~/.anton/.env -> /shared/anton.env``, reaches a file
+    through folders another account may be able to change, and a file with
+    a second name may be written through that name, so
+    `_refuse_env_others_can_write` judges either by its bits. Every fact
+    comes from the open, never from the name asked again after the read.
 
     The ``.anton`` is told by the name of the folder the open went through,
     never by a look at the disk after the read. `anton.utils.private_dir.is_anton_dir`
@@ -474,7 +482,15 @@ def _a_private_anton_file(*, env_file: Path, read: ReadFile) -> bool:
     make them one entry for that moment. That look exists for a Windows 8.3
     short name, and Windows judges no bits.
     """
-    return env_file.parent.name == ".anton" and not read.through_link and read.st.st_nlink == 1
+    folder = read.folder_st
+    return (
+        env_file.parent.name == ".anton"
+        and not read.through_link
+        and read.st.st_nlink == 1
+        and folder is not None
+        and folder.st_uid == os.getuid()
+        and not folder.st_mode & (stat.S_IRWXG | stat.S_IRWXO)
+    )
 
 
 def _still_the_file_read(*, path: Path, seen: tuple[int, ...] | None) -> bool:

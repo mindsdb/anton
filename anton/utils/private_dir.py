@@ -1955,6 +1955,10 @@ class ReadFile(NamedTuple):
     #: Whether the mount the open reached it through is read-only
     #: (`_on_read_only_mount`), so ``chmod`` can't change it there.
     on_read_only_mount: bool = False
+    #: The fstat of the folder that holds the file the open reached, as the
+    #: open held it (`_open_through_its_folder`); None on Windows, where no
+    #: folder is held.
+    folder_st: os.stat_result | None = None
 
 
 #: A judgment `OwnEntryCheck.read_file` runs on what it read before it
@@ -2253,8 +2257,9 @@ class OwnEntryCheck:
         ``judge``, when given, runs on what was read before the folder that
         holds the file is closed (`ReadJudge`), so every judgment it makes
         is of the file the open reached and the folder that holds it: the
-        fstat, whether a link led there (`ReadFile.through_link`), and the
-        write-bit test, which runs in that folder. None of them asks a name
+        fstat, whether a link led there (`ReadFile.through_link`), the
+        folder's own fstat (`ReadFile.folder_st`), and the write-bit test,
+        which runs in that folder. None of them asks a name
         again after the read, so a folder another account swaps in on a
         link's way once the open is done changes nothing. What it raises is
         raised as it is when it is a PrivateFolderRefused.
@@ -2296,7 +2301,11 @@ class OwnEntryCheck:
                 while chunk := os.read(fd, 1 << 16):
                     chunks.append(chunk)
                 read = ReadFile(
-                    data=b"".join(chunks), st=opened, through_link=link, on_read_only_mount=_on_read_only_mount(fd)
+                    data=b"".join(chunks),
+                    st=opened,
+                    through_link=link,
+                    on_read_only_mount=_on_read_only_mount(fd),
+                    folder_st=None if folder.fd is None else os.fstat(folder.fd),
                 )
                 if judge is not None:
                     judge(read, functools.partial(folder.write_bits_count, device=opened.st_dev))
