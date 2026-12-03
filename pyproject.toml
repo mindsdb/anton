@@ -67,6 +67,7 @@ dependencies = [
     # replaced the old in-memory test helper; pin the major version.
     "mcp>=2,<3",
     "structlog==26.1.0",
+    "selectolax>=1.0.2,<2",
 ]
 
 [project.optional-dependencies]
