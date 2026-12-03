@@ -484,7 +484,7 @@ class TestExistingLessonsDedupContext:
         await cb.flush()
 
         user_msg = llm.generate_object_code.call_args.kwargs["messages"][0]["content"]
-        assert "Already recorded lessons" in user_msg
+        assert "Already recorded rules and lessons" in user_msg
         assert "Use low_memory=False on CSVs" in user_msg
         cortex.existing_memory_summary.assert_called_once_with(
             learned_memory_scope="personal",
@@ -503,4 +503,4 @@ class TestExistingLessonsDedupContext:
         await cb.flush()
 
         user_msg = llm.generate_object_code.call_args.kwargs["messages"][0]["content"]
-        assert "Already recorded lessons" not in user_msg
+        assert "Already recorded rules and lessons" not in user_msg

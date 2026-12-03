@@ -893,7 +893,7 @@ Do NOT add, modify, or summarize rules — return them verbatim.
         char_budget = token_budget * 4
         if self.mode == "off" or char_budget <= 0:
             return ""
-        tiers: list[Hippocampus] = []
+        tiers: list[HippocampusProtocol] = []
         if learned_memory_scope not in ("off", "unavailable"):
             tiers.extend(hc for hc in (self.project_hc, self.global_hc) if hc is not None)
         if self.managed_hc is not None:

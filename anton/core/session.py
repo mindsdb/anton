@@ -9302,10 +9302,9 @@ class ChatSession:
 
         Replays only cells executed during the current turn (never historical cells
         seeded from prior turns via `config.cells`, which would otherwise re-consolidate
-        on every subsequent turn of a multi-turn conversation). Skips consolidation on
-        cancelled turns (including clean-break cancellation paths that reach here before
-        `_turn_stream_inner`'s `finally:` runs), and delegates short-turn Cerebellum
-        coverage gating to `Consolidator.should_replay(cells, covered=...)`.
+        on every subsequent turn of a multi-turn conversation), and skips consolidation
+        on cancelled turns (including clean-break cancellation paths that reach here
+        before `_turn_stream_inner`'s `finally:` runs).
         """
         from anton.core.memory.consolidator import Consolidator
 
@@ -9317,13 +9316,9 @@ class ChatSession:
         if cancel_event is not None and cancel_event.is_set():
             return
 
-        cb = getattr(self, "_cerebellum", None)
-        covered = getattr(cb, "has_buffered", None) if cb is not None else None
-        if not callable(covered):
-            covered = None
         consolidator = Consolidator()
         for cells in turn_cells.values():
-            if consolidator.should_replay(cells, covered=covered):
+            if consolidator.should_replay(cells):
                 asyncio.create_task(self._consolidate(list(cells)))
 
     async def _consolidate(self, cells: list) -> None:

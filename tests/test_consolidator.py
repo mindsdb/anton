@@ -202,7 +202,7 @@ class TestSessionConsolidationGating:
         await asyncio.sleep(0)
         assert consolidate_calls == []
 
-    async def test_skips_duplicate_llm_call_when_active_cerebellum_covers_short_error_and_cancel_turns(self, tmp_path):
+    async def test_fires_on_current_turn_error_and_long_turns_without_refiring(self, tmp_path):
         import asyncio
         from anton.core.utils.scratchpad import observe_scratchpad_cell
 
@@ -214,58 +214,20 @@ class TestSessionConsolidationGating:
 
         session._consolidate = fake_consolidate
 
-        # 1. Error cell covered by active Cerebellum (cortex + llm present)
+        # 1. Short error turn -> Consolidator fires even when Cerebellum observed the error
         c1 = MockCell(description="step 1", error="KeyError: 'x'")
         c2 = MockCell(description="step 2", stdout="fixed")
         await session._cerebellum.on_post_execute(c1)
         await session._cerebellum.on_post_execute(c2)
         observe_scratchpad_cell(session, "main", c1)
         observe_scratchpad_cell(session, "main", c2)
-
-        session._maybe_consolidate_scratchpads()
-        await asyncio.sleep(0)
-        assert consolidate_calls == []
-
-        # 2. Cancelled/killed stderr cell covered by active Cerebellum
-        session._cerebellum.reset()
-        c3 = MockCell(description="step 3", stderr="Process was cancelled by user")
-        c4 = MockCell(description="step 4", stdout="ok")
-        await session._cerebellum.on_post_execute(c3)
-        await session._cerebellum.on_post_execute(c4)
-        observe_scratchpad_cell(session, "main", c3)
-        observe_scratchpad_cell(session, "main", c4)
-
-        session._maybe_consolidate_scratchpads()
-        await asyncio.sleep(0)
-        assert consolidate_calls == []
-
-    async def test_fires_on_partial_coverage_inert_cerebellum_magicmock_and_long_turns(self, tmp_path):
-        import asyncio
-        from unittest.mock import MagicMock
-        from anton.core.utils.scratchpad import observe_scratchpad_cell
-
-        session = self._make_session(tmp_path, with_cortex=True)
-        consolidate_calls = []
-
-        async def fake_consolidate(cells):
-            consolidate_calls.append(cells)
-
-        session._consolidate = fake_consolidate
-
-        # 1. Partial coverage: 2 errored cells, only 1 buffered -> Consolidator MUST still fire
-        e1 = MockCell(description="err 1", error="KeyError")
-        e2 = MockCell(description="err 2", stderr="Task killed (OOM)")
-        await session._cerebellum.on_post_execute(e1)
-        observe_scratchpad_cell(session, "main", e1)
-        observe_scratchpad_cell(session, "main", e2)
         session._maybe_consolidate_scratchpads()
         await asyncio.sleep(0)
         assert len(consolidate_calls) == 1
+        assert len(consolidate_calls[0]) == 2
 
-        # 2. Long turn (>=5 new cells) -> Consolidator fires even when Cerebellum covers errors
-        session._cerebellum.reset()
-        cells_5 = [MockCell(description=f"step {i}", error="Err" if i == 0 else None) for i in range(5)]
-        await session._cerebellum.on_post_execute(cells_5[0])
+        # 2. Long turn (>=5 new cells) -> Consolidator fires on this turn's cells
+        cells_5 = [MockCell(description=f"step {i}", stdout="ok") for i in range(5)]
         for c in cells_5:
             observe_scratchpad_cell(session, "main", c)
         session._maybe_consolidate_scratchpads()
@@ -277,32 +239,6 @@ class TestSessionConsolidationGating:
         session._maybe_consolidate_scratchpads()
         await asyncio.sleep(0)
         assert len(consolidate_calls) == 2
-
-        # 3. MagicMock cerebellum must NOT suppress consolidation (`covered(c) is not True`)
-        session._cerebellum = MagicMock()
-        observe_scratchpad_cell(session, "main", MockCell(error="ValueError"))
-        observe_scratchpad_cell(session, "main", MockCell(stdout="ok"))
-        session._maybe_consolidate_scratchpads()
-        await asyncio.sleep(0)
-        assert len(consolidate_calls) == 3
-
-        # 4. Inert cerebellum (cortex=None) cannot flush -> must NOT suppress consolidation
-        inert = self._make_session(tmp_path / "inert", with_cortex=False)
-        inert_calls = []
-
-        async def fake_inert(cells):
-            inert_calls.append(cells)
-
-        inert._consolidate = fake_inert
-        c_err = MockCell(error="RuntimeError")
-        c_ok = MockCell(stdout="ok")
-        await inert._cerebellum.on_post_execute(c_err)
-        observe_scratchpad_cell(inert, "main", c_err)
-        observe_scratchpad_cell(inert, "main", c_ok)
-        assert inert._cerebellum.has_buffered(c_err) is False
-        inert._maybe_consolidate_scratchpads()
-        await asyncio.sleep(0)
-        assert len(inert_calls) == 1
 
     async def test_cancelled_turn_skips_consolidation_and_clears_buffer(self, tmp_path):
         import asyncio
@@ -327,7 +263,7 @@ class TestSessionConsolidationGating:
         assert session._turn_executed_cells == {}
 
     async def test_session_consolidate_and_cerebellum_wire_existing_memory_and_scope(self, tmp_path):
-        from unittest.mock import AsyncMock, MagicMock
+        from unittest.mock import AsyncMock
         from anton.core.llm.identity import DeploymentIdentity
         from anton.core.memory.cortex import Cortex
         from anton.core.memory.hippocampus import Hippocampus
