@@ -3869,7 +3869,11 @@ def refuse_others_fuse_mounts_at_start(folders: Iterable[tuple[Path, str]]) -> N
     at all, and otherwise it follows each folder's path, links included,
     looking a name up only once the table shows that neither the name nor
     the folder it sits in is on such a mount (`_others_fuse_top_for`), so a
-    program that never answers can't hold the start. A refusal
+    program that never answers can't hold the start. Another account that
+    can write a folder on the way can still swap it for a link to its mount
+    once the gate has looked there, and a later lookup, the gate's or the
+    start's, then reaches that program: the gate sees the path as it was
+    when it looked, as cowork's and cowork-server's gates do. A refusal
     (`StartRefused`) names the mount's top, and says to unmount it with
     sudo or to ask an administrator to, since only root and the account
     that made it can. Its words are cowork's and cowork-server's, with
@@ -3914,7 +3918,8 @@ def _others_fuse_top_for(folder: Path, *, tops: list[str]) -> str | None:
     follows it, and each name is looked up (``os.lstat``, and
     ``os.readlink`` for a link) only once the table shows it is no such
     mount's top and the folder it sits in is on none, so no lookup reaches
-    that account's program. A name that isn't there, sits in no folder or
+    that account's program while the path stays as it was looked at. A name
+    that isn't there, sits in no folder or
     sits in a folder the user may not search (`_GATE_WALK_ENDS`) ends the
     lookups, as it ends the kernel's own, and the rest of the path is judged
     by its names: such a mount's top at, above or inside the path it gives
