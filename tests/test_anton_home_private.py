@@ -8532,6 +8532,41 @@ def test_on_linux_the_users_env_in_an_image_file_mounted_read_only_is_left_out(
     assert settings_mod.AntonSettings().planning_model != "planted-model"
 
 
+@pytest.mark.parametrize(
+    ("folder_uid", "folder_mode", "spared"),
+    [
+        ("the-user", 0o700, True),
+        ("the-user", 0o750, False),
+        ("the-user", 0o701, False),
+        ("another-account", 0o700, False),
+        (None, None, False),
+    ],
+    ids=["the-users-private-folder", "group-bits", "other-bits", "another-accounts-folder", "no-folder-held"],
+)
+def test_a_dot_anton_spares_its_env_the_bits_only_when_the_folder_the_open_held_is_the_users_alone(
+    folder_uid, folder_mode, spared
+):
+    """`_a_private_anton_file` took any ``.anton`` as private, since the start had tightened it, so it never read the folder the open held.
+
+    It now takes the file as private only when that folder is the user's
+    and has no group or other bits. With no folder held, as on Windows,
+    which judges no bits anyway, it takes none.
+    """
+    from anton.config.settings import _a_private_anton_file
+    from anton.utils.private_dir import ReadFile
+
+    def stat_of(*, uid: int, mode: int) -> os.stat_result:
+        return os.stat_result((mode, 1, 1, 1, uid, 0, 10, 0, 0, 0))
+
+    folder_st = None
+    if folder_uid is not None:
+        uid = os.getuid() if folder_uid == "the-user" else os.getuid() + 1
+        folder_st = stat_of(uid=uid, mode=stat.S_IFDIR | folder_mode)
+    read = ReadFile(data=b"", st=stat_of(uid=os.getuid(), mode=stat.S_IFREG | 0o666), folder_st=folder_st)
+
+    assert _a_private_anton_file(env_file=Path("/p/.anton/.env"), read=read) is spared
+
+
 @pytest.mark.parametrize("anton_dir", ["home", "project"])
 def test_a_dot_anton_the_start_couldnt_make_private_judges_its_env_by_its_bits(
     home, tmp_path, monkeypatch, env_chain_here, account_directory, anton_dir
