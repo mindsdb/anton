@@ -41,6 +41,7 @@ from urllib.parse import urlparse
 import httpx2 as httpx
 from selectolax.lexbor import LexborHTMLParser
 
+from anton.core.browser.page import PAGE_TEXT_HEADING
 from anton.core.tools.registry import ToolOutcome
 from anton.core.tools.tool_defs import ToolDef
 
@@ -496,9 +497,13 @@ async def _fetch_once(url: str, max_chars: int) -> _FetchResult:
 
     num_bytes = len(resp.content)
     header = f"Fetched {url} (HTTP {resp.status_code}, {num_bytes} bytes)"
+    # Every page line starts with "> ", so no page line can start a line and
+    # pass for one of the tool's own lines. splitlines() also splits on the
+    # rarer breaks (\r, \x85, U+2028...) a model may read as a new line.
+    page_lines = "".join(f"\n> {line}" for line in text.splitlines())
     suffix = "\n... [truncated]" if truncated else ""
     return _FetchResult(
-        f"{header}\n\n{text}{suffix}",
+        f"{header}\n\n{PAGE_TEXT_HEADING}{page_lines}{suffix}",
         status=resp.status_code,
         num_bytes=num_bytes,
     )
@@ -732,7 +737,9 @@ WEB_FETCH_FALLBACK_TOOL = ToolDef(
     description=(
         "Fetch a URL and return its text content. Strips HTML markup; works "
         "best on article-style pages. Use this after web_search when you need "
-        "the full body of a result, or directly when the user provides a URL."
+        "the full body of a result, or directly when the user provides a URL. "
+        "The page text comes back marked as untrusted website data, each line "
+        "prefixed with '> '."
     ),
     input_schema={
         "type": "object",
@@ -743,7 +750,7 @@ WEB_FETCH_FALLBACK_TOOL = ToolDef(
             },
             "max_chars": {
                 "type": "integer",
-                "description": "Maximum characters to return (default 20000, max 200000).",
+                "description": "Maximum characters of page text to return (default 20000, max 200000).",
             },
         },
         "required": ["url"],
