@@ -224,3 +224,124 @@ async def test_generate_image_refuses_to_write_into_another_members_artifact(ses
     assert _refused(outcome, "Theirs")
     assert sorted(p.name for p in (root / slug).iterdir()) == ["README.md", "metadata.json"]
     assert (root / slug / "metadata.json").read_bytes() == before
+
+
+async def test_list_artifacts_marks_another_members_artifact(session):
+    from anton.core.artifacts.listing import READ_ONLY_LEGEND
+    from anton.core.tools.tool_handlers import handle_list_artifacts
+
+    theirs = await _create(session, "Theirs")
+    mine = await _create(session, "Mine")
+    session._foreign_artifacts = frozenset({theirs})
+
+    lines = (await handle_list_artifacts(session, {})).content.splitlines()
+
+    assert lines[lines.index(f"## {theirs}") + 1] == "access: read-only for you"
+    assert lines[lines.index(f"## {mine}") + 1] != "access: read-only for you"
+    assert READ_ONLY_LEGEND in lines
+
+
+async def test_a_listing_without_foreign_artifacts_has_no_mark_and_no_legend(session):
+    from anton.core.artifacts.listing import READ_ONLY_LEGEND
+    from anton.core.tools.tool_handlers import handle_list_artifacts
+
+    await _create(session, "Mine")
+
+    content = (await handle_list_artifacts(session, {})).content
+
+    assert "access: read-only for you" not in content
+    assert READ_ONLY_LEGEND not in content
+
+
+async def test_a_cell_that_changes_another_members_artifact_is_told_so(session, root):
+    from anton.core.tools.tool_handlers import foreign_edit_lines, snapshot_existing_artifacts
+
+    theirs = await _create(session, "Theirs")
+    mine = await _create(session, "Mine")
+    session._foreign_artifacts = frozenset({theirs})
+    store = resolve_artifact_store(session)
+    before = snapshot_existing_artifacts(store)
+    (root / theirs / "index.html").write_text("<p>changed</p>", encoding="utf-8")
+    (root / mine / "index.html").write_text("<p>changed</p>", encoding="utf-8")
+    after = snapshot_existing_artifacts(store)
+
+    lines = foreign_edit_lines(session, before, after)
+
+    assert len(lines) == 1
+    assert lines[0].startswith(f"`{theirs}` — index.html changed while this cell ran.")
+    assert "read-only for you" in lines[0]
+
+
+async def test_the_line_names_at_most_five_changed_files(session, root):
+    from anton.core.tools.tool_handlers import foreign_edit_lines, snapshot_existing_artifacts
+
+    theirs = await _create(session, "Theirs")
+    session._foreign_artifacts = frozenset({theirs})
+    store = resolve_artifact_store(session)
+    before = snapshot_existing_artifacts(store)
+    for number in range(7):
+        (root / theirs / f"file-{number}.txt").write_text("new", encoding="utf-8")
+    after = snapshot_existing_artifacts(store)
+
+    (line,) = foreign_edit_lines(session, before, after)
+
+    assert "file-0.txt, file-1.txt, file-2.txt, file-3.txt, file-4.txt and 2 more changed" in line
+
+
+async def test_a_snapshot_that_lost_the_folder_reports_no_change(session):
+    """A snapshot the mount could not read holds no folders; that is not an edit."""
+    from anton.core.tools.tool_handlers import foreign_edit_lines, snapshot_existing_artifacts
+
+    theirs = await _create(session, "Theirs")
+    session._foreign_artifacts = frozenset({theirs})
+    before = snapshot_existing_artifacts(resolve_artifact_store(session))
+
+    assert foreign_edit_lines(session, before, {}) == []
+
+
+async def test_an_untouched_foreign_artifact_gets_no_line(session):
+    from anton.core.tools.tool_handlers import foreign_edit_lines, snapshot_existing_artifacts
+
+    theirs = await _create(session, "Theirs")
+    session._foreign_artifacts = frozenset({theirs})
+    store = resolve_artifact_store(session)
+    snapshot = snapshot_existing_artifacts(store)
+
+    assert foreign_edit_lines(session, snapshot, snapshot) == []
+
+
+async def test_the_line_reaches_the_cells_lint_block(session, root):
+    from anton.core.tools.tool_handlers import (
+        cell_content_with_lint,
+        check_cell_artifacts,
+        snapshot_existing_artifacts,
+    )
+
+    theirs = await _create(session, "Theirs")
+    session._foreign_artifacts = frozenset({theirs})
+    store = resolve_artifact_store(session)
+    before = snapshot_existing_artifacts(store)
+    (root / theirs / "notes.txt").write_text("changed", encoding="utf-8")
+
+    lint = await check_cell_artifacts(session, store=store, before=before)
+    text = cell_content_with_lint("[output]\nok", lint, cell_ok=True)
+
+    assert isinstance(text, str)
+    assert f"[artifact lint]\n`{theirs}` — " in text
+
+
+async def test_a_page_of_another_members_artifact_is_not_checked_after_a_cell(session, root):
+    from anton.core.tools.tool_handlers import check_cell_artifacts, snapshot_existing_artifacts
+
+    theirs = await _create(session, "Theirs")
+    (root / theirs / "index.html").write_text("<html><body><p>ok</p></body></html>", encoding="utf-8")
+    session._foreign_artifacts = frozenset({theirs})
+    store = resolve_artifact_store(session)
+    before = snapshot_existing_artifacts(store)
+    (root / theirs / "index.html").write_text("<html><body><div>broken", encoding="utf-8")
+
+    lint = await check_cell_artifacts(session, store=store, before=before)
+
+    assert len(lint.messages) == 1
+    assert lint.messages[0].startswith(f"`{theirs}` — ")
+    assert lint.page_checks == {}

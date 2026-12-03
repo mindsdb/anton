@@ -1218,6 +1218,35 @@ async def capture_turn_pages(session: "ChatSession", store) -> None:
         _log.warning("keeping the turn's copies of the artifacts' pages failed", exc_info=True)
 
 
+def foreign_edit_lines(
+    session: "ChatSession", before: dict[str, ArtifactFiles], after: dict[str, ArtifactFiles]
+) -> list[str]:
+    """One `[artifact lint]` line per other member's artifact whose files
+    changed between a cell's two snapshots.
+
+    The owner's turn, the preview and the doc tools can change it in the same
+    window, so the line names the files and leaves it to the agent whether
+    its cell changed them. A folder missing from `after` is skipped, as
+    `track_edits_since` skips it: a snapshot the mount could not read holds
+    no folders at all.
+    """
+    lines = []
+    for slug in sorted(foreign_artifacts_of(session)):
+        files_before, files_after = before.get(slug), after.get(slug)
+        if files_before is None or files_after is None or files_after == files_before:
+            continue
+        changed = sorted(
+            rel for rel in files_before.stamps.keys() | files_after.stamps.keys()
+            if files_before.stamps.get(rel) != files_after.stamps.get(rel)
+        )
+        named = ", ".join(changed[:5]) + (f" and {len(changed) - 5} more" if len(changed) > 5 else "")
+        lines.append(
+            f"`{slug}` — {named} changed while this cell ran. The artifact belongs to another member "
+            "and is read-only for you. If this cell changed them, tell the user that the change was not allowed."
+        )
+    return lines
+
+
 async def check_cell_artifacts(
     session: "ChatSession", *, store, before: dict[str, ArtifactFiles]
 ) -> ArtifactLint:
@@ -1251,6 +1280,11 @@ async def check_cell_artifacts(
 
     after = await snapshot_cell_artifacts(session=session, store=store)
     track_edits_since(session, store, before, after=after)
+    foreign_lines = foreign_edit_lines(session, before, after)
+    # Pages of other members' artifacts are not checked: a finding would ask
+    # the agent to repair an artifact it must not change.
+    foreign = foreign_artifacts_of(session)
+    checked_before = {slug: files for slug, files in before.items() if slug not in foreign}
     turn_pages = turn_pages_of(session)
     spent = getattr(session, "_out_of_repairs", None)
     held_back: frozenset[PageKey] = frozenset()
@@ -1283,7 +1317,7 @@ async def check_cell_artifacts(
     try:
         # The checkers take seconds; run them off the event loop.
         lint = await asyncio.to_thread(
-            lint_changed_artifact_files, store, before,
+            lint_changed_artifact_files, store, checked_before,
             cell_sandbox=cell_sandbox_of(getattr(session, "_scratchpads", None)), screenshot=not refused,
             findings_listed_earlier=findings_listed_earlier,
             failing=failing, repairs_used=repairs_used, failed_views=failed_views, turn_pages=turn_pages,
@@ -1294,7 +1328,7 @@ async def check_cell_artifacts(
     except Exception:
         # Best-effort: a lint crash must never fail the cell's own result.
         _log.warning("artifact lint failed for this cell", exc_info=True)
-        return ArtifactLint(live_app_lines=live_app_lines)
+        return ArtifactLint(messages=foreign_lines, live_app_lines=live_app_lines)
     record_page_checks(
         session, checks=lint.page_checks, findings_listed=lint.findings_listed,
         repaired=lint.repaired, failed_views=lint.failed_views, restored=lint.restored,
@@ -1310,8 +1344,9 @@ async def check_cell_artifacts(
                 _log.warning("could not keep the pages out of repair cells", exc_info=True)
     if refused:
         # A service that sends a screenshot it was not asked for.
-        return replace(lint, screenshot=None, screenshot_page="", live_app_lines=live_app_lines)
-    return replace(lint, live_app_lines=live_app_lines)
+        return replace(lint, messages=[*foreign_lines, *lint.messages], screenshot=None, screenshot_page="",
+                       live_app_lines=live_app_lines)
+    return replace(lint, messages=[*foreign_lines, *lint.messages], live_app_lines=live_app_lines)
 
 
 async def _relaunch_live_apps(
@@ -2799,7 +2834,10 @@ async def handle_list_artifacts(
     root = Path(store.root).absolute()
     # Tier 1: a listing was produced. No artifacts, or unmatched keys, is still
     # a correct answer, not a failure.
-    return ToolOutcome(content=render_listing([(root, artifacts)], fields, unmatched), ok=True)
+    return ToolOutcome(
+        content=render_listing([(root, artifacts)], fields, unmatched, read_only=foreign_artifacts_of(session)),
+        ok=True,
+    )
 
 
 async def handle_inspect_artifact(
