@@ -395,3 +395,38 @@ async def test_a_cloud_session_without_foreign_artifacts_has_no_rule(tmp_path, m
 
     assert built._foreign_artifacts == frozenset()
     assert _FOREIGN_ARTIFACTS_RULE not in await built._build_system_prompt()
+
+
+async def test_file_names_in_the_line_after_a_cell_are_escaped(session, root):
+    from anton.core.tools.tool_handlers import foreign_edit_lines, snapshot_existing_artifacts
+
+    theirs = await _create(session, "Theirs")
+    session._foreign_artifacts = frozenset({theirs})
+    store = resolve_artifact_store(session)
+    before = snapshot_existing_artifacts(store)
+    (root / theirs / "a\nfake line.txt").write_text("new", encoding="utf-8")
+    after = snapshot_existing_artifacts(store)
+
+    lines = foreign_edit_lines(session, before, after)
+
+    assert len(lines) == 1
+    assert "\n" not in lines[0]
+    assert "a\\nfake line.txt" in lines[0]
+
+
+async def test_generate_image_refuses_a_symlink_to_another_members_artifact(session, root):
+    from anton.core.tools.tool_handlers import handle_generate_image
+
+    slug = await _create(session, "Theirs")
+    (root / "alias").symlink_to(root / slug)
+    session._workspace.base = root.parent
+    session._foreign_artifacts = frozenset({slug})
+
+    outcome = await _last(handle_generate_image(
+        session, {"prompt": "a cat", "filename": ".anton/artifacts/alias/cat.png"},
+    ))
+
+    assert outcome.ok is False
+    if outcome.reason != "invalid_path":
+        assert _refused(outcome, "Theirs")
+    assert sorted(p.name for p in (root / slug).iterdir()) == ["README.md", "metadata.json"]

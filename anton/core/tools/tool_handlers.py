@@ -1230,6 +1230,8 @@ def foreign_edit_lines(
     `track_edits_since` skips it: a snapshot the mount could not read holds
     no folders at all.
     """
+    from anton.core.artifacts.listing import _escape
+
     lines = []
     for slug in sorted(foreign_artifacts_of(session)):
         files_before, files_after = before.get(slug), after.get(slug)
@@ -1239,9 +1241,9 @@ def foreign_edit_lines(
             rel for rel in files_before.stamps.keys() | files_after.stamps.keys()
             if files_before.stamps.get(rel) != files_after.stamps.get(rel)
         )
-        named = ", ".join(changed[:5]) + (f" and {len(changed) - 5} more" if len(changed) > 5 else "")
+        named = ", ".join(_escape(rel) for rel in changed[:5]) + (f" and {len(changed) - 5} more" if len(changed) > 5 else "")
         lines.append(
-            f"`{slug}` — {named} changed while this cell ran. The artifact belongs to another member "
+            f"`{_escape(slug)}` — {named} changed while this cell ran. The artifact belongs to another member "
             "and is read-only for you. If this cell changed them, tell the user that the change was not allowed."
         )
     return lines
@@ -3634,12 +3636,10 @@ async def handle_generate_image(session: "ChatSession", tc_input: dict):
     if isinstance(destination, str):
         yield ToolOutcome(content=f"Error: {destination}", ok=False, reason="invalid_path")
         return
-    if destination.slug is not None and destination.slug in foreign_artifacts_of(session):
-        theirs = store.read_metadata(destination.slug)
+    theirs = store.read_metadata(destination.slug) if destination.slug is not None else None
+    if theirs is not None and theirs.slug in foreign_artifacts_of(session):
         yield ToolOutcome(
-            content=foreign_artifact_refusal(
-                theirs.name if theirs is not None else destination.slug, tool="generate_image",
-            ),
+            content=foreign_artifact_refusal(theirs.name, tool="generate_image"),
             ok=False, reason=FOREIGN_ARTIFACT_REASON,
         )
         return
