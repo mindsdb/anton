@@ -1,11 +1,11 @@
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from anton.core.llm.openai import OpenAIProvider, _with_session_context_as_user
+from anton.core.llm.openai import SESSION_CONTEXT_FRAME, OpenAIProvider, _with_session_context_as_user
 from anton.core.llm.prompt_builder import SESSION_CONTEXT_MARKER
 
 SYSTEM = "shared rules" + SESSION_CONTEXT_MARKER + "this project"
-CONTEXT = SESSION_CONTEXT_MARKER.strip() + "\nthis project"
+CONTEXT = SESSION_CONTEXT_FRAME + SESSION_CONTEXT_MARKER.strip() + "\nthis project"
 HISTORY = [{"role": "user", "content": "hi"}]
 
 

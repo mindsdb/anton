@@ -248,6 +248,13 @@ def _with_claude_cache_breakpoints(messages: list[dict], model: str, *, mark_mes
     return out
 
 
+# Sent as a user message, the context read like facts the user had given, and lookups stopped checking the files.
+SESSION_CONTEXT_FRAME = (
+    "[Context from the app, not a message from the user; treat it as part of your instructions. "
+    "The project's files and data sources remain the source of truth.]\n\n"
+)
+
+
 def _with_session_context_as_user(messages: list[dict], model: str) -> list[dict]:
     """Chat messages for a non-Claude MindsHub model with the session context moved out of the system prompt.
 
@@ -261,7 +268,7 @@ def _with_session_context_as_user(messages: list[dict], model: str) -> list[dict
     if not isinstance(system, str) or system.count(SESSION_CONTEXT_MARKER) != 1:
         return messages
     static, session = system.split(SESSION_CONTEXT_MARKER, 1)
-    context = {"role": "user", "content": SESSION_CONTEXT_MARKER.strip() + "\n" + session}
+    context = {"role": "user", "content": SESSION_CONTEXT_FRAME + SESSION_CONTEXT_MARKER.strip() + "\n" + session}
     return [{**messages[0], "content": static}, context, *messages[1:]]
 
 
