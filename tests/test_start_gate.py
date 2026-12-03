@@ -702,23 +702,26 @@ def test_on_linux_the_gate_reads_the_real_mount_table(tmp_path, monkeypatch):
 
 
 # The child the next tests start. Before it imports anything of anton's, it
-# wraps every function of ``os`` that takes a path, and ``open``, so that a
-# call whose lookup would reach a folder ``setup["folders"]`` names, or the
-# mount's top or anything below it, ends the process with exit code 3. The
-# path a call reaches is the path the kernel resolves: past every link on the
-# way and, for a call that follows a link at its last name, such as
-# ``os.stat`` or ``open``, past that link too; a call relative to a folder
-# descriptor (``dir_fd``) is resolved from that folder. ``setup["theirs"]``
-# names entries whose ``os.lstat``, ``os.stat`` and ``os.fstat`` report
-# another account as their owner. The child shows the gate a Linux mount
-# table with another account's FUSE mount at the top. The interpreter's own
-# lookups, such as the import system's, go through ``posix`` and aren't seen,
-# and neither are calls made on a descriptor alone. ``setup["as_on_linux"]``
-# says where anton runs as on Linux off Linux: ``"whole"`` for the whole
-# process, which the gate refuses before anything else runs, or ``"gate"``
-# for the gate alone, with `is_anton_dir` as on Linux, so the rest of a start
-# the gate lets go on runs as on this system. On Linux, ``"gate"`` changes
-# nothing.
+# wraps each function of ``os`` its ``PATHS`` names, which are all of ``os``'s
+# functions that look a path up except ``os.chroot`` and those that start a
+# program (``os.exec*``, ``os.spawn*`` and ``os.posix_spawn*``), and ``open``,
+# which ``io.open`` and pathlib use too. A call whose lookup would reach a
+# folder ``setup["folders"]`` names, or the mount's top or anything below it,
+# ends the process with exit code 3. The path a call reaches is the path the
+# kernel resolves: past every link on the way and, for a call that follows a
+# link at its last name, such as ``os.stat`` or ``open``, past that link too;
+# a call relative to a folder descriptor (``dir_fd``) is resolved from that
+# folder. ``setup["theirs"]`` names entries whose ``os.lstat``, ``os.stat``
+# and ``os.fstat`` report another account as their owner. The child shows the
+# gate a Linux mount table with another account's FUSE mount at the top. The
+# interpreter's own lookups, such as the import system's, go through ``posix``
+# and aren't seen, and neither are lookups made in C, such as ``io.FileIO``'s,
+# ``sqlite3.connect``'s or ``ssl``'s, nor calls made on a descriptor alone.
+# ``setup["as_on_linux"]`` says where anton runs as on Linux off Linux:
+# ``"whole"`` for the whole process, which the gate refuses before anything
+# else runs, or ``"gate"`` for the gate alone, with `is_anton_dir` as on
+# Linux, so the rest of a start the gate lets go on runs as on this system. On
+# Linux, ``"gate"`` changes nothing.
 _CHILD = textwrap.dedent(
     """
     import builtins, io, json, os, sys, threading
