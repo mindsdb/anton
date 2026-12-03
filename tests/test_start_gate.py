@@ -15,6 +15,7 @@ import errno
 import io
 import json
 import os
+import shlex
 import subprocess
 import sys
 import textwrap
@@ -40,14 +41,15 @@ def _table(*lines: str) -> str:
 
 
 # The gate's refusals use the words of cowork's and cowork-server's start
-# gates, with anton in place of Cowork, so the tests spell them out.
+# gates, with anton in place of Cowork, so the tests spell them out. The
+# command a refusal gives names the top as one word for a POSIX shell.
 
 
 def _refused_on_others_fuse(*, top: Path | str, folder: Path | str) -> str:
     return (
         f"anton won't start, because another account's FUSE mount at {top} sits at, above or inside {folder}, "
-        f"which anton keeps private to you. Unmount it (sudo umount {top}), or ask an administrator to, then start "
-        "anton again"
+        f"which anton keeps private to you. Unmount it (sudo umount {shlex.quote(str(top))}), or ask an "
+        "administrator to, then start anton again"
     )
 
 
@@ -290,6 +292,46 @@ def test_a_home_reached_through_a_link_is_compared_by_its_real_path(start_here, 
         _gate([])
 
     assert refused.value.strerror == _refused_on_others_fuse(top=top, folder="~/.anton")
+
+
+def test_the_refusal_shows_a_top_another_account_named_in_one_line_and_quotes_it_in_its_command(
+    start_here, linux_table, tmp_path
+):
+    """The top of a mount inside a gated folder is a name another account chose, and the refusal put it raw in the command it gives.
+
+    An account that can write a project's ``.anton``, as umask 002 with a
+    shared group leaves it, could name a folder there ``x$(touch pwned)``
+    with a newline in it and mount its filesystem on it. The refusal then
+    spanned two lines, and pasting the command it gave ran ``touch pwned``,
+    and whatever followed the newline, in the user's shell. The refusal
+    now shows each path in one line, each character that isn't printable
+    as ``?``, and gives the top in the command as one shell word, as
+    ``shlex.quote`` writes it, as cowork's and cowork-server's gates do.
+    """
+    from anton.utils.private_dir import StartRefused
+
+    anton_dir = start_here.project / ".anton"
+    top = f"{anton_dir}/x$(touch pwned)\n;y"
+    shown = f"{anton_dir}/x$(touch pwned)?;y"
+    linux_table(_table(_fuse_line(40, top, uid=os.getuid() + 1)))
+
+    with pytest.raises(StartRefused) as refused:
+        _gate([])
+
+    message = refused.value.strerror
+    assert message == _refused_on_others_fuse(top=shown, folder=anton_dir)
+    assert "\n" not in message
+    command = message.split("Unmount it (", 1)[1].split("), or ask", 1)[0]
+    assert shlex.split(command) == ["sudo", "umount", shown]
+    pasted = subprocess.run(
+        ["sh", "-c", command.replace("sudo umount", "printf '%s\\n'", 1)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert pasted.stdout == f"{shown}\n"
+    assert not (tmp_path / "pwned").exists()
 
 
 def test_a_mount_top_with_a_space_is_read_from_its_escape(tmp_path, linux_table, monkeypatch):
