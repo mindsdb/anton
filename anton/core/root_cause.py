@@ -131,6 +131,7 @@ _WALL_TYPES = {
 _SENTINEL_REASONS = {
     # The agent passed bad or missing arguments — it can fix these itself.
     "scratchpad_empty_code": (TIER_SELF, "empty_code"),
+    "scratchpad_missing_code": (TIER_SELF, "missing_argument"),
     "scratchpad_missing_name": (TIER_SELF, "missing_name"),
     # No `action` and no `code`, or an action the tool does not have.
     "scratchpad_unknown_action": (TIER_SELF, "invalid_argument"),
@@ -150,6 +151,9 @@ _SENTINEL_REASONS = {
     "out_of_repairs": (TIER_SELF, "invalid_argument"),
     "invalid_type": (TIER_SELF, "invalid_argument"),
     "invalid_port": (TIER_SELF, "invalid_argument"),
+    # `update_artifact` refuses `port` where the user cannot reach a backend
+    # (cloud turns): the agent's own argument, and the message says why.
+    "port_not_allowed": (TIER_SELF, "invalid_argument"),
     "invalid_display": (TIER_SELF, "invalid_argument"),
     "invalid_health_timeout": (TIER_SELF, "invalid_argument"),
     "invalid_datasources": (TIER_SELF, "invalid_argument"),

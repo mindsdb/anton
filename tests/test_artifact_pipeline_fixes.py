@@ -8,7 +8,6 @@ from types import SimpleNamespace
 async def test_artifact_write_loop_refuses_finish_when_write_file_fails_in_same_batch(tmp_path: Path) -> None:
     from anton.core.llm.provider import LLMResponse, StreamComplete, ToolCall
     from anton.core.tools.generate_artifact import engine
-    from anton.core.tools.generate_artifact.sub_tools import FILE_BEGIN_MARKER, FILE_END_MARKER
 
     responses = iter([
         LLMResponse(
@@ -19,9 +18,13 @@ async def test_artifact_write_loop_refuses_finish_when_write_file_fails_in_same_
             ],
         ),
         LLMResponse(
-            content=f"{FILE_BEGIN_MARKER}\n<html>ok</html>\n{FILE_END_MARKER}",
+            content="",
             tool_calls=[
-                ToolCall(id="tc_w2", name="write_file", input={"path": "index.html", "mode": "w"}),
+                ToolCall(
+                    id="tc_w2",
+                    name="write_file",
+                    input={"path": "index.html", "mode": "w", "content": "<html>ok</html>"},
+                ),
                 ToolCall(id="tc_f2", name="finish", input={"summary": "actually done"}),
             ],
         ),
@@ -45,6 +48,56 @@ async def test_artifact_write_loop_refuses_finish_when_write_file_fails_in_same_
     assert res["rounds_used"] == 2
     assert res["summary"] == "actually done"
     assert (tmp_path / "index.html").read_text(encoding="utf-8") == "<html>ok</html>"
+
+
+async def test_artifact_write_loop_refuses_finish_listed_before_failing_write(tmp_path: Path) -> None:
+    """A finish ahead of a write that fails at write time is refused as well."""
+    from anton.core.llm.provider import LLMResponse, StreamComplete, ToolCall
+    from anton.core.tools.generate_artifact import engine
+
+    responses = iter([
+        LLMResponse(
+            content="",
+            tool_calls=[
+                ToolCall(id="tc_f1", name="finish", input={"summary": "done"}),
+                ToolCall(
+                    id="tc_w1",
+                    name="write_file",
+                    input={"path": "../escape.html", "mode": "w", "content": "<html>x</html>"},
+                ),
+            ],
+        ),
+        LLMResponse(
+            content="",
+            tool_calls=[
+                ToolCall(
+                    id="tc_w2",
+                    name="write_file",
+                    input={"path": "index.html", "mode": "w", "content": "<html>ok</html>"},
+                ),
+                ToolCall(id="tc_f2", name="finish", input={"summary": "actually done"}),
+            ],
+        ),
+    ])
+
+    async def fake_stream(**kw):
+        yield StreamComplete(response=next(responses))
+
+    sess = SimpleNamespace(_llm=SimpleNamespace(plan_stream=fake_stream, code_stream=fake_stream))
+    res = await engine._run_loop(
+        session=sess,
+        system="sys",
+        kickoff="build it",
+        artifact_path=tmp_path,
+        node_label="generate_frontend",
+        attempt=0,
+        skipped_steps=[],
+    )
+    assert isinstance(res, dict)
+    assert res["finished"] is True
+    assert res["rounds_used"] == 2
+    assert res["summary"] == "actually done"
+    assert not (tmp_path.parent / "escape.html").exists()
 
 
 async def test_artifact_frontend_retry_stops_when_winding_down(tmp_path: Path, monkeypatch) -> None:
