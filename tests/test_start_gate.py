@@ -1050,6 +1050,53 @@ def test_on_linux_the_gate_reads_the_real_mount_table(tmp_path, monkeypatch):
     refuse_others_fuse_mounts_at_start(start_folders([]))
 
 
+@pytest.mark.parametrize("where", ["at-the-project", "inside-named-with-a-carriage-return"])
+def test_on_linux_another_accounts_real_fuse_mount_refuses_the_start_before_any_lookup_reaches_it(
+    tmp_path, fuse_mount_of_another_account, where
+):
+    """The other cases show the gate a stand-in table; this one mounts a real FUSE filesystem as another account's, and starts the ``anton`` command.
+
+    It covers what a stand-in can't: the table as the kernel writes it,
+    read the way the gate reads it (`anton.utils.private_dir._mount_table_text`),
+    and a program that never answers. Until a fix read the table with each
+    carriage return kept, a stand-in read as a string kept the carriage
+    return the real read in text mode ended the line at, so every stand-in
+    case passed while a real mount at ``x\\ry`` inside a project's
+    ``.anton`` stalled the start's walk. Here the mount answers nothing,
+    so a lookup that reached it would hold the start until the case's
+    timeout. With the mount at the project's ``.anton``, the settings' look
+    for its ``.env`` would wait there, and with one at ``x\\ry`` inside
+    it, the start's walk of that ``.anton`` would. The start refuses at
+    once, naming the mount's top.
+    """
+    home = tmp_path / "home"
+    (home / ".anton").mkdir(parents=True)
+    project = Path(os.path.realpath(tmp_path)) / "project"
+    (project / ".anton").mkdir(parents=True)
+    top = project / ".anton" if where == "at-the-project" else project / ".anton" / "x\ry"
+    top.mkdir(exist_ok=True)
+    fuse_mount_of_another_account(top)
+    module, _, function = _console_entry().partition(":")
+    start = f"import sys; sys.path.insert(0, {str(REPO)!r}); from {module} import {function}; {function}()"
+    # The terms are taken and analytics are off, so a start the gate let go
+    # on would run with no prompt and send nothing.
+    env = {**os.environ, "HOME": str(home), "ANTON_TERMS_CONSENT": "true", "ANTON_ANALYTICS_ENABLED": "false"}
+
+    done = subprocess.run(
+        [sys.executable, "-E", "-s", "-P", "-c", start, "--no-update", "version"],
+        cwd=project,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    assert done.returncode == 1, done.stdout + done.stderr
+    shown_top = str(top).replace("\r", "?")
+    assert done.stderr.splitlines()[-1] == f"{_refused_on_others_fuse(top=shown_top, folder=project / '.anton')}."
+
+
 # The child the next tests start. Before it imports anything of anton's, it
 # wraps each function of ``os`` its ``PATHS`` names, which are all of ``os``'s
 # functions that look a path up except ``os.chroot`` and those that start a

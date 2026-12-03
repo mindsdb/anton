@@ -811,6 +811,80 @@ def bind_mount() -> Iterator[Callable[..., None]]:
         subprocess.run([sudo, "-n", "umount", target], capture_output=True)
 
 
+#: The program root runs for `fuse_mount_of_another_account`. It opens
+#: ``/dev/fuse`` and mounts it at its first argument for the account its
+#: second names, with ``allow_other``, as fusermount mounts for an account
+#: that ``user_allow_other`` lets mount for others. It prints ``mounted``,
+#: then holds the descriptor without reading it until its input ends, or
+#: for five minutes at most, so every request the mount gets waits, as on a
+#: program that never answers.
+_FUSE_HOLDER = """
+import ctypes, os, signal, sys
+
+target, uid = sys.argv[1], sys.argv[2]
+signal.alarm(300)
+fd = os.open("/dev/fuse", os.O_RDWR)
+libc = ctypes.CDLL(None, use_errno=True)
+options = f"fd={fd},rootmode=40000,user_id={uid},group_id={uid},allow_other".encode()
+# MS_NOSUID | MS_NODEV, as fusermount mounts.
+if libc.mount(b"theirs", os.fsencode(target), b"fuse.theirs", 6, options) != 0:
+    sys.exit(f"mount: {os.strerror(ctypes.get_errno())}")
+print("mounted", flush=True)
+sys.stdin.read()
+"""
+
+
+@pytest.fixture
+def fuse_mount_of_another_account() -> Iterator[Callable[..., int]]:
+    """Mount a FUSE filesystem that answers nothing on a folder, as another account's, with ``sudo``, and unmount it afterwards.
+
+    Root runs `_FUSE_HOLDER`, which mounts it for ``nobody`` with
+    ``allow_other``, so the kernel's mount table names that account as the
+    mount's ``user_id``, and the user's processes reach it: a lookup there
+    waits until the mount is gone. Returns the function that mounts, which
+    returns the account's uid. Linux only. Skips without ``/dev/fuse`` or
+    passwordless sudo, except where ``CI`` is set, where either fails the
+    case (`_passwordless_sudo`), so the case can't pass by not running.
+    """
+    import pwd
+    import subprocess
+
+    if not sys.platform.startswith("linux"):
+        pytest.skip("Linux FUSE mounts")
+    if not os.path.exists("/dev/fuse"):
+        if os.environ.get("CI"):
+            pytest.fail("this case needs /dev/fuse to mount a FUSE filesystem")
+        pytest.skip("needs /dev/fuse")
+    sudo = _passwordless_sudo(to="mount a FUSE filesystem")
+    other = pwd.getpwnam("nobody").pw_uid
+    held: list[tuple[subprocess.Popen[str], str]] = []
+
+    def mount(target) -> int:
+        holder = subprocess.Popen(
+            [sudo, "-n", sys.executable, "-I", "-c", _FUSE_HOLDER, str(target), str(other)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        held.append((holder, str(target)))
+        said = holder.stdout.readline() if holder.stdout else ""
+        if said != "mounted\n":
+            pytest.fail(f"could not mount a FUSE filesystem at {target!r}: {said}{holder.communicate()[1]}")
+        return other
+
+    yield mount
+    for holder, target in reversed(held):
+        # Its input's end ends the holder, and the mount's connection with it.
+        if holder.stdin:
+            holder.stdin.close()
+        try:
+            holder.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            holder.kill()
+        subprocess.run([sudo, "-n", "umount", "-l", target], capture_output=True)
+
+
 @pytest.fixture
 def image_mount(tmp_path) -> Iterator[Callable[..., None]]:
     """Mount an ext4 image file, made from a folder's entries, read-only onto another folder with ``sudo -n mount -o ro,loop``, and unmount it afterwards.
