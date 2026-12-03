@@ -55,12 +55,19 @@ def _refused_on_others_fuse(*, top: Path | str, folder: Path | str) -> str:
     )
 
 
-def _refused_by_the_listing(*, top: Path | str, folder: Path | str) -> str:
-    return (
+def _refused_by_the_listing(*, top: Path | str, folder: Path | str, missing: Path | str | None = None) -> str:
+    """The listing refusal, which also says to make ``missing``, the path the walk was about to look up, where given."""
+    words = (
         f"anton won't start, because another account's FUSE mount at {top} sits in a folder on the way to {folder}, "
         "which anton keeps private to you, and anton could not tell from that folder's listing that the way doesn't "
         f"lead onto it. Unmount it (sudo umount {shlex.quote(str(top))}), or ask an administrator to, then start "
         "anton again"
+    )
+    if missing is None:
+        return words
+    return (
+        f"{words}. If {missing} isn't there yet, make it (mkdir {shlex.quote(str(missing))}) and start anton again "
+        "instead"
     )
 
 
@@ -906,6 +913,9 @@ _SPELLINGS_OF_ONE_ENTRY = {
     "ignorable-code-point": ("theirmount", "their\u200dmount"),
 }
 
+#: The spellings above that fold to one name (`_fold_to_one_name`).
+_SPELLINGS_THAT_FOLD_TO_ONE = (_SPELLINGS_OF_ONE_ENTRY["case"], _SPELLINGS_OF_ONE_ENTRY["unicode-form"])
+
 
 @pytest.mark.parametrize("spelled_at", ["the-mounts-top", "the-name-on-the-way"])
 @pytest.mark.parametrize("spelling", _SPELLINGS_OF_ONE_ENTRY.values(), ids=_SPELLINGS_OF_ONE_ENTRY.keys())
@@ -943,9 +953,15 @@ def test_a_spelling_of_another_accounts_fuse_mount_its_folder_doesnt_list_byte_f
         _gate_folder(on_the_way / "memory")
 
     assert refused.value.filename == str(top)
+    # A name on the way that the listing doesn't show, and that doesn't fold
+    # to the mount's own name, may not be made yet, so the refusal says to
+    # make it.
+    unlisted = spelled_at == "the-name-on-the-way" and spelling not in _SPELLINGS_THAT_FOLD_TO_ONE
     # A zero-width joiner isn't printable, so the refusal shows it as "?".
     assert refused.value.strerror == _refused_by_the_listing(
-        top=_in_one_line(top), folder=_in_one_line(on_the_way / "memory")
+        top=_in_one_line(top),
+        folder=_in_one_line(on_the_way / "memory"),
+        missing=_in_one_line(on_the_way) if unlisted else None,
     )
 
 
@@ -1196,7 +1212,9 @@ def test_a_dot_anton_not_made_yet_beside_another_accounts_fuse_mount_refuses_the
 
     The gate looked the name up before on a filesystem it took for one
     that finds entries by their listed names alone, such as ext4, since
-    the name was no case variant of the mount's own.
+    the name was no case variant of the mount's own. The refusal names the
+    ``.anton`` by its full path in the command that makes it, never by
+    ``~``, which the quoted command would make a folder of.
     """
     from anton.utils.private_dir import StartRefused
 
@@ -1209,7 +1227,45 @@ def test_a_dot_anton_not_made_yet_beside_another_accounts_fuse_mount_refuses_the
     with pytest.raises(StartRefused) as refused:
         _gate([])
 
-    assert refused.value.strerror == _refused_by_the_listing(top=top, folder="~/.anton")
+    assert refused.value.strerror == _refused_by_the_listing(
+        top=top, folder="~/.anton", missing=start_here.home / ".anton"
+    )
+
+
+def test_the_refusal_beside_another_accounts_mount_says_to_make_a_dot_anton_not_made_yet_and_the_start_then_goes_on(
+    tmp_path, linux_table, monkeypatch
+):
+    """anton run in a folder such as ``/tmp``, whose ``.anton`` isn't made yet, beside another account's AppImage mount at ``/tmp/.mount_x``.
+
+    The refusal said only to unmount the mount with sudo, or to ask an
+    administrator to, which a standard user can do neither of, though
+    making ``/tmp/.anton`` lets the start go on: the listing then shows it.
+    The refusal now also says to make it, with the command that does, and
+    the start goes on once it is made.
+    """
+    from anton.utils.private_dir import StartRefused
+
+    base = Path(os.path.realpath(tmp_path))
+    home = base / "home"
+    (home / ".anton").mkdir(parents=True)
+    shared = base / "tmp"
+    top = shared / ".mount_x"
+    top.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(shared)
+    linux_table(_table(_fuse_line(40, str(top), uid=os.getuid() + 1)))
+
+    with pytest.raises(StartRefused) as refused:
+        _gate([])
+
+    assert refused.value.strerror == _refused_by_the_listing(
+        top=top, folder=shared / ".anton", missing=shared / ".anton"
+    )
+    command = refused.value.strerror.rsplit("(", 1)[1].split(")", 1)[0]
+    assert shlex.split(command) == ["mkdir", str(shared / ".anton")]
+    subprocess.run(shlex.split(command), check=True)
+
+    _gate([])
 
 
 @pytest.mark.parametrize("variant", [".anton.", ".anton ", ".antón"])
@@ -1442,7 +1498,9 @@ def test_a_link_to_a_name_the_folder_doesnt_list_refuses_the_start_beside_anothe
     with pytest.raises(StartRefused) as refused:
         _gate(args)
 
-    assert refused.value.strerror == _refused_by_the_listing(top=way.top, folder=shown)
+    assert refused.value.strerror == _refused_by_the_listing(
+        top=way.top, folder=shown, missing=_in_one_line(way.base / "vf" / spelling)
+    )
 
 
 @pytest.mark.parametrize(
@@ -1491,7 +1549,9 @@ def test_a_name_the_folder_doesnt_list_refuses_the_start_whatever_filesystem_the
     with pytest.raises(StartRefused) as refused:
         _gate([])
 
-    assert refused.value.strerror == _refused_by_the_listing(top=way.top, folder="~/.anton")
+    assert refused.value.strerror == _refused_by_the_listing(
+        top=way.top, folder="~/.anton", missing=_in_one_line(way.base / "vf" / "their\u200dmount")
+    )
 
 
 @pytest.mark.parametrize(
