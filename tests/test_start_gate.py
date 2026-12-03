@@ -485,51 +485,159 @@ def test_on_linux_the_gate_reads_the_real_mount_table(tmp_path, monkeypatch):
 
 
 # The child the next tests start. Before it imports anything of anton's, it
-# makes every lookup that anton's code makes through ``os`` and ``open``
-# inside the folders ``setup["folders"]`` names, or at or below the mount's
-# top, end the process with exit code 3, and shows the gate a Linux mount
-# table with another account's FUSE mount there. The interpreter's own
-# lookups, such as the import system's, go through ``posix`` and aren't
-# seen. ``setup["as_on_linux"]`` says where anton runs as on Linux off
-# Linux: ``"whole"`` for the whole process, which the gate refuses before
-# anything else runs, or ``"gate"`` for the gate alone, with `is_anton_dir`
-# as on Linux, so the rest of a start the gate lets go on runs as on this
-# system. On Linux, ``"gate"`` changes nothing.
+# wraps every function of ``os`` that takes a path, and ``open``, so that a
+# call whose lookup would reach a folder ``setup["folders"]`` names, or the
+# mount's top or anything below it, ends the process with exit code 3. The
+# path a call reaches is the path the kernel resolves: past every link on the
+# way and, for a call that follows a link at its last name, such as
+# ``os.stat`` or ``open``, past that link too; a call relative to a folder
+# descriptor (``dir_fd``) is resolved from that folder. ``setup["theirs"]``
+# names entries whose ``os.lstat``, ``os.stat`` and ``os.fstat`` report
+# another account as their owner. The child shows the gate a Linux mount
+# table with another account's FUSE mount at the top. The interpreter's own
+# lookups, such as the import system's, go through ``posix`` and aren't seen,
+# and neither are calls made on a descriptor alone. ``setup["as_on_linux"]``
+# says where anton runs as on Linux off Linux: ``"whole"`` for the whole
+# process, which the gate refuses before anything else runs, or ``"gate"``
+# for the gate alone, with `is_anton_dir` as on Linux, so the rest of a start
+# the gate lets go on runs as on this system. On Linux, ``"gate"`` changes
+# nothing.
 _CHILD = textwrap.dedent(
     """
-    import builtins, io, json, os, sys
+    import builtins, io, json, os, sys, threading
     from types import SimpleNamespace
 
     setup = json.loads(sys.argv[1])
     sys.path.insert(0, setup["repo"])
     inside = [os.path.join(folder, "") for folder in setup["folders"]]
     top = setup["top"]
+    local = threading.local()
+    real_readlink = os.readlink
 
-    def guarded_path(path):
-        if isinstance(path, int):
+    # Each function and the place of each path it takes: its position, the
+    # keyword of the folder descriptor it is relative to, and whether the
+    # lookup follows a link at its last name (True, False, "follow_symlinks"
+    # for that keyword's value, default True, or "flags" for os.open's).
+    PATHS = {
+        "access": [(0, "dir_fd", "follow_symlinks")],
+        "chdir": [(0, None, True)],
+        "chflags": [(0, None, "follow_symlinks")],
+        "chmod": [(0, "dir_fd", "follow_symlinks")],
+        "chown": [(0, "dir_fd", "follow_symlinks")],
+        "getxattr": [(0, None, "follow_symlinks")],
+        "lchflags": [(0, None, False)],
+        "lchmod": [(0, None, False)],
+        "lchown": [(0, None, False)],
+        "link": [(0, "src_dir_fd", "follow_symlinks"), (1, "dst_dir_fd", False)],
+        "listdir": [(0, None, True)],
+        "listxattr": [(0, None, "follow_symlinks")],
+        "lstat": [(0, "dir_fd", False)],
+        "mkdir": [(0, "dir_fd", False)],
+        "mkfifo": [(0, "dir_fd", False)],
+        "mknod": [(0, "dir_fd", False)],
+        "open": [(0, "dir_fd", "flags")],
+        "pathconf": [(0, None, True)],
+        "readlink": [(0, "dir_fd", False)],
+        "remove": [(0, "dir_fd", False)],
+        "removexattr": [(0, None, "follow_symlinks")],
+        "rename": [(0, "src_dir_fd", False), (1, "dst_dir_fd", False)],
+        "replace": [(0, "src_dir_fd", False), (1, "dst_dir_fd", False)],
+        "rmdir": [(0, "dir_fd", False)],
+        "scandir": [(0, None, True)],
+        "setxattr": [(0, None, "follow_symlinks")],
+        "stat": [(0, "dir_fd", "follow_symlinks")],
+        "statvfs": [(0, None, True)],
+        "symlink": [(1, "dir_fd", False)],
+        "truncate": [(0, None, True)],
+        "unlink": [(0, "dir_fd", False)],
+        "utime": [(0, "dir_fd", "follow_symlinks")],
+        "builtins.open": [(0, None, True)],
+    }
+
+    def folder_of(fd):
+        try:
+            if sys.platform.startswith("linux"):
+                return real_readlink(f"/proc/self/fd/{fd}")
+            import fcntl
+
+            return os.fsdecode(fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).rstrip(b"\\0"))
+        except OSError:
             return None
-        path = os.path.join(os.getcwd(), os.fsdecode(path))
-        if path == top or path.startswith(top + "/") or any(path.startswith(folder) for folder in inside):
-            return path
-        return None
+
+    def reached(path, *, follows, dir_fd):
+        base = os.getcwd() if dir_fd is None else folder_of(dir_fd)
+        if base is None:
+            return None
+        named = os.path.join(base, os.fsdecode(path))
+        local.busy = True
+        try:
+            if follows:
+                return os.path.realpath(named)
+            return os.path.join(os.path.realpath(os.path.dirname(named)), os.path.basename(named))
+        finally:
+            local.busy = False
+
+    def caught(path):
+        return path == top or path.startswith(top + "/") or any(path.startswith(folder) for folder in inside)
+
+    def lookups(name, args, kwargs):
+        for position, fd_keyword, follows in PATHS[name]:
+            if position < len(args):
+                path = args[position]
+            elif position == 0 and name in ("listdir", "scandir"):
+                path = "."
+            else:
+                continue
+            if isinstance(path, int) or path is None:
+                continue
+            path = os.fspath(path)
+            if follows == "follow_symlinks":
+                follows = kwargs.get("follow_symlinks", True)
+            elif follows == "flags":
+                flags = args[1] if len(args) > 1 else kwargs.get("flags", 0)
+                follows = not flags & getattr(os, "O_NOFOLLOW", 0)
+            dir_fd = kwargs.get(fd_keyword) if fd_keyword else None
+            if dir_fd is None:
+                yield os.path.join(os.getcwd(), os.fsdecode(path))
+            yield reached(path, follows=follows, dir_fd=dir_fd)
+
+    theirs = set()
+    for path in setup.get("theirs", []):
+        st = os.lstat(path)
+        theirs.add((st.st_dev, st.st_ino))
+    SEQUENCE = ("st_mode", "st_ino", "st_dev", "st_nlink", "st_uid", "st_gid", "st_size")
+
+    def as_seen(st):
+        if not isinstance(st, os.stat_result) or (st.st_dev, st.st_ino) not in theirs:
+            return st
+        values = list(st[:10])
+        values[4] = os.getuid() + 1
+        return os.stat_result(values, {n: getattr(st, n) for n in dir(st) if n.startswith("st_") and n not in SEQUENCE})
 
     def guard(owner, name):
         real = getattr(owner, name)
 
-        def call(path, *args, **kwargs):
-            if owner is builtins and path == "/proc/self/mountinfo":
+        def call(*args, **kwargs):
+            if getattr(local, "busy", False):
+                return real(*args, **kwargs)
+            if owner is builtins and args and args[0] == "/proc/self/mountinfo":
                 return io.StringIO(setup["table"])
-            if kwargs.get("dir_fd") is None and guarded_path(path) is not None:
-                sys.stderr.write(f"LOOKUP {name} {path}\\n")
-                sys.stderr.flush()
-                os._exit(3)
-            return real(path, *args, **kwargs)
+            for path in lookups("builtins.open" if owner is builtins else name, args, kwargs):
+                if path is not None and caught(path):
+                    sys.stderr.write(f"LOOKUP {name} {args[0]!r} reaches {path}\\n")
+                    sys.stderr.flush()
+                    os._exit(3)
+            if owner is builtins:
+                return real(*args, **kwargs)
+            return as_seen(real(*args, **kwargs))
 
         setattr(owner, name, call)
 
-    for name in ("stat", "lstat", "open", "listdir", "scandir", "readlink", "access", "chmod", "mkdir",
-                 "unlink", "rmdir", "rename", "replace"):
-        guard(os, name)
+    for name in PATHS:
+        if hasattr(os, name):
+            guard(os, name)
+    real_fstat = os.fstat
+    os.fstat = lambda fd: as_seen(real_fstat(fd))
     guard(builtins, "open")
     io.open = builtins.open
 
@@ -672,3 +780,53 @@ def test_the_start_looks_up_no_dot_anton_beside_its_working_folder_or_a_folder_a
     assert "LOOKUP" not in done.stderr, done.stderr
     assert done.returncode == 0, done.stdout + done.stderr
     assert "Anton v" in done.stdout
+
+
+@pytest.mark.parametrize("where", ["home", "project", "cowork"])
+def test_the_start_follows_no_link_another_account_put_at_a_settings_env_before_the_check_judges_it(tmp_path, where):
+    """Importing the CLI built the settings' ``.env`` chain, which asked whether each ``.env`` there was a file, past a link at its name.
+
+    That ran after the gate and before the start's check of the folder,
+    which refuses another account's link by its owner, without following
+    it. Another account that can write ``~/.anton``, as umask 002 with a
+    shared group can leave it, or a project's ``.anton``, could put its
+    link to its own FUSE mount elsewhere at ``.env``, a mount the gate
+    doesn't cover, and a program there that never answered held the start.
+    The chain now names a ``.env`` by what its lstat shows, a file or a
+    link, so nothing follows such a link before the check judges it, and
+    the start runs to its end. ``~/.cowork/.env``, which the chain also
+    reads, is named the same way.
+    """
+    home = tmp_path / "home"
+    (home / ".anton").mkdir(parents=True)
+    (home / ".cowork").mkdir()
+    project = tmp_path / "project"
+    (project / ".anton").mkdir(parents=True)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    mount = tmp_path / "theirs"
+    mount.mkdir()
+    (mount / "env").write_text("ANTON_PLANNING_MODEL=planted-model\n")
+    link = {"home": home / ".anton", "project": project / ".anton", "cowork": home / ".cowork"}[where] / ".env"
+    link.symlink_to(mount / "env")
+    real_mount = Path(os.path.realpath(mount))
+    setup = {
+        "repo": str(REPO),
+        "folders": [],
+        "top": str(real_mount),
+        "table": _table(_fuse_line(40, str(real_mount), uid=os.getuid() + 1)),
+        "args": ["--no-update", "version"],
+        "entry": _console_entry(),
+        "as_on_linux": "gate",
+        "theirs": [str(link)],
+    }
+    # The terms are taken and analytics are off, so `version` runs with no prompt and sends nothing.
+    env = {"ANTON_TERMS_CONSENT": "true", "ANTON_ANALYTICS_ENABLED": "false"}
+    working = Path(os.path.realpath(project if where == "project" else elsewhere))
+
+    done = _run_child(tmp_path, setup, cwd=working, home=home, env=env)
+
+    assert "LOOKUP" not in done.stderr, done.stderr
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "Anton v" in done.stdout
+    assert "planted-model" not in done.stdout + done.stderr

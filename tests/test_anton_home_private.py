@@ -2479,6 +2479,28 @@ def test_the_settings_read_an_env_anton_saved_into_after_the_check(home, monkeyp
     assert settings_mod.AntonSettings().planning_model == "saved-model"
 
 
+def test_the_users_env_link_to_a_folder_of_theirs_gives_the_settings_nothing_and_leaves_nothing_out(
+    home, env_chain_here
+):
+    """The chain names a ``.env`` by its lstat, so the user's own link at ``~/.anton/.env`` to a folder of theirs is in it.
+
+    The check judges the link and reads nothing there, as `Path.is_file`
+    says nothing of a folder, so the start neither warns that it couldn't
+    finish nor turns analytics off for it.
+    """
+    from anton.config import settings as settings_mod
+
+    (home / ".anton").mkdir(mode=0o700)
+    (home / "a-folder").mkdir()
+    (home / ".anton" / ".env").symlink_to(home / "a-folder")
+    env_chain_here[:] = settings_mod._build_env_files()
+
+    assert str(home / ".anton" / ".env") in env_chain_here
+    assert settings_mod.leave_out_env_files_not_own() == []
+    assert not settings_mod.settings_may_be_unread()
+    assert settings_mod.AntonSettings().planning_model == settings_mod.AntonSettings.model_fields["planning_model"].default
+
+
 def _with_owner(st: os.stat_result, uid: int) -> os.stat_result:
     values = list(st[:10])
     values[stat.ST_UID] = uid
