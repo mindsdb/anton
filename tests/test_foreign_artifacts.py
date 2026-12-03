@@ -345,3 +345,53 @@ async def test_a_page_of_another_members_artifact_is_not_checked_after_a_cell(se
     assert len(lint.messages) == 1
     assert lint.messages[0].startswith(f"`{theirs}` — ")
     assert lint.page_checks == {}
+
+
+def test_the_prompt_rule_is_added_only_when_there_are_foreign_artifacts():
+    from anton.cloud_turn.session import foreign_artifacts_rule
+
+    assert foreign_artifacts_rule(frozenset()) == ""
+    rule = foreign_artifacts_rule(frozenset({"theirs-2"}))
+    assert rule.startswith("\n\n")
+    assert "access: read-only for you" in rule
+    assert "theirs-2" not in rule
+
+
+def _cloud_session(tmp_path, monkeypatch, **fields):
+    """A real cloud ChatSession for a request with ``fields``, built the way
+    tests/test_cloud_turn_custom_api_prompt.py builds one."""
+    from unittest.mock import MagicMock
+
+    import anton.core.llm.client as llm_client_mod
+    from anton.cloud_turn import session as cloud_session
+    from tests.test_cloud_turn_custom_api_prompt import _request
+    from tests.test_cloud_turn_session import _mock_llm
+
+    monkeypatch.setenv(cloud_session._WORKSPACE_PATH_ENV, str(tmp_path))
+    monkeypatch.delenv(cloud_session._SKILLS_ROOT_ENV, raising=False)
+    for name in ("ANTON_OPENAI_API_KEY", "ANTON_OPENAI_BASE_URL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(
+        llm_client_mod.LLMClient, "from_settings", classmethod(lambda cls, settings: _mock_llm()),
+    )
+    built = cloud_session.build_cloud_chat_session(_request(**fields))
+    built._scratchpads = MagicMock(available_packages=[])
+    return built
+
+
+async def test_the_cloud_session_gets_the_requests_foreign_artifacts_and_the_rule(tmp_path, monkeypatch):
+    from anton.cloud_turn.session import _FOREIGN_ARTIFACTS_RULE
+
+    built = _cloud_session(tmp_path, monkeypatch, foreign_artifacts=["theirs-2"])
+
+    assert built._foreign_artifacts == frozenset({"theirs-2"})
+    assert _FOREIGN_ARTIFACTS_RULE in await built._build_system_prompt()
+
+
+async def test_a_cloud_session_without_foreign_artifacts_has_no_rule(tmp_path, monkeypatch):
+    from anton.cloud_turn.session import _FOREIGN_ARTIFACTS_RULE
+
+    built = _cloud_session(tmp_path, monkeypatch)
+
+    assert built._foreign_artifacts == frozenset()
+    assert _FOREIGN_ARTIFACTS_RULE not in await built._build_system_prompt()
