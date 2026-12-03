@@ -129,6 +129,22 @@ class TestReplayAndExtract:
         engrams = await consolidator.replay_and_extract(cells, mock_llm)
         assert len(engrams) == 5
 
+    async def test_replay_and_extract_includes_existing_memory_when_provided(self, consolidator):
+        mock_llm = AsyncMock()
+        mock_llm.generate_object_code = AsyncMock(return_value=_ConsolidatedLessons(items=[]))
+        cells = [MockCell(description="query data", stdout="ok"), MockCell(description="plot", error="KeyError")]
+
+        await consolidator.replay_and_extract(
+            cells, mock_llm, existing_memory="- Always inspect response keys before indexing"
+        )
+        msg_with = mock_llm.generate_object_code.call_args.kwargs["messages"][0]["content"]
+        assert "Already recorded rules and lessons" in msg_with
+        assert "Always inspect response keys before indexing" in msg_with
+
+        await consolidator.replay_and_extract(cells, mock_llm)
+        msg_without = mock_llm.generate_object_code.call_args.kwargs["messages"][0]["content"]
+        assert "Already recorded rules and lessons" not in msg_without
+
 
 class TestSessionConsolidationGating:
     @staticmethod
@@ -310,22 +326,51 @@ class TestSessionConsolidationGating:
         assert consolidate_calls == []
         assert session._turn_executed_cells == {}
 
-    async def test_replay_and_extract_includes_existing_memory_when_provided(self):
+    async def test_session_consolidate_and_cerebellum_wire_existing_memory_and_scope(self, tmp_path):
         from unittest.mock import AsyncMock, MagicMock
-        from anton.core.memory.consolidator import _ConsolidatedLessons
+        from anton.core.llm.identity import DeploymentIdentity
+        from anton.core.memory.cortex import Cortex
+        from anton.core.memory.hippocampus import Hippocampus
+        from anton.core.session import ChatSession, ChatSessionConfig
+        from anton.workspace import Workspace
+        from tests.test_cloud_turn_session import _mock_llm
 
-        llm = MagicMock()
+        ws = Workspace(tmp_path / "ws")
+        ws.initialize()
+        g, p = tmp_path / "mem_g", tmp_path / "mem_p"
+        g.mkdir()
+        p.mkdir()
+        Hippocampus(p).encode_lesson("Check df columns before filtering.", topic="pandas")
+
+        llm = _mock_llm()
         llm.generate_object_code = AsyncMock(return_value=_ConsolidatedLessons(items=[]))
-        consolidator = Consolidator()
-        cells = [MockCell(description="query data", stdout="ok"), MockCell(description="plot", error="KeyError")]
+        cortex = Cortex(global_hc=Hippocampus(g), project_hc=Hippocampus(p), mode="autopilot", llm_client=llm)
 
-        await consolidator.replay_and_extract(
-            cells, llm, existing_memory="- Always inspect response keys before indexing"
-        )
-        msg_with = llm.generate_object_code.call_args.kwargs["messages"][0]["content"]
-        assert "Already recorded rules and lessons" in msg_with
-        assert "Always inspect response keys before indexing" in msg_with
+        session = ChatSession(ChatSessionConfig(
+            llm_client=llm,
+            workspace=ws,
+            cortex=cortex,
+            deployment_identity=DeploymentIdentity(kind="self-hosted", product_name="Cowork"),
+            learned_memory_scope="personal",
+        ))
+        assert session._cerebellum._learned_memory_scope == "personal"
 
-        await consolidator.replay_and_extract(cells, llm)
-        msg_without = llm.generate_object_code.call_args.kwargs["messages"][0]["content"]
-        assert "Already recorded rules and lessons" not in msg_without
+        cells = [MockCell(description="query data", stdout="ok"), MockCell(description="filter", error="KeyError")]
+        await session._consolidate(cells)
+        user_msg = llm.generate_object_code.call_args.kwargs["messages"][0]["content"]
+        assert "Already recorded rules and lessons" in user_msg
+        assert "Check df columns before filtering." in user_msg
+
+        # learned_memory_scope='off' must NOT leak project lessons into consolidation or cerebellum
+        llm.generate_object_code.reset_mock()
+        session_off = ChatSession(ChatSessionConfig(
+            llm_client=llm,
+            workspace=ws,
+            cortex=cortex,
+            deployment_identity=DeploymentIdentity(kind="self-hosted", product_name="Cowork"),
+            learned_memory_scope="off",
+        ))
+        assert session_off._cerebellum._learned_memory_scope == "off"
+        await session_off._consolidate(cells)
+        user_msg_off = llm.generate_object_code.call_args.kwargs["messages"][0]["content"]
+        assert "Check df columns before filtering." not in user_msg_off

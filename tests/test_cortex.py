@@ -1767,34 +1767,67 @@ class TestManagedLayer:
 
 
 class TestExistingMemorySummary:
-    def test_reads_tiers_without_mutating_read_counters_and_respects_scopes(self, dirs, managed):
+    async def test_reads_tiers_non_scratchpad_lessons_cross_tier_dedup_scopes_and_budget(self, dirs, tmp_path):
         g, p = dirs
-        Hippocampus(g).encode_lesson("Global scratchpad tip.", topic="scratchpad")
-        Hippocampus(p).encode_lesson("Project scratchpad tip.", topic="scratchpad")
-        Hippocampus(p).encode_lesson("project scratchpad tip", topic="scratchpad")
+        managed_dir = tmp_path / "managed_summary"
+        managed_dir.mkdir()
+        Hippocampus(g).encode_lesson("Shared scratchpad tip.", topic="scratchpad")
+        Hippocampus(p).encode_lesson("shared  scratchpad tip", topic="scratchpad")
+        Hippocampus(p).encode_lesson("Check df columns before filtering.", topic="pandas")
+        Hippocampus(p).encode_lesson("Generic untagged lesson.", topic="")
         Hippocampus(p).encode_rule("Always keep headers intact.", kind="always")
+        # Managed tier has its own rule, lesson, and a profile that must NEVER leak
+        Hippocampus(managed_dir).encode_rule("Operator rule: cite sources.", kind="always")
+        Hippocampus(managed_dir).encode_lesson("Operator pandas tip.", topic="pandas")
+        Hippocampus(managed_dir).rewrite_identity(["Secret operator profile line"])
 
-        cortex = _managed_cortex(dirs, managed)
+        cortex = _managed_cortex(dirs, managed_dir)
+        # Populate _prompt_read and _scratchpad_read first so non-mutation check is non-vacuous
+        await cortex.build_memory_context("hello")
+        cortex.get_scratchpad_context()
         before_mem = cortex.memory_read
+        before_prompt = cortex._prompt_read
         before_sp = cortex._scratchpad_read
+        assert before_mem.rules > 0 and before_sp > 0
 
         summary_full = cortex.existing_memory_summary(include_rules=True, token_budget=800)
-        assert "Global scratchpad tip." in summary_full
-        assert "Project scratchpad tip." in summary_full
+        assert "shared scratchpad tip" in summary_full.lower()
+        assert summary_full.lower().count("scratchpad tip") == 1  # cross-tier dedup
+        assert "Check df columns before filtering." in summary_full
+        assert "Generic untagged lesson." in summary_full
         assert "Always keep headers intact." in summary_full
-        assert summary_full.lower().count("project scratchpad tip") == 1
+        assert "Operator rule: cite sources." in summary_full
+        assert "Secret operator profile line" not in summary_full
+        # Must not mutate read telemetry
         assert cortex.memory_read == before_mem
+        assert cortex._prompt_read == before_prompt
         assert cortex._scratchpad_read == before_sp
 
-        # include_rules=False omits non-scratchpad rules
-        summary_lessons = cortex.existing_memory_summary(include_rules=False, token_budget=800)
-        assert "Project scratchpad tip." in summary_lessons
-        assert "Always keep headers intact." not in summary_lessons
+        # include_rules=False still includes non-scratchpad lessons, only omitting non-scratchpad rules
+        summary_no_rules = cortex.existing_memory_summary(include_rules=False, token_budget=800)
+        assert "Check df columns before filtering." in summary_no_rules
+        assert "Generic untagged lesson." in summary_no_rules
+        assert "Operator pandas tip." in summary_no_rules
+        assert "Always keep headers intact." not in summary_no_rules
+        assert "Operator rule: cite sources." not in summary_no_rules
 
-        # learned_memory_scope='off' excludes personal/project tiers
-        summary_off_scope = cortex.existing_memory_summary(learned_memory_scope="off", token_budget=800)
-        assert "Project scratchpad tip." not in summary_off_scope
-        assert "Global scratchpad tip." not in summary_off_scope
+        # learned_memory_scope='off' and 'unavailable' exclude personal/project tiers but keep managed_hc
+        for scope in ("off", "unavailable"):
+            scoped = cortex.existing_memory_summary(learned_memory_scope=scope, include_rules=True, token_budget=800)
+            assert "Check df columns before filtering." not in scoped
+            assert "Always keep headers intact." not in scoped
+            assert "Operator rule: cite sources." in scoped
+            assert "Secret operator profile line" not in scoped
+
+        # Budget enforcement: zero/negative returns empty; small budget caps length and puts project tier first
+        assert cortex.existing_memory_summary(token_budget=0) == ""
+        assert cortex.existing_memory_summary(token_budget=-5) == ""
+        for i in range(30):
+            Hippocampus(managed_dir).encode_rule(f"Managed filler rule number {i} " + ("x" * 80), kind="always")
+        capped = cortex.existing_memory_summary(include_rules=True, token_budget=40)
+        assert len(capped) <= 160
+        # Project lessons survive even when managed_hc holds 30 large rules
+        assert "Check df columns before filtering." in capped or "scratchpad tip" in capped.lower()
 
         # mode='off' returns empty
         cortex_off = Cortex(global_hc=Hippocampus(g), project_hc=Hippocampus(p), mode="off")

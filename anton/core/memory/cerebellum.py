@@ -150,7 +150,7 @@ Cells:
 
 Rules:
 - Only report a lesson if the cell genuinely failed or diverged from its stated intent. If everything went fine, return an empty list.
-- Skip lessons already covered by any already-recorded lessons below, and skip benign warnings or transient one-off typos/retries that did not reveal a durable, reusable pitfall.
+- Skip lessons already covered by existing memory (if listed below), and skip benign warnings or transient one-off typos/retries that did not reveal a durable, reusable pitfall.
 - Lessons should be generalizable, not session-specific. "Use low_memory=False with mixed-dtype CSVs" is good. "The file sales_q3.csv had a problem on line 12000" is bad.
 - Prefer fewer, more reusable lessons over many narrow ones.
 - Do NOT invent lessons that aren't supported by the cell evidence.
@@ -367,7 +367,7 @@ class Cerebellum:
         try:
             summary = summary_fn(
                 learned_memory_scope=self._learned_memory_scope,
-                include_rules=False,
+                include_rules=True,
                 token_budget=800,
             )
         except Exception:

@@ -488,7 +488,7 @@ class TestExistingLessonsDedupContext:
         assert "Use low_memory=False on CSVs" in user_msg
         cortex.existing_memory_summary.assert_called_once_with(
             learned_memory_scope="personal",
-            include_rules=False,
+            include_rules=True,
             token_budget=800,
         )
 

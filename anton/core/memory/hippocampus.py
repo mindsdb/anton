@@ -47,11 +47,11 @@ def _entry_text(text: str) -> str:
 def _normalize_dedup_key(text: str) -> str:
     """Canonical comparison key for duplicate rule/lesson detection.
 
-    Normalizes case, runs of whitespace, and trailing sentence punctuation so
-    minor formatting variations (e.g. trailing period or capitalization) do not
+    Normalizes case, runs of whitespace, and trailing periods so minor
+    formatting variations (e.g. trailing period or capitalization) do not
     append duplicate entries or churn the prompt prefix cache.
     """
-    return re.sub(r"\s+", " ", text.strip()).rstrip(".").casefold()
+    return re.sub(r"\s+", " ", text.strip()).rstrip(".").rstrip().casefold()
 
 
 def _extract_metadata(text: str) -> tuple[str, dict]:

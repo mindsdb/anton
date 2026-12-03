@@ -42,7 +42,7 @@ from anton.core.memory.base import (
     MemoryPresence,
     MemoryRead,
 )
-from anton.core.memory.hippocampus import Hippocampus
+from anton.core.memory.hippocampus import Hippocampus, _normalize_dedup_key
 
 if TYPE_CHECKING:
     from anton.core.llm.client import LLMClient
@@ -888,17 +888,19 @@ Do NOT add, modify, or summarize rules — return them verbatim.
 
         Used by background extractors (Cerebellum, Consolidator) so they avoid
         re-emitting paraphrases of lessons/rules already saved in memory. Never
-        mutates `_memory_read` or `_scratchpad_read`.
+        mutates `_prompt_read` or `_scratchpad_read`.
         """
-        if self.mode == "off":
+        char_budget = token_budget * 4
+        if self.mode == "off" or char_budget <= 0:
             return ""
-        tiers = [hc for hc in (self.managed_hc,) if hc is not None]
+        tiers: list[Hippocampus] = []
         if learned_memory_scope not in ("off", "unavailable"):
             tiers.extend(hc for hc in (self.project_hc, self.global_hc) if hc is not None)
+        if self.managed_hc is not None:
+            tiers.append(self.managed_hc)
         if not tiers:
             return ""
 
-        char_budget = max(0, token_budget) * 4
         lines: list[str] = []
         seen: set[str] = set()
         used = 0
@@ -908,7 +910,7 @@ Do NOT add, modify, or summarize rules — return them verbatim.
             cleaned = " ".join((text or "").split())[:300]
             if not cleaned:
                 return True
-            key = cleaned.rstrip(".").casefold()
+            key = _normalize_dedup_key(cleaned)
             if key in seen:
                 return True
             line = f"- {cleaned}"
@@ -920,17 +922,21 @@ Do NOT add, modify, or summarize rules — return them verbatim.
             used += extra
             return True
 
+        # Pass 1: scratchpad wisdom (project/global first so managed rules cannot starve write targets).
         for hc in tiers:
             for engram in hc.get_scratchpad_wisdom(token_budget=token_budget):
                 if not _append(engram.text):
                     return "\n".join(lines)
+        # Pass 2: all non-scratchpad lessons (unconditional; these also enter role="system").
+        for hc in tiers:
+            for lesson in hc.get_lessons(token_budget=token_budget, exclude_scratchpad=True):
+                if not _append(lesson.text):
+                    return "\n".join(lines)
+        # Pass 3: remaining non-scratchpad rules when requested.
         if include_rules:
             for hc in tiers:
-                for rule in hc.get_rules():
+                for rule in hc.get_rules(exclude_scratchpad_when=True):
                     if not _append(rule.text):
-                        return "\n".join(lines)
-                for lesson in hc.get_lessons(token_budget=token_budget):
-                    if not _append(lesson.text):
                         return "\n".join(lines)
         return "\n".join(lines)
 
