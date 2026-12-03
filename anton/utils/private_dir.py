@@ -870,10 +870,11 @@ def write_bits_count_at(*, dir_fd: int, folder: Path, device: int | None = None)
 
 
 #: The Linux filesystem types that keep their files on a block device, as
-#: ``/proc/self/mountinfo`` names them. Only there, on this machine's own
-#: disk (`_read_from_an_image`), does a superblock no mount can write mean
-#: that no account can write a file (`_no_mount_can_write`): a network
-#: filesystem, such as NFS, SMB or Ceph, is written from other machines,
+#: ``/proc/self/mountinfo`` names them. Only there, on a disk this machine
+#: alone writes, as far as its devices tell (`_read_from_an_image`), does a
+#: superblock no mount can write mean that no account can write a file
+#: (`_no_mount_can_write`): a network filesystem, such as NFS, SMB or
+#: CephFS, is written from other machines,
 #: and a FUSE, 9p or virtiofs filesystem by its program or the virtual
 #: machine's host, whatever this machine mounts. An overlay is left out
 #: too, since its lower folders can change below it.
@@ -926,9 +927,10 @@ def _no_mount_can_write(*, dir_fd: int, device: int) -> bool:
     only the filesystem's own superblock options count
     (`_read_only_superblock_in`), and a mount table that can't be read says
     no. So does a filesystem read from an image file, or from what a program
-    serves, through a loop, NBD or ublk device (`_read_from_an_image`): an
-    account that can write the image file changes the files whatever the
-    superblock says. macOS mounts a volume once, so there the read-only
+    serves, through a loop, NBD or ublk device, or from a disk other
+    machines write, through a Ceph RBD or DRBD device
+    (`_read_from_an_image`): an account that can write the image file, or
+    another machine, changes the files whatever the superblock says. macOS mounts a volume once, so there the read-only
     mount is the volume itself, and its type comes from ``fstatfs`` on
     ``dir_fd`` (`_darwin_filesystem_type`). A type that can't be read, and
     any other system, say no, so the bits count.
@@ -965,20 +967,25 @@ def _read_only_superblock_in(text: str, *, device: int) -> bool:
 #: Where Linux shows its devices (`_read_from_an_image`).
 _SYSFS = "/sys"
 
-#: The names Linux gives a block device whose disk is a file or what a
-#: program serves: a loop device reads an image file, and an NBD or ublk
-#: device reads what a server or a program serves (`_read_from_an_image`).
-_IMAGE_DEVICE_PREFIXES = ("loop", "nbd", "ublkb")
+#: The names Linux gives a block device whose disk is a file, what a
+#: program serves, or a disk other machines write: a loop device reads an
+#: image file, an NBD or ublk device reads what a server or a program
+#: serves, and a Ceph RBD or DRBD device reads a disk that other machines
+#: map too (`_read_from_an_image`). An iSCSI or NVMe-oF disk shows as
+#: ``sd*`` or ``nvme*``, as a disk of this machine's does, so it isn't told
+#: apart.
+_IMAGE_DEVICE_PREFIXES = ("loop", "nbd", "ublkb", "rbd", "drbd")
 
 
 def _read_from_an_image(mount: _MountLine) -> bool:
     """Whether the filesystem ``mount`` lists may be read from a file or a program rather than a disk of this machine's, on Linux, or whether that can't be told.
 
     It is when its block device, or one that device is built on, is a
-    loop, NBD or ublk device (`_IMAGE_DEVICE_PREFIXES`), such as a squashfs
-    or ext4 image that udisks mounted read-only: an account that can write
-    the image file, or runs the program, changes the files whatever the
-    superblock says. It is also when no block device can be found, as for
+    loop, NBD, ublk, Ceph RBD or DRBD device (`_IMAGE_DEVICE_PREFIXES`),
+    such as a squashfs or ext4 image that udisks mounted read-only: an
+    account that can write the image file, runs the program, or writes the
+    disk from another machine changes the files whatever the superblock
+    says. It is also when no block device can be found, as for
     a filesystem mounted from a file with none, or ``/sys`` can't be read,
     so the write bits count. The device is the mount's ``major:minor``, or,
     for a filesystem that numbers its own devices, as btrfs does with major

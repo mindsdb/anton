@@ -8315,8 +8315,10 @@ def test_the_mount_table_says_which_filesystems_no_mount_can_write(monkeypatch, 
     filesystem read from an image file or a program through a loop or NBD
     device, as udisks mounts an image, or through a device-mapper or RAID
     device or a partition built on one, since an account that can write the image
-    file changes it, and nor does one whose device ``/sys`` doesn't show,
-    such as an erofs mounted from a file. btrfs numbers its own devices, so
+    file changes it, nor one read from a disk other machines write through
+    a Ceph RBD or DRBD device, and nor does one whose device ``/sys``
+    doesn't show, such as an erofs mounted from a file, or whose ``slaves``
+    folder can't be listed. btrfs numbers its own devices, so
     its source names the disk.
     """
     from anton.utils.private_dir import _read_only_superblock_in
@@ -8340,8 +8342,15 @@ def test_the_mount_table_says_which_filesystems_no_mount_can_write(monkeypatch, 
             "virtual/block/loop3": ("7:48", ()),
             "virtual/block/md_d0": ("254:0", ("virtual/block/loop3",)),
             "virtual/block/md_d0/md_d0p1": ("254:1", ()),
+            "virtual/block/rbd0": ("252:0", ()),
+            "virtual/block/drbd0": ("147:0", ()),
+            "virtual/block/dm-2": ("253:2", ()),
         },
     )
+    # A device-mapper device whose slaves folder can't be listed: it may be built on an image.
+    slaves = tmp_path / "sys" / "devices" / "virtual" / "block" / "dm-2" / "slaves"
+    slaves.rmdir()
+    slaves.write_text("")
     table = "\n".join(
         [
             "21 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw,errors=remount-ro",
@@ -8356,6 +8365,9 @@ def test_the_mount_table_says_which_filesystems_no_mount_can_write(monkeypatch, 
             "48 21 0:48 / /mnt/btrfs-image ro,relatime - btrfs /dev/loop2 ro,subvol=/",
             "49 21 8:4 / /mnt/unseen ro,relatime - ext4 /dev/sda4 ro",
             "57 21 254:1 / /mnt/raid ro,relatime - ext4 /dev/md_d0p1 ro",
+            "58 21 252:0 / /mnt/ceph ro,relatime - ext4 /dev/rbd0 ro",
+            "59 21 147:0 / /mnt/drbd ro,relatime - xfs /dev/drbd0 ro",
+            "60 21 253:2 / /mnt/unlisted ro,relatime - ext4 /dev/mapper/unlisted ro",
             "56 21 0:56 / /mnt/file ro,relatime - erofs /srv/shared/image.erofs ro",
             "50 21 0:50 / /mnt/team ro,relatime - nfs4 server:/export ro,vers=4.2,addr=10.0.0.2",
             "51 21 0:51 / /mnt/share ro,relatime - cifs //server/share ro,vers=3.1.1",
@@ -8372,7 +8384,9 @@ def test_the_mount_table_says_which_filesystems_no_mount_can_write(monkeypatch, 
     assert _read_only_superblock_in(table, device=os.makedev(0, 47)) is True
     assert _read_only_superblock_in(table, device=os.makedev(9, 9)) is False
     # Majors stay below 256, which a macOS device number can hold.
-    for read_from_an_image in [(7, 0), (7, 1), (253, 0), (254, 1), (43, 0), (0, 48), (8, 4), (0, 56)]:
+    images = [(7, 0), (7, 1), (253, 0), (254, 1), (43, 0), (0, 48), (8, 4), (0, 56)]
+    other_machines_or_unlisted = [(252, 0), (147, 0), (253, 2)]
+    for read_from_an_image in images + other_machines_or_unlisted:
         assert _read_only_superblock_in(table, device=os.makedev(*read_from_an_image)) is False, read_from_an_image
     for minor in range(50, 56):
         assert _read_only_superblock_in(table, device=os.makedev(0, minor)) is False, minor
