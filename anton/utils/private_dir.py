@@ -41,6 +41,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack, closing, contextmanager
@@ -4153,9 +4154,14 @@ class StartGate:
         name, which the walk stood in. Its listing (`_listed`) reads its names
         as bytes and asks nothing of a mount on one of them, and a name it
         shows byte for byte is that entry, so where it shows both names byte
-        for byte they find two entries, and nothing more is looked at.
-        Otherwise, as where the walk's path spells the name another way, or
-        where the user may search the folder but not list it, the entry
+        for byte they find two entries, and nothing more is looked at. That
+        holds but for two names that are one name once NFC-normalized and
+        case-folded (`_fold_to_one_name`): a CIFS share mounted with nocase
+        over a server that keeps case, or an ntfs3 disk mounted with nocase,
+        can list both SHARE and share and find SHARE's entry by either.
+        Otherwise, as for those names, where the walk's path spells the name
+        another way, or where the user may search the folder but not list it,
+        the entry
         ``theirs`` names is looked at by an lstat of its path as the table
         spells it, at most once per start (`seen`), and compared with the
         walk's own entry there by device and inode, which name a folder
@@ -4175,7 +4181,12 @@ class StartGate:
         here, and it follows no link at its last name.
         """
         listed = _listed(os.path.join(*mine[:-1]), listings)
-        if listed is not None and os.fsencode(mine[-1]) in listed and os.fsencode(theirs[-1]) in listed:
+        if (
+            listed is not None
+            and os.fsencode(mine[-1]) in listed
+            and os.fsencode(theirs[-1]) in listed
+            and not _fold_to_one_name(mine[-1], theirs[-1])
+        ):
             return False
         holder = os.path.join(*theirs)
         if holder not in self.seen:
@@ -4191,6 +4202,19 @@ class StartGate:
             return False
         own = os.lstat(os.path.join(*mine))
         return self.seen[holder] == (own.st_dev, own.st_ino)
+
+
+def _fold_to_one_name(one: str, other: str) -> bool:
+    """Whether the names ``one`` and ``other`` are one name once NFC-normalized and case-folded, as a disk that ignores case and Unicode's form compares names; a name that isn't valid UTF-8 is compared byte for byte only.
+
+    cowork's ``foldToOneName`` and cowork-server's ``_fold_to_one_name``
+    compare two names the same way.
+    """
+    try:
+        folded = [unicodedata.normalize("NFC", os.fsencode(name).decode("utf-8")).casefold() for name in (one, other)]
+    except UnicodeDecodeError:
+        return one == other
+    return folded[0] == folded[1]
 
 
 def _shown_in_one_line(path: str) -> str:
@@ -4231,7 +4255,7 @@ def _listed(folder: str, listings: _Listings) -> frozenset[bytes] | None:
 
 
 def _top_the_listing_leaves_open(folder: str, name: str, entries: list[str], listings: _Listings) -> str | None:
-    """The top among ``entries`` that a lookup of ``name`` in ``folder`` may reach, by the folder's own listing; None when ``entries`` is empty, or when the listing shows ``name`` and each top's own name byte for byte.
+    """The top among ``entries`` that a lookup of ``name`` in ``folder`` may reach, by the folder's own listing; None when ``entries`` is empty, or when the listing shows ``name`` and each top's own name byte for byte, and no top's own name is ``name`` once both are folded (`_fold_to_one_name`).
 
     ``entries`` are the tops of the FUSE mounts another account made at
     entries of ``folder`` (`StartGate.tops_held`), none of them at ``name``
@@ -4252,9 +4276,15 @@ def _top_the_listing_leaves_open(folder: str, name: str, entries: list[str], lis
     whose own name the listing doesn't show, such as a mount the table names
     ``ANTON~1`` while the folder lists ``.anton``, which may sit on any
     entry there; and a listing that fails, as for a folder the user may
-    search but not list. The first top whose own name isn't listed comes
-    first, else the first of ``entries``. The walk lists each folder once
-    (`_listed`).
+    search but not list. A name the listing shows byte for byte isn't that
+    entry alone where it is a top's own name once both are NFC-normalized and
+    case-folded (`_fold_to_one_name`): a CIFS share mounted with nocase over
+    a server that keeps case, or an ntfs3 disk mounted with nocase, lists
+    both ``THEIRMOUNT`` and ``theirmount`` and may find the entry a mount
+    sits on by either, so such a name gives that top too. The first top
+    whose own name isn't listed comes first, then the first whose own name
+    folds to ``name``, else the first of ``entries``. The walk lists each
+    folder once (`_listed`).
     """
     if not entries:
         return None
@@ -4264,6 +4294,9 @@ def _top_the_listing_leaves_open(folder: str, name: str, entries: list[str], lis
     unlisted = [top for top in entries if os.fsencode(os.path.basename(top)) not in listed]
     if unlisted:
         return unlisted[0]
+    folded = [top for top in entries if _fold_to_one_name(name, os.path.basename(top))]
+    if folded:
+        return folded[0]
     return None if os.fsencode(name) in listed else entries[0]
 
 
@@ -4295,7 +4328,8 @@ def _resolve_beside_others_fuse(path: Path, gate: StartGate) -> _GateReach:
     that holds a top as an entry, whatever spelling of its path the walk
     took (`StartGate.tops_held`), the walk goes on only with a name the
     folder's listing shows byte for byte, that is no such top's own name,
-    while the listing shows each such top's own name byte for byte too
+    even once both are NFC-normalized and case-folded, while the listing
+    shows each such top's own name byte for byte too
     (`_top_the_listing_leaves_open`). A top's own name stops the walk at
     that top, and any other case stops it with the top it can't tell the
     way apart from (`_GateReach.by_listing`). A folder that holds no top as

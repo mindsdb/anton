@@ -1212,16 +1212,134 @@ def test_a_dot_anton_not_made_yet_beside_another_accounts_fuse_mount_refuses_the
     assert refused.value.strerror == _refused_by_the_listing(top=top, folder="~/.anton")
 
 
-@pytest.mark.parametrize("variant", [".Anton", ".anton.", ".anton ", ".antón"])
+@pytest.mark.parametrize("variant", [".anton.", ".anton ", ".antón"])
 def test_a_folder_that_lists_both_spellings_byte_for_byte_keeps_a_name_apart_from_another_accounts_mount(
     start_here, linux_table, monkeypatch, variant
 ):
-    """A folder that lists both ``.anton`` and ``.Anton`` byte for byte keeps case, and one that lists ``.anton`` and ``.anton.`` keeps the dots at a name's end, so another account's mount on its own ``.Anton`` or ``.anton.`` lets the user's ``~/.anton`` start."""
+    """A folder that lists both ``.anton`` and ``.anton.`` byte for byte keeps the dots at a name's end, so another account's mount on its own ``.anton.``, ``.anton `` or ``.antón`` lets the user's ``~/.anton`` start: none of them is ``.anton`` once NFC-normalized and case-folded."""
     home = start_here.home
     _listing_of(monkeypatch, home, sorted({*os.listdir(home), variant}))
     linux_table(_table(_fuse_line(40, str(home / variant), uid=os.getuid() + 1)))
 
     _gate([])
+
+
+@pytest.mark.parametrize(
+    ("one", "other", "folded"),
+    [
+        ("THEIRMOUNT", "theirmount", True),
+        ("caf\u00e9", "cafe\u0301", True),
+        ("STRASSE", "stra\u00dfe", True),
+        (".anton.", ".anton", False),
+        (".ant\u00f3n", ".anton", False),
+        (os.fsdecode(b"x\xff"), os.fsdecode(b"x\xff"), True),
+        (os.fsdecode(b"X\xff"), os.fsdecode(b"x\xff"), False),
+    ],
+    ids=["case", "unicode-form", "case-fold", "trailing-dot", "accent", "not-utf-8-same", "not-utf-8-case"],
+)
+def test_two_names_fold_to_one_once_nfc_normalized_and_case_folded_and_bytes_that_arent_utf_8_only_as_they_are(
+    one, other, folded
+):
+    """The gate's fold compares names as a disk that ignores case and Unicode's form does, and a name that isn't valid UTF-8 byte for byte."""
+    from anton.utils import private_dir
+
+    assert private_dir._fold_to_one_name(one, other) is folded
+    assert private_dir._fold_to_one_name(other, one) is folded
+
+
+#: Names a folder that ignores case but keeps both spellings lists byte for
+#: byte, as a CIFS share mounted with nocase over a server that keeps case
+#: does: each as the name on the way and the name of the entry another
+#: account's mount sits on.
+_LISTED_NAMES_THAT_FOLD_TO_ONE = {
+    "case": ("THEIRMOUNT", "theirmount"),
+    "unicode-form": ("caf\u00e9", "cafe\u0301"),
+}
+
+
+@pytest.mark.parametrize("names", _LISTED_NAMES_THAT_FOLD_TO_ONE.values(), ids=_LISTED_NAMES_THAT_FOLD_TO_ONE.keys())
+def test_a_listed_name_that_folds_to_another_accounts_mounts_own_name_refuses_the_start(
+    tmp_path, linux_table, monkeypatch, names
+):
+    """A folder that lists ``THEIRMOUNT`` and ``theirmount`` byte for byte may still find the entry another account's mount sits on by either name.
+
+    A CIFS share mounted with nocase over a server that keeps case, or an
+    ntfs3 disk mounted with nocase, lists both, and the kernel compares
+    names there without case, so a lookup of ``THEIRMOUNT`` can find the
+    ``theirmount`` entry and cross into that account's mount. The gate took
+    a name the folder lists byte for byte as its own entry, and looked
+    ``share/THEIRMOUNT`` up on the way to ``~/.anton``. A listed name that is
+    a mount's own name once both are NFC-normalized and case-folded now
+    refuses the start, naming the mount, before any lookup of either name.
+    """
+    from anton.utils.private_dir import StartRefused
+
+    on_the_way, theirs = names
+    base = Path(os.path.realpath(tmp_path))
+    home = base / "home"
+    home.mkdir()
+    share = base / "share"
+    top = share / theirs
+    top.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(home)
+    (home / ".anton").symlink_to(share / on_the_way / ".anton")
+    linux_table(_table(_fuse_line(40, str(top), uid=os.getuid() + 1)))
+    _listing_of(monkeypatch, share, [on_the_way, theirs])
+    _no_look_at_or_below(monkeypatch, share / on_the_way, top)
+
+    with pytest.raises(StartRefused) as refused:
+        _gate([])
+
+    assert refused.value.filename == str(top)
+    assert refused.value.strerror == _refused_by_the_listing(top=top, folder="~/.anton")
+
+
+def test_another_accounts_fuse_mount_on_dot_anton_in_another_case_beside_the_users_refuses_the_start_where_the_folder_lists_both(
+    start_here, linux_table, monkeypatch
+):
+    """A folder that lists both ``.anton`` and ``.Anton`` byte for byte may find either entry by either name, where it ignores case but keeps both spellings, so another account's mount on ``.Anton`` refuses the start of the user's ``~/.anton``, naming it."""
+    from anton.utils.private_dir import StartRefused
+
+    home = start_here.home
+    top = home / ".Anton"
+    _listing_of(monkeypatch, home, sorted({*os.listdir(home), ".Anton"}))
+    linux_table(_table(_fuse_line(40, str(top), uid=os.getuid() + 1)))
+    _no_look_at_or_below(monkeypatch, home / ".anton")
+
+    with pytest.raises(StartRefused) as refused:
+        _gate([])
+
+    assert refused.value.strerror == _refused_by_the_listing(top=top, folder="~/.anton")
+
+
+def test_a_folder_the_way_spells_another_way_from_another_accounts_way_is_looked_at_where_its_folder_lists_both_names(
+    tmp_path, linux_table, monkeypatch
+):
+    """The table names another account's mount at ``share/x/mnt``, a gated folder's path spells that folder ``SHARE/x``, and the folder above lists both ``SHARE`` and ``share`` byte for byte, as a nocase CIFS share over a server that keeps case can.
+
+    The gate took two names the listing shows byte for byte for two
+    entries, so it never looked at ``share`` and passed the gated folder
+    with that mount inside it. Two names that are one name once
+    NFC-normalized and case-folded are now looked at by device and inode,
+    and the start is refused, naming the mount.
+    """
+    from anton.utils.private_dir import StartRefused
+
+    base = Path(os.path.realpath(tmp_path))
+    top = base / "share" / "x" / "mnt"
+    top.mkdir(parents=True)
+    gated = base / "SHARE" / "x"
+    linux_table(_table(_fuse_line(40, str(top), uid=os.getuid() + 1)))
+    _no_look_at_or_below(monkeypatch, top)
+    _listing_of(monkeypatch, base, sorted({*os.listdir(base), "SHARE", "share"}))
+    _lookups_find(monkeypatch, base / "SHARE", base / "share")
+
+    with pytest.raises(StartRefused) as refused:
+        _gate_folder(gated)
+
+    assert refused.value.filename == str(top)
+    assert refused.value.strerror == _refused_on_others_fuse(top=top, folder=gated)
 
 
 def test_a_top_inside_another_accounts_top_is_passed_over_and_the_outer_top_refuses_the_start(
