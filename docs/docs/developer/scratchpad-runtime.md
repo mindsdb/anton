@@ -395,9 +395,44 @@ to start a runtime whose `cell_sandbox` property reports another policy, so
 a policy is never dropped. A pool whose `cell_sandbox` holds anything other
 than a `CellSandbox` or None raises `TypeError` where anton reads it
 (`cell_sandbox_of`). With no policy (the desktop, the CLI and the cloud
-pod), every spawn runs unlocked with the server's environment, and
-`tests/test_sandbox_off_capture.py` pins each call's argv, environment, cwd
-and keyword arguments.
+pod), every spawn runs unlocked, and `tests/test_sandbox_off_capture.py` pins
+each call's argv, environment, cwd and keyword arguments.
+
+Unlocked agent code still gets the allowlisted environment
+(`sandbox.agent_env`), not the server's: the cell, the venv health check,
+package installs, app backends and the verifier's compile and import checks.
+Each of these runs the venv's Python, where agent code can plant a `.pth`
+file, a package build backend or `backend.py`. Only a host that keeps the
+server's environment for its agent code passes it on: the CLI, whose runtime
+factory sets `inherit_server_env=True` (`sandbox.inherits_server_env`).
+`tests/test_sandbox_spawn_sites_static.py` fails when one of these spawns
+passes no `env=` or builds it straight from `os.environ`.
+
+For an unlocked install with the allowlist, Anton can authenticate to a
+private package index on the installer's behalf. The installer gets a
+loopback URL with a password valid for that install. The upstream index
+password stays in the server. For a named uv index, configure its URL in the
+server environment or in a user, system or explicitly selected uv config
+before the server starts. Restart the server after changing a trusted index
+URL or the transport settings in pip's config. For pip, the relay also
+reads host index URLs, CA and client certificates, and trusted hosts from
+the host-selected `PIP_CONFIG_FILE` at startup. On macOS and Linux it also reads
+system pip configuration. On Windows, explicitly select a protected pip.ini
+when its settings should authorize host credentials.
+Choose a configuration file that workspace code cannot edit. The relay ignores
+implicit per-user pip configuration for its own connections. The installer
+reads its index and proxy settings for each install. The installer can use a proxy login from a configuration file it can read.
+Proxy credentials supplied in the server environment stay with the relay. Restart
+Anton after changing the relay’s trusted configuration. The relay presents a client certificate
+only for host-configured HTTPS indexes. Filesystem wheel sources stay local.
+When an explicit CA bundle is configured, include every root the relay needs.
+Landlock pads run pip without a host credential relay. Package sources for
+those pads must be reachable without the host’s TLS client identity.
+
+Repeated installs against the same private index can reuse downloaded and
+built wheels while the server is running. Restarting the server, changing
+the index credentials or losing the previous loopback port gives the
+installer a new cache identity.
 
 The real-Landlock tests carry the `landlock` mark. `tests/conftest.py` skips
 them where the kernel has no Landlock ABI 3, fails them instead on Linux
