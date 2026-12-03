@@ -21,6 +21,7 @@ import subprocess
 import sys
 import textwrap
 import tomllib
+import unicodedata
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -51,6 +52,15 @@ def _refused_on_others_fuse(*, top: Path | str, folder: Path | str) -> str:
         f"anton won't start, because another account's FUSE mount at {top} sits at, above or inside {folder}, "
         f"which anton keeps private to you. Unmount it (sudo umount {shlex.quote(str(top))}), or ask an "
         "administrator to, then start anton again"
+    )
+
+
+def _refused_by_the_listing(*, top: Path | str, folder: Path | str) -> str:
+    return (
+        f"anton won't start, because another account's FUSE mount at {top} sits in a folder on the way to {folder}, "
+        "which anton keeps private to you, and anton could not tell from that folder's listing that the way doesn't "
+        f"lead onto it. Unmount it (sudo umount {shlex.quote(str(top))}), or ask an administrator to, then start "
+        "anton again"
     )
 
 
@@ -115,14 +125,15 @@ def start_here(tmp_path, monkeypatch):
 
 
 def _top_elsewhere(tmp_path: Path) -> str:
-    """The real path of a folder outside every gated one, as another account's mount top.
+    """The real path of a folder outside every gated one, and in a folder no gated path passes through, as another account's mount top.
 
-    The kernel's table names only mounts on entries that are there, and the
-    gate may list the folder that holds such a top beside a name on its
-    way, so the top is made.
+    The kernel's table names only mounts on entries that are there, so the
+    top is made. The gate goes on beside such a top only by a name its
+    folder lists, and a test's working folder may be ``tmp_path``, whose
+    ``.anton`` isn't made, so the top sits in a folder of its own.
     """
-    top = Path(os.path.realpath(tmp_path)) / "their-mount"
-    top.mkdir(exist_ok=True)
+    top = Path(os.path.realpath(tmp_path)) / "elsewhere" / "their-mount"
+    top.mkdir(parents=True, exist_ok=True)
     return str(top)
 
 
@@ -634,7 +645,9 @@ def test_a_dotdot_past_a_name_that_ends_the_gates_walk_refuses_the_start(
     home = base / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
-    monkeypatch.chdir(base)
+    # The working folder's .anton is the home's, which the case makes, not one
+    # beside the stand-in top in base.
+    monkeypatch.chdir(home)
     (base / "shared").mkdir()
     (base / "shared" / "l1").symlink_to(_link_on_past_a_walks_end(base, end))
     if folder == "home":
@@ -663,10 +676,9 @@ def test_a_dotdot_the_walk_meets_before_its_end_follows_the_kernels_lookup(tmp_p
     home = base / "home"
     (home / "sub").mkdir(parents=True)
     monkeypatch.setenv("HOME", str(home))
-    monkeypatch.chdir(base)
-    (base / "theirs").mkdir()
+    monkeypatch.chdir(home)
     (home / ".anton").symlink_to(home / "sub" / ".." / "not-yet")
-    linux_table(_table(_fuse_line(40, str(base / "theirs"), uid=os.getuid() + 1)))
+    linux_table(_table(_fuse_line(40, _top_elsewhere(base), uid=os.getuid() + 1)))
 
     _gate([])
 
@@ -686,8 +698,7 @@ def test_a_dotdot_in_the_folder_options_own_path_before_its_walks_end_follows_th
     (base / "work").mkdir()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.chdir(base)
-    (base / "theirs").mkdir()
-    linux_table(_table(_fuse_line(40, str(base / "theirs"), uid=os.getuid() + 1)))
+    linux_table(_table(_fuse_line(40, _top_elsewhere(base), uid=os.getuid() + 1)))
 
     _gate(["--folder", f"{base}/work/../newproj"])
 
@@ -753,7 +764,9 @@ def test_a_link_loop_on_the_way_refuses_the_start_after_as_many_links_as_linuxs_
 
     assert refused.value.errno == errno.ELOOP
     assert refused.value.strerror == _refused_folder_unresolved("~/.anton")
-    assert lookups.count(str(anton_dir)) == 41
+    # The walk looks the link up 41 times. A stand-in top inside the loop's
+    # path adds one look, the gate's lstat of the folder that holds it.
+    assert lookups.count(str(anton_dir)) == 41 + (top_at == "inside-the-loop")
 
 
 @pytest.mark.parametrize(("links", "refused"), [(40, "on-the-mount"), (41, "unresolved")], ids=["40-links", "41-links"])
@@ -801,462 +814,482 @@ def test_the_gate_refuses_a_chain_of_links_onto_another_accounts_mount_however_l
         assert refusal.value.strerror == _refused_folder_unresolved("~/.anton")
 
 
-@pytest.mark.parametrize("variant", [".Anton", ".ANTON"])
-def test_another_accounts_fuse_mount_at_a_case_variant_of_a_folders_name_refuses_the_start(
-    start_here, linux_table, monkeypatch, variant
-):
-    """A mount at a name that differs from a gated folder's only in case passed the gate's comparison of names.
+def _in_one_line(path: Path | str) -> str:
+    """``path`` as a refusal shows it, each character that isn't printable as ``?``."""
+    return "".join(character if character.isprintable() else "?" for character in str(path))
 
-    On a filesystem that ignores case, as APFS does by default and vfat,
-    exFAT or a casefolded ext4 folder do, a lookup of ``~/.anton`` finds
-    ``~/.Anton``, so another account that can write the folder it sits in
-    could mount its filesystem on ``.Anton``, and the gate's own lookup,
-    and the start's after it, reached its program. The gate now lists the
-    folder and takes the entry that is there, and looks nothing up on the
-    mount.
+
+def _gate_folder(folder: Path) -> None:
+    """Run the start's gate on ``folder`` alone, shown as its path, as on ``~/.anton`` linked there."""
+    from anton.utils.private_dir import refuse_others_fuse_mounts_at_start
+
+    refuse_others_fuse_mounts_at_start([(folder, str(folder))])
+
+
+def _same_entry_on_a_lenient_disk(path: str) -> str:
+    """``path`` as a filesystem that ignores case and Unicode's form compares it."""
+    return unicodedata.normalize("NFC", path).casefold()
+
+
+def _no_look_at_or_below(monkeypatch, *paths: Path | str) -> None:
+    """Fail the case at any look by path, by text or by bytes, at or below one of ``paths``, in any case or Unicode form.
+
+    An lstat, a stat, a readlink, a listing or an open there would reach the
+    entry on a filesystem that finds it by such a spelling, and with it a
+    mount another account made there.
     """
-    from anton.utils.private_dir import StartRefused
+    guarded = [_same_entry_on_a_lenient_disk(str(path)) for path in paths]
+    for name in ("lstat", "stat", "readlink", "listdir", "scandir", "open"):
+        real = getattr(os, name)
 
-    anton_dir = start_here.home / ".anton"
-    (anton_dir / "memory").rmdir()
-    anton_dir.rmdir()
-    (start_here.home / variant).mkdir()
-    top = str(start_here.home / variant)
-    linux_table(_table(_fuse_line(40, top, uid=os.getuid() + 1)))
-    real_lstat, real_readlink = os.lstat, os.readlink
+        def look(path=".", *args, _real=real, **kwargs):
+            if isinstance(path, (str, bytes, os.PathLike)):
+                looked = _same_entry_on_a_lenient_disk(os.fsdecode(os.fspath(path)))
+                if any(looked == one or looked.startswith(f"{one}/") for one in guarded):
+                    raise AssertionError(f"the gate looked up {path!r}, which may reach another account's mount")
+            return _real(path, *args, **kwargs)
 
-    def guarded(real):
-        def look(path, *args, **kwargs):
-            folded = str(path).casefold()
-            if folded == top.casefold() or folded.startswith(f"{top.casefold()}/"):
-                raise AssertionError(f"the gate looked up {path} on another account's mount")
-            return real(path, *args, **kwargs)
-
-        return look
-
-    monkeypatch.setattr(os, "lstat", guarded(real_lstat))
-    monkeypatch.setattr(os, "readlink", guarded(real_readlink))
-
-    with pytest.raises(StartRefused) as refused:
-        _gate([])
-
-    assert refused.value.strerror == _refused_on_others_fuse(top=top, folder="~/.anton")
+        monkeypatch.setattr(os, name, look)
 
 
-def test_a_case_variant_in_another_form_of_unicode_refuses_the_start_too(tmp_path, linux_table, monkeypatch):
-    """APFS also takes a name in Unicode's composed and decomposed forms as one, so the gate compares names in one form."""
-    from anton.utils.private_dir import StartRefused
+def _lookups_find(monkeypatch, spelling: Path, entry: Path) -> None:
+    """Have every look by path at or below ``spelling`` find ``entry`` instead, as a filesystem finds an entry by another spelling of its name, such as a case variant or vfat's 8.3 short name.
 
-    home = tmp_path / "home"
-    (home / ".anton").mkdir(parents=True)
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.chdir(tmp_path)
-    shared = Path(os.path.realpath(tmp_path)) / "shared"
-    shared.mkdir()
-    composed, decomposed = "Caf\u00e9", "cafe\u0301"
-    (shared / decomposed).mkdir()
-    top = str(shared / decomposed / ".anton")
-    linux_table(_table(_fuse_line(40, top, uid=os.getuid() + 1)))
+    It covers an lstat, a stat, a readlink and a listing, by text or by
+    bytes. Install it after `_no_look_at_or_below`, so that guard sees the
+    entry each look finds.
+    """
 
-    with pytest.raises(StartRefused) as refused:
-        _gate(["--folder", str(shared / composed)])
+    def found(path):
+        text = os.fsdecode(os.fspath(path))
+        if text != str(spelling) and not text.startswith(f"{spelling}/"):
+            return path
+        moved = str(entry) + text[len(str(spelling)) :]
+        return os.fsencode(moved) if isinstance(path, bytes) else moved
 
-    assert refused.value.filename == top
+    for name in ("lstat", "stat", "readlink", "listdir"):
+        real = getattr(os, name)
+
+        def look(path=".", *args, _real=real, **kwargs):
+            if isinstance(path, (str, bytes, os.PathLike)):
+                path = found(path)
+            return _real(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, name, look)
 
 
-def test_a_folder_that_holds_the_name_itself_keeps_it_apart_from_a_case_variant(start_here, linux_table, monkeypatch):
-    """A folder that holds both ``.anton`` and ``.Anton`` keeps case, so another account's mount on its own ``.Anton`` lets the user's ``.anton`` start."""
-    top = str(start_here.home / ".Anton")
-    linux_table(_table(_fuse_line(40, top, uid=os.getuid() + 1)))
+def _listing_of(monkeypatch, folder: Path, listed: list[str] | OSError) -> None:
+    """Have a listing of ``folder``, by text or by bytes, show the names ``listed``, or raise it."""
     real_listdir = os.listdir
-    home = str(start_here.home)
 
-    def listed(path="."):
-        names = real_listdir(path)
-        return sorted({*names, ".Anton"}) if str(path) == home else names
+    def listdir(path="."):
+        if os.fsdecode(os.fspath(path)) != str(folder):
+            return real_listdir(path)
+        if isinstance(listed, OSError):
+            raise listed
+        return [os.fsencode(name) for name in listed] if isinstance(path, bytes) else list(listed)
 
-    monkeypatch.setattr(os, "listdir", listed)
-
-    _gate([])
+    monkeypatch.setattr(os, "listdir", listdir)
 
 
-@pytest.mark.parametrize("on_disk", [".anton", ".Anton"])
-def test_a_folder_that_lists_one_spelling_for_a_case_variant_another_account_mounted_on_refuses_the_start(
-    start_here, linux_table, monkeypatch, on_disk
+#: Spellings a filesystem may take as another name's entry, each as the name
+#: its folder lists and the other spelling: vfat, exFAT, a CIFS share and a
+#: casefolded ext4 or tmpfs folder ignore case, vfat and exFAT drop the dots
+#: at a name's end, a share a Windows server serves drops the spaces there
+#: too, vfat finds an entry by its 8.3 short name, some filesystems take a
+#: name's composed and decomposed Unicode forms as one, and Linux's
+#: casefolding ignores some code points, such as a zero-width joiner.
+_SPELLINGS_OF_ONE_ENTRY = {
+    "case": (".anton", ".ANTON"),
+    "trailing-dot": (".anton", ".anton."),
+    "trailing-space": (".anton", ".anton "),
+    "short-name": (".anton", "ANTON~1"),
+    "unicode-form": ("caf\u00e9", "cafe\u0301"),
+    "ignorable-code-point": ("theirmount", "their\u200dmount"),
+}
+
+
+@pytest.mark.parametrize("spelled_at", ["the-mounts-top", "the-name-on-the-way"])
+@pytest.mark.parametrize("spelling", _SPELLINGS_OF_ONE_ENTRY.values(), ids=_SPELLINGS_OF_ONE_ENTRY.keys())
+def test_a_spelling_of_another_accounts_fuse_mount_its_folder_doesnt_list_byte_for_byte_refuses_the_start(
+    tmp_path, linux_table, monkeypatch, spelling, spelled_at
 ):
-    """A folder that ignores case lists one spelling for one entry, while the mount table may name a mount on it by another.
+    """A lookup of either of two spellings of one entry finds that entry, so another account's mount on it refuses the start, whichever spelling the table or the way gives.
 
-    On vfat, a CIFS share or a casefolded ext4 folder, the listing gives
-    the name the entry was made with, such as ``.anton``, and the mount
-    table the spelling of the lookup that found it when another account
-    mounted its filesystem there, such as ``.ANTON``. The gate kept the
-    gated name whenever the listing held it, or held no variant, so it
-    looked up ``~/.anton``, which such a folder takes to that mount, and the
-    account's program could hold the start. Only a listing that holds both
-    spellings keeps them apart now; any other refuses the start.
+    Another account that can write a shared folder could mount its
+    filesystem on an entry there, which the table may name by another
+    spelling than the one the folder lists, and a link's text, or a folder
+    ``--folder`` names, may spell the way's name another way. The gate
+    matched spellings one by one, so on a filesystem whose type it took
+    for one that finds entries by their listed names alone, such as ext4,
+    it looked up a name with a dot, a space or a zero-width joiner at its
+    end, or an 8.3 short name, beside a mount on the entry the folder
+    lists, and that lookup reached the account's program. In a folder that
+    holds another account's mount, the gate now goes on only by a name the
+    folder lists byte for byte, while it lists the mount's own name byte
+    for byte too, so either spelling refuses the start, naming the mount,
+    before any lookup at the entry.
     """
     from anton.utils.private_dir import StartRefused
 
-    anton_dir = start_here.home / ".anton"
-    if on_disk != ".anton":
-        (anton_dir / "memory").rmdir()
-        anton_dir.rmdir()
-        (start_here.home / on_disk).mkdir()
-    top = str(start_here.home / ".ANTON")
-    linux_table(_table(_fuse_line(40, top, uid=os.getuid() + 1)))
-    real_lstat, real_readlink = os.lstat, os.readlink
-
-    def guarded(real):
-        def look(path, *args, **kwargs):
-            folded = str(path).casefold()
-            if folded == top.casefold() or folded.startswith(f"{top.casefold()}/"):
-                raise AssertionError(
-                    f"the gate looked up {path}, which this folder's lookups take to the mount at {top}"
-                )
-            return real(path, *args, **kwargs)
-
-        return look
-
-    monkeypatch.setattr(os, "lstat", guarded(real_lstat))
-    monkeypatch.setattr(os, "readlink", guarded(real_readlink))
+    listed, other = spelling
+    folder = Path(os.path.realpath(tmp_path)) / "shared"
+    (folder / listed).mkdir(parents=True)
+    top, on_the_way = (
+        (folder / other, folder / listed) if spelled_at == "the-mounts-top" else (folder / listed, folder / other)
+    )
+    linux_table(_table(_fuse_line(40, str(top), uid=os.getuid() + 1)))
+    _no_look_at_or_below(monkeypatch, folder / listed, folder / other)
 
     with pytest.raises(StartRefused) as refused:
-        _gate([])
+        _gate_folder(on_the_way / "memory")
 
-    assert refused.value.strerror == _refused_on_others_fuse(top=top, folder="~/.anton")
+    assert refused.value.filename == str(top)
+    # A zero-width joiner isn't printable, so the refusal shows it as "?".
+    assert refused.value.strerror == _refused_by_the_listing(
+        top=_in_one_line(top), folder=_in_one_line(on_the_way / "memory")
+    )
 
 
-def test_of_two_case_variants_the_one_that_is_another_accounts_mount_top_refuses_the_start_first(
-    start_here, linux_table, monkeypatch
-):
-    """Where the table names two case variants of a gated name, one a mount's top and one a folder above another, the gate takes the top.
-
-    On a filesystem that ignores case both spellings name one entry, the
-    mount at ``.Anton``, so a lookup of ``.ANTON``, the other spelling,
-    would reach that account's program as surely as one of ``.anton``.
-    """
-    from anton.utils.private_dir import StartRefused
-
-    anton_dir = start_here.home / ".anton"
-    (anton_dir / "memory").rmdir()
-    anton_dir.rmdir()
-    (start_here.home / ".Anton").mkdir()
-    top = str(start_here.home / ".Anton")
-    below = str(start_here.home / ".ANTON" / "sub")
-    linux_table(_table(_fuse_line(40, top, uid=os.getuid() + 1), _fuse_line(41, below, uid=os.getuid() + 1)))
-    real_lstat, real_readlink = os.lstat, os.readlink
-
-    def guarded(real):
-        def look(path, *args, **kwargs):
-            if str(path).casefold().startswith(top.casefold()):
-                raise AssertionError(
-                    f"the gate looked up {path}, which this folder's lookups take to the mount at {top}"
-                )
-            return real(path, *args, **kwargs)
-
-        return look
-
-    monkeypatch.setattr(os, "lstat", guarded(real_lstat))
-    monkeypatch.setattr(os, "readlink", guarded(real_readlink))
-
-    with pytest.raises(StartRefused) as refused:
-        _gate([])
-
-    assert refused.value.filename == top
+#: Folders a filesystem finds by another spelling of their name, each as the
+#: folder's own name and the other spelling: a case variant on a disk that
+#: ignores case, a name with a dot at its end on vfat or exFAT, and an 8.3
+#: short name on vfat.
+_SPELLINGS_OF_A_FOLDER = {
+    "case": ("SHARE", "share"),
+    "trailing-dot": ("share", "share."),
+    "short-name": ("SharedFolder", "SHARED~1"),
+}
 
 
 @pytest.mark.parametrize("where", ["at", "inside"])
-@pytest.mark.parametrize(
-    "spelling", [".anton.", ".anton ", "ANTON~1"], ids=["trailing-dot", "trailing-space", "short-name"]
-)
-def test_another_accounts_fuse_mount_at_a_spelling_the_folder_doesnt_list_refuses_the_start(
-    start_here, linux_table, monkeypatch, spelling, where
+@pytest.mark.parametrize("spelling", _SPELLINGS_OF_A_FOLDER.values(), ids=_SPELLINGS_OF_A_FOLDER.keys())
+def test_another_spelling_of_the_folder_that_holds_another_accounts_fuse_mount_refuses_the_start(
+    tmp_path, linux_table, monkeypatch, spelling, where
 ):
-    """vfat finds an entry by its name with the dots at its end dropped, and by its 8.3 short name, and lists it by neither.
+    """The gate knows the folder that holds another account's mount by its device and inode, whatever spelling of its path the way takes.
 
-    A share a Windows server serves also drops the spaces there. So such a
-    folder lists ``.anton`` alone, while the mount table names another
-    account's mount on that entry by the spelling its mount's lookup used,
-    such as ``.anton.`` or ``ANTON~1``. The gate kept ``.anton`` there,
-    since neither is a case variant of it, and its own lookup of
-    ``~/.anton`` reached that account's program, as a real vfat run
-    showed. A name that such a mount sits at or below and that the folder
-    doesn't list may be another spelling of any entry there, so the start
-    is now refused, naming that top, before any lookup.
+    The table names another account's mount at ``X/SHARE/x``, and a
+    gated folder's path reaches ``SHARE`` by another spelling the disk
+    finds as that folder: ``X/share``, ``X/share.`` or vfat's
+    ``X/SHARED~1`` for ``X/SharedFolder``. A gated folder at ``X/share/x``,
+    or at ``X/share`` with the mount inside it, now refuses the start,
+    naming the mount, with no lookup at or below it. The gate compared
+    spellings before, and a trailing dot or an 8.3 short name was no
+    spelling of the folder's name to it on a disk it took for one that
+    finds entries by their listed names alone, so it looked ``x`` up,
+    which reached that account's program, or passed a gated folder with
+    that mount inside it.
     """
     from anton.utils.private_dir import StartRefused
 
-    anton_dir = start_here.home / ".anton"
-    top = str(start_here.home / spelling) + ("/memory" if where == "inside" else "")
-    linux_table(_table(_fuse_line(40, top, uid=os.getuid() + 1)))
-    real_lstat, real_readlink = os.lstat, os.readlink
+    own, other = spelling
+    base = Path(os.path.realpath(tmp_path))
+    top = base / own / "x"
+    top.mkdir(parents=True)
+    gated = base / other / "x" / ".anton" if where == "at" else base / other
+    linux_table(_table(_fuse_line(40, str(top), uid=os.getuid() + 1)))
+    _no_look_at_or_below(monkeypatch, top)
+    _lookups_find(monkeypatch, base / other, base / own)
 
-    def guarded(real):
-        def look(path, *args, **kwargs):
-            if str(path) == str(anton_dir) or str(path).startswith(f"{anton_dir}/"):
-                raise AssertionError(
-                    f"the gate looked up {path}, which such a folder's lookups take to the mount at {top}"
-                )
-            return real(path, *args, **kwargs)
+    with pytest.raises(StartRefused) as refused:
+        _gate_folder(gated)
 
-        return look
+    assert refused.value.filename == str(top)
+    assert refused.value.strerror == _refused_on_others_fuse(top=top, folder=gated)
 
-    monkeypatch.setattr(os, "lstat", guarded(real_lstat))
-    monkeypatch.setattr(os, "readlink", guarded(real_readlink))
+
+def test_a_listing_that_fails_in_the_folder_that_holds_another_accounts_fuse_mount_refuses_the_start_naming_it(
+    start_here, linux_table, monkeypatch
+):
+    """Where the folder that holds another account's mount can't be listed, the gate can't tell which entry a lookup of the name on the way finds, so the start is refused, naming the mount and saying to unmount it.
+
+    Such a refusal said before that the gate could not follow the path, and
+    to start anton again, which never helps.
+    """
+    from anton.utils.private_dir import StartRefused
+
+    top = start_here.home / "shared"
+    top.mkdir()
+    linux_table(_table(_fuse_line(40, str(top), uid=os.getuid() + 1)))
+    _listing_of(monkeypatch, start_here.home, PermissionError(errno.EACCES, os.strerror(errno.EACCES)))
 
     with pytest.raises(StartRefused) as refused:
         _gate([])
 
-    assert refused.value.strerror == _refused_on_others_fuse(top=top, folder="~/.anton")
+    assert refused.value.filename == str(top)
+    assert refused.value.strerror == _refused_by_the_listing(top=top, folder="~/.anton")
 
 
-@pytest.mark.parametrize(
-    ("anton_dir", "filesystem"),
-    [("made", "ext4"), ("not-yet", "ext4"), ("made", "vfat")],
-    ids=["made-on-ext4", "not-yet-on-ext4", "made-on-vfat"],
-)
-def test_another_accounts_fuse_mount_on_another_entry_the_folder_lists_lets_the_start_go_on(
-    start_here, linux_table, anton_dir, filesystem
+@pytest.mark.skipif(os.geteuid() == 0, reason="root lists every folder")
+def test_a_folder_the_user_may_search_but_not_list_lets_the_start_go_on_where_another_accounts_mount_sits_further_down(
+    tmp_path, linux_table, monkeypatch
 ):
-    """A name the folder lists, and that is no case variant of the name on the way, is another entry.
+    """A ``/home`` of mode 0711, which the user may search but not list, with another account's sshfs mount in that account's own home folder.
 
-    So another account's mount on its own folder beside ``~/.anton``, such
-    as ``~/shared``, lets the start go on where the folder lists
-    ``.anton``, on any filesystem. Where ``~/.anton`` isn't made yet, that
-    holds on a filesystem that finds an entry by no name but the one its
-    folder lists and its case variants, such as ext4.
+    ``/home`` holds no other account's mount as an entry of its own, so the
+    gate walks through it by name and lists nothing, and the start goes on.
+    The gate listed every folder on the way where such a mount sat below
+    another name before, and refused this start at every launch.
     """
+    homes = Path(os.path.realpath(tmp_path)) / "homes"
+    home = homes / "me"
+    (home / ".anton").mkdir(parents=True)
+    top = homes / "someone-else" / "remote"
+    top.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(home)
+    linux_table(_table(_fuse_line(40, str(top), uid=os.getuid() + 1)))
+    homes.chmod(0o311)
+    try:
+        _gate(["--folder", str(home / "project")])
+    finally:
+        homes.chmod(0o755)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root searches every folder")
+def test_another_accounts_fuse_mount_in_a_folder_the_user_may_not_search_lets_the_start_go_on(
+    tmp_path, linux_table, monkeypatch
+):
+    """Another account's sshfs mount at ``mnt/remote`` in that account's own home folder, which the user may not search.
+
+    The gate's lstat of the folder that holds the mount ends there, as
+    every lookup of the user's does, so no walk of the user's stands in
+    that folder, and the start goes on.
+    """
+    homes = Path(os.path.realpath(tmp_path)) / "homes"
+    home = homes / "me"
+    (home / ".anton").mkdir(parents=True)
+    other_home = homes / "someone-else"
+    top = other_home / "mnt" / "remote"
+    top.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(home)
+    linux_table(_table(_fuse_line(40, str(top), uid=os.getuid() + 1)))
+    other_home.chmod(0)
+    try:
+        _gate([])
+    finally:
+        other_home.chmod(0o700)
+
+
+@pytest.mark.parametrize("error", [errno.EIO, errno.ESTALE], ids=["EIO", "ESTALE"])
+def test_a_folder_that_holds_another_accounts_fuse_mount_the_gate_cant_look_at_refuses_the_start(
+    start_here, linux_table, monkeypatch, tmp_path, error
+):
+    """The gate finds the folder that holds another account's mount by an lstat of its path, and an error there that the next lookup may not meet leaves the question open, so the start is refused."""
+    from anton.utils.private_dir import StartRefused
+
+    top = _top_elsewhere(tmp_path)
+    holder = os.path.dirname(top)
+    linux_table(_table(_fuse_line(40, top, uid=os.getuid() + 1)))
+    real_lstat = os.lstat
+
+    def lstat_failing(path, *args, **kwargs):
+        if str(path) == holder:
+            raise OSError(error, os.strerror(error), str(path))
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", lstat_failing)
+
+    with pytest.raises(StartRefused) as refused:
+        _gate([])
+
+    assert refused.value.errno == error
+    assert refused.value.filename == holder
+    assert refused.value.strerror == _refused_folder_unresolved("~/.anton")
+
+
+def test_another_accounts_fuse_mount_on_another_entry_the_folder_lists_lets_the_start_go_on(start_here, linux_table):
+    """A name the folder lists byte for byte is that entry, so another account's mount on its own folder beside ``~/.anton``, such as ``~/shared``, whose name the folder lists too, lets the start go on."""
     (start_here.home / "shared").mkdir()
-    if anton_dir == "not-yet":
-        (start_here.home / ".anton" / "memory").rmdir()
-        (start_here.home / ".anton").rmdir()
-    linux_table(
-        _table(
-            f"50 21 8:2 / {start_here.home} rw - {filesystem} /dev/sdb1 rw",
-            _fuse_line(40, str(start_here.home / "shared"), uid=os.getuid() + 1),
-        )
-    )
+    linux_table(_table(_fuse_line(40, str(start_here.home / "shared"), uid=os.getuid() + 1)))
 
     _gate([])
 
 
-def _link_to_a_spelling_on_a_mounted_folder(
-    tmp_path: Path, monkeypatch, linux_table, *, spelling: str, filesystems: tuple[str, ...]
-) -> SimpleNamespace:
+def test_a_dot_anton_not_made_yet_beside_another_accounts_fuse_mount_refuses_the_start(start_here, linux_table):
+    """A name the folder doesn't list, such as ``~/.anton`` before anton made it, may be another spelling of the entry another account's mount sits on, so the start is refused, naming the mount.
+
+    The gate looked the name up before on a filesystem it took for one
+    that finds entries by their listed names alone, such as ext4, since
+    the name was no case variant of the mount's own.
+    """
+    from anton.utils.private_dir import StartRefused
+
+    (start_here.home / ".anton" / "memory").rmdir()
+    (start_here.home / ".anton").rmdir()
+    top = start_here.home / "shared"
+    top.mkdir()
+    linux_table(_table(_fuse_line(40, str(top), uid=os.getuid() + 1)))
+
+    with pytest.raises(StartRefused) as refused:
+        _gate([])
+
+    assert refused.value.strerror == _refused_by_the_listing(top=top, folder="~/.anton")
+
+
+@pytest.mark.parametrize("variant", [".Anton", ".anton.", ".anton ", ".antón"])
+def test_a_folder_that_lists_both_spellings_byte_for_byte_keeps_a_name_apart_from_another_accounts_mount(
+    start_here, linux_table, monkeypatch, variant
+):
+    """A folder that lists both ``.anton`` and ``.Anton`` byte for byte keeps case, and one that lists ``.anton`` and ``.anton.`` keeps the dots at a name's end, so another account's mount on its own ``.Anton`` or ``.anton.`` lets the user's ``~/.anton`` start."""
+    home = start_here.home
+    _listing_of(monkeypatch, home, sorted({*os.listdir(home), variant}))
+    linux_table(_table(_fuse_line(40, str(home / variant), uid=os.getuid() + 1)))
+
+    _gate([])
+
+
+def test_a_top_inside_another_accounts_top_is_passed_over_and_the_outer_top_refuses_the_start(
+    tmp_path, linux_table, monkeypatch
+):
+    """The table names another account's mount inside another account's mount.
+
+    The gate finds the folder that holds each top by an lstat of its path,
+    which for the inner top would be a look on the outer mount, so it
+    passes the inner top over, and the outer top refuses the start.
+    """
+    from anton.utils.private_dir import StartRefused
+
+    base = Path(os.path.realpath(tmp_path))
+    outer = base / "outer"
+    inner = outer / "inner"
+    inner.mkdir(parents=True)
+    linux_table(
+        _table(_fuse_line(40, str(outer), uid=os.getuid() + 1), _fuse_line(41, str(inner), uid=os.getuid() + 2))
+    )
+    _no_look_at_or_below(monkeypatch, outer)
+
+    with pytest.raises(StartRefused) as refused:
+        _gate_folder(inner / ".anton")
+
+    assert refused.value.strerror == _refused_on_others_fuse(top=outer, folder=inner / ".anton")
+
+
+def _link_to_a_spelling_on_a_shared_folder(tmp_path: Path, monkeypatch, *, spelling: str) -> SimpleNamespace:
     """``~/.anton`` linked to ``shared/l1``, a link of another account's in a folder every account can write, whose text names ``vf/<spelling>``, while that account's FUSE mount sits on ``vf/theirmount``, the one entry ``vf`` lists.
 
-    ``vf`` is the top of a mount of each of ``filesystems`` in the stand-in
-    table, so the gate takes it for a folder on that filesystem. A guard
-    fails the case on any lookup at or below ``vf/<spelling>``, which
-    vfat takes to the mounted entry.
+    A guard fails the case on any lookup at or below ``vf/<spelling>``,
+    which a filesystem that finds an entry by that spelling takes to the
+    mounted entry.
     """
     base = Path(os.path.realpath(tmp_path))
     home = base / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
-    monkeypatch.chdir(base)
+    monkeypatch.chdir(home)
     (base / "shared").mkdir()
     (base / "vf" / "theirmount").mkdir(parents=True)
-    top = str(base / "vf" / "theirmount")
-    alias = str(base / "vf" / spelling)
+    top = base / "vf" / "theirmount"
+    alias = base / "vf" / spelling
     (base / "shared" / "l1").symlink_to(alias)
     (home / ".anton").symlink_to(base / "shared" / "l1")
-    # A FUSE mount at vf is the user's own.
-    options = f"rw,user_id={os.getuid()},group_id={os.getgid()}"
-    linux_table(
-        _table(
-            *(
-                f"{50 + index} 21 0:{50 + index} / {base / 'vf'} rw - {fs} src {options if fs.startswith('fuse') else 'rw'}"
-                for index, fs in enumerate(filesystems)
-            ),
-            _fuse_line(40, top, uid=os.getuid() + 1),
-        )
-    )
-    real_lstat, real_readlink = os.lstat, os.readlink
-
-    def guarded(real):
-        def look(path, *args, **kwargs):
-            if str(path) == alias or str(path).startswith(alias + "/"):
-                raise AssertionError(
-                    f"the gate looked up {path}, which such a folder's lookups take to the mount at {top}"
-                )
-            return real(path, *args, **kwargs)
-
-        return look
-
-    monkeypatch.setattr(os, "lstat", guarded(real_lstat))
-    monkeypatch.setattr(os, "readlink", guarded(real_readlink))
+    _no_look_at_or_below(monkeypatch, alias)
     return SimpleNamespace(base=base, top=top)
 
 
-@pytest.mark.parametrize(
-    "spelling",
-    ["theirmount.", "theirmount..", "THEIRM~1", "THEIRMOU"],
-    ids=["trailing-dot", "trailing-dots", "short-name", "short-name-without-a-tilde"],
-)
+#: Names vfat finds ``theirmount`` by and doesn't list: with the dots at
+#: its end dropped, its 8.3 short name, and the short name it gives with
+#: ``nonumtail``, which holds no ``~``; and names Linux's casefolding finds
+#: it by: with a zero-width joiner or a soft hyphen, which it ignores.
+_LINK_SPELLINGS = {
+    "trailing-dot": "theirmount.",
+    "trailing-dots": "theirmount..",
+    "short-name": "THEIRM~1",
+    "short-name-without-a-tilde": "THEIRMOU",
+    "zero-width-joiner": "their\u200dmount",
+    "soft-hyphen": "theirmount\u00ad",
+}
+
+
+@pytest.mark.parametrize("spelling", _LINK_SPELLINGS.values(), ids=_LINK_SPELLINGS.keys())
 @pytest.mark.parametrize("folder", ["home", "folder-option"])
-def test_a_link_to_a_name_a_vfat_folder_doesnt_list_refuses_the_start_beside_another_accounts_mount_on_a_listed_entry(
+def test_a_link_to_a_name_the_folder_doesnt_list_refuses_the_start_beside_another_accounts_mount_on_a_listed_entry(
     tmp_path, linux_table, monkeypatch, spelling, folder
 ):
-    """vfat finds an entry by names it doesn't list, so the gate's own lookup of such a name reached another account's mount on the entry it lists.
+    """A filesystem may find an entry by a name its folder doesn't list, so the gate's own lookup of such a name reached another account's mount on the entry it lists.
 
     Another account that can write a folder on the way, such as
     ``/srv/shared``, mounted its filesystem on ``vf/theirmount`` and linked
-    its ``l1`` to ``vf/theirmount.``, ``vf/THEIRM~1``, or ``vf/THEIRMOU``,
-    the short name vfat gives ``theirmount`` when mounted with
-    ``nonumtail``. vfat drops the dots at a name's end and finds an entry
-    by its short name, so each is ``theirmount``. The gate kept such a name,
-    since the folder lists ``theirmount`` as another entry and the name is
-    no case variant of it, and its lookup of it waited on that account's
-    program, as a real vfat run showed. On a filesystem that may find an
-    entry by a name its folder doesn't list, such a name now counts as at
-    each entry it lists that another account's mount sits at or below, so
-    the start is refused, naming the top, before any lookup.
+    its ``l1`` to ``vf/theirmount.``, ``vf/THEIRM~1`` or ``vf/THEIRMOU``,
+    which vfat finds as ``theirmount``, or to ``vf/their<ZWJ>mount``,
+    which a casefolded ext4 or tmpfs folder finds as ``theirmount``, since
+    Linux's casefolding ignores that code point. The gate kept such a name
+    where the table put ``vf`` on a filesystem it took for one that finds
+    entries by their listed names alone, such as ext4 here, and its lookup
+    waited on that account's program, as a real vfat run showed. Such a
+    name now refuses the start, naming the mount, before any lookup.
     """
     from anton.utils.private_dir import StartRefused
 
-    way = _link_to_a_spelling_on_a_mounted_folder(
-        tmp_path, monkeypatch, linux_table, spelling=spelling, filesystems=("vfat",)
+    way = _link_to_a_spelling_on_a_shared_folder(tmp_path, monkeypatch, spelling=spelling)
+    linux_table(
+        _table(
+            f"50 21 8:2 / {way.base / 'vf'} rw - ext4 /dev/sdb1 rw",
+            _fuse_line(40, str(way.top), uid=os.getuid() + 1),
+        )
     )
     if folder == "home":
         args, shown = [], "~/.anton"
     else:
         (way.base / "home" / ".anton").unlink()
         (way.base / "home" / ".anton").mkdir()
-        args, shown = ["--folder", str(way.base / "shared" / "l1")], str(way.base / "shared" / "l1" / ".anton")
+        args, shown = ["--folder", str(way.base / "shared" / "l1")], way.base / "shared" / "l1" / ".anton"
 
     with pytest.raises(StartRefused) as refused:
         _gate(args)
 
-    assert refused.value.strerror == _refused_on_others_fuse(top=way.top, folder=shown)
+    assert refused.value.strerror == _refused_by_the_listing(top=way.top, folder=shown)
 
 
 @pytest.mark.parametrize(
     "filesystems",
     [
-        ("exfat",),
-        ("ntfs3",),
-        ("cifs",),
-        ("nfs4",),
-        ("9p",),
+        ("ext4",),
+        ("xfs",),
+        ("btrfs",),
+        ("f2fs",),
+        ("tmpfs",),
+        ("overlay",),
+        ("vfat",),
         ("fuse.sshfs",),
-        ("zfs",),
         ("tmpfs", "vfat"),
-        ("vfat", "tmpfs"),
     ],
-    ids=["exfat", "ntfs3", "cifs", "nfs4", "9p", "the-users-own-fuse", "zfs", "vfat-on-tmpfs", "tmpfs-on-vfat"],
+    ids=["ext4", "xfs", "btrfs", "f2fs", "tmpfs", "overlay", "vfat", "the-users-own-fuse", "vfat-on-tmpfs"],
 )
-def test_a_name_its_folder_doesnt_list_counts_as_at_a_listed_entry_on_any_filesystem_that_may_find_it_so(
+def test_a_name_the_folder_doesnt_list_refuses_the_start_whatever_filesystem_the_table_puts_the_folder_on(
     tmp_path, linux_table, monkeypatch, filesystems
 ):
-    """Only a filesystem that finds an entry by no name but its listed one and that name's case variants keeps an unlisted name apart from the entries its folder lists.
+    """The gate reads no filesystem type to judge a name: on every filesystem, a name the folder doesn't list beside another account's mount refuses the start.
 
-    exFAT and a Windows share drop the dots at a name's end, NTFS and a
-    Windows share find an entry by its 8.3 short name, and a network, 9p
-    or FUSE filesystem takes whatever names its other end takes. A ZFS
-    dataset may take a name in Unicode's compatibility forms. Where the
-    table lists two mounts at the folder's mount point, the gate can't tell
-    which is on top without a lookup there, so either one counts.
+    It took Linux's own local filesystems, such as ext4, xfs, btrfs, f2fs
+    or tmpfs, and overlayfs, for ones that find an entry by its listed name
+    and its case variants alone, and looked such a name up there. A
+    casefolded ext4, f2fs or tmpfs folder also finds an entry by its name
+    with a code point its casefolding ignores, such as a zero-width
+    joiner, and overlayfs takes a lower layer that finds entries by other
+    names, such as a network share.
     """
     from anton.utils.private_dir import StartRefused
 
-    way = _link_to_a_spelling_on_a_mounted_folder(
-        tmp_path, monkeypatch, linux_table, spelling="theirmount.", filesystems=filesystems
-    )
-
-    with pytest.raises(StartRefused) as refused:
-        _gate([])
-
-    assert refused.value.strerror == _refused_on_others_fuse(top=way.top, folder="~/.anton")
-
-
-@pytest.mark.parametrize("filesystem", ["ext4", "xfs", "btrfs", "tmpfs", "overlay"])
-def test_a_name_its_folder_doesnt_list_is_no_listed_entry_on_a_filesystem_that_finds_entries_by_those_alone(
-    tmp_path, linux_table, monkeypatch, filesystem
-):
-    """Linux's own local filesystems, and overlayfs, find an entry by its listed name and, in a casefolded folder, its case variants alone, so a link to ``theirmount.`` there leads nowhere and the start goes on."""
-    base = Path(os.path.realpath(tmp_path))
-    home = base / "home"
-    home.mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.chdir(base)
-    (base / "shared").mkdir()
-    (base / "vf" / "theirmount").mkdir(parents=True)
-    (base / "shared" / "l1").symlink_to(base / "vf" / "theirmount.")
-    (home / ".anton").symlink_to(base / "shared" / "l1")
+    way = _link_to_a_spelling_on_a_shared_folder(tmp_path, monkeypatch, spelling="their\u200dmount")
+    # A FUSE mount at vf is the user's own.
+    options = f"rw,user_id={os.getuid()},group_id={os.getgid()}"
     linux_table(
         _table(
-            f"50 21 8:2 / {base / 'vf'} rw - {filesystem} /dev/sdb1 rw",
-            _fuse_line(40, str(base / "vf" / "theirmount"), uid=os.getuid() + 1),
+            *(
+                f"{50 + index} 21 0:{50 + index} / {way.base / 'vf'} rw - {fs} src {options if fs.startswith('fuse') else 'rw'}"
+                for index, fs in enumerate(filesystems)
+            ),
+            _fuse_line(40, str(way.top), uid=os.getuid() + 1),
         )
     )
 
-    _gate([])
-
-
-def test_a_folder_the_table_puts_on_no_mount_counts_as_on_a_filesystem_that_may_find_an_entry_by_another_name():
-    """A table whose reading lost the line of the mount a folder sits on, such as ``/``'s, tells nothing about that filesystem, so the gate takes the folder as on one that may find an entry by a name its folder doesn't list."""
-    from anton.utils.private_dir import _finds_entries_by_listed_names, _parse_mount_table
-
-    mounts = _parse_mount_table("50 21 8:2 / /srv/data rw - ext4 /dev/sdb1 rw\n")
-
-    assert _finds_entries_by_listed_names("/srv/data/vf", mounts)
-    assert not _finds_entries_by_listed_names("/srv/other", mounts)
-
-
-def test_a_dot_anton_not_made_yet_beside_another_accounts_mount_in_a_vfat_folder_refuses_the_start(
-    start_here, linux_table
-):
-    """On a filesystem that may find an entry by a name its folder doesn't list, a ``.anton`` the folder doesn't list may be another spelling of any entry there.
-
-    So where another account's mount sits on such an entry, such as
-    ``~/shared`` on a vfat home, the start is refused, naming that mount,
-    until ``~/.anton`` is made: the gate can't tell, without a lookup that
-    may reach that mount, whether the name finds it.
-    """
-    from anton.utils.private_dir import StartRefused
-
-    (start_here.home / "shared").mkdir()
-    (start_here.home / ".anton" / "memory").rmdir()
-    (start_here.home / ".anton").rmdir()
-    top = str(start_here.home / "shared")
-    linux_table(
-        _table(f"50 21 8:2 / {start_here.home} rw - vfat /dev/sdb1 rw", _fuse_line(40, top, uid=os.getuid() + 1))
-    )
-
     with pytest.raises(StartRefused) as refused:
         _gate([])
 
-    assert refused.value.strerror == _refused_on_others_fuse(top=top, folder="~/.anton")
-
-
-@pytest.mark.parametrize("other", [".Anton", "theirs"], ids=["case-variant", "another-name"])
-def test_a_folder_the_gate_cant_list_beside_another_accounts_mount_on_the_way_refuses_the_start(
-    start_here, linux_table, monkeypatch, other
-):
-    """Where another account's mount sits at another name in a folder on the way and the folder can't be listed, the gate can't tell which entry a lookup finds, so the start is refused.
-
-    That other name may be a case variant of the name on the way, or a
-    name the folder would list as another entry or not at all, such as an
-    8.3 short name on vfat.
-    """
-    from anton.utils.private_dir import StartRefused
-
-    top = str(start_here.home / other)
-    linux_table(_table(_fuse_line(40, top, uid=os.getuid() + 1)))
-    home = str(start_here.home)
-
-    def unlisted(path="."):
-        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
-
-    monkeypatch.setattr(os, "listdir", unlisted)
-
-    with pytest.raises(StartRefused) as refused:
-        _gate([])
-
-    assert refused.value.errno == errno.EACCES
-    assert refused.value.filename == home
-    assert refused.value.strerror == _refused_folder_unresolved("~/.anton")
+    assert refused.value.strerror == _refused_by_the_listing(top=way.top, folder="~/.anton")
 
 
 @pytest.mark.parametrize(
