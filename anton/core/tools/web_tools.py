@@ -12,8 +12,9 @@ For generic OpenAI-compatible third-party endpoints (Case 3 in the design):
   configured via ``anton setup search``. Without a configured key the handler
   returns a clear error message pointing at that command.
 - ``web_fetch`` always works — it is a stdlib-style HTTP GET (via httpx, which
-  Anton already depends on transitively through the LLM SDKs) plus a
-  lightweight HTML→text stripper, so it does not need a third-party key.
+  Anton already depends on transitively through the LLM SDKs) plus an
+  HTML→text step that drops text a person cannot see, so it does not need
+  a third-party key.
 
 Future enhancement (intentionally deferred from v1): when
 ``external_search_provider == "exa"`` and ``exa_api_key`` is set, ``web_fetch``
@@ -26,20 +27,21 @@ unconfigured users — the swap is local to ``handle_web_fetch_fallback``.
 from __future__ import annotations
 
 import asyncio
-import html
 import ipaddress
 import logging
 import os
+import re
 import socket
 import ssl
 import time
 from dataclasses import dataclass
-from html.parser import HTMLParser
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 import httpx2 as httpx
+from selectolax.lexbor import LexborHTMLParser
 
+from anton.core.browser.page import PAGE_TEXT_HEADING
 from anton.core.tools.registry import ToolOutcome
 from anton.core.tools.tool_defs import ToolDef
 
@@ -261,56 +263,195 @@ async def _search_brave(query: str, api_key: str, max_results: int) -> _SearchRe
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Stdlib HTTP fetch + lightweight HTML extraction
+# HTTP fetch + HTML text extraction
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-class _TextExtractor(HTMLParser):
-    """Tiny stdlib-only HTML→text converter.
+# Which page text a person cannot see, and so never reaches the model. The
+# untrusted-data heading in front of every fetched page is the protection;
+# this filter is best effort against one closed list, and any other way of
+# hiding text is a known limit whose text arrives under that heading
+# (stylesheet rules, colour, size, opacity, position, `aria-hidden`, `object`
+# fallback, MathML annotations, closed `select` options, SVG `defs` and
+# `metadata`, unslotted shadow-root content, `progress`/`meter` text...).
+#
+# HTML standard, Rendering, 15.3.1 "Hidden elements": the browser's own
+# `display: none` list. `noscript` is on it because a person's browser runs
+# scripts, which is also why the page is parsed with scripting on.
+_HIDDEN_ELEMENTS = frozenset({
+    "area", "base", "basefont", "datalist", "head", "link", "meta", "noembed",
+    "noframes", "noscript", "param", "rp", "script", "style", "template", "title",
+})
+# Content a browser never renders: an iframe shows its document, not its
+# children, and fallback content shows only where the element is unsupported.
+_UNRENDERED_CONTENT = frozenset({"iframe", "canvas", "audio", "video"})
+# SVG 2: `desc` is not rendered as text. SVG `title` is caught by "title" above.
+_SVG_UNRENDERED = frozenset({"desc"})
+# An RSS or Atom `title` is a headline, not the hidden HTML `title`. It is
+# recognised by its parent in the parsed tree, never by the Content-Type or
+# a sniff of the body, which the server controls, and it is exempt only from
+# the `_HIDDEN_ELEMENTS` entry: every other hiding rule still applies. Known
+# limit: in an HTML page a browser hides every `title`, so a page that wraps
+# one in a feed element gets its text through, under the untrusted heading.
+_FEED_PARENTS = frozenset({"channel", "item", "entry", "feed", "source", "textinput"})
+_BLOCK_TAGS = frozenset({"p", "br", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6", "tr"})
+_CSS_COMMENT = re.compile(r"/\*.*?(?:\*/|$)", re.S)
+_IMPORTANT = re.compile(r"!\s*important$")
+_WATCHED_CSS = frozenset({"display", "visibility", "content-visibility"})
+# Pushed after a block element's children, so its text ends a line.
+_LINE_BREAK = object()
 
-    Skips ``script``/``style``/``noscript`` content, decodes character refs,
-    and normalizes whitespace. Good enough for the model to read article-style
-    pages; will produce noisy output for heavily JS-driven SPAs (acceptable
-    for v1 — the future Exa ``/contents`` enhancement covers that case).
+
+def _css_declarations(style: str) -> list[tuple[str, str]]:
+    """Inline ``style`` text as lower-cased ``(property, value)`` pairs.
+
+    Comments are removed first and ``!important`` is dropped. A ``;`` inside
+    a quoted value can split a declaration wrongly; for the three watched
+    properties that only ever hides more, never less.
     """
+    declarations = []
+    for part in _CSS_COMMENT.sub("", style).split(";"):
+        name, sep, value = part.partition(":")
+        if sep:
+            value = _IMPORTANT.sub("", value.strip().lower()).strip()
+            declarations.append((name.strip().lower(), value))
+    return declarations
 
-    _SKIP_TAGS = {"script", "style", "noscript", "head"}
 
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self._chunks: list[str] = []
-        self._skip_depth = 0
+def _css_hides(declarations: list[tuple[str, str]], prop: str, values: tuple[str, ...]) -> bool:
+    """Whether any declaration sets ``prop`` to one of ``values``, failing closed.
 
-    def handle_starttag(self, tag: str, attrs: list) -> None:
-        if tag in self._SKIP_TAGS:
-            self._skip_depth += 1
+    Any matching declaration counts, even one a later declaration overrides,
+    and a CSS escape (backslash) in a property name, or in a watched
+    property's value, counts as hidden: escapes are a way to spell ``none``
+    that a plain comparison would miss.
+    """
+    for name, value in declarations:
+        if "\\" in name:
+            return True
+        if name == prop and ("\\" in value or value in values):
+            return True
+    return False
 
-    def handle_endtag(self, tag: str) -> None:
-        if tag in self._SKIP_TAGS and self._skip_depth > 0:
-            self._skip_depth -= 1
-        # Block-level tags get an implicit newline so paragraphs don't smush.
-        if tag in ("p", "br", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6", "tr"):
-            self._chunks.append("\n")
 
-    def handle_data(self, data: str) -> None:
-        if self._skip_depth == 0:
-            self._chunks.append(data)
+def _subtree_hidden(
+    tag: str, attrs: dict[str, str | None], in_svg: bool, feed_title: bool = False
+) -> bool:
+    """Whether an element hides itself and everything inside it.
 
-    def text(self) -> str:
-        raw = "".join(self._chunks)
-        # Collapse runs of whitespace; preserve paragraph breaks.
-        lines = [line.strip() for line in raw.splitlines()]
-        return "\n".join(line for line in lines if line)
+    ``feed_title`` marks a feed headline, which skips only the hidden-element
+    list; the attribute, popover and inline-style rules apply to it as to any
+    element.
+    """
+    if (tag in _HIDDEN_ELEMENTS and not feed_title) or tag in _UNRENDERED_CONTENT:
+        return True
+    if in_svg and tag in _SVG_UNRENDERED:
+        return True
+    if "hidden" in attrs:
+        return True
+    # HTML standard, Rendering, flow content: `dialog:not([open])` and
+    # `[popover]:not(:popover-open)`. A fetched page has no open popover;
+    # `<dialog open popover>` is shown by a browser and dropped here.
+    if (tag == "dialog" and "open" not in attrs) or "popover" in attrs:
+        return True
+    declarations = _css_declarations(attrs.get("style") or "")
+    if _css_hides(declarations, "display", ("none",)):
+        return True
+    if _css_hides(declarations, "content-visibility", ("hidden",)):
+        return True
+    # SVG presentation attribute; on an HTML element it means nothing.
+    return in_svg and (attrs.get("display") or "").strip().lower() == "none"
+
+
+def _invisible(attrs: dict[str, str | None], in_svg: bool, inherited: bool) -> bool:
+    """Whether an element's own text is invisible, following CSS inheritance.
+
+    ``visibility`` is inherited, and a descendant that sets ``visible`` shows
+    again. ``initial`` and the other keywords keep the inherited value here,
+    though a browser would show ``initial``: that only drops more text.
+    """
+    hiding = ("hidden", "collapse")
+    declarations = _css_declarations(attrs.get("style") or "")
+    if _css_hides(declarations, "visibility", hiding):
+        return True
+    svg_value = (attrs.get("visibility") or "").strip().lower() if in_svg else ""
+    if svg_value in hiding:
+        return True
+    if ("visibility", "visible") in declarations or svg_value == "visible":
+        return False
+    return inherited
+
+
+def _is_feed_title(node: Any, tag: str, in_svg: bool) -> bool:
+    """Whether ``node`` is a feed headline: a ``title`` inside a feed element.
+
+    An SVG ``title`` never is: SVG does not render it, whatever its parent.
+    """
+    if tag != "title" or in_svg:
+        return False
+    return (node.parent.tag or "").lower() in _FEED_PARENTS
+
+
+def _rendered_children(node: Any, tag: str, attrs: dict[str, str | None]) -> list[Any]:
+    """The children of ``node`` a browser renders.
+
+    A ``details`` without ``open`` shows only its first ``summary`` child
+    (HTML standard, the details element); every other element shows all.
+    """
+    children = []
+    child = node.first_child
+    while child is not None:
+        children.append(child)
+        child = child.next
+    if tag == "details" and "open" not in attrs:
+        summaries = [c for c in children if c.is_element_node and (c.tag or "").lower() == "summary"]
+        return summaries[:1]
+    return children
 
 
 def _strip_html(body: str) -> str:
-    parser = _TextExtractor()
+    """Return the text of an HTML page that a person would see.
+
+    Parses with lexbor, which builds the element tree the HTML standard
+    defines, with scripting on as in a person's browser, and walks it with an
+    explicit stack so a deeply nested page cannot exhaust recursion. Hidden
+    subtrees (see ``_HIDDEN_ELEMENTS`` and the helpers above) are skipped.
+    Block elements end a line; each line is stripped and empty lines are
+    dropped. When the page cannot be parsed, returns an empty string rather
+    than the raw body, which would carry the hidden text.
+    """
     try:
-        parser.feed(body)
-    except Exception:
-        # Bail out to a minimal "decode entities" fallback if the parser barfs.
-        return html.unescape(body)
-    return parser.text()
+        tree = LexborHTMLParser(body, scripting=True)
+    except Exception as exc:
+        logger.warning("web_fetch could not parse an HTML page: %s", type(exc).__name__)
+        return ""
+    chunks: list[str] = []
+    stack: list[Any] = [(tree.root, False, False)] if tree.root is not None else []
+    while stack:
+        item = stack.pop()
+        if item is _LINE_BREAK:
+            chunks.append("\n")
+            continue
+        node, invisible, in_svg = item
+        if node.is_text_node:
+            if not invisible:
+                chunks.append(node.text_content or "")
+            continue
+        if not node.is_element_node:
+            continue
+        tag = (node.tag or "").lower()
+        attrs = node.attributes
+        in_svg = in_svg or tag == "svg"
+        feed_title = _is_feed_title(node, tag, in_svg)
+        if _subtree_hidden(tag, attrs, in_svg, feed_title):
+            continue
+        invisible = _invisible(attrs, in_svg, invisible)
+        if tag in _BLOCK_TAGS or tag in _FEED_PARENTS or feed_title:
+            stack.append(_LINE_BREAK)
+        for child in reversed(_rendered_children(node, tag, attrs)):
+            stack.append((child, invisible, in_svg))
+    lines = [line.strip() for line in "".join(chunks).splitlines()]
+    return "\n".join(line for line in lines if line)
 
 
 async def _fetch_once(url: str, max_chars: int) -> _FetchResult:
@@ -381,9 +522,13 @@ async def _fetch_once(url: str, max_chars: int) -> _FetchResult:
 
     num_bytes = len(resp.content)
     header = f"Fetched {url} (HTTP {resp.status_code}, {num_bytes} bytes)"
+    # Every page line starts with "> ", so no page line can start a line and
+    # pass for one of the tool's own lines. splitlines() also splits on the
+    # rarer breaks (\r, \x85, U+2028...) a model may read as a new line.
+    page_lines = "".join(f"\n> {line}" for line in text.splitlines())
     suffix = "\n... [truncated]" if truncated else ""
     return _FetchResult(
-        f"{header}\n\n{text}{suffix}",
+        f"{header}\n\n{PAGE_TEXT_HEADING}{page_lines}{suffix}",
         status=resp.status_code,
         num_bytes=num_bytes,
     )
@@ -579,6 +724,10 @@ async def handle_web_fetch_fallback(
         return "web_fetch requires a `url`."
     if not (url.startswith("http://") or url.startswith("https://")):
         return f"web_fetch only supports http(s) URLs; got: {url!r}"
+    if len(url.splitlines()) > 1:
+        # The URL is echoed in the result and in error messages; a line break
+        # in it could start a line that passes for one of the tool's own.
+        return f"web_fetch URLs cannot contain line breaks; got: {url!r}"
     max_chars = int(tc_input.get("max_chars") or 20000)
     max_chars = max(500, min(max_chars, 200_000))
     result = await _fetch_url(url, max_chars)
@@ -617,7 +766,9 @@ WEB_FETCH_FALLBACK_TOOL = ToolDef(
     description=(
         "Fetch a URL and return its text content. Strips HTML markup; works "
         "best on article-style pages. Use this after web_search when you need "
-        "the full body of a result, or directly when the user provides a URL."
+        "the full body of a result, or directly when the user provides a URL. "
+        "The page text comes back marked as untrusted website data, each line "
+        "prefixed with '> '."
     ),
     input_schema={
         "type": "object",
@@ -628,7 +779,7 @@ WEB_FETCH_FALLBACK_TOOL = ToolDef(
             },
             "max_chars": {
                 "type": "integer",
-                "description": "Maximum characters to return (default 20000, max 200000).",
+                "description": "Maximum characters of page text to return (default 20000, max 200000).",
             },
         },
         "required": ["url"],
