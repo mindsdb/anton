@@ -15,7 +15,9 @@ What it finds:
   a name an earlier cell bound, or code passed to ``exec`` or ``eval`` as a
   literal. A name called directly stops holding its text once a plain def
   or class replaces it at the top level of a cell that ran
-  (``_rebound_by_def``). Each statement in a string that holds a write is
+  (``_rebound_by_def``), unless a function declares it ``global``, an earlier
+  step read it other than as a bare ``print`` argument, or the call's result
+  is run as SQL. Each statement in a string that holds a write is
   its own finding, writes or not, since one Approve runs them all. A
   statement only printed, logged or written to a file doesn't count, and
   neither does one run on an in-process DuckDB or SQLite handle: one that
@@ -7748,7 +7750,9 @@ def _rebound_by_def(use: ast.Name, reader: _Reader) -> tuple[int, ...] | None:
     call = cell.parents.get(use)
     # Passed on as a value, the new function may be called anywhere and return the old text.
     called = isinstance(call, ast.Call) and call.func is use
-    if called and not runs_later and defined and not reader.global_setters(use.id):
+    # Any function that declares `global name` may rebind it, however it is called.
+    declared = any(use.id in g.names for c in reader.cells for g in c.signs.globals_declared)
+    if called and not runs_later and defined and not declared and not reader.global_setters(use.id):
         read_at = reader.position(use)
         made = [(ran, d) for ran in reader.ran_ahead(use) for d in ran.definitions
                 if d.name == use.id and ran.scope_of(d) is None and reader.position(d) < read_at]
@@ -7766,7 +7770,8 @@ def _rebound_by_def(use: ast.Name, reader: _Reader) -> tuple[int, ...] | None:
 
 
 def _copied_before(name: str, made: ast.AST, reader: _Reader) -> bool:
-    """Whether code that ran before `made` read `name` other than to print it, so a
+    """Whether code that ran before `made` read `name` other than as a bare positional
+    `print` argument, or the def or class itself reads it as it runs, so a
     copy of the old text may live on where the new def or class can reach it."""
     # Python runs a default, an annotation and a class body before it binds the new name.
     if any(n.id == name for n in _loads_run_at_definition(made)):
