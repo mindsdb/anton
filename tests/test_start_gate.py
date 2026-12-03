@@ -1313,6 +1313,78 @@ def test_the_gate_looks_at_the_users_own_folder_once_per_start_however_many_tops
     assert looks.count(str(way.bob)) == 1
 
 
+def test_the_gate_keeps_the_look_at_the_users_own_folder_by_that_folders_path(tmp_path, linux_table, monkeypatch):
+    """Two walks of one start part from another account's way in a folder the user may search but not list, and the gate compares each walk's folder there with that account's folder, ``bob``.
+
+    ``~/.anton``'s walk parts from it at the home folder, which isn't
+    ``bob``. The walk of the project ``--folder`` names spells ``bob``
+    another way, ``BOB``, which a disk that ignores case finds as ``bob``,
+    and leads onto that account's mount at ``bob/a/mnt``. The gate keeps its
+    look at each walk's own folder by that folder's path, so the second walk
+    looks at ``BOB``, finds ``bob``, and the start is refused, naming the
+    mount, with no lookup at or below it. A gate that kept that look by the
+    other account's folder, as it keeps its look at that folder, would
+    compare ``bob`` with the home folder again, take ``BOB`` for another
+    folder, and look the mount's top up.
+    """
+    from anton.utils.private_dir import StartRefused
+
+    base = Path(os.path.realpath(tmp_path))
+    home = base / "home"
+    (home / ".anton").mkdir(parents=True)
+    top = base / "bob" / "a" / "mnt"
+    (top / "sub").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(home)
+    linux_table(_table(_fuse_line(40, str(top), uid=os.getuid() + 1)))
+    _no_look_at_or_below(monkeypatch, top)
+    _listing_of(monkeypatch, base, PermissionError(errno.EACCES, os.strerror(errno.EACCES)))
+    _lookups_find(monkeypatch, base / "BOB", base / "bob")
+    gated = base / "BOB" / "a" / "mnt" / "sub"
+
+    with pytest.raises(StartRefused) as refused:
+        _gate(["--folder", str(gated)])
+
+    assert refused.value.filename == str(top)
+    assert refused.value.strerror == _refused_on_others_fuse(top=top, folder=gated / ".anton")
+
+
+def test_the_gate_keeps_the_look_at_the_users_own_folder_by_its_whole_path_not_its_last_name(
+    tmp_path, linux_table, monkeypatch
+):
+    """Two walks of one start compare a folder of theirs named ``home`` with another account's folder that holds its FUSE mount, ``c/HOME``, whose name a disk that ignores case finds as ``c/home``.
+
+    ``~/.anton``'s walk compares the user's home folder with ``c`` in a
+    folder the user may search but not list, and finds two folders. The
+    walk of the project ``--folder`` names, ``c/home/mnt/sub``, stands in
+    ``c/home``, which is the folder the table spells ``c/HOME``, so the
+    start is refused, naming the mount at ``c/HOME/mnt``, with no lookup at
+    or below it. A gate that kept its look at the walk's own folder by that
+    folder's last name would take the home folder's device and inode for
+    ``c/home``'s, find two folders, and look the mount's top up.
+    """
+    from anton.utils.private_dir import StartRefused
+
+    base = Path(os.path.realpath(tmp_path))
+    home = base / "home"
+    (home / ".anton").mkdir(parents=True)
+    (base / "c" / "home" / "mnt" / "sub").mkdir(parents=True)
+    top = base / "c" / "HOME" / "mnt"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(home)
+    linux_table(_table(_fuse_line(40, str(top), uid=os.getuid() + 1)))
+    _no_look_at_or_below(monkeypatch, top)
+    _listing_of(monkeypatch, base, PermissionError(errno.EACCES, os.strerror(errno.EACCES)))
+    _lookups_find(monkeypatch, base / "c" / "HOME", base / "c" / "home")
+    gated = base / "c" / "home" / "mnt" / "sub"
+
+    with pytest.raises(StartRefused) as refused:
+        _gate(["--folder", str(gated)])
+
+    assert refused.value.filename == str(top)
+    assert refused.value.strerror == _refused_on_others_fuse(top=top, folder=gated / ".anton")
+
+
 def _looks_at(monkeypatch, path: Path) -> list[str]:
     """Record each lstat and readlink of exactly ``path``, including one that then fails; install it after `_lookup_fails`."""
     looks: list[str] = []
