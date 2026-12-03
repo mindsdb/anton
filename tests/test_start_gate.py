@@ -6,7 +6,8 @@ that account's program serves, with whatever owner and mode it reports. The
 CLI's start reads the mount table once, before anything looks a name up in
 those folders, the settings' read of their ``.env`` files included, and
 refuses the start when such a mount sits there. It asks nothing of the
-mount's program, so a program that never answers can't hold it.
+mount's program, so a program that never answers can't hold it while the
+path stays as the gate looked at it.
 """
 
 from __future__ import annotations
