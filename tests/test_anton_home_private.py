@@ -2553,6 +2553,59 @@ def test_the_users_env_link_to_a_named_pipe_or_socket_of_theirs_gives_the_settin
             listening.close()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX links")
+@pytest.mark.parametrize(
+    ("error", "read"),
+    [(errno.EIO, "unfinished"), (errno.ELOOP, "changed"), (errno.ENOENT, "nothing")],
+    ids=["EIO", "ELOOP", "ENOENT"],
+)
+def test_the_look_past_the_users_env_link_reads_nothing_only_where_it_leads_nowhere(home, monkeypatch, error, read):
+    """`read_file` looks past a link `require` took before it opens anything (`_leads_to_a_file`), and only a target that is gone means nothing to read.
+
+    The target can change between `require` and that look. ELOOP there
+    means the link changed since `require` took it, so the read says the
+    file changed while anton read it. Any other error, such as EIO on a
+    network share, leaves the question open, so the read says to try
+    again: taken as nothing to read, it would let the settings go on
+    without a file whose opt-outs they couldn't see, with no warning, and
+    keep analytics on.
+    """
+    from anton.utils.private_dir import CheckUnfinished, OwnEntryCheck
+
+    anton_dir = home / ".anton"
+    anton_dir.mkdir(mode=0o700)
+    (home / "mine.env").write_text("ANTON_ANALYTICS_ENABLED=false\n")
+    env = anton_dir / ".env"
+    env.symlink_to(home / "mine.env")
+    check = OwnEntryCheck(folder=anton_dir, shown_from=home)
+    real_require, real_stat = OwnEntryCheck.require, os.stat
+    required: list[Path] = []
+
+    def require(self, path):
+        taken = real_require(self, path)
+        required.append(path)
+        return taken
+
+    def stat_after_require(path, *args, **kwargs):
+        if required and os.fspath(path) == str(env) and kwargs.get("follow_symlinks", True):
+            raise OSError(error, os.strerror(error), str(path))
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(OwnEntryCheck, "require", require)
+    monkeypatch.setattr(os, "stat", stat_after_require)
+
+    if read == "nothing":
+        assert check.read_file(env) is None
+        return
+    with pytest.raises(CheckUnfinished) as unfinished:
+        check.read_file(env)
+    reason = "it changed while anton read it" if read == "changed" else os.strerror(errno.EIO)
+    assert unfinished.value.reason == reason
+    assert unfinished.value.strerror == (
+        f"anton could not finish checking .anton/.env ({reason}), so it won't use this folder yet. Try again"
+    )
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX named pipes")
 @pytest.mark.parametrize("kind", ["folder", "named-pipe"])
 def test_a_dot_anton_env_that_is_itself_no_regular_file_stays_out_of_the_chain(home, env_chain_here, kind):
