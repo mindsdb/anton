@@ -77,6 +77,13 @@ def _refused_folder_unresolved(folder: Path | str) -> str:
     )
 
 
+def _refused_holder_unseen(*, holder: Path | str, top: Path | str, folder: Path | str) -> str:
+    return (
+        f"anton won't start, because it could not look at {holder}, which holds another account's FUSE mount at "
+        f"{top}, to tell whether the way to {folder} passes through that folder. Start anton again"
+    )
+
+
 @pytest.fixture
 def linux_table(monkeypatch):
     """Run the gate as on Linux, reading the mount table ``linux_table(text)`` sets; None makes it unreadable. Returns how many times the table was read."""
@@ -142,6 +149,19 @@ def _gate(args: list[str]) -> None:
     from anton.utils.private_dir import refuse_others_fuse_mounts_at_start
 
     refuse_others_fuse_mounts_at_start(start_folders(args))
+
+
+def _lookup_fails(monkeypatch, path: Path | str, error: int) -> None:
+    """Fail every lookup of the name at ``path`` itself, an lstat or a readlink, with ``error``, as the kernel's lookup of that name fails."""
+    for name in ("lstat", "readlink"):
+        real = getattr(os, name)
+
+        def look(looked, *args, _real=real, **kwargs):
+            if os.fsdecode(os.fspath(looked)) == str(path):
+                raise OSError(error, os.strerror(error), str(looked))
+            return _real(looked, *args, **kwargs)
+
+        monkeypatch.setattr(os, name, look)
 
 
 @pytest.mark.parametrize("where", ["at", "above", "inside"])
@@ -399,14 +419,7 @@ def test_the_refusal_shows_the_folder_in_one_line_too(tmp_path, linux_table, mon
         linux_table(_table(_fuse_line(40, top, uid=os.getuid() + 1)))
     else:
         linux_table(_table(_fuse_line(40, _top_elsewhere(tmp_path), uid=os.getuid() + 1)))
-        real_lstat = os.lstat
-
-        def lstat_failing(path, *args, **kwargs):
-            if str(path) == str(project):
-                raise OSError(errno.EIO, os.strerror(errno.EIO), str(path))
-            return real_lstat(path, *args, **kwargs)
-
-        monkeypatch.setattr(os, "lstat", lstat_failing)
+        _lookup_fails(monkeypatch, project, errno.EIO)
 
     with pytest.raises(StartRefused) as refused:
         _gate(["--folder", str(project)])
@@ -505,15 +518,8 @@ def test_a_name_on_the_way_the_gate_cant_look_up_refuses_the_start(
     from anton.utils.private_dir import StartRefused
 
     linux_table(_table(_fuse_line(40, _top_elsewhere(tmp_path), uid=os.getuid() + 1)))
-    real_lstat = os.lstat
     failing = str(start_here.home)
-
-    def lstat_failing(path, *args, **kwargs):
-        if str(path) == failing:
-            raise OSError(error, os.strerror(error), str(path))
-        return real_lstat(path, *args, **kwargs)
-
-    monkeypatch.setattr(os, "lstat", lstat_failing)
+    _lookup_fails(monkeypatch, failing, error)
 
     with pytest.raises(StartRefused) as refused:
         _gate([])
@@ -580,15 +586,7 @@ def test_a_name_on_the_way_no_lookup_of_the_users_can_pass_ends_the_gates_walk(
     anton_dir = start_here.home / ".anton"
     top = _top_elsewhere(tmp_path) if top_at == "elsewhere" else str(anton_dir / "memory")
     linux_table(_table(_fuse_line(40, top, uid=os.getuid() + 1)))
-    real_lstat = os.lstat
-    ended = str(start_here.home)
-
-    def lstat_ended(path, *args, **kwargs):
-        if str(path) == ended:
-            raise OSError(error, os.strerror(error), str(path))
-        return real_lstat(path, *args, **kwargs)
-
-    monkeypatch.setattr(os, "lstat", lstat_ended)
+    _lookup_fails(monkeypatch, start_here.home, error)
 
     if top_at == "elsewhere":
         _gate([])
@@ -748,25 +746,25 @@ def test_a_link_loop_on_the_way_refuses_the_start_after_as_many_links_as_linuxs_
     anton_dir.symlink_to(".anton")
     top = _top_elsewhere(tmp_path) if top_at == "elsewhere" else str(anton_dir / "memory")
     linux_table(_table(_fuse_line(40, top, uid=os.getuid() + 1)))
-    real_lstat = os.lstat
     lookups: list[str] = []
+    for name in ("lstat", "readlink"):
+        real = getattr(os, name)
 
-    def counted(path, *args, **kwargs):
-        lookups.append(str(path))
-        if len(lookups) > 1000:
-            raise AssertionError("the gate followed the loop without end")
-        return real_lstat(path, *args, **kwargs)
+        def counted(path, *args, _real=real, **kwargs):
+            lookups.append(str(path))
+            if len(lookups) > 1000:
+                raise AssertionError("the gate followed the loop without end")
+            return _real(path, *args, **kwargs)
 
-    monkeypatch.setattr(os, "lstat", counted)
+        monkeypatch.setattr(os, name, counted)
 
     with pytest.raises(StartRefused) as refused:
         _gate([])
 
     assert refused.value.errno == errno.ELOOP
     assert refused.value.strerror == _refused_folder_unresolved("~/.anton")
-    # The walk looks the link up 41 times. A stand-in top inside the loop's
-    # path adds one look, the gate's lstat of the folder that holds it.
-    assert lookups.count(str(anton_dir)) == 41 + (top_at == "inside-the-loop")
+    # The walk reads the link 41 times, and looks at nothing else there.
+    assert lookups.count(str(anton_dir)) == 41
 
 
 @pytest.mark.parametrize(("links", "refused"), [(40, "on-the-mount"), (41, "unresolved")], ids=["40-links", "41-links"])
@@ -967,7 +965,7 @@ _SPELLINGS_OF_A_FOLDER = {
 def test_another_spelling_of_the_folder_that_holds_another_accounts_fuse_mount_refuses_the_start(
     tmp_path, linux_table, monkeypatch, spelling, where
 ):
-    """The gate knows each folder that holds another account's mount by its device and inode, whatever spelling of its path the way takes.
+    """The gate compares the walk's path with the table's path to another account's mount a name at a time, and where the two spell one folder two ways, it knows that folder by its device and inode.
 
     The table names another account's mount at ``X/SHARE/x``, or at
     ``X/SHARE/sub/x``, and a gated folder's path reaches ``SHARE`` by
@@ -1028,9 +1026,12 @@ def test_a_folder_the_user_may_search_but_not_list_lets_the_start_go_on_where_an
     """A ``/home`` of mode 0711, which the user may search but not list, with another account's sshfs mount in that account's own home folder.
 
     ``/home`` holds no other account's mount as an entry of its own, so the
-    gate walks through it by name and lists nothing, and the start goes on.
-    The gate listed every folder on the way where such a mount sat below
-    another name before, and refused this start at every launch.
+    gate walks through it by name. The walk's way and that account's way
+    part there, at ``me`` and ``someone-else``, and the gate can't list
+    ``/home`` to tell the two names apart, so it looks at ``someone-else``
+    once and compares it with ``me`` by device and inode, and the start
+    goes on. The gate listed every folder on the way where such a mount sat
+    below another name before, and refused this start at every launch.
     """
     homes = Path(os.path.realpath(tmp_path)) / "homes"
     home = homes / "me"
@@ -1053,9 +1054,9 @@ def test_another_accounts_fuse_mount_in_a_folder_the_user_may_not_search_lets_th
 ):
     """Another account's sshfs mount at ``mnt/remote`` in that account's own home folder, which the user may not search.
 
-    The gate's lstat of the folder that holds the mount ends there, as
-    every lookup of the user's does, so no walk of the user's stands in
-    that folder, and the start goes on.
+    ``homes`` lists ``me`` and ``someone-else`` byte for byte, so the
+    user's way parts from that account's way there, and the gate looks at
+    nothing of that account's: the start goes on.
     """
     homes = Path(os.path.realpath(tmp_path)) / "homes"
     home = homes / "me"
@@ -1073,31 +1074,113 @@ def test_another_accounts_fuse_mount_in_a_folder_the_user_may_not_search_lets_th
         other_home.chmod(0o700)
 
 
-@pytest.mark.parametrize("error", [errno.EIO, errno.ESTALE], ids=["EIO", "ESTALE"])
-def test_a_folder_that_holds_another_accounts_fuse_mount_the_gate_cant_look_at_refuses_the_start(
-    start_here, linux_table, monkeypatch, tmp_path, error
+def _bobs_mount_off_the_way(tmp_path: Path, monkeypatch) -> SimpleNamespace:
+    """A home holding ``~/.anton``, which is the working folder too, beside ``bob``, another account's folder, where the table names that account's FUSE mount at ``bob/a/b/mnt``; returns the real paths."""
+    base = Path(os.path.realpath(tmp_path))
+    home = base / "home"
+    (home / ".anton").mkdir(parents=True)
+    top = base / "bob" / "a" / "b" / "mnt"
+    top.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(home)
+    return SimpleNamespace(base=base, home=home, bob=base / "bob", top=top)
+
+
+def test_the_gate_looks_at_nothing_on_another_accounts_way_to_its_fuse_mount_where_the_users_way_parts_from_it(
+    tmp_path, linux_table, monkeypatch
 ):
-    """The gate finds the folder that holds another account's mount by an lstat of its path, and an error there that the next lookup may not meet leaves the question open, so the start is refused."""
+    """The table names another account's mount at ``bob/a/b/mnt``, beside the user's home, and that account swaps ``bob/a`` for its link to a mount of its own once the gate has read the table.
+
+    The gate found each folder that holds such a mount by an lstat of each
+    folder on the table's path to it, before it walked any gated folder. So
+    its lstat of ``bob/a/b`` followed that link, and a program there that
+    never answered held every start on the machine, though ``~/.anton`` is
+    nowhere near it. The gate now compares the table's path with the walk's
+    a name at a time, and looks at a folder off the walk's way only where
+    the two ways part in a folder whose listing can't tell the two names
+    apart. ``home`` and ``bob`` are two names that folder lists byte for
+    byte, so the gate looks at nothing at or below ``bob``, and the start
+    goes on.
+    """
+    way = _bobs_mount_off_the_way(tmp_path, monkeypatch)
+    linux_table(_table(_fuse_line(40, str(way.top), uid=os.getuid() + 1)))
+    (way.base / "theirs").mkdir()
+    (way.bob / "a").rename(way.bob / "a-before")
+    (way.bob / "a").symlink_to(way.base / "theirs")
+    _no_look_at_or_below(monkeypatch, way.bob)
+
+    _gate([])
+
+
+def test_an_error_looking_at_another_accounts_folder_off_the_users_way_lets_the_start_go_on(
+    tmp_path, linux_table, monkeypatch
+):
+    """An EIO at ``bob/a/b``, the folder that holds another account's mount far from any gated folder, refused every start with the words that blame the user's own folder ("could not follow the path of ~/.anton").
+
+    The gate looks at nothing on that account's way where the user's way
+    parts from it by a name the folder lists, so the start goes on.
+    """
+    way = _bobs_mount_off_the_way(tmp_path, monkeypatch)
+    linux_table(_table(_fuse_line(40, str(way.top), uid=os.getuid() + 1)))
+    _lookup_fails(monkeypatch, way.top.parent, errno.EIO)
+
+    _gate([])
+
+
+@pytest.mark.parametrize(
+    ("error", "refused"),
+    [(errno.EIO, True), (errno.ESTALE, True), (errno.ENOENT, False), (errno.EACCES, False)],
+    ids=["EIO", "ESTALE", "ENOENT", "EACCES"],
+)
+def test_a_failed_look_at_the_folder_where_another_accounts_way_parts_from_the_users_refuses_the_start_naming_that_folder(
+    tmp_path, linux_table, monkeypatch, error, refused
+):
+    """Where the folder the user's way and another account's way part in can't be listed, the gate looks at the other account's folder there, ``bob``, and compares it with the user's ``home`` by device and inode.
+
+    A look that fails as every lookup of the user's fails there, such as at
+    a folder removed since the gate read the table (ENOENT), shows that no
+    walk of the user's stands in it, and the start goes on. Any other error,
+    such as EIO or ESTALE, leaves the question open. The gate refused that
+    start with the words that blame the user's own folder; it now names the
+    folder it could not look at, and the mount it holds.
+    """
     from anton.utils.private_dir import StartRefused
 
-    top = _top_elsewhere(tmp_path)
-    holder = os.path.dirname(top)
-    linux_table(_table(_fuse_line(40, top, uid=os.getuid() + 1)))
-    real_lstat = os.lstat
+    way = _bobs_mount_off_the_way(tmp_path, monkeypatch)
+    linux_table(_table(_fuse_line(40, str(way.top), uid=os.getuid() + 1)))
+    _listing_of(monkeypatch, way.base, PermissionError(errno.EACCES, os.strerror(errno.EACCES)))
+    _lookup_fails(monkeypatch, way.bob, error)
 
-    def lstat_failing(path, *args, **kwargs):
-        if str(path) == holder:
-            raise OSError(error, os.strerror(error), str(path))
-        return real_lstat(path, *args, **kwargs)
-
-    monkeypatch.setattr(os, "lstat", lstat_failing)
-
-    with pytest.raises(StartRefused) as refused:
+    if not refused:
+        _gate([])
+        return
+    with pytest.raises(StartRefused) as refusal:
         _gate([])
 
-    assert refused.value.errno == error
-    assert refused.value.filename == holder
-    assert refused.value.strerror == _refused_folder_unresolved("~/.anton")
+    assert refusal.value.errno == error
+    assert refusal.value.filename == str(way.bob)
+    assert refusal.value.strerror == _refused_holder_unseen(holder=way.bob, top=way.top, folder="~/.anton")
+
+
+def test_the_gate_looks_at_a_folder_off_the_users_way_once_per_start(tmp_path, linux_table, monkeypatch):
+    """Each gated folder's walk parts from another account's way in a folder that can't be listed, and the gate looks at that account's folder there once for the whole start, not once per walk."""
+    way = _bobs_mount_off_the_way(tmp_path, monkeypatch)
+    (way.base / "project").mkdir()
+    linux_table(_table(_fuse_line(40, str(way.top), uid=os.getuid() + 1)))
+    _listing_of(monkeypatch, way.base, PermissionError(errno.EACCES, os.strerror(errno.EACCES)))
+    looks: list[str] = []
+    real_lstat = os.lstat
+
+    def lstat(path, *args, **kwargs):
+        looks.append(os.fsdecode(os.fspath(path)))
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", lstat)
+
+    _gate(["--folder", str(way.base / "project")])
+
+    assert looks.count(str(way.bob)) == 1
+    assert not [look for look in looks if look.startswith(f"{way.bob}/")]
 
 
 def test_another_accounts_fuse_mount_on_another_entry_the_folder_lists_lets_the_start_go_on(start_here, linux_table):
@@ -1146,9 +1229,10 @@ def test_a_top_inside_another_accounts_top_is_passed_over_and_the_outer_top_refu
 ):
     """The table names another account's mount inside another account's mount.
 
-    The gate finds the folder that holds each top by an lstat of its path,
-    which for the inner top would be a look on the outer mount, so it
-    passes the inner top over, and the outer top refuses the start.
+    The gate may look at a folder on a top's way to tell whether the walk
+    stands in it, which for the inner top would be a look on the outer
+    mount, so it passes the inner top over, and the outer top refuses the
+    start.
     """
     from anton.utils.private_dir import StartRefused
 
