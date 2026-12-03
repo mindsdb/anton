@@ -25,7 +25,7 @@ import re
 import stat
 import subprocess
 import sys
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from enum import Enum
 
@@ -57,6 +57,15 @@ LISTED_NAME_SERVICES = frozenset({"files", "compat", "systemd", "altfiles", "ext
 _NSSWITCH_CONF = "/etc/nsswitch.conf"
 _DSCL = "/usr/bin/dscl"
 _TOOL_SECONDS = 10
+
+#: dscl's read of the search path the Mac uses now (`search_path_nodes`).
+#: ``SearchPath`` is the path of the policy in effect, the custom one or the
+#: automatic one, while ``CSPSearchPath`` holds the custom path even where
+#: the Mac runs the automatic policy (``SearchPolicy: NSPSearchPath``), which
+#: adds a node DHCP names, such as an LDAP server's. cowork's
+#: ``DSCL_SEARCH_PATH`` and cowork-server's ``_DSCL_SEARCH_PATH`` ask the
+#: same key.
+_DSCL_SEARCH_PATH = ("/Search", "-read", "/", "SearchPath")
 
 
 class OtherMembers(Enum):
@@ -165,7 +174,8 @@ def _read_directory() -> AccountDirectory | None:
     """Read the account directory from the system: macOS by ``dscl``, Linux and other POSIX systems through the name services.
 
     None on Windows, and where the directory can't be read whole: a Mac that
-    searches a directory beyond its local one, a host that reads accounts or
+    searches a directory beyond its local one, or whose search path dscl
+    names no node of (`search_path_nodes`), a host that reads accounts or
     groups from a service that doesn't list them whole
     (`names_accounts_unlisted`), or a read that fails.
     """
@@ -231,8 +241,8 @@ def _read_name_services(*, user: str) -> AccountDirectory | None:
 
 
 def _read_dscl(*, user: str) -> AccountDirectory | None:
-    """The directory from macOS's local node by ``dscl``; None when the search path names another directory node."""
-    search = _tool_output([_DSCL, "/Search", "-read", "/", "CSPSearchPath"])
+    """The directory from macOS's local node by ``dscl``; None when the search path in effect names no node, or names another directory node (`search_path_nodes`)."""
+    search = _tool_output([_DSCL, *_DSCL_SEARCH_PATH])
     gids = _dscl_list("/Groups", "PrimaryGroupID")
     memberships = _dscl_list("/Groups", "GroupMembership")
     nested = _dscl_list("/Groups", "NestedGroups")
@@ -240,7 +250,8 @@ def _read_dscl(*, user: str) -> AccountDirectory | None:
     uids = _dscl_list("/Users", "UniqueID")
     if search is None or gids is None or memberships is None or nested is None or primary is None or uids is None:
         return None
-    if searches_another_directory(search):
+    nodes = search_path_nodes(search)
+    if not nodes or searches_another_directory(nodes):
         return None
     listed: dict[str, list[str]] = {}
     for name, *members in memberships:
@@ -258,15 +269,38 @@ def _read_dscl(*, user: str) -> AccountDirectory | None:
     )
 
 
-def searches_another_directory(search_path: str) -> bool:
-    """Whether ``dscl /Search -read / CSPSearchPath``'s output names a directory node beyond the local ones.
+def search_path_nodes(output: str) -> tuple[str, ...]:
+    """The directory nodes that ``dscl /Search -read / SearchPath`` (`_DSCL_SEARCH_PATH`) names in its output ``output``, in order; none where the output holds no ``SearchPath`` key.
 
-    A Mac bound to Active Directory or LDAP searches such a node, whose
-    accounts the local node doesn't list.
+    dscl writes a key's values on the key's line, after the key, or, where a
+    value holds a space, such as ``/Active Directory/CORP/All Domains``, one
+    value to a line below it, each such line starting with a space. Only the
+    values of the ``SearchPath`` key count. dscl answers a key it doesn't
+    hold with ``No such key: SearchPath`` and exit status 0, which names no
+    node, so the caller can't tell which directory the Mac searches.
     """
-    return any(
-        node.startswith("/") and not node.startswith(("/Local/", "/BSD/")) for node in search_path.split()
-    )
+    nodes: list[str] = []
+    in_the_key = False
+    for line in output.splitlines():
+        if line.startswith(" "):
+            if in_the_key and line.strip():
+                nodes.append(line.strip())
+            continue
+        key, colon, values = line.partition(":")
+        in_the_key = bool(colon) and key == "SearchPath"
+        if in_the_key:
+            nodes.extend(values.split())
+    return tuple(nodes)
+
+
+def searches_another_directory(nodes: Iterable[str]) -> bool:
+    """Whether the search path's ``nodes`` (`search_path_nodes`) hold a directory node beyond the local ones, ``/Local/...`` and ``/BSD/...``.
+
+    A Mac bound to Active Directory or LDAP, or one whose automatic policy
+    takes an LDAP node from DHCP, searches such a node, whose accounts the
+    local node doesn't list.
+    """
+    return any(not node.startswith(("/Local/", "/BSD/")) for node in nodes)
 
 
 def build_directory(

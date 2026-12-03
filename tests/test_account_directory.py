@@ -101,27 +101,56 @@ def test_a_name_service_that_may_not_list_its_accounts_makes_the_directory_unkno
 
 
 @pytest.mark.parametrize(
-    ("search_path", "another"),
+    ("output", "nodes", "another"),
     [
-        ("CSPSearchPath:\n /Local/Default\n", False),
-        ("CSPSearchPath: /Local/Default /BSD/local\n", False),
-        ("CSPSearchPath:\n /Local/Default\n /Active Directory/CORP/All Domains\n", True),
-        ("CSPSearchPath: /Local/Default /LDAPv3/ldap.example.test\n", True),
+        ("SearchPath:\n /Local/Default\n", ("/Local/Default",), False),
+        ("SearchPath: /Local/Default /BSD/local\n", ("/Local/Default", "/BSD/local"), False),
+        (
+            "SearchPath:\n /Local/Default\n /Active Directory/CORP/All Domains\n",
+            ("/Local/Default", "/Active Directory/CORP/All Domains"),
+            True,
+        ),
+        (
+            "SearchPath: /Local/Default /LDAPv3/ldap.example.test\n",
+            ("/Local/Default", "/LDAPv3/ldap.example.test"),
+            True,
+        ),
+        ("CSPSearchPath: /Local/Default\nSearchPath: /Local/Default /LDAPv3/dhcp.example.test\n", None, True),
+        ("No such key: SearchPath\n", (), False),
+        ("CSPSearchPath: /Local/Default\n", (), False),
     ],
+    ids=["local", "local-and-bsd", "active-directory", "ldap", "only-the-searchpath-key", "no-such-key", "another-key"],
 )
-def test_a_mac_that_searches_another_directory_has_accounts_its_local_node_doesnt_list(search_path, another):
-    assert searches_another_directory(search_path) is another
+def test_a_mac_that_searches_another_directory_has_accounts_its_local_node_doesnt_list(output, nodes, another):
+    """Only the values of the ``SearchPath`` key name the nodes the Mac searches, one to a line where one holds a space."""
+    found = directory_module.search_path_nodes(output)
+
+    if nodes is not None:
+        assert found == nodes
+    assert searches_another_directory(found) is another
+
+
+#: dscl's answers for a Mac whose own directory lists alice, carol and bob,
+#: by the arguments after ``dscl``, but for the search path's key.
+_DSCL_LISTS = {
+    (".", "-list", "/Groups", "PrimaryGroupID"): "admin 80\nstaff 20\nteam 10\nnested 11\neveryone 12\n",
+    (".", "-list", "/Groups", "GroupMembership"): "admin root carol\nteam alice bob\n",
+    (".", "-list", "/Groups", "NestedGroups"): "nested ABCDEFAB-CDEF-ABCD-EFAB-CDEF00000050\n",
+    (".", "-list", "/Users", "PrimaryGroupID"): "root 0\nalice 20\ncarol 20\nbob 20\n",
+    (".", "-list", "/Users", "UniqueID"): "root 0\nalice 501\ncarol 502\nbob 503\n",
+}
 
 
 def test_the_local_directory_on_macos_is_read_from_dscl(monkeypatch):
-    """dscl lists names then values; a group in NestedGroups, and each group macOS computes, has unknown members."""
+    """dscl lists names then values; a group in NestedGroups, and each group macOS computes, has unknown members.
+
+    The stand-in answers only the ``SearchPath`` key of the search path,
+    the path of the policy in effect, so a reader that asks another key,
+    such as ``CSPSearchPath``, gets no answer and reads no directory.
+    """
     outputs = {
-        ("/Search", "-read", "/", "CSPSearchPath"): "CSPSearchPath:\n /Local/Default\n",
-        (".", "-list", "/Groups", "PrimaryGroupID"): "admin 80\nstaff 20\nteam 10\nnested 11\neveryone 12\n",
-        (".", "-list", "/Groups", "GroupMembership"): "admin root carol\nteam alice bob\n",
-        (".", "-list", "/Groups", "NestedGroups"): "nested ABCDEFAB-CDEF-ABCD-EFAB-CDEF00000050\n",
-        (".", "-list", "/Users", "PrimaryGroupID"): "root 0\nalice 20\ncarol 20\nbob 20\n",
-        (".", "-list", "/Users", "UniqueID"): "root 0\nalice 501\ncarol 502\nbob 503\n",
+        ("/Search", "-read", "/", "SearchPath"): "SearchPath:\n /Local/Default\n",
+        **_DSCL_LISTS,
     }
     monkeypatch.setattr(directory_module, "_tool_output", lambda argv: outputs.get(tuple(argv[1:])))
 
@@ -134,6 +163,44 @@ def test_the_local_directory_on_macos_is_read_from_dscl(monkeypatch):
     assert directory.other_members(20) is OtherMembers.SOME
     assert directory.other_members(11) is OtherMembers.UNKNOWN
     assert directory.other_members(12) is OtherMembers.UNKNOWN
+
+
+def test_a_mac_on_the_automatic_search_policy_with_an_ldap_node_from_dhcp_reads_no_directory(monkeypatch):
+    """A Mac on the automatic policy (``SearchPolicy: NSPSearchPath``) keeps its custom path, ``/Local/Default`` alone, in ``CSPSearchPath``, while the path in effect adds an LDAP node DHCP named.
+
+    The reader asked ``CSPSearchPath``, so it took the local directory for
+    the whole one and missed that node's accounts in a local group: a
+    group-writable entry whose group holds one of them counted as no other
+    account's. It now asks ``SearchPath``, finds the LDAP node, and reads
+    no directory, so such an entry counts as open to another account.
+    """
+    outputs = {
+        ("/Search", "-read", "/", "CSPSearchPath"): "CSPSearchPath: /Local/Default\n",
+        ("/Search", "-read", "/", "SearchPath"): "SearchPath: /Local/Default /LDAPv3/dhcp.example.test\n",
+        ("/Search", "-read", "/", "SearchPolicy"): "SearchPolicy: dsAttrTypeStandard:NSPSearchPath\n",
+        **_DSCL_LISTS,
+    }
+    monkeypatch.setattr(directory_module, "_tool_output", lambda argv: outputs.get(tuple(argv[1:])))
+
+    assert directory_module._read_dscl(user="alice") is None
+
+
+def test_a_dscl_answer_that_names_no_search_path_node_reads_no_directory(monkeypatch):
+    """dscl answers a key it doesn't hold with ``No such key: <key>`` and exit status 0.
+
+    The reader found no node beyond the local ones in that answer and took
+    the local directory for the whole one. An answer that names no node
+    can't tell which directory the Mac searches, so it now reads none.
+    """
+
+    def tool_output(argv: list[str]) -> str | None:
+        if tuple(argv[1:4]) == ("/Search", "-read", "/"):
+            return f"No such key: {argv[4]}\n"
+        return _DSCL_LISTS.get(tuple(argv[1:]))
+
+    monkeypatch.setattr(directory_module, "_tool_output", tool_output)
+
+    assert directory_module._read_dscl(user="alice") is None
 
 
 def test_a_dscl_read_that_fails_makes_the_directory_unknown(monkeypatch):
