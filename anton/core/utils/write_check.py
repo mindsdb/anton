@@ -7758,10 +7758,27 @@ def _rebound_by_def(use: ast.Name, reader: _Reader) -> tuple[int, ...] | None:
                     and ran.host not in reader.stopped_early and ran.index not in reader.errored
                     and not last.decorator_list and not getattr(last, "bases", None)
                     and not getattr(last, "keywords", None)
+                    and not _copied_before(use.id, last, reader)
                     and _reaches_a_runner(call, reader) is not _Reach.RUNNER):
                 found = reader.position(last)
     reader.rebound_read[id(use)] = found
     return found
+
+
+def _copied_before(name: str, made: ast.AST, reader: _Reader) -> bool:
+    """Whether code that ran before `made` read `name` other than to print it, so a
+    copy of the old text may live on where the new def or class can reach it."""
+    made_at = reader.position(made)
+    for cell in reader.cells:
+        for load in cell.loads.get(name, ()):
+            if reader.position(load) >= made_at or any(
+                    isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)) for s in cell.scopes_around(load)):
+                continue
+            parent = cell.parents.get(load)
+            if not (isinstance(parent, ast.Call) and load in parent.args
+                    and isinstance(parent.func, ast.Name) and parent.func.id == "print"):
+                return True
+    return False
 
 
 def _held_texts(name: str, binding: _Binding, reader: _Reader, *, depth: int) -> list[str]:

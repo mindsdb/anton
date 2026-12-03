@@ -1324,11 +1324,20 @@ def test_a_def_or_class_that_rebinds_a_name_drops_the_sql_it_held(snap, earlier,
      "CREATE TABLE t (a int)"),
     ([DDL, "_old = ddl", PG + "def run(f):\n    cur.execute(f())"], [], "def ddl():\n    return _old\nrun(ddl)",
      "CREATE TABLE t (a int)"),
+    ([DDL, DDL_FN, 'ddl = "CREATE TABLE u (b int)"'], [], PG + "cur.execute(ddl)", "CREATE TABLE u (b int)"),
+    ([DDL, "_sql = ddl\nclass Meta(type):\n    def __new__(m, name, bases, ns):\n        return globals()['_sql']"], [],
+     PG + "class ddl(metaclass=Meta):\n    pass\ncur.execute(ddl)", "CREATE TABLE t (a int)"),
+    ([DDL, "def setsql(go):\n    global ddl\n    if go:\n        ddl = 'DROP TABLE t'", DDL_FN], [],
+     PG + "setsql(True)\ncur.execute(ddl)", "CREATE TABLE t (a int)"),
+    ([DDL, "class ddl:\n    sql = ddl"], [], PG + "cur.execute(ddl.sql)", "CREATE TABLE t (a int)"),
+    ([DDL, PG + "old = ddl\ndef ddl():\n    cur.execute(old)"], [], "ddl()", "CREATE TABLE t (a int)"),
 ], ids=["no-def", "sql-again-after-the-def", "run-before-the-def", "def-that-may-not-run", "def-in-a-cell-that-failed",
         "global-set-in-a-function-called-after-the-def", "decorator-returns-the-sql", "new-function-returns-the-sql",
         "metaclass-inherited-from-a-base-returns-the-sql", "global-setter-from-an-earlier-cell",
         "exec-def-in-a-function-that-may-not-run", "decorated-def-after-a-plain-one",
-        "new-function-aliased-then-called", "new-function-passed-to-map", "new-function-passed-to-a-runner"])
+        "new-function-aliased-then-called", "new-function-passed-to-map", "new-function-passed-to-a-runner",
+        "sql-again-in-a-later-cell", "metaclass-keyword-returns-the-sql", "conditional-global-setter",
+        "class-body-keeps-the-old-text", "def-runs-a-copy-of-the-old-text"])
 def test_sql_a_name_still_holds_keeps_its_card(snap, earlier, errored, code, statement):
     writes = find_cell_writes(code=code, earlier=_earlier(earlier, errored=errored), snapshots=(snap,))
     assert [w.statement for w in writes.sql] == [statement]
