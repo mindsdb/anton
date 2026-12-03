@@ -3937,36 +3937,36 @@ def refuse_others_fuse_mounts_at_start(folders: Iterable[tuple[Path, str]]) -> N
     It reads Linux's mount table once and takes the FUSE mounts another
     account made, which is anyone but the user, root and the administrators
     (`_is_fuse_of_another_account`). It looks only at the table and asks
-    nothing of a mount's program: with no such mount it looks up nothing
-    at all, and otherwise it follows each folder's path, links included,
+    nothing of a mount's program: with no such mount it looks up nothing at
+    all, and otherwise it follows each folder's path, links included,
     looking a name up only once the table shows that neither the name, nor
     another spelling of it that the folder's listing can't tell apart from
     it (`_top_another_spelling_may_reach`), nor the folder it sits in is on
     such a mount (`_others_fuse_top_for`), so a program that never answers
-    can't hold the start. Another account that
-    can write a folder on the way can still swap it for a link to its mount
-    once the gate has looked there, and a later lookup, the gate's or the
-    start's, then reaches that program: the gate sees the path as it was
-    when it looked, as cowork's and cowork-server's gates do. A refusal
-    (`StartRefused`) names the mount's top, and says to unmount it with
-    sudo or to ask an administrator to, since only root and the account
-    that made it can. Its words are cowork's and cowork-server's, with
-    anton in place of Cowork (`_START_REFUSED_ON_OTHERS_FUSE`), and it
-    shows each path in one line and quotes the top in the command it gives
-    (`_shown_in_one_line`), as theirs do.
+    can't hold the start. Another account that can write a folder on the way
+    can still swap it for a link to its mount once the gate has looked
+    there, and a later lookup, the gate's or the start's, then reaches that
+    program: the gate sees the path as it was when it looked, as cowork's
+    and cowork-server's gates do. A refusal (`StartRefused`) names the
+    mount's top, and says to unmount it with sudo or to ask an administrator
+    to, since only root and the account that made it can. Its words are
+    cowork's and cowork-server's, with anton in place of Cowork
+    (`_START_REFUSED_ON_OTHERS_FUSE`), and it shows each path in one line
+    and quotes the top in the command it gives (`_shown_in_one_line`), as
+    theirs do.
 
     A mount table that can't be read refuses the start too, and so does a
     folder whose path it can't follow far enough to tell: such as on EIO,
     past more links than Linux follows in one path (`_MOST_LINKS_FOLLOWED`),
     or with a ``..`` after a name whose lookup ended the walk, past either
     of which `os.path.realpath` follows on, or where it can't list a folder
-    beside another spelling of a name on the way. Each leaves the question
-    open. An end of the kernel's own lookup ends the walk instead
-    (`_GATE_WALK_ENDS`): a name that isn't there, a folder the user may not
-    search, or a FUSE mount whose program is gone, with no ``..`` after it.
-    Off Linux this does nothing: the FUSE rule is Linux's, as it is for the
-    per-file checks (`_others_fuse_mounts`), which stay as a second line
-    for a mount made after the gate ran.
+    on the way in which another account's mount sits at or below another
+    name. Each leaves the question open. An end of the kernel's own lookup
+    ends the walk instead (`_GATE_WALK_ENDS`): a name that isn't there, a
+    folder the user may not search, or a FUSE mount whose program is gone,
+    with no ``..`` after it. Off Linux this does nothing: the FUSE rule is
+    Linux's, as it is for the per-file checks (`_others_fuse_mounts`), which
+    stay as a second line for a mount made after the gate ran.
     """
     if not sys.platform.startswith("linux"):
         return
