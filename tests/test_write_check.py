@@ -1319,10 +1319,16 @@ def test_a_def_or_class_that_rebinds_a_name_drops_the_sql_it_held(snap, earlier,
       "import os\nif os.environ.get('RESET'):\n    setup()"], [], PG + "cur.execute(ddl)", "CREATE TABLE t (a int)"),
     ([DDL, "def keep(f):\n    return globals()['_sql']", "_sql = ddl", DDL_FN], [],
      PG + "@keep\ndef ddl():\n    pass\ncur.execute(ddl)", "CREATE TABLE t (a int)"),
+    ([DDL, "_old = ddl"], [], PG + "def ddl():\n    return _old\nf = ddl\ncur.execute(f())", "CREATE TABLE t (a int)"),
+    ([DDL, "_old = ddl"], [], PG + "def ddl(x):\n    return _old\nfor s in map(ddl, [1]):\n    cur.execute(s)",
+     "CREATE TABLE t (a int)"),
+    ([DDL, "_old = ddl", PG + "def run(f):\n    cur.execute(f())"], [], "def ddl():\n    return _old\nrun(ddl)",
+     "CREATE TABLE t (a int)"),
 ], ids=["no-def", "sql-again-after-the-def", "run-before-the-def", "def-that-may-not-run", "def-in-a-cell-that-failed",
         "global-set-in-a-function-called-after-the-def", "decorator-returns-the-sql", "new-function-returns-the-sql",
         "metaclass-inherited-from-a-base-returns-the-sql", "global-setter-from-an-earlier-cell",
-        "exec-def-in-a-function-that-may-not-run", "decorated-def-after-a-plain-one"])
+        "exec-def-in-a-function-that-may-not-run", "decorated-def-after-a-plain-one",
+        "new-function-aliased-then-called", "new-function-passed-to-map", "new-function-passed-to-a-runner"])
 def test_sql_a_name_still_holds_keeps_its_card(snap, earlier, errored, code, statement):
     writes = find_cell_writes(code=code, earlier=_earlier(earlier, errored=errored), snapshots=(snap,))
     assert [w.statement for w in writes.sql] == [statement]
