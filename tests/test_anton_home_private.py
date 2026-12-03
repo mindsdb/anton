@@ -8557,6 +8557,7 @@ def test_the_mount_table_says_which_filesystems_no_mount_can_write(monkeypatch, 
     [
         ("linux", None, None, False),
         ("linux", "60 21 8:1 / / ro,relatime - ext4 /dev/sda1 ro", None, True),
+        ("linux", "60 21 8:1 / /mnt/x\ry ro,relatime - ext4 /dev/sda1 ro", None, True),
         ("linux", "60 21 8:1 / / ro,relatime - nfs4 server:/export ro", None, False),
         ("linux", "60 21 7:0 / / ro,relatime - squashfs /dev/loop0 ro", None, False),
         ("darwin", None, "apfs", True),
@@ -8567,6 +8568,7 @@ def test_the_mount_table_says_which_filesystems_no_mount_can_write(monkeypatch, 
     ids=[
         "linux-unreadable-table",
         "linux-local-read-only-superblock",
+        "linux-local-read-only-superblock-at-a-top-with-a-carriage-return",
         "linux-network-read-only-superblock",
         "linux-local-read-only-superblock-read-from-an-image",
         "macos-local-volume",
@@ -8596,11 +8598,13 @@ def test_no_mount_can_write_only_a_local_filesystem_that_every_mount_reads_only(
     device = os.makedev(*map(int, table.split(" ")[2].split(":"))) if table else os.makedev(8, 1)
     monkeypatch.setattr(private_dir, "sys", SimpleNamespace(platform=platform))
 
-    def open_mount_table(path, *args, **kwargs):
+    def open_mount_table(path, **kwargs):
         assert path == "/proc/self/mountinfo"
         if table is None:
             raise PermissionError(errno.EACCES, "Permission denied", path)
-        return io.StringIO(table)
+        # Read as a file of the kernel's is, with the newline handling the
+        # code asks of `open`.
+        return io.TextIOWrapper(io.BytesIO(table.encode("utf-8", "surrogateescape")), **kwargs)
 
     monkeypatch.setattr(private_dir, "open", open_mount_table, raising=False)
     monkeypatch.setattr(private_dir, "_darwin_filesystem_type", lambda dir_fd: fs_type)

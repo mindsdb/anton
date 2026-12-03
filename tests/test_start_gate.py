@@ -75,13 +75,15 @@ def linux_table(monkeypatch):
     state: dict[str, object] = {"text": _table()}
     monkeypatch.setattr(private_dir, "sys", SimpleNamespace(platform="linux"))
 
-    def open_mount_table(path, *args, **kwargs):
+    def open_mount_table(path, **kwargs):
         assert path == "/proc/self/mountinfo"
         reads.append(path)
         text = state["text"]
         if isinstance(text, OSError):
             raise text
-        return io.StringIO(str(text))
+        # Read as a file of the kernel's is, with the newline handling the
+        # code asks of `open`.
+        return io.TextIOWrapper(io.BytesIO(str(text).encode("utf-8", "surrogateescape")), **kwargs)
 
     monkeypatch.setattr(private_dir, "open", open_mount_table, raising=False)
 
@@ -390,7 +392,10 @@ def test_a_mount_whose_top_holds_a_character_that_ends_a_line_for_python_still_r
     and the line for that mount lost its filesystem type, so the gate, and
     every check that reads the table after it, missed the mount, and the
     start's walk of the ``.anton`` then looked it up. The table is now
-    split at newlines alone.
+    split at newlines alone. It was also read in text mode, which reads a
+    carriage return as a newline, so it is now read with each one kept;
+    the fixture reads the table with the newline handling the code asks of
+    ``open``.
     """
     from anton.utils.private_dir import StartRefused, _others_fuse_mounts, _parse_mount_table
 
@@ -1014,7 +1019,7 @@ _CHILD = textwrap.dedent(
             if getattr(local, "busy", False):
                 return real(*args, **kwargs)
             if owner is builtins and args and args[0] == "/proc/self/mountinfo":
-                return io.StringIO(setup["table"])
+                return io.TextIOWrapper(io.BytesIO(setup["table"].encode("utf-8", "surrogateescape")), **kwargs)
             for path in lookups("builtins.open" if owner is builtins else name, args, kwargs):
                 if path is not None and caught(path):
                     sys.stderr.write(f"LOOKUP {name} {args[0]!r} reaches {path}\\n")
