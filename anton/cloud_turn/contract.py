@@ -165,6 +165,9 @@ rendered as an agent message; the pod sends it only when the request set
 `tool_messages`.
 A request with `inline_visuals` set to true teaches the agent chart blocks,
 inline artifacts and widgets, which the cowork UI draws in the reply.
+A request with `scheduled` set to true and `interactive` false is a scheduled
+run nobody is watching: the agent is told to carry out the prompt without
+asking for confirmation.
 A request with `jev_decisions` set to false never asks Jev, MindsHub's
 decision model, whether the agent finished: the organization opted out.
 A request with `jev_classify` set to false gives the agent no scratchpad
@@ -1042,6 +1045,9 @@ class TurnRequestV1:
     host_tools: tuple[HostToolSpecV1, ...] = ()
     #: Engine and display name pairs excluded from this scheduled run.
     scheduled_excluded_connectors: tuple[tuple[str, str], ...] = ()
+    #: A scheduled run: with `interactive` false, nobody can answer, so the
+    #: agent is told to act on the prompt without asking.
+    scheduled: bool = False
 
     @staticmethod
     def from_json(raw: str) -> "TurnRequestV1":
@@ -1093,6 +1099,7 @@ class TurnRequestV1:
             limits=_parse_limits(d.get("limits"), str(d["conversation_id"])),
             host_tools=parse_host_tools(d.get("host_tools"), str(d["conversation_id"])),
             scheduled_excluded_connectors=_parse_scheduled_exclusions(d.get("scheduled_excluded_connectors")),
+            scheduled=d.get("scheduled") is True,
         )
 
 

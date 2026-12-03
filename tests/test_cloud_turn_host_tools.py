@@ -346,6 +346,18 @@ async def test_scheduled_connector_reporting_needs_no_bridge_and_checks_the_save
     assert not interactive.tools
 
 
+def test_only_an_unattended_scheduled_run_is_told_to_act_without_asking(tmp_path, monkeypatch):
+    from anton.core.llm.prompts import UNATTENDED_RUN_CONTEXT
+
+    def suffix(**over):
+        return _config(tmp_path, monkeypatch, bridge=None, **over).system_prompt_context.suffix
+
+    assert UNATTENDED_RUN_CONTEXT in suffix(scheduled=True)
+    # A person watching a scheduled run can answer, and chat confirms as before.
+    assert UNATTENDED_RUN_CONTEXT not in suffix(scheduled=True, interactive=True)
+    assert UNATTENDED_RUN_CONTEXT not in suffix()
+
+
 def test_a_request_without_host_tools_builds_as_before(tmp_path, monkeypatch):
     cfg = _config(tmp_path, monkeypatch, bridge=CloudHostTools(lambda e: None))
     assert cfg.tools == []

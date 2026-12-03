@@ -1006,6 +1006,7 @@ def build_cloud_chat_session(
     from anton.core.backends.local import local_scratchpad_runtime_factory
     from anton.core.llm.client import LLMClient
     from anton.core.llm.identity import build_runtime_context, render_custom_api_notes
+    from anton.core.llm.prompts import UNATTENDED_RUN_CONTEXT
     from anton.core.session import ChatSession, ChatSessionConfig, SystemPromptContext
     from anton.workspace import Workspace
 
@@ -1233,6 +1234,7 @@ def build_cloud_chat_session(
                 (f"{custom_api_notes}\n\n" if custom_api_notes else "")
                 + (_POD_PROMPT_SUFFIX_WITH_TEMPLATES if connector_drafts is not None else _POD_PROMPT_SUFFIX)
                 + render_always_on_skills(_always_on_skills(turn_skills))
+                + (f"\n\n{UNATTENDED_RUN_CONTEXT}" if request.scheduled and not request.interactive else "")
             ),
         ),
         # WHERE the user was, which this pod cannot know on its own — only the

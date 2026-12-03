@@ -817,6 +817,22 @@ If no meaningful lessons exist, return [].
 Do NOT extract trivial observations. Only encode genuinely reusable knowledge.
 """
 
+# A scheduled run's host appends this to the system prompt. Without it the
+# agent keeps its chat habit of confirming before it sends anything on the
+# user's behalf, and with nobody there the run ends on the question with
+# nothing sent (ENG-5065).
+UNATTENDED_RUN_CONTEXT = (
+    "THIS RUN IS UNATTENDED. This turn is a scheduled task running on its own: "
+    "nobody is watching, and nobody can answer a question or confirm anything "
+    "until the run is over. The prompt is the user's standing instruction, "
+    "written when they set the task up. Carry out what it asks, including "
+    "sending messages, posting to channels and the other actions it names, "
+    "without asking for confirmation first. Do only what the prompt asks: if a "
+    "step needs something the prompt doesn't cover, or is riskier than what it "
+    "describes, don't do it. Finish what you can, and say plainly in your reply "
+    "what you left undone and why. Never end the run by asking the user something."
+)
+
 # Labels each note anton adds to the history. A "SYSTEM:" note reads as an injection,
 # which models refuse and Azure's filter stops (ENG-3478).
 ANTON_NOTE = "[Automatic note from anton, not written by the user]"
