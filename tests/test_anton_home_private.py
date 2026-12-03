@@ -2502,6 +2502,109 @@ def test_the_users_env_link_to_a_folder_of_theirs_gives_the_settings_nothing_and
     assert settings_mod.AntonSettings().planning_model == default
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX named pipes and sockets")
+@pytest.mark.parametrize("target", ["named-pipe", "socket"])
+def test_the_users_env_link_to_a_named_pipe_or_socket_of_theirs_gives_the_settings_nothing_and_opens_nothing(
+    home, monkeypatch, env_chain_here, target
+):
+    """The chain names a ``.env`` by its lstat, so the user's own link at ``~/.anton/.env`` to a named pipe of theirs is in it.
+
+    The check then opened the pipe, found no regular file, and said the
+    file "changed while anton read it", so every start warned and turned
+    analytics and the update check off. It also let a writer waiting on the
+    pipe through, as for a pipe a secrets tool serves, and closed it unread.
+    The check now looks past the link first, as `Path.is_file` did before
+    the chain named its entries by their lstat, and reads nothing from a
+    link that leads to no regular file, and opens nothing there.
+    """
+    import socket
+
+    from anton.config import settings as settings_mod
+
+    (home / ".anton").mkdir(mode=0o700)
+    served = home / "served"
+    if target == "named-pipe":
+        os.mkfifo(served)
+    else:
+        listening = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        # By its name in the home, since a socket's path holds at most about 100 bytes.
+        with contextlib.chdir(home):
+            listening.bind(served.name)
+    try:
+        (home / ".anton" / ".env").symlink_to(served)
+        env_chain_here[:] = settings_mod._build_env_files()
+        real_open = os.open
+        opened: list[str] = []
+
+        def recorded(path, *args, **kwargs):
+            opened.append(os.fspath(path))
+            return real_open(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", recorded)
+
+        assert str(home / ".anton" / ".env") in env_chain_here
+        assert settings_mod.leave_out_env_files_not_own() == []
+        assert not settings_mod.settings_may_be_unread()
+        default = settings_mod.AntonSettings.model_fields["planning_model"].default
+        assert settings_mod.AntonSettings().planning_model == default
+        assert served.name not in {os.path.basename(path) for path in opened}
+    finally:
+        if target == "socket":
+            listening.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX named pipes")
+@pytest.mark.parametrize("kind", ["folder", "named-pipe"])
+def test_a_dot_anton_env_that_is_itself_no_regular_file_stays_out_of_the_chain(home, env_chain_here, kind):
+    """The chain names a ``.env`` that its lstat shows as a regular file or a link, and nothing else.
+
+    A ``.env`` that is a folder or a named pipe holds nothing the settings
+    can read, as `Path.is_file` said before the chain named its entries by
+    their lstat. Named, such an entry would reach the check, which reads
+    only a regular file, so every start would say it "changed while anton
+    read it" and turn analytics and the update check off.
+    """
+    from anton.config import settings as settings_mod
+
+    (home / ".anton").mkdir(mode=0o700)
+    env = home / ".anton" / ".env"
+    if kind == "folder":
+        env.mkdir()
+    else:
+        os.mkfifo(env)
+
+    assert not settings_mod._in_the_chain(env)
+    env_chain_here[:] = settings_mod._build_env_files()
+    assert str(env) not in env_chain_here
+    assert settings_mod.leave_out_env_files_not_own() == []
+    assert not settings_mod.settings_may_be_unread()
+
+
+def test_a_dot_anton_env_whose_lstat_fails_for_another_reason_than_a_missing_name_raises(home, monkeypatch):
+    """The chain takes only the errors that say nothing is at a ``.env`` as its absence, as `Path.is_file` takes them.
+
+    Any other, such as EACCES or EIO, is raised, so a file the start
+    couldn't look at is never taken as one that isn't there.
+    """
+    from anton.config import settings as settings_mod
+
+    (home / ".anton").mkdir(mode=0o700)
+    env = home / ".anton" / ".env"
+    env.write_text("ANTON_PLANNING_MODEL=mine\n")
+    real_lstat = os.lstat
+
+    def denied(path, *args, **kwargs):
+        if os.fspath(path) == str(env):
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", denied)
+
+    with pytest.raises(PermissionError):
+        settings_mod._in_the_chain(env)
+    assert not settings_mod._in_the_chain(home / ".anton" / "nothing-here")
+
+
 def _with_owner(st: os.stat_result, uid: int) -> os.stat_result:
     values = list(st[:10])
     values[stat.ST_UID] = uid
