@@ -19,6 +19,9 @@ Each Hippocampus instance manages one scope's files:
 from __future__ import annotations
 
 import datetime as dt
+import errno
+import os
+import stat
 from collections.abc import Callable
 from contextlib import contextmanager
 import re
@@ -28,6 +31,8 @@ from pathlib import Path
 from typing import Literal
 
 from anton.core.memory.base import Engram, MemoryPresence
+from anton.utils.nofollow import open_nofollow
+from anton.utils.private_dir import write_text_with_umask_mode
 
 def _entry_text(text: str) -> str:
     """Make `text` safe to store as one entry line, changing nothing else.
@@ -182,6 +187,32 @@ def writer_lock_name(file_name: str) -> str:
     """Name of the sibling file every writer of `file_name` flocks, so a host
     that writes memory files itself can take the same lock."""
     return file_name + ".lock"
+
+
+def _open_lock_file(lock_path: Path) -> int:
+    """Open the writer lock at `lock_path`, made if missing, as a descriptor; macOS and Linux only.
+
+    A link at the name is refused, not followed (`open_nofollow`), and so is
+    anything at the name but a regular file: a FIFO there fails the open at
+    once (O_NONBLOCK) instead of waiting for a reader. A new lock file gets
+    the mode any new file gets under the umask, as before, so every account
+    a shared memory folder serves can still take the lock. Raises OSError,
+    naming `lock_path`.
+    """
+    try:
+        fd = open_nofollow(
+            lock_path.parent, lock_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NONBLOCK", 0), 0o666
+        )
+    except OSError as exc:
+        # The open runs in the folder's descriptor, so the kernel's error names only the lock's bare name.
+        raise OSError(exc.errno, exc.strerror, str(lock_path)) from exc
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "refused a writer lock that is not a regular file", str(lock_path))
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 class Hippocampus:
@@ -724,20 +755,28 @@ class Hippocampus:
         process that shares it, so a rewrite's check and replace and another
         session's append cannot interleave. Readers do not take it: a rewrite
         is an atomic replace, so a reader always sees one complete version.
-        No-op on Windows, where fcntl is unavailable, as the lock was before.
+
+        The lock file is opened without following a link, and only a regular
+        file is locked (`_open_lock_file`), so a link another account planted
+        at that name, in a folder a host left open to it, makes no file where
+        the link points. No-op on Windows, where fcntl is unavailable, as the
+        lock was before; no lock file is made there.
         """
         path.parent.mkdir(parents=True, exist_ok=True)
-        lock_path = path.with_name(writer_lock_name(path.name))
-        with open(lock_path, "a", encoding="utf-8") as lock:
-            if sys.platform != "win32":
-                import fcntl
+        if sys.platform == "win32":
+            yield
+            return
+        import fcntl
 
-                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        fd = _open_lock_file(path.with_name(writer_lock_name(path.name)))
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
             try:
                 yield
             finally:
-                if sys.platform != "win32":
-                    fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
     def rewrite_if_unchanged(
         self, path: Path, text: str, *, read: Callable[[Path], object], snapshot: object
@@ -757,13 +796,15 @@ class Hippocampus:
     @staticmethod
     def _write_unlocked(path: Path, text: str, mode: str) -> None:
         """Replace the file atomically (temp file + rename) or append; the
-        caller holds the writer lock."""
+        caller holds the writer lock.
+
+        The replacement goes through a temp file whose name is new for each
+        write (`write_text_with_umask_mode`), so a link at a fixed temp name is
+        never written through or moved over the memory file. The file keeps
+        the mode any new file gets under the umask, as an append creates it.
+        """
         if mode == "write":
-            tmp_path = path.with_suffix(path.suffix + ".tmp")
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                f.write(text)
-                f.flush()
-            tmp_path.replace(path)
+            write_text_with_umask_mode(path, text)
         else:
             with open(path, "a", encoding="utf-8") as f:
                 f.write(text)

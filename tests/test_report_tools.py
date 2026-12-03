@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from html.parser import HTMLParser
@@ -28,6 +30,29 @@ def test_page_is_a_complete_offline_document(tmp_path):
     assert 'name="viewport"' in text and "<title>Weekly review</title>" in text
     assert "http" not in text.split("<style>")[0]
     assert rt.check(out)["title"] == "Weekly review"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlinks and modes")
+def test_save_writes_through_no_link_at_a_temp_name_and_keeps_a_new_file_s_mode(tmp_path):
+    """A save went to ``r.html.tmp`` through whatever held that name, then moved that name over the page.
+
+    The page keeps the mode a new file gets under the umask, so a page in a
+    project folder that other people read stays readable to them.
+    """
+    elsewhere = tmp_path / "elsewhere.html"
+    elsewhere.write_text("not the report\n")
+    (tmp_path / "r.html.tmp").symlink_to(elsewhere)
+    umask = os.umask(0o022)
+    try:
+        out = rt.save(tmp_path / "r.html", _page(rt.section("Summary", rt.para("All good."))))
+    finally:
+        os.umask(umask)
+
+    assert elsewhere.read_text() == "not the report\n"
+    assert not out.is_symlink()
+    assert "All good." in out.read_text()
+    assert stat.S_IMODE(out.stat().st_mode) == 0o644
+    assert [p.name for p in tmp_path.iterdir() if p.name.startswith("r.html.") and p.name != "r.html.tmp"] == []
 
 
 def test_blocks_and_rows_are_on_their_own_lines_and_text_has_no_line_breaks():

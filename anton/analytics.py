@@ -385,13 +385,39 @@ def get_installation_id() -> str:
             # Persist a UUID to disk so it's stable across restarts.
             from pathlib import Path
 
+            from anton.utils.private_dir import (
+                PrivateFolderRefused,
+                anton_dir_refused,
+                host_anton_home,
+                write_text_with_umask_mode,
+            )
+
             path = Path("~/.anton/.installation_id").expanduser()
-            if path.is_file():
+            if anton_dir_refused(path.parent):
+                # The start refused ~/.anton: an id there may be another
+                # account's, and nothing is written there. This run keeps
+                # its own.
+                _cached_aid = uuid.uuid4().hex[:16]
+            elif path.is_file():
                 _cached_aid = path.read_text(encoding="utf-8").strip()[:16]
             else:
                 _cached_aid = uuid.uuid4().hex[:16]
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(_cached_aid + "\n", encoding="utf-8")
+                # The id is a random tag, not a secret, so a ~/.anton that
+                # can't be made private for any other reason, such as a
+                # read-only filesystem, must not stop it being saved, as the
+                # updater's skip marker is. A refused one keeps it for the run.
+                # It goes to a temp file whose name is new for each write, so
+                # a link at the id's name is replaced, not followed.
+                try:
+                    host_anton_home()
+                    saves = True
+                except PrivateFolderRefused:
+                    saves = False
+                except OSError:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    saves = True
+                if saves:
+                    write_text_with_umask_mode(path, _cached_aid + "\n")
         else:
             _cached_aid = hashlib.sha256(str(node).encode()).hexdigest()[:16]
     except Exception:

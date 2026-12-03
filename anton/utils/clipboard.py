@@ -177,12 +177,19 @@ async def ensure_clipboard(console: Console) -> bool:
     console.print("[anton.muted]Installing Pillow...[/]")
     import subprocess
 
+    from anton.updater import PRIVATE_UMASK
+
+    # Into anton's own environment, so under a umask of 077 and from no cache:
+    # uv links what it installs to its copy in the cache the user's own
+    # projects share, and pip installs a wheel it cached, either of which the
+    # user's umask may have left for the group to change.
     proc = await asyncio.get_event_loop().run_in_executor(
         None,
         lambda: subprocess.run(
-            ["uv", "pip", "install", "--python", sys.executable, "Pillow"],
+            ["uv", "pip", "install", "--python", sys.executable, "--no-cache", "Pillow"],
             capture_output=True,
             timeout=120,
+            umask=PRIVATE_UMASK,
         ),
     )
     if proc.returncode == 0:
@@ -192,9 +199,10 @@ async def ensure_clipboard(console: Console) -> bool:
     proc = await asyncio.get_event_loop().run_in_executor(
         None,
         lambda: subprocess.run(
-            [sys.executable, "-m", "pip", "install", "Pillow"],
+            [sys.executable, "-m", "pip", "install", "--no-cache-dir", "Pillow"],
             capture_output=True,
             timeout=120,
+            umask=PRIVATE_UMASK,
         ),
     )
     if proc.returncode == 0:

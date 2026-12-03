@@ -1,11 +1,119 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
+from typing import NamedTuple
 
 from pydantic import PrivateAttr, ValidationInfo, field_validator, model_validator
 
 from anton.core.llm.endpoints import mindshub_url_over_https
 from anton.core.settings import CoreSettings
+from anton.utils.private_dir import OwnEntryCheck, anton_dir_refused, is_anton_dir, refuse_anton_dir
+
+
+def refuse_anton_dir_env(anton_dir: Path) -> None:
+    """Keep `anton_dir/.env` out of every settings read from now on.
+
+    The CLI calls it for a `.anton` it refused, such as one another account
+    owns, before it builds `AntonSettings`: a `.env` there could set
+    `PYTHONPATH` or a provider's base URL for the user's process. It is
+    called for ``~/.cowork`` too, whose `.env` the chain also reads, and for
+    a working folder in a folder Cowork keeps its data in (`_cowork_homes`),
+    whose `.env` the chain reads by its relative name, when that file is not
+    the user's (`leave_out_env_files_not_own`). The folder is recorded by its parent's
+    real path plus its own name (`refuse_anton_dir`), so a home reached
+    through ``/home -> /export/home`` or an 8.3 short name matches. A
+    ``.anton`` that is itself a link is checked, and refused, on its own.
+    When the working folder is the refused folder, or sits in it, the
+    chain's relative ``.env`` stays out too (`_working_folder_env_left_out`).
+    """
+    refuse_anton_dir(anton_dir)
+    _ENV_FILES[:] = _build_env_files()
+
+
+class LeftOutEnvFile(NamedTuple):
+    """A `.env` that `leave_out_env_files_not_own` left out of the chain, and why."""
+
+    path: Path
+    cause: OSError
+
+
+def leave_out_env_files_not_own() -> list[LeftOutEnvFile]:
+    """Leave each `.env` in the chain that is not the user's own file out of it, and say why for each.
+
+    The chain reads ``~/.cowork/.env``, which Cowork keeps and anton never
+    makes private, and an older build may have left ``~/.cowork`` where
+    another account could write. A `.env` another account owns, or a link to
+    one, could set a provider's base URL or key for the user's process, so it
+    is left out (`refuse_anton_dir_env`), and so is one whose owner couldn't
+    be read (`OwnEntryCheck`). A file with a second name is left as it is:
+    its folder is not anton's to change. Each `.anton/.env` in the chain is
+    checked the same way. Its folder gets the full check from the caller
+    first when the caller uses it: `anton.cli.main` checks ``~/.anton``, the
+    working folder's ``.anton`` and a ``.anton`` the working folder is or
+    sits in, and `anton.core.runtime._check_settings_folders` checks
+    ``~/.anton`` and the workspace's. The working folder's own ``.env``, the
+    relative name, is checked the same way where a folder anton or Cowork
+    made holds it (`_checks_working_folder_env`). In any other folder it is a
+    project's own file, as before. Callers run this before they build
+    `AntonSettings`.
+    """
+    left_out: list[LeftOutEnvFile] = []
+    chain = list(_ENV_FILES)
+    for name in chain:
+        env_file = Path(name)
+        if not env_file.is_absolute():
+            if not _checks_working_folder_env(cwd=Path.cwd(), chain=chain):
+                continue
+            env_file = Path.cwd() / name
+        try:
+            OwnEntryCheck(folder=env_file.parent, shown_from=env_file.parent.parent, cut_names=False).require(env_file)
+        except OSError as exc:
+            refuse_anton_dir_env(env_file.parent)
+            left_out.append(LeftOutEnvFile(path=env_file, cause=exc))
+    return left_out
+
+
+def _checks_working_folder_env(*, cwd: Path, chain: list[str]) -> bool:
+    """Whether `leave_out_env_files_not_own` checks ``cwd/.env``, the chain's relative entry, on its own.
+
+    It does when ``cwd`` is a ``.anton`` (`is_anton_dir`), whose ``.env`` it
+    then is, and when ``cwd`` is a folder Cowork keeps its data in
+    (`_cowork_homes`) or sits in one, such as ``~/.cowork/shared-files`` or
+    ``~/.cowork-preview/shared-files``: Cowork makes those folders, and an
+    older build could leave them where another account could write. Each of
+    ``cwd`` and its parents is compared with each such folder as files, so a
+    working folder reached past the user's link to it matches. It doesn't
+    when an absolute entry of ``chain`` sits in ``cwd``, as
+    ``~/.cowork/.env`` does from ``~/.cowork``: that entry is the same file,
+    which the loop checks under its absolute name, and a refusal of it
+    leaves the relative name out too (`_working_folder_env_left_out`).
+    """
+    if any(_same_folder(cwd, Path(name).parent) for name in chain if Path(name).is_absolute()):
+        return False
+    homes = _cowork_homes()
+    return is_anton_dir(cwd) or any(_same_folder(folder, home) for folder in (cwd, *cwd.parents) for home in homes)
+
+
+#: The folders in the user's home that Cowork's builds keep their data in:
+#: ``.cowork`` for released builds, and ``.cowork-<kind>`` for the dev,
+#: preview and staging ones. cowork's ``CHANNELS[*].homeDirName``
+#: (src/main/channels.ts) holds the same names.
+COWORK_HOME_NAMES = (".cowork", ".cowork-dev", ".cowork-preview", ".cowork-stable")
+
+
+def _cowork_homes() -> list[Path]:
+    """The folders Cowork keeps its data in: each of `COWORK_HOME_NAMES` in the home folder, and ``COWORK_HOME``.
+
+    Cowork passes a dev, preview or staging build's home to its server as
+    ``COWORK_HOME``, and an account's own root, which sits inside one, the
+    same way. Only an absolute ``COWORK_HOME`` is taken.
+    """
+    homes = [Path.home() / name for name in COWORK_HOME_NAMES]
+    configured = Path(os.environ.get("COWORK_HOME", "")).expanduser()
+    if configured.is_absolute():
+        homes.append(configured)
+    return homes
 
 
 def _build_env_files() -> list[str]:
@@ -25,18 +133,52 @@ def _build_env_files() -> list[str]:
     The list is also built ONCE at import, from the files that existed then and
     against the then-current `Path.cwd()`. A file created later is not in the
     chain until something rebuilds it, and `--folder` does not re-evaluate it.
+
+    A `.anton` the CLI refused (`refuse_anton_dir_env`), such as one another
+    account owns, keeps its `.env` out of the chain, and so does a
+    ``~/.cowork/.env`` that is not the user's (`leave_out_env_files_not_own`).
+    The working folder's own ``.env``, the relative name, stays out where it
+    is such a folder's `.env` (`_working_folder_env_left_out`).
     """
-    files: list[str] = [".env"]
+    files: list[str] = [] if _working_folder_env_left_out(Path.cwd()) else [".env"]
     local_env = Path.cwd() / ".anton" / ".env"
-    if local_env.is_file():
+    if local_env.is_file() and not anton_dir_refused(local_env.parent):
         files.append(str(local_env))
     user_env = Path("~/.anton/.env").expanduser()
-    if user_env.is_file():
+    if user_env.is_file() and not anton_dir_refused(user_env.parent):
         files.append(str(user_env))
     cowork_env = Path("~/.cowork/.env").expanduser()
-    if cowork_env.is_file():
+    if cowork_env.is_file() and not anton_dir_refused(cowork_env.parent):
         files.append(str(cowork_env))
     return files
+
+
+def _working_folder_env_left_out(cwd: Path) -> bool:
+    """Whether the chain leaves out ``.env``, which pydantic reads in the working folder ``cwd``.
+
+    In a folder the start refused (`refuse_anton_dir_env`), or in any folder
+    inside one, that file is a file of the refused folder's, so it is left
+    out. Such a folder is ``~/.anton`` or a project's ``.anton`` another
+    account owns, a ``~/.cowork`` whose ``.env`` is not the user's, or a
+    working folder in a folder Cowork keeps its data in (`_cowork_homes`)
+    whose ``.env`` is not the user's. A
+    refused ``~/.anton`` or ``~/.cowork`` is also compared as files, so a
+    working folder reached past the user's link to it matches.
+    """
+    data_folders = (Path("~/.anton").expanduser(), Path("~/.cowork").expanduser())
+    refused = [folder for folder in data_folders if anton_dir_refused(folder)]
+    return any(
+        anton_dir_refused(folder) or any(_same_folder(folder, other) for other in refused)
+        for folder in (cwd, *cwd.parents)
+    )
+
+
+def _same_folder(first: Path, second: Path) -> bool:
+    """Whether two paths name the same folder, however either reaches it; False when either is missing."""
+    try:
+        return os.path.samefile(first, second)
+    except (OSError, RuntimeError):
+        return False
 
 
 _ENV_FILES = _build_env_files()

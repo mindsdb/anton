@@ -180,15 +180,18 @@ def render_dashboard(console: Console) -> None:
     console.print(f"[anton.cyan_dim] {'━' * 40}[/]")
     console.print()
 
-    # Count sessions
+    # Count sessions. A folder the CLI's start refused, such as a .anton
+    # another account owns, is not read, and a missing one is not created
+    # here at the umask's mode, so either counts none.
     session_count = 0
     if settings.memory_enabled:
         try:
             from anton.memory.store import SessionStore
+            from anton.utils.private_dir import anton_dir_refused
 
             memory_dir = Path(settings.memory_dir).expanduser()
-            store = SessionStore(memory_dir)
-            session_count = len(store.list_sessions())
+            if memory_dir.is_dir() and not anton_dir_refused(memory_dir):
+                session_count = len(SessionStore(memory_dir).list_sessions())
         except Exception:
             pass
 

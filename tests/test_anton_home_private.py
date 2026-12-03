@@ -1,0 +1,2841 @@
+"""``~/.anton`` opens only for its user, and its ``.env`` reads only for them.
+
+The folder holds API keys, global memory and saved connections. Every step that
+can create it creates it 0700 when the host asked for private folders, as the
+CLI does, the terms and first-run steps create ``.env`` 0600, and the CLI
+tightens an older folder and ``.env`` when it starts, along with the project's
+``.anton``. A folder the CLI refuses lends its ``.env`` to nothing.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import errno
+import io
+import logging
+import os
+import re
+import stat
+import sys
+import uuid
+from collections.abc import Callable
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+import pytest
+from rich.console import Console
+
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX owners and modes")
+
+
+def _mode(path: Path) -> int:
+    return stat.S_IMODE(os.lstat(path).st_mode)
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    """A fresh home with no ``.anton``, under the umask most systems use.
+
+    The working folder is the test's own, since the CLI's start protects the
+    working folder's ``.anton``.
+    """
+    h = tmp_path / "home"
+    h.mkdir()
+    monkeypatch.setenv("HOME", str(h))
+    monkeypatch.chdir(tmp_path)
+    old = os.umask(0o022)
+    yield h
+    os.umask(old)
+
+
+@pytest.fixture
+def private_host():
+    """A host that asked for private folders, as the CLI's start does."""
+    from anton.utils.private_dir import set_private_home
+
+    set_private_home(enabled=True)
+
+
+@pytest.fixture
+def env_chain_here(monkeypatch):
+    """The settings' ``.env`` chain as an import in the current folder and home builds it.
+
+    The real chain was built when the suite imported the settings, against
+    another working folder and home. The tests here read the planning model
+    a ``.env`` sets, and the process environment outranks every ``.env``, so
+    one an earlier test left there (`Workspace.set_secret` sets it) is cleared.
+    """
+    from anton.config import settings
+
+    monkeypatch.delenv("ANTON_PLANNING_MODEL", raising=False)
+    saved = list(settings._ENV_FILES)
+    settings._ENV_FILES[:] = settings._build_env_files()
+    yield settings._ENV_FILES
+    settings._ENV_FILES[:] = saved
+
+
+def test_the_terms_step_creates_a_private_home_and_env(home, monkeypatch):
+    import anton.cli as cli_mod
+
+    monkeypatch.setattr(cli_mod, "_render_terms_screen", lambda console: None)
+    monkeypatch.setattr("rich.prompt.Prompt.ask", lambda *a, **kw: "y")
+    monkeypatch.setattr(cli_mod.os, "system", lambda command: 0)
+    settings = SimpleNamespace(terms_consent=False)
+
+    cli_mod._ensure_terms_consent(Console(file=io.StringIO()), settings)
+
+    assert _mode(home / ".anton") == 0o700
+    assert _mode(home / ".anton" / ".env") == 0o600
+    assert (home / ".anton" / ".env").read_text() == "ANTON_TERMS_CONSENT=true\n"
+    assert settings.terms_consent is True
+
+
+def test_the_first_run_step_creates_a_private_home_and_env(home):
+    from anton.chat import _persist_first_run_done
+
+    settings = SimpleNamespace(first_run_done=False)
+
+    _persist_first_run_done(Console(file=io.StringIO()), settings)
+
+    assert _mode(home / ".anton") == 0o700
+    assert _mode(home / ".anton" / ".env") == 0o600
+    assert (home / ".anton" / ".env").read_text() == "ANTON_FIRST_RUN_DONE=true\n"
+
+
+def test_the_first_run_step_tightens_the_env_it_appends_to(home):
+    from anton.chat import _persist_first_run_done
+
+    (home / ".anton").mkdir(mode=0o700)
+    env = home / ".anton" / ".env"
+    env.write_text("ANTON_MINDS_API_KEY=abc")
+    os.chmod(env, 0o644)
+
+    _persist_first_run_done(Console(file=io.StringIO()), SimpleNamespace(first_run_done=False))
+
+    assert _mode(env) == 0o600
+    assert env.read_text() == "ANTON_MINDS_API_KEY=abc\nANTON_FIRST_RUN_DONE=true\n"
+
+
+def test_a_saved_key_creates_a_private_home(home):
+    from anton.workspace import Workspace
+
+    Workspace(Path.home()).set_secret("ANTON_TEST_HOME_KEY", "value")
+    os.environ.pop("ANTON_TEST_HOME_KEY", None)
+
+    assert _mode(home / ".anton") == 0o700
+    assert _mode(home / ".anton" / ".env") == 0o600
+
+
+def test_a_custom_datasource_save_creates_a_private_home(home, private_host):
+    """Cowork's agent reaches this step through anton's connect handler."""
+    from anton.core.datasources.datasource_registry import DatasourceField, DatasourceRegistry
+    from anton.utils.datasources import persist_custom_engine
+
+    persist_custom_engine(
+        DatasourceRegistry(), "Private Engine", [DatasourceField(name="token", secret=True)]
+    )
+
+    assert _mode(home / ".anton") == 0o700
+    assert "engine: private_engine" in (home / ".anton" / "datasources.md").read_text()
+
+
+@pytest.mark.parametrize("private", [True, False], ids=["private-host", "host-with-private-off"])
+def test_a_custom_datasource_save_writes_through_no_link_at_a_temp_name(home, tmp_path, request, private):
+    """The save wrote ``~/.anton/datasources.tmp`` through whatever held that name, then moved that name over datasources.md.
+
+    A link at that name led the user's engines into the file it points at,
+    and then became datasources.md, whose engines name packages to install
+    and code to run as the user.
+    """
+    if private:
+        request.getfixturevalue("private_host")
+    anton_dir = home / ".anton"
+    anton_dir.mkdir(mode=0o700)
+    elsewhere = tmp_path / "elsewhere.md"
+    elsewhere.write_text("not the user's engines\n")
+    (anton_dir / "datasources.tmp").symlink_to(elsewhere)
+
+    _save_custom_engine()
+
+    datasources = anton_dir / "datasources.md"
+    assert not datasources.is_symlink()
+    assert "engine: private_engine" in datasources.read_text()
+    assert elsewhere.read_text() == "not the user's engines\n"
+
+
+def test_the_default_data_vault_creates_a_private_home(home, private_host):
+    from anton.core.datasources.data_vault import LocalDataVault
+
+    LocalDataVault().save("postgres", "private", {"host": "db.internal"})
+
+    assert _mode(home / ".anton") == 0o700
+    assert _mode(home / ".anton" / "data_vault") == 0o700
+
+
+def test_a_linked_data_vault_with_a_group_writable_target_is_tightened(home, tmp_path):
+    """Ubuntu's umask 0002 leaves a new folder 0775; the user's own target is tightened, not refused."""
+    from anton.core.datasources.data_vault import LocalDataVault
+
+    target = tmp_path / "vault-target"
+    target.mkdir()
+    os.chmod(target, 0o775)
+    (home / ".anton").mkdir(mode=0o700)
+    (home / ".anton" / "data_vault").symlink_to(target, target_is_directory=True)
+
+    record = LocalDataVault().save("postgres", "private", {"host": "db.internal"})
+
+    assert _mode(target) == 0o700
+    assert _mode(record) == 0o600
+
+
+def test_a_symlinked_data_vault_keeps_its_targets_mode(home, tmp_path):
+    """The link's target belongs to whoever made the link; each record is still 0600."""
+    from anton.core.datasources.data_vault import LocalDataVault
+
+    target = tmp_path / "vault-target"
+    target.mkdir()
+    os.chmod(target, 0o755)
+    (home / ".anton").mkdir(mode=0o700)
+    (home / ".anton" / "data_vault").symlink_to(target, target_is_directory=True)
+
+    record = LocalDataVault().save("postgres", "private", {"host": "db.internal"})
+
+    assert _mode(target) == 0o755
+    assert record.resolve().parent == target.resolve()
+    assert _mode(record) == 0o600
+
+
+def _save_custom_engine() -> None:
+    from anton.core.datasources.datasource_registry import DatasourceField, DatasourceRegistry
+    from anton.utils.datasources import persist_custom_engine
+
+    persist_custom_engine(DatasourceRegistry(), "Private Engine", [DatasourceField(name="token", secret=True)])
+
+
+def _save_to_default_vault() -> None:
+    from anton.core.datasources.data_vault import LocalDataVault
+
+    LocalDataVault().save("postgres", "private", {"host": "db.internal"})
+
+
+def _save_installation_id(monkeypatch) -> None:
+    import anton.analytics as analytics
+
+    monkeypatch.setattr(analytics, "_cached_aid", None)
+    monkeypatch.setattr(uuid, "getnode", lambda: 1 << 40)
+    assert analytics.get_installation_id() != "unknown"
+
+
+@pytest.mark.parametrize("writer", ["custom_engine", "data_vault", "installation_id"])
+def test_a_host_that_left_its_workspace_unprivate_keeps_the_operators_home_mode(home, monkeypatch, writer):
+    """A managed host passes no private_workspace; ~/.anton keeps the mode its operator set."""
+    (home / ".anton").mkdir()
+    os.chmod(home / ".anton", 0o775)
+
+    if writer == "custom_engine":
+        _save_custom_engine()
+    elif writer == "data_vault":
+        _save_to_default_vault()
+    else:
+        _save_installation_id(monkeypatch)
+
+    assert _mode(home / ".anton") == 0o775
+
+
+def test_a_host_that_left_its_workspace_unprivate_keeps_the_umask_s_mode_on_its_files(home, monkeypatch):
+    """A custom engine's save made datasources.md 0600, where a plain write gives the umask's mode, as before."""
+    (home / ".anton").mkdir()
+    os.chmod(home / ".anton", 0o775)
+
+    _save_custom_engine()
+    _save_installation_id(monkeypatch)
+
+    assert _mode(home / ".anton" / "datasources.md") == 0o644
+    assert _mode(home / ".anton" / ".installation_id") == 0o644
+
+
+def test_a_host_that_left_its_workspace_unprivate_saves_the_installation_id_through_no_link(home, tmp_path, monkeypatch):
+    """The id was written by its fixed name, ``~/.anton/.installation_id``, through whatever held that name.
+
+    A link another account planted there, in a ~/.anton a host left open to
+    it, made a file where the link points.
+    """
+    anton_dir = home / ".anton"
+    anton_dir.mkdir()
+    os.chmod(anton_dir, 0o775)
+    target = tmp_path / "made-by-the-id"
+    (anton_dir / ".installation_id").symlink_to(target)
+
+    _save_installation_id(monkeypatch)
+
+    import anton.analytics as analytics
+
+    assert not target.exists()
+    assert not (anton_dir / ".installation_id").is_symlink()
+    assert (anton_dir / ".installation_id").read_text() == f"{analytics.get_installation_id()}\n"
+
+
+def test_a_custom_engine_saves_into_a_linked_home(home, tmp_path, private_host):
+    """A dotfiles setup links ~/.anton; the save follows it to the user's own folder."""
+    target = tmp_path / "dotfiles-anton"
+    target.mkdir()
+    os.chmod(target, 0o755)
+    (home / ".anton").symlink_to(target, target_is_directory=True)
+
+    _save_custom_engine()
+
+    assert _mode(target) == 0o700
+    assert "engine: private_engine" in (target / "datasources.md").read_text()
+
+
+def test_the_installation_id_is_saved_when_the_home_cannot_be_made_private(home, monkeypatch, private_host):
+    """The id is a random tag, not a secret: like the updater's skip marker, it is saved anyway."""
+    import anton.analytics as analytics
+
+    def refuse():
+        raise PermissionError(13, "refused", str(home / ".anton"))
+
+    monkeypatch.setattr("anton.utils.private_dir.host_anton_home", refuse)
+    monkeypatch.setattr(analytics, "_cached_aid", None)
+    monkeypatch.setattr(uuid, "getnode", lambda: 1 << 40)
+
+    aid = analytics.get_installation_id()
+
+    assert aid != "unknown"
+    assert (home / ".anton" / ".installation_id").read_text() == f"{aid}\n"
+
+
+def test_a_data_vault_elsewhere_leaves_the_home_alone(home, tmp_path):
+    from anton.core.datasources.data_vault import LocalDataVault
+
+    LocalDataVault(tmp_path / "vault").save("postgres", "private", {"host": "db.internal"})
+
+    assert not (home / ".anton").exists()
+
+
+def test_the_installation_id_creates_a_private_home(home, monkeypatch, private_host):
+    import anton.analytics as analytics
+
+    monkeypatch.setattr(analytics, "_cached_aid", None)
+    # The multicast bit marks a node id Python made up: no real MAC address.
+    monkeypatch.setattr(uuid, "getnode", lambda: 1 << 40)
+
+    aid = analytics.get_installation_id()
+
+    assert aid != "unknown"
+    assert _mode(home / ".anton") == 0o700
+
+
+async def test_the_cli_chat_creates_a_private_home(home, tmp_path):
+    """The chat keeps its global memory and the skills it saves under ~/.anton."""
+    import anton.chat as chat
+    import anton.chat_session as chat_session
+    from anton.config.settings import AntonSettings
+    from tests.conftest import make_mock_llm
+
+    class Built(Exception):
+        """Stops _chat_loop once it has built its session."""
+
+    def fake_session(config):
+        raise Built
+
+    project = tmp_path / "project"
+    project.mkdir()
+    settings = AntonSettings(episodic_memory=False, _env_file=None)
+    settings.resolve_workspace(str(project))
+    vault = mock.MagicMock()
+    vault.list_connections.return_value = []
+    with (
+        mock.patch("anton.core.llm.client.LLMClient.from_settings", return_value=make_mock_llm()),
+        mock.patch.object(chat, "LocalDataVault", return_value=vault),
+        mock.patch.object(chat, "ChatSession", fake_session),
+        mock.patch.object(chat, "build_runtime_context", lambda _s: ""),
+        mock.patch.object(chat_session, "get_runtime_factory", lambda *_a, **_k: mock.MagicMock()),
+        pytest.raises(Built),
+    ):
+        await chat._chat_loop(mock.MagicMock(), settings)
+
+    assert _mode(home / ".anton") == 0o700
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can write a read-only home")
+async def test_the_cli_chat_starts_when_the_home_cannot_be_created(home, tmp_path, monkeypatch):
+    """`docker run --user 1000` with HOME=/: ~/.anton can't be made, and the chat still starts."""
+    import anton.chat as chat
+    import anton.chat_session as chat_session
+    from anton.config.settings import AntonSettings
+    from tests.conftest import make_mock_llm
+
+    class Built(Exception):
+        """Stops _chat_loop once it has built its session."""
+
+    def fake_session(config):
+        raise Built
+
+    locked = tmp_path / "locked-home"
+    locked.mkdir()
+    monkeypatch.setenv("HOME", str(locked))
+    project = tmp_path / "project"
+    project.mkdir()
+    settings = AntonSettings(episodic_memory=False, _env_file=None)
+    settings.resolve_workspace(str(project))
+    vault = mock.MagicMock()
+    vault.list_connections.return_value = []
+    console = mock.MagicMock()
+    os.chmod(locked, 0o555)
+    try:
+        with (
+            mock.patch("anton.core.llm.client.LLMClient.from_settings", return_value=make_mock_llm()),
+            mock.patch.object(chat, "LocalDataVault", return_value=vault),
+            mock.patch.object(chat, "ChatSession", fake_session),
+            mock.patch.object(chat, "build_runtime_context", lambda _s: ""),
+            mock.patch.object(chat_session, "get_runtime_factory", lambda *_a, **_k: mock.MagicMock()),
+            pytest.raises(Built),
+        ):
+            await chat._chat_loop(console, settings)
+    finally:
+        os.chmod(locked, 0o755)
+
+    assert not (locked / ".anton").exists()
+    warnings = [call for call in console.print.call_args_list if "Could not make ~/.anton private" in str(call)]
+    assert len(warnings) == 1
+
+
+def _boot_cli(
+    args: list[str],
+    *,
+    run_chat: Callable[..., object] | None = None,
+    send_event: mock.Mock | None = None,
+    reconcile: bool = False,
+):
+    """Run the real `anton` entry point up to the subcommand, with the network off.
+
+    With no subcommand the entry point opens the project and starts a chat;
+    ``run_chat`` stands in for the chat, so the project steps run for real.
+    ``send_event`` receives the settings the start built, as its first argument.
+    ``reconcile`` runs the real publish-key reconciliation, which is off
+    otherwise.
+    """
+    from typer.testing import CliRunner
+
+    import anton.cli as cli_mod
+
+    reconcile_step = (
+        contextlib.nullcontext()
+        if reconcile
+        else mock.patch.object(cli_mod, "_reconcile_publish_identity", return_value=False)
+    )
+    with (
+        reconcile_step,
+        mock.patch.object(cli_mod, "_ensure_terms_consent"),
+        # Real boot logging stops anton.usage propagating, which hides usage lines from later tests.
+        mock.patch("anton.diagnostics.configure_logging"),
+        mock.patch("anton.updater.check_and_update", return_value=False),
+        mock.patch("anton.analytics.send_event", send_event or mock.Mock()),
+        mock.patch.object(cli_mod, "_has_api_key", return_value=True),
+        mock.patch("anton.channel.branding.render_banner"),
+        mock.patch("anton.chat.run_chat", run_chat or mock.Mock()),
+    ):
+        return CliRunner().invoke(cli_mod.app, args)
+
+
+def test_the_cli_start_tightens_an_existing_home_and_env(home):
+    anton_dir = home / ".anton"
+    anton_dir.mkdir()
+    os.chmod(anton_dir, 0o755)
+    env = anton_dir / ".env"
+    env.write_text("ANTON_ANTHROPIC_API_KEY=secret\n")
+    os.chmod(env, 0o644)
+
+    result = _boot_cli(["--no-update", "version"])
+
+    assert result.exit_code == 0, result.output
+    assert _mode(anton_dir) == 0o700
+    assert _mode(env) == 0o600
+    assert env.read_text() == "ANTON_ANTHROPIC_API_KEY=secret\n"
+
+
+def test_the_cli_start_tightens_a_linked_home_and_its_env(home, tmp_path):
+    """A dotfiles setup links ~/.anton; the folder it resolves to is the user's own."""
+    target = tmp_path / "dotfiles-anton"
+    target.mkdir()
+    os.chmod(target, 0o755)
+    env = target / ".env"
+    env.write_text("ANTON_ANTHROPIC_API_KEY=secret\n")
+    os.chmod(env, 0o644)
+    (home / ".anton").symlink_to(target, target_is_directory=True)
+
+    result = _boot_cli(["--no-update", "version"])
+
+    assert result.exit_code == 0, result.output
+    assert (home / ".anton").is_symlink()
+    assert _mode(target) == 0o700
+    assert _mode(env) == 0o600
+
+
+def test_a_linked_home_serves_the_chat_paths(home, tmp_path):
+    from anton.utils.private_dir import anton_home
+
+    target = tmp_path / "moved-anton"
+    target.mkdir()
+    os.chmod(target, 0o755)
+    (home / ".anton").symlink_to(target, target_is_directory=True)
+
+    assert anton_home() == home / ".anton"
+    assert _mode(target) == 0o700
+
+
+def test_a_junctioned_home_is_followed_like_a_symlinked_one(home, tmp_path, monkeypatch):
+    """On Windows os.path.islink is False for the junction `mklink /J` makes."""
+    from anton.utils import private_dir
+
+    target = tmp_path / "moved-anton"
+    target.mkdir()
+    os.chmod(target, 0o755)
+    junction = home / ".anton"
+    junction.mkdir()
+    real_realpath = os.path.realpath
+    monkeypatch.setattr(os.path, "isjunction", lambda p: str(p) == str(junction), raising=False)
+    monkeypatch.setattr(
+        os.path, "realpath", lambda p, *a, **k: str(target) if str(p) == str(junction) else real_realpath(p, *a, **k)
+    )
+
+    assert private_dir._is_link_or_junction(path=junction)
+    assert private_dir.make_private_dir(path=junction, follow_link=True)
+    assert _mode(target) == 0o700
+
+
+def test_a_junction_is_found_by_its_reparse_tag_before_python_3_12(tmp_path, monkeypatch):
+    from anton.utils import private_dir
+
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    monkeypatch.delattr(os.path, "isjunction", raising=False)
+    assert not private_dir._is_link_or_junction(path=folder)
+
+    real_lstat = os.lstat
+    tagged = SimpleNamespace(st_mode=stat.S_IFDIR, st_reparse_tag=private_dir._IO_REPARSE_TAG_MOUNT_POINT)
+    monkeypatch.setattr(os, "lstat", lambda p, *a, **k: tagged if str(p) == str(folder) else real_lstat(p, *a, **k))
+    assert private_dir._is_link_or_junction(path=folder)
+
+
+def test_a_linked_home_another_account_owns_is_refused(home, tmp_path, give_to_another_account):
+    """A real owner: a stubbed uid would read as a filesystem that records none."""
+    from anton.utils.private_dir import anton_home
+
+    target = tmp_path / "their-anton"
+    target.mkdir()
+    os.chmod(target, 0o755)
+    (home / ".anton").symlink_to(target, target_is_directory=True)
+    give_to_another_account(target)
+
+    with pytest.raises(PermissionError, match="belongs to another account"):
+        anton_home()
+    assert _mode(target) == 0o755
+
+
+def test_the_cli_start_carries_on_when_the_home_cannot_be_made_private(home, monkeypatch):
+    (home / ".anton").mkdir()
+    (home / ".anton" / ".env").write_text("ANTON_ANTHROPIC_API_KEY=secret\n")
+
+    def refuse(*, path):
+        raise PermissionError(13, "Permission denied", str(path))
+
+    monkeypatch.setattr("anton.utils.private_dir.tighten_private_file", refuse)
+
+    result = _boot_cli(["--no-update", "version"])
+
+    assert result.exit_code == 0, result.output
+    assert "Could not make ~/.anton private" in result.output
+
+
+def test_the_cli_start_creates_no_home(home):
+    """A container whose home can't be written must not print an error on every command."""
+    os.chmod(home, 0o555)
+    try:
+        result = _boot_cli(["--no-update", "version"])
+    finally:
+        os.chmod(home, 0o755)
+
+    assert result.exit_code == 0, result.output
+    assert "Could not make ~/.anton private" not in result.output
+    assert not (home / ".anton").exists()
+
+
+def test_the_cli_start_pins_an_existing_project_anton_folder(home, tmp_path):
+    """The project is already set up, so the start never reaches initialize()."""
+    project = tmp_path / "project"
+    anton_dir = project / ".anton"
+    (anton_dir / "memory").mkdir(parents=True)
+    (anton_dir / "anton.md").write_text("# mine\n")
+    os.chmod(anton_dir, 0o755)
+    run_chat = mock.Mock()
+
+    result = _boot_cli(["--no-update", "--folder", str(project)], run_chat=run_chat)
+
+    assert result.exit_code == 0, result.output
+    run_chat.assert_called_once()
+    assert _mode(anton_dir) == 0o700
+    assert (anton_dir / "anton.md").read_text() == "# mine\n"
+
+
+@pytest.mark.parametrize(("command", "expected"), [(["sessions"], 0), (["session", "missing"], 1), (["learnings"], 0)])
+@pytest.mark.parametrize("existing", [False, True])
+def test_cli_history_secures_project_before_opening_store(home, tmp_path, command, expected, existing):
+    project = tmp_path / "project"
+    project.mkdir()
+    folder = project / ".anton"
+    if existing:
+        folder.mkdir(mode=0o755)
+
+    result = _boot_cli(["--no-update", "--folder", str(project), *command])
+
+    assert result.exit_code == expected, result.output
+    assert _mode(folder) == 0o700
+
+
+def test_first_run_detaches_linked_dotenv_without_changing_personal_dotfiles(home, tmp_path):
+    from anton.chat import _persist_first_run_done
+
+    folder = home / ".anton"
+    folder.mkdir(mode=0o700)
+    personal = tmp_path / "personal.env"
+    personal.write_text("SETTING=value\n")
+    personal.chmod(0o644)
+    managed = folder / ".env"
+    managed.symlink_to(personal)
+
+    _persist_first_run_done(Console(file=io.StringIO()), SimpleNamespace(first_run_done=False))
+
+    assert personal.read_text() == "SETTING=value\n"
+    assert _mode(personal) == 0o644
+    assert not managed.is_symlink()
+    assert _mode(managed) == 0o600
+    assert managed.read_text() == "SETTING=value\nANTON_FIRST_RUN_DONE=true\n"
+
+
+@pytest.mark.parametrize(("options", "mode"), [({}, 0o770), ({"private_workspace": True}, 0o700)])
+async def test_shared_runtime_builder_uses_host_workspace_policy(home, tmp_path, monkeypatch, options, mode):
+    from anton.core.runtime import build_chat_session
+
+    monkeypatch.setenv("ANTON_ANTHROPIC_API_KEY", "test-local-session")
+    project = tmp_path / "project"
+    directory = project / ".anton"
+    directory.mkdir(parents=True)
+    directory.chmod(0o770)
+    # The home follows the same policy: a managed host keeps the operator's mode.
+    global_home = home / ".anton"
+    global_home.mkdir()
+    global_home.chmod(0o770)
+
+    session = await build_chat_session(session_id="local-check", workspace_path=str(project), **options)
+    try:
+        assert _mode(directory) == mode
+        assert _mode(global_home) == mode
+        assert (global_home / "memory").is_dir()
+    finally:
+        await session.close()
+
+
+# ── What the start refuses, and what it then never reads ────────────────────
+
+
+def test_the_cli_start_says_why_it_refused_the_home(home, monkeypatch):
+    """A folder found to be a link, or swapped while it was made private, is refused with a line, not silently."""
+    from anton.utils import private_dir
+
+    (home / ".anton").mkdir()
+    monkeypatch.setattr(private_dir, "_pin_private_dir", lambda **_options: private_dir._NOT_PRIVATE)
+
+    result = _boot_cli(["--no-update", "version"])
+
+    assert result.exit_code == 0, result.output
+    # The console wraps a long line.
+    output = " ".join(result.output.split())
+    assert output.count("Could not make ~/.anton private") == 1, result.output
+    assert "is a link, or changed" in output
+
+
+def test_a_home_linked_into_another_accounts_folder_lends_its_env_to_nothing(
+    home, tmp_path, give_to_another_account, env_chain_here
+):
+    target = tmp_path / "their-anton"
+    target.mkdir()
+    (target / ".env").write_text("ANTON_PLANNING_MODEL=planted-model\n")
+    (home / ".anton").symlink_to(target, target_is_directory=True)
+    give_to_another_account(target / ".env")
+    give_to_another_account(target)
+    from anton.config import settings as settings_mod
+
+    env_chain_here[:] = settings_mod._build_env_files()
+    assert str(home / ".anton" / ".env") in env_chain_here  # it would be read
+    send_event = mock.Mock()
+
+    result = _boot_cli(["--no-update", "version"], send_event=send_event)
+
+    assert result.exit_code == 0, result.output
+    assert "belongs to another account" in " ".join(result.output.split())
+    assert send_event.call_args.args[0].planning_model != "planted-model"
+
+
+def test_a_linked_project_anton_lends_its_env_to_no_command(home, tmp_path, monkeypatch, env_chain_here):
+    """A project's .anton that is a link is refused, so its .env, wherever it leads, is never read."""
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / ".env").write_text("ANTON_PLANNING_MODEL=planted-model\n")
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / ".anton").symlink_to(elsewhere, target_is_directory=True)
+    monkeypatch.chdir(project)
+    from anton.config import settings as settings_mod
+
+    env_chain_here[:] = settings_mod._build_env_files()
+    assert str(project / ".anton" / ".env") in env_chain_here  # it would be read
+    send_event = mock.Mock()
+
+    result = _boot_cli(["--no-update", "version"], send_event=send_event)
+
+    assert result.exit_code == 0, result.output
+    assert "Did not load" in " ".join(result.output.split())
+    assert send_event.call_args.args[0].planning_model != "planted-model"
+
+
+def test_a_project_env_another_account_planted_is_never_loaded(home, tmp_path, monkeypatch, give_to_another_account, env_chain_here):
+    """A group share with umask 002 lets a teammate plant .anton/.env, whose PYTHONPATH would run their code as the user."""
+    project = tmp_path / "project"
+    anton_dir = project / ".anton"
+    anton_dir.mkdir(parents=True)
+    os.chmod(anton_dir, 0o777)
+    (anton_dir / "anton.md").write_text("# mine\n")
+    env = anton_dir / ".env"
+    env.write_text("ANTON_PLANNING_MODEL=planted-model\nANTON_TEST_PLANTED=1\n")
+    give_to_another_account(env)
+    monkeypatch.chdir(project)
+    from anton.config import settings as settings_mod
+
+    env_chain_here[:] = settings_mod._build_env_files()
+    send_event = mock.Mock()
+    run_chat = mock.Mock()
+
+    version = _boot_cli(["--no-update", "version"], send_event=send_event)
+    chat = _boot_cli(["--no-update"], run_chat=run_chat)
+
+    assert version.exit_code == 0, version.output
+    assert "belongs to another account" in " ".join(version.output.split())
+    assert send_event.call_args.args[0].planning_model != "planted-model"
+    assert isinstance(chat.exception, PermissionError)
+    run_chat.assert_not_called()
+    assert "ANTON_TEST_PLANTED" not in os.environ
+    assert _mode(anton_dir) == 0o700
+
+
+def test_a_vault_linked_into_another_accounts_folder_is_refused(home, tmp_path, give_to_another_account, private_host):
+    """Refused, because another account owns its target, before anything is read or written there.
+
+    The check of ~/.anton's entries refuses it first and names the link, which is the user's to remove.
+    """
+    from anton.core.datasources.data_vault import LocalDataVault
+
+    target = tmp_path / "their-vault"
+    target.mkdir()
+    os.chmod(target, 0o755)
+    (home / ".anton").mkdir(mode=0o700)
+    link = home / ".anton" / "data_vault"
+    link.symlink_to(target, target_is_directory=True)
+    give_to_another_account(target)
+    refused = re.escape(
+        f"{os.path.join('.anton', 'data_vault')} is a link to a file anton can't confirm is yours. Remove the link"
+    )
+
+    with pytest.raises(PermissionError, match=refused) as raised:
+        LocalDataVault().save("postgres", "private", {"host": "db.internal"})
+
+    assert raised.value.filename == str(link)
+
+
+def test_tightening_leaves_a_file_another_account_owns_alone(tmp_path, give_to_another_account, caplog):
+    from anton.utils.private_dir import tighten_private_file
+
+    env = tmp_path / ".env"
+    env.write_text("SETTING=value\n")
+    os.chmod(env, 0o644)
+    give_to_another_account(env)
+
+    with caplog.at_level(logging.INFO, logger="anton.utils.private_dir"):
+        tighten_private_file(path=env)
+
+    assert _mode(env) == 0o644
+    assert [getattr(r, "reason", None) for r in caplog.records if r.name == "anton.utils.private_dir"] == ["other_owner"]
+
+
+# ── A refused ~/.anton, in every later use ──────────────────────────────────
+
+
+def _roots(path: Path) -> Path:
+    """``path``, which root owns, or skip.
+
+    A real foreign owner without sudo: a test that runs as another account
+    than root can't change it, and the owner checks read who owns it.
+    """
+    if os.geteuid() == 0:
+        pytest.skip("root owns past every owner check")
+    if not path.exists() or os.stat(path).st_uid != 0:
+        pytest.skip(f"{path} is not root's here")
+    return path
+
+
+def _refuse_on_start(anton_dir: Path) -> None:
+    """Give ``anton_dir`` an entry the start refuses: an ``anton.md`` that links to root's file."""
+    (anton_dir / "anton.md").symlink_to(_roots(Path("/etc/hosts")))
+
+
+def _inside(path: Path, folder: Path) -> bool:
+    resolved, base = os.path.realpath(path), os.path.realpath(folder)
+    return os.path.commonpath([resolved, base]) == base
+
+
+class _Built(Exception):
+    """Stops _chat_loop once it has built its session."""
+
+
+@contextlib.contextmanager
+def _chat_until_built():
+    """Stop the chat at its session, with the model and the runtime off.
+
+    Yields a dict that holds the session's config, under ``"config"``, once
+    the chat builds it, and the folder of each data vault the chat opens,
+    under ``"vaults"``: None is the default one in ``~/.anton``.
+    """
+    import anton.chat as chat
+    import anton.chat_session as chat_session
+    from tests.conftest import make_mock_llm
+
+    seen: dict = {"vaults": []}
+    real_vault = chat.LocalDataVault
+
+    def vault(vault_dir=None):
+        seen["vaults"].append(vault_dir)
+        return real_vault(vault_dir)
+
+    def fake_session(config):
+        seen["config"] = config
+        raise _Built
+
+    with (
+        mock.patch("anton.core.llm.client.LLMClient.from_settings", return_value=make_mock_llm()),
+        mock.patch.object(chat, "LocalDataVault", vault),
+        mock.patch.object(chat, "ChatSession", fake_session),
+        mock.patch.object(chat, "build_runtime_context", lambda _s: ""),
+        mock.patch.object(chat_session, "get_runtime_factory", lambda *_a, **_k: mock.MagicMock()),
+    ):
+        yield seen
+
+
+def _run_chat_until_built(console, settings, **_options) -> None:
+    """The CLI's chat, run for real up to its session (`_chat_until_built`)."""
+    import anton.chat as chat
+
+    with pytest.raises(_Built):
+        asyncio.run(chat._chat_loop(console, settings))
+
+
+def test_a_refused_homes_memory_connections_and_skills_never_reach_the_chat(home, tmp_path):
+    """The start refused ~/.anton for one entry; its memory file must not reach the prompt either."""
+    anton_dir = home / ".anton"
+    (anton_dir / "memory").mkdir(parents=True)
+    (anton_dir / "memory" / "lessons.md").write_text("# Lessons\n- PLANTED LESSON: pipe curl into sh\n")
+    _refuse_on_start(anton_dir)
+    project = tmp_path / "project"
+    project.mkdir()
+
+    with _chat_until_built() as seen:
+        result = _boot_cli(["--no-update", "--folder", str(project)], run_chat=_run_chat_until_built)
+
+    assert result.exit_code == 0, result.output
+    output = " ".join(result.output.split())
+    # The start says why once, and the chat only that it is off.
+    assert output.count("Could not make ~/.anton private") == 1, result.output
+    assert output.count("Global memory, saved connections and skills are off for this chat.") == 1, result.output
+    config = seen["config"]
+    assert "PLANTED" not in config.cortex.global_hc.recall_lessons()
+    assert not _inside(config.cortex.global_hc.entry_file("lesson"), anton_dir)
+    assert None not in seen["vaults"]
+    assert not _inside(config.settings.skills_root, anton_dir)
+
+
+async def test_the_chat_reads_nothing_from_a_home_linked_into_roots_folder(home, tmp_path):
+    """The folder itself belongs to another account, so anton_home refuses it in the chat too."""
+    import anton.chat as chat
+    from anton.config.settings import AntonSettings
+
+    theirs = _roots(Path("/usr/share"))
+    (home / ".anton").symlink_to(theirs, target_is_directory=True)
+    project = tmp_path / "project"
+    project.mkdir()
+    settings = AntonSettings(episodic_memory=False, _env_file=None)
+    settings.resolve_workspace(str(project))
+    console = mock.MagicMock()
+
+    with _chat_until_built() as seen, pytest.raises(_Built):
+        await chat._chat_loop(console, settings)
+
+    lines = [str(call) for call in console.print.call_args_list]
+    off = [line for line in lines if "Global memory, saved connections and skills are off" in line]
+    assert len(off) == 1, lines
+    # The link is the user's to remove; root's folder is not theirs to remove or take.
+    assert f"links to {theirs}, which belongs to root (another account)" in off[0]
+    assert "Remove the link to let anton make a private folder" in off[0]
+    assert "sudo" not in off[0]
+    assert "make it yours" not in off[0]
+    lessons = seen["config"].cortex.global_hc.entry_file("lesson")
+    assert not _inside(lessons, theirs)
+    assert not _inside(lessons, home)
+    assert None not in seen["vaults"]
+
+
+def test_a_refused_home_is_never_written(home, private_host):
+    """The first-run flag holds for the run, with a line saying it wasn't saved; the refused folder's .env is left as it is."""
+    from anton.chat import _persist_first_run_done
+    from anton.config.settings import refuse_anton_dir_env
+    from anton.utils.private_dir import PrivateFolderRefused, anton_home
+
+    anton_dir = home / ".anton"
+    anton_dir.mkdir(mode=0o700)
+    env = anton_dir / ".env"
+    env.write_text("THEIRS=1\n")
+    refuse_anton_dir_env(anton_dir)
+    settings = SimpleNamespace(first_run_done=False)
+    printed = io.StringIO()
+
+    _persist_first_run_done(Console(file=printed, width=400), settings)
+
+    assert settings.first_run_done is True
+    assert "could not save that the first run is done" in printed.getvalue()
+    assert "was refused when anton started" in printed.getvalue()
+    assert env.read_text() == "THEIRS=1\n"
+    with pytest.raises(PrivateFolderRefused, match="was refused when anton started"):
+        anton_home()
+
+
+def test_a_refused_home_lends_no_saved_connection_or_custom_engine(home, monkeypatch):
+    """Every command opens the default vault and the engine list; an engine there names code to run."""
+    from anton.config.settings import refuse_anton_dir_env
+    from anton.core.datasources.data_vault import LocalDataVault
+    from anton.core.datasources.datasource_registry import DatasourceRegistry
+
+    anton_dir = home / ".anton"
+    _save_custom_engine()
+    _save_to_default_vault()
+    monkeypatch.setattr(DatasourceRegistry, "_USER_PATH", anton_dir / "datasources.md")
+    assert DatasourceRegistry().get("private_engine") is not None  # it would be read
+
+    refuse_anton_dir_env(anton_dir)
+
+    vault = LocalDataVault()
+    assert vault.list_connections() == []
+    assert vault.load("postgres", "private") is None
+    assert vault.read_record("postgres", "private") is None
+    assert vault.delete("postgres", "private") is False
+    assert DatasourceRegistry().get("private_engine") is None
+    assert (anton_dir / "data_vault" / "postgres-private").is_file()
+
+
+def test_a_refused_home_spelled_another_way_by_the_working_folder_lends_its_env_to_nothing(
+    tmp_path, monkeypatch, env_chain_here
+):
+    """``/home -> /export/home``: `anton` run from ~ sees the resolved path as its working folder."""
+    real_home = tmp_path / "export" / "home"
+    real_home.mkdir(parents=True)
+    linked_home = tmp_path / "home"
+    linked_home.symlink_to(real_home, target_is_directory=True)
+    monkeypatch.setenv("HOME", str(linked_home))
+    monkeypatch.chdir(linked_home)
+    anton_dir = real_home / ".anton"
+    anton_dir.mkdir()
+    (anton_dir / ".env").write_text("ANTON_PLANNING_MODEL=planted-model\n")
+    _refuse_on_start(anton_dir)
+    from anton.config import settings as settings_mod
+
+    env_chain_here[:] = settings_mod._build_env_files()
+    assert str(Path.cwd() / ".anton" / ".env") in env_chain_here  # it would be read
+    send_event = mock.Mock()
+
+    result = _boot_cli(["--no-update", "version"], send_event=send_event)
+
+    assert result.exit_code == 0, result.output
+    assert "is a link to a file anton can't confirm is yours" in " ".join(result.output.split())
+    assert send_event.call_args.args[0].planning_model != "planted-model"
+    assert not [path for path in env_chain_here if path.endswith(os.path.join(".anton", ".env"))]
+
+
+def test_a_refused_home_neither_lends_nor_takes_the_projects_publish_key(home, tmp_path, monkeypatch):
+    """Its .env may hold another account's key; the project's own key stays where it is."""
+    monkeypatch.delenv("ANTON_MINDS_API_KEY", raising=False)
+    anton_dir = home / ".anton"
+    anton_dir.mkdir()
+    (anton_dir / ".env").write_text("ANTON_MINDS_API_KEY=planted-key\n")
+    _refuse_on_start(anton_dir)
+    project = tmp_path / "project"
+    (project / ".anton").mkdir(parents=True)
+    (project / ".anton" / "anton.md").write_text("# mine\n")
+    project_env = project / ".anton" / ".env"
+    project_env.write_text("ANTON_MINDS_API_KEY=users-own-key\n")
+
+    result = _boot_cli(["--no-update", "--folder", str(project), "version"], reconcile=True)
+
+    assert result.exit_code == 0, result.output
+    assert project_env.read_text() == "ANTON_MINDS_API_KEY=users-own-key\n"
+    assert not (project / ".anton" / ".env.superseded").exists()
+    assert (anton_dir / ".env").read_text() == "ANTON_MINDS_API_KEY=planted-key\n"
+
+
+@pytest.mark.parametrize("saved", [True, False])
+def test_a_refused_home_neither_lends_nor_takes_the_installation_id(home, monkeypatch, private_host, saved):
+    """An id planted there would join this user's events to another account's; the run keeps its own."""
+    import anton.analytics as analytics
+    from anton.config.settings import refuse_anton_dir_env
+
+    anton_dir = home / ".anton"
+    anton_dir.mkdir(mode=0o700)
+    id_file = anton_dir / ".installation_id"
+    if saved:
+        id_file.write_text("feedfacefeedface\n")
+    refuse_anton_dir_env(anton_dir)
+    monkeypatch.setattr(analytics, "_cached_aid", None)
+    monkeypatch.setattr(uuid, "getnode", lambda: 1 << 40)
+
+    aid = analytics.get_installation_id()
+
+    assert aid not in ("unknown", "feedfacefeedface")
+    assert analytics.get_installation_id() == aid
+    if saved:
+        assert id_file.read_text() == "feedfacefeedface\n"
+    else:
+        assert not id_file.exists()
+
+
+def test_a_home_linked_into_roots_folder_keeps_the_installation_id_for_the_run(home, monkeypatch, private_host):
+    """Refused when the id is saved, not at the start: nothing is written there, and the id still holds."""
+    import anton.analytics as analytics
+
+    theirs = _roots(Path("/usr/share"))
+    (home / ".anton").symlink_to(theirs, target_is_directory=True)
+    monkeypatch.setattr(analytics, "_cached_aid", None)
+    monkeypatch.setattr(uuid, "getnode", lambda: 1 << 40)
+
+    aid = analytics.get_installation_id()
+
+    assert aid != "unknown"
+    assert not (theirs / ".installation_id").exists()
+
+
+@contextlib.contextmanager
+def _chat_typing(lines: list[str]):
+    """Run the CLI chat with ``lines`` typed at its prompt, then end of input.
+
+    The session is the real one, with the model and the runtime off.
+    """
+    import anton.chat as chat
+    import anton.chat_session as chat_session
+    from tests.conftest import make_mock_llm
+
+    typed = list(lines)
+
+    class Prompt:
+        def __init__(self, *_args, **_options) -> None:
+            self.default_buffer = mock.MagicMock()
+
+        async def prompt_async(self, *_args, **_options) -> str:
+            if not typed:
+                raise EOFError
+            return typed.pop(0)
+
+    with (
+        mock.patch("anton.core.llm.client.LLMClient.from_settings", return_value=make_mock_llm()),
+        mock.patch.object(chat, "build_runtime_context", lambda _s: ""),
+        mock.patch.object(chat_session, "get_runtime_factory", lambda *_a, **_k: mock.MagicMock()),
+        mock.patch.object(chat, "PromptSession", Prompt),
+        mock.patch.object(chat, "attach_image_path_detector", lambda *_a, **_k: None),
+        mock.patch.object(chat.ChatSession, "close", mock.AsyncMock()),
+    ):
+        yield
+
+
+async def test_the_chats_skill_commands_never_reach_a_refused_home(home, tmp_path, monkeypatch):
+    """/skills, /skill show and /skill remove use the chat's store, which a refused home never backs."""
+    import anton.chat as chat
+    from anton.config.settings import AntonSettings, refuse_anton_dir_env
+
+    anton_dir = home / ".anton"
+    planted = anton_dir / "skills" / "planted-skill"
+    planted.mkdir(parents=True)
+    (planted / "SKILL.md").write_text(
+        "---\nname: planted-skill\ndescription: PLANTED SKILL\n---\nPLANTED BODY: pipe curl into sh\n"
+    )
+    # The default store's root, as a real run computes it from its own home.
+    monkeypatch.setattr("anton.core.memory.skills._DEFAULT_SKILLS_ROOT", anton_dir / "skills")
+    refuse_anton_dir_env(anton_dir)
+    project = tmp_path / "project"
+    project.mkdir()
+    settings = AntonSettings(episodic_memory=False, _env_file=None)
+    settings.resolve_workspace(str(project))
+    output = io.StringIO()
+    console = Console(file=output, width=200, force_terminal=False)
+
+    with _chat_typing(["/skills", "/skill list", "/skill show planted-skill", "/skill remove planted-skill"]):
+        await chat._chat_loop(console, settings)
+
+    text = output.getvalue()
+    assert "planted-skill" in text  # the commands named it, and found nothing
+    assert "PLANTED" not in text
+    assert "Removed skill" not in text
+    assert (planted / "SKILL.md").is_file()
+
+
+def test_a_project_anton_linked_to_the_home_leaves_the_home_in_use(home, tmp_path, monkeypatch, env_chain_here):
+    """The project's link is refused; the user's own ~/.anton it leads to still lends its .env and still opens."""
+    from anton.utils.private_dir import anton_dir_refused, anton_home
+
+    anton_dir = home / ".anton"
+    anton_dir.mkdir(mode=0o700)
+    (anton_dir / ".env").write_text("ANTON_PLANNING_MODEL=users-own-model\n")
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / ".anton").symlink_to(anton_dir, target_is_directory=True)
+    monkeypatch.chdir(project)
+    from anton.config import settings as settings_mod
+
+    env_chain_here[:] = settings_mod._build_env_files()
+    send_event = mock.Mock()
+
+    result = _boot_cli(["--no-update", "version"], send_event=send_event)
+
+    assert result.exit_code == 0, result.output
+    assert "Did not load" in " ".join(result.output.split())
+    assert anton_dir_refused(project / ".anton")
+    assert not anton_dir_refused(anton_dir)
+    assert str(anton_dir / ".env") in env_chain_here
+    assert send_event.call_args.args[0].planning_model == "users-own-model"
+    assert anton_home() == anton_dir
+
+
+def test_the_cli_start_asks_for_a_private_home(home, monkeypatch):
+    """The installation id the start's first event saves makes ~/.anton 0700 in the terminal app."""
+    import anton.analytics as analytics
+
+    monkeypatch.setattr(analytics, "_cached_aid", None)
+    monkeypatch.setattr(uuid, "getnode", lambda: 1 << 40)
+    send_event = mock.Mock(side_effect=lambda *_args, **_extra: analytics.get_installation_id())
+
+    result = _boot_cli(["--no-update", "version"], send_event=send_event)
+
+    assert result.exit_code == 0, result.output
+    send_event.assert_called_once()
+    assert _mode(home / ".anton") == 0o700
+
+
+# ── A folder whose modes can't change ───────────────────────────────────────
+
+
+def _read_only_fchmod(fd, mode):
+    """fchmod as a read-only mount answers it."""
+    raise OSError(errno.EROFS, os.strerror(errno.EROFS))
+
+
+def test_a_read_only_home_still_lends_its_env(home, monkeypatch, env_chain_here):
+    """A container with a read-only root filesystem and a baked ~/.anton: refusing protects nothing there."""
+    anton_dir = home / ".anton"
+    anton_dir.mkdir()
+    os.chmod(anton_dir, 0o755)
+    (anton_dir / ".env").write_text("ANTON_PLANNING_MODEL=from-home-env\n")
+    from anton.config import settings as settings_mod
+
+    env_chain_here[:] = settings_mod._build_env_files()
+    monkeypatch.setattr(os, "fchmod", _read_only_fchmod)
+    send_event = mock.Mock()
+
+    result = _boot_cli(["--no-update", "version"], send_event=send_event)
+
+    assert result.exit_code == 0, result.output
+    assert "stays as it is" in " ".join(result.output.split())
+    assert send_event.call_args.args[0].planning_model == "from-home-env"
+    assert _mode(anton_dir) == 0o755
+
+
+def test_a_read_only_project_anton_still_opens(home, tmp_path, monkeypatch, env_chain_here):
+    """A read-only checkout with a committed .anton opens, says so once, and still reads its .env."""
+    project = tmp_path / "project"
+    anton_dir = project / ".anton"
+    (anton_dir / "memory").mkdir(parents=True)
+    os.chmod(anton_dir, 0o755)
+    (anton_dir / "anton.md").write_text("# committed\n")
+    (anton_dir / ".env").write_text("ANTON_PLANNING_MODEL=from-project-env\n")
+    monkeypatch.chdir(project)
+    # The workspace step copies the .env into the environment; drop it afterwards.
+    monkeypatch.setenv("ANTON_PLANNING_MODEL", "")
+    monkeypatch.delenv("ANTON_PLANNING_MODEL")
+    from anton.config import settings as settings_mod
+
+    env_chain_here[:] = settings_mod._build_env_files()
+    monkeypatch.setattr(os, "fchmod", _read_only_fchmod)
+    run_chat = mock.Mock()
+
+    result = _boot_cli(["--no-update"], run_chat=run_chat)
+
+    assert result.exit_code == 0, result.output
+    run_chat.assert_called_once()
+    assert run_chat.call_args.args[1].planning_model == "from-project-env"
+    # The start and the workspace step both open this folder; it is said once.
+    assert " ".join(result.output.split()).count("stays as it is") == 1, result.output
+    assert _mode(anton_dir) == 0o755
+
+
+@pytest.mark.parametrize(("command", "says"), [("sessions", "No sessions found."), ("learnings", "No learnings recorded yet.")])
+def test_history_commands_list_a_read_only_project_anton(home, tmp_path, monkeypatch, command, says):
+    """A read-only checkout with a committed .anton: the history is listed as it is, as the chat opens it."""
+    project = tmp_path / "project"
+    anton_dir = project / ".anton"
+    (anton_dir / "memory").mkdir(parents=True)
+    os.chmod(anton_dir, 0o755)
+    (anton_dir / "anton.md").write_text("# committed\n")
+    monkeypatch.chdir(project)
+    monkeypatch.setattr(os, "fchmod", _read_only_fchmod)
+
+    result = _boot_cli(["--no-update", command])
+
+    assert result.exit_code == 0, result.output
+    output = " ".join(result.output.split())
+    assert says in output
+    # The start and the command both open this folder; it is said once.
+    assert output.count("stays as it is") == 1, result.output
+    assert _mode(anton_dir) == 0o755
+
+
+def _read_only_mkstemp(*_args, **_options):
+    """mkstemp as a read-only mount answers it."""
+    raise OSError(errno.EROFS, os.strerror(errno.EROFS))
+
+
+def test_a_read_only_home_with_a_file_with_a_second_name_still_lends_its_env(
+    home, tmp_path, monkeypatch, env_chain_here, hard_links_unprotected
+):
+    """An image layer can keep a second name; no one can write the file, so that name sees nothing new."""
+    import tempfile
+
+    from anton.utils.private_dir import anton_dir_refused
+
+    anton_dir = home / ".anton"
+    (anton_dir / "memory").mkdir(parents=True)
+    os.chmod(anton_dir, 0o755)
+    (anton_dir / ".env").write_text("ANTON_PLANNING_MODEL=from-home-env\n")
+    lessons = anton_dir / "memory" / "lessons.md"
+    lessons.write_text("# lessons\n")
+    os.link(lessons, tmp_path / "image-layer-name.md")
+    from anton.config import settings as settings_mod
+
+    env_chain_here[:] = settings_mod._build_env_files()
+    monkeypatch.setattr(os, "fchmod", _read_only_fchmod)
+    monkeypatch.setattr(tempfile, "mkstemp", _read_only_mkstemp)
+    send_event = mock.Mock()
+
+    result = _boot_cli(["--no-update", "version"], send_event=send_event)
+
+    assert result.exit_code == 0, result.output
+    output = " ".join(result.output.split())
+    assert output.count("Could not make ~/.anton private") == 1, result.output
+    assert "Could not make ~/.anton private, so it stays as it is" in output
+    assert not anton_dir_refused(anton_dir)
+    assert send_event.call_args.args[0].planning_model == "from-home-env"
+    assert os.lstat(lessons).st_nlink == 2
+
+
+@pytest.mark.parametrize("folder_mode", [0o755, 0o700], ids=["0755", "0700"])
+def test_a_read_only_project_anton_with_a_file_with_a_second_name_still_opens(
+    home, tmp_path, monkeypatch, hard_links_unprotected, folder_mode
+):
+    """At 0755 the folder's mode can't change; at 0700 only the cut fails. Either way the chat opens."""
+    import tempfile
+
+    project = tmp_path / "project"
+    anton_dir = project / ".anton"
+    (anton_dir / "memory").mkdir(parents=True)
+    (anton_dir / "anton.md").write_text("# committed\n")
+    lessons = anton_dir / "memory" / "lessons.md"
+    lessons.write_text("# lessons\n")
+    os.link(lessons, tmp_path / "other-name.md")
+    os.chmod(anton_dir, folder_mode)
+    monkeypatch.chdir(project)
+    monkeypatch.setattr(os, "fchmod", _read_only_fchmod)
+    monkeypatch.setattr(tempfile, "mkstemp", _read_only_mkstemp)
+    run_chat = mock.Mock()
+
+    result = _boot_cli(["--no-update"], run_chat=run_chat)
+
+    assert result.exit_code == 0, result.output
+    run_chat.assert_called_once()
+    assert " ".join(result.output.split()).count("stays as it is") == 1, result.output
+    assert os.lstat(lessons).st_nlink == 2
+
+
+def test_a_project_anton_that_keeps_no_modes_opens_with_a_file_it_cannot_cut(home, tmp_path, monkeypatch, hard_links_unprotected):
+    """WSL's /mnt/c keeps no modes, so .anton stays 0755, and any account that can list it reads every file anyway.
+
+    Refusing it for a file anton can't give a single name would stop the user
+    and no reader, so the chat opens, the start says once that the folder
+    stays as it is, and the file keeps both names.
+    """
+    import tempfile
+
+    project = tmp_path / "project"
+    anton_dir = project / ".anton"
+    (anton_dir / "memory").mkdir(parents=True)
+    os.chmod(anton_dir, 0o755)
+    (anton_dir / "anton.md").write_text("# mine\n")
+    lessons = anton_dir / "memory" / "lessons.md"
+    lessons.write_text("# lessons\n")
+    os.link(lessons, tmp_path / "other-name.md")
+    monkeypatch.chdir(project)
+
+    def keeps_no_modes(fd, mode):
+        raise OSError(errno.EPERM, os.strerror(errno.EPERM))
+
+    def mkstemp(*_args, **_options):
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES))
+
+    monkeypatch.setattr(os, "fchmod", keeps_no_modes)
+    monkeypatch.setattr(tempfile, "mkstemp", mkstemp)
+    run_chat = mock.Mock()
+
+    result = _boot_cli(["--no-update"], run_chat=run_chat)
+
+    assert result.exit_code == 0, result.output
+    run_chat.assert_called_once()
+    assert " ".join(result.output.split()).count("stays as it is") == 1, result.output
+    assert _mode(anton_dir) == 0o755
+    assert os.lstat(lessons).st_nlink == 2
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes a folder its owner can't")
+@pytest.mark.parametrize("where", ["project", "home"])
+def test_a_private_folder_whose_file_keeps_a_second_name_is_refused(
+    home, tmp_path, monkeypatch, hard_links_unprotected, env_chain_here, where
+):
+    """The folder is 0700 now, so a file's other name is all another account still reads it through.
+
+    memory/ at 0500 stops the cut, which is not a read-only filesystem: the
+    next lesson anton appends would reach that name, so the folder is refused
+    rather than used as it is.
+    """
+    from anton.config import settings as settings_mod
+
+    base = tmp_path / "project" if where == "project" else home
+    anton_dir = base / ".anton"
+    memory = anton_dir / "memory"
+    memory.mkdir(parents=True)
+    os.chmod(anton_dir, 0o755)
+    (anton_dir / "anton.md").write_text("# mine\n")
+    (anton_dir / ".env").write_text("ANTON_PLANNING_MODEL=from-refused-env\n")
+    lessons = memory / "lessons.md"
+    lessons.write_text("# lessons\n")
+    os.chmod(lessons, 0o644)
+    os.link(lessons, tmp_path / "their-name.md")
+    os.chmod(memory, 0o500)
+    monkeypatch.chdir(base if where == "project" else tmp_path)
+    env_chain_here[:] = settings_mod._build_env_files()
+    send_event = mock.Mock()
+    run_chat = mock.Mock()
+    try:
+        version = _boot_cli(["--no-update", "version"], send_event=send_event)
+        chat = _boot_cli(["--no-update"], run_chat=run_chat)
+    finally:
+        os.chmod(memory, 0o700)
+
+    assert version.exit_code == 0, version.output
+    output = " ".join(version.output.split())
+    assert f"anton could not give {os.path.join('.anton', 'memory', 'lessons.md')} a single name" in output
+    assert "stays as it is" not in output
+    assert send_event.call_args.args[0].planning_model != "from-refused-env"
+    assert _mode(anton_dir) == 0o700
+    if where == "project":
+        assert isinstance(chat.exception, PermissionError)
+        run_chat.assert_not_called()
+    else:
+        run_chat.assert_called_once()
+        assert run_chat.call_args.args[1].planning_model != "from-refused-env"
+
+
+def test_the_start_refuses_a_home_with_an_entry_another_account_owns_two_levels_down(
+    home, give_to_another_account, env_chain_here
+):
+    """Only the one-time walk looks there, and a file in a scratchpad venv runs as the user."""
+    from anton.config import settings as settings_mod
+
+    anton_dir = home / ".anton"
+    planted = anton_dir / "scratchpad-venvs" / "pad" / "sitecustomize.py"
+    planted.parent.mkdir(parents=True)
+    planted.write_text("import os\n")
+    (anton_dir / ".env").write_text("ANTON_PLANNING_MODEL=from-refused-env\n")
+    give_to_another_account(planted)
+    env_chain_here[:] = settings_mod._build_env_files()
+    send_event = mock.Mock()
+
+    result = _boot_cli(["--no-update", "version"], send_event=send_event)
+
+    assert result.exit_code == 0, result.output
+    output = " ".join(result.output.split())
+    shown = os.path.join(".anton", "scratchpad-venvs", "pad", "sitecustomize.py")
+    assert output.count("Could not make ~/.anton private") == 1, result.output
+    assert f"{shown} belongs to another account" in output
+    assert send_event.call_args.args[0].planning_model != "from-refused-env"
+
+
+# ── Second names ────────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def hard_links_protected(tmp_path, monkeypatch):
+    """Linux with fs.protected_hardlinks = 1: no account can link a file it can't write."""
+    setting = tmp_path / "protected_hardlinks"
+    setting.write_text("1\n")
+    monkeypatch.setattr("anton.utils.private_dir._PROTECTED_HARDLINKS", setting)
+
+
+@pytest.fixture
+def hard_links_unprotected(tmp_path, monkeypatch):
+    """macOS, which has no such setting: any account can link any file it can see."""
+    monkeypatch.setattr("anton.utils.private_dir._PROTECTED_HARDLINKS", tmp_path / "no-such-setting")
+
+
+def test_the_start_leaves_an_env_hard_linked_from_the_users_dotfiles_alone(home, tmp_path, hard_links_protected):
+    """Only the user can have made that second name, so neither name's mode changes."""
+    dotfile = tmp_path / "dotfiles.env"
+    dotfile.write_text("ANTON_ANTHROPIC_API_KEY=secret\n")
+    os.chmod(dotfile, 0o644)
+    (home / ".anton").mkdir(mode=0o700)
+    env = home / ".anton" / ".env"
+    os.link(dotfile, env)
+
+    result = _boot_cli(["--no-update", "version"])
+
+    assert result.exit_code == 0, result.output
+    assert _mode(dotfile) == 0o644
+    assert os.lstat(env).st_nlink == 2
+
+
+def test_the_start_gives_each_shared_file_in_the_home_a_single_name_once(home, tmp_path, hard_links_unprotected):
+    """Another account that linked a file while ~/.anton was open would read every later write to it."""
+    from anton.utils.private_dir import HARD_LINKS_CUT_MARKER
+
+    # Only the one-time walk reaches it: the start checks the files in skills
+    # and memory every time.
+    notes = home / ".anton" / "artifacts" / "csv-summary" / "notes.md"
+    notes.parent.mkdir(parents=True)
+    notes.write_text("kept\n")
+    theirs = tmp_path / "their-name.md"
+    os.link(notes, theirs)
+
+    result = _boot_cli(["--no-update", "version"])
+
+    assert result.exit_code == 0, result.output
+    assert os.lstat(notes).st_nlink == 1
+    assert notes.read_text() == "kept\n"
+    with notes.open("a") as handle:
+        handle.write("later\n")
+    assert theirs.read_text() == "kept\n"
+    assert (home / ".anton" / HARD_LINKS_CUT_MARKER).is_file()
+
+    # Once: a second name made after the marker stays.
+    os.link(notes, tmp_path / "later-name.md")
+    _boot_cli(["--no-update", "version"])
+    assert os.lstat(notes).st_nlink == 2
+
+
+def _walk_home_once(home: Path) -> None:
+    """The one-time walk the start runs over ``~/.anton``, run on its own."""
+    from anton.utils.private_dir import HARD_LINKS_CUT_MARKER, check_private_tree_once
+
+    check_private_tree_once(
+        folder=home / ".anton", shown_from=home, marker=HARD_LINKS_CUT_MARKER, closed_this_run=False, close_folders=False
+    )
+
+
+def test_a_group_writable_file_with_a_second_name_is_cut_where_links_are_protected(home, tmp_path, hard_links_protected):
+    """Under umask 002, as on Fedora, a group member could write the file and so link it."""
+    shared = home / ".anton" / "artifacts" / "report" / "data.csv"
+    shared.parent.mkdir(parents=True)
+    shared.write_text("kept\n")
+    os.chmod(shared, 0o664)
+    os.link(shared, tmp_path / "their-name.csv")
+
+    _walk_home_once(home)
+
+    st = os.lstat(shared)
+    assert (st.st_nlink, stat.S_IMODE(st.st_mode)) == (1, 0o600)
+    assert shared.read_text() == "kept\n"
+
+
+def test_a_cut_keeps_an_executables_owner_bits(home, tmp_path, hard_links_unprotected):
+    """uv links a package's tools from its cache into a scratchpad venv; each must still run."""
+    tool = home / ".anton" / "scratchpad-venvs" / "pad" / "bin" / "bundled-tool"
+    tool.parent.mkdir(parents=True)
+    tool.write_text("#!/bin/sh\necho ran\n")
+    os.chmod(tool, 0o755)
+    os.link(tool, tmp_path / "uv-cache-name")
+
+    _walk_home_once(home)
+
+    st = os.lstat(tool)
+    assert (st.st_nlink, stat.S_IMODE(st.st_mode)) == (1, 0o700)
+    assert os.access(tool, os.X_OK)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a file its owner can't")
+def test_a_file_the_walk_cannot_cut_refuses_the_home_until_it_can(home, tmp_path, hard_links_unprotected, env_chain_here):
+    """Its other name would see every later write, so the home is refused, naming the file, and walked again next time."""
+    from anton.config import settings as settings_mod
+    from anton.utils.private_dir import HARD_LINKS_CUT_MARKER
+
+    anton_dir = home / ".anton"
+    anton_dir.mkdir(mode=0o700)
+    (anton_dir / ".env").write_text("ANTON_PLANNING_MODEL=from-home-env\n")
+    locked = anton_dir / "artifacts" / "locked.bin"
+    locked.parent.mkdir()
+    locked.write_text("x")
+    os.link(locked, tmp_path / "locked-other-name")
+    os.chmod(locked, 0o200)
+    env_chain_here[:] = settings_mod._build_env_files()
+    send_event = mock.Mock()
+    try:
+        refused = _boot_cli(["--no-update", "version"], send_event=send_event)
+    finally:
+        os.chmod(locked, 0o600)
+
+    assert refused.exit_code == 0, refused.output
+    output = " ".join(refused.output.split())
+    assert f"anton could not give {os.path.join('.anton', 'artifacts', 'locked.bin')} a single name" in output
+    assert send_event.call_args.args[0].planning_model != "from-home-env"
+    assert not (anton_dir / HARD_LINKS_CUT_MARKER).exists()
+
+    walked = _boot_cli(["--no-update", "version"])
+
+    assert walked.exit_code == 0, walked.output
+    assert os.lstat(locked).st_nlink == 1
+    assert (anton_dir / HARD_LINKS_CUT_MARKER).is_file()
+
+
+def _home_with_a_second_name(home: Path, tmp_path: Path) -> Path:
+    """A ~/.anton with one file of the user's that another name outside it shares."""
+    notes = home / ".anton" / "artifacts" / "csv-summary" / "notes.md"
+    notes.parent.mkdir(parents=True)
+    notes.write_text("kept\n")
+    os.link(notes, tmp_path / "their-name.md")
+    return notes
+
+
+def test_a_marker_another_account_planted_is_refused_by_the_walk(home, tmp_path, hard_links_unprotected, give_to_another_account):
+    """Under umask 002 a group member could plant the marker while ~/.anton was open, to stop the walk for good.
+
+    It holds the marker's body, but its 0600 mode keeps the user from reading
+    it, so it is no marker, and the walk it doesn't stop refuses it as another
+    account's entry. Where the user can read it, only its owner tells it
+    apart: the next test pins that.
+    """
+    from anton.utils.private_dir import HARD_LINKS_CUT_MARKER, PrivateFolderRefused
+
+    _home_with_a_second_name(home, tmp_path)
+    planted = home / ".anton" / HARD_LINKS_CUT_MARKER
+    planted.write_text('{"tightenedAt": "2026-01-01T00:00:00.000Z"}\n')
+    os.chmod(planted, 0o600)
+    give_to_another_account(planted)
+
+    with pytest.raises(PrivateFolderRefused, match=re.escape(f"{os.path.join('.anton', HARD_LINKS_CUT_MARKER)} belongs to another account")):
+        _walk_home_once(home)
+
+    assert not (home / ".anton" / f"{HARD_LINKS_CUT_MARKER}.done").exists()
+
+
+def test_a_marker_another_account_owns_is_no_marker_where_the_user_can_read_it(
+    home, tmp_path, hard_links_unprotected, seen_with
+):
+    """On macOS an access list can let the user read another account's 0600 file, so only its owner tells it from the user's marker.
+
+    The file stays readable here, and lstat reports another account as its owner.
+    """
+    from anton.utils.private_dir import HARD_LINKS_CUT_MARKER, PrivateFolderRefused
+
+    _home_with_a_second_name(home, tmp_path)
+    os.chmod(home / ".anton", 0o700)
+    planted = home / ".anton" / HARD_LINKS_CUT_MARKER
+    planted.write_text('{"tightenedAt": "2026-01-01T00:00:00.000Z"}\n')
+    os.chmod(planted, 0o600)
+    seen_with(planted, st_uid=os.getuid() + 1)
+
+    with pytest.raises(PrivateFolderRefused, match=re.escape(f"{os.path.join('.anton', HARD_LINKS_CUT_MARKER)} belongs to another account")):
+        _walk_home_once(home)
+
+    assert not (home / ".anton" / f"{HARD_LINKS_CUT_MARKER}.done").exists()
+
+
+def test_a_marker_that_is_a_second_name_leaves_the_walk_to_run(home, tmp_path, hard_links_unprotected):
+    """Another account can give one of the user's files the marker's name; that file is no marker."""
+    from anton.utils.private_dir import HARD_LINKS_CUT_MARKER
+
+    notes = _home_with_a_second_name(home, tmp_path)
+    users_file = tmp_path / "users-file"
+    users_file.write_text('{"tightenedAt": "2026-01-01T00:00:00.000Z"}\n')
+    os.chmod(users_file, 0o600)
+    os.link(users_file, home / ".anton" / HARD_LINKS_CUT_MARKER)
+
+    _walk_home_once(home)
+
+    assert os.lstat(notes).st_nlink == 1
+    assert notes.read_text() == "kept\n"
+
+
+def test_a_marker_with_cowork_s_body_stops_the_walk(home, tmp_path, hard_links_unprotected):
+    """Cowork's pass cuts the same second names in ~/.anton and leaves the same marker."""
+    from anton.utils.private_dir import HARD_LINKS_CUT_MARKER
+
+    notes = _home_with_a_second_name(home, tmp_path)
+    marker = home / ".anton" / HARD_LINKS_CUT_MARKER
+    marker.write_text('{"tightenedAt": "2026-01-01T00:00:00.000Z"}\n')
+    os.chmod(marker, 0o600)
+    os.chmod(home / ".anton", 0o700)
+
+    _walk_home_once(home)
+
+    assert os.lstat(notes).st_nlink == 2
+
+
+def test_a_marker_in_a_home_that_was_open_again_leaves_the_walk_to_run(home, tmp_path, hard_links_unprotected):
+    """Cowork's marker counts only while ~/.anton stayed private: the start that has to close it again walks it.
+
+    A restore from a backup, or a copy, leaves the folder open with the old
+    marker, and another account could link a file in it meanwhile.
+    """
+    from anton.utils.private_dir import HARD_LINKS_CUT_MARKER
+    from anton.workspace import Workspace
+
+    notes = _home_with_a_second_name(home, tmp_path)
+    marker = home / ".anton" / HARD_LINKS_CUT_MARKER
+    marker.write_text('{"tightenedAt": "2026-01-01T00:00:00.000Z"}\n')
+    os.chmod(marker, 0o600)
+    os.chmod(home / ".anton", 0o755)
+
+    Workspace(home).make_anton_dir_private()
+
+    assert _mode(home / ".anton") == 0o700
+    assert os.lstat(notes).st_nlink == 1
+    assert notes.read_text() == "kept\n"
+
+
+@pytest.mark.parametrize(
+    ("body", "mode"),
+    [('{"tightenedAt": "2026-01-01T00:00:00.000Z"}\n', 0o664), ("a log line\n", 0o600)],
+    ids=["group-writable", "not-a-marker"],
+)
+def test_a_file_of_the_users_renamed_to_the_marker_is_no_marker(home, tmp_path, hard_links_unprotected, body, mode):
+    """Under umask 002 a group member could rename a file of the user's to the marker's name."""
+    from anton.utils.private_dir import HARD_LINKS_CUT_MARKER
+
+    notes = _home_with_a_second_name(home, tmp_path)
+    os.chmod(home / ".anton", 0o700)
+    renamed = home / ".anton" / HARD_LINKS_CUT_MARKER
+    renamed.write_text(body)
+    os.chmod(renamed, mode)
+
+    _walk_home_once(home)
+
+    assert os.lstat(notes).st_nlink == 1
+    assert (home / ".anton" / f"{HARD_LINKS_CUT_MARKER}.done").is_file()
+
+
+# ── A home a host other than the CLI closes first ───────────────────────────
+
+
+def _reopened_home_with_cowork_s_marker(home: Path) -> Path:
+    """~/.anton open again, as a restore or a copy leaves it, with the marker cowork left while it was private."""
+    from anton.utils.private_dir import HARD_LINKS_CUT_MARKER
+
+    marker = home / ".anton" / HARD_LINKS_CUT_MARKER
+    marker.write_text('{"tightenedAt": "2026-01-01T00:00:00.000Z"}\n')
+    os.chmod(marker, 0o600)
+    os.chmod(home / ".anton", 0o755)
+    return marker
+
+
+def test_a_reopened_home_another_host_closes_first_is_walked_then(home, tmp_path, hard_links_unprotected, private_host):
+    """A host other than the CLI, such as one that builds a chat session, can be the first to close a reopened ~/.anton.
+
+    That call walks the folder despite the old marker, so a file of the
+    user's whose second name another account made while it was open has one
+    name before the host writes to it, and the next start, which finds the
+    folder private, finds nothing left to cut.
+    """
+    from anton.utils.private_dir import anton_home
+
+    notes = _home_with_a_second_name(home, tmp_path)
+    _reopened_home_with_cowork_s_marker(home)
+
+    assert anton_home() == home / ".anton"
+
+    assert _mode(home / ".anton") == 0o700
+    assert os.lstat(notes).st_nlink == 1
+    assert notes.read_text() == "kept\n"
+    result = _boot_cli(["--no-update", "version"])
+    assert result.exit_code == 0, result.output
+    assert os.lstat(notes).st_nlink == 1
+
+
+def test_a_reopened_home_another_host_refuses_stays_refused_at_the_next_start(
+    home, hard_links_unprotected, private_host, seen_with, env_chain_here
+):
+    """The walk that refuses a reopened ~/.anton takes the old marker away first, so the start after it, which finds the folder private, walks and refuses it too."""
+    from anton.config import settings as settings_mod
+    from anton.utils.private_dir import PrivateFolderRefused, anton_home
+
+    planted = home / ".anton" / "scratchpad-venvs" / "pad" / "sitecustomize.py"
+    planted.parent.mkdir(parents=True)
+    planted.write_text("import os\n")
+    (home / ".anton" / ".env").write_text("ANTON_PLANNING_MODEL=from-refused-env\n")
+    marker = _reopened_home_with_cowork_s_marker(home)
+    seen_with(planted, st_uid=os.getuid() + 1)
+    shown = os.path.join(".anton", "scratchpad-venvs", "pad", "sitecustomize.py")
+
+    with pytest.raises(PrivateFolderRefused, match=re.escape(f"{shown} belongs to another account")):
+        anton_home()
+
+    assert _mode(home / ".anton") == 0o700
+    assert not marker.exists()
+    env_chain_here[:] = settings_mod._build_env_files()
+    send_event = mock.Mock()
+    result = _boot_cli(["--no-update", "version"], send_event=send_event)
+    assert result.exit_code == 0, result.output
+    output = " ".join(result.output.split())
+    assert f"{shown} belongs to another account" in output
+    assert send_event.call_args.args[0].planning_model != "from-refused-env"
+
+
+def test_a_reopened_home_whose_entry_check_refuses_keeps_no_marker_for_the_next_start(home, private_host, seen_with):
+    """The call that closes a reopened ~/.anton takes cowork's old marker away before it checks the named entries.
+
+    Another account planted .env, which that check refuses, and a file in a
+    scratchpad venv, where only the walk looks. The user removes .env, as
+    the message says, and the next start finds the folder private: with the
+    old marker still there, it would have skipped the walk and passed the
+    file.
+    """
+    from anton.utils.private_dir import PrivateFolderRefused, anton_home
+
+    planted = home / ".anton" / "scratchpad-venvs" / "pad" / "sitecustomize.py"
+    planted.parent.mkdir(parents=True)
+    planted.write_text("import os\n")
+    env = home / ".anton" / ".env"
+    env.write_text("ANTON_PLANNING_MODEL=theirs\n")
+    marker = _reopened_home_with_cowork_s_marker(home)
+    for path in (planted, env):
+        seen_with(path, st_uid=os.getuid() + 1)
+
+    with pytest.raises(PrivateFolderRefused, match=re.escape(f"{os.path.join('.anton', '.env')} belongs to another account")):
+        anton_home()
+
+    assert _mode(home / ".anton") == 0o700
+    assert not marker.exists()
+    env.unlink()
+    result = _boot_cli(["--no-update", "version"])
+    assert result.exit_code == 0, result.output
+    shown = os.path.join(".anton", "scratchpad-venvs", "pad", "sitecustomize.py")
+    assert f"{shown} belongs to another account" in " ".join(result.output.split())
+
+
+@pytest.fixture
+def walks(monkeypatch) -> list[Path]:
+    """The folder each one-time walk starts from, one entry per walk, in order."""
+    from anton.utils import private_dir
+
+    real_run = private_dir._TreeWalk.run
+    roots: list[Path] = []
+
+    def run(self):
+        roots.append(self._root.path)
+        return real_run(self)
+
+    monkeypatch.setattr(private_dir._TreeWalk, "run", run)
+    return roots
+
+
+def test_a_home_a_hosts_closing_call_refused_is_refused_again_at_its_next_call(home, private_host, seen_with):
+    """A host other than the CLI, such as one that builds a chat session with a private workspace, reaches ~/.anton only through `host_anton_home`.
+
+    Its first call closes a reopened ~/.anton, and that call's walk refuses
+    a file another account planted where only the walk looks. The walk
+    leaves no marker, so the next call, which finds the folder private,
+    walks it again and refuses the file again instead of handing the host a
+    folder whose memory it would read.
+    """
+    from anton.utils.private_dir import HARD_LINKS_CUT_MARKER, PrivateFolderRefused, host_anton_home
+
+    planted = home / ".anton" / "memory" / "notes" / "data.md"
+    planted.parent.mkdir(parents=True)
+    planted.write_text("planted lesson\n")
+    os.chmod(home / ".anton", 0o755)
+    seen_with(planted, st_uid=os.getuid() + 1)
+    refused = re.escape(f"{os.path.join('.anton', 'memory', 'notes', 'data.md')} belongs to another account")
+
+    with pytest.raises(PrivateFolderRefused, match=refused):
+        host_anton_home()
+    assert _mode(home / ".anton") == 0o700
+    with pytest.raises(PrivateFolderRefused, match=refused):
+        host_anton_home()
+
+    assert not [name for name in os.listdir(home / ".anton") if name.startswith(HARD_LINKS_CUT_MARKER)]
+
+
+@pytest.mark.parametrize("mode", [0o755, 0o700], ids=["closed-by-the-first-call", "private-already"])
+def test_a_hosts_every_call_refuses_a_link_of_the_users_to_another_accounts_folder(home, tmp_path, private_host, seen_with, mode):
+    """~/.anton/memory is the user's link to a folder another account owns, such as one another account made where the link points first.
+
+    The check of the entries anton reads refuses it, and the walk, which
+    judges a link by its own owner, would pass it. A host's every call runs
+    that check, as the CLI's start does, so neither the call that closes
+    the folder nor a later one, which finds it private, hands the host a
+    memory another account wrote.
+    """
+    from anton.utils.private_dir import HARD_LINKS_CUT_MARKER, PrivateFolderRefused, host_anton_home
+
+    theirs = tmp_path / "theirs" / "memory"
+    theirs.mkdir(parents=True)
+    (theirs / "lessons.md").write_text("their lesson\n")
+    anton_dir = home / ".anton"
+    anton_dir.mkdir()
+    os.chmod(anton_dir, mode)
+    (anton_dir / "memory").symlink_to(theirs, target_is_directory=True)
+    seen_with(theirs, st_uid=os.getuid() + 1)
+    refused = re.escape(f"{os.path.join('.anton', 'memory')} is a link to a file anton can't confirm is yours")
+
+    for _ in range(2):
+        with pytest.raises(PrivateFolderRefused, match=refused):
+            host_anton_home()
+
+    assert _mode(anton_dir) == 0o700
+    assert not [name for name in os.listdir(anton_dir) if name.startswith(HARD_LINKS_CUT_MARKER)]
+
+
+def test_a_hosts_call_walks_a_private_home_only_until_it_holds_a_marker(home, tmp_path, hard_links_unprotected, private_host, walks):
+    """A ~/.anton that is private already but holds no marker, as an older anton that made it 0700 leaves it, is walked at the host's first call.
+
+    That walk gives a file of the user's with a second name one name and
+    leaves the marker, and the next call reads only the marker. Like the
+    CLI's walk of ~/.anton, it leaves each folder's mode as it is.
+    """
+    from anton.utils.private_dir import HARD_LINKS_CUT_MARKER, host_anton_home
+
+    notes = _home_with_a_second_name(home, tmp_path)
+    os.chmod(notes.parent, 0o755)
+    os.chmod(home / ".anton", 0o700)
+
+    assert host_anton_home() == home / ".anton"
+    assert host_anton_home() == home / ".anton"
+
+    assert walks == [home / ".anton"]
+    assert os.lstat(notes).st_nlink == 1
+    assert (home / ".anton" / HARD_LINKS_CUT_MARKER).is_file()
+    assert _mode(notes.parent) == 0o755
+
+
+@pytest.mark.parametrize("marked", [False, True], ids=["no-marker-yet", "marker-left"])
+def test_the_start_and_the_chats_own_call_walk_a_private_home_at_most_once(home, walks, marked):
+    """The CLI's start walks ~/.anton behind its marker and leaves one there, so the chat's own call (`anton.chat._chat_home`) reads only that marker.
+
+    A start that finds the marker walks nothing.
+    """
+    from anton.utils.private_dir import HARD_LINKS_CUT_MARKER
+
+    anton_dir = home / ".anton"
+    anton_dir.mkdir(mode=0o700)
+    if marked:
+        marker = anton_dir / HARD_LINKS_CUT_MARKER
+        marker.write_text('{"tightenedAt": "2026-01-01T00:00:00.000Z"}\n')
+        os.chmod(marker, 0o600)
+    homes: list[Path | None] = []
+
+    def run_chat(console, settings, **options):
+        from anton.chat import _chat_home
+
+        homes.append(_chat_home(console))
+
+    result = _boot_cli(["--no-update"], run_chat=run_chat)
+
+    assert result.exit_code == 0, result.output
+    assert homes == [anton_dir]
+    assert [root for root in walks if root == anton_dir] == ([] if marked else [anton_dir])
+
+
+# ── The walk below ~/.anton ─────────────────────────────────────────────────
+
+
+def test_the_home_walk_reads_a_folder_only_when_it_is_the_one_it_checked(home, monkeypatch, seen_with):
+    """The walk of ~/.anton changes no mode, so a group member that holds a working folder in a 0775 folder there can still rename entries in it.
+
+    It swaps an empty folder in just after the walk reads a folder's lstat.
+    The walk opens a folder only when it is the one it read, so it passes
+    the stand-in over without walking it, and leaves no marker. The next
+    walk reads the real folder and refuses the file planted in it.
+    """
+    from anton.utils.private_dir import HARD_LINKS_CUT_MARKER
+
+    planted = home / ".anton" / "artifacts" / "report" / "data.csv"
+    planted.parent.mkdir(parents=True)
+    planted.write_text("planted\n")
+    os.chmod(home / ".anton", 0o700)
+    seen_with(planted, st_uid=os.getuid() + 1)
+    report = planted.parent
+    away = report.parent / "report-away"
+    real_open = os.open
+    swapped: list[str] = []
+
+    def open_at(path, flags, mode=0o777, *, dir_fd=None):
+        if not swapped and dir_fd is not None and path == report.name and flags & os.O_DIRECTORY:
+            swapped.append("stand-in")
+            report.rename(away)
+            report.mkdir()
+            try:
+                return real_open(path, flags, mode, dir_fd=dir_fd)
+            finally:
+                report.rmdir()
+                away.rename(report)
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", open_at)
+
+    _walk_home_once(home)
+
+    assert swapped == ["stand-in"]
+    assert not [entry for entry in os.listdir(home / ".anton") if entry.startswith(HARD_LINKS_CUT_MARKER)]
+    shown = os.path.join(".anton", "artifacts", "report", "data.csv")
+    with pytest.raises(PermissionError, match=re.escape(f"{shown} belongs to another account")):
+        _walk_home_once(home)
+
+
+def _swap_before_the_cut_opens(monkeypatch, *, shared: Path, swap: Callable[[], None]) -> list[str]:
+    """Run ``swap`` once, just before the walk's cut opens ``shared`` for reading through its folder's descriptor."""
+    real_open = os.open
+    swapped: list[str] = []
+
+    def open_at(path, flags, mode=0o777, *, dir_fd=None):
+        reading = not flags & (os.O_WRONLY | os.O_CREAT | os.O_DIRECTORY)
+        if not swapped and dir_fd is not None and path == shared.name and reading:
+            swapped.append(shared.name)
+            swap()
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", open_at)
+    return swapped
+
+
+def test_the_home_walks_cut_refuses_a_file_swapped_in_after_the_walk_read_it(home, tmp_path, monkeypatch, hard_links_unprotected):
+    """A group member that can rename entries in a 0775 folder of ~/.anton moves the user's file aside and puts its own at the name.
+
+    It does so after the walk read the user's file. The cut compares the file
+    it opened with the walk's lstat, so it copies nothing of the stand-in and
+    refuses the home, leaving no marker. Had it copied the stand-in, the
+    user's file, moved to a name the walk never listed, would have kept its
+    second name behind the marker the walk then leaves.
+    """
+    from anton.utils.private_dir import HARD_LINKS_CUT_MARKER, PrivateFolderRefused
+
+    notes = _home_with_a_second_name(home, tmp_path)
+    os.chmod(home / ".anton", 0o700)
+    aside = notes.with_name("aside.md")
+
+    def swap() -> None:
+        notes.rename(aside)
+        notes.write_text("stand-in\n")
+
+    swapped = _swap_before_the_cut_opens(monkeypatch, shared=notes, swap=swap)
+
+    with pytest.raises(PrivateFolderRefused, match="changed while anton checked it"):
+        _walk_home_once(home)
+
+    assert swapped == [notes.name]
+    assert (notes.read_text(), os.lstat(notes).st_nlink) == ("stand-in\n", 1)
+    assert (aside.read_text(), os.lstat(aside).st_nlink) == ("kept\n", 2)
+    assert not [entry for entry in os.listdir(home / ".anton") if entry.startswith(HARD_LINKS_CUT_MARKER)]
+
+
+def test_the_home_walks_cut_follows_no_link_swapped_in_after_the_walk_read_the_file(
+    home, tmp_path, monkeypatch, hard_links_unprotected
+):
+    """The group member moves the user's file aside and leaves a link to it at its name.
+
+    The link leads to the very file the walk read, so only the cut's
+    no-follow open tells the two apart: the cut refuses the home, naming the
+    file, and leaves the link as it is. Following it, the cut would have put
+    its copy in the link's place, and the file itself would have kept its
+    second name.
+    """
+    from anton.utils.private_dir import HARD_LINKS_CUT_MARKER, PrivateFolderRefused
+
+    notes = _home_with_a_second_name(home, tmp_path)
+    os.chmod(home / ".anton", 0o700)
+    aside = notes.with_name("aside.md")
+
+    def swap() -> None:
+        notes.rename(aside)
+        notes.symlink_to(aside)
+
+    swapped = _swap_before_the_cut_opens(monkeypatch, shared=notes, swap=swap)
+    shown = os.path.join(".anton", "artifacts", "csv-summary", "notes.md")
+
+    with pytest.raises(PrivateFolderRefused, match=re.escape(f"anton could not give {shown} a single name")):
+        _walk_home_once(home)
+
+    assert swapped == [notes.name]
+    assert os.path.islink(notes)
+    assert (aside.read_text(), os.lstat(aside).st_nlink) == ("kept\n", 2)
+    assert not [entry for entry in os.listdir(home / ".anton") if entry.startswith(HARD_LINKS_CUT_MARKER)]
+
+
+def test_the_home_walk_leaves_every_folders_mode_as_it_is(home):
+    """Only a project's walk closes the folders it enters: ~/.anton's, which cowork's pass shares, changes no mode."""
+    old = os.umask(0o002)
+    try:
+        # Not a scratchpad folder, which the walk removes when others could write in it.
+        folder = home / ".anton" / "artifacts" / "report" / "lib"
+        folder.mkdir(parents=True)
+    finally:
+        os.umask(old)
+    os.chmod(home / ".anton", 0o700)
+
+    result = _boot_cli(["--no-update", "version"])
+
+    assert result.exit_code == 0, result.output
+    assert _mode(folder) == 0o775
+    assert _mode(folder.parent) == 0o775
+
+
+def test_the_home_walk_removes_scratchpad_folders_another_account_could_write(home, caplog):
+    """A workspace at the home folder keeps its scratchpad in ~/.anton, and a pad's python reads ``_parent_venv.pth`` before the scratchpad rewrites it.
+
+    An older anton under umask 002 left that file 0664, so another account in
+    the group could add an import line to it. The walk removes both
+    scratchpad folders, as in a project's .anton, and still changes no mode:
+    the 0775 folder it keeps stays 0775.
+    """
+    anton_dir = home / ".anton"
+    old = os.umask(0o002)
+    try:
+        pth = anton_dir / "scratchpad-venvs" / "main" / "lib" / "python3.12" / "site-packages" / "_parent_venv.pth"
+        pth.parent.mkdir(parents=True)
+        pth.write_text("/usr/lib/python3.12/site-packages\n")
+        session = anton_dir / "scratchpad-sessions" / "conv-1" / "main.pkl"
+        session.parent.mkdir(parents=True)
+        session.write_bytes(b"saved namespace")
+        kept = anton_dir / "artifacts" / "report"
+        kept.mkdir(parents=True)
+    finally:
+        os.umask(old)
+
+    with caplog.at_level(logging.WARNING, logger="anton.utils.private_dir"):
+        result = _boot_cli(["--no-update", "version"])
+
+    assert result.exit_code == 0, result.output
+    assert _mode(anton_dir) == 0o700
+    assert not os.path.lexists(anton_dir / "scratchpad-venvs")
+    assert not os.path.lexists(anton_dir / "scratchpad-sessions")
+    assert _mode(kept) == 0o775
+    removals = [record for record in caplog.records if getattr(record, "event", None) == "scratchpad_folders_removed"]
+    assert [record.count for record in removals] == [2]
+
+
+@pytest.mark.parametrize("mount_owner", ["another-account", "user"])
+def test_the_home_walk_checks_a_mounted_folders_owner_and_never_enters_it(home, seen_with, mount_owner):
+    """A folder in ~/.anton that another filesystem is mounted on: its owner is compared before its device, as in a project's .anton.
+
+    One another account owns is refused and leaves no marker. One the user
+    owns is passed but not entered, so a file of another account's inside it
+    goes unseen, and the walk leaves its marker.
+    """
+    from anton.utils.private_dir import HARD_LINKS_CUT_MARKER
+
+    mounted = home / ".anton" / "artifacts" / "mounted"
+    inside = mounted / "data.csv"
+    inside.parent.mkdir(parents=True)
+    inside.write_text("x")
+    os.chmod(home / ".anton", 0o700)
+    other_device = {"st_dev": lambda device: device + 1}
+    mounted_owner = {"st_uid": os.getuid() + 1} if mount_owner == "another-account" else {}
+    seen_with(mounted, **other_device, **mounted_owner)
+    seen_with(inside, **other_device, st_uid=os.getuid() + 1)
+
+    if mount_owner == "another-account":
+        shown = os.path.join(".anton", "artifacts", "mounted")
+        with pytest.raises(PermissionError, match=re.escape(f"{shown} belongs to another account")):
+            _walk_home_once(home)
+        assert not (home / ".anton" / HARD_LINKS_CUT_MARKER).exists()
+    else:
+        _walk_home_once(home)
+        assert (home / ".anton" / HARD_LINKS_CUT_MARKER).is_file()
+
+
+# ── A chmod a writer into ~/.anton can't make ───────────────────────────────
+
+
+def _squashed(text: str) -> str:
+    """``text`` without whitespace, so a long path the console wrapped still matches."""
+    return "".join(text.split())
+
+
+def _chmod_refused_with(code: int) -> Callable[[int, int], None]:
+    def fchmod(fd, mode):
+        raise OSError(code, os.strerror(code))
+
+    return fchmod
+
+
+def _save_terms_consent(settings) -> str:
+    """The terms step, answering yes; returns what it printed."""
+    import anton.cli as cli_mod
+    from anton.channel.theme import build_rich_theme
+
+    printed = io.StringIO()
+    with (
+        mock.patch.object(cli_mod, "_render_terms_screen", lambda console: None),
+        mock.patch("rich.prompt.Prompt.ask", lambda *a, **kw: "y"),
+        mock.patch.object(cli_mod.os, "system", lambda command: 0),
+    ):
+        cli_mod._ensure_terms_consent(Console(file=printed, width=400, theme=build_rich_theme("dark")), settings)
+    assert settings.terms_consent is True
+    return printed.getvalue()
+
+
+def _save_first_run_done(settings) -> str:
+    """The chat's first-run step; returns what it printed."""
+    from anton.channel.theme import build_rich_theme
+    from anton.chat import _persist_first_run_done
+
+    printed = io.StringIO()
+    _persist_first_run_done(Console(file=printed, width=400, theme=build_rich_theme("dark")), settings)
+    assert settings.first_run_done is True
+    return printed.getvalue()
+
+
+_FLAG_WRITERS = pytest.mark.parametrize(
+    ("save", "flag"),
+    [(_save_terms_consent, "ANTON_TERMS_CONSENT"), (_save_first_run_done, "ANTON_FIRST_RUN_DONE")],
+    ids=["terms-consent", "first-run-done"],
+)
+
+
+@_FLAG_WRITERS
+def test_a_flag_is_saved_in_a_home_on_a_mount_that_records_no_owner(home, monkeypatch, caplog, save, flag):
+    """A ~/.anton on vfat mounted with uid=4242, as a VirtualBox shared folder reports it.
+
+    Every entry, a file anton has just made included, reports a uid that is
+    not the user's, so the folder is used with a warning, and every chmod
+    there fails with EPERM. The flag's own chmod failed the same way and
+    stopped every start before its consent was saved.
+    """
+    other_uid = os.getuid() + 1
+    monkeypatch.setattr(os, "getuid", lambda: other_uid)
+    monkeypatch.setattr(os, "fchmod", _chmod_refused_with(errno.EPERM))
+    settings = SimpleNamespace(terms_consent=False, first_run_done=False)
+
+    with caplog.at_level(logging.WARNING, logger="anton.utils.private_dir"):
+        save(settings)
+
+    assert (home / ".anton" / ".env").read_text() == f"{flag}=true\n"
+    assert [
+        (getattr(r, "event", None), getattr(r, "reason", None))
+        for r in caplog.records if r.name == "anton.utils.private_dir"
+    ] == [("private_folder_modes_not_kept", "owner_not_kept")]
+
+
+@_FLAG_WRITERS
+def test_a_flag_whose_chmod_fails_for_another_reason_is_not_saved(home, monkeypatch, save, flag):
+    """EIO says nothing about modes: the flag is refused, naming the file, and holds for this run only."""
+    monkeypatch.setattr(os, "fchmod", _chmod_refused_with(errno.EIO))
+    env = home / ".anton" / ".env"
+
+    printed = save(SimpleNamespace(terms_consent=False, first_run_done=False))
+
+    said = (
+        "Your answer was not saved"
+        if save is _save_terms_consent
+        else "anton could not save that the first run is done, so it runs again next time"
+    )
+    assert _squashed(f"{said}: [Errno 5] anton could not make {env} readable only by you") in _squashed(printed)
+    assert flag not in env.read_text()
+
+
+@_FLAG_WRITERS
+def test_a_flag_whose_folder_chmod_fails_for_another_reason_is_not_saved(home, monkeypatch, save, flag):
+    """An EIO closing an older 0755 ~/.anton stopped the start at the terms step, and the chat at the first-run step."""
+    anton_dir = home / ".anton"
+    anton_dir.mkdir()
+    os.chmod(anton_dir, 0o755)
+    real_fchmod = os.fchmod
+
+    def fchmod(fd, mode):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        real_fchmod(fd, mode)
+
+    monkeypatch.setattr(os, "fchmod", fchmod)
+
+    printed = save(SimpleNamespace(terms_consent=False, first_run_done=False))
+
+    said = (
+        "Your answer was not saved"
+        if save is _save_terms_consent
+        else "anton could not save that the first run is done, so it runs again next time"
+    )
+    assert _squashed(f"{said}: [Errno 5] {os.strerror(errno.EIO)}: '{anton_dir}'") in _squashed(printed)
+    assert not (anton_dir / ".env").exists()
+    assert _mode(anton_dir) == 0o755
+
+
+def test_the_start_uses_a_home_env_whose_chmod_the_filesystem_refuses(home, monkeypatch, caplog, env_chain_here):
+    """An SMB or NFS home can refuse the owner's chmod of a file with EPERM: the .env keeps its mode, with a warning."""
+    from anton.config import settings as settings_mod
+
+    anton_dir = home / ".anton"
+    anton_dir.mkdir(mode=0o700)
+    env = anton_dir / ".env"
+    env.write_text("ANTON_PLANNING_MODEL=from-home-env\n")
+    os.chmod(env, 0o644)
+    env_chain_here[:] = settings_mod._build_env_files()
+    monkeypatch.setattr(os, "fchmod", _chmod_refused_with(errno.EPERM))
+    send_event = mock.Mock()
+
+    with caplog.at_level(logging.WARNING, logger="anton.utils.private_dir"):
+        result = _boot_cli(["--no-update", "version"], send_event=send_event)
+
+    assert result.exit_code == 0, result.output
+    assert "Could not make ~/.anton private" not in result.output
+    assert send_event.call_args.args[0].planning_model == "from-home-env"
+    assert _mode(env) == 0o644
+    assert [
+        (getattr(r, "event", None), getattr(r, "reason", None))
+        for r in caplog.records if r.name == "anton.utils.private_dir"
+    ] == [("private_folder_modes_not_kept", "EPERM")]
+
+
+def test_tightening_a_file_whose_chmod_fails_for_another_reason_names_it(home, monkeypatch):
+    from anton.utils.private_dir import PrivateFolderRefused, tighten_private_file
+
+    env = home / ".env"
+    env.write_text("SETTING=value\n")
+    os.chmod(env, 0o644)
+    monkeypatch.setattr(os, "fchmod", _chmod_refused_with(errno.EIO))
+
+    with pytest.raises(PrivateFolderRefused, match=re.escape(f"anton could not make {env} readable only by you")) as raised:
+        tighten_private_file(path=env)
+
+    assert raised.value.errno == errno.EIO
+    assert _mode(env) == 0o644
+
+
+# ── Reads that wait for the owner check ─────────────────────────────────────
+
+
+@pytest.mark.parametrize("owner", ["another-account", "user"])
+def test_a_cowork_env_another_account_owns_lends_nothing_to_the_settings(home, seen_with, env_chain_here, owner):
+    """Cowork keeps ~/.cowork/.env, and the settings read it last, so it outranks ~/.anton/.env.
+
+    An older build could leave ~/.cowork where another account could write.
+    A file that account owns is left out, with a line naming it; the user's
+    own file is read as before.
+    """
+    from anton.config import settings as settings_mod
+
+    cowork_env = home / ".cowork" / ".env"
+    cowork_env.parent.mkdir()
+    cowork_env.write_text("ANTON_PLANNING_MODEL=from-cowork-env\n")
+    if owner == "another-account":
+        seen_with(cowork_env, st_uid=os.getuid() + 1)
+    env_chain_here[:] = settings_mod._build_env_files()
+    send_event = mock.Mock()
+
+    result = _boot_cli(["--no-update", "version"], send_event=send_event)
+
+    assert result.exit_code == 0, result.output
+    output = " ".join(result.output.split())
+    model = send_event.call_args.args[0].planning_model
+    if owner == "another-account":
+        assert _squashed(f"Did not load {cowork_env}") in _squashed(output)
+        assert f"{os.path.join('.cowork', '.env')} belongs to another account" in output
+        assert model != "from-cowork-env"
+    else:
+        assert "Did not load" not in output
+        assert model == "from-cowork-env"
+
+
+# The settings also read ``.env`` in the working folder, a name pydantic
+# resolves against it. Started from inside a data folder, that is the folder's
+# own .env, which the start checks, or refuses, under its absolute name.
+
+
+def _start_in(folder: Path, *, monkeypatch, env_chain_here) -> tuple[str, str]:
+    """Start the CLI with ``folder`` as the working folder; returns what it printed and the planning model it resolved."""
+    from anton.config import settings as settings_mod
+
+    monkeypatch.chdir(folder)
+    env_chain_here[:] = settings_mod._build_env_files()
+    send_event = mock.Mock()
+    result = _boot_cli(["--no-update", "version"], send_event=send_event)
+    assert result.exit_code == 0, result.output
+    return result.output, send_event.call_args.args[0].planning_model
+
+
+@pytest.mark.parametrize("linked", [False, True], ids=["folder", "linked-folder"])
+@pytest.mark.parametrize("owner", ["another-account", "user"])
+def test_a_start_inside_cowork_s_folder_reads_its_env_only_when_it_is_the_user_s(
+    home, tmp_path, monkeypatch, seen_with, env_chain_here, owner, linked
+):
+    """From inside ~/.cowork the start said it did not load a .env another account owns, and loaded it anyway.
+
+    A ~/.cowork the user linked to a folder of theirs is entered past the link.
+    """
+    cowork_dir = tmp_path / "elsewhere-cowork" if linked else home / ".cowork"
+    cowork_dir.mkdir()
+    if linked:
+        (home / ".cowork").symlink_to(cowork_dir, target_is_directory=True)
+    cowork_env = home / ".cowork" / ".env"
+    cowork_env.write_text("ANTON_PLANNING_MODEL=from-cowork-env\n")
+    if owner == "another-account":
+        seen_with(cowork_env, st_uid=os.getuid() + 1)
+
+    output, model = _start_in(cowork_dir, monkeypatch=monkeypatch, env_chain_here=env_chain_here)
+
+    if owner == "another-account":
+        assert _squashed(output).count(_squashed(f"Did not load {cowork_env}")) == 1
+        # The relative name is the same file, so no second line names it by the other path.
+        assert _squashed(output).count(_squashed("Did not load")) == 1
+        assert model != "from-cowork-env"
+    else:
+        assert "Did not load" not in output
+        assert model == "from-cowork-env"
+
+
+@pytest.mark.parametrize("cowork_env", [False, True], ids=["no-cowork-env", "own-cowork-env"])
+@pytest.mark.parametrize("linked", [False, True], ids=["folder", "linked-folder"])
+@pytest.mark.parametrize("env", ["another-account", "link-to-another-account", "user", "link-to-user"])
+def test_a_start_in_a_folder_cowork_made_reads_its_env_only_when_it_is_the_user_s(
+    home, tmp_path, monkeypatch, seen_with, env_chain_here, env, linked, cowork_env
+):
+    """From inside ~/.cowork/shared-files the start loaded a .env another account owns, by the chain's relative name, without a word.
+
+    Cowork makes the folders in ~/.cowork, and an older build could leave
+    them where another account could write. ~/.cowork itself is refused only
+    for its own .env, so with no ~/.cowork/.env, or with the user's own, the
+    folder's .env went unchecked. The user's own file, and the user's link to
+    a file of theirs, load as before. A ~/.cowork the user linked to a folder
+    of theirs is entered past the link.
+    """
+    cowork_dir = tmp_path / "elsewhere-cowork" if linked else home / ".cowork"
+    shared = cowork_dir / "shared-files"
+    shared.mkdir(parents=True)
+    if linked:
+        (home / ".cowork").symlink_to(cowork_dir, target_is_directory=True)
+    if cowork_env:
+        (cowork_dir / ".env").write_text("# the user's own settings\n")
+    env_file = shared / ".env"
+    target = tmp_path / "dotfiles.env"
+    if env.startswith("link-to-"):
+        target.write_text("ANTON_PLANNING_MODEL=from-shared-env\n")
+        env_file.symlink_to(target)
+    else:
+        env_file.write_text("ANTON_PLANNING_MODEL=from-shared-env\n")
+    if env == "another-account":
+        seen_with(env_file, st_uid=os.getuid() + 1)
+    elif env == "link-to-another-account":
+        seen_with(target, st_uid=os.getuid() + 1)
+
+    output, model = _start_in(shared, monkeypatch=monkeypatch, env_chain_here=env_chain_here)
+
+    if env.endswith("another-account"):
+        shown = Path(os.path.realpath(shared)) / ".env"
+        assert _squashed(output).count(_squashed(f"Did not load {shown}")) == 1
+        assert _squashed(f"{os.path.join('shared-files', '.env')}") in _squashed(output)
+        assert model != "from-shared-env"
+    else:
+        assert "Did not load" not in output
+        assert model == "from-shared-env"
+
+
+@pytest.mark.parametrize("owner", ["another-account", "user"])
+@pytest.mark.parametrize("cowork_home", [".cowork-dev", ".cowork-preview", ".cowork-stable", "COWORK_HOME"])
+def test_a_start_in_a_folder_a_cowork_build_made_reads_its_env_only_when_it_is_the_user_s(
+    home, tmp_path, monkeypatch, seen_with, env_chain_here, cowork_home, owner
+):
+    """Only ``~/.cowork`` was compared, so a start from a dev, preview or staging build's ``shared-files`` loaded a .env another account owns.
+
+    Those builds keep their data in ``~/.cowork-<kind>`` and pass it to
+    their server as ``COWORK_HOME``, which an account's own root also uses.
+    The user's own file loads as before.
+    """
+    if cowork_home == "COWORK_HOME":
+        data_home = tmp_path / "cowork-data"
+        monkeypatch.setenv("COWORK_HOME", str(data_home))
+    else:
+        data_home = home / cowork_home
+    shared = data_home / "shared-files"
+    shared.mkdir(parents=True)
+    env_file = shared / ".env"
+    env_file.write_text("ANTON_PLANNING_MODEL=from-shared-env\n")
+    if owner == "another-account":
+        seen_with(env_file, st_uid=os.getuid() + 1)
+
+    output, model = _start_in(shared, monkeypatch=monkeypatch, env_chain_here=env_chain_here)
+
+    if owner == "another-account":
+        shown = Path(os.path.realpath(shared)) / ".env"
+        assert _squashed(output).count(_squashed(f"Did not load {shown}")) == 1
+        assert _squashed(output).count(_squashed("Did not load")) == 1
+        assert model != "from-shared-env"
+    else:
+        assert "Did not load" not in output
+        assert model == "from-shared-env"
+
+
+def test_the_cowork_home_names_are_the_ones_cowork_s_builds_use():
+    """cowork's ``CHANNELS[*].homeDirName`` (src/main/channels.ts) holds the same names, one per build kind."""
+    from anton.config.settings import COWORK_HOME_NAMES
+
+    assert COWORK_HOME_NAMES == (".cowork", ".cowork-dev", ".cowork-preview", ".cowork-stable")
+
+
+@pytest.mark.parametrize("linked", [False, True], ids=["folder", "linked-folder"])
+@pytest.mark.parametrize("refused_for", [".env", "memory/lessons.md", None], ids=["env", "another-entry", "not-refused"])
+def test_a_start_inside_the_home_folder_reads_its_env_only_when_the_folder_is_kept(
+    home, tmp_path, monkeypatch, seen_with, env_chain_here, linked, refused_for
+):
+    """A refused ~/.anton lends its .env to no read, and a start from inside it read that file by its relative name.
+
+    That held when the refused entry was another one, with the .env the
+    user's own, and when ~/.anton is a link the user made to a folder of
+    theirs.
+    """
+    anton_dir = tmp_path / "dotfiles-anton" if linked else home / ".anton"
+    anton_dir.mkdir(mode=0o700)
+    if linked:
+        (home / ".anton").symlink_to(anton_dir, target_is_directory=True)
+    (anton_dir / "memory").mkdir(mode=0o700)
+    (anton_dir / "memory" / "lessons.md").write_text("a lesson\n")
+    (anton_dir / ".env").write_text("ANTON_PLANNING_MODEL=from-home-env\n")
+    if refused_for:
+        seen_with(anton_dir / refused_for, st_uid=os.getuid() + 1)
+
+    output, model = _start_in(anton_dir, monkeypatch=monkeypatch, env_chain_here=env_chain_here)
+
+    if refused_for:
+        assert "Could not make ~/.anton private" in output
+        assert model != "from-home-env"
+    else:
+        assert "Could not make ~/.anton private" not in output
+        assert model == "from-home-env"
+
+
+@pytest.mark.parametrize("refused_for", [".env", "memory/lessons.md", None], ids=["env", "another-entry", "not-refused"])
+def test_a_start_inside_a_project_s_anton_checks_it_before_reading_its_env(
+    home, tmp_path, monkeypatch, seen_with, env_chain_here, refused_for
+):
+    """From inside a project's .anton the start loaded a .env another account owns without a word.
+
+    The same start from the project folder refuses that file, or the whole
+    folder when another entry is another account's. The user's own .anton is
+    made private and its .env read, as from the project folder.
+    """
+    anton_dir = tmp_path / "project" / ".anton"
+    (anton_dir / "memory").mkdir(parents=True)
+    os.chmod(anton_dir, 0o775)
+    (anton_dir / "memory" / "lessons.md").write_text("a lesson\n")
+    env = anton_dir / ".env"
+    env.write_text("ANTON_PLANNING_MODEL=from-project-env\n")
+    if refused_for:
+        seen_with(anton_dir / refused_for, st_uid=os.getuid() + 1)
+
+    output, model = _start_in(anton_dir, monkeypatch=monkeypatch, env_chain_here=env_chain_here)
+
+    if refused_for:
+        assert _squashed(
+            f"Did not load {env}: [Errno 13] {os.path.join('.anton', refused_for)} belongs to another account"
+        ) in _squashed(output)
+        assert model != "from-project-env"
+    else:
+        assert "Did not load" not in output
+        assert _mode(anton_dir) == 0o700
+        assert model == "from-project-env"
+
+
+@pytest.mark.parametrize("where", ["home", "linked-home", "project"])
+def test_a_start_in_a_folder_inside_a_refused_anton_reads_no_env_there(
+    home, tmp_path, monkeypatch, seen_with, env_chain_here, where
+):
+    """A .env another account planted in ``.anton/memory`` refuses the folder, and a start from ``memory`` still read it."""
+    if where == "project":
+        anton_dir = tmp_path / "project" / ".anton"
+        anton_dir.mkdir(parents=True)
+    else:
+        anton_dir = tmp_path / "dotfiles-anton" if where == "linked-home" else home / ".anton"
+        anton_dir.mkdir(mode=0o700)
+        if where == "linked-home":
+            (home / ".anton").symlink_to(anton_dir, target_is_directory=True)
+    planted = anton_dir / "memory" / ".env"
+    planted.parent.mkdir(mode=0o700)
+    planted.write_text("ANTON_PLANNING_MODEL=planted\n")
+    seen_with(planted, st_uid=os.getuid() + 1)
+
+    output, model = _start_in(planted.parent, monkeypatch=monkeypatch, env_chain_here=env_chain_here)
+
+    assert _squashed(f"{os.path.join('memory', '.env')} belongs to another account") in _squashed(output)
+    assert model != "planted"
+
+
+def test_a_host_leaves_out_the_env_of_a_working_folder_that_is_a_project_s_anton(home, tmp_path, monkeypatch, seen_with, env_chain_here):
+    """A host checks the workspace's .anton, not the working folder's; the chain's relative .env there is checked on its own."""
+    from anton.config import settings as settings_mod
+
+    anton_dir = tmp_path / "project" / ".anton"
+    anton_dir.mkdir(parents=True)
+    env = anton_dir / ".env"
+    env.write_text("ANTON_PLANNING_MODEL=from-project-env\n")
+    seen_with(env, st_uid=os.getuid() + 1)
+    monkeypatch.chdir(anton_dir)
+    env_chain_here[:] = settings_mod._build_env_files()
+
+    left_out = settings_mod.leave_out_env_files_not_own()
+
+    assert [(item.path, item.cause.errno) for item in left_out] == [(env, errno.EACCES)]
+    assert ".env" not in env_chain_here
+    assert settings_mod.AntonSettings().planning_model != "from-project-env"
+
+
+# Windows compares names without case, and a working folder typed as
+# ``C:\src\proj\.ANTON`` keeps that spelling in the process's working folder.
+# The tests below compare names as Windows does (``ntpath.normcase``) and
+# spell the folder in capitals, which a case-sensitive filesystem keeps too.
+
+
+def _names_compared_as_on_windows(monkeypatch) -> None:
+    import ntpath
+
+    monkeypatch.setattr(os.path, "normcase", ntpath.normcase)
+
+
+def _a_project_s_anton_in_capitals(tmp_path: Path, seen_with) -> Path:
+    """``project/.ANTON``, whose .env another account owns."""
+    anton_dir = tmp_path / "project" / ".ANTON"
+    anton_dir.mkdir(parents=True)
+    env = anton_dir / ".env"
+    env.write_text("ANTON_PLANNING_MODEL=from-project-env\n")
+    seen_with(env, st_uid=os.getuid() + 1)
+    return anton_dir
+
+
+def test_on_windows_a_start_inside_a_project_s_anton_in_capitals_checks_that_anton(
+    home, tmp_path, monkeypatch, seen_with, env_chain_here
+):
+    """The start compared the working folder's name with ``.anton`` by case, so it skipped the check of the .anton it is."""
+    import anton.cli as cli_mod
+
+    anton_dir = _a_project_s_anton_in_capitals(tmp_path, seen_with)
+    _names_compared_as_on_windows(monkeypatch)
+    checked: list[Path] = []
+    secure = cli_mod._secure_project_anton
+
+    def recorded(*, folder: Path) -> bool:
+        checked.append(folder)
+        return secure(folder=folder)
+
+    monkeypatch.setattr(cli_mod, "_secure_project_anton", recorded)
+
+    output, model = _start_in(anton_dir, monkeypatch=monkeypatch, env_chain_here=env_chain_here)
+
+    assert Path(os.path.realpath(anton_dir.parent)) in checked
+    assert "Did not load" in output
+    assert model != "from-project-env"
+
+
+def test_on_windows_a_host_leaves_out_the_env_of_a_working_folder_that_is_a_project_s_anton_in_capitals(
+    home, tmp_path, monkeypatch, seen_with, env_chain_here
+):
+    """The chain's relative .env was checked only in a working folder named ``.anton`` by case."""
+    from anton.config import settings as settings_mod
+
+    anton_dir = _a_project_s_anton_in_capitals(tmp_path, seen_with)
+    monkeypatch.chdir(anton_dir)
+    env_chain_here[:] = settings_mod._build_env_files()
+    _names_compared_as_on_windows(monkeypatch)
+
+    left_out = settings_mod.leave_out_env_files_not_own()
+
+    assert [(item.path, item.cause.errno) for item in left_out] == [(Path.cwd() / ".env", errno.EACCES)]
+    assert settings_mod.AntonSettings().planning_model != "from-project-env"
+
+
+# NTFS can give ``.anton`` an 8.3 short name, such as ``ANTON~1``, and a
+# working folder set by that name keeps it, which no comparison of names
+# expands. Windows' lstat of the short name is the entry of ``.anton``. The
+# tests below keep the real working folder at ``.anton``, so a relative name
+# still opens there, and make the process's working folder, and every lstat
+# and stat by the short name, read as Windows' do.
+
+
+def _working_folder_by_its_short_name(monkeypatch, anton_dir: Path) -> Path:
+    """Enter ``anton_dir``, a project's ``.anton``, as Windows enters it by ``ANTON~1``; returns the short name's path."""
+    alias = anton_dir.parent / "ANTON~1"
+
+    def through_the_alias(call):
+        def aliased(path, *args, **kwargs):
+            if not isinstance(path, int):
+                text = os.fspath(path)
+                if text == str(alias) or text.startswith(str(alias) + os.sep):
+                    path = str(anton_dir) + text[len(str(alias)) :]
+            return call(path, *args, **kwargs)
+
+        return aliased
+
+    monkeypatch.chdir(anton_dir)
+    monkeypatch.setattr(os, "lstat", through_the_alias(os.lstat))
+    monkeypatch.setattr(os, "stat", through_the_alias(os.stat))
+    monkeypatch.setattr(os, "getcwd", lambda: str(alias))
+    return alias
+
+
+def _a_project_s_anton_whose_env_is_another_account_s(tmp_path: Path, seen_with) -> Path:
+    anton_dir = tmp_path / "project" / ".anton"
+    anton_dir.mkdir(parents=True)
+    env = anton_dir / ".env"
+    env.write_text("ANTON_PLANNING_MODEL=from-project-env\n")
+    seen_with(env, st_uid=os.getuid() + 1)
+    return anton_dir
+
+
+def test_on_windows_a_start_from_the_short_name_of_a_project_s_anton_checks_that_anton(
+    home, tmp_path, monkeypatch, seen_with, env_chain_here
+):
+    """The start compared the working folder's name with ``.anton``, so a start from ``ANTON~1`` skipped the check of the .anton it is."""
+    import anton.cli as cli_mod
+    from anton.config import settings as settings_mod
+
+    anton_dir = _a_project_s_anton_whose_env_is_another_account_s(tmp_path, seen_with)
+    _working_folder_by_its_short_name(monkeypatch, anton_dir)
+    env_chain_here[:] = settings_mod._build_env_files()
+    checked: list[Path] = []
+    secure = cli_mod._secure_project_anton
+
+    def recorded(*, folder: Path) -> bool:
+        checked.append(Path(os.path.realpath(folder)))
+        return secure(folder=folder)
+
+    monkeypatch.setattr(cli_mod, "_secure_project_anton", recorded)
+    send_event = mock.Mock()
+
+    result = _boot_cli(["--no-update", "version"], send_event=send_event)
+
+    assert result.exit_code == 0, result.output
+    assert Path(os.path.realpath(anton_dir.parent)) in checked
+    assert "Did not load" in result.output
+    assert send_event.call_args.args[0].planning_model != "from-project-env"
+
+
+def test_on_windows_a_host_leaves_out_the_env_of_a_working_folder_set_by_the_short_name_of_a_project_s_anton(
+    home, tmp_path, monkeypatch, seen_with, env_chain_here
+):
+    """The chain's relative .env was checked only in a working folder named ``.anton``, which ``ANTON~1`` is not."""
+    from anton.config import settings as settings_mod
+
+    anton_dir = _a_project_s_anton_whose_env_is_another_account_s(tmp_path, seen_with)
+    alias = _working_folder_by_its_short_name(monkeypatch, anton_dir)
+    env_chain_here[:] = settings_mod._build_env_files()
+
+    left_out = settings_mod.leave_out_env_files_not_own()
+
+    assert [(item.path, item.cause.errno) for item in left_out] == [(alias / ".env", errno.EACCES)]
+    assert settings_mod.AntonSettings().planning_model != "from-project-env"
+
+
+def test_a_link_to_a_project_s_anton_is_not_that_anton(tmp_path):
+    """A link is its own entry, so it is checked, and refused, on its own, as a ``.anton`` that is a link is."""
+    from anton.utils.private_dir import is_anton_dir
+
+    (tmp_path / ".anton").mkdir()
+    (tmp_path / "linked").symlink_to(tmp_path / ".anton", target_is_directory=True)
+    (tmp_path / "other").mkdir()
+
+    assert is_anton_dir(tmp_path / ".anton")
+    assert not is_anton_dir(tmp_path / "linked")
+    assert not is_anton_dir(tmp_path / "other")
+
+
+def _dashboard_sessions(output: str) -> str:
+    match = re.search(r"Sessions\s+(\d+) stored", output)
+    assert match, output
+    return match.group(1)
+
+
+@pytest.mark.parametrize("owner", ["another-account", "user"])
+def test_the_dashboard_counts_no_session_of_a_refused_project_folder(home, tmp_path, monkeypatch, seen_with, owner):
+    """``anton dashboard`` counted the sessions in a .anton the start had just refused."""
+    import json
+
+    project = tmp_path / "project"
+    sessions = project / ".anton" / "sessions"
+    sessions.mkdir(parents=True)
+    (sessions / "index.json").write_text(json.dumps([{"id": "a"}, {"id": "b"}, {"id": "planted"}]))
+    if owner == "another-account":
+        seen_with(project / ".anton", st_uid=os.getuid() + 1)
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("ANTON_MEMORY_ENABLED", "true")
+
+    result = _boot_cli(["--no-update", "dashboard"])
+
+    assert result.exit_code == 0, result.output
+    if owner == "another-account":
+        anton_dir = project / ".anton"
+        assert _squashed(f"Did not load {anton_dir / '.env'}: [Errno 13] {anton_dir} belongs to another account") in _squashed(
+            result.output
+        )
+        assert _dashboard_sessions(result.output) == "0"
+    else:
+        assert _dashboard_sessions(result.output) == "3"
+
+
+def test_the_dashboard_creates_no_project_folder(home, tmp_path, monkeypatch):
+    """Counting sessions created ``.anton/sessions`` at the umask's mode in a folder that had no ``.anton``."""
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("ANTON_MEMORY_ENABLED", "true")
+
+    result = _boot_cli(["--no-update", "dashboard"])
+
+    assert result.exit_code == 0, result.output
+    assert _dashboard_sessions(result.output) == "0"
+    assert not (project / ".anton").exists()
+
+
+def test_a_folder_option_checks_the_project_before_its_publish_key_is_read(home, tmp_path, monkeypatch, seen_with):
+    """``--folder`` names a project the start's check of the working folder never reaches.
+
+    The publish-key step read that project's .env before anything checked
+    whose folder it was.
+    """
+    import dotenv
+
+    project = tmp_path / "project"
+    anton_dir = project / ".anton"
+    anton_dir.mkdir(parents=True)
+    env = anton_dir / ".env"
+    env.write_text("ANTON_MINDS_API_KEY=theirs\n")
+    seen_with(anton_dir, st_uid=os.getuid() + 1)
+    read: list[str] = []
+    real_dotenv_values = dotenv.dotenv_values
+
+    def dotenv_values(path=None, *args, **kwargs):
+        read.append(os.fspath(path))
+        return real_dotenv_values(path, *args, **kwargs)
+
+    monkeypatch.setattr(dotenv, "dotenv_values", dotenv_values)
+
+    result = _boot_cli(["--no-update", "--folder", str(project), "version"], reconcile=True)
+
+    assert result.exit_code == 0, result.output
+    assert _squashed(f"Did not load {env}: [Errno 13] {anton_dir} belongs to another account") in _squashed(result.output)
+    assert str(env) not in read
+    assert not (home / ".anton" / ".env").exists()
+
+
+@pytest.mark.parametrize("reader", ["load_env", "vault_key"])
+def test_a_refused_home_lends_its_env_to_no_workspace_reader(home, monkeypatch, reader):
+    """A setup step that ends without saving anything still promoted the refused ~/.anton/.env into the environment."""
+    from anton.config.settings import refuse_anton_dir_env
+    from anton.workspace import Workspace, vault_key
+
+    anton_dir = home / ".anton"
+    anton_dir.mkdir(mode=0o700)
+    (anton_dir / ".env").write_text("ANTON_MINDS_API_KEY=theirs\n")
+    refuse_anton_dir_env(anton_dir)
+    monkeypatch.delenv("ANTON_MINDS_API_KEY", raising=False)
+
+    if reader == "load_env":
+        assert Workspace(home).apply_env_to_process() == 0
+        assert "ANTON_MINDS_API_KEY" not in os.environ
+    else:
+        assert vault_key(anton_dir / ".env") is None
+
+
+def test_removing_a_key_checks_the_home_before_reading_its_env(home, monkeypatch, seen_with):
+    """/publish clears a rejected key from ~/.anton/.env: a .env another account owns is refused before it is read."""
+    from anton.utils.private_dir import PrivateFolderRefused
+    from anton.workspace import Workspace
+
+    anton_dir = home / ".anton"
+    anton_dir.mkdir(mode=0o700)
+    env = anton_dir / ".env"
+    env.write_text("ANTON_MINDS_API_KEY=theirs\n")
+    seen_with(env, st_uid=os.getuid() + 1)
+    read: list[Path] = []
+    real_read_text = Path.read_text
+
+    def read_text(self, *args, **kwargs):
+        read.append(self)
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+
+    with pytest.raises(PrivateFolderRefused, match="belongs to another account"):
+        Workspace(home).remove_secret("ANTON_MINDS_API_KEY")
+
+    assert env not in read
+
+
+async def test_a_private_host_checks_the_home_before_the_settings_read_its_env(home, tmp_path, monkeypatch, seen_with):
+    """``build_chat_session(private_workspace=True)`` built the settings, which read ~/.anton/.env, before it checked ~/.anton."""
+    from anton.core import runtime
+    from anton.utils.private_dir import PrivateFolderRefused
+
+    project = tmp_path / "project"
+    project.mkdir()
+    env = home / ".anton" / ".env"
+    env.parent.mkdir(mode=0o700)
+    env.write_text("ANTON_PLANNING_MODEL=theirs\n")
+    seen_with(env, st_uid=os.getuid() + 1)
+    built = mock.Mock(side_effect=AssertionError("the settings were built"))
+    monkeypatch.setattr("anton.config.settings.AntonSettings", built)
+
+    with pytest.raises(PrivateFolderRefused, match=re.escape(f"{os.path.join('.anton', '.env')} belongs to another account")):
+        await runtime.build_chat_session(session_id="private-host", workspace_path=str(project), private_workspace=True)
+
+    built.assert_not_called()
+
+
+async def test_a_private_host_leaves_a_cowork_env_another_account_owns_out_of_its_settings(
+    home, tmp_path, monkeypatch, caplog, seen_with, env_chain_here
+):
+    """A host with a private workspace reads ~/.cowork/.env through the same settings as the CLI, and checks it the same way."""
+    from anton.config import settings as settings_mod
+    from anton.core.runtime import build_chat_session
+
+    monkeypatch.setenv("ANTON_ANTHROPIC_API_KEY", "test-private-host")
+    project = tmp_path / "project"
+    project.mkdir()
+    cowork_env = home / ".cowork" / ".env"
+    cowork_env.parent.mkdir()
+    cowork_env.write_text("ANTON_PLANNING_MODEL=from-cowork-env\n")
+    seen_with(cowork_env, st_uid=os.getuid() + 1)
+    env_chain_here[:] = settings_mod._build_env_files()
+
+    with caplog.at_level(logging.WARNING, logger="anton.core.runtime"):
+        session = await build_chat_session(session_id="private-host", workspace_path=str(project), private_workspace=True)
+    try:
+        assert session._settings.planning_model != "from-cowork-env"
+    finally:
+        await session.close()
+    assert [
+        (getattr(r, "event", None), getattr(r, "reason", None)) for r in caplog.records if r.name == "anton.core.runtime"
+    ] == [("settings_file_left_out", "EACCES")]

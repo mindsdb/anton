@@ -14,6 +14,7 @@ Public API:
 """
 from __future__ import annotations
 
+import errno
 import logging
 import os
 from pathlib import Path
@@ -48,6 +49,32 @@ def safe_redact_error(exc: Exception) -> str:
     return message
 
 
+def _check_settings_folders(*, base: Path) -> None:
+    """Check each folder whose ``.env`` `AntonSettings` reads, for a host that asked for private folders.
+
+    It runs before the settings are built, as the CLI's start runs its
+    checks: ``~/.anton`` (`host_anton_home`) and the workspace's ``.anton``
+    (`protect_anton_dir`) raise PrivateFolderRefused, naming the case, when
+    either is refused. Any other ``.env`` in the chain that is not the user's
+    own file, such as a ``~/.cowork/.env`` another account owns, is left out
+    of it, with a warning (`leave_out_env_files_not_own`).
+    """
+    from anton.config.settings import leave_out_env_files_not_own
+    from anton.utils.private_dir import host_anton_home
+    from anton.workspace import protect_anton_dir
+
+    host_anton_home()
+    protect_anton_dir(base=base)
+    for left_out in leave_out_env_files_not_own():
+        logger.warning(
+            "Left a settings file out of the settings",
+            extra={
+                "event": "settings_file_left_out",
+                "reason": errno.errorcode.get(left_out.cause.errno or 0, "unknown"),
+            },
+        )
+
+
 def resolve_workspace_base(workspace_path: Optional[str]) -> Path:
     """Normalize a user-provided workspace path; default to the current working directory."""
     if workspace_path:
@@ -59,6 +86,7 @@ async def build_chat_session(
     *,
     session_id: str,
     workspace_path: Optional[str] = None,
+    private_workspace: bool = False,
     model: Optional[str] = None,
     extra_tools: Optional[Sequence[Any]] = None,
     system_prompt_suffix: Optional[str] = None,
@@ -77,6 +105,8 @@ async def build_chat_session(
         Stable id used for episodic-memory resume + history-store load.
     workspace_path
         Project workspace root. None → current working directory.
+    private_workspace
+        Desktop hosts can opt in to user-only project permissions. Managed mounts retain their modes by default.
     model
         Override planning model on the resolved settings.
     extra_tools
@@ -108,6 +138,7 @@ async def build_chat_session(
     from anton.core.memory.hippocampus import Hippocampus
     from anton.core.session import ChatSession, ChatSessionConfig, SystemPromptContext
     from anton.memory.history_store import HistoryStore
+    from anton.utils.private_dir import host_anton_home, set_private_home
     from anton.workspace import Workspace
 
     try:
@@ -116,13 +147,20 @@ async def build_chat_session(
         LocalDataVault = None  # type: ignore[assignment]
 
     base = resolve_workspace_base(workspace_path)
+    # A managed host keeps the operator's modes for the home, as it does for
+    # the project (`private_workspace`); desktop hosts get a private home. The
+    # other writers into ~/.anton (a custom engine, the default data vault,
+    # the installation id) follow the same choice.
+    set_private_home(enabled=private_workspace)
+    if private_workspace:
+        _check_settings_folders(base=base)
     settings = AntonSettings()
     settings.resolve_workspace(str(base))
     if model:
         settings.planning_model = model
 
     workspace = Workspace(base)
-    workspace.initialize()
+    workspace.initialize(private=private_workspace)
     workspace.apply_env_to_process()
 
     anton_dir = base / ".anton"
@@ -136,7 +174,7 @@ async def build_chat_session(
     llm_client = LLMClient.from_settings(settings)
     self_awareness = SelfAwarenessContext(context_dir)
 
-    global_memory_dir = Path.home() / ".anton" / "memory"
+    global_memory_dir = host_anton_home() / "memory"
     global_memory_dir.mkdir(parents=True, exist_ok=True)
     cortex = Cortex(
         global_hc=Hippocampus(global_memory_dir),

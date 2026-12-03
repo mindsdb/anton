@@ -27,6 +27,7 @@ import html as _html
 import json
 import os
 import re
+import secrets
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -293,12 +294,24 @@ def data(id: str, value) -> Html:
 
 
 def save(path, html: str) -> Path:
-    """Write ``html`` to ``path`` atomically (a failed write leaves the old file)."""
+    """Write ``html`` to ``path`` atomically (a failed write leaves the old file).
+
+    The page goes to a temp file beside ``path`` whose name is new for each
+    save, made with O_EXCL and O_NOFOLLOW, so a link at a fixed temp name is
+    never written through or moved over ``path``. It gets the mode any new
+    file gets under the umask, as a page always has.
+    """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(str(html), encoding="utf-8", newline="")
-    tmp.replace(path)
+    tmp = path.with_name(f"{path.name}.{secrets.token_hex(8)}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(tmp, flags, 0o666)
+    try:
+        with open(fd, "w", encoding="utf-8", newline="") as handle:
+            handle.write(str(html))
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
     return path
 
 

@@ -168,6 +168,21 @@ def test_the_agent_pads_record_never_writes_through_a_link(project, victim, kind
     assert not (record / "_agent_pads.json.tmp").exists()
 
 
+def test_on_windows_the_agent_pads_record_never_writes_through_a_link_at_a_temp_name(project, victim, monkeypatch):
+    """Windows has no pinned parent, and the write went to ``_agent_pads.json.tmp`` through whatever held that name,
+    then moved that name over the record."""
+    monkeypatch.setattr(nofollow, "_IS_WINDOWS", True)
+    manager = _manager(project)
+    record = project / ".anton" / "scratchpad-sessions" / "conv-1"
+    record.mkdir(parents=True)
+    (record / "_agent_pads.json.tmp").symlink_to(victim / "private.txt")
+    manager.record_agent_pad("main")
+    assert _unchanged(victim)
+    assert not (record / "_agent_pads.json").is_symlink()
+    assert json.loads((record / "_agent_pads.json").read_text()) == ["main"]
+    assert sorted(p.name for p in record.iterdir()) == ["_agent_pads.json", "_agent_pads.json.tmp"]
+
+
 def test_a_refused_link_is_named_with_its_full_path(project, victim):
     (project / ".anton").symlink_to(victim, target_is_directory=True)
     with pytest.raises(OSError) as folder_refusal:

@@ -4,10 +4,13 @@ import json
 import logging
 import os
 import re
+import stat
 import urllib.error
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
+
+from anton.utils.private_dir import anton_dir_refused, host_anton_home, require_private_dir, write_private_text
 
 logger = logging.getLogger(__name__)
 
@@ -225,14 +228,33 @@ class LocalDataVault:
     """File-based credential store in ~/.anton/data_vault/."""
 
     def __init__(self, vault_dir: Path | None = None) -> None:
+        # The default folder sits in ~/.anton, which holds keys and memory too,
+        # so ~/.anton is made as the host asked (`host_anton_home`) before the
+        # vault is.
+        self._in_anton_home = vault_dir is None
         self._dir = vault_dir or Path("~/.anton/data_vault").expanduser()
 
     def _path_for(self, engine: str, name: str) -> Path:
         return self._dir / f"{_sanitize(engine)}-{_sanitize(name)}"
 
+    def _lends_nothing(self) -> bool:
+        """Whether the default folder sits in a ~/.anton the CLI refused.
+
+        Such a folder may be another account's, so it lends no record and
+        loses none; a save there refuses (`host_anton_home`).
+        """
+        return self._in_anton_home and anton_dir_refused(self._dir.parent)
+
     def _ensure_dir(self) -> None:
-        self._dir.mkdir(parents=True, exist_ok=True)
-        self._dir.chmod(0o700)
+        if self._in_anton_home:
+            host_anton_home()
+        if self._dir.is_symlink() and os.name != "nt":
+            # A user-selected vault link keeps its target's mode. Each record
+            # is private from creation, even when the target allows listing.
+            target = self._dir.stat()
+            if stat.S_ISDIR(target.st_mode) and target.st_uid == os.getuid() and not target.st_mode & 0o022:
+                return
+        require_private_dir(path=self._dir, follow_link=self._in_anton_home)
 
     def save(
         self,
@@ -269,16 +291,13 @@ class LocalDataVault:
             # Stable order so the on-disk JSON diffs cleanly across
             # updates that don't change the secret-set membership.
             data["secure_keys"] = sorted(set(secure_keys))
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        tmp.chmod(0o600)
-        tmp.replace(path)
+        write_private_text(path, json.dumps(data, indent=2))
         return path
 
     def load(self, engine: str, name: str) -> dict[str, str] | None:
         """Return the fields dict for a connection, or None if not found."""
         path = self._path_for(engine, name)
-        if not path.is_file():
+        if self._lends_nothing() or not path.is_file():
             return None
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -288,7 +307,7 @@ class LocalDataVault:
 
     def _read_raw(self, path: Path) -> dict[str, Any] | None:
         """Internal helper — load the full JSON record (or None on miss/error)."""
-        if not path.is_file():
+        if self._lends_nothing() or not path.is_file():
             return None
         try:
             return json.loads(path.read_text(encoding="utf-8"))
@@ -316,14 +335,14 @@ class LocalDataVault:
     def delete(self, engine: str, name: str) -> bool:
         """Remove a connection file. Returns True if it existed."""
         path = self._path_for(engine, name)
-        if path.is_file():
+        if not self._lends_nothing() and path.is_file():
             path.unlink()
             return True
         return False
 
     def list_connections(self) -> list[dict[str, str]]:
         """Return [{engine, name, created_at}] for all stored connections."""
-        if not self._dir.is_dir():
+        if self._lends_nothing() or not self._dir.is_dir():
             return []
         results: list[dict[str, str]] = []
         for path in sorted(self._dir.iterdir()):

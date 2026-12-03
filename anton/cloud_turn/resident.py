@@ -53,7 +53,7 @@ PRELOAD_MODULES = (
     "anton.core.llm.static_artifact_prompt",
     "anton.core.session",
     "anton.workspace",
-    # Running it: memory, tools, artifact checks, analytics.
+    # Running it: memory, tools, the scratchpad's uv installs, artifact checks, analytics.
     "anton.analytics",
     "anton.core.artifacts.html_lint",
     "anton.core.artifacts.live_app_slots",
@@ -70,7 +70,9 @@ PRELOAD_MODULES = (
     "anton.core.memory.hippocampus",
     "anton.core.tools.edit_artifact",
     "anton.minds_client",
+    "anton.tool_environment",
     "anton.tools",
+    "anton.updater",
     # The provider's first streamed request.
     "httpcore2",
     "openai.lib.streaming.chat",

@@ -25,6 +25,7 @@ import os
 import shutil
 import stat
 import sys
+import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -214,8 +215,10 @@ def replace_text_nofollow(
 
     Whatever holds the ``.tmp`` name (a stale file, a link, a hard link to
     someone else's file) is unlinked first and the file is created fresh, so
-    the write never lands in an existing file. ``mode`` is the new file's
-    permission bits (before umask); Windows ignores it.
+    the write never lands in an existing file. On Windows, which has no
+    pinned parent, the temp is ``<path>.<random>.tmp`` instead, new for each
+    write. ``mode`` is the new file's permission bits (before umask); Windows
+    ignores it.
     """
     _replace_nofollow(root, path, text, create_parents=create_parents, regular_only=False, mode=mode)
 
@@ -252,12 +255,17 @@ def _replace_nofollow(
             raise OSError(errno.EINVAL, "not a regular file", os.fspath(path))
         if create_parents:
             target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_name(tmp_name)
-        if isinstance(data, str):
-            tmp.write_text(data, encoding="utf-8")
-        else:
-            tmp.write_bytes(data)
-        tmp.replace(target)
+        # No pinned parent here, so the temp's name is new for each write
+        # (O_EXCL): a link at a fixed name is never written through or moved
+        # over ``path``.
+        fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=f"{parts[-1]}.", suffix=".tmp")
+        try:
+            handle = os.fdopen(fd, "w", encoding="utf-8") if isinstance(data, str) else os.fdopen(fd, "wb")
+            with handle:
+                handle.write(data)
+            os.replace(tmp, target)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
         return
     with opened_dir_nofollow(root, parts[:-1], create=create_parents) as dir_fd:
         if regular_only:

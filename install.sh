@@ -129,16 +129,161 @@ if [ "$NEED_UV" -eq 1 ]; then
 fi
 
 # ── 5. Install anton via uv tool ───────────────────────────────────
+# The Python anton runs on sits in a folder of anton's own, which only you
+# can enter, as the auto-updater keeps it (anton/tool_environment.py,
+# private_python_env). uv's shared interpreters folder, where your own
+# `uv python install` keeps the interpreters your projects run on, keeps the
+# modes your umask gave it, so another account may have changed one there.
+case "${XDG_DATA_HOME:-}" in
+    /*) UV_DATA="$XDG_DATA_HOME/uv" ;;
+    *)  UV_DATA="$HOME/.local/share/uv" ;;
+esac
+ANTON_PYTHON="$UV_DATA/.anton-python"
+# The Python version the release checks install the release's dependency
+# contract on (.github/workflows/publish-staging.yml). uv downloads it into
+# $ANTON_PYTHON, which holds no interpreter on a first install.
+ANTON_PYTHON_VERSION=3.12
+
 info ""
 info "  This will install:"
 info "    - ${BOLD}anton${RESET} (from ${REPO_URL})"
 info "    - Into an isolated virtual environment managed by uv"
-info "    - Python 3.11+ will be downloaded automatically if not present"
+info "    - On a Python ${ANTON_PYTHON_VERSION} of its own, in ${ANTON_PYTHON}, which uv downloads if not present"
 info ""
+
+USER_ID=$(id -u)
+
+# Whether $1, not followed, belongs to the account whose uid is $2.
+owned_by() {
+    [ -n "$(find "$1" -prune -user "$2" 2>/dev/null)" ]
+}
+
+# Take the group and other write permission off each folder of yours from
+# your home folder down to $1, so no other account can move what it holds
+# aside. A link ends the walk: it leads where you chose. A folder another
+# account owns stops the install; one root owns keeps its mode.
+close_folders_above() {
+    case "$1" in
+        "$HOME"/*) ;;
+        *) return 0 ;;
+    esac
+    rest="${1#"$HOME"/}"
+    at="$HOME"
+    while [ -n "$rest" ]; do
+        part="${rest%%/*}"
+        if [ "$part" = "$rest" ]; then rest=""; else rest="${rest#*/}"; fi
+        at="$at/$part"
+        if [ -L "$at" ] || [ ! -d "$at" ]; then
+            return 0
+        fi
+        if owned_by "$at" "$USER_ID"; then
+            chmod go-w "$at"
+        elif ! owned_by "$at" 0; then
+            error "$at belongs to another account. Make it yours, then run the installer again."
+            return 1
+        fi
+    done
+}
+
+# Refuse attached files or directories before either reusing the interpreter
+# or letting uv write to it. Linux mountinfo also identifies bind mounts.
+python_tree_on_one_mount() {
+    if [ "$(uname -s)" = Linux ]; then
+        [ -r /proc/self/mountinfo ] || return 1
+        physical=$(cd -P "$ANTON_PYTHON" && pwd -P) || return 1
+        ANTON_MOUNT_CHECK="$physical" LC_ALL=C awk '
+            BEGIN {
+                path = ENVIRON["ANTON_MOUNT_CHECK"]
+                for (i = 1; i <= length(path); i++) {
+                    c = substr(path, i, 1)
+                    if (c == " ") c = "\\040"
+                    else if (c == "\t") c = "\\011"
+                    else if (c == "\n") c = "\\012"
+                    else if (c == "\\") c = "\\134"
+                    encoded = encoded c
+                }
+            }
+            $5 == encoded || index($5, encoded "/") == 1 { attached = 1; exit }
+            END { exit (!NR || attached) ? 1 : 0 }
+        ' /proc/self/mountinfo
+    else
+        # macOS find reports each mount point itself and -xdev prevents descent.
+        # Check every reported device, including the interpreter directory.
+        expected=$(stat -f %d "$UV_DATA") || return 1
+        devices=$(find "$ANTON_PYTHON" -xdev ! -type l -exec stat -f %d {} +) || return 1
+        [ -n "$devices" ] && [ -z "$(printf '%s\n' "$devices" | grep -vx "$expected")" ]
+    fi
+}
+
+# Whether the installer can vouch for $ANTON_PYTHON as anton made it: a
+# folder of yours that no other account can enter, holding no entry that
+# neither you nor root owns, and no file with a second name that your group
+# or others could write.
+python_dir_is_private() {
+    # Anton records a previously refused interpreter here. Tightening its modes
+    # cannot restore its original files; let uv install a fresh interpreter.
+    [ ! -e "$ANTON_PYTHON/.anton-reinstall-required" ] && [ ! -L "$ANTON_PYTHON/.anton-reinstall-required" ] || return 1
+    [ ! -L "$ANTON_PYTHON" ] && [ -d "$ANTON_PYTHON" ] && owned_by "$ANTON_PYTHON" "$USER_ID" && python_tree_on_one_mount \
+        && [ -z "$(find "$ANTON_PYTHON" -prune \( -perm -040 -o -perm -020 -o -perm -010 -o -perm -004 -o -perm -002 -o -perm -001 \) 2>/dev/null)" ] \
+        && [ -z "$(find "$ANTON_PYTHON" -xdev ! -user "$USER_ID" ! -user 0 2>/dev/null | head -n 1)" ] \
+        && [ -z "$(find "$ANTON_PYTHON" -xdev -type f -links +1 \( -perm -020 -o -perm -002 \) 2>/dev/null | head -n 1)" ]
+}
+
+# Use only a rename syscall. Generic mv may copy and unlink a source across
+# filesystems; neither a mounted directory nor any of its contents may be copied or removed.
+quarantine_private_python() {
+    previous=$(mktemp -d "$UV_DATA/.anton-python-repair.XXXXXXXX") || {
+        error "Could not make a private repair folder beside $ANTON_PYTHON."
+        return 1
+    }
+    if [ -x /usr/bin/perl ]; then
+        PERL5OPT= PERL5LIB= /usr/bin/perl -e 'rename($ARGV[0], $ARGV[1]) or die "$!\n"' -- "$ANTON_PYTHON" "$previous/python" && moved=1 || moved=0
+    elif [ -x /usr/bin/python3 ]; then
+        /usr/bin/python3 -I -S -c 'import os, sys; os.rename(sys.argv[1], sys.argv[2])' "$ANTON_PYTHON" "$previous/python" && moved=1 || moved=0
+    else
+        # GNU mv supports disabling its copy fallback. An older mv rejects
+        # the option and leaves the existing directory in place.
+        command -p mv --no-copy -- "$ANTON_PYTHON" "$previous/python" && moved=1 || moved=0
+    fi
+    if [ "$moved" -eq 1 ]; then
+        warn "The previously refused Python is retained at $previous/python. Detach any mounted data before removing it."
+        return 0
+    fi
+    rmdir "$previous" 2>/dev/null || true
+    error "Could not safely move $ANTON_PYTHON. Detach any mounted data and move that directory aside, then run the installer again."
+    return 1
+}
+
+# Make $ANTON_PYTHON a folder only you can enter. The folders above it are
+# made under your umask and closed first, so no other account can put
+# another folder at its name. What holds its name and can't be vouched for
+# (python_dir_is_private) is preserved separately and uv downloads the interpreter again.
+make_private_python_dir() {
+    mkdir -p "$UV_DATA"
+    close_folders_above "$UV_DATA" || return 1
+    if { [ -L "$ANTON_PYTHON" ] || [ -e "$ANTON_PYTHON" ]; } && ! python_dir_is_private; then
+        quarantine_private_python || return 1
+    fi
+    (umask 077 && mkdir -p "$ANTON_PYTHON")
+    if ! python_dir_is_private; then
+        error "$ANTON_PYTHON is not a folder only you can enter. Remove it, then run the installer again."
+        return 1
+    fi
+}
 
 if confirm "Proceed with installation?"; then
     info "  Installing anton into an isolated venv..."
-    uv tool install "$REPO_URL" --force --constraints "$RELEASE_CONTRACT"
+    make_private_python_dir || exit 1
+    # Under umask 077 what uv writes is the user's alone, even where the
+    # shell's umask lets the group write anton's files. --no-cache: on Linux
+    # uv links each file it installs to its copy in its cache, and the cache
+    # the user's own uv projects share keeps the modes their umask gave it,
+    # so another account may have changed a file there. UV_PYTHON_PREFERENCE
+    # keeps uv from every interpreter outside $ANTON_PYTHON, and it downloads
+    # one there when it holds none; UV_PYTHON_INSTALL_BIN=0 leaves
+    # ~/.local/bin as it is.
+    (umask 077 && UV_PYTHON_INSTALL_DIR="$ANTON_PYTHON" UV_PYTHON_PREFERENCE=only-managed UV_PYTHON_INSTALL_BIN=0 \
+        uv tool install "$REPO_URL" --force --constraints "$RELEASE_CONTRACT" --no-cache --python "$ANTON_PYTHON_VERSION")
     info "  Installed anton"
 else
     info "  Installation cancelled."
