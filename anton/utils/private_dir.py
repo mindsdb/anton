@@ -2254,6 +2254,12 @@ class OwnEntryCheck:
         (`_owner_check_unfinished`), as does any other error opening or
         reading it.
 
+        A file whose uid isn't the user's, which the owner rule took only
+        because the checked folder records no owner, counts only when the
+        folder the open held records none either
+        (`_owner_rule_holds_where_held`); otherwise it is refused as
+        another account's.
+
         ``judge``, when given, runs on what was read before the folder that
         holds the file is closed (`ReadJudge`), so every judgment it makes
         is of the file the open reached and the folder that holds it: the
@@ -2297,6 +2303,14 @@ class OwnEntryCheck:
                 if opened.st_dev in self._owners.others_fuse():
                     # A link `require` took that leads onto such a mount.
                     raise _others_fuse_refused(path=path, shown=shown)
+                if not self._owner_rule_holds_where_held(folder=folder, opened=opened):
+                    raise PrivateFolderRefused(
+                        errno.EACCES,
+                        _another_account(
+                            shown, uid=opened.st_uid, at_home=self._owners.at_home, other_names=_has_other_names(opened)
+                        ),
+                        str(path),
+                    )
                 chunks: list[bytes] = []
                 while chunk := os.read(fd, 1 << 16):
                     chunks.append(chunk)
@@ -2314,6 +2328,24 @@ class OwnEntryCheck:
                 raise
             except OSError as exc:
                 raise _owner_check_unfinished(path=path, what=shown, cause=exc) from exc
+
+    def _owner_rule_holds_where_held(self, *, folder: _HoldingFolder, opened: os.stat_result) -> bool:
+        """Whether the owner rule's answer for the file `read_file` opened, whose fstat is ``opened``, holds in the folder its open held (``folder``).
+
+        The rule takes another uid as the user's only where the checked
+        folder's filesystem records no owner (`_Owners.recorded`), which it
+        tells by a probe file made in that folder by its name. Another account
+        that swaps a name on that way, for the probe alone, onto a filesystem
+        that reports its own uid for every new file, as its FUSE mount can,
+        would make its own file the user's. So such a file counts only when a
+        probe made in the folder the open held records no owner either
+        (`_keeps_no_owner_in`). The user's own file, and the rule's answer on a
+        filesystem that records owners, need nothing more. Windows reads the
+        owner through the open itself (`_opened_the_judged_file`).
+        """
+        if folder.fd is None or opened.st_uid == os.getuid() or self._owners.recorded():
+            return True
+        return _keeps_no_owner_in(dir_fd=folder.fd)
 
     def _opened_the_judged_file(
         self, *, path: Path, named: os.stat_result, opened: os.stat_result, fd: int, shown: str
