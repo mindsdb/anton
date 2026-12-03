@@ -780,6 +780,45 @@ def test_a_folder_that_lists_one_spelling_for_a_case_variant_another_account_mou
     assert refused.value.strerror == _refused_on_others_fuse(top=top, folder="~/.anton")
 
 
+def test_of_two_case_variants_the_one_that_is_another_accounts_mount_top_refuses_the_start_first(
+    start_here, linux_table, monkeypatch
+):
+    """Where the table names two case variants of a gated name, one a mount's top and one a folder above another, the gate takes the top.
+
+    On a filesystem that ignores case both spellings name one entry, the
+    mount at ``.Anton``, so a lookup of ``.ANTON``, the other spelling,
+    would reach that account's program as surely as one of ``.anton``.
+    """
+    from anton.utils.private_dir import StartRefused
+
+    anton_dir = start_here.home / ".anton"
+    (anton_dir / "memory").rmdir()
+    anton_dir.rmdir()
+    (start_here.home / ".Anton").mkdir()
+    top = str(start_here.home / ".Anton")
+    below = str(start_here.home / ".ANTON" / "sub")
+    linux_table(_table(_fuse_line(40, top, uid=os.getuid() + 1), _fuse_line(41, below, uid=os.getuid() + 1)))
+    real_lstat, real_readlink = os.lstat, os.readlink
+
+    def guarded(real):
+        def look(path, *args, **kwargs):
+            if str(path).casefold().startswith(top.casefold()):
+                raise AssertionError(
+                    f"the gate looked up {path}, which this folder's lookups take to the mount at {top}"
+                )
+            return real(path, *args, **kwargs)
+
+        return look
+
+    monkeypatch.setattr(os, "lstat", guarded(real_lstat))
+    monkeypatch.setattr(os, "readlink", guarded(real_readlink))
+
+    with pytest.raises(StartRefused) as refused:
+        _gate([])
+
+    assert refused.value.filename == top
+
+
 def test_a_folder_the_gate_cant_list_beside_a_case_variant_refuses_the_start(start_here, linux_table, monkeypatch):
     """Where a case variant of a name on the way is another account's mount and the folder can't be listed, the gate can't tell which entry a lookup finds, so the start is refused."""
     from anton.utils.private_dir import StartRefused
