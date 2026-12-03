@@ -3891,8 +3891,9 @@ _START_REFUSED_ON_OTHERS_FUSE = (
 #: ``top``, sits at an entry of a folder on the way to the folder ``folder``,
 #: and that folder's listing leaves open whether the way's next name finds
 #: that entry (`_top_the_listing_leaves_open`): the folder doesn't list the
-#: name or the top's own name byte for byte, or can't be listed. Each is
-#: shown, and ``umount_top`` quoted, as above.
+#: name or the top's own name byte for byte, lists a name that folds to the
+#: top's own name (`_fold_to_one_name`), or can't be listed. Each is shown,
+#: and ``umount_top`` quoted, as above.
 _START_REFUSED_BESIDE_OTHERS_FUSE = (
     "anton won't start, because another account's FUSE mount at {top} sits in a folder on the way to {folder}, "
     "which anton keeps private to you, and anton could not tell from that folder's listing that the way doesn't "
@@ -4088,7 +4089,11 @@ class StartGate:
         refusal shows each path in one line (`_shown_in_one_line`), and
         quotes the top in the command it gives as ``shlex.quote`` does, so a
         name such as ``x$(curl -s example.test|sh)`` is one word to the
-        shell and never runs when the user pastes the command.
+        shell and never runs when the user pastes the command. Where the
+        folder's listing showed the way's next name nowhere, as a ``.anton``
+        not made yet (`_GateReach.missing`), the refusal also says to make
+        it, quoted the same way in the ``mkdir`` command it gives
+        (`_START_REFUSED_MAKE_IT_INSTEAD`).
         """
         for folder, shown in folders:
             shown_folder = _shown_in_one_line(shown)
@@ -4177,9 +4182,8 @@ class StartGate:
         can list both SHARE and share and find SHARE's entry by either.
         Otherwise, as for those names, where the walk's path spells the name
         another way, or where the user may search the folder but not list it,
-        the entry
-        ``theirs`` names is looked at by an lstat of its path as the table
-        spells it, at most once per start (`seen`), and compared with the
+        the entry ``theirs`` names is looked at by an lstat of its path as the
+        table spells it, at most once per start (`seen`), and compared with the
         walk's own entry there by device and inode, which name a folder
         whatever spelling of its path a look took. That look is the gate's
         only one off the walk's way. The table's paths are the kernel's own,
