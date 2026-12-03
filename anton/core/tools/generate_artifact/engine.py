@@ -91,6 +91,11 @@ _WRITE_NO_CONTENT_MSG = (
     "Error: this `write_file` call has no `content`, so nothing was written. "
     "Put the file text in the `content` argument."
 )
+_WRITE_SKIPPED_AFTER_FAILED_MSG = (
+    "Not written: an earlier `write_file` in this reply wrote nothing, and "
+    "this part would land after the gap. Re-send the failed part first, then "
+    "this one, in order."
+)
 _FINISH_REFUSED_WRITE_FAILED_MSG = (
     "Not accepted: a `write_file` in this reply wrote nothing, so the file "
     "is not complete on disk. Fix that call first, then call `finish`."
@@ -1110,9 +1115,17 @@ async def _run_loop(
             )
 
         result_blocks: list[dict] = []
+        # Set once a `write_file` in this reply wrote nothing. A later write
+        # (an append above all) would land after the gap and the retry of the
+        # failed part after that, leaving the sections out of order.
+        write_failed = False
         for tc in response.tool_calls:
             if tc.id in write_problems:
+                write_failed = True
                 result_blocks.append(sub_tools.tool_result(tc.id, write_problems[tc.id]))
+                continue
+            if write_failed and tc.name == "write_file":
+                result_blocks.append(sub_tools.tool_result(tc.id, _WRITE_SKIPPED_AFTER_FAILED_MSG))
                 continue
             if tc.parse_error:
                 result_blocks.append(sub_tools.malformed_input_result(tc))
@@ -1122,7 +1135,7 @@ async def _run_loop(
             inp = tc.input or {}
 
             if name == "finish":
-                if write_problems:
+                if write_problems or write_failed:
                     # A finish next to a write that wrote nothing would end the
                     # run with the file incomplete, and `require_files` passes
                     # once an earlier part is on disk.
@@ -1139,6 +1152,8 @@ async def _run_loop(
                     mode=inp.get("mode", "w"),
                 )
                 msg = res["message"]
+                if not res.get("ok"):
+                    write_failed = True
                 if res.get("ok"):
                     written = res["written"]
                     if written not in files_written:

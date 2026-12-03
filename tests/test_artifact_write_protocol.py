@@ -15,6 +15,7 @@ from anton.core.llm.provider import LLMResponse, StreamComplete, ToolCall, Usage
 from anton.core.tools.generate_artifact import sub_tools
 from anton.core.tools.generate_artifact.engine import (
     _FINISH_REFUSED_WRITE_FAILED_MSG,
+    _WRITE_SKIPPED_AFTER_FAILED_MSG,
     _WRITE_CUT_OFF_MSG,
     _WRITE_MALFORMED_MSG,
     _WRITE_NO_CONTENT_MSG,
@@ -148,9 +149,36 @@ async def test_a_repaired_call_that_is_not_last_is_refused(tmp_path: Path):
         _resp(_write("w1", "a.html", "<head>", repaired=True), _write("w2", "b.html", "<p>b</p>")),
         _resp(_finish()),
     )
-    assert result["files_written"] == ["b.html"]
+    assert result["files_written"] == []
     assert not (tmp_path / "a.html").exists()
     assert _answer(history, "w1") == _WRITE_CUT_OFF_MSG
+    assert _answer(history, "w2") == _WRITE_SKIPPED_AFTER_FAILED_MSG
+
+
+async def test_an_append_after_a_refused_part_in_one_reply_is_not_run(tmp_path: Path):
+    _, history = await _drive(
+        tmp_path,
+        _resp(_write("w1", "index.html", "<head>")),
+        _resp(_write("w2", "index.html", "", mode="a"), _write("w3", "index.html", "<body>", mode="a")),
+        _resp(_finish()),
+    )
+    assert (tmp_path / "index.html").read_text(encoding="utf-8") == "<head>"
+    assert _answer(history, "w2") == _WRITE_NO_CONTENT_MSG
+    assert _answer(history, "w3") == _WRITE_SKIPPED_AFTER_FAILED_MSG
+
+
+async def test_an_append_after_a_failed_write_in_one_reply_is_not_run(tmp_path: Path):
+    _, history = await _drive(
+        tmp_path,
+        _resp(_write("w1", "index.html", "<head>")),
+        _resp(
+            _write("w2", "index.html", "<x>", mode="bogus"),
+            _write("w3", "index.html", "<body>", mode="a"),
+        ),
+        _resp(_finish()),
+    )
+    assert (tmp_path / "index.html").read_text(encoding="utf-8") == "<head>"
+    assert _answer(history, "w3") == _WRITE_SKIPPED_AFTER_FAILED_MSG
 
 
 async def test_a_complete_call_in_a_capped_reply_is_written(tmp_path: Path):
