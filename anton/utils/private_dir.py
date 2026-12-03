@@ -3842,6 +3842,15 @@ _START_REFUSED_FOLDER_UNRESOLVED = (
 #: The most links `_others_fuse_top_for` follows on the way to one folder, as Linux's own limit for one path.
 _MOST_LINKS_FOLLOWED = 40
 
+#: The errors that end the start's gate's walk of a path where it stands,
+#: as they end the kernel's own lookup there: nothing at the name (ENOENT,
+#: ENOTDIR), or a folder on the way the user may not search (EACCES, EPERM).
+#: No lookup of the user's can pass that point either, and the rest of the
+#: path is judged by its names (`_others_fuse_top_for`). cowork's
+#: ``GATE_WALK_ENDS`` and cowork-server's ``_GATE_WALK_ENDS`` hold the same
+#: errors.
+_GATE_WALK_ENDS = frozenset({errno.ENOENT, errno.ENOTDIR, errno.EACCES, errno.EPERM})
+
 
 def refuse_others_fuse_mounts_at_start(folders: Iterable[tuple[Path, str]]) -> None:
     """The start's gate: refuse the start when another account's FUSE mount sits at, above or inside one of ``folders``, on Linux.
@@ -3867,10 +3876,13 @@ def refuse_others_fuse_mounts_at_start(folders: Iterable[tuple[Path, str]]) -> N
     anton in place of Cowork (`_START_REFUSED_ON_OTHERS_FUSE`).
 
     A mount table that can't be read refuses the start too, and so does a
-    folder whose path it can't follow far enough to tell: either leaves the
-    question open. Off Linux this does nothing: the FUSE rule is Linux's, as
-    it is for the per-file checks (`_others_fuse_mounts`), which stay as a
-    second line for a mount made after the gate ran.
+    folder whose path it can't follow far enough to tell, such as on EIO or
+    past `_MOST_LINKS_FOLLOWED` links: either leaves the question open. A
+    name that isn't there, or a folder the user may not search, ends the
+    walk instead (`_GATE_WALK_ENDS`), as cowork's and cowork-server's gates
+    take it. Off Linux this does nothing: the FUSE rule is Linux's, as it is
+    for the per-file checks (`_others_fuse_mounts`), which stay as a second
+    line for a mount made after the gate ran.
     """
     if not sys.platform.startswith("linux"):
         return
@@ -3902,11 +3914,14 @@ def _others_fuse_top_for(folder: Path, *, tops: list[str]) -> str | None:
     follows it, and each name is looked up (``os.lstat``, and
     ``os.readlink`` for a link) only once the table shows it is no such
     mount's top and the folder it sits in is on none, so no lookup reaches
-    that account's program. A name that isn't there, or sits in no folder,
-    ends the lookups, and the rest of the path is taken as it reads. Any
-    other error looking a name up raises it, and a path with more than
-    `_MOST_LINKS_FOLLOWED` links raises ELOOP: either leaves the question
-    open.
+    that account's program. A name that isn't there, sits in no folder or
+    sits in a folder the user may not search (`_GATE_WALK_ENDS`) ends the
+    lookups, as it ends the kernel's own, and the rest of the path is judged
+    by its names: such a mount's top at, above or inside the path it gives
+    still counts. Any other error looking a name up raises it, and a path
+    with more than `_MOST_LINKS_FOLLOWED` links raises ELOOP: either leaves
+    the question open. cowork's ``resolveBesideOthersFuse`` and
+    cowork-server's ``_resolve_beside_others_fuse`` walk a path the same way.
     """
     resolved = "/"
     pending = deque(folder.parts[1:])
@@ -3923,7 +3938,9 @@ def _others_fuse_top_for(folder: Path, *, tops: list[str]) -> str | None:
         try:
             st = os.lstat(candidate)
             text = os.readlink(candidate) if stat.S_ISLNK(st.st_mode) else None
-        except (FileNotFoundError, NotADirectoryError):
+        except OSError as exc:
+            if exc.errno not in _GATE_WALK_ENDS:
+                raise
             resolved = os.path.normpath(os.path.join(candidate, *pending))
             break
         if text is None:

@@ -349,6 +349,57 @@ def test_a_name_on_the_way_the_gate_cant_look_up_refuses_the_start(start_here, l
     assert refused.value.strerror == _refused_folder_unresolved("~/.anton")
 
 
+@pytest.mark.skipif(sys.platform != "win32" and os.geteuid() == 0, reason="root searches every folder")
+@pytest.mark.parametrize("top_at", ["elsewhere", "inside-the-rest"])
+def test_a_folder_on_the_way_the_user_may_not_search_ends_the_gates_walk(tmp_path, linux_table, monkeypatch, top_at):
+    """A folder on the way that the user may not search ends the walk, as it ends the kernel's own lookup, and the rest of the path is judged by its names.
+
+    The gate refused the start on EACCES and said to try again, which never
+    helps for such a folder, while cowork's and cowork-server's gates let
+    the path pass. No lookup of the user's can pass that point, so the
+    start now goes on, and a mount's top among the rest of the path's
+    names, or inside the folder they name, still refuses it.
+    """
+    from anton.utils.private_dir import StartRefused
+
+    home = tmp_path / "home"
+    (home / ".anton").mkdir(parents=True)
+    locked = tmp_path / "locked"
+    (locked / "proj").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(tmp_path)
+    project = Path(os.path.realpath(locked)) / "proj"
+    top = "/mnt/theirs" if top_at == "elsewhere" else str(project / ".anton" / "memory")
+    linux_table(_table(_fuse_line(40, top, uid=os.getuid() + 1)))
+    locked.chmod(0)
+    try:
+        if top_at == "elsewhere":
+            _gate(["--folder", str(project)])
+        else:
+            with pytest.raises(StartRefused) as refused:
+                _gate(["--folder", str(project)])
+            assert refused.value.strerror == _refused_on_others_fuse(top=top, folder=project / ".anton")
+    finally:
+        locked.chmod(0o700)
+
+
+@pytest.mark.parametrize("error", [errno.EACCES, errno.EPERM], ids=["EACCES", "EPERM"])
+def test_a_name_on_the_way_the_user_is_denied_ends_the_gates_walk(start_here, linux_table, monkeypatch, error):
+    """EACCES and EPERM, a folder on the way the user may not search, end the walk where they stand, and the start goes on."""
+    linux_table(_table(_fuse_line(40, "/mnt/theirs", uid=os.getuid() + 1)))
+    real_lstat = os.lstat
+    denied = str(start_here.home)
+
+    def lstat_denied(path, *args, **kwargs):
+        if str(path) == denied:
+            raise PermissionError(error, os.strerror(error), str(path))
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", lstat_denied)
+
+    _gate([])
+
+
 @pytest.mark.parametrize(
     ("args", "folder"),
     [
