@@ -4088,9 +4088,7 @@ def _others_fuse_top_for(folder: Path, *, tops: list[str], mounts: list[_MountLi
     return _top_at_or_above(resolved, tops) or next((top for top in tops if top.startswith(inside)), None)
 
 
-def _top_another_spelling_may_reach(
-    folder: str, name: str, *, tops: list[str], mounts: list[_MountLine]
-) -> str | None:
+def _top_another_spelling_may_reach(folder: str, name: str, *, tops: list[str], mounts: list[_MountLine]) -> str | None:
     """The one of ``tops`` that a lookup of ``name`` in ``folder`` may reach by another spelling of its entry, or None when the folder keeps every such spelling apart from ``name``.
 
     Some filesystems find one entry by more than one name. One that ignores
