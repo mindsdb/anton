@@ -198,3 +198,164 @@ def test_contract_distinct_values_keeps_categorical_and_small_ints_but_omits_flo
     assert "revenue" not in dv
     assert "int_and_float" not in dv
     assert "units" not in dv
+
+
+def test_runtime_contract_bounds_large_homogeneous_keyed_maps_without_losing_fields():
+    by_site = {
+        f"SITE-{i:03d}": {
+            "name": f"Site {i}",
+            "region": ["North", "South", "East"][i % 3],
+            "orders": i * 10,
+            **({"warning": "delayed"} if i == 150 else {}),
+        }
+        for i in range(200)
+    }
+    _, text = observed_data.collect({"by_site": by_site})
+    assert "OBJECT map with 200 keys" in text
+    assert '"SITE-000"' in text and '"SITE-015"' in text
+    assert "184 more omitted" in text
+    # Union of fields across ALL mapped objects preserves optional field from entry #150.
+    assert '"warning"' in text
+    assert '"SITE-199"' not in text
+    assert len(text) < 2500
+
+    # Homogeneous keyed dict of record arrays (e.g. 20 regions with identical row schema).
+    by_region = {
+        f"Region-{i:02d}": [{"month": "2026-01", "val": i * 5}, {"month": "2026-02", "val": i * 7}]
+        for i in range(20)
+    }
+    _, rtext = observed_data.collect({"by_region": by_region})
+    assert "OBJECT map with keys" in rtext
+    assert "Each mapped array element has source fields" in rtext
+    assert '"Region-19"' in rtext  # all 20 short keys fit under 800-char key list
+    assert '["Region-00"] is an ARRAY' in rtext
+    assert '["Region-19"] is an ARRAY' not in rtext
+
+
+def test_runtime_contract_does_not_collapse_heterogeneous_named_tables():
+    # 15 distinct tables with disjoint column schemas must ALL retain full descriptions.
+    tables = {
+        f"table_{i}": [{f"col_{i}_a": j, f"col_{i}_b": f"v{j}"} for j in range(10)]
+        for i in range(15)
+    }
+    _, text = observed_data.collect(tables)
+    assert "OBJECT map" not in text
+    for i in range(15):
+        assert f'["table_{i}"] is an ARRAY with 10 elements' in text
+        assert f'"col_{i}_a"' in text
+
+
+def test_runtime_contract_keeps_compact_small_arrays_and_caps_oversized_small_arrays():
+    small_ok = [{"k": f"item-{i}", "v": i} for i in range(6)]
+    _, ok_text = observed_data.collect({"summary": small_ok})
+    assert '"item-5"' in ok_text  # compact <= 1600 chars: all 6 retained
+
+    small_huge = [
+        {
+            "k": f"item-{i}",
+            "status": ["open", "closed", "pending"][i % 3],
+            "blob": f"blob-{i}-" + ("x" * 600),
+            **({"late_optional": "flag"} if i == 5 else {}),
+        }
+        for i in range(6)
+    ]
+    _, huge_text = observed_data.collect({"heavy": small_huge})
+    example_line = next(line for line in huge_text.splitlines() if "Example elements (descriptive only):" in line)
+    assert '"item-0"' in example_line and '"item-1"' in example_line
+    assert '"item-5"' not in example_line  # exceeded 1600 chars: fell back to first 2 sample elements
+    assert "blob-5-" not in huge_text
+    # Schema fields (including optional key on row 5) and categorical distinct_values survive!
+    assert '"late_optional"' in huge_text
+    assert "Observed low-cardinality field values:" in huge_text
+    assert '"pending"' in huge_text
+
+
+def test_runtime_contract_long_keys_13_to_16_never_emit_negative_or_zero_omitted():
+    # 13 keys of ~80 chars each -> len(keys_json) > 800, previously produced (-3 more omitted)
+    long_map = {
+        f"long-facility-identifier-with-detailed-region-and-code-{i:02d}-" + ("x" * 20): {
+            "count": i,
+            "status": "ok",
+            "extra": "a" * 500,
+        }
+        for i in range(13)
+    }
+    _, text = observed_data.collect({"by_long_key": long_map})
+    assert "OBJECT map with 13 keys" in text
+    assert "-" not in text.split("more omitted")[0].split("(")[-1]
+    assert "0 more omitted" not in text
+    assert "more omitted)" in text
+
+
+def test_runtime_contract_bounds_nested_keyed_maps_without_all_fields_explosion():
+    # 24 months x 500 SKUs = 12,000 inner keys; must stay tightly bounded
+    nested = {
+        f"2026-{(m % 12) + 1:02d}-{m:02d}": {
+            f"SKU-{m:02d}-{s:04d}": {"qty": s, "cost": round(s * 1.5, 2)}
+            for s in range(500)
+        }
+        for m in range(24)
+    }
+    _, text = observed_data.collect({"by_month_sku": nested})
+    lines = text.splitlines()
+    outer_idx = next(
+        i for i, line in enumerate(lines) if '["by_month_sku"] is an OBJECT map with keys' in line
+    )
+    assert "Each mapped object has source fields" not in lines[outer_idx + 1]  # outer map values are nested maps, not flat records
+    assert 'Each mapped object has source fields ["qty","cost"].' in text  # sampled inner SKU map keeps its record schema
+    assert "SKU-00-0499" not in text and "SKU-15-0000" not in text
+    assert len(text) < 4000
+
+
+def test_runtime_contract_preserves_heterogeneous_tables_sharing_common_key_and_mixed_top_level():
+    # 15 distinct tables where table 0 is wide (20 cols incl. 'date') and tables 1-14 each have 'date' + unique metric
+    tables = {
+        "overview": [{"date": "2026-01-01", **{f"ov_{k}": k for k in range(19)}} for _ in range(5)],
+        **{
+            f"metric_table_{i}": [{"date": "2026-01-01", f"metric_{i}": i * 10} for _ in range(5)]
+            for i in range(1, 15)
+        },
+    }
+    _, text = observed_data.collect(tables)
+    assert "OBJECT map" not in text
+    for i in range(1, 15):
+        assert f'["metric_table_{i}"] is an ARRAY' in text
+        assert f'"metric_{i}"' in text
+
+    # Mixed top-level object with 50 scalar KPIs + 1 array 'orders' must NOT hide 'orders'
+    mixed_top = {f"kpi_{i}": i * 1.5 for i in range(50)}
+    mixed_top["orders"] = [{"id": f"O-{i}", "amt": i * 10} for i in range(10)]
+    _, mixed_text = observed_data.collect(mixed_top)
+    assert "OBJECT map" not in mixed_text
+    assert '["orders"] is an ARRAY with 10 elements' in mixed_text
+
+    # 13 mixed-type scalar KPIs under compact=False must NOT collapse
+    mixed_kpis = {
+        **{f"count_{i}": i for i in range(6)},
+        **{f"label_{i}": f"v{i}" for i in range(6)},
+        "is_final": True,
+    }
+    lines = observed_data.runtime_contract(mixed_kpis, "window.ARTIFACT_DATA", compact=False)
+    joined = "\n".join(lines)
+    assert "OBJECT map" not in joined
+    assert '["is_final"] = true' in joined
+
+
+def test_runtime_contract_samples_non_empty_entries_and_surfaces_total_rows_from_later_mapped_arrays():
+    # Leading entries are empty [] / None; later entry holds real rows including TOTAL ROWS
+    by_region = {
+        "Region-00": [],
+        "Region-01": None,
+        **{
+            f"Region-{i:02d}": [{"month": "2030-01", "store": "North", "category": "Books", "sales": 100, "returns": 2, "margin_pct": 30.0}]
+            for i in range(2, 18)
+        },
+        "Region-18": _sales_with_totals(),
+    }
+    _, text = observed_data.collect({"by_region": by_region})
+    assert "OBJECT map with" in text
+    # Must sample non-empty entries rather than empty Region-00 / None Region-01
+    assert '["Region-02"] is an ARRAY' in text
+    assert '["Region-00"] is an ARRAY' not in text
+    # Must surface TOTAL ROWS warning from non-sampled Region-18 to match double_counts()
+    assert 'TOTAL ROWS: elements where "category" = "Total"' in text

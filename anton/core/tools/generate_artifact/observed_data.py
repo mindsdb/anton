@@ -94,6 +94,28 @@ def identity(value):
     return "data-" + hashlib.sha256(wire.encode()).hexdigest()[:12]
 
 
+def _record_list_summary(value):
+    """Schema keys and low-cardinality enumerations for a non-empty list of dicts."""
+    record_keys = list(dict.fromkeys(k for v in value for k in v))
+    # Column descriptors and other small categorical enumerations need
+    # their names as well as their schema; continuous floats and
+    # high-cardinality numeric measurements do not belong here.
+    enumerations = {}
+    for key in record_keys:
+        entries = [v.get(key) for v in value]
+        if not all(isinstance(v, (str, int, bool, type(None))) for v in entries):
+            continue
+        has_int = any(isinstance(v, int) and not isinstance(v, bool) for v in entries)
+        distinct = list(dict.fromkeys(entries))
+        if has_int:
+            non_null_count = sum(1 for v in distinct if v is not None)
+            if non_null_count <= 12 and sum(len(str(v)) for v in distinct) < 200:
+                enumerations[key] = distinct
+        elif len(distinct) <= 64 and sum(len(str(v)) for v in distinct) < 800:
+            enumerations[key] = distinct
+    return record_keys, enumerations
+
+
 def contract(value, depth=0):
     """Describe the shape, small values and sample rows without repeating a dataset."""
     if depth > 6:
@@ -105,23 +127,8 @@ def contract(value, depth=0):
             return [contract(v, depth + 1) for v in value]
         result = {"array_length": len(value), "sample": [contract(v, depth + 1) for v in value[:2]]}
         if all(isinstance(v, dict) for v in value):
-            result["record_keys"] = list(dict.fromkeys(k for v in value for k in v))
-            # Column descriptors and other small categorical enumerations need
-            # their names as well as their schema; continuous floats and
-            # high-cardinality numeric measurements do not belong here.
-            enumerations = {}
-            for key in result["record_keys"]:
-                entries = [v.get(key) for v in value]
-                if not all(isinstance(v, (str, int, bool, type(None))) for v in entries):
-                    continue
-                has_int = any(isinstance(v, int) and not isinstance(v, bool) for v in entries)
-                distinct = list(dict.fromkeys(entries))
-                if has_int:
-                    non_null_count = sum(1 for v in distinct if v is not None)
-                    if non_null_count <= 12 and sum(len(str(v)) for v in distinct) < 200:
-                        enumerations[key] = distinct
-                elif len(distinct) <= 64 and sum(len(str(v)) for v in distinct) < 800:
-                    enumerations[key] = distinct
+            record_keys, enumerations = _record_list_summary(value)
+            result["record_keys"] = record_keys
             if enumerations:
                 result["distinct_values"] = enumerations
         return result
@@ -216,6 +223,93 @@ def double_counts(data):
     return [item for value, item in found.items() if value not in legitimate][:MAX_DOUBLE_COUNTS]
 
 
+def _scalar_family(v):
+    if isinstance(v, bool):
+        return "bool"
+    if isinstance(v, (int, float)):
+        return "number"
+    return type(v).__name__
+
+
+def _key_sets_homogeneous(key_sets):
+    """Order-independent schema similarity for keyed collections using Jaccard overlap."""
+    if len(key_sets) < 2:
+        return True
+    counts = Counter(key_sets)
+    sizes = sorted(len(ks) for ks in key_sets)
+    median_len = sizes[len(sizes) // 2]
+    if median_len == 0:
+        return False
+    # Tie-break deterministically by closeness to median size, then lexicographic order.
+    anchor = min(counts, key=lambda ks: (-counts[ks], abs(len(ks) - median_len), sorted(ks)))
+    union_len = len(set().union(*key_sets))
+    if union_len > 2 * median_len:
+        return False
+    similar = sum(1 for ks in key_sets if len(ks & anchor) * 2 >= len(ks | anchor))
+    return similar * 5 >= len(key_sets) * 4
+
+
+def _classify_homogeneous_keyed_map(value):
+    """Classify a large dict (>12 keys) as a homogeneous keyed map, or None if heterogeneous."""
+    if len(value) <= 12:
+        return None
+    non_null = [v for v in value.values() if v is not None]
+    if not non_null:
+        return "scalar"
+    if all(not isinstance(v, (dict, list)) for v in non_null):
+        if len(value) > 24 or len({_scalar_family(v) for v in non_null}) == 1:
+            return "scalar"
+        return None
+    if all(isinstance(v, dict) for v in non_null):
+        non_empty = [v for v in non_null if v]
+        if not non_empty:
+            return "dict"
+        sample_inner = non_empty[:8]
+        if sum(1 for v in sample_inner if _classify_homogeneous_keyed_map(v) is not None) * 2 >= len(sample_inner):
+            return "nested_map"
+        if _key_sets_homogeneous([frozenset(v) for v in non_empty]):
+            return "dict"
+        return None
+    if all(isinstance(v, list) for v in non_null):
+        non_empty = [v for v in non_null if v]
+        if not non_empty:
+            return "list_scalar"
+        if all(not isinstance(item, (dict, list)) for lst in non_empty for item in lst):
+            return "list_scalar"
+        if all(isinstance(item, dict) for lst in non_empty for item in lst):
+            list_schemas = [frozenset(k for r in lst for k in r) for lst in non_empty]
+            if all(list_schemas) and _key_sets_homogeneous(list_schemas):
+                return "list_dict"
+    return None
+
+
+def _format_string_list_preview(items, *, max_count=16, max_chars=800):
+    """Format a bounded JSON string list preview with accurate omitted count."""
+    full_json = json.dumps(items, ensure_ascii=False, separators=(",", ":"))
+    if len(full_json) <= max_chars:
+        return full_json, 0
+    shown = []
+    used = 2  # []
+    for item in items[:max_count]:
+        encoded = json.dumps(item, ensure_ascii=False)
+        extra = len(encoded) + (1 if shown else 0)
+        if shown and len(shown) >= 2 and used + extra > max_chars:
+            break
+        shown.append(item)
+        used += extra
+    omitted = len(items) - len(shown)
+    return json.dumps(shown, ensure_ascii=False, separators=(",", ":")), omitted
+
+
+def _format_total_row_warning(marker):
+    group = " with the same " + ", ".join(marker["by"]) if marker["by"] else ""
+    return (
+        f"TOTAL ROWS: elements where {json.dumps(marker['field'], ensure_ascii=False)} = "
+        f"{json.dumps(marker['value'], ensure_ascii=False)} hold the sum of the other elements{group} "
+        f"for {', '.join(marker['measures'])}. Count each row once: sum the other elements, or use only these."
+    )
+
+
 def runtime_contract(value, path, depth=0, *, compact=False):
     """Describe actual access expressions without making arrays look like wrapper objects."""
     if depth > 6:
@@ -229,26 +323,74 @@ def runtime_contract(value, path, depth=0, *, compact=False):
             rendered = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
             if len(rendered) <= 6000 and not has_array(value):
                 return [f"{path} is an OBJECT with these exact observed values: {rendered}"]
-        lines = [f"{path} is an object with keys {json.dumps(list(value), ensure_ascii=False)}."]
+        map_kind = _classify_homogeneous_keyed_map(value)
+        if map_kind is not None:
+            keys = list(value)
+            shown_json, omitted = _format_string_list_preview(keys, max_count=16, max_chars=800)
+            if omitted > 0:
+                keys_desc = f"{len(keys)} keys starting with {shown_json} ({omitted} more omitted)"
+            else:
+                keys_desc = f"keys {shown_json}"
+            lines = [f"{path} is an OBJECT map with {keys_desc}. All entries are retained in full at runtime; sample entries:"]
+            if map_kind == "dict":
+                all_fields = list(dict.fromkeys(
+                    k for v in value.values() if isinstance(v, dict) for k in v
+                ))
+                if all_fields:
+                    fields_json, f_omitted = _format_string_list_preview(all_fields, max_count=48, max_chars=800)
+                    suffix = f" (+{f_omitted} more)" if f_omitted > 0 else ""
+                    lines.append(f"Each mapped object has source fields {fields_json}{suffix}.")
+            elif map_kind == "list_dict":
+                all_fields = list(dict.fromkeys(
+                    k for lst in value.values() if isinstance(lst, list)
+                    for r in lst if isinstance(r, dict) for k in r
+                ))
+                if all_fields:
+                    fields_json, f_omitted = _format_string_list_preview(all_fields, max_count=48, max_chars=800)
+                    suffix = f" (+{f_omitted} more)" if f_omitted > 0 else ""
+                    lines.append(f"Each mapped array element has source fields {fields_json}{suffix}.")
+            # Pick up to 2 representative non-empty sample keys so leading []/{}/None don't hide schema.
+            non_empty_keys = [k for k in keys if value[k] is not None and value[k] != {} and value[k] != []]
+            sample_keys = non_empty_keys[:2] if non_empty_keys else keys[:2]
+            emitted_total_warnings = set()
+            for key in sample_keys:
+                sub_lines = runtime_contract(value[key], path + "[" + json.dumps(key, ensure_ascii=False) + "]", depth + 1, compact=compact)
+                for sl in sub_lines:
+                    if sl.startswith("TOTAL ROWS: "):
+                        emitted_total_warnings.add(sl)
+                lines.extend(sub_lines)
+            # Keep TOTAL ROWS guidance in sync with double_counts() across all non-sampled mapped arrays.
+            if map_kind == "list_dict":
+                sampled_set = set(sample_keys)
+                for key, lst in value.items():
+                    if key in sampled_set or not isinstance(lst, list):
+                        continue
+                    for marker in total_rows(lst):
+                        warn = _format_total_row_warning(marker)
+                        if warn not in emitted_total_warnings:
+                            emitted_total_warnings.add(warn)
+                            lines.append(warn)
+            return lines
+        lines = [f"{path} is an object with keys {json.dumps(list(value), ensure_ascii=False, separators=(',', ':'))}."]
         for key, item in value.items():
             lines.extend(runtime_contract(item, path + "[" + json.dumps(key, ensure_ascii=False) + "]", depth + 1, compact=compact))
         return lines
     if isinstance(value, list):
-        example = value if len(value) <= 8 else value[:2]
-        rendered = json.dumps(example, ensure_ascii=False)
+        rendered_full = json.dumps(value, ensure_ascii=False, separators=(",", ":")) if len(value) <= 8 else None
+        full_shown = rendered_full is not None and len(rendered_full) <= 1600
+        rendered = rendered_full if full_shown else json.dumps(value[:2], ensure_ascii=False, separators=(",", ":"))
+        truncated = len(rendered) > 2400
         lines = [f"{path} is an ARRAY with {len(value)} elements; iterate this array directly. "
-                 f"Example elements (descriptive only): {rendered[:4000]}" +
-                 (" [example excerpt truncated]" if len(rendered) > 4000 else "")]
-        summary = contract(value)
-        if isinstance(summary, dict) and summary.get("record_keys"):
-            lines.append("Each object element has source fields " + json.dumps(summary["record_keys"], ensure_ascii=False) + ".")
-            if summary.get("distinct_values"):
-                lines.append("Observed low-cardinality field values: " + json.dumps(summary["distinct_values"], ensure_ascii=False))
+                 f"Example elements (descriptive only): {rendered[:2400]}" +
+                 (" [example excerpt truncated]" if truncated else "")]
+        if value and all(isinstance(v, dict) for v in value) and (len(value) > 8 or not full_shown or truncated):
+            record_keys, enumerations = _record_list_summary(value)
+            if record_keys:
+                lines.append("Each object element has source fields " + json.dumps(record_keys, ensure_ascii=False, separators=(",", ":")) + ".")
+                if enumerations:
+                    lines.append("Observed low-cardinality field values: " + json.dumps(enumerations, ensure_ascii=False, separators=(",", ":")))
         for marker in total_rows(value):
-            group = " with the same " + ", ".join(marker["by"]) if marker["by"] else ""
-            lines.append(f"TOTAL ROWS: elements where {json.dumps(marker['field'], ensure_ascii=False)} = "
-                         f"{json.dumps(marker['value'], ensure_ascii=False)} hold the sum of the other elements{group} "
-                         f"for {', '.join(marker['measures'])}. Count each row once: sum the other elements, or use only these.")
+            lines.append(_format_total_row_warning(marker))
         return lines
     rendered = json.dumps(value, ensure_ascii=False)
     return [f"{path} = {rendered[:1000]}" + (" [value excerpt truncated]" if len(rendered) > 1000 else "")]
