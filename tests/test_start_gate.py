@@ -923,11 +923,83 @@ def test_of_two_case_variants_the_one_that_is_another_accounts_mount_top_refuses
     assert refused.value.filename == top
 
 
-def test_a_folder_the_gate_cant_list_beside_a_case_variant_refuses_the_start(start_here, linux_table, monkeypatch):
-    """Where a case variant of a name on the way is another account's mount and the folder can't be listed, the gate can't tell which entry a lookup finds, so the start is refused."""
+@pytest.mark.parametrize("where", ["at", "inside"])
+@pytest.mark.parametrize(
+    "spelling", [".anton.", ".anton ", "ANTON~1"], ids=["trailing-dot", "trailing-space", "short-name"]
+)
+def test_another_accounts_fuse_mount_at_a_spelling_the_folder_doesnt_list_refuses_the_start(
+    start_here, linux_table, monkeypatch, spelling, where
+):
+    """vfat finds an entry by its name with the dots at its end dropped, and by its 8.3 short name, and lists it by neither.
+
+    A share a Windows server serves also drops the spaces there. So such a
+    folder lists ``.anton`` alone, while the mount table names another
+    account's mount on that entry by the spelling its mount's lookup used,
+    such as ``.anton.`` or ``ANTON~1``. The gate kept ``.anton`` there,
+    since neither is a case variant of it, and its own lookup of
+    ``~/.anton`` reached that account's program, as a real vfat run
+    showed. A name that such a mount sits at or below and that the folder
+    doesn't list may be another spelling of any entry there, so the start
+    is now refused, naming that top, before any lookup.
+    """
     from anton.utils.private_dir import StartRefused
 
-    top = str(start_here.home / ".Anton")
+    anton_dir = start_here.home / ".anton"
+    top = str(start_here.home / spelling) + ("/memory" if where == "inside" else "")
+    linux_table(_table(_fuse_line(40, top, uid=os.getuid() + 1)))
+    real_lstat, real_readlink = os.lstat, os.readlink
+
+    def guarded(real):
+        def look(path, *args, **kwargs):
+            if str(path) == str(anton_dir) or str(path).startswith(f"{anton_dir}/"):
+                raise AssertionError(
+                    f"the gate looked up {path}, which such a folder's lookups take to the mount at {top}"
+                )
+            return real(path, *args, **kwargs)
+
+        return look
+
+    monkeypatch.setattr(os, "lstat", guarded(real_lstat))
+    monkeypatch.setattr(os, "readlink", guarded(real_readlink))
+
+    with pytest.raises(StartRefused) as refused:
+        _gate([])
+
+    assert refused.value.strerror == _refused_on_others_fuse(top=top, folder="~/.anton")
+
+
+@pytest.mark.parametrize("anton_dir", ["made", "not-yet"])
+def test_another_accounts_fuse_mount_on_another_entry_the_folder_lists_lets_the_start_go_on(
+    start_here, linux_table, anton_dir
+):
+    """A name the folder lists, and that is no case variant of the name on the way, is another entry.
+
+    So another account's mount on its own folder beside ``~/.anton``, such
+    as ``~/shared``, lets the start go on, whether ``~/.anton`` is there or
+    not made yet.
+    """
+    (start_here.home / "shared").mkdir()
+    if anton_dir == "not-yet":
+        (start_here.home / ".anton" / "memory").rmdir()
+        (start_here.home / ".anton").rmdir()
+    linux_table(_table(_fuse_line(40, str(start_here.home / "shared"), uid=os.getuid() + 1)))
+
+    _gate([])
+
+
+@pytest.mark.parametrize("other", [".Anton", "theirs"], ids=["case-variant", "another-name"])
+def test_a_folder_the_gate_cant_list_beside_another_accounts_mount_on_the_way_refuses_the_start(
+    start_here, linux_table, monkeypatch, other
+):
+    """Where another account's mount sits at another name in a folder on the way and the folder can't be listed, the gate can't tell which entry a lookup finds, so the start is refused.
+
+    That other name may be a case variant of the name on the way, or a
+    name the folder would list as another entry or not at all, such as an
+    8.3 short name on vfat.
+    """
+    from anton.utils.private_dir import StartRefused
+
+    top = str(start_here.home / other)
     linux_table(_table(_fuse_line(40, top, uid=os.getuid() + 1)))
     home = str(start_here.home)
 
