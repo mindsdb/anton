@@ -98,3 +98,129 @@ def test_the_session_config_names_no_foreign_artifacts_by_default():
 
     field = next(f for f in fields(ChatSessionConfig) if f.name == "foreign_artifacts")
     assert field.default == frozenset()
+
+
+async def _last(stream):
+    last = None
+    async for item in stream:
+        last = item
+    return last
+
+
+def _message(outcome) -> str:
+    """An outcome's text: `update_artifact` answers with JSON that carries it as `message`."""
+    import json
+
+    try:
+        return json.loads(outcome.content)["message"]
+    except (TypeError, ValueError, KeyError):
+        return outcome.content
+
+
+def _refused(outcome, name: str) -> bool:
+    return (
+        outcome.ok is False
+        and outcome.reason == FOREIGN_ARTIFACT_REASON
+        and _message(outcome) == foreign_artifact_refusal(name)
+    )
+
+
+async def test_update_artifact_refuses_another_members_artifact(session, root):
+    from anton.core.tools.tool_handlers import handle_update_artifact_metadata
+
+    slug = await _create(session, "Theirs")
+    session._foreign_artifacts = frozenset({slug})
+    before = (root / slug / "metadata.json").read_bytes()
+
+    outcome = await handle_update_artifact_metadata(session, {"slug": slug, "primary": "other.html"})
+
+    assert _refused(outcome, "Theirs")
+    assert (root / slug / "metadata.json").read_bytes() == before
+
+
+@pytest.mark.parametrize("spelling", ["{slug}/", "./{slug}", "{slug}/."])
+async def test_update_artifact_refuses_any_spelling_of_the_slug(session, root, spelling):
+    """The store resolves these spellings to the same folder, so the check must too."""
+    from anton.core.tools.tool_handlers import handle_update_artifact_metadata
+
+    slug = await _create(session, "Theirs")
+    session._foreign_artifacts = frozenset({slug})
+    before = (root / slug / "metadata.json").read_bytes()
+
+    outcome = await handle_update_artifact_metadata(
+        session, {"slug": spelling.format(slug=slug), "primary": "other.html"},
+    )
+
+    assert _refused(outcome, "Theirs")
+    assert (root / slug / "metadata.json").read_bytes() == before
+
+
+async def test_update_artifact_still_changes_your_own(session):
+    from anton.core.tools.tool_handlers import handle_update_artifact_metadata
+
+    slug = await _create(session, "Mine")
+    session._foreign_artifacts = frozenset({"someone-elses-1"})
+
+    outcome = await handle_update_artifact_metadata(session, {"slug": slug, "primary": "other.html"})
+
+    assert outcome.ok is True
+
+
+async def test_edit_artifact_refuses_another_members_artifact(session, root):
+    from anton.core.tools.edit_artifact import handle_edit_artifact
+
+    slug = await _create(session, "Theirs")
+    (root / slug / "index.html").write_text("<p>hi</p>", encoding="utf-8")
+    session._foreign_artifacts = frozenset({slug})
+
+    outcome = await _last(handle_edit_artifact(session, {"slug": "Theirs", "task": "change the title"}))
+
+    assert _refused(outcome, "Theirs")
+    assert (root / slug / "index.html").read_text(encoding="utf-8") == "<p>hi</p>"
+
+
+async def test_generate_artifact_refuses_another_members_artifact(session, root):
+    from anton.core.tools.tool_handlers import handle_generate_artifact
+
+    slug = await _create(session, "Theirs")
+    session._foreign_artifacts = frozenset({slug})
+    before = (root / slug / "metadata.json").read_bytes()
+
+    outcome = await _last(handle_generate_artifact(session, {
+        "slug": slug, "user_request": "rebuild it", "user_language": "English",
+        "agent_understanding": "rebuild the page",
+    }))
+
+    assert _refused(outcome, "Theirs")
+    assert (root / slug / "metadata.json").read_bytes() == before
+
+
+async def test_generate_artifact_refuses_any_spelling_of_the_slug(session, root):
+    from anton.core.tools.tool_handlers import handle_generate_artifact
+
+    slug = await _create(session, "Theirs")
+    session._foreign_artifacts = frozenset({slug})
+
+    outcome = await _last(handle_generate_artifact(session, {
+        "slug": f"{slug}/", "user_request": "rebuild it", "user_language": "English",
+        "agent_understanding": "rebuild the page",
+    }))
+
+    assert _refused(outcome, "Theirs")
+
+
+async def test_generate_image_refuses_to_write_into_another_members_artifact(session, root):
+    from anton.core.tools.tool_handlers import handle_generate_image
+
+    slug = await _create(session, "Theirs")
+    session._workspace.base = root.parent
+    session._foreign_artifacts = frozenset({slug})
+    before = (root / slug / "metadata.json").read_bytes()
+
+    outcome = await _last(handle_generate_image(
+        session, {"prompt": "a cat", "filename": f".anton/artifacts/{slug}/cat.png"},
+    ))
+
+    assert _refused(outcome, "Theirs")
+    assert sorted(p.name for p in (root / slug).iterdir()) == ["README.md", "metadata.json"]
+    assert (root / slug / "metadata.json").read_bytes() == before

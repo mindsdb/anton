@@ -1536,6 +1536,18 @@ async def handle_update_artifact_metadata(session: "ChatSession", tc_input: dict
     if not slug:
         return SideEffectResult.failed("Error: `slug` is required.", reason="missing_slug")
 
+    # The stored slug, not the argument: the store resolves `<slug>/` and
+    # `./<slug>` to the same folder.
+    try:
+        theirs = store.read_metadata(slug)
+    except (OSError, ValueError):
+        theirs = None
+    if theirs is not None and theirs.slug in foreign_artifacts_of(session):
+        return SideEffectResult.failed(
+            foreign_artifact_refusal(theirs.name, tool="update_artifact"),
+            reason=FOREIGN_ARTIFACT_REASON,
+        )
+
     kwargs: dict = {}
     if "primary" in tc_input:
         kwargs["primary"] = tc_input["primary"]
@@ -2325,6 +2337,13 @@ async def handle_generate_artifact(session: "ChatSession", tc_input: dict):
     artifact = store.open(slug)
     if artifact is None:
         yield f"Error: no artifact found for slug `{slug}`."
+        return
+    # `artifact.slug`, not the argument: the store resolves `<slug>/` to the same folder.
+    if artifact.slug in foreign_artifacts_of(session):
+        yield ToolOutcome(
+            content=foreign_artifact_refusal(artifact.name, tool="generate_artifact"),
+            ok=False, reason=FOREIGN_ARTIFACT_REASON,
+        )
         return
     spent = getattr(session, "_out_of_repairs", None)
     out_of_repairs = sorted(key.page for key in spent if key.slug == slug) if isinstance(spent, set) else []
@@ -3576,6 +3595,15 @@ async def handle_generate_image(session: "ChatSession", tc_input: dict):
     destination = _image_destination(session, store, filename)
     if isinstance(destination, str):
         yield ToolOutcome(content=f"Error: {destination}", ok=False, reason="invalid_path")
+        return
+    if destination.slug is not None and destination.slug in foreign_artifacts_of(session):
+        theirs = store.read_metadata(destination.slug)
+        yield ToolOutcome(
+            content=foreign_artifact_refusal(
+                theirs.name if theirs is not None else destination.slug, tool="generate_image",
+            ),
+            ok=False, reason=FOREIGN_ARTIFACT_REASON,
+        )
         return
 
     limit = getattr(session, "_max_images_per_turn", DEFAULT_MAX_IMAGES)
