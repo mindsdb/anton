@@ -606,7 +606,6 @@ def _link_on_past_a_walks_end(base: Path, end: str) -> str:
     return f"{base}/locked/x/../../shared/evil"
 
 
-@pytest.mark.skipif(sys.platform != "win32" and os.geteuid() == 0, reason="root searches every folder")
 @pytest.mark.parametrize("end", ["ENOENT", "ENOTDIR", "EACCES"])
 @pytest.mark.parametrize("folder", ["home", "folder-option"])
 def test_a_dotdot_past_a_name_that_ends_the_gates_walk_refuses_the_start(
@@ -628,6 +627,8 @@ def test_a_dotdot_past_a_name_that_ends_the_gates_walk_refuses_the_start(
     """
     from anton.utils.private_dir import StartRefused
 
+    if end == "EACCES" and os.geteuid() == 0:
+        pytest.skip("root searches every folder")
     base = Path(os.path.realpath(tmp_path))
     home = base / "home"
     home.mkdir()
@@ -667,6 +668,27 @@ def test_a_dotdot_the_walk_meets_before_its_end_follows_the_kernels_lookup(tmp_p
     linux_table(_table(_fuse_line(40, str(base / "theirs"), uid=os.getuid() + 1)))
 
     _gate([])
+
+
+def test_a_dotdot_in_the_folder_options_own_path_before_its_walks_end_follows_the_kernels_lookup(
+    tmp_path, linux_table, monkeypatch
+):
+    """The gate keeps the path ``--folder`` names as it reads, ``..`` included, and a ``..`` there that the walk meets before its end is one folder up, as the kernel reads it.
+
+    So ``anton --folder ~/work/../newproj``, whose project isn't made yet,
+    starts beside another account's mount elsewhere: the kernel resolves
+    that path, and nothing walks past a name it can't look up.
+    """
+    base = Path(os.path.realpath(tmp_path))
+    home = base / "home"
+    (home / ".anton").mkdir(parents=True)
+    (base / "work").mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(base)
+    (base / "theirs").mkdir()
+    linux_table(_table(_fuse_line(40, str(base / "theirs"), uid=os.getuid() + 1)))
+
+    _gate(["--folder", f"{base}/work/../newproj"])
 
 
 def test_a_relative_link_on_the_way_is_followed_from_its_own_folder(start_here, linux_table, tmp_path):
