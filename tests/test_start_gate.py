@@ -1536,6 +1536,31 @@ def test_a_folder_the_way_spells_another_way_from_another_accounts_way_is_looked
     assert refused.value.strerror == _refused_on_others_fuse(top=top, folder=gated)
 
 
+def test_two_names_a_folder_lists_that_fold_to_one_but_find_two_folders_let_the_start_go_on(
+    tmp_path, linux_table, monkeypatch
+):
+    """The table names another account's mount at ``share/x/mnt``, a gated folder's path spells that folder ``SHARE/x``, and the folder above lists both ``SHARE`` and ``share`` byte for byte, as a disk that keeps case does, where they are two folders.
+
+    The two names are one name once NFC-normalized and case-folded, so the
+    listing can't tell them apart, and the gate compares the two folders by
+    device and inode. They differ, so ``SHARE/x`` holds no mount of that
+    account's, and the start goes on, with no look below ``share``. A gate
+    that took two such listed names for one entry without that look would
+    refuse this user's every start.
+    """
+    base = Path(os.path.realpath(tmp_path))
+    top = base / "share" / "x" / "mnt"
+    top.mkdir(parents=True)
+    users = base / "users-own"
+    (users / "x").mkdir(parents=True)
+    linux_table(_table(_fuse_line(40, str(top), uid=os.getuid() + 1)))
+    _no_look_at_or_below(monkeypatch, base / "share" / "x")
+    _listing_of(monkeypatch, base, ["SHARE", "share"])
+    _lookups_find(monkeypatch, base / "SHARE", users)
+
+    _gate_folder(base / "SHARE" / "x")
+
+
 def test_a_top_inside_another_accounts_top_is_passed_over_and_the_outer_top_refuses_the_start(
     tmp_path, linux_table, monkeypatch
 ):
