@@ -3975,8 +3975,8 @@ def _others_fuse_top_for(folder: Path, *, tops: list[str]) -> str | None:
     ``os.readlink`` for a link) only once the table shows it is no such
     mount's top and the folder it sits in is on none, so no lookup reaches
     that account's program while the path stays as it was looked at. A name
-    that differs from such a top's only in case is taken as that top where
-    the folder holds no entry by the name itself (`_name_the_folder_keeps`).
+    that differs from such a top's only in case is taken as that top unless
+    the folder lists both names (`_name_the_folder_keeps`).
     A name that isn't there, sits in no folder, sits in a folder the user
     may not search, or sits on a FUSE mount whose program is gone ends the
     lookups, as it ends the kernel's own (`_GATE_WALK_ENDS`), and the rest
@@ -4032,21 +4032,26 @@ def _others_fuse_top_for(folder: Path, *, tops: list[str]) -> str | None:
 def _name_the_folder_keeps(folder: str, name: str, *, tops: list[str]) -> str:
     """The name of the entry a lookup of ``name`` in ``folder`` finds, where one of ``tops`` sits at or below an entry there whose name differs from it only in case: ``name`` itself, or that other name.
 
-    On a filesystem that ignores case, such as vfat, exFAT or an ext4 or
-    tmpfs folder with casefolding, a lookup of ``.anton`` finds ``.Anton``,
-    so another account that can write such a folder could make ``.Anton``,
-    mount its filesystem there, and pass a comparison of names, and the
-    gate's own lookup would then reach its program. So where one of
-    ``tops`` sits at or below an entry of ``folder`` whose name folds to
-    the same text as ``name`` (`_folded`), the folder is listed, which reads
-    its names and asks nothing of a mount on one of them. A folder that
-    holds ``name`` itself keeps the two apart, as a filesystem that keeps
-    case does, so another account's mount on its own ``/tmp/PROJ`` changes
-    nothing for the user's ``/tmp/proj``. Otherwise a lookup of ``name``
-    finds that other entry, or nothing where the filesystem keeps case, so
-    the gate takes that entry's name, and refuses the start when it is such
-    a top or holds one. A listing that fails, as for a folder the user may
-    search but not list, raises: it leaves the question open.
+    On a filesystem that ignores case, such as vfat, exFAT, a CIFS share or
+    an ext4 or tmpfs folder with casefolding, a lookup of ``.anton`` finds
+    ``.Anton``, so another account that can write such a folder could make
+    ``.Anton``, mount its filesystem there, and pass a comparison of names,
+    and the gate's own lookup would then reach its program. So where one of
+    ``tops`` sits at or below an entry of ``folder`` whose name folds to the
+    same text as ``name`` (`_folded`), the folder is listed, which reads its
+    names and asks nothing of a mount on one of them.
+
+    Only a folder that lists ``name`` and each such other name keeps them
+    apart, since only a filesystem that keeps case can hold both, so
+    another account's mount on its own ``/tmp/PROJ`` changes nothing for
+    the user's ``/tmp/proj``. Otherwise the gate takes that other name, and
+    refuses the start when it is such a top or holds one. A folder that
+    ignores case lists one spelling for one entry, the name it was made
+    with, while the mount table may name a mount there by the spelling a
+    lookup of it used, so a listing that holds ``name`` alone may name that
+    mount, and one that holds neither name may too. A listing that fails,
+    as for a folder the user may search but not list, raises: it leaves the
+    question open.
     """
     prefix = folder.rstrip("/") + "/"
     folded = _folded(name)
@@ -4055,9 +4060,11 @@ def _name_the_folder_keeps(folder: str, name: str, *, tops: list[str]) -> str:
     if not variants:
         return name
     held = set(os.listdir(folder))
-    if name in held:
+    if name in held and all(variant in held for variant in variants):
         return name
-    return next((variant for variant in variants if variant in held), name)
+    # A variant that is such a top itself first, so the comparison refuses
+    # before any lookup, which would otherwise find that mount.
+    return next((variant for variant in variants if prefix + variant in tops), variants[0])
 
 
 def _folded(name: str) -> str:
