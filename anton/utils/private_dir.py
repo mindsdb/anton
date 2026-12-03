@@ -3730,9 +3730,18 @@ def _parse_mount_table(text: str) -> list[_MountLine]:
     filesystem type, the source and the superblock options. A path there
     holds no space, which mountinfo writes as an octal escape
     (`_unescaped_mount_path`). cowork's ``linuxMountTable`` reads it the same way.
+
+    The kernel ends each line with a newline, and escapes a space, a tab, a
+    newline and a backslash in a path but no other character, so the text
+    is split at newlines alone.
+    `str.splitlines` also splits at a carriage return, a form feed and
+    Unicode's line and paragraph separators, any of which another account
+    can put in the name of a folder it mounts its filesystem on, and the
+    line for that mount would then lose its filesystem type, so every check
+    that reads the table would miss it.
     """
     lines: list[_MountLine] = []
-    for line in text.splitlines():
+    for line in text.split("\n"):
         fields = line.split(" ")
         if len(fields) < 5:
             continue
