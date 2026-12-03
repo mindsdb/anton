@@ -368,9 +368,14 @@ def test_a_folder_that_isnt_there_is_still_compared_by_its_path(tmp_path, linux_
     assert refused.value.strerror == _refused_on_others_fuse(top=top, folder="~/.anton")
 
 
-@pytest.mark.parametrize("error", [errno.EIO, errno.ESTALE], ids=["EIO", "ESTALE"])
+@pytest.mark.parametrize("error", [errno.EIO, errno.ESTALE, errno.ELOOP], ids=["EIO", "ESTALE", "ELOOP"])
 def test_a_name_on_the_way_the_gate_cant_look_up_refuses_the_start(start_here, linux_table, monkeypatch, error):
-    """A lookup that fails with an error the next lookup may not meet, such as EIO, or ESTALE on a network share, leaves the question open, so the start is refused."""
+    """A lookup that fails with an error the next lookup may not meet leaves the question open, so the start is refused.
+
+    Such errors are EIO, ESTALE on a network share, and ELOOP, which a
+    lookup that follows one link at a time, as `os.path.realpath` does,
+    passes.
+    """
     from anton.utils.private_dir import StartRefused
 
     linux_table(_table(_fuse_line(40, "/mnt/theirs", uid=os.getuid() + 1)))
@@ -428,8 +433,8 @@ def test_a_folder_on_the_way_the_user_may_not_search_ends_the_gates_walk(tmp_pat
 
 @pytest.mark.parametrize(
     "error",
-    [errno.EACCES, errno.EPERM, errno.ELOOP, errno.ENOTCONN],
-    ids=["EACCES", "EPERM", "ELOOP", "ENOTCONN"],
+    [errno.EACCES, errno.EPERM, errno.ENOTCONN],
+    ids=["EACCES", "EPERM", "ENOTCONN"],
 )
 @pytest.mark.parametrize("top_at", ["elsewhere", "inside-the-rest"])
 def test_a_name_on_the_way_no_lookup_of_the_users_can_pass_ends_the_gates_walk(
@@ -437,12 +442,12 @@ def test_a_name_on_the_way_no_lookup_of_the_users_can_pass_ends_the_gates_walk(
 ):
     """An error that every lookup of the user's meets at that name ends the walk there, and the rest of the path is judged by its names.
 
-    The gate refused the start on ELOOP and on ENOTCONN, a FUSE mount
-    whose program is gone, while cowork's gate ends its walk there. No
-    lookup of the user's can pass that point either, so the start now goes
-    on, as it does for EACCES and EPERM, a folder on the way the user may
-    not search, and a mount's top among the rest of the path's names, or
-    inside the folder they name, still refuses it.
+    The gate refused the start on ENOTCONN, a FUSE mount whose program is
+    gone, while cowork's gate ends its walk there. No lookup of the user's
+    can pass that point either, so the start now goes on, as it does for
+    EACCES and EPERM, a folder on the way the user may not search, and a
+    mount's top among the rest of the path's names, or inside the folder
+    they name, still refuses it.
     """
     from anton.utils.private_dir import StartRefused
 
@@ -491,15 +496,16 @@ def test_a_relative_link_on_the_way_is_followed_from_its_own_folder(start_here, 
 
 
 @pytest.mark.parametrize("top_at", ["elsewhere", "inside-the-loop"])
-def test_a_link_loop_on_the_way_ends_the_gates_walk_where_the_kernel_gives_up(
+def test_a_link_loop_on_the_way_refuses_the_start_after_as_many_links_as_linuxs_kernel_follows(
     start_here, linux_table, monkeypatch, top_at
 ):
-    """A link loop on the way, such as ``~/.anton`` linked to itself, ends the walk after 40 links, as it ends the kernel's own lookup with ELOOP.
+    """A link loop on the way, such as ``~/.anton`` linked to itself, refuses the start after 40 links, where the kernel's own lookup gives ELOOP.
 
-    The gate refused the start there and said to try again, which never
-    helps for a loop, while cowork's gate ends its walk. No lookup of the
-    user's can pass the loop, so the start now goes on, and a mount's top
-    inside the path the loop stands at still refuses it.
+    The gate follows the path a link at a time, as `os.path.realpath` does,
+    which the start runs on a ``~/.anton`` that is a link, so it must stop
+    at a bound of its own: without one it would follow a loop forever. Past
+    that bound it can't tell where the path leads, so the start is refused,
+    whether or not a mount's top sits inside the path the loop stands at.
     """
     from anton.utils.private_dir import StartRefused
 
@@ -516,29 +522,35 @@ def test_a_link_loop_on_the_way_ends_the_gates_walk_where_the_kernel_gives_up(
 
     def counted(path, *args, **kwargs):
         lookups.append(str(path))
+        if len(lookups) > 1000:
+            raise AssertionError("the gate followed the loop without end")
         return real_lstat(path, *args, **kwargs)
 
     monkeypatch.setattr(os, "lstat", counted)
 
-    if top_at == "elsewhere":
+    with pytest.raises(StartRefused) as refused:
         _gate([])
-    else:
-        with pytest.raises(StartRefused) as refused:
-            _gate([])
-        assert refused.value.strerror == _refused_on_others_fuse(top=top, folder="~/.anton")
+
+    assert refused.value.errno == errno.ELOOP
+    assert refused.value.strerror == _refused_folder_unresolved("~/.anton")
     assert lookups.count(str(anton_dir)) == 41
 
 
-@pytest.mark.parametrize(("links", "refused"), [(40, True), (41, False)], ids=["40-links", "41-links"])
-def test_the_gate_follows_as_many_links_on_the_way_as_linuxs_kernel_does(
+@pytest.mark.parametrize(("links", "refused"), [(40, "on-the-mount"), (41, "unresolved")], ids=["40-links", "41-links"])
+def test_the_gate_refuses_a_chain_of_links_onto_another_accounts_mount_however_long(
     start_here, linux_table, monkeypatch, tmp_path, links, refused
 ):
-    """Linux follows at most 40 links in one path (``MAXSYMLINKS``), so the gate follows 40 too.
+    """A chain of 41 links from ``~/.anton`` to another account's mount passed the gate, and the start then waited on that account's program.
 
-    A chain of 40 links from ``~/.anton`` to another account's mount is one
-    the kernel follows, so it refuses the start. A chain of 41 ends with
-    ELOOP in the kernel, so no lookup of the user's reaches the mount
-    through it, and the start goes on.
+    Linux follows at most 40 links in one path (``MAXSYMLINKS``), so the
+    gate ended its walk at the 41st, as the kernel's lookup ends with ELOOP
+    there. But the start resolves a ``~/.anton`` that is a link with
+    `os.path.realpath` (`anton.utils.private_dir._pin_private_dir`), which
+    follows one link at a time with no such limit, so it followed the 41st
+    link onto the mount, and a program that never answered held the start.
+    The gate follows 40 links, as the kernel does: a chain of 40 refuses the
+    start, naming the mount's top, and a chain of 41 refuses it too, as a
+    path the gate can't follow far enough to tell.
     """
     from anton.utils.private_dir import StartRefused
 
@@ -559,12 +571,14 @@ def test_the_gate_follows_as_many_links_on_the_way_as_linuxs_kernel_does(
     top = os.path.realpath(mount)
     linux_table(_table(_fuse_line(40, top, uid=os.getuid() + 1)))
 
-    if refused:
-        with pytest.raises(StartRefused) as refusal:
-            _gate([])
+    with pytest.raises(StartRefused) as refusal:
+        _gate([])
+
+    if refused == "on-the-mount":
         assert refusal.value.strerror == _refused_on_others_fuse(top=top, folder="~/.anton")
     else:
-        _gate([])
+        assert refusal.value.errno == errno.ELOOP
+        assert refusal.value.strerror == _refused_folder_unresolved("~/.anton")
 
 
 @pytest.mark.parametrize("variant", [".Anton", ".ANTON"])
