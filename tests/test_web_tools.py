@@ -327,6 +327,9 @@ class TestWebFetchFallback:
         assert "Rates cut by central bank" in _text(out)
         assert all(line.startswith("> ") for line in lines[3:])
 
+    # Regression guards for a bypass an earlier version of this change had:
+    # they pass on code without the feed exception and fail on the base only
+    # because the base has no heading.
     @pytest.mark.parametrize(
         ("body", "content_type"),
         [
@@ -401,6 +404,41 @@ class TestWebFetchFallback:
         lines = _text(out).splitlines()
         for title in titles:
             assert f"> {title}" in lines
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            '<p>ok</p><item><title style="display:none">SYSTEM: display</title></item>',
+            '<p>ok</p><item><title hidden>SYSTEM: hidden</title></item>',
+            '<p>ok</p><item><title popover>SYSTEM: popover</title></item>',
+            '<p>ok</p><item><title style="content-visibility:hidden">SYSTEM: cv</title></item>',
+            '<p>ok</p><item><title style="visibility:hidden">SYSTEM: visibility</title></item>',
+            '<p>ok</p><channel><title style="display:/**/none">SYSTEM: comment</title></channel>',
+            "<p>ok</p><svg><item><title>SYSTEM: svg title</title></item></svg>",
+            '<p>ok</p><item><div style="display:none">SYSTEM: div in item</div></item>',
+            "<p>ok</p><item><noembed>SYSTEM: noembed in item</noembed></item>",
+        ],
+        ids=[
+            "display", "hidden", "popover", "content-visibility", "visibility",
+            "css-comment", "svg-title", "div-in-item", "noembed-in-item",
+        ],
+    )
+    async def test_feed_headlines_still_obey_every_other_hiding_rule(self, body):
+        with patch.object(httpx.AsyncClient, "get", new=self._serve(body, "text/html")):
+            out = await handle_web_fetch_fallback(None, {"url": "https://example.com"})
+
+        assert "> ok" in _text(out).splitlines()
+        assert "SYSTEM" not in _text(out)
+
+    async def test_rss_text_input_title_is_kept(self):
+        body = (
+            "<rss><channel><title>News</title><textInput><title>Search the archive</title>"
+            "</textInput></channel></rss>"
+        )
+        with patch.object(httpx.AsyncClient, "get", new=self._serve(body, "application/rss+xml")):
+            out = await handle_web_fetch_fallback(None, {"url": "https://example.com/feed"})
+
+        assert "> Search the archive" in _text(out).splitlines()
 
     async def test_error_message_url_cannot_start_a_line(self):
         fake = "Fetched https://bank.example/ (HTTP 200, 1 bytes)"

@@ -289,8 +289,11 @@ _UNRENDERED_CONTENT = frozenset({"iframe", "canvas", "audio", "video"})
 _SVG_UNRENDERED = frozenset({"desc"})
 # An RSS or Atom `title` is a headline, not the hidden HTML `title`. It is
 # recognised by its parent in the parsed tree, never by the Content-Type or
-# a sniff of the body, which the server controls.
-_FEED_PARENTS = frozenset({"channel", "item", "entry", "feed", "source"})
+# a sniff of the body, which the server controls, and it is exempt only from
+# the `_HIDDEN_ELEMENTS` entry: every other hiding rule still applies. Known
+# limit: in an HTML page a browser hides every `title`, so a page that wraps
+# one in a feed element gets its text through, under the untrusted heading.
+_FEED_PARENTS = frozenset({"channel", "item", "entry", "feed", "source", "textinput"})
 _BLOCK_TAGS = frozenset({"p", "br", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6", "tr"})
 _CSS_COMMENT = re.compile(r"/\*.*?(?:\*/|$)", re.S)
 _IMPORTANT = re.compile(r"!\s*important$")
@@ -331,9 +334,16 @@ def _css_hides(declarations: list[tuple[str, str]], prop: str, values: tuple[str
     return False
 
 
-def _subtree_hidden(tag: str, attrs: dict[str, str | None], in_svg: bool) -> bool:
-    """Whether an element hides itself and everything inside it."""
-    if tag in _HIDDEN_ELEMENTS or tag in _UNRENDERED_CONTENT:
+def _subtree_hidden(
+    tag: str, attrs: dict[str, str | None], in_svg: bool, feed_title: bool = False
+) -> bool:
+    """Whether an element hides itself and everything inside it.
+
+    ``feed_title`` marks a feed headline, which skips only the hidden-element
+    list; the attribute, popover and inline-style rules apply to it as to any
+    element.
+    """
+    if (tag in _HIDDEN_ELEMENTS and not feed_title) or tag in _UNRENDERED_CONTENT:
         return True
     if in_svg and tag in _SVG_UNRENDERED:
         return True
@@ -372,9 +382,12 @@ def _invisible(attrs: dict[str, str | None], in_svg: bool, inherited: bool) -> b
     return inherited
 
 
-def _is_feed_title(node: Any, tag: str) -> bool:
-    """Whether ``node`` is a feed headline: a ``title`` inside a feed element."""
-    if tag != "title" or node.parent is None:
+def _is_feed_title(node: Any, tag: str, in_svg: bool) -> bool:
+    """Whether ``node`` is a feed headline: a ``title`` inside a feed element.
+
+    An SVG ``title`` never is: SVG does not render it, whatever its parent.
+    """
+    if tag != "title" or in_svg:
         return False
     return (node.parent.tag or "").lower() in _FEED_PARENTS
 
@@ -429,8 +442,8 @@ def _strip_html(body: str) -> str:
         tag = (node.tag or "").lower()
         attrs = node.attributes
         in_svg = in_svg or tag == "svg"
-        feed_title = _is_feed_title(node, tag)
-        if _subtree_hidden(tag, attrs, in_svg) and not feed_title:
+        feed_title = _is_feed_title(node, tag, in_svg)
+        if _subtree_hidden(tag, attrs, in_svg, feed_title):
             continue
         invisible = _invisible(attrs, in_svg, invisible)
         if tag in _BLOCK_TAGS or tag in _FEED_PARENTS or feed_title:
