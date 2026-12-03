@@ -5391,9 +5391,9 @@ def test_roots_env_link_is_read_on_the_open_alone_once_the_check_took_it(
 
     That open is the kernel's answer for the file it read, so nothing asks
     a name again after the check: `_link_end_taken` takes the open's fstat,
-    never ``os.access`` on the link's end. Here the kernel says no to every
-    ``os.access`` of that file once the check is done, and the file is
-    still read.
+    never ``os.access`` on the link's end. Here the test makes every
+    ``os.access`` of that file say no once the check is done, a stub
+    rather than a real denial by the kernel, and the file is still read.
     """
     from anton.config import settings as settings_mod
     from anton.utils import private_dir

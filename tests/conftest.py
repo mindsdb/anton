@@ -818,8 +818,9 @@ def image_mount(tmp_path) -> Iterator[Callable[..., None]]:
     The kernel reads such a filesystem through a loop device, and an
     account that can write the image file changes what it holds, whatever
     its superblock says. The entries keep their owners and modes. Linux
-    only, with ``mkfs.ext4``. Skips without passwordless sudo, except where
-    ``CI`` is set, where it fails (`_passwordless_sudo`).
+    only. Skips without ``mkfs.ext4`` or passwordless sudo, except where
+    ``CI`` is set, where either fails the case (`_passwordless_sudo`), so
+    the case can't pass by not running.
     """
     import shutil
     import subprocess
@@ -828,6 +829,8 @@ def image_mount(tmp_path) -> Iterator[Callable[..., None]]:
         pytest.skip("Linux loop devices")
     mkfs = shutil.which("mkfs.ext4") or shutil.which("mkfs.ext4", path="/usr/sbin:/sbin")
     if mkfs is None:
+        if os.environ.get("CI"):
+            pytest.fail("this case needs mkfs.ext4 to make an image file")
         pytest.skip("needs mkfs.ext4")
     sudo = _passwordless_sudo(to="mount an image file")
     mounted: list[str] = []
