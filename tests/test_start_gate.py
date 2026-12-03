@@ -1132,8 +1132,18 @@ def test_a_link_to_a_name_a_vfat_folder_doesnt_list_refuses_the_start_beside_ano
 
 @pytest.mark.parametrize(
     "filesystems",
-    [("exfat",), ("ntfs3",), ("cifs",), ("nfs4",), ("9p",), ("fuse.sshfs",), ("zfs",), ("tmpfs", "vfat")],
-    ids=["exfat", "ntfs3", "cifs", "nfs4", "9p", "the-users-own-fuse", "zfs", "vfat-on-tmpfs"],
+    [
+        ("exfat",),
+        ("ntfs3",),
+        ("cifs",),
+        ("nfs4",),
+        ("9p",),
+        ("fuse.sshfs",),
+        ("zfs",),
+        ("tmpfs", "vfat"),
+        ("vfat", "tmpfs"),
+    ],
+    ids=["exfat", "ntfs3", "cifs", "nfs4", "9p", "the-users-own-fuse", "zfs", "vfat-on-tmpfs", "tmpfs-on-vfat"],
 )
 def test_a_name_its_folder_doesnt_list_counts_as_at_a_listed_entry_on_any_filesystem_that_may_find_it_so(
     tmp_path, linux_table, monkeypatch, filesystems
@@ -1181,6 +1191,16 @@ def test_a_name_its_folder_doesnt_list_is_no_listed_entry_on_a_filesystem_that_f
     )
 
     _gate([])
+
+
+def test_a_folder_the_table_puts_on_no_mount_counts_as_on_a_filesystem_that_may_find_an_entry_by_another_name():
+    """A table whose reading lost the line of the mount a folder sits on, such as ``/``'s, tells nothing about that filesystem, so the gate takes the folder as on one that may find an entry by a name its folder doesn't list."""
+    from anton.utils.private_dir import _finds_entries_by_listed_names, _parse_mount_table
+
+    mounts = _parse_mount_table("50 21 8:2 / /srv/data rw - ext4 /dev/sdb1 rw\n")
+
+    assert _finds_entries_by_listed_names("/srv/data/vf", mounts)
+    assert not _finds_entries_by_listed_names("/srv/other", mounts)
 
 
 def test_a_dot_anton_not_made_yet_beside_another_accounts_mount_in_a_vfat_folder_refuses_the_start(
