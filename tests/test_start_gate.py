@@ -189,6 +189,25 @@ def test_a_fuse_mount_of_the_users_roots_or_an_administrators_lets_the_start_go_
     _gate(["--folder", str(start_here.other)])
 
 
+@pytest.mark.parametrize("fs_type", ["fuse.sshfs", "fuseblk"])
+def test_a_fuse_mount_whose_table_line_names_no_user_id_refuses_the_start(start_here, linux_table, fs_type):
+    """The kernel writes a ``user_id`` for every FUSE mount, so a line that names none is one the table's reading lost.
+
+    The gate took such a mount for no other account's and looked names up
+    on it, while cowork's and cowork-server's gates refuse it. It now counts
+    as another account's, so a gap in the reading never passes a mount.
+    """
+    from anton.utils.private_dir import StartRefused
+
+    top = start_here.home / ".anton"
+    linux_table(_table(f"40 21 0:40 / {top} rw,nosuid,nodev shared:9 - {fs_type} them@host:/ rw,group_id=0"))
+
+    with pytest.raises(StartRefused) as refused:
+        _gate([])
+
+    assert refused.value.strerror == _refused_on_others_fuse(top=top, folder="~/.anton")
+
+
 @pytest.mark.parametrize(
     "error",
     [PermissionError(errno.EACCES, "Permission denied"), FileNotFoundError(errno.ENOENT, "No such file or directory")],

@@ -3799,13 +3799,19 @@ def _is_fuse_of_another_account(mount: _MountLine) -> bool:
     owner and mode it reports, such as the user's own uid, so no owner
     check holds there. Root's mount, an administrator's, who can act as root
     already (`is_administrator`), and the user's own are no other account's;
-    a ``user_id`` that is no number is. cowork's ``isFuseMountOfAnotherAccount``
-    takes the same rule.
+    a ``user_id`` that is no number is. The kernel takes no FUSE mount
+    without a ``user_id`` and writes it for every one, so a FUSE line that
+    names none is one the table's reading lost, and it counts as another
+    account's, so a gap in the reading never passes such a mount. cowork's
+    ``isFuseMountOfAnotherAccount`` and cowork-server's
+    ``_is_fuse_of_another_account`` take the same rule.
     """
     if not (mount.fs_type in ("fuse", "fuseblk") or mount.fs_type.startswith("fuse.")):
         return False
     owner = next((option.removeprefix("user_id=") for option in mount.super_options if option.startswith("user_id=")), None)
-    if owner is None or owner in (str(os.getuid()), "0"):
+    if owner is None:
+        return True
+    if owner in (str(os.getuid()), "0"):
         return False
     return not (owner.isascii() and owner.isdigit()) or not is_administrator(int(owner))
 

@@ -8485,7 +8485,13 @@ def test_the_mount_table_names_only_the_fuse_mounts_another_account_made(account
 
     others = [(mount.mount_id, mount.device) for mount in _parse_mount_table(table) if _is_fuse_of_another_account(mount)]
 
-    assert others == [("30", os.makedev(0, 40)), ("34", os.makedev(0, 44)), ("35", os.makedev(0, 45))]
+    # 36 names no user_id, which the kernel writes for every FUSE mount, so its line was read wrong.
+    assert others == [
+        ("30", os.makedev(0, 40)),
+        ("34", os.makedev(0, 44)),
+        ("35", os.makedev(0, 45)),
+        ("36", os.makedev(0, 46)),
+    ]
 
 
 def _fake_sysfs(monkeypatch, root: Path, devices: dict[str, tuple[str | None, tuple[str, ...]]]) -> None:
