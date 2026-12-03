@@ -8485,6 +8485,98 @@ def test_on_linux_the_users_env_in_an_image_file_mounted_read_only_is_left_out(
     assert settings_mod.AntonSettings().planning_model != "planted-model"
 
 
+@pytest.mark.parametrize("anton_dir", ["home", "project"])
+def test_a_dot_anton_the_start_couldnt_make_private_judges_its_env_by_its_bits(
+    home, tmp_path, monkeypatch, env_chain_here, account_directory, anton_dir
+):
+    """A ``.anton`` the start couldn't make private still spared its ``.env`` the write-bit rule, so the user's 0666 file there loaded.
+
+    The rule held "since the start made that folder private", but the code
+    never checked that. Where `protect_anton_dir` fails with EROFS, as on a
+    read-only bind mount, a read-only NFS export or an image file mounted
+    read-only, the start uses the folder as it is, at its old mode, and
+    another account may write the file through another mount. The rule now
+    holds only when the folder the check's open held is the user's with no
+    group or other bits, so the file is left out, as ``~/.cowork/.env`` is.
+    """
+    import anton.cli as cli_mod
+    from anton import workspace
+    from anton.config import settings as settings_mod
+
+    base = home if anton_dir == "home" else tmp_path / "project"
+    folder = base / ".anton"
+    folder.mkdir(parents=True)
+    os.chmod(folder, 0o755)
+    env = folder / ".env"
+    env.write_text(_PLANTED_ENV)
+    os.chmod(env, 0o666)
+    if anton_dir == "project":
+        monkeypatch.chdir(base)
+    account_directory(members={os.lstat(env).st_gid: {"USER"}})
+
+    def protect_on_a_read_only_mount(*, base):
+        raise OSError(errno.EROFS, "Read-only file system", str(base / ".anton"))
+
+    monkeypatch.setattr(workspace, "protect_anton_dir", protect_on_a_read_only_mount)
+    printed = io.StringIO()
+    monkeypatch.setattr(cli_mod, "console", Console(file=printed, width=400))
+    env_chain_here[:] = settings_mod._build_env_files()
+
+    settings = cli_mod._private_startup_settings(folder=None)
+
+    said = " ".join(printed.getvalue().split())
+    assert _mode(folder) == 0o755
+    assert "so it stays as it is" in said
+    assert f"Did not load {env}:" in said
+    assert f"{env} is yours, but another account can write it" in said
+    assert settings.planning_model != "planted-model"
+    assert settings.openai_base_url != "https://planted.example.test/v1"
+
+
+def test_on_linux_a_shared_projects_dot_anton_under_a_read_only_bind_mount_judges_its_env_by_its_bits(
+    home, tmp_path, monkeypatch, env_chain_here, account_directory, bind_mount
+):
+    """A project's 0755 ``.anton`` under a read-only bind mount of a folder every account can write spared its 0666 ``.env`` the bits rule.
+
+    Another account wrote a model and a base URL into the file through the
+    folder's own, writable path, and the start in the mount loaded them,
+    since the start couldn't make the ``.anton`` private there (EROFS) and
+    used it as it is. The folder the check's open held is now judged, and
+    the file is left out.
+    """
+    import anton.cli as cli_mod
+    from anton.config import settings as settings_mod
+
+    shared = tmp_path / "shared" / "proj"
+    (shared / ".anton").mkdir(parents=True)
+    os.chmod(shared, 0o777)
+    os.chmod(shared / ".anton", 0o755)
+    (shared / ".anton" / ".env").write_text("ANTON_PLANNING_MODEL=users-model\n")
+    os.chmod(shared / ".anton" / ".env", 0o666)
+    mounted = tmp_path / "mnt" / "proj"
+    mounted.mkdir(parents=True)
+    bind_mount(shared, mounted, read_only=True)
+    # Another account writes through the folder's own path, which stays writable.
+    (shared / ".anton" / ".env").write_text(_PLANTED_ENV)
+    env = mounted / ".anton" / ".env"
+    monkeypatch.chdir(mounted)
+    account_directory(members={os.lstat(env).st_gid: {"USER"}})
+    printed = io.StringIO()
+    monkeypatch.setattr(cli_mod, "console", Console(file=printed, width=400))
+    env_chain_here[:] = settings_mod._build_env_files()
+
+    settings = cli_mod._private_startup_settings(folder=None)
+
+    said = " ".join(printed.getvalue().split())
+    assert _mode(mounted / ".anton") == 0o755
+    assert "so it stays as it is" in said
+    assert f"Did not load {env}:" in said
+    assert f"{env} is yours, but another account can write it" in said
+    assert "It sits on a filesystem mounted read-only here" in said
+    assert settings.planning_model != "planted-model"
+    assert settings.openai_base_url != "https://planted.example.test/v1"
+
+
 @pytest.mark.parametrize("check", ["the-walk", "the-env-check"])
 def test_another_accounts_fuse_mount_is_refused_where_fdinfo_gives_no_mount_id(
     home, monkeypatch, seen_with, env_chain_here, check
