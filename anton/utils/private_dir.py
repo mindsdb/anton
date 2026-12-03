@@ -4489,10 +4489,11 @@ def _resolve_beside_others_fuse(path: Path, gate: StartGate) -> _GateReach:
     walk's next name, or one the folder's listing leaves open
     (`_tops_the_listing_leaves_open`); at the early end, one whose path,
     joined as above, is at, above or inside the path; and at the end, any
-    top below the folder. So a look off the walk's way that fails, such as
-    at another account's home folder beside the user's in a ``/home`` the
-    user may search but not list, refuses the start only where its answer
-    could.
+    top below the folder. At all three, a top the listings show that folder
+    can't hold is passed over with no look (`StartGate.may_hold`). So a look
+    off the walk's way that fails, such as at another account's home folder
+    beside the user's in a ``/home`` the user may search but not list,
+    refuses the start only where its answer could.
     """
     tops = gate.tops
     listings: _Listings = {}
