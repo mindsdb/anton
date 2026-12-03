@@ -4060,7 +4060,7 @@ class StartGate:
     most once per start (`same_entry`). The checks each reader and writer
     makes stay, as a second line, for a mount made after the gate read the
     table. cowork-server's ``StartGate`` and cowork's ``FuseMountsSync`` keep
-    the same state.
+    the same state: the placed tops, ``seen`` and ``walked``.
     """
 
     #: The mount points of the FUSE mounts another account made, as the kernel resolves them.
@@ -4072,6 +4072,10 @@ class StartGate:
     #: as a lookup of the user's ends there (`_GATE_WALK_ENDS`), kept for the
     #: rest of the start (`same_entry`).
     seen: dict[str, tuple[int, int] | None] = field(default_factory=dict, init=False, repr=False, compare=False)
+    #: The device and inode of each folder on a walk's way that the gate
+    #: compared with one in ``seen``, by its path as the walk spells it, kept
+    #: for the rest of the start (`same_entry`).
+    walked: dict[str, tuple[int, int]] = field(default_factory=dict, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         """Place the tops once (`_placed_tops`)."""
@@ -4082,7 +4086,8 @@ class StartGate:
 
         Each of ``folders`` is a folder's absolute path and the way a
         refusal shows it (`refuse_others_fuse_mounts_at_start`). The gate
-        looks at each folder above a top at most once for all of them
+        looks at each folder above a top, and at each folder of the walk's
+        way it compares with one, at most once for all of them
         (`same_entry`).
 
         Another account names a mount it makes inside a gated folder, so the
@@ -4196,9 +4201,11 @@ class StartGate:
         (`_GATE_WALK_ENDS`), such as at a folder removed since the gate read
         the table, finds no entry the walk can stand in, and any other error,
         such as EIO, raises `_HolderUnseen`, which names that folder. The
-        walk's own lstat is of a path whose every name above its last the
-        walk looked up and found to be no link, or found to be that entry
-        here, and it follows no link at its last name.
+        walk's own entry is looked at by an lstat of its path, at most once
+        per start too (`walked`), however many tops it is compared for. That
+        path's every name above its last is one the walk looked up and found
+        to be no link, or found to be that entry here, and the lstat follows
+        no link at its last name.
         """
         listed = _listed(os.path.join(*mine[:-1]), listings)
         if (
@@ -4220,8 +4227,11 @@ class StartGate:
                 self.seen[holder] = (seen.st_dev, seen.st_ino)
         if self.seen[holder] is None:
             return False
-        own = os.lstat(os.path.join(*mine))
-        return self.seen[holder] == (own.st_dev, own.st_ino)
+        own = os.path.join(*mine)
+        if own not in self.walked:
+            walked = os.lstat(own)
+            self.walked[own] = (walked.st_dev, walked.st_ino)
+        return self.seen[holder] == self.walked[own]
 
 
 def _fold_to_one_name(one: str, other: str) -> bool:

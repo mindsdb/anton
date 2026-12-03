@@ -1269,6 +1269,41 @@ def test_the_gate_looks_at_a_folder_off_the_users_way_once_per_start(tmp_path, l
     assert not [look for look in looks if look.startswith(f"{way.bob}/")]
 
 
+def test_the_gate_looks_at_the_users_own_folder_once_per_start_however_many_tops_it_compares_it_with(
+    tmp_path, linux_table, monkeypatch
+):
+    """The folder where the user's way parts from another account's can't be listed, as a ``/home`` the user may search but not list, and that account keeps 50 FUSE mounts in its own folder there.
+
+    The gate compares the user's home folder with that account's folder by
+    device and inode for each of those mounts, in each of the start's three
+    walks: ``~/.anton``, the working folder's ``.anton`` and the project's.
+    It looked at the user's home folder again at each of those compares, 150
+    times here, so a few thousand mounts slowed every start. It now looks at
+    it once per start, as it looks at the other account's folder, and as
+    cowork's and cowork-server's gates do.
+    """
+    way = _bobs_mount_off_the_way(tmp_path, monkeypatch)
+    tops = [way.bob / f"m{number}" for number in range(50)]
+    for top in tops:
+        top.mkdir()
+    (way.home / "project").mkdir()
+    linux_table(_table(*(_fuse_line(40 + number, str(top), uid=os.getuid() + 1) for number, top in enumerate(tops))))
+    _listing_of(monkeypatch, way.base, PermissionError(errno.EACCES, os.strerror(errno.EACCES)))
+    looks: list[str] = []
+    real_lstat = os.lstat
+
+    def lstat(path, *args, **kwargs):
+        looks.append(os.fsdecode(os.fspath(path)))
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", lstat)
+
+    _gate(["--folder", str(way.home / "project")])
+
+    assert looks.count(str(way.home)) == 1
+    assert looks.count(str(way.bob)) == 1
+
+
 def test_another_accounts_fuse_mount_on_another_entry_the_folder_lists_lets_the_start_go_on(start_here, linux_table):
     """A name the folder lists byte for byte is that entry, so another account's mount on its own folder beside ``~/.anton``, such as ``~/shared``, whose name the folder lists too, lets the start go on."""
     (start_here.home / "shared").mkdir()
