@@ -660,6 +660,50 @@ def test_a_folder_that_holds_the_name_itself_keeps_it_apart_from_a_case_variant(
     _gate([])
 
 
+@pytest.mark.parametrize("on_disk", [".anton", ".Anton"])
+def test_a_folder_that_lists_one_spelling_for_a_case_variant_another_account_mounted_on_refuses_the_start(
+    start_here, linux_table, monkeypatch, on_disk
+):
+    """A folder that ignores case lists one spelling for one entry, while the mount table may name a mount on it by another.
+
+    On vfat, a CIFS share or a casefolded ext4 folder, the listing gives
+    the name the entry was made with, such as ``.anton``, and the mount
+    table the spelling of the lookup that found it when another account
+    mounted its filesystem there, such as ``.ANTON``. The gate kept the
+    gated name whenever the listing held it, or held no variant, so it
+    looked up ``~/.anton``, which such a folder takes to that mount, and the
+    account's program could hold the start. Only a listing that holds both
+    spellings keeps them apart now; any other refuses the start.
+    """
+    from anton.utils.private_dir import StartRefused
+
+    anton_dir = start_here.home / ".anton"
+    if on_disk != ".anton":
+        (anton_dir / "memory").rmdir()
+        anton_dir.rmdir()
+        (start_here.home / on_disk).mkdir()
+    top = str(start_here.home / ".ANTON")
+    linux_table(_table(_fuse_line(40, top, uid=os.getuid() + 1)))
+    real_lstat, real_readlink = os.lstat, os.readlink
+
+    def guarded(real):
+        def look(path, *args, **kwargs):
+            folded = str(path).casefold()
+            if folded == top.casefold() or folded.startswith(f"{top.casefold()}/"):
+                raise AssertionError(f"the gate looked up {path}, which this folder's lookups take to the mount at {top}")
+            return real(path, *args, **kwargs)
+
+        return look
+
+    monkeypatch.setattr(os, "lstat", guarded(real_lstat))
+    monkeypatch.setattr(os, "readlink", guarded(real_readlink))
+
+    with pytest.raises(StartRefused) as refused:
+        _gate([])
+
+    assert refused.value.strerror == _refused_on_others_fuse(top=top, folder="~/.anton")
+
+
 def test_a_folder_the_gate_cant_list_beside_a_case_variant_refuses_the_start(start_here, linux_table, monkeypatch):
     """Where a case variant of a name on the way is another account's mount and the folder can't be listed, the gate can't tell which entry a lookup finds, so the start is refused."""
     from anton.utils.private_dir import StartRefused
