@@ -400,6 +400,56 @@ def test_a_name_on_the_way_the_user_is_denied_ends_the_gates_walk(start_here, li
     _gate([])
 
 
+def test_a_relative_link_on_the_way_is_followed_from_its_own_folder(start_here, linux_table, tmp_path):
+    """A link's relative text is read from the folder that holds the link, each ``..`` in it one folder up, as the kernel reads it.
+
+    So a dotfiles ``~/.anton -> ../theirs/anton`` that leads onto another
+    account's mount refuses the start.
+    """
+    from anton.utils.private_dir import StartRefused
+
+    mount = tmp_path / "theirs"
+    (mount / "anton").mkdir(parents=True)
+    anton_dir = start_here.home / ".anton"
+    (anton_dir / "memory").rmdir()
+    anton_dir.rmdir()
+    anton_dir.symlink_to(Path("..") / "theirs" / "anton")
+    top = os.path.realpath(mount)
+    linux_table(_table(_fuse_line(40, top, uid=os.getuid() + 1)))
+
+    with pytest.raises(StartRefused) as refused:
+        _gate([])
+
+    assert refused.value.strerror == _refused_on_others_fuse(top=top, folder="~/.anton")
+
+
+def test_a_path_with_more_links_than_the_kernel_follows_refuses_the_start(start_here, linux_table, monkeypatch):
+    """A link loop on the way, such as ``~/.anton`` linked to itself, leaves the question open, so past 40 links, as the kernel gives up, the start is refused."""
+    from anton.utils.private_dir import StartRefused
+
+    anton_dir = start_here.home / ".anton"
+    (anton_dir / "memory").rmdir()
+    anton_dir.rmdir()
+    anton_dir.symlink_to(".anton")
+    linux_table(_table(_fuse_line(40, "/mnt/theirs", uid=os.getuid() + 1)))
+    real_lstat = os.lstat
+    lookups: list[str] = []
+
+    def counted(path, *args, **kwargs):
+        lookups.append(str(path))
+        if len(lookups) > 1000:
+            raise AssertionError("the gate followed the loop without end")
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", counted)
+
+    with pytest.raises(StartRefused) as refused:
+        _gate([])
+
+    assert refused.value.errno == errno.ELOOP
+    assert refused.value.strerror == _refused_folder_unresolved("~/.anton")
+
+
 @pytest.mark.parametrize(
     ("args", "folder"),
     [
