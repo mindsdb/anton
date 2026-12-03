@@ -117,6 +117,32 @@ async def _fire_post_execute(session: "ChatSession", cell: Cell) -> None:
             )
 
 
+FOREIGN_ARTIFACT_REASON = "artifact_read_only"
+
+
+def foreign_artifacts_of(session: "ChatSession") -> frozenset[str]:
+    """Slugs of other members' artifacts, which this turn reads and never changes.
+
+    Empty for a host that sends no list, and for the partial sessions tests pass.
+    """
+    foreign = getattr(session, "_foreign_artifacts", None)
+    return foreign if isinstance(foreign, frozenset) else frozenset()
+
+
+def foreign_artifact_refusal(name: str, *, tool: str = "") -> str:
+    """What a tool answers instead of changing another member's artifact.
+
+    Logs the refusal with the tool's name and without the artifact's. A
+    warning, because the pod logs nothing below that level and a refusal is
+    the event to see when this ships.
+    """
+    _log.warning(
+        "refused to change another member's artifact",
+        extra={"event": "artifact_read_only_refused", "reason": FOREIGN_ARTIFACT_REASON, "tool": tool},
+    )
+    return f"You can't change '{name}' here; you can read it."
+
+
 def resolve_artifact_store(session: "ChatSession"):
     """Return the artifact store rooted at the session's workspace.
 
@@ -128,7 +154,7 @@ def resolve_artifact_store(session: "ChatSession"):
     if workspace is None:
         return None
     from anton.core.artifacts import ArtifactStore
-    return ArtifactStore(workspace.artifacts_dir)
+    return ArtifactStore(workspace.artifacts_dir, read_only_slugs=foreign_artifacts_of(session))
 
 
 def _track_artifact(session: "ChatSession", store, slug: str, *, summary: str = "") -> None:
