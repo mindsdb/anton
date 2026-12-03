@@ -955,8 +955,7 @@ def _no_mount_can_write(*, dir_fd: int, device: int) -> bool:
     """
     if sys.platform.startswith("linux"):
         try:
-            with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as table:
-                text = table.read()
+            text = _mount_table_text()
         except OSError:
             return False
         return _read_only_superblock_in(text, device=device)
@@ -3722,6 +3721,19 @@ class _MountLine(NamedTuple):
     mount_point: str = ""
 
 
+def _mount_table_text() -> str:
+    """``/proc/self/mountinfo`` as the kernel wrote it, for `_parse_mount_table`; an error opening or reading it is raised.
+
+    ``newline=""`` keeps each carriage return as it is. Text mode's default
+    reads a carriage return as a newline, and the kernel writes one in a
+    mount's path as it is, so the top of a mount another account named with
+    one would end its line there, and the line would lose its filesystem
+    type.
+    """
+    with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape", newline="") as table:
+        return table.read()
+
+
 def _parse_mount_table(text: str) -> list[_MountLine]:
     """The lines of ``text``, as ``/proc/self/mountinfo`` holds them, in order.
 
@@ -3733,7 +3745,8 @@ def _parse_mount_table(text: str) -> list[_MountLine]:
 
     The kernel ends each line with a newline, and escapes a space, a tab, a
     newline and a backslash in a path but no other character, so the text
-    is split at newlines alone.
+    is read with each carriage return kept (`_mount_table_text`) and split
+    at newlines alone.
     `str.splitlines` also splits at a carriage return, a form feed and
     Unicode's line and paragraph separators, any of which another account
     can put in the name of a folder it mounts its filesystem on, and the
@@ -3816,8 +3829,7 @@ def _others_fuse_mounts() -> frozenset[int]:
     if not sys.platform.startswith("linux"):
         return frozenset()
     try:
-        with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as table:
-            text = table.read()
+        text = _mount_table_text()
     except FileNotFoundError:
         return frozenset()
     return frozenset(
@@ -3950,8 +3962,7 @@ def refuse_others_fuse_mounts_at_start(folders: Iterable[tuple[Path, str]]) -> N
     if not sys.platform.startswith("linux"):
         return
     try:
-        with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as table:
-            text = table.read()
+        text = _mount_table_text()
     except OSError as exc:
         raise StartRefused(exc.errno or errno.EIO, _START_REFUSED_TABLE_UNREAD, "/proc/self/mountinfo") from exc
     tops = sorted({mount.mount_point for mount in _parse_mount_table(text) if _is_fuse_of_another_account(mount)})
