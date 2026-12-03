@@ -490,10 +490,11 @@ def test_on_linux_the_gate_reads_the_real_mount_table(tmp_path, monkeypatch):
 # top, end the process with exit code 3, and shows the gate a Linux mount
 # table with another account's FUSE mount there. The interpreter's own
 # lookups, such as the import system's, go through ``posix`` and aren't
-# seen. ``setup["as_on_linux"]`` says where anton runs as on Linux:
-# ``"whole"`` for the whole process, which the gate refuses before anything
-# else runs, or ``"gate"`` for the gate alone, with `is_anton_dir` as on
-# Linux, so the rest of a start the gate lets go on runs as on this system.
+# seen. ``setup["as_on_linux"]`` says where anton runs as on Linux off
+# Linux: ``"whole"`` for the whole process, which the gate refuses before
+# anything else runs, or ``"gate"`` for the gate alone, with `is_anton_dir`
+# as on Linux, so the rest of a start the gate lets go on runs as on this
+# system. On Linux, ``"gate"`` changes nothing.
 _CHILD = textwrap.dedent(
     """
     import builtins, io, json, os, sys
@@ -537,7 +538,7 @@ _CHILD = textwrap.dedent(
     account_directory._read_directory = lambda: None
     if setup["as_on_linux"] == "whole":
         private_dir.sys = SimpleNamespace(platform="linux")
-    else:
+    elif not sys.platform.startswith("linux"):
         gate = private_dir.refuse_others_fuse_mounts_at_start
 
         def gate_as_on_linux(folders):
@@ -626,7 +627,7 @@ def test_the_start_looks_nothing_up_in_its_folders_before_the_gate_refuses_it(tm
 
     assert "LOOKUP" not in done.stderr, done.stderr
     assert done.returncode == 1, done.stderr
-    assert f"{_refused_on_others_fuse(top=top, folder=folder)}.\n" in done.stderr, done.stderr
+    assert done.stderr.splitlines()[-1] == f"{_refused_on_others_fuse(top=top, folder=folder)}.", done.stderr
 
 
 @pytest.mark.parametrize("where", ["beside-a-folder-above", "beside-the-project"])
