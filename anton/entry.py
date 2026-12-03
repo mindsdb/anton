@@ -17,13 +17,13 @@ from pathlib import Path
 
 
 def main() -> None:
-    """Run the start's gate on the folders this start uses, then the CLI; a refusal ends the command with exit code 1."""
+    """Run the start's gate on the folders this start uses, then the CLI; a refusal prints its message and ends the command with exit code 1."""
     from anton.utils.private_dir import StartRefused, refuse_others_fuse_mounts_at_start
 
     try:
         refuse_others_fuse_mounts_at_start(start_folders(sys.argv[1:]))
     except StartRefused as exc:
-        print(f"anton won't start: {exc.strerror}.", file=sys.stderr)
+        print(f"{exc.strerror}.", file=sys.stderr)
         raise SystemExit(1) from None
 
     from anton.cli import app

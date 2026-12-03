@@ -3815,18 +3815,32 @@ class StartRefused(PrivateFolderRefused):
     """PrivateFolderRefused for a start the gate refuses (`refuse_others_fuse_mounts_at_start`), before anything looks into ``~/.anton`` or a project's ``.anton``."""
 
 
+#: The start's gate's refusal when another account's FUSE mount, whose top
+#: is ``top``, sits at, above or inside the folder ``folder``
+#: (`refuse_others_fuse_mounts_at_start`). cowork's ``startGateMessage`` and
+#: cowork-server's ``_START_REFUSED_ON_OTHERS_FUSE`` give the same words, with
+#: Cowork in place of anton.
+_START_REFUSED_ON_OTHERS_FUSE = (
+    "anton won't start, because another account's FUSE mount at {top} sits at, above or inside {folder}, which "
+    "anton keeps private to you. Unmount it (sudo umount {top}), or ask an administrator to, then start anton again"
+)
+
+#: The start's gate's refusal when it can't read the mount table, as cowork's and cowork-server's.
+_START_REFUSED_TABLE_UNREAD = (
+    "anton won't start, because it could not read the mount table (/proc/self/mountinfo) to check that no other "
+    "account's FUSE mount sits at, above or inside the folders anton keeps private to you. Start anton again"
+)
+
+#: The start's gate's refusal when it can't follow the path of the folder
+#: ``folder`` far enough to tell (`_others_fuse_top_for`), as cowork's and
+#: cowork-server's.
+_START_REFUSED_FOLDER_UNRESOLVED = (
+    "anton won't start, because it could not follow the path of {folder} to check that no other account's FUSE "
+    "mount sits at, above or inside it. Start anton again"
+)
+
 #: The most links `_others_fuse_top_for` follows on the way to one folder, as Linux's own limit for one path.
 _MOST_LINKS_FOLLOWED = 40
-
-
-class _MountFound(NamedTuple):
-    """Another account's FUSE mount `_others_fuse_top_for` found for a folder the start's gate checks."""
-
-    #: The mount's top, as the mount table names it.
-    top: str
-    #: Where it sits: ``"at"`` the folder, ``"above"`` it, which takes a
-    #: mount on the way a link leads, or ``"inside"`` it.
-    where: str
 
 
 def refuse_others_fuse_mounts_at_start(folders: Iterable[tuple[Path, str]]) -> None:
@@ -3849,14 +3863,14 @@ def refuse_others_fuse_mounts_at_start(folders: Iterable[tuple[Path, str]]) -> N
     program that never answers can't hold the start. A refusal
     (`StartRefused`) names the mount's top, and says to unmount it with
     sudo or to ask an administrator to, since only root and the account
-    that made it can.
+    that made it can. Its words are cowork's and cowork-server's, with
+    anton in place of Cowork (`_START_REFUSED_ON_OTHERS_FUSE`).
 
     A mount table that can't be read refuses the start too, and so does a
-    name on the way that can't be looked up, other than one that isn't
-    there: either leaves the question open. Off Linux this does nothing:
-    the FUSE rule is Linux's, as it is for the per-file checks
-    (`_others_fuse_mounts`), which stay as a second line for a mount made
-    after the gate ran.
+    folder whose path it can't follow far enough to tell: either leaves the
+    question open. Off Linux this does nothing: the FUSE rule is Linux's, as
+    it is for the per-file checks (`_others_fuse_mounts`), which stay as a
+    second line for a mount made after the gate ran.
     """
     if not sys.platform.startswith("linux"):
         return
@@ -3864,30 +3878,24 @@ def refuse_others_fuse_mounts_at_start(folders: Iterable[tuple[Path, str]]) -> N
         with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as table:
             text = table.read()
     except OSError as exc:
-        reason = exc.strerror or str(exc)
-        raise StartRefused(
-            exc.errno or errno.EIO,
-            f"anton could not read the mount table ({reason}), so it can't tell whether another account mounted a "
-            "filesystem at, above or inside ~/.anton or this project's .anton, and it won't start. Try again",
-            "/proc/self/mountinfo",
-        ) from exc
+        raise StartRefused(exc.errno or errno.EIO, _START_REFUSED_TABLE_UNREAD, "/proc/self/mountinfo") from exc
     tops = sorted({mount.mount_point for mount in _parse_mount_table(text) if _is_fuse_of_another_account(mount)})
     if not tops:
         return
     for folder, shown in folders:
-        found = _others_fuse_top_for(folder, tops=tops, shown=shown)
-        if found is not None:
-            place = {"at": f"which is {shown}", "above": f"on the way to {shown}", "inside": f"inside {shown}"}
+        try:
+            top = _others_fuse_top_for(folder, tops=tops)
+        except OSError as exc:
             raise StartRefused(
-                errno.EACCES,
-                f"Another account mounted a filesystem at {found.top}, {place[found.where]}. Its program reports "
-                "whatever owner and mode it likes, so anton won't start. Unmount it with sudo, or ask an "
-                "administrator to, then try again",
-                found.top,
-            )
+                exc.errno or errno.EIO,
+                _START_REFUSED_FOLDER_UNRESOLVED.format(folder=shown),
+                exc.filename or str(folder),
+            ) from exc
+        if top is not None:
+            raise StartRefused(errno.EACCES, _START_REFUSED_ON_OTHERS_FUSE.format(top=top, folder=shown), top)
 
 
-def _others_fuse_top_for(folder: Path, *, tops: list[str], shown: str) -> _MountFound | None:
+def _others_fuse_top_for(folder: Path, *, tops: list[str]) -> str | None:
     """The mount among ``tops``, the tops of other accounts' FUSE mounts, at, above or inside ``folder``, past every link on the way; None when there is none.
 
     The path is followed one name at a time from ``/``, as the kernel
@@ -3896,16 +3904,13 @@ def _others_fuse_top_for(folder: Path, *, tops: list[str], shown: str) -> _Mount
     mount's top and the folder it sits in is on none, so no lookup reaches
     that account's program. A name that isn't there, or sits in no folder,
     ends the lookups, and the rest of the path is taken as it reads. Any
-    other error looking a name up, and a path with more than
-    `_MOST_LINKS_FOLLOWED` links, refuses the start (`StartRefused`),
-    naming ``shown``.
+    other error looking a name up raises it, and a path with more than
+    `_MOST_LINKS_FOLLOWED` links raises ELOOP: either leaves the question
+    open.
     """
     resolved = "/"
     pending = deque(folder.parts[1:])
     followed = 0
-    top = _top_at_or_above(resolved, tops)
-    if top is not None:
-        return _MountFound(top=top, where="above")
     while pending:
         name = pending.popleft()
         if name == "..":
@@ -3914,47 +3919,31 @@ def _others_fuse_top_for(folder: Path, *, tops: list[str], shown: str) -> _Mount
         candidate = os.path.join(resolved, name)
         top = _top_at_or_above(candidate, tops)
         if top is not None:
-            return _MountFound(top=top, where="at" if top == candidate and not pending else "above")
+            return top
         try:
             st = os.lstat(candidate)
             text = os.readlink(candidate) if stat.S_ISLNK(st.st_mode) else None
         except (FileNotFoundError, NotADirectoryError):
             resolved = os.path.normpath(os.path.join(candidate, *pending))
             break
-        except OSError as exc:
-            raise _start_unchecked(path=candidate, shown=shown, cause=exc) from exc
         if text is None:
             resolved = candidate
             continue
         followed += 1
         if followed > _MOST_LINKS_FOLLOWED:
-            raise _start_unchecked(path=candidate, shown=shown, cause=OSError(errno.ELOOP, os.strerror(errno.ELOOP)))
+            raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(folder))
         target = Path(text)
         if target.is_absolute():
             resolved = "/"
         pending.extendleft(reversed(target.parts[1:] if target.is_absolute() else target.parts))
-    top = _top_at_or_above(resolved, tops)
-    if top is not None:
-        return _MountFound(top=top, where="at" if top == resolved else "above")
-    inside = next((top for top in tops if top.startswith(resolved.rstrip("/") + "/")), None)
-    return None if inside is None else _MountFound(top=inside, where="inside")
+    inside = resolved.rstrip("/") + "/"
+    return _top_at_or_above(resolved, tops) or next((top for top in tops if top.startswith(inside)), None)
 
 
 def _top_at_or_above(path: str, tops: list[str]) -> str | None:
     """The deepest of ``tops`` that is ``path`` or a folder above it, or None."""
     found = [top for top in tops if path == top or path.startswith(top.rstrip("/") + "/")]
     return max(found, key=len) if found else None
-
-
-def _start_unchecked(*, path: str, shown: str, cause: OSError) -> StartRefused:
-    """Why the start's gate refuses a start when it can't look up ``path`` on the way to ``shown`` (`_others_fuse_top_for`)."""
-    reason = cause.strerror or str(cause)
-    return StartRefused(
-        cause.errno or errno.EIO,
-        f"anton could not look up {path} on the way to {shown} ({reason}), so it can't tell whether another "
-        "account mounted a filesystem there, and it won't start. Try again",
-        path,
-    )
 
 
 def _path_mount(path: Path | str, *, dir_fd: int | None = None) -> str | None:

@@ -39,6 +39,31 @@ def _table(*lines: str) -> str:
     return "\n".join(["21 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw", *lines]) + "\n"
 
 
+# The gate's refusals use the words of cowork's and cowork-server's start
+# gates, with anton in place of Cowork, so the tests spell them out.
+
+
+def _refused_on_others_fuse(*, top: Path | str, folder: Path | str) -> str:
+    return (
+        f"anton won't start, because another account's FUSE mount at {top} sits at, above or inside {folder}, "
+        f"which anton keeps private to you. Unmount it (sudo umount {top}), or ask an administrator to, then start "
+        "anton again"
+    )
+
+
+_REFUSED_TABLE_UNREAD = (
+    "anton won't start, because it could not read the mount table (/proc/self/mountinfo) to check that no other "
+    "account's FUSE mount sits at, above or inside the folders anton keeps private to you. Start anton again"
+)
+
+
+def _refused_folder_unresolved(folder: Path | str) -> str:
+    return (
+        f"anton won't start, because it could not follow the path of {folder} to check that no other account's "
+        "FUSE mount sits at, above or inside it. Start anton again"
+    )
+
+
 @pytest.fixture
 def linux_table(monkeypatch):
     """Run the gate as on Linux, reading the mount table ``linux_table(text)`` sets; None makes it unreadable. Returns how many times the table was read."""
@@ -115,7 +140,9 @@ def test_another_accounts_fuse_mount_at_above_or_inside_a_folder_the_start_uses_
     elif folder == "sits-in":
         monkeypatch.chdir(start_here.project / ".anton" / "sub")
         anton_dir = start_here.project / ".anton"
-        shown = str(anton_dir)
+        # The working folder's own .anton, inside this one, is checked first,
+        # and a mount at or above this .anton is above that one too.
+        shown = str(anton_dir if where == "inside" else anton_dir / "sub" / ".anton")
     else:
         args = ["--folder", str(start_here.other), "chat"]
         anton_dir = start_here.other / ".anton"
@@ -126,13 +153,8 @@ def test_another_accounts_fuse_mount_at_above_or_inside_a_folder_the_start_uses_
     with pytest.raises(StartRefused) as refused:
         _gate(args)
 
-    message = refused.value.strerror
-    assert f"Another account mounted a filesystem at {top}," in message
-    assert "so anton won't start. Unmount it with sudo, or ask an administrator to, then try again" in message
+    assert refused.value.strerror == _refused_on_others_fuse(top=top, folder=shown)
     assert refused.value.filename == str(top)
-    if folder != "sits-in":
-        place = {"at": f"which is {shown}", "above": f"on the way to {shown}", "inside": f"inside {shown}"}[where]
-        assert place in message
 
 
 @pytest.mark.parametrize("owner", ["the-user", "root", "an-administrator"])
@@ -166,8 +188,7 @@ def test_a_mount_table_the_gate_cant_read_refuses_the_start(start_here, linux_ta
         _gate([])
 
     assert refused.value.errno == error.errno
-    assert "anton could not read the mount table" in refused.value.strerror
-    assert "and it won't start. Try again" in refused.value.strerror
+    assert refused.value.strerror == _REFUSED_TABLE_UNREAD
 
 
 @pytest.mark.parametrize("platform", ["darwin", "win32", "freebsd14"])
@@ -252,7 +273,7 @@ def test_a_link_on_the_way_to_another_accounts_fuse_mount_refuses_the_start(star
     with pytest.raises(StartRefused) as refused:
         _gate([])
 
-    assert f"Another account mounted a filesystem at {top}, on the way to ~/.anton." in refused.value.strerror
+    assert refused.value.strerror == _refused_on_others_fuse(top=top, folder="~/.anton")
 
 
 def test_a_home_reached_through_a_link_is_compared_by_its_real_path(start_here, linux_table, monkeypatch, tmp_path):
@@ -268,7 +289,7 @@ def test_a_home_reached_through_a_link_is_compared_by_its_real_path(start_here, 
     with pytest.raises(StartRefused) as refused:
         _gate([])
 
-    assert f"Another account mounted a filesystem at {top}, which is ~/.anton." in refused.value.strerror
+    assert refused.value.strerror == _refused_on_others_fuse(top=top, folder="~/.anton")
 
 
 def test_a_mount_top_with_a_space_is_read_from_its_escape(tmp_path, linux_table, monkeypatch):
@@ -302,7 +323,7 @@ def test_a_folder_that_isnt_there_is_still_compared_by_its_path(tmp_path, linux_
     with pytest.raises(StartRefused) as refused:
         _gate([])
 
-    assert f"at {top}, on the way to ~/.anton." in refused.value.strerror
+    assert refused.value.strerror == _refused_on_others_fuse(top=top, folder="~/.anton")
 
 
 def test_a_name_on_the_way_the_gate_cant_look_up_refuses_the_start(start_here, linux_table, monkeypatch):
@@ -324,7 +345,8 @@ def test_a_name_on_the_way_the_gate_cant_look_up_refuses_the_start(start_here, l
         _gate([])
 
     assert refused.value.errno == errno.EIO
-    assert f"anton could not look up {failing} on the way to ~/.anton (Input/output error)" in refused.value.strerror
+    assert refused.value.filename == failing
+    assert refused.value.strerror == _refused_folder_unresolved("~/.anton")
 
 
 @pytest.mark.parametrize(
@@ -488,6 +510,7 @@ def test_the_start_looks_nothing_up_in_its_folders_before_the_gate_refuses_it(tm
         "project-inside": real_project / ".anton" / "memory",
         "project-above": real_project,
     }[where]
+    folder = real_project / ".anton" if where.startswith("project") else "~/.anton"
     setup = {
         "repo": str(REPO),
         "folders": [str(real_home / ".anton"), str(real_project / ".anton")],
@@ -502,7 +525,7 @@ def test_the_start_looks_nothing_up_in_its_folders_before_the_gate_refuses_it(tm
 
     assert "LOOKUP" not in done.stderr, done.stderr
     assert done.returncode == 1, done.stderr
-    assert f"anton won't start: Another account mounted a filesystem at {top}," in done.stderr
+    assert f"{_refused_on_others_fuse(top=top, folder=folder)}.\n" in done.stderr, done.stderr
 
 
 @pytest.mark.parametrize("where", ["beside-a-folder-above", "beside-the-project"])
