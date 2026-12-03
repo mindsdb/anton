@@ -962,30 +962,30 @@ _SPELLINGS_OF_A_FOLDER = {
 }
 
 
-@pytest.mark.parametrize("where", ["at", "inside"])
+@pytest.mark.parametrize("where", ["at", "inside", "further-inside"])
 @pytest.mark.parametrize("spelling", _SPELLINGS_OF_A_FOLDER.values(), ids=_SPELLINGS_OF_A_FOLDER.keys())
 def test_another_spelling_of_the_folder_that_holds_another_accounts_fuse_mount_refuses_the_start(
     tmp_path, linux_table, monkeypatch, spelling, where
 ):
-    """The gate knows the folder that holds another account's mount by its device and inode, whatever spelling of its path the way takes.
+    """The gate knows each folder that holds another account's mount by its device and inode, whatever spelling of its path the way takes.
 
-    The table names another account's mount at ``X/SHARE/x``, and a
-    gated folder's path reaches ``SHARE`` by another spelling the disk
-    finds as that folder: ``X/share``, ``X/share.`` or vfat's
-    ``X/SHARED~1`` for ``X/SharedFolder``. A gated folder at ``X/share/x``,
-    or at ``X/share`` with the mount inside it, now refuses the start,
-    naming the mount, with no lookup at or below it. The gate compared
-    spellings before, and a trailing dot or an 8.3 short name was no
-    spelling of the folder's name to it on a disk it took for one that
-    finds entries by their listed names alone, so it looked ``x`` up,
-    which reached that account's program, or passed a gated folder with
-    that mount inside it.
+    The table names another account's mount at ``X/SHARE/x``, or at
+    ``X/SHARE/sub/x``, and a gated folder's path reaches ``SHARE`` by
+    another spelling the disk finds as that folder: ``X/share``,
+    ``X/share.`` or vfat's ``X/SHARED~1`` for ``X/SharedFolder``. A gated
+    folder at ``X/share/x``, or at ``X/share`` with the mount inside it,
+    as an entry or further down, now refuses the start, naming the mount,
+    with no lookup at or below it. The gate compared spellings before, and
+    a trailing dot or an 8.3 short name was no spelling of the folder's
+    name to it on a disk it took for one that finds entries by their
+    listed names alone, so it looked ``x`` up, which reached that
+    account's program, or passed a gated folder with that mount inside it.
     """
     from anton.utils.private_dir import StartRefused
 
     own, other = spelling
     base = Path(os.path.realpath(tmp_path))
-    top = base / own / "x"
+    top = base / own / "sub" / "x" if where == "further-inside" else base / own / "x"
     top.mkdir(parents=True)
     gated = base / other / "x" / ".anton" if where == "at" else base / other
     linux_table(_table(_fuse_line(40, str(top), uid=os.getuid() + 1)))
