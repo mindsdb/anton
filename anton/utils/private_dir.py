@@ -3871,9 +3871,7 @@ _MOST_LINKS_FOLLOWED = 40
 #: share, is no such end, and refuses the start. cowork's ``GATE_WALK_ENDS``
 #: holds the same errors. cowork-server's ``_GATE_WALK_ENDS`` holds the
 #: first four, so its gate refuses its start at the last two.
-_GATE_WALK_ENDS = frozenset(
-    {errno.ENOENT, errno.ENOTDIR, errno.EACCES, errno.EPERM, errno.ELOOP, errno.ENOTCONN}
-)
+_GATE_WALK_ENDS = frozenset({errno.ENOENT, errno.ENOTDIR, errno.EACCES, errno.EPERM, errno.ELOOP, errno.ENOTCONN})
 
 
 def refuse_others_fuse_mounts_at_start(folders: Iterable[tuple[Path, str]]) -> None:
@@ -4048,9 +4046,7 @@ def _name_the_folder_keeps(folder: str, name: str, *, tops: list[str]) -> str:
     """
     prefix = folder.rstrip("/") + "/"
     folded = _folded(name)
-    others = sorted(
-        {top[len(prefix) :].split("/", 1)[0] for top in tops if top.startswith(prefix)} - {name}
-    )
+    others = sorted({top[len(prefix) :].split("/", 1)[0] for top in tops if top.startswith(prefix)} - {name})
     variants = [other for other in others if _folded(other) == folded]
     if not variants:
         return name

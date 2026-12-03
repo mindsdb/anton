@@ -2498,7 +2498,8 @@ def test_the_users_env_link_to_a_folder_of_theirs_gives_the_settings_nothing_and
     assert str(home / ".anton" / ".env") in env_chain_here
     assert settings_mod.leave_out_env_files_not_own() == []
     assert not settings_mod.settings_may_be_unread()
-    assert settings_mod.AntonSettings().planning_model == settings_mod.AntonSettings.model_fields["planning_model"].default
+    default = settings_mod.AntonSettings.model_fields["planning_model"].default
+    assert settings_mod.AntonSettings().planning_model == default
 
 
 def _with_owner(st: os.stat_result, uid: int) -> os.stat_result:
