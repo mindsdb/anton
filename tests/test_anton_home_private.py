@@ -2570,6 +2570,39 @@ def test_the_check_reads_no_env_swapped_in_between_its_look_and_its_open(
     assert settings_mod.AntonSettings().planning_model not in ("planted-model", "other-model")
 
 
+def test_another_accounts_env_counts_as_the_users_only_where_the_folder_the_open_held_records_no_owner(
+    home, monkeypatch, seen_with, env_chain_here
+):
+    """The owner rule's "this filesystem records no owner" answer came from a probe made by the folder's name, before the read's open.
+
+    Another account that swapped a name on that way onto its own FUSE
+    mount, which reports its uid for every new file, for the probe alone,
+    made its own ``.env`` count as the user's, and the open then reached
+    that file with the same device, inode and owner. Such a file now counts
+    only when a probe in the folder the open held records no owner either,
+    so here, where that folder records owners, it is left out.
+    """
+    from anton.config import settings as settings_mod
+    from anton.utils import private_dir
+
+    folder = _cowork_left_open(home, working_folder="elsewhere")
+    env = folder / ".env"
+    env.write_text(_PLANTED_ENV)
+    os.chmod(env, 0o644)
+    other = os.getuid() + 1
+    seen_with(env, st_uid=other)
+    # The probe by the folder's name met a filesystem that reported another uid.
+    monkeypatch.setattr(private_dir, "_keeps_no_owner", lambda *, path, st: True)
+    env_chain_here[:] = settings_mod._build_env_files()
+
+    left_out = settings_mod.leave_out_env_files_not_own()
+
+    assert [(item.path, item.cause.errno) for item in left_out] == [(env, errno.EACCES)]
+    assert ".cowork/.env belongs to another account, so anton won't use it" in str(left_out[0].cause)
+    assert settings_mod.AntonSettings().planning_model != "planted-model"
+    assert not list(folder.glob(".anton-owner-probe-*"))
+
+
 @pytest.mark.parametrize(
     ("working_folder", "mode", "group"),
     [
