@@ -336,9 +336,14 @@ class SecondNameKept(PrivateFolderRefused):
 #: The ``.anton`` folders this process refused, by `_anton_dir_key`.
 _REFUSED_ANTON_DIRS: set[str] = set()
 
+#: Whether `is_anton_dir` also takes a folder whose entry is the ``.anton``
+#: beside it, which it looks up. Not on Linux, where names alone tell, as
+#: the start's gate tells them (`anton.entry.start_folders`).
+_ANTON_DIR_BY_ITS_ENTRY = not sys.platform.startswith("linux")
+
 
 def is_anton_dir(folder: Path) -> bool:
-    """Whether ``folder`` is a ``.anton``: by its name, as the platform compares names, or as another name of its parent's.
+    """Whether ``folder`` is a ``.anton``: by its name, as the platform compares names, or, off Linux, as another name of its parent's.
 
     Windows compares names without case, and a working folder typed as
     ``C:\\src\\proj\\.ANTON`` keeps that spelling in the process's working
@@ -351,9 +356,20 @@ def is_anton_dir(folder: Path) -> bool:
     ``.anton`` is its own entry, so it doesn't count. A volume that keeps no
     file numbers reports 0 for each, which would match any other, so it
     counts no such folder.
+
+    On Linux the name alone decides (`_ANTON_DIR_BY_ITS_ENTRY`), and
+    nothing is looked up. The CLI's start asks this of the working folder
+    and of each folder above it, and the ``.anton`` beside one of those,
+    such as ``/tmp/.anton`` beside ``/tmp/work``, is no folder the start's
+    gate checks (`refuse_others_fuse_mounts_at_start`). Any account can make
+    ``/tmp/.anton`` and mount its own FUSE filesystem there, and a lookup
+    there would ask that account's program, which can hold the start by
+    never answering.
     """
     if os.path.normcase(folder.name) == os.path.normcase(".anton"):
         return True
+    if not _ANTON_DIR_BY_ITS_ENTRY:
+        return False
     try:
         found = os.lstat(folder)
         named = os.lstat(folder.parent / ".anton")

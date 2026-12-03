@@ -841,7 +841,9 @@ def _private_startup_settings(*, folder: str | None) -> AntonSettings:
     # The settings read the working folder's own .env too. Inside a project's
     # .anton, that is a file of the .anton, so each .anton the working folder
     # is or sits in gets the check a start from its project gives it. Windows
-    # compares the name without case (`is_anton_dir`).
+    # compares the name without case, and on Linux the name alone decides, so
+    # no .anton beside these folders, which the start's gate doesn't check,
+    # is looked up (`is_anton_dir`).
     for anton_dir in (folder for folder in (Path.cwd(), *Path.cwd().parents) if is_anton_dir(folder)):
         if not _secure_project_anton(folder=anton_dir.parent):
             refuse_anton_dir_env(anton_dir)

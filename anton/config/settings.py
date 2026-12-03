@@ -476,11 +476,11 @@ def _a_private_anton_file(*, env_file: Path, read: ReadFile) -> bool:
 
     The ``.anton`` is told by the name of the folder the open went through,
     never by a look at the disk after the read. `anton.utils.private_dir.is_anton_dir`
-    also takes a folder whose entry is the ``.anton`` beside it, which it
-    looks up: another account that can write the folder holding both
-    names, such as an open ``~/.cowork`` that holds ``shared-files``, could
-    make them one entry for that moment. That look exists for a Windows 8.3
-    short name, and Windows judges no bits.
+    also takes a folder whose entry is the ``.anton`` beside it, off Linux,
+    which it looks up: another account that can write the folder holding
+    both names, such as an open ``~/.cowork`` that holds ``shared-files``,
+    could make them one entry for that moment. That look exists for a
+    Windows 8.3 short name, and Windows judges no bits.
     """
     folder = read.folder_st
     return (

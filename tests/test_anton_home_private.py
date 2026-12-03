@@ -4195,11 +4195,15 @@ def test_on_windows_a_host_leaves_out_the_env_of_a_working_folder_that_is_a_proj
 # expands. Windows' lstat of the short name is the entry of ``.anton``. The
 # tests below keep the real working folder at ``.anton``, so a relative name
 # still opens there, and make the process's working folder, and every lstat
-# and stat by the short name, read as Windows' do.
+# and stat by the short name, read as Windows' do. On Linux, `is_anton_dir`
+# makes no such look, so they turn it on, as off Linux.
 
 
 def _working_folder_by_its_short_name(monkeypatch, anton_dir: Path) -> Path:
     """Enter ``anton_dir``, a project's ``.anton``, as Windows enters it by ``ANTON~1``; returns the short name's path."""
+    from anton.utils import private_dir
+
+    monkeypatch.setattr(private_dir, "_ANTON_DIR_BY_ITS_ENTRY", True)
     alias = anton_dir.parent / "ANTON~1"
 
     def through_the_alias(call):
