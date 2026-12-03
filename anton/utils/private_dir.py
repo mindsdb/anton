@@ -4034,8 +4034,8 @@ def _others_fuse_top_for(folder: Path, *, tops: list[str], mounts: list[_MountLi
     dot at its end or an 8.3 short name, counts as at that name unless the
     folder's listing tells the two apart, and so does a top at an entry the
     folder lists when the name is one it doesn't list, such as a link's
-    text naming ``theirs.`` or ``THEIRS~1`` on vfat, unless the folder sits
-    on a filesystem that finds an entry by no such name
+    text naming ``theirmount.`` or ``THEIRM~1`` on vfat, unless the folder
+    sits on a filesystem that finds an entry by no such name
     (`_top_another_spelling_may_reach`). A name that isn't there, sits in
     no folder, sits in a folder the user may not search, or sits on a FUSE
     mount whose program is gone ends the lookups, as it ends the kernel's own (`_GATE_WALK_ENDS`), and the rest
@@ -4104,8 +4104,8 @@ def _top_another_spelling_may_reach(
     holds, and pass a comparison of names, and the gate's own lookup of
     ``name`` would reach its program. It could also mount it on the entry
     by the name the folder lists and plant a link whose text gives another
-    spelling of that name, such as ``theirs.`` or ``THEIRS~1`` for
-    ``theirs``, as ``name``. So where one of ``tops`` sits at or below an
+    spelling of that name, such as ``theirmount.`` or ``THEIRM~1`` for
+    ``theirmount``, as ``name``. So where one of ``tops`` sits at or below an
     entry of ``folder`` by another name, the folder is listed, which reads
     its names and asks nothing of a mount on one of them.
 
