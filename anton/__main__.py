@@ -1,3 +1,3 @@
-from anton.cli import app
+from anton.entry import main
 
-app()
+main()
