@@ -361,10 +361,16 @@ def test_on_linux_the_gate_reads_the_real_mount_table(tmp_path, monkeypatch):
     refuse_others_fuse_mounts_at_start(start_folders([]))
 
 
-# The child the next test starts. Before it imports anything of anton's, it
-# makes every os-level lookup inside a folder the start uses, or at or below
-# the mount's top, end the process with exit code 3, and shows the gate a
-# Linux mount table with another account's FUSE mount there.
+# The child the next tests start. Before it imports anything of anton's, it
+# makes every lookup that anton's code makes through ``os`` and ``open``
+# inside the folders ``setup["folders"]`` names, or at or below the mount's
+# top, end the process with exit code 3, and shows the gate a Linux mount
+# table with another account's FUSE mount there. The interpreter's own
+# lookups, such as the import system's, go through ``posix`` and aren't
+# seen. ``setup["as_on_linux"]`` says where anton runs as on Linux:
+# ``"whole"`` for the whole process, which the gate refuses before anything
+# else runs, or ``"gate"`` for the gate alone, with `is_anton_dir` as on
+# Linux, so the rest of a start the gate lets go on runs as on this system.
 _CHILD = textwrap.dedent(
     """
     import builtins, io, json, os, sys
@@ -406,7 +412,20 @@ _CHILD = textwrap.dedent(
     from anton.utils import account_directory, private_dir
 
     account_directory._read_directory = lambda: None
-    private_dir.sys = SimpleNamespace(platform="linux")
+    if setup["as_on_linux"] == "whole":
+        private_dir.sys = SimpleNamespace(platform="linux")
+    else:
+        gate = private_dir.refuse_others_fuse_mounts_at_start
+
+        def gate_as_on_linux(folders):
+            real_sys, private_dir.sys = private_dir.sys, SimpleNamespace(platform="linux")
+            try:
+                gate(folders)
+            finally:
+                private_dir.sys = real_sys
+
+        private_dir.refuse_others_fuse_mounts_at_start = gate_as_on_linux
+        private_dir._ANTON_DIR_BY_ITS_ENTRY = False
     sys.argv = ["anton", *setup["args"]]
     module, _, function = setup["entry"].partition(":")
     if module == "anton.__main__":
@@ -424,16 +443,38 @@ def _console_entry() -> str:
         return tomllib.load(pyproject)["project"]["scripts"]["anton"]
 
 
-@pytest.mark.parametrize("entry", ["console-script", "python-m-anton"])
+def _run_child(
+    tmp_path: Path, setup: dict[str, object], *, cwd: Path, home: Path, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
+    """Start the child above in a fresh interpreter, in ``cwd``, with ``home`` as the home folder and ``env`` added to the environment."""
+    script = tmp_path / "child.py"
+    script.write_text(_CHILD)
+    env = {**os.environ, "HOME": str(home), "PWD": str(cwd), **(env or {})}
+    return subprocess.run(
+        [sys.executable, "-E", "-s", str(script), json.dumps(setup)],
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+
+@pytest.mark.parametrize("entry", ["console-script", "main-module-through-runpy"])
 @pytest.mark.parametrize("where", ["home-at", "project-inside", "project-above"])
 def test_the_start_looks_nothing_up_in_its_folders_before_the_gate_refuses_it(tmp_path, entry, where):
     """The ``anton`` command imported the CLI first, and the settings' import looked for ``~/.anton/.env`` and the project's ``.anton/.env``.
 
     So a lookup reached another account's program before any check could
     refuse the start. The command, as ``pyproject.toml`` names it, and
-    ``python -m anton`` now run the gate first, in a fresh interpreter whose
-    every lookup inside those folders, or at or below the mount's top, would
+    anton's ``__main__``, run through runpy as ``python -m anton`` runs it,
+    now run the gate first, in a fresh interpreter where any lookup anton's
+    code makes inside those folders, or at or below the mount's top, would
     end it, and the gate refuses the start with exit code 1.
+    ``python -m anton`` itself also puts the working folder first on
+    Python's import path, so the import system looks there before any of
+    anton's code runs, which this child doesn't run: the ``anton`` command
+    is the entry the gate covers.
     """
     home = tmp_path / "home"
     (home / ".anton").mkdir(parents=True)
@@ -454,20 +495,55 @@ def test_the_start_looks_nothing_up_in_its_folders_before_the_gate_refuses_it(tm
         "table": _table(_fuse_line(40, str(top), uid=os.getuid() + 1)),
         "args": ["--no-update"],
         "entry": _console_entry() if entry == "console-script" else "anton.__main__:main",
+        "as_on_linux": "whole",
     }
-    script = tmp_path / "child.py"
-    script.write_text(_CHILD)
-    env = {**os.environ, "HOME": str(home), "PWD": str(real_project)}
 
-    done = subprocess.run(
-        [sys.executable, "-E", "-s", str(script), json.dumps(setup)],
-        cwd=real_project,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
+    done = _run_child(tmp_path, setup, cwd=real_project, home=home)
 
     assert "LOOKUP" not in done.stderr, done.stderr
     assert done.returncode == 1, done.stderr
     assert f"anton won't start: Another account mounted a filesystem at {top}," in done.stderr
+
+
+@pytest.mark.parametrize("where", ["beside-a-folder-above", "beside-the-project"])
+def test_the_start_looks_up_no_dot_anton_beside_its_working_folder_or_a_folder_above_it(tmp_path, where):
+    """After the gate, the start looked up the ``.anton`` beside the working folder and beside each folder above it, on Linux too.
+
+    That look is for a Windows 8.3 short name (`is_anton_dir`), and none of
+    those names is a folder the gate checks. Any account can make
+    ``/tmp/.anton`` and mount its own FUSE filesystem there, and another
+    account that can write a shared project folder can put its mount at the
+    project's ``.anton`` while the start runs in a folder below the project.
+    A program there that never answers then held the start. On Linux the
+    name alone now tells a ``.anton``, so a start in ``<tmp>/work`` beside
+    such a mount at ``<tmp>/.anton``, or in ``project/sub`` with one at
+    ``project/.anton``, makes no lookup at or below the mount's top, and
+    runs to its end.
+    """
+    home = tmp_path / "home"
+    (home / ".anton").mkdir(parents=True)
+    if where == "beside-a-folder-above":
+        working, top = tmp_path / "work", tmp_path / ".anton"
+    else:
+        working, top = tmp_path / "project" / "sub", tmp_path / "project" / ".anton"
+    working.mkdir(parents=True)
+    top.mkdir()
+    (top / ".env").write_text("ANTON_PLANNING_MODEL=planted-model\n")
+    real_working, real_top = Path(os.path.realpath(working)), Path(os.path.realpath(top))
+    setup = {
+        "repo": str(REPO),
+        "folders": [],
+        "top": str(real_top),
+        "table": _table(_fuse_line(40, str(real_top), uid=os.getuid() + 1)),
+        "args": ["--no-update", "version"],
+        "entry": _console_entry(),
+        "as_on_linux": "gate",
+    }
+    # The terms are taken and analytics are off, so `version` runs with no prompt and sends nothing.
+    env = {"ANTON_TERMS_CONSENT": "true", "ANTON_ANALYTICS_ENABLED": "false"}
+
+    done = _run_child(tmp_path, setup, cwd=real_working, home=home, env=env)
+
+    assert "LOOKUP" not in done.stderr, done.stderr
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "Anton v" in done.stdout
