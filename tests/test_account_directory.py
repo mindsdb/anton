@@ -238,7 +238,9 @@ def _st(*, mode: int, uid: int, gid: int = 10) -> os.stat_result:
 )
 def test_an_entry_is_exposed_only_when_another_account_can_write_it(account_directory, entry, found):
     account_directory(
-        members={10: {"USER", "an-admin"}, 40: {"USER", "someone"}}, administrators={"an-admin"}, administrator_uids={7777}
+        members={10: {"USER", "an-admin"}, 40: {"USER", "someone"}},
+        administrators={"an-admin"},
+        administrator_uids={7777},
     )
 
     assert exposure(_st(**entry)) is found
@@ -269,7 +271,8 @@ def test_the_directory_is_read_once_and_only_when_a_check_needs_it(monkeypatch):
 
 
 @pytest.mark.skipif(
-    not (sys.platform.startswith("linux") or sys.platform == "darwin"), reason="reads macOS's dscl or Linux's name services"
+    not (sys.platform.startswith("linux") or sys.platform == "darwin"),
+    reason="reads macOS's dscl or Linux's name services",
 )
 def test_the_hosts_own_directory_reads_the_user_in_their_group_and_root_as_an_administrator():
     """The suite reads no host directory (`_no_host_account_directory`), so this case alone runs the real read.

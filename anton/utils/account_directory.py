@@ -236,7 +236,9 @@ def _read_name_services(*, user: str) -> AccountDirectory | None:
         groups=groups,
         accounts=accounts,
         unnamed_groups=(),
-        administrator_groups=ADMINISTRATOR_GROUPS.get("linux" if sys.platform.startswith("linux") else sys.platform, ()),
+        administrator_groups=ADMINISTRATOR_GROUPS.get(
+            "linux" if sys.platform.startswith("linux") else sys.platform, ()
+        ),
     )
 
 

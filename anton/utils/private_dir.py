@@ -1254,7 +1254,9 @@ def _sweep_stale_temps(*, folder: Path | int, name: str) -> None:
         return
     for entry in entries:
         found = entry.name
-        if not found.startswith(prefix) or not re.fullmatch(r"(?:[a-z0-9_]{8}|[0-9a-f]{16})\.tmp", found[len(prefix):]):
+        if not found.startswith(prefix) or not re.fullmatch(
+            r"(?:[a-z0-9_]{8}|[0-9a-f]{16})\.tmp", found[len(prefix) :]
+        ):
             continue
         try:
             st = entry.stat(follow_symlinks=False)
@@ -2076,9 +2078,7 @@ def _leads_to_a_file(*, path: Path, shown: str) -> bool:
 
 def _changed_while_read(*, path: Path, shown: str) -> CheckUnfinished:
     """Why `OwnEntryCheck.read_file` reads nothing from ``path`` when its open reached another file than the one `OwnEntryCheck.require` judged."""
-    return _owner_check_unfinished(
-        path=path, what=shown, cause=OSError(errno.EAGAIN, "it changed while anton read it")
-    )
+    return _owner_check_unfinished(path=path, what=shown, cause=OSError(errno.EAGAIN, "it changed while anton read it"))
 
 
 class OwnEntryCheck:
@@ -2234,9 +2234,7 @@ class OwnEntryCheck:
             uid = None if _IS_WINDOWS else st.st_uid
             raise PrivateFolderRefused(
                 errno.EACCES,
-                _another_account(
-                    shown, uid=uid, at_home=self._owners.at_home, other_names=_has_other_names(st)
-                ),
+                _another_account(shown, uid=uid, at_home=self._owners.at_home, other_names=_has_other_names(st)),
                 str(path),
             )
         if root_entry is _RootEntry.KEPT:
@@ -2945,7 +2943,13 @@ class _TreeWalk:
     """
 
     def __init__(
-        self, *, root: _TreeFolder, shown_from: Path, owners: _Owners, close_folders: bool, marker_names: tuple[str, ...]
+        self,
+        *,
+        root: _TreeFolder,
+        shown_from: Path,
+        owners: _Owners,
+        close_folders: bool,
+        marker_names: tuple[str, ...],
     ) -> None:
         self._root = root
         try:
@@ -3063,9 +3067,7 @@ class _TreeWalk:
                 uid = None if _IS_WINDOWS else st.st_uid
                 raise PrivateFolderRefused(
                     errno.EACCES,
-                    _another_account(
-                        shown, uid=uid, at_home=self._owners.at_home, other_names=_has_other_names(st)
-                    ),
+                    _another_account(shown, uid=uid, at_home=self._owners.at_home, other_names=_has_other_names(st)),
                     str(path),
                 )
             roots = root_entry is _RootEntry.KEPT
@@ -3083,8 +3085,10 @@ class _TreeWalk:
                     # sit outside ~/.anton.
                     _keep_roots_entry(path=path, st=st, shown=shown, in_users_folder=False)
                 below.append((name, st))
-            elif st.st_dev == self._root.st.st_dev and stat.S_ISREG(st.st_mode) and (
-                roots or (st.st_nlink > 1 and not is_own_hard_link(st))
+            elif (
+                st.st_dev == self._root.st.st_dev
+                and stat.S_ISREG(st.st_mode)
+                and (roots or (st.st_nlink > 1 and not is_own_hard_link(st)))
             ):
                 if not self._on_the_walks_mount(folder=folder, name=name):
                     continue
@@ -3560,7 +3564,9 @@ def _owner_check_unfinished(*, path: Path, what: str, cause: OSError) -> CheckUn
 _SHARED_WRITE_BITS = stat.S_IWGRP | stat.S_IWOTH
 
 
-def _remove_folders_others_could_write(*, root: _TreeFolder, names: tuple[str, ...], shown_from: Path, owners: _Owners) -> bool:
+def _remove_folders_others_could_write(
+    *, root: _TreeFolder, names: tuple[str, ...], shown_from: Path, owners: _Owners
+) -> bool:
     """Remove every folder of ``names`` in ``root`` when another account can write one of them, or an entry below it.
 
     `check_private_tree_once` calls it before its walk. Each name is read by
@@ -3809,7 +3815,9 @@ def _is_fuse_of_another_account(mount: _MountLine) -> bool:
     """
     if not (mount.fs_type in ("fuse", "fuseblk") or mount.fs_type.startswith("fuse.")):
         return False
-    owner = next((option.removeprefix("user_id=") for option in mount.super_options if option.startswith("user_id=")), None)
+    owner = next(
+        (option.removeprefix("user_id=") for option in mount.super_options if option.startswith("user_id=")), None
+    )
     if owner is None:
         return True
     if owner in (str(os.getuid()), "0"):
@@ -5031,7 +5039,13 @@ def _win32() -> _Win32:
     kernel32.SetFileAttributesW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD]
     kernel32.SetFileAttributesW.restype = wintypes.BOOL
     kernel32.CreateFileW.argtypes = [
-        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
     ]
     kernel32.CreateFileW.restype = wintypes.HANDLE
     kernel32.GetFinalPathNameByHandleW.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
@@ -5044,9 +5058,14 @@ def _win32() -> _Win32:
     kernel32.GetSystemDirectoryW.argtypes = [wintypes.LPWSTR, wintypes.UINT]
     kernel32.GetSystemDirectoryW.restype = wintypes.UINT
     advapi32.GetSecurityInfo.argtypes = [
-        wintypes.HANDLE, ctypes.c_int, wintypes.DWORD,
-        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
-        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
+        wintypes.HANDLE,
+        ctypes.c_int,
+        wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
     ]
     advapi32.GetSecurityInfo.restype = wintypes.DWORD
     advapi32.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
@@ -5054,14 +5073,23 @@ def _win32() -> _Win32:
     advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
     advapi32.OpenProcessToken.restype = wintypes.BOOL
     advapi32.GetTokenInformation.argtypes = [
-        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
     ]
     advapi32.GetTokenInformation.restype = wintypes.BOOL
     kernel32.GetComputerNameW.argtypes = [wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
     kernel32.GetComputerNameW.restype = wintypes.BOOL
     advapi32.LookupAccountNameW.argtypes = [
-        wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD),
-        wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD),
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        ctypes.c_void_p,
+        ctypes.POINTER(wintypes.DWORD),
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD),
     ]
     advapi32.LookupAccountNameW.restype = wintypes.BOOL
     return _Win32(
@@ -5138,8 +5166,13 @@ def _windows_probe_owner_sid(*, folder: Path, st: os.stat_result) -> str | None:
     ctypes = win.ctypes
     invalid = (None, ctypes.c_void_p(-1).value)
     held = win.kernel32.CreateFileW(
-        str(_long_path(folder)), _FILE_READ_ATTRIBUTES, _FILE_SHARE_ALL, None, _OPEN_EXISTING,
-        _FILE_FLAG_BACKUP_SEMANTICS | _FILE_FLAG_OPEN_REPARSE_POINT, None,
+        str(_long_path(folder)),
+        _FILE_READ_ATTRIBUTES,
+        _FILE_SHARE_ALL,
+        None,
+        _OPEN_EXISTING,
+        _FILE_FLAG_BACKUP_SEMANTICS | _FILE_FLAG_OPEN_REPARSE_POINT,
+        None,
     )
     if held in invalid:
         raise ctypes.WinError(ctypes.get_last_error())
@@ -5238,7 +5271,13 @@ def _handle_owner_sid(*, win: _Win32, handle: int, path: Path) -> str:
     owner = ctypes.c_void_p()
     descriptor = ctypes.c_void_p()
     status = win.advapi32.GetSecurityInfo(
-        handle, _SE_FILE_OBJECT, _OWNER_SECURITY_INFORMATION, ctypes.byref(owner), None, None, None,
+        handle,
+        _SE_FILE_OBJECT,
+        _OWNER_SECURITY_INFORMATION,
+        ctypes.byref(owner),
+        None,
+        None,
+        None,
         ctypes.byref(descriptor),
     )
     if status:
@@ -5968,8 +6007,13 @@ def _replace_holding_the_old_file(*, win: _Win32, moved: int, target: Path) -> b
     """
     ctypes = win.ctypes
     replaced = win.kernel32.CreateFileW(
-        str(_long_path(target)), _FILE_READ_ATTRIBUTES | _FILE_WRITE_ATTRIBUTES, _FILE_SHARE_ALL, None, _OPEN_EXISTING,
-        _FILE_FLAG_OPEN_REPARSE_POINT, None,
+        str(_long_path(target)),
+        _FILE_READ_ATTRIBUTES | _FILE_WRITE_ATTRIBUTES,
+        _FILE_SHARE_ALL,
+        None,
+        _OPEN_EXISTING,
+        _FILE_FLAG_OPEN_REPARSE_POINT,
+        None,
     )
     if replaced in (None, ctypes.c_void_p(-1).value):
         return False
