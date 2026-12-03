@@ -712,8 +712,12 @@ def _in_the_chain(env_file: Path) -> bool:
     A link is named whatever it leads to, since the chain's check judges
     it, by its owner first, before anything follows it
     (`leave_out_env_files_not_own`), and a link the check takes that leads
-    to no file gives the settings nothing. Any other error, such as EACCES,
-    is raised, as `Path.is_file` raises it.
+    to no regular file, such as a folder or a named pipe, gives the
+    settings nothing, and nothing opens it
+    (`anton.utils.private_dir.OwnEntryCheck.read_file`). A name that is
+    neither, such as a folder or a named pipe at ``.env`` itself, isn't
+    named. Any other error, such as EACCES, is raised, as `Path.is_file`
+    raises it.
     """
     try:
         mode = os.lstat(env_file).st_mode

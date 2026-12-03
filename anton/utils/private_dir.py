@@ -2050,6 +2050,30 @@ def _same_entry_and_owner(found: os.stat_result, judged: os.stat_result) -> bool
     return os.path.samestat(found, judged) and found.st_uid == judged.st_uid
 
 
+def _leads_to_a_file(*, path: Path, shown: str) -> bool:
+    """Whether the link at ``path``, which `OwnEntryCheck.require` took, leads to a regular file, by a look past it before `OwnEntryCheck.read_file` opens anything; False when it leads nowhere.
+
+    A link of the user's that leads to a folder, a named pipe or a device
+    holds nothing to read, as `Path.is_file` says of it, so the read gives
+    nothing and opens nothing: opening a named pipe, even without waiting,
+    would let its writer through, and closing it unread would leave that
+    writer with a broken pipe, as for a pipe a secrets tool serves. The look
+    goes where the open's `os.path.realpath` goes after it
+    (`_open_through_its_folder`), and decides only that nothing is read: a
+    file the open reaches is judged as any other. ELOOP there means the
+    link changed since `require` took it, and any other error refuses with
+    a message that says to try again.
+    """
+    try:
+        return stat.S_ISREG(os.stat(path).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise _changed_while_read(path=path, shown=shown) from exc
+        raise _owner_check_unfinished(path=path, what=shown, cause=exc) from exc
+
+
 def _changed_while_read(*, path: Path, shown: str) -> CheckUnfinished:
     """Why `OwnEntryCheck.read_file` reads nothing from ``path`` when its open reached another file than the one `OwnEntryCheck.require` judged."""
     return _owner_check_unfinished(
@@ -2257,8 +2281,9 @@ class OwnEntryCheck:
 
         None when nothing is at the name, which `require` passes, when the
         file is gone by the time it is opened, when a link `require` took
-        leads to a folder, and when `require` passes the entry over
-        (`_RootEntry.PASSED_OVER`): nothing may read it.
+        leads to no regular file (`_leads_to_a_file`), and when `require`
+        passes the entry over (`_RootEntry.PASSED_OVER`): nothing may read
+        it.
 
         The file is opened through the folder that holds it, without
         following a link (`_open_through_its_folder`). For a name that was no
@@ -2307,6 +2332,8 @@ class OwnEntryCheck:
             return None
         shown = os.path.relpath(path, self._shown_from)
         link = stat.S_ISLNK(named.st_mode) or _is_name_surrogate(named)
+        if link and not _leads_to_a_file(path=path, shown=shown):
+            return None
         with ExitStack() as held:
             try:
                 folder, fd = _open_through_its_folder(path=path, link=link, held=held)
@@ -2321,14 +2348,6 @@ class OwnEntryCheck:
                 raise _owner_check_unfinished(path=path, what=shown, cause=exc) from exc
             try:
                 opened = os.fstat(fd)
-                if (
-                    link
-                    and stat.S_ISDIR(opened.st_mode)
-                    and self._opened_the_judged_file(path=path, named=named, opened=opened, fd=fd, shown=shown)
-                ):
-                    # The link `require` took leads to a folder, which holds
-                    # no file to read, as `Path.is_file` says of it.
-                    return None
                 if not (
                     stat.S_ISREG(opened.st_mode)
                     and self._opened_the_judged_file(path=path, named=named, opened=opened, fd=fd, shown=shown)
