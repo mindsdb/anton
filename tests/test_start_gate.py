@@ -1248,12 +1248,17 @@ def test_a_failed_look_at_the_folder_where_another_accounts_way_parts_from_the_u
     assert refusal.value.strerror == _refused_holder_unseen(holder=way.bob, top=way.top, folder="~/.anton")
 
 
-def test_the_gate_looks_at_a_folder_off_the_users_way_once_per_start(tmp_path, linux_table, monkeypatch):
-    """Each gated folder's walk parts from another account's way in a folder that can't be listed, and the gate looks at that account's folder there once for the whole start, not once per walk."""
+@pytest.mark.parametrize("error", [None, errno.EIO], ids=["seen", "EIO"])
+def test_the_gate_looks_at_a_folder_off_the_users_way_once_per_start(tmp_path, linux_table, monkeypatch, error):
+    """Each gated folder's walk parts from another account's way in a folder that can't be listed, and the gate looks at that account's folder there once for the whole start, not once per walk, even where that look fails."""
+    from anton.utils.private_dir import StartRefused
+
     way = _bobs_mount_off_the_way(tmp_path, monkeypatch)
     (way.base / "project").mkdir()
     linux_table(_table(_fuse_line(40, str(way.top), uid=os.getuid() + 1)))
     _listing_of(monkeypatch, way.base, PermissionError(errno.EACCES, os.strerror(errno.EACCES)))
+    if error is not None:
+        _lookup_fails(monkeypatch, way.bob, error)
     looks: list[str] = []
     real_lstat = os.lstat
 
@@ -1263,7 +1268,11 @@ def test_the_gate_looks_at_a_folder_off_the_users_way_once_per_start(tmp_path, l
 
     monkeypatch.setattr(os, "lstat", lstat)
 
-    _gate(["--folder", str(way.base / "project")])
+    if error is None:
+        _gate(["--folder", str(way.base / "project")])
+    else:
+        with pytest.raises(StartRefused):
+            _gate(["--folder", str(way.base / "project")])
 
     assert looks.count(str(way.bob)) == 1
     assert not [look for look in looks if look.startswith(f"{way.bob}/")]
@@ -1302,6 +1311,231 @@ def test_the_gate_looks_at_the_users_own_folder_once_per_start_however_many_tops
 
     assert looks.count(str(way.home)) == 1
     assert looks.count(str(way.bob)) == 1
+
+
+def _looks_at(monkeypatch, path: Path) -> list[str]:
+    """Record each lstat and readlink of exactly ``path``, including one that then fails; install it after `_lookup_fails`."""
+    looks: list[str] = []
+    for name in ("lstat", "readlink"):
+        real = getattr(os, name)
+
+        def look(looked, *args, _real=real, **kwargs):
+            if os.fsdecode(os.fspath(looked)) == str(path):
+                looks.append(str(looked))
+            return _real(looked, *args, **kwargs)
+
+        monkeypatch.setattr(os, name, look)
+    return looks
+
+
+# Each walk asks whether a folder holds another account's mount at three
+# places: the check of a folder's entries, the walk's early end and its end.
+# Where the user may search the folder above but not list it, as a /home of
+# mode 0711, that takes a look at the other account's folder there, and the
+# gate makes that look only where its answer can change the verdict, so a
+# look that fails, such as at a stale network home, refuses the start only
+# there. The three tests below pin a failed look that lets the start go on
+# and one that still refuses, at each place.
+
+
+@pytest.mark.parametrize("top_at", ["beside-the-rest", "into-the-rest", "held-with-no-look"])
+def test_a_failed_look_where_the_walk_ends_early_refuses_the_start_only_for_a_top_whose_path_leads_into_the_rest(
+    tmp_path, linux_table, monkeypatch, top_at
+):
+    """The walk of a gated folder ends early in a folder beside ``bob``, another account's folder, where the user may search but not list the folder that holds both, and the look at ``bob`` fails with EIO.
+
+    ``~/.anton`` isn't made yet, as at a first start, so its walk ends in
+    the home folder. With that account's mount at ``bob/a/b/mnt``, the top's
+    path below the home folder leads nowhere near ``~/.anton``, so whether
+    the home folder is ``bob`` can't change the verdict. The gate asked
+    about every top below the home folder before, looked at ``bob`` and
+    refused the start with words that say to start anton again, which never
+    helps, and every such start looked at that account's folder, where a
+    mount its program serves could hold it. It now asks only about a top
+    whose path below the last folder leads at, above or inside the rest of
+    the path, as cowork-server's gate does, and the start goes on. With the
+    mount at ``bob/.anton/sub``, which sits inside ``~/.anton`` if the home
+    folder is ``bob``, the failed look still refuses the start, naming
+    ``bob``.
+
+    The walk of the project ``--folder`` names, ``home/locked/proj``, ends
+    in ``home/locked``, which the user may not search, where the table names
+    a mount of that account's at ``bob/locked/proj/.anton/sub`` and another
+    at ``home/locked/proj/.anton/sub``. The second sits inside the project's
+    ``.anton`` by the table's path alone, so it refuses the start, named,
+    with the command that unmounts it, and the gate looks at nothing of
+    ``bob``'s; it looked at ``bob`` first before, and refused with words
+    that say only to start anton again.
+    """
+    from anton.utils.private_dir import StartRefused
+
+    way = _bobs_mount_off_the_way(tmp_path, monkeypatch)
+    args: list[str] = []
+    if top_at == "held-with-no-look":
+        top = way.bob / "locked" / "proj" / ".anton" / "sub"
+        inside = way.home / "locked" / "proj" / ".anton" / "sub"
+        tops = [top, inside]
+        project = way.home / "locked" / "proj"
+        args = ["--folder", str(project)]
+        _lookup_fails(monkeypatch, project, errno.EACCES)
+    else:
+        (way.home / ".anton").rmdir()
+        top = way.top if top_at == "beside-the-rest" else way.bob / ".anton" / "sub"
+        tops = [top]
+    for one in tops:
+        one.mkdir(parents=True, exist_ok=True)
+    linux_table(_table(*(_fuse_line(40 + number, str(one), uid=os.getuid() + 1) for number, one in enumerate(tops))))
+    _listing_of(monkeypatch, way.base, PermissionError(errno.EACCES, os.strerror(errno.EACCES)))
+    _lookup_fails(monkeypatch, way.bob, errno.EIO)
+    looks = _looks_at(monkeypatch, way.bob)
+
+    if top_at == "beside-the-rest":
+        _gate(args)
+        assert not looks
+        return
+    with pytest.raises(StartRefused) as refused:
+        _gate(args)
+
+    if top_at == "held-with-no-look":
+        assert refused.value.filename == str(inside)
+        assert refused.value.strerror == _refused_on_others_fuse(top=inside, folder=project / ".anton")
+        assert not looks
+        return
+    assert refused.value.filename == str(way.bob)
+    assert refused.value.strerror == _refused_holder_unseen(holder=way.bob, top=top, folder="~/.anton")
+
+
+@pytest.mark.parametrize("home_lists_the_mounts_name", [True, False], ids=["listed", "unlisted"])
+def test_a_failed_look_in_a_folder_on_the_way_refuses_the_start_only_for_a_top_its_listing_would_refuse_by(
+    tmp_path, linux_table, monkeypatch, home_lists_the_mounts_name
+):
+    """The table names another account's mount at ``bob/mnt``, where ``bob`` sits beside the user's home folder and the user may search but not list the folder that holds both, and the look at ``bob`` fails with EIO.
+
+    Where the home folder lists both ``.anton`` and ``mnt`` byte for byte, a
+    lookup of ``.anton`` there finds the entry ``.anton``, even if the home
+    folder is ``bob``, so whether it is can't change the verdict. The gate
+    asked about each top at an entry of a folder on the way before, looked
+    at ``bob`` and refused the start. It now asks only about a top the
+    folder's listing would refuse the way by, and the start goes on. Where
+    the home folder doesn't list ``mnt``, a mount the table names there may
+    sit on any entry of it, ``.anton`` included, if the home folder is
+    ``bob``, so the failed look still refuses the start, naming ``bob``.
+    """
+    from anton.utils.private_dir import StartRefused
+
+    way = _bobs_mount_off_the_way(tmp_path, monkeypatch)
+    top = way.bob / "mnt"
+    top.mkdir()
+    if home_lists_the_mounts_name:
+        (way.home / "mnt").mkdir()
+    linux_table(_table(_fuse_line(40, str(top), uid=os.getuid() + 1)))
+    _listing_of(monkeypatch, way.base, PermissionError(errno.EACCES, os.strerror(errno.EACCES)))
+    _lookup_fails(monkeypatch, way.bob, errno.EIO)
+    looks = _looks_at(monkeypatch, way.bob)
+
+    if home_lists_the_mounts_name:
+        _gate([])
+        assert not looks
+        return
+    with pytest.raises(StartRefused) as refused:
+        _gate([])
+
+    assert refused.value.filename == str(way.bob)
+    assert refused.value.strerror == _refused_holder_unseen(holder=way.bob, top=top, folder="~/.anton")
+
+
+@pytest.mark.parametrize(
+    "case", ["listing-tells-them-apart", "held-with-no-look", "held-by-a-later-look", "only-the-look-tells"]
+)
+def test_a_failed_look_where_the_walk_ends_refuses_the_start_only_where_no_listing_or_other_top_decides(
+    tmp_path, linux_table, monkeypatch, case
+):
+    """The walk of ``~/.anton`` ends in it, and the table names another account's mount below ``bob``, which sits beside the user's home folder where the user may search but not list the folder that holds both; the look at ``bob`` fails with EIO.
+
+    With the mount at ``bob/x/mnt`` and a home folder that lists ``.anton``
+    and ``x`` byte for byte, ``~/.anton`` is no ``bob/x`` whatever ``bob``
+    is, so the gate looks at nothing of ``bob``'s, and the start goes on;
+    it looked at ``bob`` before and refused the start. With another of that
+    account's mounts inside ``~/.anton`` itself, which the table's path
+    shows held with no look, that mount refuses the start, named, with the
+    command that unmounts it; the gate looked at ``bob`` first before, and
+    refused with words that say only to start anton again. Where the table
+    spells that other mount's path ``hOME/.anton/sub``, which a disk that
+    ignores case finds as ``~/.anton/sub``, only a look tells, and the look
+    at ``hOME`` finds the home folder after the look at ``bob`` failed, so
+    that mount refuses the start, named. With the mount at ``bob/x/mnt``
+    and no ``x`` in the home folder, only the look at ``bob`` can tell, and
+    the failed look refuses the start, naming ``bob``.
+    """
+    from anton.utils.private_dir import StartRefused
+
+    way = _bobs_mount_off_the_way(tmp_path, monkeypatch)
+    top = way.bob / "x" / "mnt"
+    top.mkdir(parents=True)
+    tops = [top]
+    if case == "listing-tells-them-apart":
+        (way.home / "x").mkdir()
+    inside = way.home / ".anton" / "sub"
+    if case in ("held-with-no-look", "held-by-a-later-look"):
+        inside.mkdir()
+    if case == "held-with-no-look":
+        tops.append(inside)
+    if case == "held-by-a-later-look":
+        inside = way.base / "hOME" / ".anton" / "sub"
+        tops.append(inside)
+    linux_table(_table(*(_fuse_line(40 + number, str(one), uid=os.getuid() + 1) for number, one in enumerate(tops))))
+    _listing_of(monkeypatch, way.base, PermissionError(errno.EACCES, os.strerror(errno.EACCES)))
+    _lookup_fails(monkeypatch, way.bob, errno.EIO)
+    _lookups_find(monkeypatch, way.base / "hOME", way.home)
+    looks = _looks_at(monkeypatch, way.bob)
+
+    if case == "listing-tells-them-apart":
+        _gate([])
+        assert not looks
+        return
+    with pytest.raises(StartRefused) as refused:
+        _gate([])
+
+    if case in ("held-with-no-look", "held-by-a-later-look"):
+        assert refused.value.filename == str(inside)
+        assert refused.value.strerror == _refused_on_others_fuse(top=inside, folder="~/.anton")
+        assert looks == ([] if case == "held-with-no-look" else [str(way.bob)])
+        return
+    assert refused.value.filename == str(way.bob)
+    assert refused.value.strerror == _refused_holder_unseen(holder=way.bob, top=top, folder="~/.anton")
+
+
+def test_a_failed_look_refuses_the_start_only_where_no_folders_walk_is_refused_by_a_mount(
+    tmp_path, linux_table, monkeypatch
+):
+    """The gate can't tell whether another account's mount at ``bob/a/b/mnt`` sits inside ``~/.anton``, since its look at ``bob`` fails with EIO, while that account's other mount sits inside the ``.anton`` of the project ``--folder`` names.
+
+    The gate refused the start at ``~/.anton``'s walk, with words that say
+    to start anton again, which never helps while the project's mount
+    stays. It now walks every folder before a failed look refuses the
+    start, so the mount inside the project's ``.anton`` refuses it, named,
+    with the command that unmounts it. The gate looks at ``bob`` once for
+    the whole start, though each walk of ``~/.anton`` asks about it.
+    """
+    from anton.utils.private_dir import StartRefused
+
+    way = _bobs_mount_off_the_way(tmp_path, monkeypatch)
+    project = way.base / "project"
+    inside = project / ".anton" / "sub"
+    inside.mkdir(parents=True)
+    linux_table(
+        _table(_fuse_line(40, str(way.top), uid=os.getuid() + 1), _fuse_line(41, str(inside), uid=os.getuid() + 1))
+    )
+    _listing_of(monkeypatch, way.base, PermissionError(errno.EACCES, os.strerror(errno.EACCES)))
+    _lookup_fails(monkeypatch, way.bob, errno.EIO)
+    looks = _looks_at(monkeypatch, way.bob)
+
+    with pytest.raises(StartRefused) as refused:
+        _gate(["--folder", str(project)])
+
+    assert refused.value.filename == str(inside)
+    assert refused.value.strerror == _refused_on_others_fuse(top=inside, folder=project / ".anton")
+    assert looks == [str(way.bob)]
 
 
 def test_another_accounts_fuse_mount_on_another_entry_the_folder_lists_lets_the_start_go_on(start_here, linux_table):
