@@ -41,6 +41,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack, closing, contextmanager
@@ -3857,13 +3858,22 @@ _START_REFUSED_FOLDER_UNRESOLVED = (
 _MOST_LINKS_FOLLOWED = 40
 
 #: The errors that end the start's gate's walk of a path where it stands,
-#: as they end the kernel's own lookup there: nothing at the name (ENOENT,
-#: ENOTDIR), or a folder on the way the user may not search (EACCES, EPERM).
-#: No lookup of the user's can pass that point either, and the rest of the
-#: path is judged by its names (`_others_fuse_top_for`). cowork's
-#: ``GATE_WALK_ENDS`` and cowork-server's ``_GATE_WALK_ENDS`` hold the same
-#: errors.
-_GATE_WALK_ENDS = frozenset({errno.ENOENT, errno.ENOTDIR, errno.EACCES, errno.EPERM})
+#: as they end every lookup of the user's there, anton's own included:
+#: nothing at the name (ENOENT, ENOTDIR), a folder on the way the user may
+#: not search (EACCES, EPERM), more links on the way than the kernel
+#: follows (ELOOP, `_MOST_LINKS_FOLLOWED`), or a FUSE mount there whose
+#: program is gone (ENOTCONN). The table lists such a mount as no other
+#: account's, since the gate judges another account's mount by the table
+#: before it looks its name up, or lists it nowhere, as one made after the
+#: table was read. No lookup of the user's can pass that point, and the
+#: rest of the path is judged by its names (`_others_fuse_top_for`). An
+#: error the next lookup may not meet, such as EIO, or ESTALE on a network
+#: share, is no such end, and refuses the start. cowork's ``GATE_WALK_ENDS``
+#: holds the same errors. cowork-server's ``_GATE_WALK_ENDS`` holds the
+#: first four, so its gate refuses its start at the last two.
+_GATE_WALK_ENDS = frozenset(
+    {errno.ENOENT, errno.ENOTDIR, errno.EACCES, errno.EPERM, errno.ELOOP, errno.ENOTCONN}
+)
 
 
 def refuse_others_fuse_mounts_at_start(folders: Iterable[tuple[Path, str]]) -> None:
@@ -3896,11 +3906,13 @@ def refuse_others_fuse_mounts_at_start(folders: Iterable[tuple[Path, str]]) -> N
     (`_shown_in_one_line`), as theirs do.
 
     A mount table that can't be read refuses the start too, and so does a
-    folder whose path it can't follow far enough to tell, such as on EIO or
-    past `_MOST_LINKS_FOLLOWED` links: either leaves the question open. A
-    name that isn't there, or a folder the user may not search, ends the
-    walk instead (`_GATE_WALK_ENDS`), as cowork's and cowork-server's gates
-    take it. Off Linux this does nothing: the FUSE rule is Linux's, as it is
+    folder whose path it can't follow far enough to tell, such as on EIO:
+    either leaves the question open. An end that every lookup of the user's
+    meets there too ends the walk instead (`_GATE_WALK_ENDS`): a name that
+    isn't there, a folder the user may not search, more links than the
+    kernel follows (`_MOST_LINKS_FOLLOWED`), or a FUSE mount whose program
+    is gone. cowork's gate takes the same ends; cowork-server's refuses the
+    last two. Off Linux this does nothing: the FUSE rule is Linux's, as it is
     for the per-file checks (`_others_fuse_mounts`), which stay as a second
     line for a mount made after the gate ran.
     """
@@ -3960,14 +3972,18 @@ def _others_fuse_top_for(folder: Path, *, tops: list[str]) -> str | None:
     ``os.readlink`` for a link) only once the table shows it is no such
     mount's top and the folder it sits in is on none, so no lookup reaches
     that account's program while the path stays as it was looked at. A name
-    that isn't there, sits in no folder or
-    sits in a folder the user may not search (`_GATE_WALK_ENDS`) ends the
-    lookups, as it ends the kernel's own, and the rest of the path is judged
-    by its names: such a mount's top at, above or inside the path it gives
-    still counts. Any other error looking a name up raises it, and a path
-    with more than `_MOST_LINKS_FOLLOWED` links raises ELOOP: either leaves
+    that differs from such a top's only in case is taken as that top where
+    the folder holds no entry by the name itself (`_name_the_folder_keeps`).
+    A name that isn't there, sits in no folder, sits in a folder the user
+    may not search, or sits on a FUSE mount whose program is gone, and a
+    link past `_MOST_LINKS_FOLLOWED`, end the lookups, as they end the
+    kernel's own (`_GATE_WALK_ENDS`), and the rest of the path is judged by
+    its names: such a mount's top at, above or inside the path it gives
+    still counts. Any other error looking a name up raises it, which leaves
     the question open. cowork's ``resolveBesideOthersFuse`` and
-    cowork-server's ``_resolve_beside_others_fuse`` walk a path the same way.
+    cowork-server's ``_resolve_beside_others_fuse`` walk a path the same
+    way, except that cowork-server's raises at the last two ends, and
+    neither compares a name's case.
     """
     resolved = "/"
     pending = deque(folder.parts[1:])
@@ -3981,6 +3997,12 @@ def _others_fuse_top_for(folder: Path, *, tops: list[str]) -> str | None:
         top = _top_at_or_above(candidate, tops)
         if top is not None:
             return top
+        kept = _name_the_folder_keeps(resolved, name, tops=tops)
+        if kept != name:
+            candidate = os.path.join(resolved, kept)
+            top = _top_at_or_above(candidate, tops)
+            if top is not None:
+                return top
         try:
             st = os.lstat(candidate)
             text = os.readlink(candidate) if stat.S_ISLNK(st.st_mode) else None
@@ -3994,13 +4016,53 @@ def _others_fuse_top_for(folder: Path, *, tops: list[str]) -> str | None:
             continue
         followed += 1
         if followed > _MOST_LINKS_FOLLOWED:
-            raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(folder))
+            # The kernel's own lookup ends here too, with ELOOP.
+            resolved = os.path.normpath(os.path.join(candidate, *pending))
+            break
         target = Path(text)
         if target.is_absolute():
             resolved = "/"
         pending.extendleft(reversed(target.parts[1:] if target.is_absolute() else target.parts))
     inside = resolved.rstrip("/") + "/"
     return _top_at_or_above(resolved, tops) or next((top for top in tops if top.startswith(inside)), None)
+
+
+def _name_the_folder_keeps(folder: str, name: str, *, tops: list[str]) -> str:
+    """The name of the entry a lookup of ``name`` in ``folder`` finds, where one of ``tops`` sits at or below an entry there whose name differs from it only in case: ``name`` itself, or that other name.
+
+    On a filesystem that ignores case, such as vfat, exFAT or an ext4 or
+    tmpfs folder with casefolding, a lookup of ``.anton`` finds ``.Anton``,
+    so another account that can write such a folder could make ``.Anton``,
+    mount its filesystem there, and pass a comparison of names, and the
+    gate's own lookup would then reach its program. So where one of
+    ``tops`` sits at or below an entry of ``folder`` whose name folds to
+    the same text as ``name`` (`_folded`), the folder is listed, which reads
+    its names and asks nothing of a mount on one of them. A folder that
+    holds ``name`` itself keeps the two apart, as a filesystem that keeps
+    case does, so another account's mount on its own ``/tmp/PROJ`` changes
+    nothing for the user's ``/tmp/proj``. Otherwise a lookup of ``name``
+    finds that other entry, or nothing where the filesystem keeps case, so
+    the gate takes that entry's name, and refuses the start when it is such
+    a top or holds one. A listing that fails, as for a folder the user may
+    search but not list, raises: it leaves the question open.
+    """
+    prefix = folder.rstrip("/") + "/"
+    folded = _folded(name)
+    others = sorted(
+        {top[len(prefix) :].split("/", 1)[0] for top in tops if top.startswith(prefix)} - {name}
+    )
+    variants = [other for other in others if _folded(other) == folded]
+    if not variants:
+        return name
+    held = set(os.listdir(folder))
+    if name in held:
+        return name
+    return next((variant for variant in variants if variant in held), name)
+
+
+def _folded(name: str) -> str:
+    """``name`` as a filesystem that ignores case compares it: case folded, in Unicode's decomposed form, as ext4's casefolding and APFS compare names."""
+    return unicodedata.normalize("NFD", unicodedata.normalize("NFD", name).casefold())
 
 
 def _top_at_or_above(path: str, tops: list[str]) -> str | None:
