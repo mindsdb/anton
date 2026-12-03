@@ -10,17 +10,22 @@ import pytest
 from anton.minds_client import MindsHTTPError, minds_request
 
 
-@pytest.mark.parametrize(("location", "allowed"), [
-    ("/ready", True),
-    ("https://GATEWAY.example.test:443/ready", True),
-    ("https://other.example.test/ready", False),
-    ("https://gateway.example.test:444/ready", False),
-    ("http://gateway.example.test/ready", False),
-    ("https://name@gateway.example.test/ready", False),
+HTTPS_ORIGIN = "https://gateway.example.test"
+
+
+@pytest.mark.parametrize(("origin", "location", "allowed"), [
+    (HTTPS_ORIGIN, "/ready", True),
+    (HTTPS_ORIGIN, "https://GATEWAY.example.test:443/ready", True),
+    (HTTPS_ORIGIN, "https://other.example.test/ready", False),
+    (HTTPS_ORIGIN, "https://gateway.example.test:444/ready", False),
+    (HTTPS_ORIGIN, "http://gateway.example.test/ready", False),
+    (HTTPS_ORIGIN, "https://name@gateway.example.test/ready", False),
+    ("http://gateway.example.test", "https://gateway.example.test/ready", False),
+    ("http://gateway.example.test:8443", "https://gateway.example.test:8443/ready", False),
 ])
-def test_minds_request_redirect_policy(monkeypatch, location, allowed):
-    original = "https://gateway.example.test/start"
-    intermediate = "https://gateway.example.test/working"
+def test_minds_request_redirect_policy(monkeypatch, origin, location, allowed):
+    original = f"{origin}/start"
+    intermediate = f"{origin}/working"
     visited = []
 
     def answer(handler, request):
