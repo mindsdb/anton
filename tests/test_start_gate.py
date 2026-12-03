@@ -305,14 +305,15 @@ def test_the_refusal_shows_a_top_another_account_named_in_one_line_and_quotes_it
     spanned two lines, and pasting the command it gave ran ``touch pwned``,
     and whatever followed the newline, in the user's shell. The refusal
     now shows each path in one line, each character that isn't printable
-    as ``?``, and gives the top in the command as one shell word, as
+    as ``?``, such as a tab or the escape that starts a terminal's control
+    sequence, and gives the top in the command as one shell word, as
     ``shlex.quote`` writes it, as cowork's and cowork-server's gates do.
     """
     from anton.utils.private_dir import StartRefused
 
     anton_dir = start_here.project / ".anton"
-    top = f"{anton_dir}/x$(touch pwned)\n;y"
-    shown = f"{anton_dir}/x$(touch pwned)?;y"
+    top = f"{anton_dir}/x$(touch pwned)\n;y\t\x1b[2Jz\x07"
+    shown = f"{anton_dir}/x$(touch pwned)?;y??[2Jz?"
     linux_table(_table(_fuse_line(40, top, uid=os.getuid() + 1)))
 
     with pytest.raises(StartRefused) as refused:
@@ -320,7 +321,7 @@ def test_the_refusal_shows_a_top_another_account_named_in_one_line_and_quotes_it
 
     message = refused.value.strerror
     assert message == _refused_on_others_fuse(top=shown, folder=anton_dir)
-    assert "\n" not in message
+    assert message.isprintable()
     command = message.split("Unmount it (", 1)[1].split("), or ask", 1)[0]
     assert shlex.split(command) == ["sudo", "umount", shown]
     pasted = subprocess.run(
@@ -332,6 +333,79 @@ def test_the_refusal_shows_a_top_another_account_named_in_one_line_and_quotes_it
     )
     assert pasted.stdout == f"{shown}\n"
     assert not (tmp_path / "pwned").exists()
+
+
+@pytest.mark.parametrize("refusal", ["on-the-mount", "unresolved"])
+def test_the_refusal_shows_the_folder_in_one_line_too(tmp_path, linux_table, monkeypatch, refusal):
+    """The folder a refusal names is the project ``--folder`` names, whose name may hold a newline or a terminal's escape, so it is shown in one line too."""
+    from anton.utils.private_dir import StartRefused
+
+    home = tmp_path / "home"
+    (home / ".anton").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(tmp_path)
+    project = Path(os.path.realpath(tmp_path)) / "p\x1b[2J\nq"
+    anton_dir = project / ".anton"
+    shown_folder = f"{os.path.realpath(tmp_path)}/p?[2J?q/.anton"
+    if refusal == "on-the-mount":
+        top = str(anton_dir / "memory")
+        linux_table(_table(_fuse_line(40, top, uid=os.getuid() + 1)))
+    else:
+        linux_table(_table(_fuse_line(40, "/mnt/theirs", uid=os.getuid() + 1)))
+        real_lstat = os.lstat
+
+        def lstat_failing(path, *args, **kwargs):
+            if str(path) == str(project):
+                raise OSError(errno.EIO, os.strerror(errno.EIO), str(path))
+            return real_lstat(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "lstat", lstat_failing)
+
+    with pytest.raises(StartRefused) as refused:
+        _gate(["--folder", str(project)])
+
+    message = refused.value.strerror
+    if refusal == "on-the-mount":
+        assert message == _refused_on_others_fuse(top=f"{shown_folder}/memory", folder=shown_folder)
+    else:
+        assert message == _refused_folder_unresolved(shown_folder)
+    assert message.isprintable()
+
+
+@pytest.mark.parametrize(
+    "character",
+    ["\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"],
+    ids=["CR", "VT", "FF", "FS", "GS", "RS", "NEL", "LS", "PS"],
+)
+def test_a_mount_whose_top_holds_a_character_that_ends_a_line_for_python_still_refuses_the_start(
+    start_here, linux_table, character
+):
+    """The kernel escapes only a space, a tab, a newline and a backslash in mountinfo's paths, so another account's mount top can hold a carriage return.
+
+    The table was split with `str.splitlines`, which also ends a line at a
+    carriage return, a form feed, a vertical tab, the file, group and
+    record separators, and Unicode's next-line, line and paragraph
+    separators. An account that could write a project's ``.anton`` could
+    name a folder there with one of them and mount its filesystem on it,
+    and the line for that mount lost its filesystem type, so the gate, and
+    every check that reads the table after it, missed the mount, and the
+    start's walk of the ``.anton`` then looked it up. The table is now
+    split at newlines alone.
+    """
+    from anton.utils.private_dir import StartRefused, _others_fuse_mounts, _parse_mount_table
+
+    anton_dir = start_here.project / ".anton"
+    top = f"{anton_dir}/x{character}y"
+    table = _table(_fuse_line(40, top, uid=os.getuid() + 1))
+    linux_table(table)
+
+    with pytest.raises(StartRefused) as refused:
+        _gate([])
+
+    assert refused.value.filename == top
+    assert refused.value.strerror == _refused_on_others_fuse(top=f"{anton_dir}/x?y", folder=anton_dir)
+    assert [mount.mount_point for mount in _parse_mount_table(table) if mount.fs_type == "fuse.sshfs"] == [top]
+    assert _others_fuse_mounts() == frozenset({os.makedev(0, 40)})
 
 
 def test_a_mount_top_with_a_space_is_read_from_its_escape(tmp_path, linux_table, monkeypatch):
@@ -1107,4 +1181,6 @@ def test_the_start_follows_no_link_another_account_put_at_a_settings_env_before_
     assert "LOOKUP" not in done.stderr, done.stderr
     assert done.returncode == 0, done.stdout + done.stderr
     assert "Anton v" in done.stdout
-    assert "planted-model" not in done.stdout + done.stderr
+    # The check judged the link by its owner, without following it, and refused it.
+    said = " ".join(done.stdout.split())
+    assert ".env is a link to a file anton can't confirm is yours" in said, done.stdout
