@@ -3854,24 +3854,29 @@ _START_REFUSED_FOLDER_UNRESOLVED = (
     "mount sits at, above or inside it. Start anton again"
 )
 
-#: The most links `_others_fuse_top_for` follows on the way to one folder, as Linux's own limit for one path.
+#: The most links `_others_fuse_top_for` follows on the way to one folder,
+#: as Linux's own limit for one path. A path with more refuses the start:
+#: the kernel's lookup gives ELOOP there, but `os.path.realpath`, which the
+#: start runs on a ``~/.anton`` that is a link after the gate
+#: (`_pin_private_dir`), follows one link at a time with no such limit, so
+#: it would follow the 41st link onto whatever mount it leads to.
 _MOST_LINKS_FOLLOWED = 40
 
 #: The errors that end the start's gate's walk of a path where it stands,
 #: as they end every lookup of the user's there, anton's own included:
 #: nothing at the name (ENOENT, ENOTDIR), a folder on the way the user may
-#: not search (EACCES, EPERM), more links on the way than the kernel
-#: follows (ELOOP, `_MOST_LINKS_FOLLOWED`), or a FUSE mount there whose
-#: program is gone (ENOTCONN). The table lists such a mount as no other
-#: account's, since the gate judges another account's mount by the table
-#: before it looks its name up, or lists it nowhere, as one made after the
-#: table was read. No lookup of the user's can pass that point, and the
-#: rest of the path is judged by its names (`_others_fuse_top_for`). An
-#: error the next lookup may not meet, such as EIO, or ESTALE on a network
-#: share, is no such end, and refuses the start. cowork's ``GATE_WALK_ENDS``
-#: holds the same errors. cowork-server's ``_GATE_WALK_ENDS`` holds the
-#: first four, so its gate refuses its start at the last two.
-_GATE_WALK_ENDS = frozenset({errno.ENOENT, errno.ENOTDIR, errno.EACCES, errno.EPERM, errno.ELOOP, errno.ENOTCONN})
+#: not search (EACCES, EPERM), or a FUSE mount there whose program is gone
+#: (ENOTCONN). The table lists such a mount as no other account's, since
+#: the gate judges another account's mount by the table before it looks
+#: its name up, or lists it nowhere, as one made after the table was read.
+#: No lookup of the user's can pass that point, and the rest of the path is
+#: judged by its names (`_others_fuse_top_for`). Any other error is no such
+#: end, and refuses the start: one the next lookup may not meet, such as
+#: EIO, or ESTALE on a network share, and ELOOP, which `os.path.realpath`
+#: passes, since it follows one link at a time (`_MOST_LINKS_FOLLOWED`).
+#: cowork names this set ``GATE_WALK_ENDS``, and cowork-server
+#: ``_GATE_WALK_ENDS``.
+_GATE_WALK_ENDS = frozenset({errno.ENOENT, errno.ENOTDIR, errno.EACCES, errno.EPERM, errno.ENOTCONN})
 
 
 def refuse_others_fuse_mounts_at_start(folders: Iterable[tuple[Path, str]]) -> None:
@@ -3904,13 +3909,13 @@ def refuse_others_fuse_mounts_at_start(folders: Iterable[tuple[Path, str]]) -> N
     (`_shown_in_one_line`), as theirs do.
 
     A mount table that can't be read refuses the start too, and so does a
-    folder whose path it can't follow far enough to tell, such as on EIO:
-    either leaves the question open. An end that every lookup of the user's
-    meets there too ends the walk instead (`_GATE_WALK_ENDS`): a name that
-    isn't there, a folder the user may not search, more links than the
-    kernel follows (`_MOST_LINKS_FOLLOWED`), or a FUSE mount whose program
-    is gone. cowork's gate takes the same ends; cowork-server's refuses the
-    last two. Off Linux this does nothing: the FUSE rule is Linux's, as it is
+    folder whose path it can't follow far enough to tell, such as on EIO,
+    or past more links than Linux follows in one path
+    (`_MOST_LINKS_FOLLOWED`), which `os.path.realpath` follows on: either
+    leaves the question open. An end that every lookup of the user's meets
+    there too ends the walk instead (`_GATE_WALK_ENDS`): a name that isn't
+    there, a folder the user may not search, or a FUSE mount whose program
+    is gone. Off Linux this does nothing: the FUSE rule is Linux's, as it is
     for the per-file checks (`_others_fuse_mounts`), which stay as a second
     line for a mount made after the gate ran.
     """
@@ -3973,15 +3978,14 @@ def _others_fuse_top_for(folder: Path, *, tops: list[str]) -> str | None:
     that differs from such a top's only in case is taken as that top where
     the folder holds no entry by the name itself (`_name_the_folder_keeps`).
     A name that isn't there, sits in no folder, sits in a folder the user
-    may not search, or sits on a FUSE mount whose program is gone, and a
-    link past `_MOST_LINKS_FOLLOWED`, end the lookups, as they end the
-    kernel's own (`_GATE_WALK_ENDS`), and the rest of the path is judged by
-    its names: such a mount's top at, above or inside the path it gives
-    still counts. Any other error looking a name up raises it, which leaves
-    the question open. cowork's ``resolveBesideOthersFuse`` and
-    cowork-server's ``_resolve_beside_others_fuse`` walk a path the same
-    way, except that cowork-server's raises at the last two ends, and
-    neither compares a name's case.
+    may not search, or sits on a FUSE mount whose program is gone ends the
+    lookups, as it ends the kernel's own (`_GATE_WALK_ENDS`), and the rest
+    of the path is judged by its names: such a mount's top at, above or
+    inside the path it gives still counts. A link past
+    `_MOST_LINKS_FOLLOWED` raises ELOOP, and so does any other error
+    looking a name up, which leaves the question open. cowork names this
+    walk ``resolveBesideOthersFuse``, and cowork-server
+    ``_resolve_beside_others_fuse``.
     """
     resolved = "/"
     pending = deque(folder.parts[1:])
@@ -4014,9 +4018,9 @@ def _others_fuse_top_for(folder: Path, *, tops: list[str]) -> str | None:
             continue
         followed += 1
         if followed > _MOST_LINKS_FOLLOWED:
-            # The kernel's own lookup ends here too, with ELOOP.
-            resolved = os.path.normpath(os.path.join(candidate, *pending))
-            break
+            # The kernel's lookup ends here with ELOOP, but `os.path.realpath`
+            # follows on, so the question stays open.
+            raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(folder))
         target = Path(text)
         if target.is_absolute():
             resolved = "/"
