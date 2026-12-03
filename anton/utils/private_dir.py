@@ -4380,10 +4380,11 @@ def _resolve_beside_others_fuse(path: Path, gate: StartGate) -> _GateReach:
     (`_top_the_listing_leaves_open`). A top's own name stops the walk at
     that top, and any other case stops it with the top it can't tell the
     way apart from (`_GateReach.by_listing`). A folder that holds no top as
-    an entry is walked by any name and isn't listed. So every lookup the
-    walk makes is of a name no other account's mount sits at, and no lookup
-    reaches that account's program while the path stays as it was looked
-    at. Where the walk ends at a folder that holds a top at any depth,
+    an entry is walked by any name, and is listed only where the walk's way
+    and a top's way part in it, to tell the two names apart
+    (`StartGate.same_entry`). So every lookup the walk makes is of a name
+    no other account's mount sits at, and no lookup reaches that account's
+    program while the path stays as it was looked at. Where the walk ends at a folder that holds a top at any depth,
     whatever spelling of its path the walk took, it gives that top, so a
     mount inside a gated folder whose path the walk spelled another way,
     such as a case variant, counts too.
