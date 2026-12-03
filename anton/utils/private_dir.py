@@ -3819,8 +3819,8 @@ def _others_fuse_mounts() -> frozenset[int]:
     whose fdinfo gives no mount ID too (`_mount_id`). These checks are the
     second line behind the start's gate (`refuse_others_fuse_mounts_at_start`),
     for a mount made after the gate ran and for a file outside the folders
-    it gates. cowork-server's
-    ``_others_fuse_devices`` reads the table the same way. Empty off Linux
+    it gates. cowork-server's ``_others_fuse_devices`` also tells such a
+    mount by its device. Empty off Linux
     and where there is no ``/proc``. Any other error reading the table, such
     as EMFILE, is raised: each check turns it into a refusal that says to
     try again, since an empty answer would pass such a mount's files
