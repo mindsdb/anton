@@ -1333,6 +1333,9 @@ def test_a_def_or_class_that_rebinds_a_name_drops_the_sql_it_held(snap, earlier,
     ([DDL, PG + "old = ddl\ndef ddl():\n    cur.execute(old)"], [], "ddl()", "CREATE TABLE t (a int)"),
     ([DDL, DDL_FN, "def swap():\n    global ddl\n    ddl = lambda t: cur.execute('DROP TABLE t')\n    return 1",
       "ok = swap()"], [], PG + "ddl('a')", "CREATE TABLE t (a int)"),
+    ([DDL, "jobs = {}\ndef job(v):\n    def reg(f):\n        jobs[f.__name__] = v\n        return f\n    return reg",
+      "@job(ddl)\ndef create():\n    pass"], [],
+     PG + "def ddl():\n    cur.execute(jobs['create'])\nddl()", "CREATE TABLE t (a int)"),
     ([DDL, "_old = globals()['ddl']"], [], PG + "def ddl():\n    return _old\ncur.execute(ddl())", "CREATE TABLE t (a int)"),
     ([DDL, PG + "class ddl:\n    sql = ddl\n    def __init__(self):\n        cur.execute(self.sql)"], [], "ddl()",
      "CREATE TABLE t (a int)"),
@@ -1345,7 +1348,7 @@ def test_a_def_or_class_that_rebinds_a_name_drops_the_sql_it_held(snap, earlier,
         "new-function-aliased-then-called", "new-function-passed-to-map", "new-function-passed-to-a-runner",
         "sql-again-in-a-later-cell", "metaclass-keyword-returns-the-sql", "conditional-global-setter",
         "class-body-keeps-the-old-text", "def-runs-a-copy-of-the-old-text",
-        "global-setter-called-for-its-result", "old-text-read-through-globals",
+        "global-setter-called-for-its-result", "decorator-argument-on-an-earlier-def", "old-text-read-through-globals",
         "class-body-copies-the-old-text", "print-to-a-file-copies-the-old-text"])
 def test_sql_a_name_still_holds_keeps_its_card(snap, earlier, errored, code, statement):
     writes = find_cell_writes(code=code, earlier=_earlier(earlier, errored=errored), snapshots=(snap,))

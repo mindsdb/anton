@@ -7778,6 +7778,10 @@ def _copied_before(name: str, made: ast.AST, reader: _Reader) -> bool:
         return True
     made_at = reader.position(made)
     for cell in reader.cells:
+        # An earlier def's decorator, default or annotation reads the name when its statement runs.
+        if any(n.id == name for d in cell.definitions if cell.scope_of(d) is None and reader.position(d) < made_at
+               for n in _loads_run_at_definition(d)):
+            return True
         for load in cell.loads.get(name, ()):
             if reader.position(load) >= made_at or any(
                     isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)) for s in cell.scopes_around(load)):
