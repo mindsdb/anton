@@ -666,6 +666,18 @@ def _build_env_files() -> list[str]:
     The settings read it through `_EnvChainSource`, which takes each file the
     chain's check covers from what that check read.
 
+    Each file is named by what its lstat shows (`_in_the_chain`), never by a
+    look past a link at its name. The CLI imports this module after the
+    start's gate and before its check of ``~/.anton`` and the working
+    folder's ``.anton`` (`anton.cli._private_startup_settings`), which
+    refuses another account's link there by its owner, without following
+    it. Another account that can write one of those folders can put its
+    link to its own FUSE mount elsewhere at ``.env``, a mount the gate
+    doesn't cover (`anton.utils.private_dir.refuse_others_fuse_mounts_at_start`),
+    and a look past that link would ask that account's program, which can
+    hold the start by never answering. The chain's check
+    (`leave_out_env_files_not_own`) judges a link before it follows one.
+
     A `.anton` the CLI refused (`refuse_anton_dir_env`), such as one another
     account owns, keeps its `.env` out of the chain, and so do a
     ``~/.cowork/.env`` that is not the user's (`leave_out_env_files_not_own`)
@@ -679,15 +691,37 @@ def _build_env_files() -> list[str]:
     left_out_here = _working_folder_env_left_out(Path.cwd()) or left_unread(Path.cwd() / ".env")
     files: list[str] = [] if left_out_here else [".env"]
     local_env = Path.cwd() / ".anton" / ".env"
-    if local_env.is_file() and not anton_dir_refused(local_env.parent) and not left_unread(local_env):
+    if not anton_dir_refused(local_env.parent) and not left_unread(local_env) and _in_the_chain(local_env):
         files.append(str(local_env))
     user_env = Path("~/.anton/.env").expanduser()
-    if user_env.is_file() and not anton_dir_refused(user_env.parent) and not left_unread(user_env):
+    if not anton_dir_refused(user_env.parent) and not left_unread(user_env) and _in_the_chain(user_env):
         files.append(str(user_env))
     cowork_env = Path("~/.cowork/.env").expanduser()
-    if cowork_env.is_file() and not anton_dir_refused(cowork_env.parent):
+    if not anton_dir_refused(cowork_env.parent) and _in_the_chain(cowork_env):
         files.append(str(cowork_env))
     return files
+
+
+#: The errors from a ``.env``'s lstat that say nothing is there, as `Path.is_file` takes them.
+_NOTHING_AT_THE_NAME = frozenset({errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP})
+
+
+def _in_the_chain(env_file: Path) -> bool:
+    """Whether the chain names ``env_file``: its lstat, which follows no link at the name, shows a regular file or a link.
+
+    A link is named whatever it leads to, since the chain's check judges
+    it, by its owner first, before anything follows it
+    (`leave_out_env_files_not_own`), and a link the check takes that leads
+    to no file gives the settings nothing. Any other error, such as EACCES,
+    is raised, as `Path.is_file` raises it.
+    """
+    try:
+        mode = os.lstat(env_file).st_mode
+    except OSError as exc:
+        if exc.errno in _NOTHING_AT_THE_NAME:
+            return False
+        raise
+    return stat.S_ISREG(mode) or stat.S_ISLNK(mode)
 
 
 def _working_folder_env_left_out(cwd: Path) -> bool:

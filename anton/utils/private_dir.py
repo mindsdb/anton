@@ -2254,8 +2254,9 @@ class OwnEntryCheck:
         """`require` for ``path``, then the file's bytes, read through one open that reaches the file `require` judged.
 
         None when nothing is at the name, which `require` passes, when the
-        file is gone by the time it is opened, and when `require` passes the
-        entry over (`_RootEntry.PASSED_OVER`): nothing may read it.
+        file is gone by the time it is opened, when a link `require` took
+        leads to a folder, and when `require` passes the entry over
+        (`_RootEntry.PASSED_OVER`): nothing may read it.
 
         The file is opened through the folder that holds it, without
         following a link (`_open_through_its_folder`). For a name that was no
@@ -2318,6 +2319,14 @@ class OwnEntryCheck:
                 raise _owner_check_unfinished(path=path, what=shown, cause=exc) from exc
             try:
                 opened = os.fstat(fd)
+                if (
+                    link
+                    and stat.S_ISDIR(opened.st_mode)
+                    and self._opened_the_judged_file(path=path, named=named, opened=opened, fd=fd, shown=shown)
+                ):
+                    # The link `require` took leads to a folder, which holds
+                    # no file to read, as `Path.is_file` says of it.
+                    return None
                 if not (
                     stat.S_ISREG(opened.st_mode)
                     and self._opened_the_judged_file(path=path, named=named, opened=opened, fd=fd, shown=shown)
