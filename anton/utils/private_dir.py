@@ -3748,7 +3748,10 @@ def _others_fuse_mounts() -> frozenset[int]:
     Every entry on a FUSE mount, and on a bind mount of one, reports the
     mount's own device, which the kernel gives, not that account's program,
     so each check compares an entry's ``st_dev`` with these, on a kernel
-    whose fdinfo gives no mount ID too (`_mount_id`). cowork-server's
+    whose fdinfo gives no mount ID too (`_mount_id`). These checks are the
+    second line behind the start's gate (`refuse_others_fuse_mounts_at_start`),
+    for a mount made after the gate ran and for a file outside the folders
+    it gates. cowork-server's
     ``_others_fuse_devices`` reads the table the same way. Empty off Linux
     and where there is no ``/proc``. Any other error reading the table, such
     as EMFILE, is raised: each check turns it into a refusal that says to
