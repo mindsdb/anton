@@ -2603,6 +2603,34 @@ def test_another_accounts_env_counts_as_the_users_only_where_the_folder_the_open
     assert not list(folder.glob(".anton-owner-probe-*"))
 
 
+def test_an_env_on_a_filesystem_that_records_no_owner_still_loads_where_the_folder_the_open_held_records_none(
+    home, monkeypatch, seen_with, env_chain_here
+):
+    """The control for the case above: where the probe made in the folder the read's open held records no owner either, the file loads.
+
+    A VirtualBox shared folder, or a CIFS share mounted without ``uid=``,
+    reports one foreign uid for every file, and such a filesystem is used
+    as it is. The user's ``~/.cowork/.env`` there reports another uid, and
+    every probe file there does too, so the settings take its values.
+    """
+    from anton.config import settings as settings_mod
+    from anton.utils import private_dir
+
+    folder = _cowork_left_open(home, working_folder="elsewhere")
+    env = folder / ".env"
+    env.write_text("ANTON_PLANNING_MODEL=share-model\n")
+    os.chmod(env, 0o644)
+    seen_with(env, st_uid=os.getuid() + 1)
+    # Every probe file, by the folder's name and in the folder the open held, reports another uid.
+    monkeypatch.setattr(private_dir, "_keeps_no_owner_in", lambda *, dir_fd: True)
+    env_chain_here[:] = settings_mod._build_env_files()
+
+    left_out = settings_mod.leave_out_env_files_not_own()
+
+    assert left_out == []
+    assert settings_mod.AntonSettings().planning_model == "share-model"
+
+
 @pytest.mark.parametrize(
     ("working_folder", "mode", "group"),
     [
