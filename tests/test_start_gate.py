@@ -1338,6 +1338,39 @@ def test_the_refusal_beside_another_accounts_mount_says_to_make_a_dot_anton_not_
     _gate([])
 
 
+def test_a_users_dot_anton_link_into_tmp_that_dangles_beside_another_accounts_mount_refuses_and_says_to_make_its_folder(
+    tmp_path, linux_table, monkeypatch
+):
+    """A ``~/.anton`` that is the user's link to ``/tmp/anton-home``, which a reboot emptied, beside another account's AppImage mount at ``/tmp/.mount_x``.
+
+    ``/tmp`` lists no ``anton-home`` then, so the start is refused, naming
+    the mount, and the refusal says to make the folder the link leads to,
+    by its full path, after which the start goes on.
+    """
+    from anton.utils.private_dir import StartRefused
+
+    base = Path(os.path.realpath(tmp_path))
+    home = base / "home"
+    home.mkdir()
+    shared = base / "tmp"
+    top = shared / ".mount_x"
+    top.mkdir(parents=True)
+    (home / ".anton").symlink_to(shared / "anton-home")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(home)
+    linux_table(_table(_fuse_line(40, str(top), uid=os.getuid() + 1)))
+
+    with pytest.raises(StartRefused) as refused:
+        _gate([])
+
+    assert refused.value.strerror == _refused_by_the_listing(top=top, folder="~/.anton", missing=shared / "anton-home")
+    command = refused.value.strerror.rsplit("(", 1)[1].split(")", 1)[0]
+    assert shlex.split(command) == ["mkdir", str(shared / "anton-home")]
+    subprocess.run(shlex.split(command), check=True)
+
+    _gate([])
+
+
 @pytest.mark.parametrize("variant", [".anton.", ".anton ", ".antón"])
 def test_a_folder_that_lists_both_spellings_byte_for_byte_keeps_a_name_apart_from_another_accounts_mount(
     start_here, linux_table, monkeypatch, variant
