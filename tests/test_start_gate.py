@@ -551,6 +551,89 @@ def test_a_name_on_the_way_no_lookup_of_the_users_can_pass_ends_the_gates_walk(
         assert refused.value.strerror == _refused_on_others_fuse(top=top, folder="~/.anton")
 
 
+def _link_on_past_a_walks_end(base: Path, end: str) -> str:
+    """The text of a link of another account's in ``base/shared`` whose way ends at ``end`` for the kernel and then climbs back past it with ``..`` to ``shared/evil``, its link onto its mount at ``base/theirs``.
+
+    ``end`` is the error that ends the kernel's lookup there: ENOENT for a
+    name that isn't there, ENOTDIR for a name below a file, and EACCES for
+    a name in a folder the user may not search, which the caller locks.
+    """
+    shared = base / "shared"
+    shared.mkdir(exist_ok=True)
+    (base / "theirs").mkdir(exist_ok=True)
+    (shared / "evil").symlink_to(base / "theirs")
+    if end == "ENOENT":
+        return f"{shared}/nope/../evil"
+    if end == "ENOTDIR":
+        (shared / "file").write_text("")
+        return f"{shared}/file/x/../../evil"
+    (base / "locked" / "x").mkdir(parents=True)
+    return f"{base}/locked/x/../../shared/evil"
+
+
+@pytest.mark.skipif(sys.platform != "win32" and os.geteuid() == 0, reason="root searches every folder")
+@pytest.mark.parametrize("end", ["ENOENT", "ENOTDIR", "EACCES"])
+@pytest.mark.parametrize("folder", ["home", "folder-option"])
+def test_a_dotdot_past_a_name_that_ends_the_gates_walk_refuses_the_start(
+    tmp_path, linux_table, monkeypatch, end, folder
+):
+    """A ``..`` among the names left at a walk's end passed the gate, and the start's ``os.path.realpath`` then reached another account's FUSE mount past it.
+
+    The kernel's lookup of ``shared/nope/../evil`` ends at ``nope`` with
+    ENOENT, so the gate ended its walk there and compared the rest of the
+    path as it read, which drops ``nope/..``. `os.path.realpath`, which the
+    start runs after the gate on a ``~/.anton`` that is a link and on the
+    folder ``--folder`` names, takes a name it can't look up for no link
+    and walks on: it drops ``nope`` at the ``..`` and follows ``evil``, a
+    link another account put in a folder every account can write, onto its
+    mount, and a program there that never answered held the start. The
+    kernel resolves no such path, so the gate now refuses it as one it
+    can't follow, whatever ended the walk: a missing name, a name below a
+    file, or a name in a folder the user may not search.
+    """
+    from anton.utils.private_dir import StartRefused
+
+    base = Path(os.path.realpath(tmp_path))
+    home = base / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(base)
+    (base / "shared").mkdir()
+    (base / "shared" / "l1").symlink_to(_link_on_past_a_walks_end(base, end))
+    if folder == "home":
+        (home / ".anton").symlink_to(base / "shared" / "l1")
+        args, shown = [], "~/.anton"
+    else:
+        (home / ".anton").mkdir()
+        args, shown = ["--folder", str(base / "shared" / "l1")], str(base / "shared" / "l1" / ".anton")
+    linux_table(_table(_fuse_line(40, str(base / "theirs"), uid=os.getuid() + 1)))
+    if end == "EACCES":
+        (base / "locked").chmod(0)
+    try:
+        with pytest.raises(StartRefused) as refused:
+            _gate(args)
+    finally:
+        if end == "EACCES":
+            (base / "locked").chmod(0o700)
+
+    assert refused.value.errno == getattr(errno, end)
+    assert refused.value.strerror == _refused_folder_unresolved(shown)
+
+
+def test_a_dotdot_the_walk_meets_before_its_end_follows_the_kernels_lookup(tmp_path, linux_table, monkeypatch):
+    """Only a ``..`` left past a walk's end refuses the start: one met on the way is one folder up, as the kernel reads it, and a missing name after it still ends the walk."""
+    base = Path(os.path.realpath(tmp_path))
+    home = base / "home"
+    (home / "sub").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(base)
+    (base / "theirs").mkdir()
+    (home / ".anton").symlink_to(home / "sub" / ".." / "not-yet")
+    linux_table(_table(_fuse_line(40, str(base / "theirs"), uid=os.getuid() + 1)))
+
+    _gate([])
+
+
 def test_a_relative_link_on_the_way_is_followed_from_its_own_folder(start_here, linux_table, tmp_path):
     """A link's relative text is read from the folder that holds the link, each ``..`` in it one folder up, as the kernel reads it.
 
