@@ -248,6 +248,23 @@ def _with_claude_cache_breakpoints(messages: list[dict], model: str, *, mark_mes
     return out
 
 
+def _with_session_context_as_user(messages: list[dict], model: str) -> list[dict]:
+    """Chat messages for a non-Claude MindsHub model with the session context moved out of the system prompt.
+
+    MindsHub caches the system prompt only as a whole, so a per-conversation tail made every conversation re-write the shared rules.
+    """
+    from .prompt_builder import SESSION_CONTEXT_MARKER
+
+    if not messages or any(word in model.lower() for word in _CLAUDE_MODEL_WORDS):
+        return messages
+    system = messages[0].get("content") if messages[0].get("role") == "system" else None
+    if not isinstance(system, str) or system.count(SESSION_CONTEXT_MARKER) != 1:
+        return messages
+    static, session = system.split(SESSION_CONTEXT_MARKER, 1)
+    context = {"role": "user", "content": SESSION_CONTEXT_MARKER.strip() + "\n" + session}
+    return [{**messages[0], "content": static}, context, *messages[1:]]
+
+
 def _shared_prompt_input(static: str, session: str) -> list[dict]:
     """The system prompt as two developer messages, the shared part cacheable."""
     return [
@@ -1508,6 +1525,7 @@ class OpenAIProvider(LLMProvider):
             # No mark on the messages: one-off calls (structured output,
             # compaction) never send the same history again.
             oai_messages = _with_claude_cache_breakpoints(oai_messages, model, mark_messages=False)
+            oai_messages = _with_session_context_as_user(oai_messages, model)
 
         kwargs = build_chat_completion_kwargs(
             model=model,
@@ -1657,6 +1675,7 @@ class OpenAIProvider(LLMProvider):
             oai_messages = _with_claude_cache_breakpoints(
                 oai_messages, model, mark_messages=mark_messages
             )
+            oai_messages = _with_session_context_as_user(oai_messages, model)
 
         kwargs = build_chat_completion_kwargs(
             model=model,
