@@ -153,13 +153,21 @@ class Consolidator:
         return False
 
     async def replay_and_extract(
-        self, cells: list[Cell], llm_client: LLMClient
+        self,
+        cells: list[Cell],
+        llm_client: LLMClient,
+        *,
+        existing_memory: str = "",
     ) -> list[Engram]:
         """Replay the scratchpad session and extract lessons.
 
         Like SWS replay: compresses the full session into a compact summary,
         then runs a fast LLM pass asking:
           "If you were to do this task again, what would you tell yourself?"
+
+        When `existing_memory` is supplied, already-recorded rules and lessons
+        are appended so the extractor skips paraphrases/duplicates of entries
+        already saved in long-term memory.
 
         Returns structured Engram objects ready for encoding via the Cortex.
         """
@@ -186,6 +194,14 @@ class Consolidator:
                 summary_lines.append(f"  Code: {code_preview}")
 
         session_summary = "\n".join(summary_lines)
+        existing_block = (existing_memory or "").strip()
+        if existing_block:
+            session_summary += (
+                "\n\nAlready recorded rules and lessons (do NOT repeat, paraphrase, "
+                "or emit minor variations of these; return an empty list if nothing "
+                "genuinely new and durable was learned):\n"
+                + existing_block
+            )
 
         try:
             # Consolidation feeds in a whole scratchpad session, and narration

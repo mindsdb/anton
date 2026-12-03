@@ -309,3 +309,23 @@ class TestSessionConsolidationGating:
         await asyncio.sleep(0)
         assert consolidate_calls == []
         assert session._turn_executed_cells == {}
+
+    async def test_replay_and_extract_includes_existing_memory_when_provided(self):
+        from unittest.mock import AsyncMock, MagicMock
+        from anton.core.memory.consolidator import _ConsolidatedLessons
+
+        llm = MagicMock()
+        llm.generate_object_code = AsyncMock(return_value=_ConsolidatedLessons(items=[]))
+        consolidator = Consolidator()
+        cells = [MockCell(description="query data", stdout="ok"), MockCell(description="plot", error="KeyError")]
+
+        await consolidator.replay_and_extract(
+            cells, llm, existing_memory="- Always inspect response keys before indexing"
+        )
+        msg_with = llm.generate_object_code.call_args.kwargs["messages"][0]["content"]
+        assert "Already recorded rules and lessons" in msg_with
+        assert "Always inspect response keys before indexing" in msg_with
+
+        await consolidator.replay_and_extract(cells, llm)
+        msg_without = llm.generate_object_code.call_args.kwargs["messages"][0]["content"]
+        assert "Already recorded rules and lessons" not in msg_without

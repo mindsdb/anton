@@ -355,6 +355,16 @@ class TestEncodeLesson:
         content = (mem_dir / "lessons.md").read_text()
         assert content.count("Fact one") == 1
 
+    def test_skips_case_whitespace_and_period_duplicate_lessons_and_rules(self, hc):
+        """Minor case/whitespace/trailing-period variations must not duplicate entries."""
+        hc.encode_lesson("Use low_memory=False with mixed-dtype CSVs.", topic="scratchpad")
+        hc.encode_lesson("use   low_memory=False with mixed-dtype CSVs", topic="scratchpad")
+        assert len(hc.get_lessons()) == 1
+
+        hc.encode_rule("Always verify totals before writing them.", kind="always")
+        hc.encode_rule("always  verify totals before writing them", kind="always")
+        assert len(hc.get_rules()) == 1
+
 
 class TestRewriteIdentity:
     def test_creates_profile(self, hc, mem_dir):

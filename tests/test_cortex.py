@@ -1764,3 +1764,38 @@ class TestManagedLayer:
         assert "Name: Ada" in (g / "profile.md").read_text()
         assert "Reports go out on Mondays" in (p / "lessons.md").read_text()
         assert _snapshot(managed) == before
+
+
+class TestExistingMemorySummary:
+    def test_reads_tiers_without_mutating_read_counters_and_respects_scopes(self, dirs, managed):
+        g, p = dirs
+        Hippocampus(g).encode_lesson("Global scratchpad tip.", topic="scratchpad")
+        Hippocampus(p).encode_lesson("Project scratchpad tip.", topic="scratchpad")
+        Hippocampus(p).encode_lesson("project scratchpad tip", topic="scratchpad")
+        Hippocampus(p).encode_rule("Always keep headers intact.", kind="always")
+
+        cortex = _managed_cortex(dirs, managed)
+        before_mem = cortex.memory_read
+        before_sp = cortex._scratchpad_read
+
+        summary_full = cortex.existing_memory_summary(include_rules=True, token_budget=800)
+        assert "Global scratchpad tip." in summary_full
+        assert "Project scratchpad tip." in summary_full
+        assert "Always keep headers intact." in summary_full
+        assert summary_full.lower().count("project scratchpad tip") == 1
+        assert cortex.memory_read == before_mem
+        assert cortex._scratchpad_read == before_sp
+
+        # include_rules=False omits non-scratchpad rules
+        summary_lessons = cortex.existing_memory_summary(include_rules=False, token_budget=800)
+        assert "Project scratchpad tip." in summary_lessons
+        assert "Always keep headers intact." not in summary_lessons
+
+        # learned_memory_scope='off' excludes personal/project tiers
+        summary_off_scope = cortex.existing_memory_summary(learned_memory_scope="off", token_budget=800)
+        assert "Project scratchpad tip." not in summary_off_scope
+        assert "Global scratchpad tip." not in summary_off_scope
+
+        # mode='off' returns empty
+        cortex_off = Cortex(global_hc=Hippocampus(g), project_hc=Hippocampus(p), mode="off")
+        assert cortex_off.existing_memory_summary() == ""

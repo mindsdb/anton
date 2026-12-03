@@ -44,6 +44,16 @@ def _entry_text(text: str) -> str:
     return " ".join(line.strip() for line in text.splitlines()).strip()
 
 
+def _normalize_dedup_key(text: str) -> str:
+    """Canonical comparison key for duplicate rule/lesson detection.
+
+    Normalizes case, runs of whitespace, and trailing sentence punctuation so
+    minor formatting variations (e.g. trailing period or capitalization) do not
+    append duplicate entries or churn the prompt prefix cache.
+    """
+    return re.sub(r"\s+", " ", text.strip()).rstrip(".").casefold()
+
+
 def _extract_metadata(text: str) -> tuple[str, dict]:
     """Find and remove the trailing metadata comment from an entry line.
 
@@ -590,9 +600,10 @@ class Hippocampus:
         with self._file_lock(self._rules_path):
             rules = self.get_rules()
 
-            # Check for duplicate (exact entry match, ignoring metadata)
+            # Check for duplicate (normalized text match, ignoring metadata/case/trailing period)
+            new_key = _normalize_dedup_key(new_rule.text)
             for rule in rules:
-                if rule.text == new_rule.text:
+                if _normalize_dedup_key(rule.text) == new_key:
                     return
 
             self._insert_rule_unlocked(new_rule)
@@ -687,9 +698,10 @@ class Hippocampus:
             if not self._lessons_path.is_file():
                 self._write_unlocked(self._lessons_path, f"# Lessons\n{entry}", mode="write")
                 return
-            # Check for duplicate (exact entry match, ignoring metadata)
+            # Check for duplicate (normalized text match, ignoring metadata/case/trailing period)
             existing = self._lessons_path.read_text(encoding="utf-8")
-            if text in self._extract_entry_texts(existing):
+            new_key = _normalize_dedup_key(text)
+            if any(_normalize_dedup_key(e) == new_key for e in self._extract_entry_texts(existing)):
                 return
             self._write_unlocked(self._lessons_path, entry, mode="append")
 

@@ -150,6 +150,7 @@ Cells:
 
 Rules:
 - Only report a lesson if the cell genuinely failed or diverged from its stated intent. If everything went fine, return an empty list.
+- Skip lessons already covered by any already-recorded lessons below, and skip benign warnings or transient one-off typos/retries that did not reveal a durable, reusable pitfall.
 - Lessons should be generalizable, not session-specific. "Use low_memory=False with mixed-dtype CSVs" is good. "The file sales_q3.csv had a problem on line 12000" is bad.
 - Prefer fewer, more reusable lessons over many narrow ones.
 - Do NOT invent lessons that aren't supported by the cell evidence.
@@ -234,11 +235,13 @@ class Cerebellum:
         llm: "LLMClient | None",
         max_lessons_per_flush: int = 3,
         queue_for_confirmation: Callable[[list[Engram]], None] | None = None,
+        learned_memory_scope: str | None = None,
     ) -> None:
         self._cortex = cortex
         self._llm = llm
         self._max_lessons = max_lessons_per_flush
         self._queue_for_confirmation = queue_for_confirmation
+        self._learned_memory_scope = learned_memory_scope
         # Cells observed since the last flush. Indexed by insertion order.
         self._buffered: list[Cell] = []
         # Optional intent capture from pre-execute. Today we just trust the
@@ -354,6 +357,23 @@ class Cerebellum:
             return False
         return True
 
+    def _existing_lessons(self) -> str:
+        """Read-only summary of already-recorded lessons for dedup context."""
+        if self._cortex is None:
+            return ""
+        summary_fn = getattr(self._cortex, "existing_memory_summary", None)
+        if not callable(summary_fn):
+            return ""
+        try:
+            summary = summary_fn(
+                learned_memory_scope=self._learned_memory_scope,
+                include_rules=False,
+                token_budget=800,
+            )
+        except Exception:
+            return ""
+        return summary.strip() if isinstance(summary, str) else ""
+
     async def _run_diff(self, cells: list[Cell]) -> list[CerebellumLesson]:
         """Send the buffered cells to the LLM and return validated lessons.
 
@@ -374,6 +394,15 @@ class Cerebellum:
             _format_cell_for_diff(c, i + 1) for i, c in enumerate(cells)
         )
         prompt = _DIFF_USER_TEMPLATE.format(cells_block=cells_block)
+        existing = self._existing_lessons()
+        if existing:
+            prompt += (
+                "\nAlready recorded lessons (do NOT repeat, paraphrase, or emit "
+                "minor variations of these; return an empty list if nothing "
+                "genuinely new was discovered):\n"
+                + existing
+                + "\n"
+            )
 
         # 600 sat inside the measured narration range (245–1,654+ tokens of
         # prose before the forced call on narrating models), so the diff pass

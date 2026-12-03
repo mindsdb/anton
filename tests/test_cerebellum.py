@@ -470,3 +470,37 @@ class TestReset:
         assert await cb.flush() == []
         llm.generate_object_code.assert_not_called()
         cortex.encode.assert_not_called()
+
+
+class TestExistingLessonsDedupContext:
+    @pytest.mark.asyncio
+    async def test_flush_includes_existing_lessons_in_diff_prompt_when_present(self):
+        cortex = _make_cortex()
+        cortex.existing_memory_summary = MagicMock(return_value="- Use low_memory=False on CSVs")
+        llm = _make_llm_returning()
+        cb = Cerebellum(cortex=cortex, llm=llm, learned_memory_scope="personal")
+
+        await cb.on_post_execute(_cell(error="DtypeWarning"))
+        await cb.flush()
+
+        user_msg = llm.generate_object_code.call_args.kwargs["messages"][0]["content"]
+        assert "Already recorded lessons" in user_msg
+        assert "Use low_memory=False on CSVs" in user_msg
+        cortex.existing_memory_summary.assert_called_once_with(
+            learned_memory_scope="personal",
+            include_rules=False,
+            token_budget=800,
+        )
+
+    @pytest.mark.asyncio
+    async def test_flush_omits_existing_section_when_summary_is_empty(self):
+        cortex = _make_cortex()
+        cortex.existing_memory_summary = MagicMock(return_value="")
+        llm = _make_llm_returning()
+        cb = Cerebellum(cortex=cortex, llm=llm)
+
+        await cb.on_post_execute(_cell(error="boom"))
+        await cb.flush()
+
+        user_msg = llm.generate_object_code.call_args.kwargs["messages"][0]["content"]
+        assert "Already recorded lessons" not in user_msg

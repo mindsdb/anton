@@ -877,6 +877,63 @@ Do NOT add, modify, or summarize rules — return them verbatim.
             labeled += f"\n{label}:\n{person_wisdom}"
         return labeled
 
+    def existing_memory_summary(
+        self,
+        *,
+        learned_memory_scope: LearnedMemoryScope | None = None,
+        include_rules: bool = True,
+        token_budget: int = 800,
+    ) -> str:
+        """Read-only compact listing of already-recorded lessons (and optionally rules).
+
+        Used by background extractors (Cerebellum, Consolidator) so they avoid
+        re-emitting paraphrases of lessons/rules already saved in memory. Never
+        mutates `_memory_read` or `_scratchpad_read`.
+        """
+        if self.mode == "off":
+            return ""
+        tiers = [hc for hc in (self.managed_hc,) if hc is not None]
+        if learned_memory_scope not in ("off", "unavailable"):
+            tiers.extend(hc for hc in (self.project_hc, self.global_hc) if hc is not None)
+        if not tiers:
+            return ""
+
+        char_budget = max(0, token_budget) * 4
+        lines: list[str] = []
+        seen: set[str] = set()
+        used = 0
+
+        def _append(text: str) -> bool:
+            nonlocal used
+            cleaned = " ".join((text or "").split())[:300]
+            if not cleaned:
+                return True
+            key = cleaned.rstrip(".").casefold()
+            if key in seen:
+                return True
+            line = f"- {cleaned}"
+            extra = len(line) + (1 if lines else 0)
+            if used + extra > char_budget:
+                return False
+            seen.add(key)
+            lines.append(line)
+            used += extra
+            return True
+
+        for hc in tiers:
+            for engram in hc.get_scratchpad_wisdom(token_budget=token_budget):
+                if not _append(engram.text):
+                    return "\n".join(lines)
+        if include_rules:
+            for hc in tiers:
+                for rule in hc.get_rules():
+                    if not _append(rule.text):
+                        return "\n".join(lines)
+                for lesson in hc.get_lessons(token_budget=token_budget):
+                    if not _append(lesson.text):
+                        return "\n".join(lines)
+        return "\n".join(lines)
+
     async def encode(self, engrams: list[Engram]) -> list[str]:
         """Direct the hippocampus to encode new memories.
 

@@ -2564,6 +2564,7 @@ class ChatSession:
             cortex=self._cortex,
             llm=self._llm,
             queue_for_confirmation=self._queue_memory_confirmations,
+            learned_memory_scope=self._learned_memory_scope,
         )
         # Anterior Cingulate Cortex: turn-level pattern detection.
         # Where the cerebellum looks at one cell and asks "did this
@@ -9329,8 +9330,25 @@ class ChatSession:
         """Run offline consolidation on a completed scratchpad session."""
         from anton.core.memory.consolidator import Consolidator
 
+        existing_memory = ""
+        if self._cortex is not None:
+            summary_fn = getattr(self._cortex, "existing_memory_summary", None)
+            if callable(summary_fn):
+                try:
+                    raw = summary_fn(
+                        learned_memory_scope=getattr(self, "_learned_memory_scope", None),
+                        include_rules=True,
+                        token_budget=800,
+                    )
+                    if isinstance(raw, str):
+                        existing_memory = raw
+                except Exception:
+                    existing_memory = ""
+
         consolidator = Consolidator()
-        engrams = await consolidator.replay_and_extract(cells, self._llm)
+        engrams = await consolidator.replay_and_extract(
+            cells, self._llm, existing_memory=existing_memory
+        )
         if not engrams or self._cortex is None:
             return
 
