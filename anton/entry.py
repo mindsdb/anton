@@ -7,6 +7,10 @@ folder's ``.anton/.env`` among them, so the gate must come first: on Linux
 it refuses the start when another account's FUSE mount sits at, above or
 inside ``~/.anton`` or a project's ``.anton``, before anything looks a
 name up there.
+
+``python -m anton`` runs `main` too, but Python first puts the working
+folder on its import path and looks there for ``anton`` before any of this
+runs, so the ``anton`` command is the entry the gate covers.
 """
 
 from __future__ import annotations
