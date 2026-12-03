@@ -7768,6 +7768,9 @@ def _rebound_by_def(use: ast.Name, reader: _Reader) -> tuple[int, ...] | None:
 def _copied_before(name: str, made: ast.AST, reader: _Reader) -> bool:
     """Whether code that ran before `made` read `name` other than to print it, so a
     copy of the old text may live on where the new def or class can reach it."""
+    # Python runs a default, an annotation and a class body before it binds the new name.
+    if any(n.id == name for n in _loads_run_at_definition(made)):
+        return True
     made_at = reader.position(made)
     for cell in reader.cells:
         for load in cell.loads.get(name, ()):
@@ -7775,10 +7778,33 @@ def _copied_before(name: str, made: ast.AST, reader: _Reader) -> bool:
                     isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)) for s in cell.scopes_around(load)):
                 continue
             parent = cell.parents.get(load)
+            # print(name, file=buf) keeps a copy in buf; sep and end do not.
             if not (isinstance(parent, ast.Call) and load in parent.args
-                    and isinstance(parent.func, ast.Name) and parent.func.id == "print"):
+                    and isinstance(parent.func, ast.Name) and parent.func.id == "print"
+                    and all(k.arg in ("sep", "end", "flush") for k in parent.keywords)):
                 return True
     return False
+
+
+def _loads_run_at_definition(node: ast.AST) -> list[ast.Name]:
+    """The names a def or class reads when its statement runs, not when it is called:
+    a def's defaults, annotations and decorators, and a class body outside the bodies of its functions."""
+    funcs = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+    found: list[ast.Name] = []
+    if isinstance(node, funcs):
+        a = node.args
+        parts = [*getattr(node, "decorator_list", ()), *a.defaults, *(d for d in a.kw_defaults if d is not None),
+                 *(x.annotation for x in (*a.posonlyargs, *a.args, a.vararg, *a.kwonlyargs, a.kwarg)
+                   if x is not None and x.annotation is not None), getattr(node, "returns", None)]
+        for part in parts:
+            if part is not None:
+                found += _loads_run_at_definition(part)
+        return found
+    if isinstance(node, ast.Name):
+        return [node] if isinstance(node.ctx, ast.Load) else []
+    for child in ast.iter_child_nodes(node):
+        found += _loads_run_at_definition(child)
+    return found
 
 
 def _held_texts(name: str, binding: _Binding, reader: _Reader, *, depth: int) -> list[str]:
