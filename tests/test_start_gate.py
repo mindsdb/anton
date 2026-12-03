@@ -1013,6 +1013,44 @@ def test_another_spelling_of_the_folder_that_holds_another_accounts_fuse_mount_r
     assert refused.value.strerror == _refused_on_others_fuse(top=top, folder=gated)
 
 
+@pytest.mark.parametrize("top_at", ["inside-the-rest", "beside-the-rest"])
+def test_a_walk_that_ends_early_in_a_folder_spelled_another_way_counts_the_tops_that_folder_holds_below_it(
+    tmp_path, linux_table, monkeypatch, top_at
+):
+    """The gated folder ``X/SHARE/locked/anton``, where the user may not search ``locked``, and the table names another account's mount at ``X/share/locked/anton/sub``, which the disk finds by either spelling.
+
+    The walk ends early at ``anton``, as every lookup of the user's ends
+    there, and judged the rest of the path by its names alone, so it took
+    ``X/SHARE/locked/anton`` for no folder that holds ``X/share/...`` and
+    let the start go on, though the mount sits inside the gated folder. It
+    now takes each top that ``X/SHARE/locked``, the last folder it stood
+    in, holds, by the names of the top's path below that folder joined to
+    the walk's own spelling, ``X/SHARE/locked/anton/sub``, which sits
+    inside the gated folder, so the start is refused, naming the mount. A
+    mount at ``X/share/locked/other`` sits beside the gated folder, and the
+    start goes on. cowork's gate counts such a top the same way.
+    """
+    from anton.utils.private_dir import StartRefused
+
+    base = Path(os.path.realpath(tmp_path))
+    top = base / "share" / "locked" / ("anton" if top_at == "inside-the-rest" else "other") / "sub"
+    top.mkdir(parents=True)
+    gated = base / "SHARE" / "locked" / "anton"
+    linux_table(_table(_fuse_line(40, str(top), uid=os.getuid() + 1)))
+    _no_look_at_or_below(monkeypatch, top)
+    _lookups_find(monkeypatch, base / "SHARE", base / "share")
+    _lookup_fails(monkeypatch, gated, errno.EACCES)
+
+    if top_at == "beside-the-rest":
+        _gate_folder(gated)
+        return
+    with pytest.raises(StartRefused) as refused:
+        _gate_folder(gated)
+
+    assert refused.value.filename == str(top)
+    assert refused.value.strerror == _refused_on_others_fuse(top=top, folder=gated)
+
+
 def test_a_listing_that_fails_in_the_folder_that_holds_another_accounts_fuse_mount_refuses_the_start_naming_it(
     start_here, linux_table, monkeypatch
 ):
