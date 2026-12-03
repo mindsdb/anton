@@ -1684,15 +1684,28 @@ def test_on_linux_another_accounts_real_fuse_mount_refuses_the_start_before_any_
     top = project / ".anton" if where == "at-the-project" else project / ".anton" / "x\ry"
     top.mkdir(exist_ok=True)
     fuse_mount_of_another_account(top)
+
+    done = _start_anton_in(project, home)
+
+    assert done.returncode == 1, done.stdout + done.stderr
+    shown_top = str(top).replace("\r", "?")
+    assert done.stderr.splitlines()[-1] == f"{_refused_on_others_fuse(top=shown_top, folder=project / '.anton')}."
+
+
+def _start_anton_in(folder: Path, home: Path) -> subprocess.CompletedProcess[str]:
+    """Start the ``anton`` command in ``folder`` with the home ``home``, as a user does, and return how it ended.
+
+    The terms are taken and analytics are off, so a start the gate lets go
+    on runs with no prompt and sends nothing. A lookup that reached a mount
+    of `fuse_mount_of_another_account`, which answers nothing, would hold
+    the start until the timeout ends the case.
+    """
     module, _, function = _console_entry().partition(":")
     start = f"import sys; sys.path.insert(0, {str(REPO)!r}); from {module} import {function}; {function}()"
-    # The terms are taken and analytics are off, so a start the gate let go
-    # on would run with no prompt and send nothing.
     env = {**os.environ, "HOME": str(home), "ANTON_TERMS_CONSENT": "true", "ANTON_ANALYTICS_ENABLED": "false"}
-
-    done = subprocess.run(
+    return subprocess.run(
         [sys.executable, "-E", "-s", "-P", "-c", start, "--no-update", "version"],
-        cwd=project,
+        cwd=folder,
         env=env,
         stdin=subprocess.DEVNULL,
         capture_output=True,
@@ -1700,9 +1713,57 @@ def test_on_linux_another_accounts_real_fuse_mount_refuses_the_start_before_any_
         timeout=60,
     )
 
+
+def test_on_linux_a_dot_anton_not_made_yet_beside_another_accounts_real_fuse_mount_refuses_the_start_by_the_listing(
+    tmp_path, fuse_mount_of_another_account
+):
+    """A project folder with no ``.anton`` yet, where another account's real FUSE mount sits at ``theirmount``.
+
+    The gate lists the project folder, which asks nothing of the mount,
+    and finds no ``.anton`` there, so it can't tell that a lookup of
+    ``.anton`` reaches no entry the mount sits on. The start is refused at
+    once, by the listing, naming the mount and saying to make ``.anton``,
+    and no lookup reaches the mount, which answers nothing.
+    """
+    home = tmp_path / "home"
+    (home / ".anton").mkdir(parents=True)
+    project = Path(os.path.realpath(tmp_path)) / "project"
+    top = project / "theirmount"
+    top.mkdir(parents=True)
+    fuse_mount_of_another_account(top)
+
+    done = _start_anton_in(project, home)
+
     assert done.returncode == 1, done.stdout + done.stderr
-    shown_top = str(top).replace("\r", "?")
-    assert done.stderr.splitlines()[-1] == f"{_refused_on_others_fuse(top=shown_top, folder=project / '.anton')}."
+    refusal = _refused_by_the_listing(top=top, folder=project / ".anton", missing=project / ".anton")
+    assert done.stderr.splitlines()[-1] == f"{refusal}."
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root lists every folder")
+def test_on_linux_another_accounts_real_fuse_mount_further_down_a_folder_the_user_may_search_but_not_list_lets_the_start_go_on(
+    tmp_path, fuse_mount_of_another_account
+):
+    """A ``/home`` of mode 0711, which the user may search but not list, with another account's real FUSE mount at ``someone-else/remote``.
+
+    The walk's way and that account's way part at ``/home``, which the
+    gate can't list, so it looks at ``someone-else``, which holds the mount
+    and isn't on it, and compares it with the user's home by device and
+    inode. The start goes on, and no lookup reaches the mount, which
+    answers nothing.
+    """
+    homes = Path(os.path.realpath(tmp_path)) / "homes"
+    home = homes / "me"
+    (home / ".anton").mkdir(parents=True)
+    top = homes / "someone-else" / "remote"
+    top.mkdir(parents=True)
+    fuse_mount_of_another_account(top)
+    homes.chmod(0o311)
+    try:
+        done = _start_anton_in(home, home)
+    finally:
+        homes.chmod(0o755)
+
+    assert done.returncode == 0, done.stdout + done.stderr
 
 
 # The child the next tests start. Before it imports anything of anton's, it
