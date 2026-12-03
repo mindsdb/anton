@@ -385,7 +385,20 @@ def _rendered_children(node: Any, tag: str, attrs: dict[str, str | None]) -> lis
     return children
 
 
-def _strip_html(body: str) -> str:
+def _is_xml_document(content_type: str, body: str) -> bool:
+    """Whether a fetched body is an XML document, such as an RSS or Atom feed.
+
+    Its ``title`` elements are headlines, not the hidden HTML ``title``, so
+    it skips the hidden-element filter. A body that holds an ``<html``
+    element is treated as a page, since a browser renders XHTML with CSS.
+    """
+    xml_type = "xml" in content_type and "html" not in content_type
+    if not (xml_type or body.lstrip().startswith("<?xml")):
+        return False
+    return "<html" not in body[:4096].lower()
+
+
+def _strip_html(body: str, *, drop_hidden: bool = True) -> str:
     """Return the text of an HTML page that a person would see.
 
     Parses with lexbor, which builds the element tree the HTML standard
@@ -394,7 +407,8 @@ def _strip_html(body: str) -> str:
     subtrees (see ``_HIDDEN_ELEMENTS`` and the helpers above) are skipped.
     Block elements end a line; each line is stripped and empty lines are
     dropped. When the page cannot be parsed, returns an empty string rather
-    than the raw body, which would carry the hidden text.
+    than the raw body, which would carry the hidden text. With
+    ``drop_hidden=False`` (XML documents) every text node is kept.
     """
     try:
         tree = LexborHTMLParser(body, scripting=True)
@@ -418,12 +432,16 @@ def _strip_html(body: str) -> str:
         tag = (node.tag or "").lower()
         attrs = node.attributes
         in_svg = in_svg or tag == "svg"
-        if _subtree_hidden(tag, attrs, in_svg):
-            continue
-        invisible = _invisible(attrs, in_svg, invisible)
+        if drop_hidden:
+            if _subtree_hidden(tag, attrs, in_svg):
+                continue
+            invisible = _invisible(attrs, in_svg, invisible)
+            children = _rendered_children(node, tag, attrs)
+        else:
+            children = _rendered_children(node, "", attrs)
         if tag in _BLOCK_TAGS:
             stack.append(_LINE_BREAK)
-        for child in reversed(_rendered_children(node, tag, attrs)):
+        for child in reversed(children):
             stack.append((child, invisible, in_svg))
     lines = [line.strip() for line in "".join(chunks).splitlines()]
     return "\n".join(line for line in lines if line)
@@ -485,7 +503,9 @@ async def _fetch_once(url: str, max_chars: int) -> _FetchResult:
     content_type = (resp.headers.get("content-type") or "").lower()
     body = resp.text
 
-    if "html" in content_type or body.lstrip().startswith("<"):
+    if _is_xml_document(content_type, body):
+        text = _strip_html(body, drop_hidden=False)
+    elif "html" in content_type or body.lstrip().startswith("<"):
         text = _strip_html(body)
     else:
         text = body
@@ -496,7 +516,9 @@ async def _fetch_once(url: str, max_chars: int) -> _FetchResult:
         truncated = True
 
     num_bytes = len(resp.content)
-    header = f"Fetched {url} (HTTP {resp.status_code}, {num_bytes} bytes)"
+    # The parsed URL is percent-encoded, so a line break the model put in the
+    # URL (U+2028...) cannot split the header into a fake second line.
+    header = f"Fetched {httpx.URL(url)} (HTTP {resp.status_code}, {num_bytes} bytes)"
     # Every page line starts with "> ", so no page line can start a line and
     # pass for one of the tool's own lines. splitlines() also splits on the
     # rarer breaks (\r, \x85, U+2028...) a model may read as a new line.
