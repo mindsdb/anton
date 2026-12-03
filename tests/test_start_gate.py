@@ -368,8 +368,9 @@ def test_a_folder_that_isnt_there_is_still_compared_by_its_path(tmp_path, linux_
     assert refused.value.strerror == _refused_on_others_fuse(top=top, folder="~/.anton")
 
 
-def test_a_name_on_the_way_the_gate_cant_look_up_refuses_the_start(start_here, linux_table, monkeypatch):
-    """A lookup that fails for another reason than a missing name, such as EIO, leaves the question open, so the start is refused."""
+@pytest.mark.parametrize("error", [errno.EIO, errno.ESTALE], ids=["EIO", "ESTALE"])
+def test_a_name_on_the_way_the_gate_cant_look_up_refuses_the_start(start_here, linux_table, monkeypatch, error):
+    """A lookup that fails with an error the next lookup may not meet, such as EIO, or ESTALE on a network share, leaves the question open, so the start is refused."""
     from anton.utils.private_dir import StartRefused
 
     linux_table(_table(_fuse_line(40, "/mnt/theirs", uid=os.getuid() + 1)))
@@ -378,7 +379,7 @@ def test_a_name_on_the_way_the_gate_cant_look_up_refuses_the_start(start_here, l
 
     def lstat_failing(path, *args, **kwargs):
         if str(path) == failing:
-            raise OSError(errno.EIO, "Input/output error", str(path))
+            raise OSError(error, os.strerror(error), str(path))
         return real_lstat(path, *args, **kwargs)
 
     monkeypatch.setattr(os, "lstat", lstat_failing)
@@ -386,7 +387,7 @@ def test_a_name_on_the_way_the_gate_cant_look_up_refuses_the_start(start_here, l
     with pytest.raises(StartRefused) as refused:
         _gate([])
 
-    assert refused.value.errno == errno.EIO
+    assert refused.value.errno == error
     assert refused.value.filename == failing
     assert refused.value.strerror == _refused_folder_unresolved("~/.anton")
 
@@ -425,21 +426,45 @@ def test_a_folder_on_the_way_the_user_may_not_search_ends_the_gates_walk(tmp_pat
         locked.chmod(0o700)
 
 
-@pytest.mark.parametrize("error", [errno.EACCES, errno.EPERM], ids=["EACCES", "EPERM"])
-def test_a_name_on_the_way_the_user_is_denied_ends_the_gates_walk(start_here, linux_table, monkeypatch, error):
-    """EACCES and EPERM, a folder on the way the user may not search, end the walk where they stand, and the start goes on."""
-    linux_table(_table(_fuse_line(40, "/mnt/theirs", uid=os.getuid() + 1)))
-    real_lstat = os.lstat
-    denied = str(start_here.home)
+@pytest.mark.parametrize(
+    "error",
+    [errno.EACCES, errno.EPERM, errno.ELOOP, errno.ENOTCONN],
+    ids=["EACCES", "EPERM", "ELOOP", "ENOTCONN"],
+)
+@pytest.mark.parametrize("top_at", ["elsewhere", "inside-the-rest"])
+def test_a_name_on_the_way_no_lookup_of_the_users_can_pass_ends_the_gates_walk(
+    start_here, linux_table, monkeypatch, error, top_at
+):
+    """An error that every lookup of the user's meets at that name ends the walk there, and the rest of the path is judged by its names.
 
-    def lstat_denied(path, *args, **kwargs):
-        if str(path) == denied:
-            raise PermissionError(error, os.strerror(error), str(path))
+    The gate refused the start on ELOOP and on ENOTCONN, a FUSE mount
+    whose program is gone, while cowork's gate ends its walk there. No
+    lookup of the user's can pass that point either, so the start now goes
+    on, as it does for EACCES and EPERM, a folder on the way the user may
+    not search, and a mount's top among the rest of the path's names, or
+    inside the folder they name, still refuses it.
+    """
+    from anton.utils.private_dir import StartRefused
+
+    anton_dir = start_here.home / ".anton"
+    top = "/mnt/theirs" if top_at == "elsewhere" else str(anton_dir / "memory")
+    linux_table(_table(_fuse_line(40, top, uid=os.getuid() + 1)))
+    real_lstat = os.lstat
+    ended = str(start_here.home)
+
+    def lstat_ended(path, *args, **kwargs):
+        if str(path) == ended:
+            raise OSError(error, os.strerror(error), str(path))
         return real_lstat(path, *args, **kwargs)
 
-    monkeypatch.setattr(os, "lstat", lstat_denied)
+    monkeypatch.setattr(os, "lstat", lstat_ended)
 
-    _gate([])
+    if top_at == "elsewhere":
+        _gate([])
+    else:
+        with pytest.raises(StartRefused) as refused:
+            _gate([])
+        assert refused.value.strerror == _refused_on_others_fuse(top=top, folder="~/.anton")
 
 
 def test_a_relative_link_on_the_way_is_followed_from_its_own_folder(start_here, linux_table, tmp_path):
@@ -465,30 +490,180 @@ def test_a_relative_link_on_the_way_is_followed_from_its_own_folder(start_here, 
     assert refused.value.strerror == _refused_on_others_fuse(top=top, folder="~/.anton")
 
 
-def test_a_path_with_more_links_than_the_kernel_follows_refuses_the_start(start_here, linux_table, monkeypatch):
-    """A link loop on the way, such as ``~/.anton`` linked to itself, leaves the question open, so past 40 links, as the kernel gives up, the start is refused."""
+@pytest.mark.parametrize("top_at", ["elsewhere", "inside-the-loop"])
+def test_a_link_loop_on_the_way_ends_the_gates_walk_where_the_kernel_gives_up(
+    start_here, linux_table, monkeypatch, top_at
+):
+    """A link loop on the way, such as ``~/.anton`` linked to itself, ends the walk after 40 links, as it ends the kernel's own lookup with ELOOP.
+
+    The gate refused the start there and said to try again, which never
+    helps for a loop, while cowork's gate ends its walk. No lookup of the
+    user's can pass the loop, so the start now goes on, and a mount's top
+    inside the path the loop stands at still refuses it.
+    """
     from anton.utils.private_dir import StartRefused
 
+    # The home's real path, so the count holds no link above it, such as macOS's /var.
+    monkeypatch.setenv("HOME", str(start_here.home))
     anton_dir = start_here.home / ".anton"
     (anton_dir / "memory").rmdir()
     anton_dir.rmdir()
     anton_dir.symlink_to(".anton")
-    linux_table(_table(_fuse_line(40, "/mnt/theirs", uid=os.getuid() + 1)))
+    top = "/mnt/theirs" if top_at == "elsewhere" else str(anton_dir / "memory")
+    linux_table(_table(_fuse_line(40, top, uid=os.getuid() + 1)))
     real_lstat = os.lstat
     lookups: list[str] = []
 
     def counted(path, *args, **kwargs):
         lookups.append(str(path))
-        if len(lookups) > 1000:
-            raise AssertionError("the gate followed the loop without end")
         return real_lstat(path, *args, **kwargs)
 
     monkeypatch.setattr(os, "lstat", counted)
 
+    if top_at == "elsewhere":
+        _gate([])
+    else:
+        with pytest.raises(StartRefused) as refused:
+            _gate([])
+        assert refused.value.strerror == _refused_on_others_fuse(top=top, folder="~/.anton")
+    assert lookups.count(str(anton_dir)) == 41
+
+
+@pytest.mark.parametrize(("links", "refused"), [(40, True), (41, False)], ids=["40-links", "41-links"])
+def test_the_gate_follows_as_many_links_on_the_way_as_linuxs_kernel_does(
+    start_here, linux_table, monkeypatch, tmp_path, links, refused
+):
+    """Linux follows at most 40 links in one path (``MAXSYMLINKS``), so the gate follows 40 too.
+
+    A chain of 40 links from ``~/.anton`` to another account's mount is one
+    the kernel follows, so it refuses the start. A chain of 41 ends with
+    ELOOP in the kernel, so no lookup of the user's reaches the mount
+    through it, and the start goes on.
+    """
+    from anton.utils.private_dir import StartRefused
+
+    # Real paths, so the count holds no link above them, such as macOS's /var.
+    monkeypatch.setenv("HOME", str(start_here.home))
+    base = Path(os.path.realpath(tmp_path))
+    mount = base / "theirs"
+    (mount / "anton").mkdir(parents=True)
+    chain = base / "chain"
+    chain.mkdir()
+    for index in range(1, links - 1):
+        (chain / f"l{index}").symlink_to(f"l{index + 1}")
+    (chain / f"l{links - 1}").symlink_to(mount / "anton")
+    anton_dir = start_here.home / ".anton"
+    (anton_dir / "memory").rmdir()
+    anton_dir.rmdir()
+    anton_dir.symlink_to(chain / "l1")
+    top = os.path.realpath(mount)
+    linux_table(_table(_fuse_line(40, top, uid=os.getuid() + 1)))
+
+    if refused:
+        with pytest.raises(StartRefused) as refusal:
+            _gate([])
+        assert refusal.value.strerror == _refused_on_others_fuse(top=top, folder="~/.anton")
+    else:
+        _gate([])
+
+
+@pytest.mark.parametrize("variant", [".Anton", ".ANTON"])
+def test_another_accounts_fuse_mount_at_a_case_variant_of_a_folders_name_refuses_the_start(
+    start_here, linux_table, monkeypatch, variant
+):
+    """A mount at a name that differs from a gated folder's only in case passed the gate's comparison of names.
+
+    On a filesystem that ignores case, as APFS does by default and vfat,
+    exFAT or a casefolded ext4 folder do, a lookup of ``~/.anton`` finds
+    ``~/.Anton``, so another account that can write the folder it sits in
+    could mount its filesystem on ``.Anton``, and the gate's own lookup,
+    and the start's after it, reached its program. The gate now lists the
+    folder and takes the entry that is there, and looks nothing up on the
+    mount.
+    """
+    from anton.utils.private_dir import StartRefused
+
+    anton_dir = start_here.home / ".anton"
+    (anton_dir / "memory").rmdir()
+    anton_dir.rmdir()
+    (start_here.home / variant).mkdir()
+    top = str(start_here.home / variant)
+    linux_table(_table(_fuse_line(40, top, uid=os.getuid() + 1)))
+    real_lstat, real_readlink = os.lstat, os.readlink
+
+    def guarded(real):
+        def look(path, *args, **kwargs):
+            folded = str(path).casefold()
+            if folded == top.casefold() or folded.startswith(f"{top.casefold()}/"):
+                raise AssertionError(f"the gate looked up {path} on another account's mount")
+            return real(path, *args, **kwargs)
+
+        return look
+
+    monkeypatch.setattr(os, "lstat", guarded(real_lstat))
+    monkeypatch.setattr(os, "readlink", guarded(real_readlink))
+
     with pytest.raises(StartRefused) as refused:
         _gate([])
 
-    assert refused.value.errno == errno.ELOOP
+    assert refused.value.strerror == _refused_on_others_fuse(top=top, folder="~/.anton")
+
+
+def test_a_case_variant_in_another_form_of_unicode_refuses_the_start_too(tmp_path, linux_table, monkeypatch):
+    """APFS also takes a name in Unicode's composed and decomposed forms as one, so the gate compares names in one form."""
+    from anton.utils.private_dir import StartRefused
+
+    home = tmp_path / "home"
+    (home / ".anton").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(tmp_path)
+    shared = Path(os.path.realpath(tmp_path)) / "shared"
+    shared.mkdir()
+    composed, decomposed = "Caf\u00e9", "cafe\u0301"
+    (shared / decomposed).mkdir()
+    top = str(shared / decomposed / ".anton")
+    linux_table(_table(_fuse_line(40, top, uid=os.getuid() + 1)))
+
+    with pytest.raises(StartRefused) as refused:
+        _gate(["--folder", str(shared / composed)])
+
+    assert refused.value.filename == top
+
+
+def test_a_folder_that_holds_the_name_itself_keeps_it_apart_from_a_case_variant(start_here, linux_table, monkeypatch):
+    """A folder that holds both ``.anton`` and ``.Anton`` keeps case, so another account's mount on its own ``.Anton`` lets the user's ``.anton`` start."""
+    top = str(start_here.home / ".Anton")
+    linux_table(_table(_fuse_line(40, top, uid=os.getuid() + 1)))
+    real_listdir = os.listdir
+    home = str(start_here.home)
+
+    def listed(path="."):
+        names = real_listdir(path)
+        return sorted({*names, ".Anton"}) if str(path) == home else names
+
+    monkeypatch.setattr(os, "listdir", listed)
+
+    _gate([])
+
+
+def test_a_folder_the_gate_cant_list_beside_a_case_variant_refuses_the_start(start_here, linux_table, monkeypatch):
+    """Where a case variant of a name on the way is another account's mount and the folder can't be listed, the gate can't tell which entry a lookup finds, so the start is refused."""
+    from anton.utils.private_dir import StartRefused
+
+    top = str(start_here.home / ".Anton")
+    linux_table(_table(_fuse_line(40, top, uid=os.getuid() + 1)))
+    home = str(start_here.home)
+
+    def unlisted(path="."):
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+
+    monkeypatch.setattr(os, "listdir", unlisted)
+
+    with pytest.raises(StartRefused) as refused:
+        _gate([])
+
+    assert refused.value.errno == errno.EACCES
+    assert refused.value.filename == home
     assert refused.value.strerror == _refused_folder_unresolved("~/.anton")
 
 
