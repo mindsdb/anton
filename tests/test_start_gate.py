@@ -113,6 +113,18 @@ def start_here(tmp_path, monkeypatch):
     )
 
 
+def _top_elsewhere(tmp_path: Path) -> str:
+    """The real path of a folder outside every gated one, as another account's mount top.
+
+    The kernel's table names only mounts on entries that are there, and the
+    gate may list the folder that holds such a top beside a name on its
+    way, so the top is made.
+    """
+    top = Path(os.path.realpath(tmp_path)) / "their-mount"
+    top.mkdir(exist_ok=True)
+    return str(top)
+
+
 def _gate(args: list[str]) -> None:
     from anton.entry import start_folders
     from anton.utils.private_dir import refuse_others_fuse_mounts_at_start
@@ -350,10 +362,12 @@ def test_the_refusal_shows_the_folder_in_one_line_too(tmp_path, linux_table, mon
     anton_dir = project / ".anton"
     shown_folder = f"{os.path.realpath(tmp_path)}/p?[2J?q/.anton"
     if refusal == "on-the-mount":
+        # The folders a real mount's top sits in are there.
+        (anton_dir / "memory").mkdir(parents=True)
         top = str(anton_dir / "memory")
         linux_table(_table(_fuse_line(40, top, uid=os.getuid() + 1)))
     else:
-        linux_table(_table(_fuse_line(40, "/mnt/theirs", uid=os.getuid() + 1)))
+        linux_table(_table(_fuse_line(40, _top_elsewhere(tmp_path), uid=os.getuid() + 1)))
         real_lstat = os.lstat
 
         def lstat_failing(path, *args, **kwargs):
@@ -448,7 +462,9 @@ def test_a_folder_that_isnt_there_is_still_compared_by_its_path(tmp_path, linux_
 
 
 @pytest.mark.parametrize("error", [errno.EIO, errno.ESTALE, errno.ELOOP], ids=["EIO", "ESTALE", "ELOOP"])
-def test_a_name_on_the_way_the_gate_cant_look_up_refuses_the_start(start_here, linux_table, monkeypatch, error):
+def test_a_name_on_the_way_the_gate_cant_look_up_refuses_the_start(
+    start_here, linux_table, monkeypatch, tmp_path, error
+):
     """A lookup that fails with an error the next lookup may not meet leaves the question open, so the start is refused.
 
     Such errors are EIO, ESTALE on a network share, and ELOOP, which a
@@ -457,7 +473,7 @@ def test_a_name_on_the_way_the_gate_cant_look_up_refuses_the_start(start_here, l
     """
     from anton.utils.private_dir import StartRefused
 
-    linux_table(_table(_fuse_line(40, "/mnt/theirs", uid=os.getuid() + 1)))
+    linux_table(_table(_fuse_line(40, _top_elsewhere(tmp_path), uid=os.getuid() + 1)))
     real_lstat = os.lstat
     failing = str(start_here.home)
 
@@ -496,7 +512,7 @@ def test_a_folder_on_the_way_the_user_may_not_search_ends_the_gates_walk(tmp_pat
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.chdir(tmp_path)
     project = Path(os.path.realpath(locked)) / "proj"
-    top = "/mnt/theirs" if top_at == "elsewhere" else str(project / ".anton" / "memory")
+    top = _top_elsewhere(tmp_path) if top_at == "elsewhere" else str(project / ".anton" / "memory")
     linux_table(_table(_fuse_line(40, top, uid=os.getuid() + 1)))
     locked.chmod(0)
     try:
@@ -517,7 +533,7 @@ def test_a_folder_on_the_way_the_user_may_not_search_ends_the_gates_walk(tmp_pat
 )
 @pytest.mark.parametrize("top_at", ["elsewhere", "inside-the-rest"])
 def test_a_name_on_the_way_no_lookup_of_the_users_can_pass_ends_the_gates_walk(
-    start_here, linux_table, monkeypatch, error, top_at
+    start_here, linux_table, monkeypatch, tmp_path, error, top_at
 ):
     """An error that every lookup of the user's meets at that name ends the walk there, and the rest of the path is judged by its names.
 
@@ -531,7 +547,7 @@ def test_a_name_on_the_way_no_lookup_of_the_users_can_pass_ends_the_gates_walk(
     from anton.utils.private_dir import StartRefused
 
     anton_dir = start_here.home / ".anton"
-    top = "/mnt/theirs" if top_at == "elsewhere" else str(anton_dir / "memory")
+    top = _top_elsewhere(tmp_path) if top_at == "elsewhere" else str(anton_dir / "memory")
     linux_table(_table(_fuse_line(40, top, uid=os.getuid() + 1)))
     real_lstat = os.lstat
     ended = str(start_here.home)
@@ -659,7 +675,7 @@ def test_a_relative_link_on_the_way_is_followed_from_its_own_folder(start_here, 
 
 @pytest.mark.parametrize("top_at", ["elsewhere", "inside-the-loop"])
 def test_a_link_loop_on_the_way_refuses_the_start_after_as_many_links_as_linuxs_kernel_follows(
-    start_here, linux_table, monkeypatch, top_at
+    start_here, linux_table, monkeypatch, tmp_path, top_at
 ):
     """A link loop on the way, such as ``~/.anton`` linked to itself, refuses the start after 40 links, where the kernel's own lookup gives ELOOP.
 
@@ -677,7 +693,7 @@ def test_a_link_loop_on_the_way_refuses_the_start_after_as_many_links_as_linuxs_
     (anton_dir / "memory").rmdir()
     anton_dir.rmdir()
     anton_dir.symlink_to(".anton")
-    top = "/mnt/theirs" if top_at == "elsewhere" else str(anton_dir / "memory")
+    top = _top_elsewhere(tmp_path) if top_at == "elsewhere" else str(anton_dir / "memory")
     linux_table(_table(_fuse_line(40, top, uid=os.getuid() + 1)))
     real_lstat = os.lstat
     lookups: list[str] = []
