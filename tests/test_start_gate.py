@@ -764,7 +764,9 @@ def test_a_folder_that_lists_one_spelling_for_a_case_variant_another_account_mou
         def look(path, *args, **kwargs):
             folded = str(path).casefold()
             if folded == top.casefold() or folded.startswith(f"{top.casefold()}/"):
-                raise AssertionError(f"the gate looked up {path}, which this folder's lookups take to the mount at {top}")
+                raise AssertionError(
+                    f"the gate looked up {path}, which this folder's lookups take to the mount at {top}"
+                )
             return real(path, *args, **kwargs)
 
         return look
