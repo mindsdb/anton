@@ -5249,3 +5249,30 @@ def test_a_refused_project_anton_ends_the_command_with_a_message(tmp_path, monke
     assert raised.value.exit_code == 1
     assert [line for line in printed if f"anton won't use {anton_dir}: {reason}." in line], printed
     assert [line for line in printed if "pass --folder <path>" in line], printed
+
+
+def test_a_folder_by_the_short_name_ntfs_gives_dot_anton_counts_as_a_dot_anton_off_linux_only(tmp_path, monkeypatch):
+    """NTFS can give ``.anton`` an 8.3 short name, such as ``ANTON~1``, which no comparison of names expands, so off Linux `is_anton_dir` reads the folder's own entry, and on Linux it looks nothing up.
+
+    The tests of a working folder set by that name turned the look on on
+    every platform, so none of them showed that it stays on off Linux,
+    where Windows needs it. This one keeps the platform's own setting.
+    """
+    from anton.utils.private_dir import is_anton_dir
+
+    anton_dir = tmp_path / "proj" / ".anton"
+    anton_dir.mkdir(parents=True)
+    alias = anton_dir.parent / "ANTON~1"
+    real_lstat = os.lstat
+    looked_up: list[str] = []
+
+    def lstat_by_the_short_name(path, *args, **kwargs):
+        # Windows' lstat of the short name is the entry of ``.anton``.
+        looked_up.append(os.fspath(path))
+        return real_lstat(anton_dir if os.fspath(path) == str(alias) else path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", lstat_by_the_short_name)
+    on_linux = sys.platform.startswith("linux")
+
+    assert is_anton_dir(alias) is not on_linux
+    assert looked_up == ([] if on_linux else [str(alias), str(anton_dir)])
