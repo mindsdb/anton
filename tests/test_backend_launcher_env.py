@@ -83,9 +83,7 @@ def test_a_world_writable_folder_planted_at_the_name_never_runs_its_code(temp_di
         folder = temp_dir / name
         folder.mkdir()
         os.chmod(folder, 0o1777)
-        (folder / "sitecustomize.py").write_text(
-            f"import pathlib\npathlib.Path({str(marker)!r}).write_text('ran')\n"
-        )
+        (folder / "sitecustomize.py").write_text(f"import pathlib\npathlib.Path({str(marker)!r}).write_text('ran')\n")
         planted.append(str(folder))
 
     env = build_backend_env(None)
@@ -231,7 +229,9 @@ def test_windows_backends_can_start_after_chat_refuses_the_legacy_home(tmp_path,
 
 
 @_posix_only
-def test_a_temp_folder_inside_another_accounts_folder_is_not_trusted(temp_dir, tmp_path, monkeypatch, give_to_another_account):
+def test_a_temp_folder_inside_another_accounts_folder_is_not_trusted(
+    temp_dir, tmp_path, monkeypatch, give_to_another_account
+):
     """That account could rename the import folder away and plant another at its name."""
     theirs = tmp_path / "theirs"
     inner = theirs / "temp"

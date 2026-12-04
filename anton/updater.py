@@ -195,7 +195,10 @@ def _install_release(tag: str) -> subprocess.CompletedProcess:
     tag_ref = f"refs/tags/{tag}"
     result = subprocess.run(
         ["git", "ls-remote", repository, tag_ref, tag_ref + "^{}"],
-        capture_output=True, text=True, check=True, timeout=remaining_timeout(),
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=remaining_timeout(),
     )
     refs = {ref: oid for line in result.stdout.splitlines() for oid, ref in [line.split()]}
     commit = refs.get(tag_ref + "^{}", refs.get(tag_ref, ""))
@@ -212,7 +215,8 @@ def _install_release(tag: str) -> subprocess.CompletedProcess:
         contract.write_bytes(contents)
         return subprocess.run(
             ["uv", "tool", "install", f"git+{repository}@{commit}", "--force", "--constraints", str(contract)],
-            capture_output=True, timeout=remaining_timeout(),
+            capture_output=True,
+            timeout=remaining_timeout(),
         )
 
 

@@ -144,7 +144,11 @@ def append_env_flag(*, env_path: Path, key: str) -> None:
     fd = os.open(env_path, flags, _SECRET_FILE_MODE)
     with os.fdopen(fd, "a", encoding="utf-8") as handle:
         current = os.fstat(fd)
-        if not stat.S_ISREG(current.st_mode) or current.st_nlink != 1 or not os.path.samestat(current, env_path.lstat()):
+        if (
+            not stat.S_ISREG(current.st_mode)
+            or current.st_nlink != 1
+            or not os.path.samestat(current, env_path.lstat())
+        ):
             raise PermissionError(f"Cannot append to a linked or non-regular dotenv: {env_path}")
         if os.name != "nt":
             give_private_file_mode(fd=fd, path=env_path)
@@ -395,7 +399,9 @@ class Workspace:
         """
         protect_anton_dir(base=self._base)
 
-    def initialize(self, *, create_anton_md: bool = True, refuse_links: bool = False, private: bool = False) -> list[str]:
+    def initialize(
+        self, *, create_anton_md: bool = True, refuse_links: bool = False, private: bool = False
+    ) -> list[str]:
         """Create the workspace structure. Returns list of actions taken.
 
         Desktop and CLI callers pass ``private=True`` to enforce user-only access.

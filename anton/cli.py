@@ -720,7 +720,9 @@ def _open_anton_dir(*, base: Path, shown: str) -> bool:
         key = os.path.normcase(os.path.realpath(base / ".anton"))
         if key not in _LEFT_AS_THEY_ARE:
             _LEFT_AS_THEY_ARE.add(key)
-            console.print(f"[anton.muted]  Could not make {escape(shown)} private, so it stays as it is: {escape(str(exc))}[/]")
+            console.print(
+                f"[anton.muted]  Could not make {escape(shown)} private, so it stays as it is: {escape(str(exc))}[/]"
+            )
         check_anton_entries(base=base, cut_names=False)
         return False
     return True

@@ -190,8 +190,7 @@ def test_a_filesystem_that_records_no_owner_is_used_with_a_warning(tmp_path, mon
     assert _mode(anton_dir) == 0o755
     assert workspace.load_env() == {"ANTON_TEST_KEPT": "1"}
     assert [
-        (r.levelno, getattr(r, "event", None), getattr(r, "reason", None))
-        for r in caplog.records if r.name == _HELPER
+        (r.levelno, getattr(r, "event", None), getattr(r, "reason", None)) for r in caplog.records if r.name == _HELPER
     ] == [(logging.WARNING, "private_folder_modes_not_kept", "owner_not_kept")]
     # The one-time walk ran too, comparing no owners, and left its marker.
     assert sorted(os.listdir(anton_dir)) == [".env", ".private-tree-checked", "anton.md", "artifacts", "memory"]
@@ -231,7 +230,9 @@ _NO_MODES_ERRNOS = sorted({errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.E
     ("fchmod", "reason"),
     [*((_refuse_chmod(code), errno.errorcode[code]) for code in _NO_MODES_ERRNOS), (_ignore_chmod, "mode_not_kept")],
 )
-def test_initialize_carries_on_where_the_filesystem_keeps_no_modes(tmp_path, monkeypatch, caplog, umask_022, fchmod, reason):
+def test_initialize_carries_on_where_the_filesystem_keeps_no_modes(
+    tmp_path, monkeypatch, caplog, umask_022, fchmod, reason
+):
     """No mode protects a folder there, so refusing would stop the user and no reader."""
     anton_dir = tmp_path / ".anton"
     anton_dir.mkdir()
@@ -246,8 +247,7 @@ def test_initialize_carries_on_where_the_filesystem_keeps_no_modes(tmp_path, mon
     assert (anton_dir / ".env").is_file()
     assert _mode(anton_dir) == 0o755
     assert [
-        (r.levelno, getattr(r, "event", None), getattr(r, "reason", None))
-        for r in caplog.records if r.name == _HELPER
+        (r.levelno, getattr(r, "event", None), getattr(r, "reason", None)) for r in caplog.records if r.name == _HELPER
     ] == [(logging.WARNING, "private_folder_modes_not_kept", reason)]
 
 
@@ -517,7 +517,9 @@ def test_windows_grants_the_user_by_sid_and_not_owner_rights(tmp_path, icacls_ca
     assert "OW" not in calls[-1][1]["sddl"] and "S-1-3-4" not in calls[-1][1]["sddl"]
 
 
-def test_windows_the_owner_only_list_replaces_every_grant_and_keeps_the_folders_deny_entries(tmp_path, icacls_calls, monkeypatch):
+def test_windows_the_owner_only_list_replaces_every_grant_and_keeps_the_folders_deny_entries(
+    tmp_path, icacls_calls, monkeypatch
+):
     """A grant to another account goes, whoever added it, and so does OWNER RIGHTS.
 
     The folder's own plain deny entries stay, first, since they only take
@@ -541,14 +543,18 @@ def test_windows_the_owner_only_list_replaces_every_grant_and_keeps_the_folders_
 
 
 @pytest.mark.parametrize("mark", [b"", b"\xff\xfe"], ids=["no-byte-order-mark", "byte-order-mark"])
-def test_windows_the_file_icacls_restores_from_keeps_the_folders_name_as_icacls_saved_it(tmp_path, icacls_calls, monkeypatch, mark):
+def test_windows_the_file_icacls_restores_from_keeps_the_folders_name_as_icacls_saved_it(
+    tmp_path, icacls_calls, monkeypatch, mark
+):
     """Only the list in the saved file changes, so ``/restore`` reads a file in the form icacls itself writes."""
 
     restored: list[bytes] = []
 
     def save(*, path, saved):
         # The read-back after the apply finds the list the restore set.
-        saved.write_bytes(restored[-1] if restored else mark + f"{path.name}\r\n{_INHERITED_SDDL}\r\n".encode("utf-16-le"))
+        saved.write_bytes(
+            restored[-1] if restored else mark + f"{path.name}\r\n{_INHERITED_SDDL}\r\n".encode("utf-16-le")
+        )
         return saved.read_bytes()
 
     def run(argv):
@@ -652,7 +658,9 @@ def test_windows_a_list_it_cannot_read_refuses_the_folder_before_any_change(tmp_
     ("owner", "accepted"),
     [(_USER, True), ("S-1-5-32-544", True), ("S-1-5-18", True), (_STRANGER, False)],
 )
-def test_windows_accepts_only_the_user_administrators_or_system_as_owner(tmp_path, icacls_calls, monkeypatch, owner, accepted):
+def test_windows_accepts_only_the_user_administrators_or_system_as_owner(
+    tmp_path, icacls_calls, monkeypatch, owner, accepted
+):
     """C:\\src lets any account create C:\\src\\app\\.anton first, and its owner keeps full control."""
     calls, _ = icacls_calls
     monkeypatch.setattr(f"{_HELPER}._windows_owner_sid", lambda *, path, follow: owner)
@@ -713,7 +721,11 @@ def test_windows_refuses_only_a_link_or_junction_reparse_tag(tmp_path, icacls_ca
         if os.fspath(path) != str(anton_dir):
             return st
         return SimpleNamespace(
-            st_mode=st.st_mode, st_ino=st.st_ino, st_dev=st.st_dev, st_uid=st.st_uid, st_nlink=st.st_nlink,
+            st_mode=st.st_mode,
+            st_ino=st.st_ino,
+            st_dev=st.st_dev,
+            st_uid=st.st_uid,
+            st_nlink=st.st_nlink,
             st_reparse_tag=tag,
         )
 
@@ -813,64 +825,67 @@ def machine_sid(monkeypatch):
     monkeypatch.setattr(f"{_HELPER}._machine_account_domain_sid", lambda: _MACHINE)
 
 
-@pytest.mark.parametrize(("sddl", "user_sid", "expected"), [
-    (_OWNER_ONLY, _USER, True),
-    (f"D:AI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})", _USER, False),
-    (f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})(A;OICIID;0x1200a9;;;BU)", _USER, False),
-    ("D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)", _USER, False),
-    ("D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;LA)", "S-1-5-21-1-2-3-500", True),
-    # The owner-only list replaces every other grant, whoever added it.
-    (
-        f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})(A;OICI;0x1200a9;;;S-1-5-21-9-9-9-1500)",
-        _USER,
-        False,
-    ),
-    (f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})(A;OICI;FA;;;OW)", _USER, False),
-    (
-        f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})"
-        "(OA;OICI;FA;bf967aba-0de6-11d0-a285-00aa003049e2;;S-1-5-21-9-9-9-1500)",
-        _USER,
-        False,
-    ),
-    # A deny entry only takes rights away, so it may name anyone.
-    (
-        f"D:PAI(D;OICI;FA;;;S-1-5-21-9-9-9-1500)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})",
-        _USER,
-        True,
-    ),
-    # A lesser grant to one of the three gives no other account anything.
-    (f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})(A;;0x1200a9;;;{_USER})", _USER, True),
-    # NP stops the grant one level down, which gives no other account anything.
-    (f"D:PAI(A;OICINP;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})", _USER, True),
-    # Windows writes full control as FA; a hex mask does not count.
-    (f"D:PAI(A;OICI;0x1f01ff;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})", _USER, False),
-    # SYSTEM and Administrators by their SIDs rather than the aliases Windows writes.
-    (f"D:PAI(A;OICI;FA;;;S-1-5-18)(A;OICI;FA;;;S-1-5-32-544)(A;OICI;FA;;;{_USER})", _USER, True),
-    # An entry with a condition sits in parentheses of its own, and could hold
-    # for any account. The list is read whole, so it fails the check wherever
-    # it sits, whether it allows or denies.
-    (
-        f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})(XA;OICI;FA;;;WD;(Member_of {{SID(WD)}}))",
-        _USER,
-        False,
-    ),
-    (
-        f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})"
-        "(ZA;OICI;FA;bf967aba-0de6-11d0-a285-00aa003049e2;;WD;(Member_of {SID(WD)}))",
-        _USER,
-        False,
-    ),
-    (
-        f"D:PAI(XA;OICI;FA;;;WD;(Member_of {{SID(WD)}}))(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})",
-        _USER,
-        False,
-    ),
-    (
-        f"D:PAI(XD;OICI;FA;;;WD;(Member_of {{SID(WD)}}))(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})",
-        _USER,
-        False,
-    ),
-])
+@pytest.mark.parametrize(
+    ("sddl", "user_sid", "expected"),
+    [
+        (_OWNER_ONLY, _USER, True),
+        (f"D:AI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})", _USER, False),
+        (f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})(A;OICIID;0x1200a9;;;BU)", _USER, False),
+        ("D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)", _USER, False),
+        ("D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;LA)", "S-1-5-21-1-2-3-500", True),
+        # The owner-only list replaces every other grant, whoever added it.
+        (
+            f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})(A;OICI;0x1200a9;;;S-1-5-21-9-9-9-1500)",
+            _USER,
+            False,
+        ),
+        (f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})(A;OICI;FA;;;OW)", _USER, False),
+        (
+            f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})"
+            "(OA;OICI;FA;bf967aba-0de6-11d0-a285-00aa003049e2;;S-1-5-21-9-9-9-1500)",
+            _USER,
+            False,
+        ),
+        # A deny entry only takes rights away, so it may name anyone.
+        (
+            f"D:PAI(D;OICI;FA;;;S-1-5-21-9-9-9-1500)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})",
+            _USER,
+            True,
+        ),
+        # A lesser grant to one of the three gives no other account anything.
+        (f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})(A;;0x1200a9;;;{_USER})", _USER, True),
+        # NP stops the grant one level down, which gives no other account anything.
+        (f"D:PAI(A;OICINP;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})", _USER, True),
+        # Windows writes full control as FA; a hex mask does not count.
+        (f"D:PAI(A;OICI;0x1f01ff;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})", _USER, False),
+        # SYSTEM and Administrators by their SIDs rather than the aliases Windows writes.
+        (f"D:PAI(A;OICI;FA;;;S-1-5-18)(A;OICI;FA;;;S-1-5-32-544)(A;OICI;FA;;;{_USER})", _USER, True),
+        # An entry with a condition sits in parentheses of its own, and could hold
+        # for any account. The list is read whole, so it fails the check wherever
+        # it sits, whether it allows or denies.
+        (
+            f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})(XA;OICI;FA;;;WD;(Member_of {{SID(WD)}}))",
+            _USER,
+            False,
+        ),
+        (
+            f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})"
+            "(ZA;OICI;FA;bf967aba-0de6-11d0-a285-00aa003049e2;;WD;(Member_of {SID(WD)}))",
+            _USER,
+            False,
+        ),
+        (
+            f"D:PAI(XA;OICI;FA;;;WD;(Member_of {{SID(WD)}}))(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})",
+            _USER,
+            False,
+        ),
+        (
+            f"D:PAI(XD;OICI;FA;;;WD;(Member_of {{SID(WD)}}))(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_USER})",
+            _USER,
+            False,
+        ),
+    ],
+)
 def test_an_owner_only_list_is_read_from_its_sddl(machine_sid, sddl, user_sid, expected):
     """Protected, nothing inherited, full control for SYSTEM, Administrators
     and the user, and no grant to anyone else, OWNER RIGHTS included."""
@@ -879,16 +894,19 @@ def test_an_owner_only_list_is_read_from_its_sddl(machine_sid, sddl, user_sid, e
     assert _sddl_is_owner_only(sddl=sddl, user_sid=user_sid) is expected
 
 
-@pytest.mark.parametrize(("sddl", "expected"), [
-    (f".anton\r\n{_OWNER_ONLY}\r\n", True),
-    (_OWNER_ONLY + "(A;;0x1200a9;;;LS)", False),
-    (_OWNER_ONLY.replace("D:PAI", "D:PAI(D;OICI;0x2;;;LS)"), True),
-    (_OWNER_ONLY.replace(_USER, _STRANGER), False),
-    # Flags are two-letter tokens: "CIOI" grants both and inherits, "OICIIO" is inherit-only.
-    (_OWNER_ONLY.replace("(A;OICI;FA;;;SY)", "(A;CIOI;FA;;;SY)"), True),
-    (_OWNER_ONLY.replace("(A;OICI;FA;;;SY)", "(A;OICIIO;FA;;;SY)"), False),
-    ("not an access list", False),
-])
+@pytest.mark.parametrize(
+    ("sddl", "expected"),
+    [
+        (f".anton\r\n{_OWNER_ONLY}\r\n", True),
+        (_OWNER_ONLY + "(A;;0x1200a9;;;LS)", False),
+        (_OWNER_ONLY.replace("D:PAI", "D:PAI(D;OICI;0x2;;;LS)"), True),
+        (_OWNER_ONLY.replace(_USER, _STRANGER), False),
+        # Flags are two-letter tokens: "CIOI" grants both and inherits, "OICIIO" is inherit-only.
+        (_OWNER_ONLY.replace("(A;OICI;FA;;;SY)", "(A;CIOI;FA;;;SY)"), True),
+        (_OWNER_ONLY.replace("(A;OICI;FA;;;SY)", "(A;OICIIO;FA;;;SY)"), False),
+        ("not an access list", False),
+    ],
+)
 def test_an_owner_only_list_is_read_from_what_icacls_saves(sddl, expected):
     from anton.utils.private_dir import _sddl_is_owner_only
 
@@ -905,12 +923,15 @@ def test_a_grant_to_any_alias_but_the_three_owners_is_not_owner_only(alias):
     assert _sddl_is_owner_only(sddl=f"{_OWNER_ONLY}(A;OICI;0x1200a9;;;{alias})", user_sid=_USER) is False
 
 
-@pytest.mark.parametrize("current", [
-    "",
-    _INHERITED_SDDL,
-    "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)",
-    f"D:PAI(D;OICI;0x2;;;LS)(A;OICI;0x1200a9;;;LS)(A;OICI;FA;;;{_USER})(XA;;FA;;;WD;(Member_of {{SID(BA)}}))",
-])
+@pytest.mark.parametrize(
+    "current",
+    [
+        "",
+        _INHERITED_SDDL,
+        "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)",
+        f"D:PAI(D;OICI;0x2;;;LS)(A;OICI;0x1200a9;;;LS)(A;OICI;FA;;;{_USER})(XA;;FA;;;WD;(Member_of {{SID(BA)}}))",
+    ],
+)
 def test_the_owner_only_list_passes_its_own_check(current):
     """Otherwise every start would apply it again, and walk .anton again."""
     from anton.utils.private_dir import _sddl_is_owner_only, owner_only_sddl
@@ -993,7 +1014,9 @@ def test_a_plain_deny_entry_after_an_entry_with_a_condition_stays(kind):
     ],
     ids=["entry-never-closes", "condition-never-closes", "text-after-the-entries"],
 )
-def test_windows_a_list_it_cannot_read_whole_refuses_the_folder_before_any_change(tmp_path, icacls_calls, monkeypatch, saved):
+def test_windows_a_list_it_cannot_read_whole_refuses_the_folder_before_any_change(
+    tmp_path, icacls_calls, monkeypatch, saved
+):
     """The apply keeps the folder's plain deny entries, so it never builds a list from one it read only in part."""
     calls, _ = icacls_calls
     _current_list(monkeypatch, saved)
@@ -1004,13 +1027,16 @@ def test_windows_a_list_it_cannot_read_whole_refuses_the_folder_before_any_chang
     assert calls == []
 
 
-@pytest.mark.parametrize(("sid", "alias", "expected"), [
-    ("S-1-5-21-1-2-3-500", "LA", True),
-    ("S-1-5-21-1-2-3-501", "LG", True),
-    ("S-1-5-21-1-2-3-1001", "LA", False),
-    # A domain account with RID 500 or 501 is not the local one SDDL names LA or LG.
-    ("S-1-5-21-9-9-9-500", "LA", False),
-])
+@pytest.mark.parametrize(
+    ("sid", "alias", "expected"),
+    [
+        ("S-1-5-21-1-2-3-500", "LA", True),
+        ("S-1-5-21-1-2-3-501", "LG", True),
+        ("S-1-5-21-1-2-3-1001", "LA", False),
+        # A domain account with RID 500 or 501 is not the local one SDDL names LA or LG.
+        ("S-1-5-21-9-9-9-500", "LA", False),
+    ],
+)
 def test_an_owner_only_list_reads_the_users_sddl_alias(machine_sid, sid, alias, expected):
     """SDDL writes the built-in Administrator of this machine, as a CI runner runs, as LA."""
     from anton.utils.private_dir import _sddl_is_owner_only
@@ -1039,7 +1065,9 @@ def test_the_list_written_for_system_or_administrators_passes_as_windows_writes_
     [("S-1-5-21-9-9-9-501", "LG", False), ("S-1-5-21-1-2-3-500", "LA", True)],
     ids=["domain-guest", "local-administrator"],
 )
-def test_a_read_grant_to_la_or_lg_counts_as_the_users_only_for_an_account_of_this_machine(machine_sid, user, alias, expected):
+def test_a_read_grant_to_la_or_lg_counts_as_the_users_only_for_an_account_of_this_machine(
+    machine_sid, user, alias, expected
+):
     """LG on a domain user's folder grants this machine's Guest, another account, though the user's RID is 501 too."""
     from anton.utils.private_dir import _sddl_is_owner_only
 
@@ -1053,7 +1081,10 @@ def test_la_and_lg_name_no_one_where_the_machines_sid_cannot_be_read(monkeypatch
 
     monkeypatch.setattr(f"{_HELPER}._machine_account_domain_sid", lambda: None)
 
-    assert _sddl_is_owner_only(sddl="D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;LA)", user_sid="S-1-5-21-1-2-3-500") is False
+    assert (
+        _sddl_is_owner_only(sddl="D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;LA)", user_sid="S-1-5-21-1-2-3-500")
+        is False
+    )
 
 
 def test_the_system_folder_comes_from_windows_and_not_the_environment(monkeypatch):
@@ -1070,8 +1101,13 @@ def test_the_system_folder_comes_from_windows_and_not_the_environment(monkeypatc
     monkeypatch.setattr(
         f"{_HELPER}._win32",
         lambda: private_dir._Win32(
-            ctypes=ctypes, kernel32=kernel32, advapi32=None, file_information=None, file_id_information=None,
-            file_rename_information=None, file_basic_information=None,
+            ctypes=ctypes,
+            kernel32=kernel32,
+            advapi32=None,
+            file_information=None,
+            file_id_information=None,
+            file_rename_information=None,
+            file_basic_information=None,
         ),
     )
     monkeypatch.setenv("SystemRoot", "C:\\Planted")
@@ -1164,7 +1200,9 @@ def test_windows_the_walk_names_an_entry_whose_owner_it_cannot_read(tmp_path, ic
     _deep_file(tmp_path / ".anton")
     monkeypatch.setattr(f"{_HELPER}._windows_owner_sid", _owner_unreadable_for("data.csv"))
 
-    with pytest.raises(PermissionError, match=re.escape(f"could not read who owns {_DEEP}, so it may belong to another account")):
+    with pytest.raises(
+        PermissionError, match=re.escape(f"could not read who owns {_DEEP}, so it may belong to another account")
+    ):
         Workspace(tmp_path).initialize(private=True)
 
 
@@ -1174,7 +1212,9 @@ def test_windows_a_marker_another_account_owns_is_refused_by_the_walk(tmp_path, 
     (anton_dir / _TREE_MARKER).write_text(_MARKER_BODY)
     monkeypatch.setattr(f"{_HELPER}._windows_owner_sid", _owner_for(_TREE_MARKER, _STRANGER))
 
-    with pytest.raises(PermissionError, match=re.escape(f"{os.path.join('.anton', _TREE_MARKER)} belongs to another account")):
+    with pytest.raises(
+        PermissionError, match=re.escape(f"{os.path.join('.anton', _TREE_MARKER)} belongs to another account")
+    ):
         Workspace(tmp_path).initialize(private=True)
 
 
@@ -1188,7 +1228,9 @@ def test_windows_a_marker_whose_owner_it_cannot_read_is_refused(tmp_path, icacls
 
     with pytest.raises(
         PermissionError,
-        match=re.escape(f"could not read who owns {os.path.join('.anton', _TREE_MARKER)}, so it may belong to another account"),
+        match=re.escape(
+            f"could not read who owns {os.path.join('.anton', _TREE_MARKER)}, so it may belong to another account"
+        ),
     ):
         Workspace(tmp_path).initialize(private=True)
 
@@ -1211,7 +1253,11 @@ def test_windows_the_walk_enters_no_junction(tmp_path, icacls_calls, monkeypatch
         if os.fspath(path) not in (str(junction), str(_long_path(junction))):
             return st
         return SimpleNamespace(
-            st_mode=st.st_mode, st_ino=st.st_ino, st_dev=st.st_dev, st_uid=st.st_uid, st_nlink=st.st_nlink,
+            st_mode=st.st_mode,
+            st_ino=st.st_ino,
+            st_dev=st.st_dev,
+            st_uid=st.st_uid,
+            st_nlink=st.st_nlink,
             st_reparse_tag=0xA0000003,
         )
 
@@ -1223,11 +1269,14 @@ def test_windows_the_walk_enters_no_junction(tmp_path, icacls_calls, monkeypatch
     assert (anton_dir / _TREE_MARKER).is_file()
 
 
-@pytest.mark.parametrize(("path", "opened"), [
-    ("C:\\src\\app\\.anton", "\\\\?\\C:\\src\\app\\.anton"),
-    ("\\\\server\\share\\app\\.anton", "\\\\?\\UNC\\server\\share\\app\\.anton"),
-    ("\\\\?\\C:\\src\\app\\.anton", "\\\\?\\C:\\src\\app\\.anton"),
-])
+@pytest.mark.parametrize(
+    ("path", "opened"),
+    [
+        ("C:\\src\\app\\.anton", "\\\\?\\C:\\src\\app\\.anton"),
+        ("\\\\server\\share\\app\\.anton", "\\\\?\\UNC\\server\\share\\app\\.anton"),
+        ("\\\\?\\C:\\src\\app\\.anton", "\\\\?\\C:\\src\\app\\.anton"),
+    ],
+)
 def test_a_windows_path_is_opened_past_260_characters(path, opened):
     """The walk opens each entry with the prefix that lifts MAX_PATH, a share's path included."""
     from anton.utils.private_dir import _extended_windows_path
@@ -1244,7 +1293,9 @@ def _probe_cannot_be_made(*, folder, st):
     [(lambda *, folder, st: _STRANGER, False), (lambda *, folder, st: _USER, True), (_probe_cannot_be_made, True)],
     ids=["share-reports-the-server-for-the-users-file-too", "users-file-is-the-users", "no-file-can-be-made"],
 )
-def test_windows_a_foreign_owner_is_tested_with_a_file_anton_makes(tmp_path, icacls_calls, monkeypatch, caplog, probe, refused):
+def test_windows_a_foreign_owner_is_tested_with_a_file_anton_makes(
+    tmp_path, icacls_calls, monkeypatch, caplog, probe, refused
+):
     """A non-domain SMB or NAS share reports the server's own SIDs as every owner, such as Samba's S-1-22-1-<uid>.
 
     On a network volume anton makes a file in the folder and reads its
@@ -1277,13 +1328,16 @@ def test_windows_a_foreign_owner_is_tested_with_a_file_anton_makes(tmp_path, ica
         assert (anton_dir / _TREE_MARKER).is_file()
         assert [
             (r.levelno, getattr(r, "event", None), getattr(r, "reason", None))
-            for r in caplog.records if r.name == _HELPER
+            for r in caplog.records
+            if r.name == _HELPER
         ] == [(logging.WARNING, "private_folder_modes_not_kept", "owner_not_kept")]
     assert calls == []
 
 
 @pytest.mark.parametrize(("probe", "refused"), [(_STRANGER, False), (_USER, True)])
-def test_windows_an_entry_with_a_foreign_owner_is_tested_with_a_file_anton_makes(tmp_path, icacls_calls, monkeypatch, probe, refused):
+def test_windows_an_entry_with_a_foreign_owner_is_tested_with_a_file_anton_makes(
+    tmp_path, icacls_calls, monkeypatch, probe, refused
+):
     """The same test for an entry whose folder is the user's: refused only where the user's own new file is the user's."""
     anton_dir = tmp_path / ".anton"
     anton_dir.mkdir()
@@ -1301,7 +1355,9 @@ def test_windows_an_entry_with_a_foreign_owner_is_tested_with_a_file_anton_makes
 
 
 @_posix_only
-def test_windows_a_folder_swapped_for_a_link_before_the_file_anton_makes_is_refused(tmp_path, icacls_calls, monkeypatch):
+def test_windows_a_folder_swapped_for_a_link_before_the_file_anton_makes_is_refused(
+    tmp_path, icacls_calls, monkeypatch
+):
     """Another account that made .anton first can put a link to its own share at the name before that file is made.
 
     The file then lands on the share, which reports the server's SID for it
@@ -1423,7 +1479,9 @@ def test_windows_the_file_anton_makes_must_land_in_the_folder_it_checked(
         path = opened[handle]
         st = os.lstat(path if os.path.lexists(path) else path.parent)
         information = reference._obj
-        information.dwFileAttributes = (0x10 if stat.S_ISDIR(st.st_mode) else 0) | (0x400 if stat.S_ISLNK(st.st_mode) else 0)
+        information.dwFileAttributes = (0x10 if stat.S_ISDIR(st.st_mode) else 0) | (
+            0x400 if stat.S_ISLNK(st.st_mode) else 0
+        )
         information.dwVolumeSerialNumber = share_serial if path.is_relative_to(share) else local_serial
         information.nFileIndexHigh = (st.st_ino >> 32) & 0xFFFFFFFF
         information.nFileIndexLow = st.st_ino & 0xFFFFFFFF
@@ -1438,7 +1496,9 @@ def test_windows_the_file_anton_makes_must_land_in_the_folder_it_checked(
 
     win = SimpleNamespace(
         ctypes=SimpleNamespace(
-            **vars(ctypes), WinError=lambda code=None: OSError(errno.EACCES, f"winerror {code}"), get_last_error=lambda: 0
+            **vars(ctypes),
+            WinError=lambda code=None: OSError(errno.EACCES, f"winerror {code}"),
+            get_last_error=lambda: 0,
         ),
         kernel32=SimpleNamespace(
             CreateFileW=create_file,
@@ -1477,14 +1537,18 @@ def test_windows_the_file_anton_makes_must_land_in_the_folder_it_checked(
                 workspace.make_anton_dir_private()
 
     assert calls == []
-    assert [getattr(r, "reason", None) for r in caplog.records if r.name == _HELPER] == (["owner_not_kept"] if accepted else [])
+    assert [getattr(r, "reason", None) for r in caplog.records if r.name == _HELPER] == (
+        ["owner_not_kept"] if accepted else []
+    )
     # Each case opened something on the share, so none passes by never reaching it.
     assert any(path.is_relative_to(share) for path in opened.values())
 
 
 @_posix_only
 @pytest.mark.parametrize("owned", ["folder", "entry"])
-def test_windows_a_foreign_owner_on_a_local_volume_is_refused_with_no_file_made(tmp_path, icacls_calls, monkeypatch, caplog, owned):
+def test_windows_a_foreign_owner_on_a_local_volume_is_refused_with_no_file_made(
+    tmp_path, icacls_calls, monkeypatch, caplog, owned
+):
     """On NTFS the file anton would make inherits the folder's list, which the folder's owner controls.
 
     That owner could open the file and make itself its owner before anton
@@ -1533,7 +1597,9 @@ def test_windows_a_foreign_owner_on_a_local_volume_is_refused_with_no_file_made(
 
     win = SimpleNamespace(
         ctypes=SimpleNamespace(
-            **vars(ctypes), WinError=lambda code=None: OSError(errno.EACCES, f"winerror {code}"), get_last_error=lambda: 0
+            **vars(ctypes),
+            WinError=lambda code=None: OSError(errno.EACCES, f"winerror {code}"),
+            get_last_error=lambda: 0,
         ),
         kernel32=SimpleNamespace(
             CreateFileW=create_file,
@@ -1585,7 +1651,9 @@ def test_only_a_network_volume_gets_the_file_anton_makes(nt_path, remote):
 
 
 @pytest.mark.parametrize("name", ["data.csv", ".env"], ids=["walk", "entries"])
-def test_windows_an_owner_it_cannot_read_passes_where_the_volume_records_no_owner(tmp_path, icacls_calls, monkeypatch, name):
+def test_windows_an_owner_it_cannot_read_passes_where_the_volume_records_no_owner(
+    tmp_path, icacls_calls, monkeypatch, name
+):
     """On a share that reports the server's SIDs as every owner, a denied owner read tells no account's entry from another's, as on POSIX."""
     anton_dir = tmp_path / ".anton"
     _deep_file(anton_dir)
@@ -1667,9 +1735,19 @@ class _SharingViolation(PermissionError):
     ("through_link", "cause"),
     [
         (False, _IO_ERROR),
-        (False, _SharingViolation(errno.EACCES, "The process cannot access the file because it is being used by another process")),
+        (
+            False,
+            _SharingViolation(
+                errno.EACCES, "The process cannot access the file because it is being used by another process"
+            ),
+        ),
         (True, _IO_ERROR),
-        (True, _SharingViolation(errno.EACCES, "The process cannot access the file because it is being used by another process")),
+        (
+            True,
+            _SharingViolation(
+                errno.EACCES, "The process cannot access the file because it is being used by another process"
+            ),
+        ),
     ],
     ids=["entry-io-error", "entry-sharing-violation", "link-target-io-error", "link-target-sharing-violation"],
 )
@@ -1704,11 +1782,15 @@ def test_windows_an_entry_owner_read_that_fails_once_refuses_and_says_to_try_aga
     monkeypatch.setattr(f"{_HELPER}._windows_owner_sid", owner_sid)
     monkeypatch.setattr(cli_mod, "_LEFT_AS_THEY_ARE", set())
     printed: list[str] = []
-    monkeypatch.setattr(cli_mod, "console", SimpleNamespace(print=lambda *args, **_options: printed.extend(map(str, args))))
+    monkeypatch.setattr(
+        cli_mod, "console", SimpleNamespace(print=lambda *args, **_options: printed.extend(map(str, args)))
+    )
     shown = os.path.join(".anton", ".env")
     checked = f"the file {shown} links to" if through_link else shown
 
-    with pytest.raises(PermissionError, match=re.escape(f"anton could not finish checking {checked} (") + ".*Try again"):
+    with pytest.raises(
+        PermissionError, match=re.escape(f"anton could not finish checking {checked} (") + ".*Try again"
+    ):
         cli_mod._open_anton_dir(base=tmp_path, shown=str(anton_dir))
 
     assert failed == [env]
@@ -1719,7 +1801,9 @@ def test_windows_an_entry_owner_read_that_fails_once_refuses_and_says_to_try_aga
 
 
 @pytest.mark.parametrize("folder", ["memory", "skills"])
-def test_windows_a_folder_whose_listing_fails_once_refuses_and_says_to_try_again(tmp_path, icacls_calls, monkeypatch, folder):
+def test_windows_a_folder_whose_listing_fails_once_refuses_and_says_to_try_again(
+    tmp_path, icacls_calls, monkeypatch, folder
+):
     """An entry left unlisted is an entry left unchecked, so the folder isn't used as it is.
 
     The folder already has the owner-only list, so using it as it is would
@@ -1742,7 +1826,9 @@ def test_windows_a_folder_whose_listing_fails_once_refuses_and_says_to_try_again
     def fail_once(path):
         if Path(os.fspath(path)) == listed and not failed:
             failed.append(listed)
-            raise OSError(errno.EIO, "The request could not be performed because of an I/O device error", os.fspath(path))
+            raise OSError(
+                errno.EIO, "The request could not be performed because of an I/O device error", os.fspath(path)
+            )
 
     def listdir(path="."):
         fail_once(path)
@@ -1757,10 +1843,14 @@ def test_windows_a_folder_whose_listing_fails_once_refuses_and_says_to_try_again
     monkeypatch.setattr(os, "scandir", scandir)
     monkeypatch.setattr(cli_mod, "_LEFT_AS_THEY_ARE", set())
     printed: list[str] = []
-    monkeypatch.setattr(cli_mod, "console", SimpleNamespace(print=lambda *args, **_options: printed.extend(map(str, args))))
+    monkeypatch.setattr(
+        cli_mod, "console", SimpleNamespace(print=lambda *args, **_options: printed.extend(map(str, args)))
+    )
 
     with pytest.raises(
-        PermissionError, match=re.escape(f"anton could not finish checking what {os.path.join('.anton', folder)} holds (") + ".*Try again"
+        PermissionError,
+        match=re.escape(f"anton could not finish checking what {os.path.join('.anton', folder)} holds (")
+        + ".*Try again",
     ):
         cli_mod._open_anton_dir(base=tmp_path, shown=str(anton_dir))
 
@@ -1801,16 +1891,21 @@ def test_windows_an_entry_that_fails_to_read_once_refuses_and_says_to_try_again(
     def fail_once(path, *args, **kwargs):
         if Path(os.fspath(path)) == read and not failed:
             failed.append(read)
-            raise OSError(errno.EIO, "The request could not be performed because of an I/O device error", os.fspath(path))
+            raise OSError(
+                errno.EIO, "The request could not be performed because of an I/O device error", os.fspath(path)
+            )
         return real_reader(path, *args, **kwargs)
 
     monkeypatch.setattr(os, reader, fail_once)
     monkeypatch.setattr(cli_mod, "_LEFT_AS_THEY_ARE", set())
     printed: list[str] = []
-    monkeypatch.setattr(cli_mod, "console", SimpleNamespace(print=lambda *args, **_options: printed.extend(map(str, args))))
+    monkeypatch.setattr(
+        cli_mod, "console", SimpleNamespace(print=lambda *args, **_options: printed.extend(map(str, args)))
+    )
 
     with pytest.raises(
-        PermissionError, match=re.escape(f"anton could not finish checking {os.path.join('.anton', entry)} (") + ".*Try again"
+        PermissionError,
+        match=re.escape(f"anton could not finish checking {os.path.join('.anton', entry)} (") + ".*Try again",
     ):
         cli_mod._open_anton_dir(base=tmp_path, shown=str(anton_dir))
 
@@ -1822,7 +1917,9 @@ def test_windows_an_entry_that_fails_to_read_once_refuses_and_says_to_try_again(
 
 
 @pytest.mark.parametrize("when", ["before-the-list", "after-the-list"])
-def test_windows_an_error_leaves_the_folder_as_it_is_only_while_its_list_is_open(tmp_path, icacls_calls, monkeypatch, when):
+def test_windows_an_error_leaves_the_folder_as_it_is_only_while_its_list_is_open(
+    tmp_path, icacls_calls, monkeypatch, when
+):
     """A Windows folder has no mode, so the CLI reads its list, as it reads a POSIX folder's mode, before it uses the folder as it is.
 
     An error raised before the owner-only list is applied leaves the folder
@@ -1855,13 +1952,17 @@ def test_windows_an_error_leaves_the_folder_as_it_is_only_while_its_list_is_open
     def lstat(path, *args, **kwargs):
         if Path(os.fspath(path)) == anton_dir and bool(applied) == (when == "after-the-list") and not failed:
             failed.append(when)
-            raise OSError(errno.EIO, "The request could not be performed because of an I/O device error", os.fspath(path))
+            raise OSError(
+                errno.EIO, "The request could not be performed because of an I/O device error", os.fspath(path)
+            )
         return real_lstat(path, *args, **kwargs)
 
     monkeypatch.setattr(os, "lstat", lstat)
     monkeypatch.setattr(cli_mod, "_LEFT_AS_THEY_ARE", set())
     printed: list[str] = []
-    monkeypatch.setattr(cli_mod, "console", SimpleNamespace(print=lambda *args, **_options: printed.extend(map(str, args))))
+    monkeypatch.setattr(
+        cli_mod, "console", SimpleNamespace(print=lambda *args, **_options: printed.extend(map(str, args)))
+    )
 
     if when == "after-the-list":
         with pytest.raises(OSError, match="I/O device error") as raised:
@@ -1878,7 +1979,9 @@ def test_windows_an_error_leaves_the_folder_as_it_is_only_while_its_list_is_open
 @pytest.mark.parametrize(
     "unknown", ["list-unreadable", "account-unreadable", pytest.param("linked-home", marks=_posix_only)]
 )
-def test_windows_an_error_after_the_list_refuses_a_folder_not_known_to_be_open(tmp_path, icacls_calls, monkeypatch, unknown):
+def test_windows_an_error_after_the_list_refuses_a_folder_not_known_to_be_open(
+    tmp_path, icacls_calls, monkeypatch, unknown
+):
     """An error raised once the owner-only list is applied leaves the folder as it is only when its list is known to be open.
 
     "list-unreadable": ``icacls /save`` fails. "account-unreadable": the
@@ -1931,13 +2034,17 @@ def test_windows_an_error_after_the_list_refuses_a_folder_not_known_to_be_open(t
         # The check, after the list, that the folder is still the one anton checked.
         if applied and not failed and Path(os.fspath(path)) == listed:
             failed.append(listed)
-            raise OSError(errno.EIO, "The request could not be performed because of an I/O device error", os.fspath(path))
+            raise OSError(
+                errno.EIO, "The request could not be performed because of an I/O device error", os.fspath(path)
+            )
         return real_lstat(path, *args, **kwargs)
 
     monkeypatch.setattr(os, "lstat", lstat)
     monkeypatch.setattr(cli_mod, "_LEFT_AS_THEY_ARE", set())
     printed: list[str] = []
-    monkeypatch.setattr(cli_mod, "console", SimpleNamespace(print=lambda *args, **_options: printed.extend(map(str, args))))
+    monkeypatch.setattr(
+        cli_mod, "console", SimpleNamespace(print=lambda *args, **_options: printed.extend(map(str, args)))
+    )
 
     with pytest.raises(OSError, match="I/O device error") as raised:
         cli_mod._open_anton_dir(base=base, shown=str(base / ".anton"))
@@ -1993,7 +2100,9 @@ def _refuse_once_after_the_list(monkeypatch, *, folder: Path, how: str) -> tuple
         def lstat(path, *args, **kwargs):
             if applied and not failed and Path(os.fspath(path)) == folder:
                 failed.append(how)
-                raise OSError(errno.EIO, "The request could not be performed because of an I/O device error", os.fspath(path))
+                raise OSError(
+                    errno.EIO, "The request could not be performed because of an I/O device error", os.fspath(path)
+                )
             return real_lstat(path, *args, **kwargs)
 
         monkeypatch.setattr(os, "lstat", lstat)
@@ -2007,7 +2116,9 @@ def _refuse_once_after_the_list(monkeypatch, *, folder: Path, how: str) -> tuple
 
 
 @pytest.mark.parametrize("how", sorted(_REFUSED_AFTER_THE_LIST))
-def test_windows_a_start_refused_after_the_list_leaves_no_marker_for_the_next_start(tmp_path, icacls_calls, monkeypatch, how):
+def test_windows_a_start_refused_after_the_list_leaves_no_marker_for_the_next_start(
+    tmp_path, icacls_calls, monkeypatch, how
+):
     """The start that gives a reopened .anton the owner-only list takes the user's old markers away just before it applies the list.
 
     The check after the list refuses that start. With the folder moved away
@@ -2027,7 +2138,9 @@ def test_windows_a_start_refused_after_the_list_leaves_no_marker_for_the_next_st
     applied, move_back = _refuse_once_after_the_list(monkeypatch, folder=anton_dir, how=how)
     monkeypatch.setattr(cli_mod, "_LEFT_AS_THEY_ARE", set())
     printed: list[str] = []
-    monkeypatch.setattr(cli_mod, "console", SimpleNamespace(print=lambda *args, **_options: printed.extend(map(str, args))))
+    monkeypatch.setattr(
+        cli_mod, "console", SimpleNamespace(print=lambda *args, **_options: printed.extend(map(str, args)))
+    )
 
     with pytest.raises(OSError, match=_REFUSED_AFTER_THE_LIST[how]):
         cli_mod._open_anton_dir(base=anton_dir.parent, shown=str(anton_dir))
@@ -2076,14 +2189,18 @@ def test_windows_a_linked_home_refused_after_the_list_leaves_no_marker_for_the_n
     assert not [name for name in os.listdir(target) if name.startswith(HARD_LINKS_CUT_MARKER)]
     monkeypatch.setattr(cli_mod, "_LEFT_AS_THEY_ARE", set())
     printed: list[str] = []
-    monkeypatch.setattr(cli_mod, "console", SimpleNamespace(print=lambda *args, **_options: printed.extend(map(str, args))))
+    monkeypatch.setattr(
+        cli_mod, "console", SimpleNamespace(print=lambda *args, **_options: printed.extend(map(str, args)))
+    )
     assert cli_mod._secure_anton_home() is False
     assert [line for line in printed if f"{_DEEP} belongs to another account" in line], printed
     assert applied == [str(target)]
 
 
 @pytest.mark.parametrize("list_reapplied", [True, False], ids=["list-reapplied", "list-already-owner-only"])
-def test_windows_a_marker_counts_only_where_the_list_was_already_owner_only(tmp_path, icacls_calls, monkeypatch, list_reapplied):
+def test_windows_a_marker_counts_only_where_the_list_was_already_owner_only(
+    tmp_path, icacls_calls, monkeypatch, list_reapplied
+):
     """A copy with Explorer or a restore gives .anton the destination's grants and keeps the user's own marker.
 
     Windows checks no mode, so that marker still is the user's. Another
@@ -2148,7 +2265,9 @@ def test_windows_a_refused_list_or_account_says_what_to_do(tmp_path, icacls_call
     assert message.split(": '")[0].endswith(advice), message
 
 
-def test_windows_a_marker_it_cannot_read_the_owner_of_is_refused_beside_the_users_own(tmp_path, icacls_calls, monkeypatch):
+def test_windows_a_marker_it_cannot_read_the_owner_of_is_refused_beside_the_users_own(
+    tmp_path, icacls_calls, monkeypatch
+):
     """The user's marker at the second name stops the walk, so only the marker rule is left to refuse the first."""
     anton_dir = tmp_path / ".anton"
     anton_dir.mkdir()
@@ -2160,7 +2279,9 @@ def test_windows_a_marker_it_cannot_read_the_owner_of_is_refused_beside_the_user
 
     with pytest.raises(
         PermissionError,
-        match=re.escape(f"could not read who owns {os.path.join('.anton', _TREE_MARKER)}, so it may belong to another account"),
+        match=re.escape(
+            f"could not read who owns {os.path.join('.anton', _TREE_MARKER)}, so it may belong to another account"
+        ),
     ):
         Workspace(tmp_path).initialize(private=True)
 
@@ -2189,7 +2310,9 @@ def test_windows_a_file_anton_cannot_give_a_single_name_refuses_the_folder(
 
     monkeypatch.setattr(tempfile, "mkstemp", mkstemp)
     printed: list[str] = []
-    monkeypatch.setattr(cli_mod, "console", SimpleNamespace(print=lambda *args, **_options: printed.extend(map(str, args))))
+    monkeypatch.setattr(
+        cli_mod, "console", SimpleNamespace(print=lambda *args, **_options: printed.extend(map(str, args)))
+    )
 
     with pytest.raises(PermissionError) as raised:
         cli_mod._open_anton_dir(base=tmp_path, shown=str(anton_dir))
@@ -2326,9 +2449,7 @@ def test_windows_every_call_refuses_a_link_in_the_profiles_home_to_another_accou
     )
     private_dir.set_private_home(enabled=True)
     assert private_dir.keeps_profile_list(path=anton_dir)
-    refused = re.escape(
-        f"{os.path.join('.anton', 'memory')} is a link to a file anton can't confirm is yours"
-    )
+    refused = re.escape(f"{os.path.join('.anton', 'memory')} is a link to a file anton can't confirm is yours")
 
     for _ in range(2):
         with pytest.raises(PermissionError, match=refused):
@@ -2619,7 +2740,9 @@ _DEEP = os.path.join(".anton", "artifacts", "report", "data.csv")
 
 @_posix_only
 @pytest.mark.parametrize("entry", ["file", "link"])
-def test_the_walk_refuses_an_entry_another_account_owns_two_levels_down(tmp_path, give_to_another_account, umask_022, entry):
+def test_the_walk_refuses_an_entry_another_account_owns_two_levels_down(
+    tmp_path, give_to_another_account, umask_022, entry
+):
     """Under umask 002 a teammate could leave a file or a link anywhere in an open .anton."""
     anton_dir = tmp_path / ".anton"
     if entry == "file":
@@ -2677,7 +2800,9 @@ def test_the_walk_refuses_a_link_root_owns_two_levels_down(tmp_path):
     if not stat.S_ISLNK(st.st_mode) or st.st_uid != 0:
         pytest.skip("/etc/localtime is not a link root owns here")
 
-    with pytest.raises(PermissionError, match=re.escape(f"{os.path.join('.anton', 'artifacts', 'report', 'zone')} belongs to root")):
+    with pytest.raises(
+        PermissionError, match=re.escape(f"{os.path.join('.anton', 'artifacts', 'report', 'zone')} belongs to root")
+    ):
         Workspace(tmp_path).initialize(private=True)
 
     assert not (tmp_path / ".anton" / _TREE_MARKER).exists()
@@ -2685,7 +2810,9 @@ def test_the_walk_refuses_a_link_root_owns_two_levels_down(tmp_path):
 
 @_posix_only
 @pytest.mark.parametrize(
-    ("links", "mode"), [("unprotected_hard_links", 0o644), ("protected_hard_links", 0o664)], ids=["any-account", "group-writable"]
+    ("links", "mode"),
+    [("unprotected_hard_links", 0o644), ("protected_hard_links", 0o664)],
+    ids=["any-account", "group-writable"],
 )
 def test_the_walk_gives_a_file_with_a_second_name_deep_inside_a_single_name(tmp_path, request, umask_022, links, mode):
     """On macOS any account can link a file it can read; under protected_hardlinks a group member can link one it can write."""
@@ -2796,7 +2923,9 @@ def test_a_marker_whose_write_fails_leaves_no_file_at_its_name(tmp_path, monkeyp
         )
 
     assert os.listdir(folder) == []
-    assert [getattr(r, "event", None) for r in caplog.records if r.name == _HELPER] == ["private_tree_marker_not_written"]
+    assert [getattr(r, "event", None) for r in caplog.records if r.name == _HELPER] == [
+        "private_tree_marker_not_written"
+    ]
     monkeypatch.setattr(os, "fdopen", real_fdopen)
     check_private_tree_once(
         folder=folder, shown_from=tmp_path, marker=_TREE_MARKER, closed_this_run=False, close_folders=True
@@ -2857,7 +2986,9 @@ def test_a_marker_counts_only_in_a_folder_that_was_already_private(tmp_path, uma
 
 
 @_posix_only
-def test_a_marker_in_a_reopened_folder_leaves_another_accounts_file_refused(tmp_path, give_to_another_account, umask_022):
+def test_a_marker_in_a_reopened_folder_leaves_another_accounts_file_refused(
+    tmp_path, give_to_another_account, umask_022
+):
     """The same case with a real owner: nobody owns a file two levels down in a .anton reopened with its old marker."""
     anton_dir = tmp_path / ".anton"
     planted = _deep_file(anton_dir)
@@ -2893,7 +3024,9 @@ def test_a_closing_start_the_entry_check_refuses_leaves_no_marker_for_the_next_s
     os.chmod(marker, 0o600)
     os.chmod(anton_dir, 0o755)
 
-    with pytest.raises(PermissionError, match=re.escape(f"{os.path.join('.anton', 'anton.md')} belongs to another account")):
+    with pytest.raises(
+        PermissionError, match=re.escape(f"{os.path.join('.anton', 'anton.md')} belongs to another account")
+    ):
         Workspace(tmp_path).initialize(private=True)
 
     assert _mode(anton_dir) == 0o700
@@ -2990,7 +3123,9 @@ def test_an_old_marker_a_closing_start_cannot_take_away_refuses_the_folder(tmp_p
 @pytest.mark.parametrize(
     ("body", "mode"), [(_MARKER_BODY, 0o664), ("# notes\n", 0o600)], ids=["group-writable", "not-a-marker"]
 )
-def test_a_file_of_the_users_renamed_to_the_marker_leaves_the_walk_to_run(tmp_path, umask_022, unprotected_hard_links, body, mode):
+def test_a_file_of_the_users_renamed_to_the_marker_leaves_the_walk_to_run(
+    tmp_path, umask_022, unprotected_hard_links, body, mode
+):
     """Renaming needs only write access to the folder, which another account had while .anton was open.
 
     It can't make the user's file 0600 or write the marker's body into a 0600
@@ -3463,7 +3598,9 @@ def test_the_walk_refuses_an_entry_it_cannot_read(tmp_path, umask_022):
     try:
         with pytest.raises(
             PermissionError,
-            match=re.escape(f"anton could not read {os.path.join('.anton', 'artifacts', 'sealed')}, so it may belong to another account"),
+            match=re.escape(
+                f"anton could not read {os.path.join('.anton', 'artifacts', 'sealed')}, so it may belong to another account"
+            ),
         ):
             Workspace(tmp_path).initialize(private=True)
     finally:
@@ -3510,7 +3647,8 @@ def test_the_walk_checks_a_mounted_folders_owner_and_never_enters_it(tmp_path, u
 
     if mount_owner == "another-account":
         with pytest.raises(
-            PermissionError, match=re.escape(f"{os.path.join('.anton', 'artifacts', 'mounted')} belongs to another account")
+            PermissionError,
+            match=re.escape(f"{os.path.join('.anton', 'artifacts', 'mounted')} belongs to another account"),
         ):
             Workspace(tmp_path).initialize(private=True)
         assert not (anton_dir / _TREE_MARKER).exists()
@@ -3574,7 +3712,9 @@ def test_the_walk_closes_each_folder_it_enters_to_other_accounts(tmp_path, monke
     ],
     ids=["keeps-no-modes", "another-error", "mode-not-kept"],
 )
-def test_closing_a_folder_follows_the_chmod_rule_of_the_folder_itself(tmp_path, umask_022, monkeypatch, caplog, failure, warned):
+def test_closing_a_folder_follows_the_chmod_rule_of_the_folder_itself(
+    tmp_path, umask_022, monkeypatch, caplog, failure, warned
+):
     """A chmod error that says the filesystem keeps no modes warns once and lets the walk go on; any other stops it.
 
     So does a chmod that succeeds while the folder still reads its old mode
@@ -3612,7 +3752,9 @@ def test_closing_a_folder_follows_the_chmod_rule_of_the_folder_itself(tmp_path, 
 
 
 @_posix_only
-def test_the_walk_still_cuts_where_the_filesystem_records_no_owner(tmp_path, monkeypatch, umask_022, unprotected_hard_links):
+def test_the_walk_still_cuts_where_the_filesystem_records_no_owner(
+    tmp_path, monkeypatch, umask_022, unprotected_hard_links
+):
     """Every entry there reports the same foreign uid, so owners are not compared, but a second name is still cut."""
     anton_dir = tmp_path / ".anton"
     shared = _deep_file(anton_dir)
@@ -3737,7 +3879,13 @@ def _scratchpad_kept_unproven(caplog) -> list[logging.LogRecord]:
         (0o646, {"USER"}, True),
         (0o664, None, True),
     ],
-    ids=["group-of-the-user-alone", "group-with-another-member", "group-of-administrators", "others-can-write", "group-unknown"],
+    ids=[
+        "group-of-the-user-alone",
+        "group-with-another-member",
+        "group-of-administrators",
+        "others-can-write",
+        "group-unknown",
+    ],
 )
 def test_a_project_walk_removes_scratchpad_folders_only_on_proven_exposure(
     tmp_path, umask_022, caplog, account_directory, mode, members, removed
@@ -3768,7 +3916,9 @@ def test_a_project_walk_removes_scratchpad_folders_only_on_proven_exposure(
 
 
 @_posix_only
-def test_a_project_walk_removes_scratchpad_folders_that_hold_another_accounts_file(tmp_path, umask_022, seen_with, caplog):
+def test_a_project_walk_removes_scratchpad_folders_that_hold_another_accounts_file(
+    tmp_path, umask_022, seen_with, caplog
+):
     """Another account can write its own file, whatever the file's mode, so the folders go instead of the walk refusing the project."""
     anton_dir = tmp_path / ".anton"
     session, _ = _scratchpad_folders(anton_dir)
@@ -3812,7 +3962,9 @@ def test_a_scratchpad_folder_another_account_owns_is_exposed_by_its_owner_before
                 Workspace(tmp_path).initialize(private=True)
             else:
                 shown = re.escape(os.path.join(".anton", "scratchpad-sessions"))
-                with pytest.raises(PermissionError, match=f"anton could not remove {shown}, which other accounts could write"):
+                with pytest.raises(
+                    PermissionError, match=f"anton could not remove {shown}, which other accounts could write"
+                ):
                     Workspace(tmp_path).initialize(private=True)
 
         assert not _scratchpad_kept_unproven(caplog)
@@ -3840,7 +3992,9 @@ def test_a_scratchpad_entry_the_walk_cannot_read_is_not_proven_and_keeps_the_fol
     (locked / "inside.pkl").write_bytes(b"saved namespace")
     locked.chmod(mode)
     try:
-        with caplog.at_level(logging.WARNING, logger=_HELPER), pytest.raises(PermissionError, match="anton could not read"):
+        with caplog.at_level(logging.WARNING, logger=_HELPER), pytest.raises(
+            PermissionError, match="anton could not read"
+        ):
             Workspace(tmp_path).initialize(private=True)
 
         assert session.read_bytes() == b"saved namespace"
@@ -4017,7 +4171,9 @@ def test_a_walk_where_linux_gives_no_mount_id_finishes_by_devices_alone(tmp_path
 
 @_linux_only
 @pytest.mark.parametrize("scratchpad", [False, True], ids=["walk", "scratchpad-check"])
-def test_a_walk_whose_fdinfo_read_fails_otherwise_is_refused_and_leaves_no_marker(tmp_path, monkeypatch, umask_022, scratchpad):
+def test_a_walk_whose_fdinfo_read_fails_otherwise_is_refused_and_leaves_no_marker(
+    tmp_path, monkeypatch, umask_022, scratchpad
+):
     """Any other error is no "unknown": an ID missing for one folder beside another's would read as a mount, and the walk would pass it unchecked.
 
     The folder is refused with the walk's own message, which says to try
@@ -4065,7 +4221,9 @@ def test_a_scratchpad_folder_the_walk_cannot_remove_refuses_the_folder_and_the_n
     monkeypatch.setattr(private_dir, "_remove_tree_at", fail)
     shown = os.path.join(".anton", "scratchpad-sessions")
 
-    with pytest.raises(PermissionError, match=re.escape(f"anton could not remove {shown}, which other accounts could write")):
+    with pytest.raises(
+        PermissionError, match=re.escape(f"anton could not remove {shown}, which other accounts could write")
+    ):
         Workspace(tmp_path).initialize(private=True)
 
     assert session.read_bytes() == b"saved namespace"
@@ -4077,7 +4235,9 @@ def test_a_scratchpad_folder_the_walk_cannot_remove_refuses_the_folder_and_the_n
 
 
 @_posix_only
-def test_a_scratchpad_folder_the_walk_cannot_read_refuses_the_folder_and_says_to_try_again(tmp_path, umask_022, monkeypatch):
+def test_a_scratchpad_folder_the_walk_cannot_read_refuses_the_folder_and_says_to_try_again(
+    tmp_path, umask_022, monkeypatch
+):
     """An error such as EIO says nothing about who could write the folder, so it neither keeps nor removes it."""
     anton_dir = tmp_path / ".anton"
     session, _ = _scratchpad_folders(anton_dir)
@@ -4198,7 +4358,9 @@ def test_the_named_entry_check_reads_a_file_through_the_open_it_judged(tmp_path,
 
 
 @pytest.mark.parametrize("opened_owner", [_USER, _STRANGER])
-def test_on_windows_the_named_entry_check_reads_a_file_only_when_its_open_is_the_users(tmp_path, monkeypatch, opened_owner):
+def test_on_windows_the_named_entry_check_reads_a_file_only_when_its_open_is_the_users(
+    tmp_path, monkeypatch, opened_owner
+):
     """Windows reads an owner by path at the look, so the read compares the owner of the file its open reached too."""
     from anton.utils import private_dir
 
@@ -4510,7 +4672,11 @@ def _rename_win32(*, renamed: int, read_only: bool) -> tuple[SimpleNamespace, li
     win = SimpleNamespace(
         # Windows's ctypes has its own WinError and get_last_error, which these replace.
         ctypes=SimpleNamespace(
-            **{**vars(ctypes), "WinError": lambda code=None: OSError(errno.EACCES, f"winerror {code}"), "get_last_error": lambda: 87}
+            **{
+                **vars(ctypes),
+                "WinError": lambda code=None: OSError(errno.EACCES, f"winerror {code}"),
+                "get_last_error": lambda: 87,
+            }
         ),
         kernel32=SimpleNamespace(
             CreateFileW=lambda name, access, *_rest: calls.append(("open", name, access)) or 7,
@@ -4540,11 +4706,17 @@ def test_windows_replaces_a_file_through_its_handle_read_only_or_not(tmp_path, m
     _replace_on_windows(win=win, source=source, target=target)
 
     # On Windows each path has the prefix that lifts the 260-character limit.
-    assert calls == [("open", str(_long_path(source)), 0x00010000), ("rename", 22, 0x41, str(_long_path(target))), ("close", 7)]
+    assert calls == [
+        ("open", str(_long_path(source)), 0x00010000),
+        ("rename", 22, 0x41, str(_long_path(target))),
+        ("close", 7),
+    ]
 
 
 @pytest.mark.parametrize("replaced", [True, False], ids=["replaced", "replace-failed"])
-def test_windows_without_file_rename_info_ex_clears_the_read_only_attribute_for_the_replace(tmp_path, monkeypatch, replaced):
+def test_windows_without_file_rename_info_ex_clears_the_read_only_attribute_for_the_replace(
+    tmp_path, monkeypatch, replaced
+):
     """Without FileRenameInfoEx the target loses its read-only attribute for os.replace, and gets it back when that fails."""
     from anton.utils.private_dir import _long_path, _replace_on_windows
 
@@ -4602,7 +4774,11 @@ class _WindowsFiles:
         return SimpleNamespace(
             # Windows's ctypes has its own WinError and get_last_error, which these replace.
             ctypes=SimpleNamespace(
-                **{**vars(ctypes), "WinError": lambda code=None: OSError(errno.EACCES, f"winerror {code}"), "get_last_error": lambda: 5}
+                **{
+                    **vars(ctypes),
+                    "WinError": lambda code=None: OSError(errno.EACCES, f"winerror {code}"),
+                    "get_last_error": lambda: 5,
+                }
             ),
             kernel32=SimpleNamespace(
                 CreateFileW=self._create_file,
@@ -5135,7 +5311,9 @@ def test_windows_the_owner_only_list_keeps_a_deny_entry_on_the_folder(users_read
 
 
 @_windows_only
-def test_windows_the_apply_leaves_the_list_of_a_folder_a_junction_in_anton_leads_to_alone(users_readable_project, tmp_path):
+def test_windows_the_apply_leaves_the_list_of_a_folder_a_junction_in_anton_leads_to_alone(
+    users_readable_project, tmp_path
+):
     """Windows passes the new list's grants down to every entry below .anton, and a junction there is one of them.
 
     ``icacls /restore`` sets the folder's list in one call, and Windows then
@@ -5237,7 +5415,9 @@ def test_a_refused_project_anton_ends_the_command_with_a_message(tmp_path, monke
     monkeypatch.setattr(Workspace, "initialize", refuse)
     monkeypatch.setattr(cli_mod, "_open_anton_dir", refuse)
     printed: list[str] = []
-    monkeypatch.setattr(cli_mod, "console", SimpleNamespace(print=lambda *args, **_options: printed.extend(map(str, args))))
+    monkeypatch.setattr(
+        cli_mod, "console", SimpleNamespace(print=lambda *args, **_options: printed.extend(map(str, args)))
+    )
     settings = SimpleNamespace(workspace_path=tmp_path, memory_dir=str(anton_dir / "episodes"))
 
     with pytest.raises(typer.Exit) as raised:

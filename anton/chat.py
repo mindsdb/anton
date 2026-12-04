@@ -1387,7 +1387,9 @@ def _persist_first_run_done(console: Console, settings) -> None:
     try:
         append_env_flag(env_path=anton_home() / ".env", key="ANTON_FIRST_RUN_DONE")
     except OSError as exc:
-        console.print(f"[anton.muted]  anton could not save that the first run is done, so it runs again next time: {escape(str(exc))}[/]")
+        console.print(
+            f"[anton.muted]  anton could not save that the first run is done, so it runs again next time: {escape(str(exc))}[/]"
+        )
     settings.first_run_done = True
 
 
