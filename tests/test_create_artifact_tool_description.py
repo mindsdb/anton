@@ -34,7 +34,9 @@ def test_a_presentation_is_a_web_page_unless_the_user_asks_for_a_file():
         assert "html-app" in text
         assert ".pptx" in text
     assert "slide decks and presentations" in CREATE_ARTIFACT_TOOL.description
-    assert "only when the user asks for that format" in CREATE_ARTIFACT_TOOL.description
+    assert "only when the user asks for PowerPoint or .pptx" in CREATE_ARTIFACT_TOOL.description
+    # Only presentations: Word and Excel files keep their own rules.
+    assert ".docx" not in CREATE_ARTIFACT_TOOL.description.split("- document:")[1].split("\n")[0]
     assert "Presentations, decks and slides" in ARTIFACTS_PROMPT
 
 
