@@ -364,13 +364,28 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
     yield ToolOutcome("\n".join(lines), ok=True)
 
 
-EDIT_ARTIFACT_PROMPT = """EDITING AN EXISTING ARTIFACT:
-For any change to an existing registered artifact (style, label, chart, filter, sort, \
-bug fix, or failed browser check), call `edit_artifact(slug, task)` directly — `slug` \
-may be the artifact's name (no `list_artifacts` needed first). Do not patch artifact \
+# The editor only rewrites files: it cannot query a source, and it restores a
+# page's embedded data (observed_data.bind's block) unchanged on save. So a
+# request for new data is the agent's own work. The quick-edit bar's router
+# sends the same requests to the agent (artifact_editor/router.py).
+DATA_REFRESH_RULE = (
+    "`edit_artifact` cannot query a source, fetch new data or change an artifact's embedded data "
+    "(window.ARTIFACT_DATA): it keeps that data as it is. To refresh an artifact's data, or to add rows, "
+    "periods, columns or metrics its data does not have, query the source yourself in the scratchpad, then "
+    "write the new data into the artifact's files there: the JSON in the page's "
+    '<script id="cowork-observed-json" data-cowork-observed> element, and observed-data.json when the folder '
+    "has one, keeping their keys and shape. Never hand a data refresh to `edit_artifact`; call it afterwards "
+    "only if the page itself must change."
+)
+
+EDIT_ARTIFACT_PROMPT = f"""EDITING AN EXISTING ARTIFACT:
+For any change to how an existing registered artifact looks or works (style, label, chart, \
+filter, sort, bug fix, or failed browser check), call `edit_artifact(slug, task)` directly — \
+`slug` may be the artifact's name (no `list_artifacts` needed first). Do not patch artifact \
 files in the scratchpad first or rebuild with `generate_artifact` unless a full rebuild \
 is requested. Registered artifacts only — never for plain project files (edit those in \
-the scratchpad)."""
+the scratchpad).
+{DATA_REFRESH_RULE}"""
 
 # An unverified full-stack edit where the user sees the app only through its
 # published preview, which shows the old version until the next publish.
@@ -390,7 +405,8 @@ def _tool():
             "Edit an existing registered artifact in place (restyle, relabel, filter/sort/chart changes, "
             "bug fixes, or failed browser-check repairs). Reads, patches, browser-checks, and rolls back "
             "on failure in one call. Use instead of scratchpad patching or `generate_artifact` (unless "
-            "rebuilding). Registered artifacts only — never for plain project files."
+            "rebuilding). Registered artifacts only — never for plain project files. Cannot fetch or change "
+            "the artifact's data: refresh data yourself in the scratchpad."
         ),
         input_schema={
             "type": "object",
@@ -440,18 +456,21 @@ SECTION_ROUTES: tuple[tuple[str, str], ...] = (
         "For a small edit, read and patch only the relevant content in place;\n"
         "report_tools.update/insert can update an existing report. For a substantial\n"
         "rebuild, use generate_artifact with the existing slug and requested change.",
-        "For any change short of a rebuild (a style, label, text, filter, sort,\n"
-        "chart or bug fix, or a repair after a failed browser check), call\n"
+        "For any change to the page short of a rebuild (a style, label, text, filter,\n"
+        "sort, chart or bug fix, or a repair after a failed browser check), call\n"
         "edit_artifact(slug, task): it edits, checks and repairs the page in one call;\n"
         "do not read and patch the files in the scratchpad first, and pass the\n"
-        "artifact's name as `slug` when you do not know the slug. For a substantial\n"
+        "artifact's name as `slug` when you do not know the slug. Refreshing or\n"
+        "adding data is not an edit: query it yourself and write it in the scratchpad,\n"
+        "as EDITING AN EXISTING ARTIFACT says. For a substantial\n"
         "rebuild, use generate_artifact with the existing slug and requested change.",
     ),
     # prompts.ARTIFACTS_PROMPT step 4 and its browser_check_failed exception
     (
         "Read the files you will change with `read_text_file`, then edit them in the scratchpad.",
         "Change it with `edit_artifact(slug, task)`, which edits, checks and repairs it in one call; do not "
-        "read and patch its files in the scratchpad first.",
+        "read and patch its files in the scratchpad first. Refreshing or adding data is not an edit: query it "
+        "yourself and write it in the scratchpad, as EDITING AN EXISTING ARTIFACT says.",
     ),
     (
         "you repair it in a scratchpad cell as its `instruction` says.",

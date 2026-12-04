@@ -168,6 +168,27 @@ def test_every_artifacts_section_routes_edits_to_the_editor():
             assert old not in routed
 
 
+def test_a_data_refresh_is_kept_out_of_the_editor_wherever_edits_are_routed_to_it():
+    """The editor cannot query a source and restores a page's embedded data on
+    save, so a refresh handed to it fails. Every place that sends edits to it
+    says a refresh is the agent's own scratchpad work."""
+    from anton.core.llm import prompts
+    from anton.core.llm.static_artifact_prompt import ARTIFACTS, ARTIFACTS_PUBLISHED_APPS, STATIC_ARTIFACTS
+    from anton.core.tools.edit_artifact import DATA_REFRESH_RULE, EDIT_ARTIFACT_TOOL
+    from anton.core.tools.generate_artifact.observed_data import DATA_ID, MARKER
+
+    assert DATA_REFRESH_RULE in EDIT_ARTIFACT_TOOL.prompt
+    assert "Never hand a data refresh to `edit_artifact`" in DATA_REFRESH_RULE
+    # The rule names the element observed_data.bind writes, so the agent finds it.
+    assert DATA_ID in DATA_REFRESH_RULE and MARKER in DATA_REFRESH_RULE
+    assert "refresh data yourself in the scratchpad" in EDIT_ARTIFACT_TOOL.description
+    for section in (ARTIFACTS, STATIC_ARTIFACTS, ARTIFACTS_PUBLISHED_APPS, prompts.ARTIFACTS_PROMPT,
+                    prompts.STATIC_ARTIFACTS_PROMPT, prompts.ARTIFACTS_PROMPT_PUBLISHED_APPS):
+        routed = " ".join(route_section_to_editor(section).split())
+        if "edit_artifact(slug, task)" in routed:
+            assert "Refreshing or adding data is not an edit" in routed
+
+
 def _tool_names(session) -> list[str]:
     session._build_tools()
     return [tool.name for tool in session.tool_registry.get_tool_defs()]
@@ -186,6 +207,7 @@ async def test_session_offers_the_editor_and_routes_generate(make_session, tmp_p
     prompt = await on._build_system_prompt("make the chart blue")
     assert "edit_artifact(slug, task)" in prompt
     assert "EDITING AN EXISTING ARTIFACT" in prompt
+    assert "Never hand a data refresh to `edit_artifact`" in prompt
 
     off = make_session(workspace=workspace, settings=CoreSettings(artifact_editor="off"))
     assert "edit_artifact" not in _tool_names(off)
