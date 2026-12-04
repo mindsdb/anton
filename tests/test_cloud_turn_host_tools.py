@@ -599,3 +599,50 @@ def test_a_builder_that_takes_no_bridge_still_runs():
         return _FakeSession()
 
     assert _run_turn(TURN, builder)[-1]["kind"] == "turn_completed"
+
+
+async def test_host_tool_drains_result_arriving_during_timed_out_progress_yield():
+    from anton.cloud_turn.host_tools import RESULT_KIND
+
+    emitted: list[dict] = []
+    ht = CloudHostTools(emitted.append)
+
+    def emit_and_enqueue_progress(ev: dict) -> None:
+        emitted.append(ev)
+        ht.deliver({"kind": PROGRESS_KIND, "call_id": ev["call_id"], "text": "almost done"})
+
+    ht._emit = emit_and_enqueue_progress
+    gen = ht.call("my_tool", {"x": 1}, timeout_s=0.0)
+    item1 = await gen.__anext__()
+    assert isinstance(item1, ToolProgress)
+    ht.deliver({
+        "kind": RESULT_KIND,
+        "call_id": emitted[0]["call_id"],
+        "seq": 0,
+        "last": True,
+        "ok": True,
+        "text": "FINAL_ANSWER",
+    })
+    item2 = await gen.__anext__()
+    assert isinstance(item2, ToolOutcome)
+    assert item2.ok is True and item2.content == "FINAL_ANSWER"
+
+
+async def test_host_tool_progress_after_the_deadline_does_not_extend_the_call():
+    emitted: list[dict] = []
+    ht = CloudHostTools(emitted.append)
+
+    def emit_and_enqueue_progress(ev: dict) -> None:
+        emitted.append(ev)
+        ht.deliver({"kind": PROGRESS_KIND, "call_id": ev["call_id"], "text": "p0"})
+
+    ht._emit = emit_and_enqueue_progress
+    gen = ht.call("my_tool", {"x": 1}, timeout_s=0.0)
+    assert isinstance(await gen.__anext__(), ToolProgress)
+    # More progress lands while suspended at the yield: it must not keep the call alive.
+    for text in ("p1", "p2"):
+        ht.deliver({"kind": PROGRESS_KIND, "call_id": emitted[0]["call_id"], "text": text})
+    outcome = await gen.__anext__()
+    assert isinstance(outcome, ToolOutcome) and outcome.ok is False
+    with pytest.raises(StopAsyncIteration):
+        await gen.__anext__()

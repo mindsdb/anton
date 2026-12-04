@@ -335,7 +335,7 @@ async def _stream_turn(
         if req.interactive and stdin is not None:
             # Before the build: the build is what registers `ask_user`, and a
             # question must never be asked with nothing reading its answer.
-            elicitor = CloudElicitor(wire)
+            elicitor = CloudElicitor(wire, defer_already_answered=True)
             build = functools.partial(builder, req, elicitor=elicitor)
         if req.preview_checks and stdin is not None and _accepts(builder, "preview_checker"):
             # The user's open preview checks an edited artifact; the host
@@ -352,19 +352,29 @@ async def _stream_turn(
             # adds mid-task (ENG-4194) arrives here too. Lines that land before
             # `addons.attach` below are refused (see cloud_turn/addons.py).
             # Only the hooks this turn has go in as keywords, so a turn
-            # without them calls the reader exactly as before.
+            # without them calls the reader with positional args as before.
             hooks: dict = {}
             closers: list[Callable[[], None]] = []
+            if elicitor is not None:
+                closers.append(elicitor.close)
             if preview_checks is not None:
                 hooks["deliver_check"] = preview_checks.deliver
                 closers.append(preview_checks.close)
             if host_tools is not None:
                 hooks["deliver_host_tool"] = host_tools.deliver
                 closers.append(host_tools.close)
-            if closers:
-                hooks["on_close"] = functools.partial(_run_all, closers)
-            start_answer_reader(stdin, asyncio.get_running_loop(),
-                                elicitor.deliver if elicitor else None, addons.deliver, **hooks)
+            on_close = functools.partial(_run_all, closers) if closers else None
+            if hooks:
+                if on_close is not None:
+                    hooks["on_close"] = on_close
+                start_answer_reader(stdin, asyncio.get_running_loop(),
+                                    elicitor.deliver if elicitor else None, addons.deliver, **hooks)
+            elif on_close is not None:
+                start_answer_reader(stdin, asyncio.get_running_loop(),
+                                    elicitor.deliver if elicitor else None, addons.deliver, None, on_close)
+            else:
+                start_answer_reader(stdin, asyncio.get_running_loop(),
+                                    elicitor.deliver if elicitor else None, addons.deliver)
         # build_cloud_chat_session() can block synchronously for several
         # seconds (a turn-key OAuth token fetch per connector) — run it off
         # the event loop thread so the heartbeat ticker above keeps firing
@@ -472,6 +482,8 @@ async def _stream_turn(
             elif isinstance(event, StreamAskUserAnswered):
                 logger.info("ask_user closed: %s status=%s", event.id, event.answer.status)
                 wire(ask_user_answered_event(event, elicitor))
+                if elicitor is not None:
+                    elicitor.flush_deferred_rejections(event.id)
             elif isinstance(event, StreamComplete):
                 logger.info("model response complete")
                 # Round boundary: cowork's formatter separates rounds with a
@@ -582,9 +594,15 @@ async def _stream_turn(
             failed["required_tier"] = exc.required_tier
         with contextlib.suppress(Exception):
             addons.return_unread()  # before the terminal: cowork stops reading at it
+        if elicitor is not None:
+            # No `ask_user_answered` will follow now; cowork stops reading at the terminal.
+            with contextlib.suppress(Exception):
+                elicitor.flush_deferred_rejections()
         wire(failed)
         terminal_emitted = True
     finally:
+        if elicitor is not None:
+            elicitor.close()  # wakes any open question
         if preview_checks is not None:
             preview_checks.close()  # a check still waiting reads as unanswered
         if host_tools is not None:

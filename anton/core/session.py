@@ -6464,6 +6464,9 @@ class ChatSession:
            cancelled while we are suspended at a ``yield``, our ``finally``
            only runs on finalization, which GC would otherwise defer.
         """
+        if self.emitter is None:
+            yield ("result", await coro)
+            return
         task = asyncio.create_task(coro)
         # Bound before the try: the `finally` cancels it, and if the first
         # `ensure_future` below raised, an unbound name there would turn the
@@ -8149,7 +8152,7 @@ class ChatSession:
                                     await agen.aclose()
                                 # See the twin drain on the general branch
                                 # below.
-                                while not self.emitter.empty():
+                                while self.emitter is not None and not self.emitter.empty():
                                     yield self.emitter.get_nowait()
                                 result_text = _outcome.content
                                 tool_ok = _outcome.ok
@@ -8204,7 +8207,7 @@ class ChatSession:
                                 # An ordinary in-loop yield, deliberately NOT in a
                                 # `finally`: you cannot yield from an async
                                 # generator's finally.
-                                while not self.emitter.empty():
+                                while self.emitter is not None and not self.emitter.empty():
                                     yield self.emitter.get_nowait()
                                 result_text = _outcome.content
                                 tool_ok = _outcome.ok
