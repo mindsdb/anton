@@ -770,3 +770,17 @@ async def test_without_staging_a_cell_gets_no_staging_lines(root):
     error = f"OSError: [Errno 30] Read-only file system: '{root / 'x-1' / 'a'}'"
 
     assert await after_cell_lines(session, resolve_artifact_store(session), cell_error=error) == []
+
+
+def test_a_checkout_after_a_lost_metadata_file_keeps_the_turns_edits(session, root, staging):
+    from anton.core.artifacts import ArtifactStore
+
+    slug = ArtifactStore(root).create(name="Sales", description="d", type="dataset").slug
+    store = resolve_artifact_store(session)
+    folder = store.checkout(slug).folder
+    (folder / "data.csv").write_text("new")
+    (folder / "metadata.json").unlink()
+
+    assert store.checkout(slug).folder == folder  # e.g. TurnPages putting a page back
+
+    assert (folder / "metadata.json").is_file() and (folder / "data.csv").read_text() == "new"

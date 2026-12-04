@@ -363,8 +363,13 @@ class StagingArea:
         key = self.key(slug)
         folder = self._root / key
         if self.is_marked(key):
-            if (folder / METADATA_FILENAME).is_file() and not folder.is_symlink():
-                return CheckoutResult(folder)
+            if folder.is_dir() and not folder.is_symlink():
+                if not (folder / METADATA_FILENAME).is_file():
+                    # A cell removed only the store's file: put it back from
+                    # the base so the turn's edits survive this checkout.
+                    self.restore_metadata(key)
+                if (folder / METADATA_FILENAME).is_file():
+                    return CheckoutResult(folder)
             # A cell removed the staged copy. A `_save` into an empty folder
             # would send every other file as deleted, so start over from the
             # shared folder.

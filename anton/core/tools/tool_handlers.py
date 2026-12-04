@@ -1821,7 +1821,16 @@ async def handle_launch_backend(session: "ChatSession", tc_input: dict) -> ToolO
     if isinstance(result, str):
         return SideEffectResult.failed(result, reason="launch_failed")
 
-    store.update(slug, port=result["port"])
+    import asyncio
+
+    from anton.core.artifacts.staging import CheckoutRefused
+
+    try:
+        # With staging this checks the artifact out first: off the event loop,
+        # and a refused copy must not fail a launch that already succeeded.
+        await asyncio.to_thread(store.update, slug, port=result["port"])
+    except CheckoutRefused:
+        _log.warning("could not save the port of %s: checkout refused", slug, exc_info=True)
     url = result.get("url", "")
     return SideEffectResult(
         success=True,
