@@ -25,6 +25,21 @@ def test_description_still_tells_non_web_types_to_write_files_directly():
     assert "write the files yourself" in CREATE_ARTIFACT_TOOL.description
 
 
+def test_a_presentation_is_a_web_page_unless_the_user_asks_for_a_file():
+    """ENG-5106: a deck read as a document became a .pptx by default. Both
+    places that tell the agent which type to register say a presentation is
+    an html-app, and an Office file only on request."""
+    for text in (CREATE_ARTIFACT_TOOL.description, ARTIFACTS_PROMPT):
+        assert "presentation" in text
+        assert "html-app" in text
+        assert ".pptx" in text
+    assert "slide decks and presentations" in CREATE_ARTIFACT_TOOL.description
+    assert "only when the user asks for PowerPoint or .pptx" in CREATE_ARTIFACT_TOOL.description
+    # Only presentations: Word and Excel files keep their own rules.
+    assert ".docx" not in CREATE_ARTIFACT_TOOL.description.split("`document`")[1].split("`dataset`")[0]
+    assert "Presentations, decks and slides" in ARTIFACTS_PROMPT
+
+
 _PUBLISH_FILE_PATH = PUBLISH_TOOL.input_schema["properties"]["file_path"]["description"]
 
 

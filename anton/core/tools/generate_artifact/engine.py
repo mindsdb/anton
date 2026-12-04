@@ -70,52 +70,60 @@ logger = logging.getLogger(__name__)
 MAX_ROUNDS = 20
 
 
-# Rejections specific to the file-body protocol (see sub_tools.extract_file_body).
-# Every one of them says "nothing was written": the model's next move depends on
+# A `write_file` that wrote nothing says so: the model's next move depends on
 # whether the file moved, and leaving that to inference is how `mode="a"`
 # duplicates content.
-#
-# The truncation wording lives in `extract_file_body` instead of here, because
-# only the parser knows whether the end marker is missing because the reply was
-# cut off or because the model forgot the line — and those need opposite
-# instructions (re-send smaller vs. add one line).
-
-_BODY_WITHOUT_CALL_MSG = (
-    "Your reply contained a file body but no `write_file` call, so nothing was "
-    "written. Both halves are required: the body as text between the markers, "
-    "and the call naming the path. The body you just produced is still in the "
-    "conversation above — do NOT repeat it. Just make the `write_file` call "
-    "for it now."
+_WRITE_CUT_OFF_MSG = (
+    "Error: your reply was cut off inside this `write_file` call, so its "
+    "`content` is incomplete and nothing was written.\n\n"
+    "In your NEXT REPLY send a SHORTER part: one `write_file` call "
+    "whose `content` holds that part. Append the remainder with "
+    "`mode=\"a\"` in the reply after that.\n\n"
+    "Do NOT announce the part instead of sending it: a reply without the "
+    "`write_file` call writes nothing, however it is introduced."
+)
+_WRITE_MALFORMED_MSG = (
+    "Error: the arguments of this `write_file` call are not valid JSON, so "
+    "nothing was written. Re-send the call with the same `path` and the "
+    "complete `content`."
+)
+_WRITE_NO_CONTENT_MSG = (
+    "Error: this `write_file` call has no `content`, so nothing was written. "
+    "Put the file text in the `content` argument."
+)
+_WRITE_SKIPPED_AFTER_FAILED_MSG = (
+    "Not written: an earlier `write_file` in this reply wrote nothing, and "
+    "this part would land after the gap. Re-send the failed part first, then "
+    "this one, in order."
+)
+_FINISH_REFUSED_WRITE_FAILED_MSG = (
+    "Not accepted: a `write_file` in this reply wrote nothing, so the file "
+    "is not complete on disk. Fix that call first, then call `finish`."
 )
 
-# Answers the OTHER tool calls of a reply that carried a body but no
-# `write_file`: every `tool_use` in the history needs its `tool_result`, or the
-# next request is rejected by the provider (Anthropic: orphan tool_use; OpenAI:
-# assistant tool_calls without the tool messages). `finish` in particular is
-# refused rather than accepted — see the branch that uses these.
-_NOT_RUN_BODY_UNWRITTEN_MSG = (
-    "Not executed: this reply carried a file body without a `write_file` "
-    "call, so nothing was written and no other call ran. Make the "
-    "`write_file` call for that body first."
-)
-_FINISH_REFUSED_BODY_UNWRITTEN_MSG = (
-    "Not accepted: this reply carried a file body without a `write_file` "
-    "call, so the file is not on disk yet. Make the `write_file` call for "
-    "that body, then call `finish`."
-)
 
-_ONE_WRITE_PER_REPLY_MSG = (
-    "Error: more than one `write_file` in this reply, and a reply carries only "
-    "one file body, so nothing was written. Write one file (or one appended "
-    "part) per reply."
-)
+def _write_file_problem(tc, *, truncated: bool) -> str | None:
+    """Why a `write_file` call must write nothing, or None when it can run.
 
-_CONTENT_ARG_MSG = (
-    "Error: `write_file` takes no `content` argument, so nothing was written. "
-    f"Put the file content in your reply as text between "
-    f"`{sub_tools.FILE_BEGIN_MARKER}` and `{sub_tools.FILE_END_MARKER}`, and "
-    "call `write_file` with the path only."
-)
+    `repaired` means the arguments ended mid-value and the repair pass closed
+    them: the dict parses, but its `content` is the cut-off part of a file,
+    and writing it would put a truncated file on disk with nothing saying so.
+    It is itself the sign of a cut, so it gets the shorter-part advice even
+    from a provider that reports no usage or finish reason. A truncated
+    reply whose call has no usable `content` was cut before the first
+    argument fragment, so it gets the same advice rather than "no content".
+
+    A failed write inside `sub_tools.write_file` (path outside the artifact,
+    bad `mode`) is not covered here, as before.
+    """
+    if tc.repaired:
+        return _WRITE_CUT_OFF_MSG
+    if tc.parse_error:
+        return _WRITE_CUT_OFF_MSG if truncated else _WRITE_MALFORMED_MSG
+    content = (tc.input or {}).get("content")
+    if not isinstance(content, str) or not content.strip():
+        return _WRITE_CUT_OFF_MSG if truncated else _WRITE_NO_CONTENT_MSG
+    return None
 
 
 def _scratchpads_context(session) -> str:
@@ -177,7 +185,7 @@ def _output_token_cap(session) -> int | None:
 
 _WIND_DOWN_MSG = (
     "This turn is out of budget. Close the file you are writing NOW: if a final "
-    "part is still needed, send it as one more body plus its `write_file` call, "
+    "part is still needed, send it as one more `write_file` call, "
     "then call `finish`. Do not start anything new and do not verify what you "
     "wrote."
 )
@@ -993,10 +1001,6 @@ async def _run_loop(
     injected: set[str] = set()
     closing_rounds_left = WIND_DOWN_ROUNDS
     wind_down_announced = False
-    # A body generated in a reply that forgot its `write_file`. Kept so the
-    # retry only has to produce the call: re-generating 20 KB of markup to
-    # recover a missing tool call would pay twice for the same file.
-    pending_body: str | None = None
 
     for round_idx in range(MAX_ROUNDS):
         if spend is not None and spend.should_wind_down():
@@ -1017,20 +1021,11 @@ async def _run_loop(
         # Subsequent rounds (retries, reads to keep writing) use the coding model.
         first_round = round_idx == 0
         llm_call = session._llm.plan_stream if first_round else session._llm.code_stream
-        # Every round gets the raised budget, round 0 included.
-        #
-        # It used to be withheld from round 0: that round runs on the slower
-        # planning model, and while the file body rode in a tool argument a long
-        # generation meant a silent connection (4 dropped connections out of 4
-        # at this budget, measured 2026-08-28). The default 8192 turned that
-        # drop into a mere truncation, which the loop survives.
-        #
-        # The body is streamed text now, so there is no silence to survive, and
-        # the low cap only did harm: measured 2026-09-15, round 0 hit exactly
-        # 8192 output tokens mid-body and cost a round to nothing. The planning
-        # model is also less token-efficient on this content (1.57 characters
-        # per token against the coding model's 2.62), so 8192 bought it barely
-        # 12 800 characters — less than an average artifact.
+        # Every round gets the raised budget, round 0 included. It used to be
+        # withheld from round 0 because a file body in a tool argument meant a
+        # silent connection, and the low cap turned a dropped stream into a mere
+        # truncation. Tool arguments stream now, so the low cap only cut files:
+        # measured 2026-09-15, round 0 hit exactly 8192 output tokens mid-body.
         budget = _budget_for_effort(
             session, GEN_WRITE_MAX_TOKENS, "planning" if first_round else "coding",
             by_effort=WRITE_BUDGET_BY_EFFORT,
@@ -1087,64 +1082,19 @@ async def _run_loop(
             model=asked_model(session._llm, "planning" if first_round else "coding"),
         )
 
-        # The file body rides in the reply's TEXT now, so it is parsed once per
-        # round and every `write_file` in the round reads the same result.
-        # Truncation is judged here too: a body cut off by the output cap has no
-        # end marker, which is a fact rather than the estimate
-        # `looks_truncated` makes from `stop_reason` and the budget.
-        attempted_body = sub_tools.FILE_BEGIN_MARKER in (response.content or "")
-        body, body_error, notes = sub_tools.extract_file_body(
-            response.content or "",
-            looks_truncated=looks_truncated(response, cap or 0),
-        )
-        for kind in notes:
-            trace.protocol_note(node=node_label, kind=kind)
-        if body is None and not attempted_body and pending_body is not None:
-            # The previous round produced a body and forgot the call; this is
-            # the retry that supplies the call.
-            body, body_error = pending_body, None
-
-        # The turn goes into the history BEFORE any early exit below. A retry
-        # has to see the body the model already produced, otherwise telling it
-        # "do not repeat it" asks for something it cannot do.
+        # The turn goes into the history before any early exit below: every
+        # tool_use in it needs its tool_result in the next message.
         messages.append(
             {"role": "assistant", "content": sub_tools.assistant_blocks(response)}
         )
 
-        write_calls = [tc for tc in response.tool_calls if tc.name == "write_file"]
-
-        if attempted_body and not write_calls:
-            # A body with nothing to write it. Ask for the missing half instead
-            # of dropping what was generated — and skip the dispatch below,
-            # which would otherwise accept a `finish` in this same reply.
-            #
-            # That is not a hypothetical: "final chunk plus finish in one reply"
-            # is how the model normally ends. With files already written by
-            # earlier rounds, `require_files` at the bottom would pass, and the
-            # artifact would ship missing its last section, reported as success.
-            pending_body = body
-            advice = _BODY_WITHOUT_CALL_MSG if body is not None else body_error
-            # The assistant turn above already holds this reply's `tool_use`
-            # blocks (`finish`, `read_text_file`, ...). Each needs a `tool_result`
-            # in the very next message or the provider rejects the following
-            # request; without this the run died as "generator crashed" on
-            # the normal "final chunk plus finish" ending whenever the model
-            # forgot the call.
-            answers: list[dict] = []
-            for tc in response.tool_calls:
-                if tc.parse_error:
-                    answers.append(sub_tools.malformed_input_result(tc))
-                    continue
-                refusal = (
-                    _FINISH_REFUSED_BODY_UNWRITTEN_MSG if tc.name == "finish"
-                    else _NOT_RUN_BODY_UNWRITTEN_MSG
-                )
-                answers.append(sub_tools.tool_result(tc.id, refusal))
-            messages.append({
-                "role": "user",
-                "content": answers + [{"type": "text", "text": advice}] if answers else advice,
-            })
-            continue
+        truncated = looks_truncated(response, cap or 0)
+        write_problems = {
+            tc.id: problem
+            for tc in response.tool_calls
+            if tc.name == "write_file"
+            and (problem := _write_file_problem(tc, truncated=truncated)) is not None
+        }
 
         if not response.tool_calls:
             tail = (response.content or "").strip()
@@ -1165,7 +1115,18 @@ async def _run_loop(
             )
 
         result_blocks: list[dict] = []
+        # Set once a `write_file` in this reply wrote nothing. A later write
+        # (an append above all) would land after the gap and the retry of the
+        # failed part after that, leaving the sections out of order.
+        write_failed = False
         for tc in response.tool_calls:
+            if tc.id in write_problems:
+                write_failed = True
+                result_blocks.append(sub_tools.tool_result(tc.id, write_problems[tc.id]))
+                continue
+            if write_failed and tc.name == "write_file":
+                result_blocks.append(sub_tools.tool_result(tc.id, _WRITE_SKIPPED_AFTER_FAILED_MSG))
+                continue
             if tc.parse_error:
                 result_blocks.append(sub_tools.malformed_input_result(tc))
                 continue
@@ -1174,30 +1135,26 @@ async def _run_loop(
             inp = tc.input or {}
 
             if name == "finish":
+                if write_problems or write_failed:
+                    # A finish next to a write that wrote nothing would end the
+                    # run with the file incomplete, and `require_files` passes
+                    # once an earlier part is on disk.
+                    result_blocks.append(sub_tools.tool_result(tc.id, _FINISH_REFUSED_WRITE_FAILED_MSG))
+                    continue
                 summary = str(inp.get("summary") or "").strip()
                 finished_summary = summary or "(no summary)"
                 result_blocks.append(sub_tools.tool_result(tc.id, "ok"))
             elif name == "write_file":
-                if len(write_calls) > 1:
-                    # One reply carries one body, so a second call has nothing
-                    # to write. Refuse both rather than guess which one meant it.
-                    result_blocks.append(sub_tools.tool_result(tc.id, _ONE_WRITE_PER_REPLY_MSG))
-                    continue
-                if "content" in inp:
-                    result_blocks.append(sub_tools.tool_result(tc.id, _CONTENT_ARG_MSG))
-                    continue
-                if body is None:
-                    result_blocks.append(sub_tools.tool_result(tc.id, body_error))
-                    continue
                 res = sub_tools.write_file(
                     artifact_path,
                     inp.get("path", ""),
-                    body,
+                    inp["content"],
                     mode=inp.get("mode", "w"),
                 )
                 msg = res["message"]
+                if not res.get("ok"):
+                    write_failed = True
                 if res.get("ok"):
-                    pending_body = None
                     written = res["written"]
                     if written not in files_written:
                         files_written.append(written)

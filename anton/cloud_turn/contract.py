@@ -72,8 +72,10 @@ Events written back on stdout (JSONL):
       failure too: the next turn re-seeds the same history and compacts it
       again.
   {"kind": "ask_user", "id", "prompt", "options": [{"value", "label",
-      "detail"}], "select", "allow_custom", "timeout_s"}  - interactive turns
-      only: a question the turn is now blocked on. Never rate limited.
+      "detail"}], "select", "allow_custom", "timeout_s", "summary"?}  -
+      interactive turns only: a question the turn is now blocked on. Never
+      rate limited. `summary` is present only on an approval card that has
+      one: the card's change in one line.
   {"kind": "ask_user_answered", "id", "status", "values", "text",
       "answer_id"}  - retires that question. `answer_id` names the stdin answer
       that closed it (a Skip too, with status "cancelled"); null on timeout or
@@ -161,6 +163,8 @@ controller's stall timer.
 A `tool_result` with `action: "message"` is a tool's message to the user,
 rendered as an agent message; the pod sends it only when the request set
 `tool_messages`.
+A request with `inline_visuals` set to true teaches the agent chart blocks,
+inline artifacts and widgets, which the cowork UI draws in the reply.
 A request with `jev_decisions` set to false never asks Jev, MindsHub's
 decision model, whether the agent finished: the organization opted out.
 A request with `jev_classify` set to false gives the agent no scratchpad
@@ -979,6 +983,11 @@ class TurnRequestV1:
     #: messages and the tool hands the content to the agent instead. Anything
     #: but a JSON `true` reads as False.
     tool_messages: bool = False
+    #: Whether the client watching this turn draws in-reply visuals (ENG-4684):
+    #: chart blocks, inline artifacts and widgets. The cowork UI does; without
+    #: it the session teaches none of them. Anything but a JSON `true` reads
+    #: as False.
+    inline_visuals: bool = False
     #: Whether the turn may ask Jev, MindsHub's decision model, whether the
     #: agent finished. A missing field or a JSON `true` keeps it on, so a
     #: controller that does not forward the field changes nothing; anything
@@ -1031,6 +1040,8 @@ class TurnRequestV1:
     #: block. Only a turn whose stdin is open offers them, one proxy tool each.
     #: Empty means none.
     host_tools: tuple[HostToolSpecV1, ...] = ()
+    #: Engine and display name pairs excluded from this scheduled run.
+    scheduled_excluded_connectors: tuple[tuple[str, str], ...] = ()
 
     @staticmethod
     def from_json(raw: str) -> "TurnRequestV1":
@@ -1067,6 +1078,7 @@ class TurnRequestV1:
             ),
             interactive=d.get("interactive") is True,
             tool_messages=d.get("tool_messages") is True,
+            inline_visuals=d.get("inline_visuals") is True,
             jev_decisions=d.get("jev_decisions", True) is True,
             jev_classify=d.get("jev_classify", True) is True,
             ui_locale=d.get("ui_locale") if isinstance(d.get("ui_locale"), str) else None,
@@ -1080,4 +1092,17 @@ class TurnRequestV1:
             browser=BrowserConfig.from_dict(d.get("browser")),
             limits=_parse_limits(d.get("limits"), str(d["conversation_id"])),
             host_tools=parse_host_tools(d.get("host_tools"), str(d["conversation_id"])),
+            scheduled_excluded_connectors=_parse_scheduled_exclusions(d.get("scheduled_excluded_connectors")),
         )
+
+
+def _parse_scheduled_exclusions(value: object) -> tuple[tuple[str, str], ...]:
+    if not isinstance(value, list):
+        return ()
+    return tuple(dict.fromkeys(
+        (entry["engine"], entry["name"])
+        for entry in value
+        if isinstance(entry, dict)
+        and isinstance(entry.get("engine"), str) and entry["engine"]
+        and isinstance(entry.get("name"), str) and entry["name"]
+    ))

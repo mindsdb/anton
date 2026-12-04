@@ -1,4 +1,4 @@
-"""The `recall_skill` tool — retrieve a procedural skill into working memory.
+"""The `recall_skill` tool — retrieve one or more procedural skills into working memory.
 
 Brain analogue: prefrontal cortex pulls a stored procedure from
 long-term memory into the working buffer when it recognizes a familiar
@@ -14,6 +14,8 @@ relying on the LLM to emit a marker or follow any convention.
 
 from __future__ import annotations
 
+import math
+import re
 from typing import TYPE_CHECKING
 
 from anton.core.llm.identity import DEPLOYMENT_PRODUCT_SKILL_PREFACE
@@ -25,16 +27,12 @@ if TYPE_CHECKING:
 
 
 _DESCRIPTION = (
-    "Retrieve a procedural skill from long-term memory into your working "
-    "context. Call this when you recognize that one of the skills listed in "
-    "the '## Procedural memory' section of your system prompt applies to the "
-    "user's current request. The tool returns the full step-by-step procedure "
-    "for that skill — follow it as a guide, adapting to the specifics of the "
-    "current task. You may recall multiple skills if the task spans several "
-    "procedures.\n\n"
-    "If you pass a label that doesn't exist, the tool will return the closest "
-    "match (if any) with a warning, or list the available labels if nothing "
-    "is close."
+    "Load one or more procedural skills listed under '## Procedural memory' into context. "
+    "When multiple skills apply, recall all in ONE round via parallel calls (preferred when "
+    "passing distinct `query` filters) or extra `labels`. For large (>8 KB) markdown reference "
+    "skills, pass `query` with needed topics/tables/fields to load only TOC, overview, and "
+    "matching entries; omit `query` for the full procedure. Unknown labels return the closest "
+    "match or available labels."
 )
 
 
@@ -43,9 +41,22 @@ _INPUT_SCHEMA = {
     "properties": {
         "label": {
             "type": "string",
+            "description": "Skill label from the procedural memory list (e.g. 'csv-summary').",
+        },
+        "labels": {
+            "type": "array",
+            "items": {"type": "string"},
             "description": (
-                "The skill label to recall, e.g. 'csv-summary'. Must come from "
-                "the procedural memory list in your system prompt."
+                "Optional extra skill labels to recall in the same call. Prefer parallel "
+                "calls in one turn when using different `query` filters."
+            ),
+        },
+        "query": {
+            "type": "string",
+            "description": (
+                "Optional search filter for large (>8 KB) markdown reference skills "
+                "(comma-separated topics, tables, or fields). Ignored on small skills; "
+                "omit for full body."
             ),
         },
     },
@@ -53,62 +64,532 @@ _INPUT_SCHEMA = {
 }
 
 
+_LARGE_SKILL_CHARS = 8192
+_COMPACT_SECTION_CHARS = 2200
+_MAX_PRIMARY_CATALOG_MATCHES = 14
+_MAX_SUB_CATALOG_MATCHES = 20
+_MAX_FILTERED_SECTION_CHARS = 5500
+
+_STOPWORDS = frozenset({
+    "a", "an", "and", "are", "as", "at", "be", "by", "do", "for", "from",
+    "get", "how", "in", "into", "is", "it", "of", "on", "or", "per", "that",
+    "the", "their", "them", "this", "to", "use", "with",
+})
+
+_CAMEL_RE = re.compile(r"([a-z0-9])([A-Z])|([A-Z]+)([A-Z][a-z])")
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_BULLET_KEY_RE = re.compile(r"^\s*[-*]\s+`([^`]+)`\s*:(.*)$")
+_PLAIN_BULLET_RE = re.compile(r"^\s*[-*]\s+(.*)$")
+
+
+def _stem_token(tok: str) -> str:
+    """Light, deterministic singularization for English technical nouns."""
+    if len(tok) <= 3:
+        return tok
+    if tok.endswith("ies") and len(tok) > 4:
+        return tok[:-3] + "y"
+    if tok.endswith(("ches", "shes", "xes", "zes", "ses")) and len(tok) > 4:
+        return tok[:-2]
+    if tok.endswith("s") and not tok.endswith(("ss", "us", "is")):
+        return tok[:-1]
+    return tok
+
+
+def _tokenize(text: str) -> list[str]:
+    """Split text into lowercase tokens, expanding CamelCase and stemming."""
+    expanded = _CAMEL_RE.sub(r"\1\3 \2\4", text)
+    raw_tokens = _TOKEN_RE.findall(expanded.lower())
+    out: list[str] = []
+    for tok in raw_tokens:
+        if len(tok) < 2 or tok in _STOPWORDS:
+            continue
+        out.append(tok)
+        stemmed = _stem_token(tok)
+        if stemmed != tok:
+            out.append(stemmed)
+    # Also retain collapsed alphanumeric forms for CamelCase identifiers (e.g. "onhand")
+    for raw in _TOKEN_RE.findall(text.lower()):
+        if len(raw) >= 4 and raw not in _STOPWORDS and raw not in out:
+            out.append(raw)
+    return out
+
+
+def _normalize_for_phrase(text: str) -> str:
+    expanded = _CAMEL_RE.sub(r"\1\3 \2\4", text)
+    return " ".join(_TOKEN_RE.findall(expanded.lower()))
+
+
+def _split_markdown_sections(md: str, level: int = 2) -> tuple[str, list[tuple[str, str]]]:
+    """Split markdown into (preamble, [(heading_line, body), ...]) respecting code fences."""
+    prefix = "#" * level + " "
+    in_fence = False
+    preamble_lines: list[str] = []
+    sections: list[tuple[str, list[str]]] = []
+
+    for line in md.splitlines():
+        stripped = line.lstrip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+        if (
+            not in_fence
+            and stripped.startswith(prefix)
+            and not stripped.startswith("#" * (level + 1))
+            and len(stripped) > len(prefix)
+        ):
+            sections.append((stripped, []))
+        elif sections:
+            sections[-1][1].append(line)
+        else:
+            preamble_lines.append(line)
+
+    return "\n".join(preamble_lines).strip(), [
+        (h, "\n".join(body_lines).strip()) for h, body_lines in sections
+    ]
+
+
+def _parse_catalog_section(body: str) -> tuple[list[str], list[tuple[str, str, str]], dict[str, list[tuple[str, str]]], str] | None:
+    """Detect structured bullet catalogs like `- `Name`: desc` (plus optional `Name.Field` sub-entries)."""
+    lines = body.splitlines()
+    bullet_lines = [ln for ln in lines if _PLAIN_BULLET_RE.match(ln)]
+    if len(bullet_lines) < 8:
+        return None
+
+    lead_lines: list[str] = []
+    primary: list[tuple[str, str, str]] = []
+    sub_by_parent: dict[str, list[tuple[str, str]]] = {}
+    sub_header = ""
+    seen_bullet = False
+    in_sub_block = False
+
+    single_keys: set[str] = set()
+    for ln in lines:
+        m = _BULLET_KEY_RE.match(ln)
+        if m and "." not in m.group(1):
+            single_keys.add(m.group(1))
+
+    for ln in lines:
+        stripped = ln.strip()
+        m_key = _BULLET_KEY_RE.match(ln)
+        if m_key:
+            seen_bullet = True
+            key = m_key.group(1).strip()
+            rest = m_key.group(2).strip()
+            parent = key.split(".", 1)[0] if "." in key else ""
+            if parent and (parent in single_keys or in_sub_block):
+                sub_by_parent.setdefault(parent, []).append((key, ln))
+            else:
+                desc_part = rest.split("Fields:", 1)[0] if "Fields:" in rest else rest.split(".", 1)[0]
+                primary.append((key, desc_part.strip(), ln))
+            continue
+
+        m_plain = _PLAIN_BULLET_RE.match(ln)
+        if m_plain:
+            seen_bullet = True
+            rest = m_plain.group(1).strip()
+            head = rest.split(":", 1)[0].strip("`* ") if ":" in rest else rest[:40]
+            primary.append((head, rest[:160], ln))
+            continue
+
+        if not seen_bullet:
+            if stripped and len(lead_lines) < 4:
+                lead_lines.append(ln)
+        elif stripped and stripped.endswith(":") and not in_sub_block:
+            in_sub_block = True
+            sub_header = stripped
+
+    if len(primary) < 6:
+        return None
+    return lead_lines, primary, sub_by_parent, sub_header
+
+
+def _filter_catalog_section(
+    heading: str,
+    body: str,
+    query: str,
+    clauses: list[str],
+) -> tuple[str, int]:
+    """Filter a large bulleted catalog section using IDF + zone-weighted matching."""
+    parsed = _parse_catalog_section(body)
+    if parsed is None:
+        return "", 0
+    lead_lines, primary, sub_by_parent, sub_header = parsed
+
+    n_docs = len(primary)
+    doc_zones: list[tuple[set[str], set[str], set[str], str, str]] = []
+    kd_df: dict[str, int] = {}
+    full_df: dict[str, int] = {}
+    for key, desc, full_line in primary:
+        k_toks = set(_tokenize(key))
+        d_toks = set(_tokenize(desc))
+        f_toks = set(_tokenize(full_line))
+        for tok in (k_toks | d_toks):
+            kd_df[tok] = kd_df.get(tok, 0) + 1
+        for tok in (k_toks | d_toks | f_toks):
+            full_df[tok] = full_df.get(tok, 0) + 1
+        doc_zones.append((
+            k_toks,
+            d_toks,
+            f_toks,
+            _normalize_for_phrase(key),
+            _normalize_for_phrase(desc),
+        ))
+
+    def kd_idf(tok: str) -> float:
+        return math.log(1.0 + n_docs / (1.0 + kd_df.get(tok, 0)))
+
+    def f_idf(tok: str) -> float:
+        return math.log(1.0 + n_docs / (1.0 + full_df.get(tok, 0)))
+
+    def is_exact_key_hit(k_norm: str, q_norm: str, q_toks: set[str]) -> bool:
+        if not k_norm or len(k_norm) < 3:
+            return False
+        if k_norm in q_toks:
+            return True
+        k_stem = _stem_token(k_norm)
+        if " " not in k_norm and k_stem in q_toks:
+            return True
+        return bool(re.search(rf"\b{re.escape(k_norm)}\b", q_norm))
+
+    def score_entry(idx: int, q_text: str, q_toks: set[str]) -> float:
+        k_toks, d_toks, f_toks, k_norm, d_norm = doc_zones[idx]
+        if not q_toks:
+            return 0.0
+        q_norm = _normalize_for_phrase(q_text)
+        score = 0.0
+        matched_terms = 0
+        for tok in q_toks:
+            hit = False
+            if tok in k_toks:
+                score += 6.0 * kd_idf(tok)
+                hit = True
+            if tok in d_toks:
+                score += 3.0 * kd_idf(tok)
+                hit = True
+            elif tok in f_toks:
+                score += 1.0 * f_idf(tok)
+                hit = True
+            if hit:
+                matched_terms += 1
+        if is_exact_key_hit(k_norm, q_norm, q_toks):
+            score += 30.0
+        if q_norm and len(q_norm) >= 4 and q_norm in d_norm:
+            score += 8.0
+        if matched_terms >= 2:
+            score += 1.5 * matched_terms
+        return score
+
+    full_q_toks = set(_tokenize(query))
+    full_q_norm = _normalize_for_phrase(query)
+    selected_scores: dict[int, float] = {}
+
+    for i in range(n_docs):
+        if is_exact_key_hit(doc_zones[i][3], full_q_norm, full_q_toks):
+            selected_scores[i] = max(selected_scores.get(i, 0.0), score_entry(i, query, full_q_toks))
+
+    full_ranked = sorted(
+        ((score_entry(i, query, full_q_toks), i) for i in range(n_docs)),
+        reverse=True,
+    )
+    top_full = full_ranked[0][0] if full_ranked else 0.0
+    for rank, (sc, idx) in enumerate(full_ranked[:10]):
+        if sc <= 0:
+            break
+        if rank >= 4 and sc < 0.25 * top_full:
+            break
+        selected_scores[idx] = max(selected_scores.get(idx, 0.0), sc)
+
+    for clause in clauses:
+        c_toks = set(_tokenize(clause))
+        if not c_toks:
+            continue
+        c_ranked = sorted(
+            ((score_entry(i, clause, c_toks), i) for i in range(n_docs)),
+            reverse=True,
+        )
+        c_top = c_ranked[0][0] if c_ranked else 0.0
+        for rank, (sc, idx) in enumerate(c_ranked[:3]):
+            if sc <= 0:
+                break
+            if rank >= 1 and sc < 0.35 * c_top:
+                break
+            selected_scores[idx] = max(selected_scores.get(idx, 0.0), sc)
+
+    if len(clauses) == 1 and len(full_q_toks) >= 3:
+        rare_toks = sorted(full_q_toks, key=lambda t: kd_idf(t), reverse=True)[:5]
+        for tok in rare_toks:
+            t_set = {tok}
+            t_ranked = sorted(
+                ((score_entry(i, tok, t_set), i) for i in range(n_docs)),
+                reverse=True,
+            )
+            for sc, idx in t_ranked[:1]:
+                if sc > 3.0:
+                    selected_scores[idx] = max(selected_scores.get(idx, 0.0), sc)
+
+    if not selected_scores:
+        other_names = [key for key, _, _ in primary[:200]]
+        lines_out = [heading, ""]
+        if lead_lines:
+            lines_out.extend(lead_lines)
+            lines_out.append("")
+        lines_out.append(
+            f"*(No entries matched query `{query}` out of {n_docs} entries. "
+            f"Pass specific entry names in `query`, or omit `query` for the full skill.)*"
+        )
+        lines_out.append(f"Available entries ({n_docs}): {', '.join(other_names)}")
+        return "\n".join(lines_out), 0
+
+    chosen_idxs = [
+        idx
+        for idx, _ in sorted(selected_scores.items(), key=lambda kv: (-kv[1], kv[0]))[
+            :_MAX_PRIMARY_CATALOG_MATCHES
+        ]
+    ]
+    chosen_ordered: list[int] = []
+    used_chars = 0
+    for idx in sorted(chosen_idxs, key=lambda i: -selected_scores[i]):
+        ln = primary[idx][2]
+        if chosen_ordered and used_chars + len(ln) > _MAX_FILTERED_SECTION_CHARS:
+            continue
+        chosen_ordered.append(idx)
+        used_chars += len(ln) + 1
+    chosen_ordered.sort()
+    chosen_set = set(chosen_ordered)
+
+    lines_out = [heading, ""]
+    if lead_lines:
+        lines_out.extend(lead_lines)
+        lines_out.append("")
+    lines_out.append(
+        f"*(Showing {len(chosen_ordered)} of {n_docs} matching entries for query `{query}`)*"
+    )
+    lines_out.append("")
+    for idx in chosen_ordered:
+        lines_out.append(primary[idx][2])
+
+    if sub_by_parent:
+        linked_subs: list[tuple[float, str]] = []
+        for idx in chosen_ordered:
+            parent_key = primary[idx][0]
+            for sub_key, sub_ln in sub_by_parent.get(parent_key, []):
+                sub_toks = set(_tokenize(sub_key))
+                overlap = len(sub_toks & full_q_toks)
+                linked_subs.append((overlap + selected_scores[idx] * 0.01, sub_ln))
+        if linked_subs:
+            linked_subs.sort(key=lambda pair: -pair[0])
+            kept_subs = [ln for _, ln in linked_subs[:_MAX_SUB_CATALOG_MATCHES]]
+            lines_out.append("")
+            lines_out.append(sub_header or "Related coded values:")
+            lines_out.append("")
+            lines_out.extend(kept_subs)
+
+    unmatched_names = [
+        primary[i][0] for i in range(n_docs) if i not in chosen_set
+    ]
+    if unmatched_names:
+        shown_other = unmatched_names[:200]
+        suffix = f", ... (+{len(unmatched_names) - 200} more)" if len(unmatched_names) > 200 else ""
+        lines_out.append("")
+        lines_out.append(
+            f"Other entries in this section (pass name in `query` to load fields): "
+            f"{', '.join(shown_other)}{suffix}"
+        )
+
+    return "\n".join(lines_out), len(chosen_ordered)
+
+
+def _filter_prose_section(heading: str, body: str, query: str) -> tuple[str, int]:
+    """Filter a large non-catalog markdown section by `###` subsections or paragraphs."""
+    q_toks = set(_tokenize(query))
+    q_norm = _normalize_for_phrase(query)
+
+    pre, subs = _split_markdown_sections(body, level=3)
+    if len(subs) >= 2:
+        matched_blocks: list[str] = []
+        if pre and len(pre) <= 800:
+            matched_blocks.append(pre)
+        hits = 0
+        for sub_h, sub_b in subs:
+            if len(sub_h) + len(sub_b) <= 600:
+                matched_blocks.append(f"{sub_h}\n\n{sub_b}" if sub_b else sub_h)
+                continue
+            h_toks = set(_tokenize(sub_h))
+            b_toks = set(_tokenize(sub_b))
+            score = 4 * len(q_toks & h_toks) + len(q_toks & b_toks)
+            if q_norm and q_norm in _normalize_for_phrase(sub_h):
+                score += 6
+            if score > 0:
+                hits += 1
+                matched_blocks.append(f"{sub_h}\n\n{sub_b}" if sub_b else sub_h)
+        if hits > 0:
+            content = "\n\n".join(matched_blocks)
+            if len(content) > _MAX_FILTERED_SECTION_CHARS:
+                content = content[:_MAX_FILTERED_SECTION_CHARS] + "\n\n*(truncated — narrow `query` or omit `query` for full section)*"
+            return f"{heading}\n\n{content}", hits
+
+    paragraphs = [p.strip() for p in re.split(r"\n\s*\n", body) if p.strip()]
+    scored: list[tuple[int, int, str]] = []
+    for i, p in enumerate(paragraphs):
+        p_toks = set(_tokenize(p))
+        sc = len(q_toks & p_toks)
+        if q_norm and q_norm in _normalize_for_phrase(p):
+            sc += 4
+        if sc > 0:
+            scored.append((sc, i, p))
+    if not scored:
+        return "", 0
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    kept: list[tuple[int, str]] = []
+    used = 0
+    for _, i, p in scored:
+        if kept and used + len(p) > 4500:
+            continue
+        kept.append((i, p))
+        used += len(p)
+    kept.sort(key=lambda item: item[0])
+    text = "\n\n".join(p for _, p in kept)
+    return f"{heading}\n\n*(Showing {len(kept)} of {len(paragraphs)} matching paragraphs)*\n\n{text}", len(kept)
+
+
+def _filter_skill_markdown(md: str, query: str) -> str | None:
+    """Filter a large (>8 KB) markdown skill to TOC + compact sections + matching entries."""
+    md_stripped = md.strip()
+    if len(md_stripped) <= _LARGE_SKILL_CHARS or not query.strip():
+        return None
+
+    preamble, sections = _split_markdown_sections(md_stripped, level=2)
+    if len(sections) < 2:
+        return None
+
+    clauses = [c.strip() for c in re.split(r"[,;|\n]+", query) if c.strip()]
+    if not clauses:
+        clauses = [query.strip()]
+
+    toc_lines = ["### Table of contents"]
+    for h, b in sections:
+        kb = max(0.1, (len(h) + len(b)) / 1024.0)
+        toc_lines.append(f"- {h.lstrip('# ').strip()} (~{kb:.1f} KB)")
+
+    rendered: list[str] = []
+    if preamble:
+        rendered.append(preamble)
+    rendered.append("\n".join(toc_lines))
+
+    q_toks = set(_tokenize(query))
+    for h, b in sections:
+        sec_len = len(h) + len(b)
+        if sec_len <= _COMPACT_SECTION_CHARS:
+            rendered.append(f"{h}\n\n{b}" if b else h)
+            continue
+
+        cat_out, _ = _filter_catalog_section(h, b, query, clauses)
+        if cat_out:
+            rendered.append(cat_out)
+            continue
+
+        prose_out, prose_hits = _filter_prose_section(h, b, query)
+        if prose_hits > 0:
+            rendered.append(prose_out)
+            continue
+
+        if q_toks & set(_tokenize(h)):
+            snippet = b[:_MAX_FILTERED_SECTION_CHARS]
+            if len(b) > _MAX_FILTERED_SECTION_CHARS:
+                snippet += "\n\n*(truncated — pass a narrower `query` or omit `query` for the full section)*"
+            rendered.append(f"{h}\n\n{snippet}")
+        else:
+            rendered.append(
+                f"{h}\n\n*(Omitted ~{sec_len / 1024:.1f} KB section — did not match `{query}`; "
+                f"pass terms from this heading in `query` or omit `query` to read in full.)*"
+            )
+
+    filtered = "\n\n".join(rendered).strip()
+    if len(filtered) >= int(len(md_stripped) * 0.85):
+        return None
+    return filtered
+
+
 def _hidden_labels(session) -> frozenset[str]:
-    """Skills this session must not load: `reading-files` where its libraries
-    aren't installed (`ChatSession._reading_files_offered`). Hiding it from the
-    prompt's list alone isn't enough: a recall by name, or a near-miss that
-    resolves to it, would still steer the agent to imports that fail here."""
+    """Skills this session must not load:
+
+    - `reading-files` where its libraries aren't installed
+      (`ChatSession._reading_files_offered`);
+    - `inline-pages` where the host did not declare `inline_visuals`
+      (ENG-4904): nothing there draws inline charts or widgets.
+
+    Hiding a skill from the prompt's list alone isn't enough: a recall by
+    name, or a near-miss that resolves to it, would still load it."""
+    from anton.core.llm.prompt_builder import INLINE_PAGES_SKILL, renders_chart_blocks
+
+    hidden: set[str] = set()
     offered = getattr(session, "_reading_files_offered", None)
     if callable(offered) and not offered():
-        return frozenset({"reading-files"})
-    return frozenset()
+        hidden.add("reading-files")
+    if not renders_chart_blocks(session):
+        hidden.add(INLINE_PAGES_SKILL)
+    return frozenset(hidden)
 
 
 def _recall_marker(label: str) -> str:
-    """Stable marker embedded in every recall payload.
-
-    Used to detect whether a skill's body is still present in the current
-    history: repeat recalls return a short stub instead of re-appending the
-    full body (which would be re-sent on every subsequent call), but if
-    compaction summarized the payload away the marker disappears with it and
-    the next recall re-sends the full procedure.
-    """
+    """Stable marker embedded in every FULL recall payload."""
     return f"# Skill recalled: `{label}`"
 
 
-def _format_skill_response(skill, *, warning: str = "", preface: str = "") -> str:
+def _excerpt_marker(label: str, norm_query: str) -> str:
+    """Marker for a filtered skill excerpt — distinct from `_recall_marker` so
+    a filtered excerpt never blocks a later different-query or full recall."""
+    return f"# Skill excerpt: `{label}` (query: {norm_query})"
+
+
+_PROCEDURE_HEADER = "## Procedure (Stage 1 — declarative)"
+_EXCERPT_HEADER = "## Procedure excerpt (filtered)"
+
+
+def _format_skill_response(
+    skill,
+    *,
+    warning: str = "",
+    preface: str = "",
+    filtered_body: str | None = None,
+    norm_query: str = "",
+) -> str:
     """Render the recall payload sent back to the LLM as a tool result."""
     parts: list[str] = []
     if warning:
         parts.append(warning.strip())
-        parts.append("")  # blank line before the procedure
+        parts.append("")
+    if filtered_body is not None:
+        parts.append(_excerpt_marker(skill.label, norm_query))
+        parts.append(f"# Skill: {skill.name}")
+        parts.append("")
+        if skill.description:
+            parts.append(skill.description)
+            parts.append("")
+        parts.append(_EXCERPT_HEADER)
+        parts.append("")
+        if preface:
+            parts.append(preface)
+            parts.append("")
+        parts.append(filtered_body.strip())
+        return "\n".join(parts)
+
     parts.append(_recall_marker(skill.label))
     parts.append(f"# Skill: {skill.name}")
     parts.append("")
     if skill.description:
         parts.append(skill.description)
         parts.append("")
-    parts.append("## Procedure (Stage 1 — declarative)")
+    parts.append(_PROCEDURE_HEADER)
     parts.append("")
     if preface:
         parts.append(preface)
-        parts.append("")  # blank line before the skill's own text
+        parts.append("")
     parts.append(skill.declarative_md.strip())
     return "\n".join(parts)
 
 
-_PROCEDURE_HEADER = "## Procedure (Stage 1 — declarative)"
-
-
 def _already_in_history(session, label: str) -> bool:
-    """True if a prior FULL recall of `label` is still visible in the history.
-
-    Requires the marker AND the procedure header in the same message: only
-    the full payload carries both. The stub deliberately contains neither
-    (see below) — a stub that survives compaction while the body is evicted
-    must not keep suppressing re-sends, and a summary that merely quotes the
-    marker doesn't count as the contract being present.
-    """
+    """True if a prior FULL recall of `label` is still visible in the history."""
     history = getattr(session, "history", None)
     if not isinstance(history, list):
         return False
@@ -117,8 +598,6 @@ def _already_in_history(session, label: str) -> bool:
         import json as _json
 
         for m in history:
-            # ensure_ascii=False: the header contains an em-dash, which
-            # default json.dumps would escape to — and never match.
             text = (
                 m
                 if isinstance(m, str)
@@ -131,29 +610,140 @@ def _already_in_history(session, label: str) -> bool:
         return False
 
 
+def _excerpt_already_in_history(session, label: str, norm_query: str) -> bool:
+    """True if the exact same filtered excerpt `(label, norm_query)` is still in history."""
+    history = getattr(session, "history", None)
+    if not isinstance(history, list) or not norm_query:
+        return False
+    marker = _excerpt_marker(label, norm_query)
+    try:
+        import json as _json
+
+        for m in history:
+            text = (
+                m
+                if isinstance(m, str)
+                else _json.dumps(m, default=str, ensure_ascii=False)
+            )
+            if marker in text and _EXCERPT_HEADER in text:
+                return True
+        return False
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _recall_one(
+    session: "ChatSession",
+    store,
+    hidden: frozenset[str],
+    label_in: str,
+    query: str,
+) -> tuple[bool, str]:
+    """Resolve and render one skill label. Returns (served_ok, text)."""
+    from anton.core.memory.skills import slugify
+
+    skill = None if slugify(label_in) in hidden else store.load(label_in)
+    if skill is not None and skill.label in hidden:
+        skill = None
+    warning = ""
+    if skill is None:
+        closest = store.closest_match(label_in, exclude=hidden)
+        if closest is None:
+            available = [s["label"] for s in store.list_summaries() if s["label"] not in hidden]
+            if not available:
+                return (
+                    False,
+                    f"NO MATCH: no skill named '{label_in}', and the procedural "
+                    f"memory is empty. Proceed without a recalled procedure.",
+                )
+            return (
+                False,
+                f"NO MATCH: no skill named '{label_in}'. Available skills: "
+                f"{', '.join(available)}.",
+            )
+        skill = store.load(closest)
+        if skill is None:
+            return (
+                False,
+                f"NO MATCH: '{label_in}' was not found and the closest "
+                f"candidate '{closest}' could not be loaded.",
+            )
+        warning = (
+            f"⚠ No skill named '{label_in}'. Returning the closest match: "
+            f"'{skill.label}'. If that's not what you wanted, ignore the "
+            f"procedure below and proceed without a recalled skill."
+        )
+
+    register_bundle = getattr(session, "_register_tool_bundle", None)
+    if callable(register_bundle):
+        register_bundle(skill.label)
+
+    if _already_in_history(session, skill.label):
+        return (
+            True,
+            f"Skill '{skill.label}' was already recalled in this conversation "
+            "— its full procedure is in your context above, under the "
+            f"'# Skill: {skill.name}' heading, and still applies. Not "
+            "re-sending the body.",
+        )
+
+    norm_query = " ".join(query.strip().lower().split()) if query else ""
+    filtered_body = _filter_skill_markdown(skill.declarative_md, query) if norm_query else None
+    if filtered_body is not None and _excerpt_already_in_history(session, skill.label, norm_query):
+        return (
+            True,
+            f"Skill '{skill.label}' excerpt for query '{query.strip()}' is already "
+            "in your context above. Pass a different `query` for other sections or "
+            "omit `query` for the full procedure.",
+        )
+
+    store.increment_recommended(skill.label, stage=1)
+
+    preface = (
+        DEPLOYMENT_PRODUCT_SKILL_PREFACE
+        if skill.label == "cowork-product"
+        and getattr(session, "_deployment_identity", None) is not None
+        else ""
+    )
+
+    return (
+        True,
+        _format_skill_response(
+            skill,
+            warning=warning,
+            preface=preface,
+            filtered_body=filtered_body,
+            norm_query=norm_query,
+        ),
+    )
+
+
 async def handle_recall_skill(
     session: "ChatSession", tc_input: dict
 ) -> "str | ToolOutcome":
-    """Look up a skill by label and return its declarative procedure.
+    """Look up one or more skills by label and return their declarative procedure.
 
-    Verdicts (ENG-2248). `ok` drives the per-tool error streak, so it fires the
-    resilience nudge at 2 consecutive failures and the circuit breaker at 5 —
-    a verdict here is a behaviour decision, not a label. This tool ran 1,150
-    times across 452 installs in 30 days, so a wrong `ok=False` reaches
-    everyone.
-
-    * `ok=True`  — a procedure was returned, INCLUDING the already-recalled
-      stub: that is a success with a deliberately short body, not a failure.
+    Verdicts (ENG-2248):
+    * `ok=True`  — at least one procedure (or excerpt/stub) was returned.
     * `ok=False` — the call could not be served at all: no label, or no store.
-      Repeating either cannot help, so it SHOULD reach the streak. This is the
-      intended, accepted behaviour change.
-    * `ok=None`  — the NO MATCH family, left unmigrated ON PURPOSE. See the
-      comments at those returns.
+    * `ok=None`  — the NO MATCH family, left unmigrated ON PURPOSE.
     """
     label_in = (tc_input.get("label") or "").strip()
-    if not label_in:
-        # Tier 2 (ENG-2248): a malformed call. Retrying it unchanged cannot
-        # work, so repetition IS thrash and belongs in the streak.
+    extra_raw = tc_input.get("labels")
+    extra_labels: list[str] = []
+    if isinstance(extra_raw, list):
+        for item in extra_raw:
+            if isinstance(item, str) and item.strip():
+                extra_labels.append(item.strip())
+
+    requested: list[str] = []
+    if label_in:
+        requested.append(label_in)
+    for item in extra_labels:
+        if item not in requested:
+            requested.append(item)
+
+    if not requested:
         return ToolOutcome(
             content=(
                 "ERROR: recall_skill requires a non-empty 'label' parameter. "
@@ -165,9 +755,6 @@ async def handle_recall_skill(
 
     store = getattr(session, "_skill_store", None)
     if store is None:
-        # Tier 2: the host wired no store, so no label can ever work.
-        # `store_unavailable` is an existing `_SENTINEL_REASONS` key mapping to
-        # external_wall/service_unavailable — reused, not invented.
         return ToolOutcome(
             content=(
                 "ERROR: no skill store is wired into this session. "
@@ -177,96 +764,22 @@ async def handle_recall_skill(
             reason="store_unavailable",
         )
 
-    from anton.core.memory.skills import slugify
-
+    query = tc_input.get("query")
+    query_str = query.strip() if isinstance(query, str) else ""
     hidden = _hidden_labels(session)
-    skill = None if slugify(label_in) in hidden else store.load(label_in)
-    if skill is not None and skill.label in hidden:
-        skill = None
-    warning = ""
-    if skill is None:
-        closest = store.closest_match(label_in, exclude=hidden)
-        if closest is None:
-            available = [s["label"] for s in store.list_summaries() if s["label"] not in hidden]
-            # Tier 3 (ENG-2248): deliberately ok=None, NOT a failure. The tool
-            # worked — it looked, found nothing, and told the model to proceed.
-            # This is the most common non-success on the highest-volume tool, so
-            # ok=False here would push normal exploration into the error streak
-            # and trip the breaker on correct behaviour. If it should ever
-            # count, that needs its own ticket and its own before/after on the
-            # nudge rate.
-            if not available:
-                return (
-                    f"NO MATCH: no skill named '{label_in}', and the procedural "
-                    f"memory is empty. Proceed without a recalled procedure."
-                )
-            return (
-                f"NO MATCH: no skill named '{label_in}'. Available skills: "
-                f"{', '.join(available)}."
-            )
-        skill = store.load(closest)
-        if skill is None:
-            # Race or filesystem flake — be defensive.
-            # Tier 3: left ok=None with the rest of the NO MATCH family.
-            # Arguably a real failure (a load that should have worked), but it
-            # is indistinguishable from a plain miss without a store-level
-            # signal, and guessing wrong costs a breaker trip.
-            return (
-                f"NO MATCH: '{label_in}' was not found and the closest "
-                f"candidate '{closest}' could not be loaded."
-            )
-        warning = (
-            f"⚠ No skill named '{label_in}'. Returning the closest match: "
-            f"'{skill.label}'. If that's not what you wanted, ignore the "
-            f"procedure below and proceed without a recalled skill."
-        )
 
-    # Unlock gated tools before the early returns below, so the
-    # bundle registers regardless of which path we take. Duck-typed session:
-    # guard for minimal sessions lacking the hook.
-    register_bundle = getattr(session, "_register_tool_bundle", None)
-    if callable(register_bundle):
-        register_bundle(skill.label)
+    if len(requested) == 1:
+        served, text = _recall_one(session, store, hidden, requested[0], query_str)
+        return ToolOutcome(content=text, ok=True) if served else text
 
-    if _already_in_history(session, skill.label):
-        # NOTE: this stub must never contain _recall_marker() or the
-        # procedure header — otherwise a stub surviving compaction would
-        # satisfy _already_in_history forever and the full contract would
-        # never be re-sent.
-        # Tier 1 (ENG-2248): a SUCCESS with a deliberately short body. The
-        # procedure is already in context and still applies, so the tool did
-        # its job. Behaviourally identical to today — a bare-string return
-        # already resets the streak, since the legacy matcher finds none of its
-        # five markers in this text.
-        return ToolOutcome(
-            content=(
-                f"Skill '{skill.label}' was already recalled in this conversation "
-                "— its full procedure is in your context above, under the "
-                f"'# Skill: {skill.name}' heading, and still applies. Not "
-                "re-sending the body."
-            ),
-            ok=True,
-        )
-
-    # Increment the recommended counter for the *resolved* label, not the
-    # input. If the LLM typo'd 'csv-sumary', we credit 'csv-summary'.
-    store.increment_recommended(skill.label, stage=1)
-
-    # A session with a deployment identity reads its precedence rules ahead of
-    # the product skill's default facts. Every other session gets the file as is.
-    preface = (
-        DEPLOYMENT_PRODUCT_SKILL_PREFACE
-        if skill.label == "cowork-product"
-        and getattr(session, "_deployment_identity", None) is not None
-        else ""
-    )
-
-    # Tier 1: the procedure was returned. Also covers the closest-match path,
-    # where `warning` explains the substitution — a substitution is still a
-    # served request.
-    return ToolOutcome(
-        content=_format_skill_response(skill, warning=warning, preface=preface), ok=True
-    )
+    served_any = False
+    chunks: list[str] = []
+    for req in requested:
+        served, text = _recall_one(session, store, hidden, req, query_str)
+        served_any = served_any or served
+        chunks.append(text)
+    combined = "\n\n---\n\n".join(chunks)
+    return ToolOutcome(content=combined, ok=True) if served_any else combined
 
 
 RECALL_SKILL_TOOL = ToolDef(
