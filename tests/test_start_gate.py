@@ -1915,9 +1915,9 @@ def test_the_start_gates_fold_joins_every_two_names_str_casefold_joins():
 
     assert apart == []
     assert [casefolded for casefolded, folds in folds_by_casefold.items() if len(folds) > 1] == []
-    assert "ı".casefold() != "i"
-    assert private_dir._fold_to_one_name("ı", "i")
-    assert private_dir._fold_to_one_name("ı", "I")
+    assert "\u0131".casefold() != "i"
+    assert private_dir._fold_to_one_name("\u0131", "i")
+    assert private_dir._fold_to_one_name("\u0131", "I")
     assert not private_dir._fold_to_one_name(".anton.", ".anton")
 
 
