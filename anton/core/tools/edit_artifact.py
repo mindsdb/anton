@@ -336,7 +336,10 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
             "so; do not make the change another way unless the user asks.", ok=True), commit_lines)
         return
 
-    _track_artifact(session, store, slug, summary=f"Edited: {task[:160]}")
+    # A refusal at the preview gate dropped the staged copy: recording the
+    # turn now would check the artifact out again.
+    if store.staging is None or store.staging.is_marked(slug):
+        _track_artifact(session, store, slug, summary=f"Edited: {task[:160]}")
     track_edits_since(session, store, before, after=after)
     live_lines = await _relaunch_live_apps(session, store, before, after=after)
     check = outcome.check

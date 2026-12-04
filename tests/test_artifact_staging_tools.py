@@ -862,3 +862,53 @@ async def test_without_staging_a_linked_artifact_folder_does_not_stop_the_other_
     await tool_handlers.check_cell_artifacts(session, store=store, before=before, cell_error="")
 
     assert checked == [slug]
+
+
+async def test_edit_artifact_does_not_check_out_again_after_a_refusal_dropped_the_copy(
+    session, root, staging, monkeypatch,
+):
+    from anton.core.artifact_editor import checkers
+    from anton.core.artifact_editor import editor as editor_mod
+    from anton.core.artifacts import ArtifactStore
+    from anton.core.tools.edit_artifact import handle_edit_artifact
+
+    slug = ArtifactStore(root).create(name="Page", description="d", type="html-app", primary="index.html").slug
+    (root / slug / "index.html").write_text("<p>v1</p>")
+    calls: list[list[str]] = []
+
+    class Refusing:
+        async def commit(self, store, slugs):
+            from anton.cloud_turn.artifact_commit import ArtifactCommitClient
+
+            calls.append(list(slugs))
+            lines = ArtifactCommitClient(None)._apply(
+                store, slug, {"status": "refused", "reason": "not_owner", "owner": "Ann"}, None)
+            from anton.core.artifacts.staging import CommitReport
+
+            return CommitReport(lines, {slug: "refused"})
+
+    class GateChecker:
+        def __init__(self, gate):
+            self.gate = gate
+
+    class FakeEditor:
+        def __init__(self, ws, llm, checker, *args, **kwargs):
+            self.ws, self.checker = ws, checker
+
+        async def edit(self, task):
+            (Path(self.ws.folder) / "index.html").write_text("<p>v2</p>")
+            await self.checker.gate(slug)
+            return editor_mod.Outcome("applied", reply="", files=["index.html"])
+
+    monkeypatch.setattr(checkers, "select_checker", lambda kind, **kwargs: GateChecker(kwargs["preview_gate"]))
+    monkeypatch.setattr(editor_mod, "ArtifactEditor", FakeEditor)
+    session._artifact_committer = Refusing()
+    session._llm = object()
+
+    items = await _collect(handle_edit_artifact(session, {"slug": slug, "task": "make it blue"}))
+
+    assert "Not saved: 'Page' belongs to Ann. Nothing in it was changed." in items[-1].content
+    assert not staging.is_marked(slug) and not (staging.root / slug).exists()
+    assert calls == [[slug]]
+    assert slug not in session._artifacts_touched
+    assert (root / slug / "index.html").read_text() == "<p>v1</p>"
