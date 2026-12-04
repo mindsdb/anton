@@ -26,6 +26,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from pydantic import BaseModel, Field
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX paths and the Linux mount table")
 
@@ -1870,37 +1871,78 @@ def test_two_names_fold_to_one_by_nfc_and_lower_upper_and_lower_case_and_bytes_t
     assert private_dir._fold_to_one_name(other, one) is folded
 
 
-#: The fold of every code point a Unicode database assigns, made with Python
-#: (tests/fixtures/fold_to_one_name.json, which cowork-server holds too): the
-#: ranges it assigns, and each code point whose fold isn't itself, by its
-#: number in hex.
-_FOLD_FIXTURE = Path(__file__).parent / "fixtures" / "fold_to_one_name.json"
+class _NameFoldFixture(BaseModel):
+    """What Python gave for the start gate's fold of each code point its Unicode version assigns, and the names ``str.casefold`` takes as one name after NFC (tests/fixtures/name-fold.json, which tests/fixtures/make-name-fold.py writes).
+
+    cowork's and cowork-server's repositories hold the same fixture, written
+    by the same script, and cowork's test checks its TypeScript fold against
+    it, so the three start gates take the same names for one name.
+    """
+
+    #: The Python version that wrote it.
+    python: str
+    #: That Python's Unicode version.
+    unicode: str
+    #: The code points that Unicode version assigns, as ranges whose ends are both in.
+    assigned: list[tuple[int, int]]
+    #: Each code point whose fold isn't the code point itself, with its fold.
+    folded: list[tuple[int, str]]
+    #: Each set of names ``str.casefold`` takes as one name, after NFC.
+    casefold_joins: list[list[str]] = Field(alias="casefoldJoins")
+
+
+_NAME_FOLD_FIXTURE = _NameFoldFixture.model_validate_json(
+    (Path(__file__).parent / "fixtures" / "name-fold.json").read_text(encoding="utf-8")
+)
+
+
+def _assigned_here(name: str) -> bool:
+    """Whether this Python's Unicode version assigns every code point of ``name``."""
+    return all(unicodedata.category(character) != "Cn" for character in name)
 
 
 def test_the_start_gate_folds_every_assigned_code_point_as_the_fold_fixture_does():
-    """The fixture holds the fold of every code point that Python 3.12's Unicode 15.0 database assigns: NFC, then lower, upper and lower case, then NFC again.
+    """The fixture holds the fold of every code point its Python's Unicode version assigns: NFC, then lower, upper and lower case, then NFC again.
 
     TypeScript's ``toLowerCase`` and ``toUpperCase`` give the same fold for
     each of them, so cowork's start gate, which folds a name that way, takes
-    the same names for one name as this one, and so does cowork-server's.
-    The gate's fold must give the fixture's fold for every code point the
-    fixture's database and this Python's both assign.
+    the same names for one name as this one, and so does cowork-server's. A
+    code point one Unicode version leaves unassigned may fold another way in
+    it, as U+A7DC, which Unicode 16.0 assigns, folds to U+019B there, so the
+    gate's fold must give the fixture's fold for every code point the
+    fixture's Unicode version and this Python's both assign.
     """
     from anton.utils import private_dir
 
-    fixture = json.loads(_FOLD_FIXTURE.read_text(encoding="utf-8"))
-    folds = fixture["folds"]
+    folds = dict(_NAME_FOLD_FIXTURE.folded)
+    compared = [
+        chr(number)
+        for start, end in _NAME_FOLD_FIXTURE.assigned
+        for number in range(start, end + 1)
+        if _assigned_here(chr(number))
+    ]
 
     differ = [
-        f"{number:04X}"
-        for start, end in fixture["assigned"]
-        for number in range(start, end + 1)
-        if unicodedata.category(chr(number)) != "Cn"
-        and private_dir._folded_name(chr(number)) != folds.get(f"{number:04X}", chr(number))
+        f"{ord(character):04X}"
+        for character in compared
+        if private_dir._folded_name(character) != folds.get(ord(character), character)
     ]
 
     assert differ == []
+    assert len(compared) > 280_000
     assert len(folds) > 2000
+
+
+def test_the_start_gate_folds_to_one_name_each_set_of_names_the_fold_fixtures_str_casefold_joins():
+    """The fixture's Python took each of these sets for one name by NFC and ``str.casefold``, such as the capital sharp s (U+1E9E) with ss, and the gate's fold must join each set whose code points this Python's Unicode version assigns too."""
+    from anton.utils import private_dir
+
+    sets = [names for names in _NAME_FOLD_FIXTURE.casefold_joins if all(_assigned_here(name) for name in names)]
+
+    apart = [names for names in sets if not all(private_dir._fold_to_one_name(names[0], name) for name in names)]
+
+    assert apart == []
+    assert len(sets) > 1000
 
 
 def test_the_start_gates_fold_joins_every_two_names_str_casefold_joins():
