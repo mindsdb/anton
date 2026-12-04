@@ -1254,7 +1254,7 @@ def foreign_edit_lines(
     return lines
 
 
-async def check_cell_artifacts(
+async def _check_cell_artifacts(
     session: "ChatSession", *, store, before: dict[str, ArtifactFiles]
 ) -> ArtifactLint:
     """After an exec cell: attribute its artifact edits, check the changed
@@ -1356,6 +1356,23 @@ async def check_cell_artifacts(
     return replace(lint, messages=[*foreign_lines, *lint.messages], live_app_lines=live_app_lines)
 
 
+async def check_cell_artifacts(
+    session: "ChatSession", *, store, before: dict[str, ArtifactFiles], cell_error: str = ""
+) -> ArtifactLint:
+    """`_check_cell_artifacts`; with a staging area the commit comes last:
+    after the lint and after `TurnPages` put back or held the pages it had to,
+    so a broken page never reaches the shared folder."""
+    from anton.core.tools.artifact_staging import after_cell_lines
+
+    lint = await _check_cell_artifacts(session, store=store, before=before)
+    try:
+        lines = await after_cell_lines(session, store, cell_error=cell_error)
+    except Exception:
+        _log.warning("staging after a cell failed", exc_info=True)
+        lines = []
+    return replace(lint, messages=[*lines, *lint.messages]) if lines else lint
+
+
 async def _relaunch_live_apps(
     session: "ChatSession", store, before: dict[str, ArtifactFiles], *, after: dict[str, ArtifactFiles]
 ) -> list[str]:
@@ -1412,6 +1429,11 @@ def track_edits_since(
     minutes. Not zero — the same trade-off `index_turn_artifacts` already
     accepts for Hermes's edits.
     """
+    staging = getattr(store, "staging", None)
+    if staging is not None:
+        marked = set(staging.marked_slugs())
+        before = {slug: files for slug, files in before.items() if slug in marked}
+        after = {slug: files for slug, files in after.items() if slug in marked}
     already_touched = getattr(session, "_artifacts_touched", None) or ()
     for slug, files_before in before.items():
         files = after.get(slug)
@@ -3113,7 +3135,8 @@ async def handle_scratchpad(
             # the streaming path emits the same.
             observe_scratchpad_cell(session, name, cell)
             lint = (
-                await check_cell_artifacts(session, store=artifact_store, before=before_artifacts)
+                await check_cell_artifacts(session, store=artifact_store, before=before_artifacts,
+                                           cell_error=(cell.error or ""))
                 if artifact_store is not None
                 else ArtifactLint()
             )

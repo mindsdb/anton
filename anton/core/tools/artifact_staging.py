@@ -7,10 +7,16 @@ import dataclasses
 import functools
 import inspect
 import json
+import logging
+import os
+import re
+from pathlib import Path
 from typing import Any
 
 from anton.core.tools.progress import ToolProgress
 from anton.core.tools.registry import ToolOutcome
+
+_log = logging.getLogger(__name__)
 
 
 def _add_lines(text: str, lines: list[str]) -> str:
@@ -154,3 +160,94 @@ def checkout_artifact_tool():
         },
         handler=handle_checkout_artifact,
     )
+
+
+def _slug_after(root: Path, text: str) -> str | None:
+    match = re.search(re.escape(str(root).rstrip("/")) + r"/([^/\s'\"]+)", text)
+    return match.group(1) if match else None
+
+
+def _hint(store, slug: str, *, read_only: bool) -> str:
+    if store.read_metadata(slug) is None:
+        return (f"There is no artifact `{slug}`: register a new one with create_artifact and write to the "
+                "folder it returns.")
+    if read_only:
+        return f"`{slug}` is read-only here: call checkout_artifact(\"{slug}\") and write to the folder it returns."
+    return (f"`{slug}` is not checked out in this turn: call checkout_artifact(\"{slug}\") and write to the "
+            "folder it returns.")
+
+
+def _remove_unmarked(store) -> list[str]:
+    """Remove staged folders no checkout or create made: a cell wrote them
+    through a path from an earlier turn, and the server would never read them."""
+    staging = store.staging
+    lines: list[str] = []
+    try:
+        names = sorted(p.name for p in staging.root.iterdir() if not p.name.startswith("."))
+    except OSError:
+        return []
+    for name in names:
+        try:
+            if staging.is_marked(name):
+                continue
+            target = staging.root / name
+            if not target.is_dir() or target.is_symlink():
+                continue  # only folders are artifacts; a stray file is left alone
+            staging.discard(name)
+            if os.path.lexists(target):
+                continue
+        except (OSError, ValueError):
+            _log.warning("could not clear a stray staging entry", exc_info=True)
+            continue
+        lines.append(
+            f"`{name}` in the staging folder was not checked out, so anton removed it. Call "
+            f"checkout_artifact(\"{name}\") (or create_artifact for a new artifact) and write to the folder it "
+            "returns.")
+    return lines
+
+
+def _drop_lost_copies(store) -> list[str]:
+    """Drop marked slugs whose staged folder or metadata.json a cell removed.
+    Saving what is left would send every other file as deleted, and an agent
+    cannot delete an artifact."""
+    from anton.core.artifacts.internal_files import METADATA_FILENAME
+
+    staging = store.staging
+    lines: list[str] = []
+    for slug in staging.marked_slugs():
+        folder = staging.root / slug
+        if folder.is_dir() and not folder.is_symlink():
+            if not (folder / METADATA_FILENAME).is_file():
+                # Only the store's file went (`rm *.json`): put it back from
+                # the base and keep the turn's work.
+                staging.restore_metadata(slug)
+            continue
+        staging.discard(slug)
+        lines.append(
+            f"`{slug}` lost its checked-out folder in this cell, so nothing in it was saved. Call "
+            f"checkout_artifact(\"{slug}\") to start again from the saved version.")
+    return lines
+
+
+async def after_cell_lines(session, store, *, cell_error: str) -> list[str]:
+    """What the model must read about staging after a cell, then the commit's own lines."""
+    from anton.core.artifacts.staging import commit_staged
+
+    if store is None or store.staging is None:
+        return []
+    lines: list[str] = []
+    try:
+        lines += await asyncio.to_thread(_drop_lost_copies, store)
+        lines += await asyncio.to_thread(_remove_unmarked, store)
+    except Exception:
+        # The hints are a courtesy; the commit below must still run.
+        _log.warning("staging checks after a cell failed", exc_info=True)
+    if "Read-only file system" in cell_error:
+        slug = _slug_after(store.root, cell_error)
+        if slug:
+            lines.append(_hint(store, slug, read_only=True))
+    if "No such file or directory" in cell_error:
+        slug = _slug_after(store.staging.root, cell_error)
+        if slug:
+            lines.append(_hint(store, slug, read_only=False))
+    return lines + (await commit_staged(session, store)).lines

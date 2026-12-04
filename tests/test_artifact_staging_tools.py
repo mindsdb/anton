@@ -488,3 +488,205 @@ async def test_edit_artifact_refuses_a_document_before_editing(session, root, st
 
     assert outcome.ok is False and outcome.reason == "checkout_document"
     assert not staging.is_marked(slug)
+
+
+async def test_a_read_only_write_gets_a_checkout_hint(session, root, staging):
+    from anton.core.artifacts import ArtifactStore
+    from anton.core.tools.artifact_staging import after_cell_lines
+    from anton.core.tools.tool_handlers import resolve_artifact_store
+
+    slug = ArtifactStore(root).create(name="Sales", description="d", type="dataset").slug
+    error = f"OSError: [Errno 30] Read-only file system: '{root / slug / 'data.csv'}'"
+
+    lines = await after_cell_lines(session, resolve_artifact_store(session), cell_error=error)
+
+    assert lines == [f"`{slug}` is read-only here: call checkout_artifact(\"{slug}\") and write to the folder "
+                     "it returns."]
+
+
+async def test_a_missing_staged_path_gets_a_checkout_hint(session, root, staging):
+    from anton.core.artifacts import ArtifactStore
+    from anton.core.tools.artifact_staging import after_cell_lines
+    from anton.core.tools.tool_handlers import resolve_artifact_store
+
+    slug = ArtifactStore(root).create(name="Sales", description="d", type="dataset").slug
+    error = f"FileNotFoundError: [Errno 2] No such file or directory: '{staging.root / slug / 'data.csv'}'"
+
+    lines = await after_cell_lines(session, resolve_artifact_store(session), cell_error=error)
+
+    assert lines == [f"`{slug}` is not checked out in this turn: call checkout_artifact(\"{slug}\") and write "
+                     "to the folder it returns."]
+
+
+async def test_a_write_to_an_unknown_artifact_points_at_create(session, root, staging):
+    from anton.core.tools.artifact_staging import after_cell_lines
+    from anton.core.tools.tool_handlers import resolve_artifact_store
+
+    error = f"OSError: [Errno 30] Read-only file system: '{root / 'nope-1' / 'x'}'"
+
+    lines = await after_cell_lines(session, resolve_artifact_store(session), cell_error=error)
+
+    assert lines == ["There is no artifact `nope-1`: register a new one with create_artifact and write to the "
+                     "folder it returns."]
+
+
+async def test_a_folder_a_cell_made_in_staging_is_removed(session, root, staging):
+    from anton.core.tools.artifact_staging import after_cell_lines
+    from anton.core.tools.tool_handlers import resolve_artifact_store
+
+    (staging.root / "stray-1").mkdir(parents=True)
+    (staging.root / "stray-1" / "x.csv").write_text("a")
+    (staging.root / ".manifest").mkdir()
+
+    lines = await after_cell_lines(session, resolve_artifact_store(session), cell_error="")
+
+    assert not (staging.root / "stray-1").exists()
+    assert (staging.root / ".manifest").is_dir()
+    assert lines == ["`stray-1` in the staging folder was not checked out, so anton removed it. Call "
+                     "checkout_artifact(\"stray-1\") (or create_artifact for a new artifact) and write to the "
+                     "folder it returns."]
+
+
+async def test_after_a_cell_the_commit_comes_last(session, root, staging, monkeypatch):
+    from anton.core.tools import tool_handlers
+
+    order: list[str] = []
+
+    class Committer:
+        async def commit(self, store, slugs):
+            order.append("commit")
+            return []
+
+    def fake_lint(store, before, **kwargs):
+        order.append("lint")
+        return tool_handlers.ArtifactLint()
+
+    session._artifact_committer = Committer()
+    monkeypatch.setattr(tool_handlers, "lint_changed_artifact_files", fake_lint)
+    store = tool_handlers.resolve_artifact_store(session)
+
+    await tool_handlers.check_cell_artifacts(session, store=store, before={}, cell_error="")
+
+    assert order == ["lint", "commit"]
+
+
+async def test_a_staged_copy_a_cell_deleted_is_dropped_not_sent_as_deletions(session, root, staging):
+    import shutil
+
+    from anton.core.artifacts import ArtifactStore
+    from anton.core.tools.artifact_staging import after_cell_lines
+    from anton.core.tools.tool_handlers import resolve_artifact_store
+
+    slug = ArtifactStore(root).create(name="Sales", description="d", type="dataset").slug
+    (root / slug / "data.csv").write_text("a,b")
+    store = resolve_artifact_store(session)
+    shutil.rmtree(store.checkout(slug).folder)
+    committer = RecordingCommitter()
+    session._artifact_committer = committer
+
+    lines = await after_cell_lines(session, store, cell_error="")
+
+    assert not staging.is_marked(slug)
+    assert committer.calls == [[]]
+    assert lines == [f"`{slug}` lost its checked-out folder in this cell, so nothing in it was saved. Call "
+                     f"checkout_artifact(\"{slug}\") to start again from the saved version."]
+    assert (root / slug / "data.csv").read_text() == "a,b"
+
+
+async def test_a_cell_that_removed_only_metadata_keeps_its_work(session, root, staging):
+    from anton.core.artifacts import ArtifactStore
+    from anton.core.tools.artifact_staging import after_cell_lines
+    from anton.core.tools.tool_handlers import resolve_artifact_store
+
+    slug = ArtifactStore(root).create(name="Sales", description="d", type="dataset").slug
+    store = resolve_artifact_store(session)
+    folder = store.checkout(slug).folder
+    (folder / "data.csv").write_text("new")
+    (folder / "metadata.json").unlink()
+
+    lines = await after_cell_lines(session, store, cell_error="")
+
+    assert lines == [] and staging.is_marked(slug)
+    assert (folder / "metadata.json").is_file() and (folder / "data.csv").read_text() == "new"
+
+
+async def test_a_shared_artifact_changed_during_a_cell_is_not_checked_out(session, root, staging):
+    from anton.core.artifacts import ArtifactStore
+    from anton.core.tools.tool_handlers import resolve_artifact_store, snapshot_existing_artifacts, track_edits_since
+
+    slug = ArtifactStore(root).create(name="Theirs", description="d", type="html-app").slug
+    store = resolve_artifact_store(session)
+    before = snapshot_existing_artifacts(store)
+    (root / slug / "state.json").write_text("{}")  # the preview writes it during the cell
+    after = snapshot_existing_artifacts(store)
+
+    track_edits_since(session, store, before, after=after)
+
+    assert not staging.is_marked(slug) and slug not in session._artifacts_touched
+
+
+async def test_a_stray_file_or_bad_name_in_staging_does_not_stop_the_commit(session, root, staging):
+    from anton.core.tools.artifact_staging import after_cell_lines
+    from anton.core.tools.tool_handlers import resolve_artifact_store
+
+    staging.root.mkdir(parents=True)
+    (staging.root / "notes.txt").write_text("x")
+    (staging.root / "a\\b").mkdir()
+    committer = RecordingCommitter()
+    session._artifact_committer = committer
+
+    await after_cell_lines(session, resolve_artifact_store(session), cell_error="")
+
+    assert committer.calls == [[]]
+    assert (staging.root / "notes.txt").exists()
+
+
+async def test_a_page_held_back_is_what_the_commit_sends(session, root, staging, monkeypatch):
+    from anton.core.artifacts import ArtifactStore, page_copies
+    from anton.core.tools import tool_handlers
+    from anton.core.tools.tool_handlers import PageKey
+
+    slug = ArtifactStore(root).create(name="Page", description="d", type="html-app", primary="index.html").slug
+    (root / slug / "index.html").write_text("<p>held</p>")
+    store = tool_handlers.resolve_artifact_store(session)
+    folder = store.checkout(slug).folder
+    (folder / "index.html").write_text("<p>broken by this cell</p>")
+    seen = []
+
+    class HeldPages:
+        captured = True
+
+        def put_held_back(self, keys, store):
+            (folder / "index.html").write_text("<p>held</p>")
+            return frozenset(keys)
+
+        def record(self, *args, **kwargs):
+            pass
+
+        def hold(self, *args, **kwargs):
+            pass
+
+    class Committer:
+        async def commit(self, store, slugs):
+            from anton.core.artifacts.staging import CommitReport
+
+            seen.append((folder / "index.html").read_text())
+            return CommitReport()
+
+    monkeypatch.setattr(page_copies, "turn_pages_of", lambda session: HeldPages())
+    session._out_of_repairs = {PageKey(slug=slug, page="index.html")}
+    session._artifact_committer = Committer()
+
+    await tool_handlers.check_cell_artifacts(session, store=store, before={}, cell_error="")
+
+    assert seen == ["<p>held</p>"]
+
+
+async def test_without_staging_a_cell_gets_no_staging_lines(root):
+    from anton.core.tools.artifact_staging import after_cell_lines
+    from anton.core.tools.tool_handlers import resolve_artifact_store
+
+    session = FakeSession(root)
+    error = f"OSError: [Errno 30] Read-only file system: '{root / 'x-1' / 'a'}'"
+
+    assert await after_cell_lines(session, resolve_artifact_store(session), cell_error=error) == []

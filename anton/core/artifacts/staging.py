@@ -306,6 +306,17 @@ class StagingArea:
         # ASCII JSON: a lone surrogate from an undecodable name cannot be written as UTF-8.
         _replace_file(path, json.dumps(payload).encode("ascii"))
 
+    def restore_metadata(self, slug: str) -> None:
+        """Write metadata.json back from the base when a cell removed only that file."""
+        try:
+            base = json.loads(self._base_path(slug).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        metadata = base.get("metadata") if isinstance(base, dict) else None
+        if isinstance(metadata, dict):
+            _replace_file(self._root / self.key(slug) / METADATA_FILENAME,
+                          json.dumps(metadata, indent=2).encode("ascii"))
+
     def base_kind(self, slug: str) -> str | None:
         try:
             data = json.loads(self._base_path(slug).read_text(encoding="utf-8"))
