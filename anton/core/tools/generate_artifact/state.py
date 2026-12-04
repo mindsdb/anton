@@ -11,9 +11,9 @@ import os
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from anton.core.llm.client import ModelRoute
 
@@ -41,6 +41,10 @@ RUNAPP_MAX_RETRIES: int = 1
 # Every "not enough data" error starts with this; the tool handler keys the
 # text it gives the agent on it.
 NOT_ENOUGH_DATA_PREFIX = "not enough data:"
+# A run whose data step stopped after the page builder skipped steps that
+# would have needed the user's approval starts with this instead; the tool
+# handler gives the agent its own text for it.
+SKIPPED_READ_ONLY_PREFIX = "steps skipped read-only:"
 
 # Per-line detail cap for GenState.journal() — keeps the journal compact when
 # a step's detail is long (full text still lives in data_notes / trace_log).
@@ -76,12 +80,16 @@ SPEC_MAX_TOKENS_RETRY: int = 20480
 # failures out of 4 at 131-143s, measured 2026-08-28. The client default of
 # 8192 turned that into a plain truncation, which the loop survives.
 #
-# The body is streamed text since the text-then-tool protocol, so there is no
-# silence left to survive and the low cap only cost rounds: measured
-# 2026-09-15, round 0 hit exactly 8192 output tokens in the middle of a body.
-# The planning model is also less token-efficient on this content (1.57
-# characters per token against the coding model's 2.62), so 8192 bought it
-# ~12 800 characters — under the size of an average artifact.
+# A file body is a tool argument again (`write_file`'s `content`), and the lock
+# was revisited for it: arguments stream now (`eager_input_streaming` on
+# Anthropic, natively on OpenAI) and the gateway keeps a quiet stream alive
+# with SSE keepalives, so there is no silence left to survive and the low cap
+# only cost rounds: measured 2026-09-15, round 0 hit exactly 8192 output tokens
+# in the middle of a body. The planning model is also less token-efficient on
+# this content (1.57 characters per token against the coding model's 2.62,
+# measured 2026-09-15 on a body sent as text; a body in `content` measures
+# 1.35-1.70 for Claude, see REPLY_BODY_CHARS), so 8192 bought it ~12 800
+# characters — under the size of an average artifact.
 #
 # A top effort's larger streamed budget replaces it (engine._budget_for_effort).
 GEN_WRITE_MAX_TOKENS: int = 20480
@@ -93,13 +101,12 @@ GEN_WRITE_MAX_TOKENS: int = 20480
 # condition by following the concrete splitting recipe underneath it instead,
 # cutting a 33 687-character file that would have fit.
 #
-# Derived from the ratios measured on real bodies: the planning model, which
-# writes round 0, ran 1.57 / 1.78 / 1.99 characters per token across three runs;
-# the coding model 2.62 and 2.91. Taken at the planning model's worst,
-# 20480 * 1.57 is about 32 100, rounded down for the preamble and the tool call.
-# Deliberately conservative: overshooting costs the whole part (a body with no
-# end marker writes nothing), undershooting costs one extra round.
-REPLY_BODY_CHARS: int = 30_000
+# Measured 2026-12-02 through the gateway with the body in `write_file`'s
+# `content` argument, where JSON escaping costs tokens: Claude wrote 1.35-1.70
+# characters per output token, luna 2.93-3.10. 20480 * 1.35 is about 27 600;
+# rounded down with ~13% margin. Overshooting costs the whole part (a cut
+# `write_file` writes nothing), undershooting costs one extra round.
+REPLY_BODY_CHARS: int = 24_000
 
 # The builder's own model and effort, which the host passes in the process
 # environment.
@@ -166,6 +173,29 @@ class FetchVerdict(BaseModel):
     reasoning: str
 
 
+class FetchOutcome(NamedTuple):
+    """What one `fetch_data_sample` loop brought back: the notes for
+    `data_notes`, whether it ran a cell that succeeded (the only evidence
+    the data loop accepts that data was read), and whether the write gate
+    refused every cell it tried because the page builder only reads."""
+
+    notes: str
+    ok: bool
+    all_refused: bool = False
+
+
+class SkippedStep(BaseModel):
+    """A page-builder step the write gate refused because the page builder
+    only reads (`scratchpad.ReadOnlyRefusal`): the step's own one-line
+    description, "" when it gave none, and what it would have changed, in
+    the refusal's words."""
+
+    model_config = ConfigDict(frozen=True)
+
+    description: str
+    change: str
+
+
 # ── Verifier result ──────────────────────────────────────────────────────────
 @dataclass
 class VerifyResult:
@@ -219,7 +249,9 @@ class BrowserCheckFailed:
     it comes from the last build's own check: an earlier build's browser
     fields on `GenState` can name a page a later build deleted.
     `comparison` is that check's comparison with the page as the turn found
-    it, when there was one.
+    it, when there was one. `warnings` holds the line that names the steps
+    the page builder skipped, when it skipped any
+    (`orchestrator.with_skipped_steps`).
     """
 
     page: str
@@ -228,6 +260,7 @@ class BrowserCheckFailed:
     screenshot: "RenderScreenshot | None"
     error: str
     comparison: "Comparison | None" = None
+    warnings: tuple[str, ...] = ()
 
 
 # ── FSM state ────────────────────────────────────────────────────────────────
@@ -469,6 +502,14 @@ class GenState:
     # `needs_confirmation`, and their late answer to the still-open card
     # arrives as a repeat call carrying it. Not persisted.
     question_unanswered: bool = False
+    # The steps the write gate refused, in every builder loop of this run,
+    # because the page builder only reads. The result names them. Saved in
+    # the checkpoint, so a call that continues the run names them too.
+    skipped_steps: list[SkippedStep] = field(default_factory=list)
+    # The fast path's `observed-data.json` (`static_gathering.fingerprint`)
+    # before its gathering ran, so `fast_static.run` binds only a hand-off
+    # that gathering wrote. None when there was no file, or no gathering ran.
+    handoff_before: "tuple | None" = None
     # Installed by the entry point. None on the bench harness and in unit
     # tests that construct a state directly, so every read goes through
     # `winding_down()`.
@@ -502,6 +543,8 @@ class GenState:
 
             self._pipeline_tools = pipeline_tool_schemas(
                 self.buildable_types, internet_research=self.internet_research,
+                web_tools=self.web_tools,
+                classify=self.classify,
             )
         return self._pipeline_tools
 
@@ -512,6 +555,23 @@ class GenState:
         public-data-sources catalog in this run. A session object without the
         attribute (a test double) keeps them."""
         return getattr(self.session, "_internet_research_enabled", True) is not False
+
+    @property
+    def web_tools(self) -> frozenset[str]:
+        """The web tools the session offers the agent: its native and fallback
+        sets, which already fold in the web tool flags and internet research.
+        A session object without them (a test double) offers both tools when
+        internet research is on."""
+        native = getattr(self.session, "_native_web_tools", None)
+        fallback = getattr(self.session, "_fallback_web_tools", None)
+        if isinstance(native, (set, frozenset)) and isinstance(fallback, (set, frozenset)):
+            return frozenset(native) | frozenset(fallback)
+        return frozenset({"web_search", "web_fetch"}) if self.internet_research else frozenset()
+
+    @property
+    def classify(self) -> bool:
+        """False when the session's scratchpad has no classify() to offer."""
+        return getattr(self.session, "_classify_enabled", True) is not False
 
     @property
     def buildable_types(self) -> tuple[str, ...]:

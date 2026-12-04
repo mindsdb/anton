@@ -133,7 +133,7 @@ EVENT_KINDS = frozenset({
     # Scratchpad
     "scratchpad_call",          # detail: {name, code_len, one_line_description}
     "scratchpad_result",        # detail: {name, success, stdout_len, error}
-    "scratchpad_empty_code",    # detail: {name} — code parameter was empty/missing
+    "scratchpad_empty_code",    # detail: {name} — `code` was an empty or whitespace-only string
     "scratchpad_reset",         # detail: {name, reason} — venv/state cleared mid-turn
     "scratchpad_killed",        # detail: {name, reason} — cell killed (timeout/cancel/OOM)
     # Tools

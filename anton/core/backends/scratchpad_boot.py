@@ -12,19 +12,20 @@ from anton.core.backends.wire import (
     CELL_DELIM,
     CELL_FILENAME,
     CELL_IMAGES_MARKER,
+    CELL_TOKEN_MARKER,
     CELL_TRACE_MARKER,
+    CLASSIFY_ENV,
     ARTIFACTS_ROOT_ENV,
     EXPLAINABILITY_QUERIES_NAME,
     IMAGE_MARKER,
     IMAGE_MODEL_ENV,
     INTERNET_RESEARCH_ENV,
     MISSING_MODULE_HINT,
-    RESULT_START,
-    RESULT_END,
     USAGE_MARKER,
     USAGE_MARKER_ENV,
     cell_stopped_at,
     heal_surrogate_source,
+    result_markers,
 )
 
 
@@ -63,7 +64,7 @@ except ValueError:
 _SESSION_EXCLUDE_ALWAYS = frozenset({"__builtins__", EXPLAINABILITY_QUERIES_NAME})
 
 # Helpers this module injects. They are excluded because they are rebuilt fresh each
-# boot and some (`get_llm`, `web_search`, `query_minds_data`) close over live network
+# boot and some (`get_llm`, `web_search`, `query_minds_data`, `call_minds_api`) close over live network
 # clients that must not be pickled or carried between processes.
 #
 # Excluded BY IDENTITY, not by name (`_INJECTED_HELPERS` below). Excluding by name
@@ -1084,6 +1085,139 @@ if _scratchpad_model:
             "web_search",
             _web_search_off if os.environ.get(INTERNET_RESEARCH_ENV) == "off" else web_search,
         )
+
+        from anton.core.llm import jev as _jev
+        from anton.core.llm.endpoints import ENDPOINT_MINDSHUB, classify_base_url
+        from anton.core.llm.tracing import JEV_CALL_ROLE
+
+        # Jev is served by the MindsHub gateway only.
+        _jev_ready = _scratchpad_provider_name in (
+            "openai", "openai-compatible"
+        ) and classify_base_url(_llm_base_url or "") == ENDPOINT_MINDSHUB
+        # One budget for the whole pad, shared by concurrent calls.
+        _jev_pacer = _jev.Pacer(_jev.CLASSIFY_PER_MINUTE)
+        _JEV_PROGRESS_INTERVAL = 10.0
+        _JEV_OFF = (
+            "classify() and classify_yes_no() need the MindsHub gateway, and this "
+            "session's model runs elsewhere. Label the texts with get_llm() instead, "
+            "many texts per generate_object call."
+        )
+
+        def _run_decisions(texts, question):
+            # list() would split a str into characters and a dict into its keys.
+            if isinstance(texts, (str, bytes, dict)):
+                raise TypeError(
+                    "texts must be a list of texts, not a single "
+                    f"{type(texts).__name__}: wrap one text in a list, such as [text]"
+                )
+            items = list(texts)
+            if any(not isinstance(item, (str, dict)) for item in items):
+                raise TypeError("each text must be a str (or a dict of fields)")
+            if not items:
+                return []
+            api_key = _current_llm_api_key() or _llm_provider_kwargs.get("api_key")
+            if not api_key:
+                raise RuntimeError("No MindsHub key is available to this scratchpad.")
+
+            async def run():
+                trace_token = set_trace_context(_cell_trace)
+                try:
+                    with call_role(JEV_CALL_ROLE):
+                        headers = _jev.detach_conversation(_llm_provider.trace_headers())
+                finally:
+                    reset_trace_context(trace_token)
+                import time
+
+                last = [time.monotonic()]
+
+                def on_progress(done, total):
+                    now = time.monotonic()
+                    if now - last[0] >= _JEV_PROGRESS_INTERVAL:
+                        last[0] = now
+                        progress(f"Classified {done}/{total}")
+
+                import httpx2
+
+                async with httpx2.AsyncClient(
+                    timeout=_jev.CLASSIFY_TIMEOUT_S, verify=_llm_ssl_verify
+                ) as client:
+                    return await _jev.decide_many(
+                        items,
+                        question,
+                        base_url=_llm_base_url,
+                        api_key=api_key,
+                        pacer=_jev_pacer,
+                        headers=headers,
+                        client=client,
+                        on_progress=on_progress,
+                    )
+
+            return _llm_asyncio.run(run())
+
+        def classify(texts, categories, *, question="Which category does this text belong to?"):
+            """Label each text with exactly one of ``categories``, using Jev.
+
+            ``texts``: a list of strings (or dicts of fields). ``categories``: a
+            list of names, or a dict of name -> description. Returns one dict per
+            text, in order: {"label", "p", "probabilities"}; on a failed item
+            "label" is None and "error" says why. Texts go out in batches of up to
+            about 200 per request, each judged on its own.
+            """
+            built = _jev.choice_question(categories, question)
+            return [_jev.choice_result(d) for d in _run_decisions(texts, built)]
+
+        def classify_yes_no(texts, question, *, yes=None, no=None):
+            """Answer one yes/no ``question`` about each text, using Jev.
+
+            ``yes`` / ``no`` optionally describe each outcome. Returns one dict per
+            text, in order: {"yes", "p_yes"}; on a failed item "yes" is None and
+            "error" says why. Batched like classify().
+            """
+            built = _jev.yes_no_question(question, yes=yes, no=no)
+            return [_jev.yes_no_result(d) for d in _run_decisions(texts, built)]
+
+        def _classify_off(*args, **kwargs):
+            raise RuntimeError(_JEV_OFF)
+
+        def _classify_turned_off(*args, **kwargs):
+            raise RuntimeError(
+                "classify() and classify_yes_no() are turned off for this session. Label the "
+                "texts with get_llm() instead, many texts per generate_object call."
+            )
+
+        if os.environ.get(CLASSIFY_ENV) == "off":
+            _classify_helper = _classify_yes_no_helper = _classify_turned_off
+        elif _jev_ready:
+            _classify_helper, _classify_yes_no_helper = classify, classify_yes_no
+        else:
+            _classify_helper = _classify_yes_no_helper = _classify_off
+
+        # Only for a pad that uses Jev: _llm_base_url exists for openai-compatible
+        # providers alone, so an Anthropic pad must not reach it.
+        if _classify_helper is classify:
+            import logging
+
+            _jev_url_prefix = f"{(_llm_base_url or '').rstrip('/')}/decisions"
+
+            class _DropDecisionRequestLogs(logging.Filter):
+                """Drop httpx2's per-request INFO line for decision calls.
+
+                The pad captures INFO logs into the cell output, where a long
+                labelling run would add one line per request.
+                """
+
+                def filter(self, record):
+                    args = record.args if isinstance(record.args, tuple) else ()
+                    return not (
+                        str(record.msg).startswith("HTTP Request")
+                        and len(args) > 1
+                        and str(args[1]).startswith(_jev_url_prefix)
+                    )
+
+            logging.getLogger("httpx2").addFilter(_DropDecisionRequestLogs())
+
+        _inject_helper("classify", _classify_helper)
+        _inject_helper("classify_yes_no", _classify_yes_no_helper)
     except Exception:
         pass  # LLM not available — not fatal (e.g. anthropic not installed)
 
@@ -1347,15 +1481,254 @@ if _cloud_turn and os.environ.get("ANTON_CLOUD_DATASOURCE_CONNECTIONS"):
         print(f"cloud datasource helper not injected: malformed connection references ({type(exc).__name__})",
               file=sys.stderr)
 
+# --- Inject the turn-key-bound custom API helper ---
+if _cloud_turn and os.environ.get("ANTON_CLOUD_CUSTOM_API_CONNECTIONS"):
+    try:
+        import base64 as _custom_base64
+        import http.client as _custom_http
+        import ssl as _custom_ssl
+        import urllib.parse as _custom_parse
+
+        # The gateway is on the inference host this child already calls, with the
+        # same turn key. Never the ANTON_OPENAI_* fallbacks get_llm reads.
+        _custom_gateway_url = os.environ.get("OPENAI_BASE_URL", "").strip().rstrip("/")
+        _custom_turn_key = os.environ.get("OPENAI_API_KEY", "")
+        _custom_correlation_id = os.environ.get("ANTON_CLOUD_CUSTOM_API_CORRELATION_ID", "")
+        _custom_versions = {
+            int(ref["connection_id"]): int(ref["credential_version"])
+            for ref in json.loads(os.environ["ANTON_CLOUD_CUSTOM_API_CONNECTIONS"])
+            if isinstance(ref, dict)
+        }
+        # The gateway's closed vocabulary (mindshub_inference's
+        # docs/contracts/custom-api-request-v1.json). A body naming anything
+        # else is not relayed: an error code must not become a channel into the
+        # agent's context.
+        _custom_gateway_codes = frozenset({
+            "unauthorized", "gateway_disabled", "invalid_request", "invalid_connection",
+            "authorization_unavailable", "destination_forbidden", "redirect_refused",
+            "encoding_refused", "timed_out", "response_too_large", "rate_limited",
+            "upstream_unavailable",
+        })
+        # The gateway's fixed 422 details that name what to fix. Only an exact
+        # match adds a part; the detail text itself is never relayed.
+        _custom_refused_parts = {
+            "Custom API request path is not allowed.": "path",
+            "Custom API request query is not allowed.": "query",
+            "Custom API request headers is not allowed.": "headers",
+            "Custom API request may not carry the turn key.": "turn_key",
+        }
+        _custom_media_types = frozenset({
+            "application/json", "text/plain", "text/csv", "text/html", "application/xml",
+            "application/pdf", "application/octet-stream",
+        })
+        _custom_answer_keys = frozenset({
+            "protocol_version", "connection_id", "credential_version", "status", "headers",
+            "body", "body_encoding",
+        })
+        # A 1 MiB answer JSON-escaped is at most about 6 MiB.
+        _custom_read_cap = 8_388_608
+
+        def _custom_error(code, part=None):
+            """The helper's error result, with the part to fix when the gateway named one."""
+            error = {"type": "error", "error_code": code}
+            if part is not None:
+                error["part"] = part
+            return error
+
+        def _custom_query_pairs(query):
+            """``query`` as the wire's [name, value] string pairs, or None when it cannot be sent.
+
+            A dict or a list of 2-item pairs; names are text, values text or
+            numbers (sent as Python writes them), never booleans.
+            """
+            if query is None:
+                return []
+            if isinstance(query, dict):
+                items = list(query.items())
+            elif isinstance(query, (list, tuple)):
+                items = []
+                for pair in query:
+                    if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                        return None
+                    items.append(tuple(pair))
+            else:
+                return None
+            pairs = []
+            for name, value in items:
+                if not isinstance(name, str) or isinstance(value, bool):
+                    return None
+                if isinstance(value, str):
+                    pairs.append([name, value])
+                elif isinstance(value, (int, float)):
+                    try:
+                        pairs.append([name, str(value)])
+                    except ValueError:
+                        # An int past Python's digit limit has no text form to send.
+                        return None
+                else:
+                    return None
+            return pairs
+
+        def _custom_post(payload):
+            """One POST over a verified TLS connection. http.client never follows
+            a redirect, so the bearer cannot be replayed to wherever a response
+            points; a 3xx is just a failed status to the caller."""
+            parsed = _custom_parse.urlsplit(_custom_gateway_url)
+            connection = _custom_http.HTTPSConnection(
+                parsed.hostname, parsed.port or 443, timeout=30, context=_custom_ssl.create_default_context()
+            )
+            try:
+                connection.request(
+                    "POST",
+                    "/v1/datasources/custom-api/request",
+                    body=payload,
+                    headers={
+                        "Authorization": f"Bearer {_custom_turn_key}",
+                        "Content-Type": "application/json",
+                        "Accept": "application/json",
+                    },
+                )
+                response = connection.getresponse()
+                return response.status, response.read(_custom_read_cap + 1)
+            finally:
+                connection.close()
+
+        def _custom_refusal(body):
+            """The gateway's own code (and part) from a refusal body; any other body is an outage."""
+            try:
+                error = json.loads(body.decode("utf-8")) if len(body) <= 65_536 else None
+            except (ValueError, RecursionError):
+                return _custom_error("custom_api_unavailable")
+            code = error.get("code") if isinstance(error, dict) else None
+            if not isinstance(code, str) or code not in _custom_gateway_codes:
+                return _custom_error("custom_api_unavailable")
+            detail = error.get("detail")
+            part = _custom_refused_parts.get(detail) if code == "invalid_request" and isinstance(detail, str) else None
+            return _custom_error(code, part)
+
+        def _custom_answer(body, connection_id):
+            """The result for the gateway's 200, or invalid_custom_api_response when it is not the contract's answer."""
+            invalid = _custom_error("invalid_custom_api_response")
+            try:
+                answer = json.loads(body.decode("utf-8"))
+            except (ValueError, RecursionError):
+                return invalid
+            if not isinstance(answer, dict) or set(answer) != _custom_answer_keys:
+                return invalid
+            expected = {
+                "protocol_version": 1,
+                "connection_id": connection_id,
+                "credential_version": _custom_versions[connection_id],
+            }
+            # A result that does not echo this exact binding is not this call's answer.
+            if not all(type(answer[key]) is type(value) and answer[key] == value for key, value in expected.items()):
+                return invalid
+            status, headers = answer["status"], answer["headers"]
+            body_text, encoding = answer["body"], answer["body_encoding"]
+            if type(status) is not int or not 100 <= status <= 999:
+                return invalid
+            if not isinstance(headers, dict) or set(headers) - {"content-type"}:
+                return invalid
+            if headers and (
+                not isinstance(headers["content-type"], str) or headers["content-type"] not in _custom_media_types
+            ):
+                return invalid
+            if not isinstance(body_text, str) or encoding not in ("text", "base64"):
+                return invalid
+            if encoding == "base64":
+                try:
+                    _custom_base64.b64decode(body_text, validate=True)
+                except ValueError:
+                    return invalid
+            return {
+                "type": "response",
+                "status": status,
+                "headers": dict(headers),
+                "body": body_text,
+                "body_encoding": encoding,
+            }
+
+        def call_minds_api(connection_id, path, query=None, headers=None):
+            """Call a custom API connection of this turn with one GET, through the gateway.
+
+            The gateway adds the credentials and the address the user saved;
+            this turn holds neither. Returns {'type': 'response', 'status',
+            'headers', 'body', 'body_encoding'} or {'type': 'error',
+            'error_code'[, 'part']}.
+            """
+            try:
+                if (
+                    isinstance(connection_id, bool)
+                    or not isinstance(connection_id, int)
+                    or connection_id not in _custom_versions
+                    or not isinstance(path, str)
+                    or not path.startswith("/")
+                ):
+                    return _custom_error("invalid_custom_api_request")
+                pairs = _custom_query_pairs(query)
+                if pairs is None:
+                    return _custom_error("invalid_custom_api_request")
+                if headers is None:
+                    headers = {}
+                if not isinstance(headers, dict) or not all(
+                    isinstance(name, str) and isinstance(value, str) for name, value in headers.items()
+                ):
+                    return _custom_error("invalid_custom_api_request")
+                parsed_url = _custom_parse.urlsplit(_custom_gateway_url)
+                if (
+                    parsed_url.scheme != "https"
+                    or not parsed_url.hostname
+                    or parsed_url.username is not None
+                    or parsed_url.password is not None
+                    or parsed_url.path != "/v1"
+                    or parsed_url.query
+                    or parsed_url.fragment
+                ):
+                    return _custom_error("gateway_unavailable")
+                payload = json.dumps(
+                    {
+                        "protocol_version": 1,
+                        "connection_id": connection_id,
+                        "credential_version": _custom_versions[connection_id],
+                        "correlation_id": _custom_correlation_id,
+                        "request": {"method": "GET", "path": path, "query": pairs, "headers": dict(headers)},
+                    },
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                status, body = _custom_post(payload)
+                if status != 200:
+                    return _custom_refusal(body)
+                if len(body) > _custom_read_cap:
+                    return _custom_error("response_too_large")
+                return _custom_answer(body, connection_id)
+            except (_custom_http.HTTPException, TimeoutError, ValueError, OSError):
+                return _custom_error("custom_api_unavailable")
+
+        _inject_helper("call_minds_api", call_minds_api)
+    except (KeyError, TypeError, ValueError) as exc:
+        # The prompt still advertises the helper, so say on the controller's
+        # stderr why the agent will meet a NameError instead of it.
+        print(f"cloud custom API helper not injected: malformed connection references ({type(exc).__name__})",
+              file=sys.stderr)
+
 # Read-execute loop
 _real_stdout = sys.stdout
-_real_stdin = sys.stdin
+# Cells arrive on a copy of the host's pipe that no child process inherits
+# (`os.dup`), read as `sys.stdin` reads, and fd 0 reads nothing from here
+# on. A program a cell starts inherits fd 0, so it can't read a later
+# cell, with that cell's result token (`CELL_TOKEN_MARKER`), before the pad.
+_real_stdin = open(os.dup(sys.stdin.fileno()), encoding=sys.stdin.encoding, errors=sys.stdin.errors,
+                   newline=None if sys.platform == "win32" else "\n")
+_devnull_fd = os.open(os.devnull, os.O_RDONLY)
+os.dup2(_devnull_fd, sys.stdin.fileno())
+os.close(_devnull_fd)
 
 import threading
 
 from anton.core.backends.wire import (
     HEARTBEAT_MARKER,
     MAX_OUTPUT,
+    TAIL_OUTPUT,
     truncation_note,
     PROGRESS_MARKER,
     STDOUT_CHUNK_MARKER,
@@ -1417,6 +1790,17 @@ def progress(message=""):
 
 
 _inject_helper("progress", progress)
+
+
+def _send_result(result: dict, token: str | None) -> None:
+    """Write a cell's result block to the host, under the token the host
+    sent with the cell (`wire.result_markers`)."""
+    start, end = result_markers(token)
+    with _wire_lock:
+        _real_stdout.write(start + "\n")
+        _real_stdout.write(json.dumps(result) + "\n")
+        _real_stdout.write(end + "\n")
+        _real_stdout.flush()
 
 
 def sample(var, mode="preview", _name=None):
@@ -1706,6 +2090,14 @@ while True:
     if eof:
         break
 
+    _cell_token = None
+    if lines and lines[0].startswith(CELL_TOKEN_MARKER + " "):
+        _token = lines[0][len(CELL_TOKEN_MARKER) + 1:].strip()
+        # Hex, as the host makes it, so a cell line like `__ANTON_CELL_TOKEN__ = 1` stays code.
+        if _token and all(c in "0123456789abcdef" for c in _token):
+            _cell_token = _token
+            lines.pop(0)
+
     _cell_image_allowance = None
     _cell_spend_limit = False
     if lines and lines[0].startswith(CELL_IMAGES_MARKER + " {"):
@@ -1731,12 +2123,7 @@ while True:
     # "surrogates not allowed" (ENG-981).
     code = heal_surrogate_source(code)
     if not code.strip():
-        result = {"stdout": "", "stderr": "", "logs": "", "error": None}
-        with _wire_lock:
-            _real_stdout.write(RESULT_START + "\n")
-            _real_stdout.write(json.dumps(result) + "\n")
-            _real_stdout.write(RESULT_END + "\n")
-            _real_stdout.flush()
+        _send_result({"stdout": "", "stderr": "", "logs": "", "error": None}, _cell_token)
         continue
 
     # Liveness heartbeat: a daemon thread pings the real pipe while this cell
@@ -1872,10 +2259,7 @@ while True:
         # For LocalScratchpadRuntime, which scrubs before it cuts. Only for cut
         # output: every reader of this result gets it, and "stdout" is unchanged.
         result["stdout_head"] = stdout_full[: MAX_OUTPUT + STDOUT_SCRUB_MARGIN]
+        result["stdout_tail"] = stdout_full[-(TAIL_OUTPUT + STDOUT_SCRUB_MARGIN) :]
         result["stdout_total"] = len(stdout_full)
         result["cwd_note"] = cwd_note
-    with _wire_lock:
-        _real_stdout.write(RESULT_START + "\n")
-        _real_stdout.write(json.dumps(result) + "\n")
-        _real_stdout.write(RESULT_END + "\n")
-        _real_stdout.flush()
+    _send_result(result, _cell_token)
