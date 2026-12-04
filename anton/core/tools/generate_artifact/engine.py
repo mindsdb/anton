@@ -530,7 +530,11 @@ async def generate(
     try:
         from . import fast_static
 
-        if (state.act_first
+        # A resume restores a half-built contract the full pipeline continues;
+        # a new iteration on a finished build is fresh work, which the fast
+        # path handles as it does a first call.
+        if (entry not in (cp.ENTRY_CONFIRM, cp.ENTRY_SPEC, cp.ENTRY_GENERATE)
+                and state.act_first
                 and all(attachment.kind == KIND_DATA for attachment in state.attachments)
                 and fast_static.fits(state) and await fast_static.prepare(state)):
             result = await fast_static.run(state)
@@ -1119,6 +1123,7 @@ async def _run_loop(
         # (an append above all) would land after the gap and the retry of the
         # failed part after that, leaving the sections out of order.
         write_failed = False
+        finish_result_entries: list[tuple[int, str]] = []
         for tc in response.tool_calls:
             if tc.id in write_problems:
                 write_failed = True
@@ -1128,6 +1133,8 @@ async def _run_loop(
                 result_blocks.append(sub_tools.tool_result(tc.id, _WRITE_SKIPPED_AFTER_FAILED_MSG))
                 continue
             if tc.parse_error:
+                if tc.name == "write_file":
+                    write_failed = True
                 result_blocks.append(sub_tools.malformed_input_result(tc))
                 continue
 
@@ -1143,6 +1150,7 @@ async def _run_loop(
                     continue
                 summary = str(inp.get("summary") or "").strip()
                 finished_summary = summary or "(no summary)"
+                finish_result_entries.append((len(result_blocks), tc.id))
                 result_blocks.append(sub_tools.tool_result(tc.id, "ok"))
             elif name == "write_file":
                 res = sub_tools.write_file(
@@ -1206,6 +1214,15 @@ async def _run_loop(
                     f"Error: unknown sub-tool `{name}`. "
                     "Use write_file, read_text_file, or finish.",
                 ))
+
+        if write_failed and finish_result_entries:
+            # Never accept `finish` in the same reply as a failed `write_file`:
+            # the model declared completion before seeing the write failure.
+            finished_summary = None
+            for idx, tc_id in finish_result_entries:
+                result_blocks[idx] = sub_tools.tool_result(
+                    tc_id, _FINISH_REFUSED_WRITE_FAILED_MSG
+                )
 
         # Round accounting rides on the same user message as the tool results.
         # The model has no other way to see the budget, and without it the
