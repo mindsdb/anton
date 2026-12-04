@@ -82,6 +82,63 @@ def _extract_metadata(text: str) -> tuple[str, dict]:
     return clean_text, meta
 
 
+# The sentence punctuation a line's end may carry or drop without naming a
+# different entry. cowork-server strips the same characters
+# (_SENTENCE_END in cowork/services/memory.py).
+_SENTENCE_END = ".!?;:"
+
+
+def normalize_entry_text(text: str) -> str:
+    """A saved entry's text in the form forgetting compares.
+
+    The trailing ``<!-- ... -->`` metadata and the surrounding whitespace go,
+    each run of whitespace inside becomes one space, case is folded, and the
+    sentence punctuation (``. ! ? ; :``) that ends the text goes, since a
+    model that copies a line often adds or drops its final period. A text
+    that is only such punctuation keeps it, so it still names its entry, and
+    so does one where the punctuation follows a ``-->``: without it, a second
+    pass would drop that note as metadata, and cowork normalizes the form a
+    cloud turn sends once more. An entry whose own text starts with ``- ``
+    keeps it. cowork-server compares its saved entries in this same form
+    (normalize_memory_line in cowork/services/memory.py), so a cloud turn
+    sends each entry it matched in this form, and cowork removes exactly the
+    entries that show it.
+    """
+    folded = " ".join(_extract_metadata(str(text))[0].split()).casefold()
+    stripped = folded.rstrip(_SENTENCE_END + " ")
+    if not stripped or stripped.endswith("-->"):
+        return folded
+    return stripped
+
+
+def normalize_prompt_line(line: str) -> str:
+    """A line copied from the prompt's memory sections, in the form
+    normalize_entry_text gives the entry the line shows.
+
+    The prompt shows each entry after a ``- `` list marker, so one leading
+    ``- `` goes here as well as what normalize_entry_text drops. A line names
+    an entry exactly when the two forms are equal; there is no substring or
+    fuzzy match. Two saved entries that differ only in their ending
+    punctuation are both named by one line. A lesson's line, metadata and
+    list marker included, names its lesson, and an entry saved as ``- text``
+    is named by the prompt's ``- - text``.
+    """
+    words = _extract_metadata(str(line))[0].split()
+    if words[:1] == ["-"]:
+        words = words[1:]
+    return normalize_entry_text(" ".join(words))
+
+
+def holds_entries(text: str) -> bool:
+    """Whether `text`, a memory file or a prompt section rendered from one,
+    holds an entry: a line that is neither blank nor a ``#`` heading.
+
+    profile.md keeps its ``# Profile`` heading after its last fact is
+    removed, and that heading alone recalls nothing.
+    """
+    return any(line.strip() and not line.lstrip().startswith("#") for line in text.splitlines())
+
+
 # The metadata keys an entry line carries in its trailing comment, besides `ts`.
 _META_KEYS = ("confidence", "source", "topic")
 
@@ -232,10 +289,7 @@ class Hippocampus:
                     if path.is_symlink():
                         return "unavailable"
                     continue
-                present |= any(
-                    line.strip() and not line.lstrip().startswith("#")
-                    for line in content.splitlines()
-                )
+                present |= holds_entries(content)
         except (OSError, UnicodeDecodeError):
             return "unavailable"
         return "present" if present else "empty"
@@ -265,9 +319,15 @@ class Hippocampus:
         except (OSError, UnicodeDecodeError):
             return ""
 
-    def get_identities(self) -> list[Engram]:
-        """Load identity profile as Engrams."""
-        content = self.recall_identities()
+    def get_identities(self, *, strict: bool = False) -> list[Engram]:
+        """Load profile facts. A mutation must propagate a failed read."""
+        if strict:
+            try:
+                content = self._profile_path.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                return []
+        else:
+            content = self.recall_identities()
         engrams = []
         for line in content.splitlines():
             stripped = line.strip()
@@ -281,16 +341,17 @@ class Hippocampus:
                 engrams.append(Engram(text=text))
         return engrams
 
-    def del_identity(self, id):
+    def del_identity(self, id) -> bool:
         """Remove the identity fact with `id`, rewriting profile.md under its lock."""
         with self._file_lock(self._profile_path):
-            entries = self.get_identities()
-            entries_out = []
-            for entry in entries:
-                if entry.id != id:
-                    entries_out.append(entry)
-
-            self._save_identities_unlocked(entries_out)
+            # Prompt recall tolerates unreadable files. A mutation must read
+            # every fact successfully before it replaces the profile.
+            entries = self.get_identities(strict=True)
+            remaining = [entry for entry in entries if entry.id != id]
+            if len(remaining) < len(entries):
+                self._save_identities_unlocked(remaining)
+                return True
+            return False
 
     def update_identity(self, id, text):
         """Replace the text of the identity fact with `id`; a no-op for an unknown id."""
@@ -366,18 +427,22 @@ class Hippocampus:
         return self._lessons_to_text(self.get_lessons(token_budget, exclude_scratchpad=exclude_scratchpad))
 
 
-    def get_lessons(self, token_budget: int = None, exclude_scratchpad: bool = False) -> list[Engram]:
+    def get_lessons(
+        self, token_budget: int = None, exclude_scratchpad: bool = False, *, strict: bool = False
+    ) -> list[Engram]:
         """Load semantic knowledge (lessons.md) as Engrams.
 
         When token_budget is None (default) returns all entries in file order.
         When token_budget is set, returns entries newest-first up to that limit
         (~4 chars/token).
         """
-        if not self._lessons_path.is_file():
-            return []
         try:
             content = self._lessons_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return []
         except (OSError, UnicodeDecodeError):
+            if strict:
+                raise
             return []
 
         if not content.strip():
@@ -398,12 +463,13 @@ class Hippocampus:
 
         return _filter_by_token_budget(entries, token_budget)
 
-    def del_lesson(self, id):
+    def del_lesson(self, id) -> bool:
         """Remove the lesson with `id`, rewriting lessons.md under its lock."""
         with self._file_lock(self._lessons_path):
-            if not any(entry.id == id for entry in self.get_lessons()):
-                return
+            if not any(entry.id == id for entry in self.get_lessons(strict=True)):
+                return False
             self._edit_entries_unlocked(self._lessons_path, _lesson_lines, id, None)
+            return True
 
     def update_lesson(self, id, text):
         """Replace the text of the lesson with `id`; a no-op for an unknown id."""
@@ -499,7 +565,7 @@ class Hippocampus:
         except (OSError, UnicodeDecodeError):
             return ""
 
-    def get_rules(self, exclude_scratchpad_when: bool = False) -> list[Engram]:
+    def get_rules(self, exclude_scratchpad_when: bool = False, *, strict: bool = False) -> list[Engram]:
         """Load behavioral rules (rules.md) as Engrams, grouped by kind.
 
         exclude_scratchpad_when drops "when" rules that mention "scratchpad"
@@ -508,11 +574,13 @@ class Hippocampus:
         too would double their token cost. always/never rules are never
         affected — those aren't part of that injection.
         """
-        if not self._rules_path.is_file():
-            return []
         try:
             content = self._rules_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return []
         except (OSError, UnicodeDecodeError):
+            if strict:
+                raise
             return []
 
         entries = [entry for _, entry in _rule_lines(content) if entry is not None]
@@ -525,12 +593,13 @@ class Hippocampus:
 
         return entries
 
-    def del_rule(self, id):
+    def del_rule(self, id) -> bool:
         """Remove the rule with `id`, rewriting rules.md under its lock."""
         with self._file_lock(self._rules_path):
-            if not any(entry.id == id for entry in self.get_rules()):
-                return
+            if not any(entry.id == id for entry in self.get_rules(strict=True)):
+                return False
             self._edit_entries_unlocked(self._rules_path, _rule_lines, id, None)
+            return True
 
     def update_rule(self, id, text):
         """Replace the text of the rule with `id`; a no-op for an unknown id."""

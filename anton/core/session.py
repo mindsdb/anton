@@ -69,6 +69,7 @@ from anton.core.memory.acc import AnteriorCingulate
 from anton.core.root_cause import RootCauseLedger
 from anton.core.root_cause import classify as classify_root_cause
 from anton.core.memory.base import Engram, LearnedMemoryScope, MemoryRead
+from anton.core.memory.cortex import drop_forgotten_lines
 from anton.core.memory.cerebellum import Cerebellum
 from anton.core.memory.skills import SkillStore
 from anton.core.tools.recall_skill import RECALL_SKILL_TOOL
@@ -136,6 +137,7 @@ from anton.core.tools.tool_defs import (
     ask_user_tool,
     CREATE_ARTIFACT_TOOL,
     CREATE_ARTIFACT_TOOL_NO_DIRECT_REPORTS,
+    FORGET_TOOL,
     GENERATE_ARTIFACT_TOOL,
     GENERATE_ARTIFACT_TOOL_NO_DIRECT_REPORTS,
     GENERATE_IMAGE_TOOL,
@@ -449,7 +451,7 @@ if TYPE_CHECKING:
     from anton.core.artifacts.live_app_slots import LiveAppHost
     from anton.core.llm.client import LLMClient
     from anton.core.mcp.client import McpSession
-    from anton.core.memory.cortex import Cortex
+    from anton.core.memory.cortex import Cortex, MemoryMatch
     from anton.core.memory.episodes import EpisodicMemory
     from anton.memory.history_store import HistoryStore
     from anton.workspace import Workspace
@@ -488,6 +490,11 @@ def _scrub_user_input(user_input: str | list[dict]) -> str | list[dict]:
     ]
 
 
+# The leading time a host puts on a user turn: ``[2026-07-28 13:33]`` or the
+# ``... UTC]`` form.
+_HOST_STAMP = re.compile(r"\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?: UTC)?\]")
+
+
 def _stamp_user_content(
     user_input: str | list[dict], now: datetime
 ) -> str | list[dict]:
@@ -501,11 +508,22 @@ def _stamp_user_content(
     MUST pass a UTC ``now`` to match that history stamp (built from the DB's
     UTC ``created_at``); a local-time stamp would drift by the TZ offset.
 
-    Only string content is stamped; mixed image/file turns pass through
-    unchanged, mirroring cowork-server's behaviour.
+    A block list (an attachment or project-file turn) is stamped on its first
+    text block, so those turns carry the live clock too. Image blocks and the
+    rest of the list are left as they are, and a list whose first text already
+    starts with a stamp is left whole.
     """
-    if isinstance(user_input, str) and user_input:
-        return f"[{now.strftime('%Y-%m-%d %H:%M')}] {user_input}"
+    stamp = f"[{now.strftime('%Y-%m-%d %H:%M')}]"
+    if isinstance(user_input, str):
+        return f"{stamp} {user_input}" if user_input else user_input
+    for i, block in enumerate(user_input):
+        if block.get("type") == "text" and block.get("text"):
+            # A host that stamps its own block list (cowork-server's in-process
+            # harness) already put the time there; stamping again would show two.
+            if _HOST_STAMP.match(block["text"]):
+                return user_input
+            stamped = {**block, "text": f"{stamp} {block['text']}"}
+            return [*user_input[:i], stamped, *user_input[i + 1 :]]
     return user_input
 
 
@@ -1987,6 +2005,7 @@ class ChatSessionConfig:
     ui_locale: str | None = None
     # Trusted deployment facts supplied by the host. Omitted by desktop, hosted
     # web and CLI callers, whose identity and memory prompts stay unchanged.
+    # Shared memory must be labeled as shared even when the host has no branding.
     deployment_identity: DeploymentIdentity | None = None
     learned_memory_scope: LearnedMemoryScope | None = None
     # Whether this host renders a streaming tool's live tail — the last lines
@@ -2188,6 +2207,14 @@ class ChatSession:
         self._limits_passed_by_message: set[str] = set()
         # Memory text the conversation's prompt was first built with (see _memory_pin).
         self._memory_pin_values: dict | None = None
+        # The recalled rules and identity the latest system prompt held (see
+        # recalled_preferences). Kept apart from the pin, which a compaction drops.
+        self._prompt_preferences = ""
+        # The saved entries the forget tool asked the host to remove (a cloud
+        # turn). The host removes them after the turn, so the memory this
+        # session reads and its pin still hold them: every prompt it builds
+        # leaves their lines out of the recalled text.
+        self._forget_pending: list[MemoryMatch] = []
         # Tally of classified tool failures (ENG-1492). MEASUREMENT ONLY —
         # nothing reads this to change behaviour. The control that will
         # (ENG-1531) is deliberately unbuilt until this has reported real
@@ -2340,10 +2367,11 @@ class ChatSession:
         )
         if config.learned_memory_scope not in (None, *get_args(LearnedMemoryScope)):
             raise ValueError("unrecognized learned_memory_scope")
-        self._learned_memory_scope = (
-            config.learned_memory_scope or "unavailable"
-            if self._deployment_identity is not None else None
-        )
+        # A host can share one memory store without naming a deployment.
+        self._memory_shared = config.learned_memory_scope == "shared"
+        self._learned_memory_scope = config.learned_memory_scope or "unavailable"
+        if self._deployment_identity is None and not self._memory_shared:
+            self._learned_memory_scope = None
         self.live_tool_peek = config.live_tool_peek
         self.tool_messages = config.tool_messages
         self.inline_visuals = config.inline_visuals is True
@@ -2734,6 +2762,19 @@ class ChatSession:
             return None
         pinned = self._memory_pin().get("read")
         return pinned if pinned is not None else self._cortex.memory_read
+
+    def recalled_preferences(self) -> str:
+        """The rules and identity this conversation's system prompt recalled
+        from memory (Cortex.prompt_preferences, pinned with the prompt).
+
+        The text the latest prompt was built with, so a compaction later in
+        the turn, which drops the pin, leaves it as the prompt still has it.
+        "" without a Cortex, before the first turn built its prompt, and when
+        the pin that prompt used holds no such text.
+        """
+        if self._cortex is None:
+            return ""
+        return self._prompt_preferences
 
     def _memory_pin(self) -> dict:
         """The memory and workspace text this conversation's prompt was first built with, by part.
@@ -3398,6 +3439,17 @@ class ChatSession:
                         user_message, learned_memory_scope=learned_memory_scope
                     )
                 self._set_memory_pin("system", memory_section)
+                # Pinned with the prompt it came from, so the page build reads
+                # the same rules the agent was given.
+                self._set_memory_pin("preferences", self._cortex.prompt_preferences)
+            # Kept on the session as well: the turn goes on with this prompt
+            # after a compaction drops the pin.
+            preferences = pin.get("preferences")
+            self._prompt_preferences = preferences if isinstance(preferences, str) else ""
+            if self._forget_pending:
+                self._prompt_preferences = drop_forgotten_lines(
+                    self._prompt_preferences, self._forget_pending
+                )
         elif learned_memory_scope is not None:
             from anton.core.memory.cortex import learned_memory_notice
 
@@ -3747,6 +3799,11 @@ class ChatSession:
 
         if self._cortex is not None or self._self_awareness is not None:
             self.tool_registry.register_tool(MEMORIZE_TOOL)
+        # Only with a Cortex: it is what finds and removes saved entries. The
+        # legacy self-awareness path offers memorize, which answers "not
+        # available" there.
+        if self._cortex is not None:
+            self.tool_registry.register_tool(FORGET_TOOL)
 
         if self._episodic is not None and self._episodic.enabled:
             self.tool_registry.register_tool(RECALL_TOOL)
@@ -6517,8 +6574,13 @@ class ChatSession:
         trace_tags: list[str] | None = None,
         trace_metadata: dict[str, str] | None = None,
         enable_interaction: bool = True,
+        request_text: str | None = None,
     ) -> AsyncIterator[StreamEvent]:
         """Streaming turn. Owns the out-of-band emitter's lifetime.
+
+        `request_text` is what the user typed, for a host whose `user_input`
+        also carries file listings. The geography check reads it instead of
+        every text block, so a file name never decides what page is built.
 
         `enable_interaction=False` skips creating the emitter (used by
         `turn()`, which has no listener for a mid-turn question).
@@ -6579,6 +6641,7 @@ class ChatSession:
             turn_id=turn_id,
             trace_tags=trace_tags,
             trace_metadata=trace_metadata,
+            request_text=request_text,
         )
         try:
             async for event in inner:
@@ -6604,6 +6667,7 @@ class ChatSession:
         turn_id: int | None = None,
         trace_tags: list[str] | None = None,
         trace_metadata: dict[str, str] | None = None,
+        request_text: str | None = None,
     ) -> AsyncIterator[StreamEvent]:
         """The turn implementation. Yields events as they arrive.
 
@@ -6615,7 +6679,8 @@ class ChatSession:
         """
         user_input = _scrub_user_input(user_input)
         self._artifact_geography_request = (
-            user_input if isinstance(user_input, str)
+            scrub_credentials(request_text) if request_text is not None
+            else user_input if isinstance(user_input, str)
             else "\n".join(block.get("text", "") for block in user_input if block.get("type") == "text")
         )
         # Stamp the inbound user turn here, not in _append_history: tool_result

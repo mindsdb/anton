@@ -1,7 +1,10 @@
 from anton.core.tools.progress import ToolProgress as ToolProgress
 from anton.core.tools.tool_handlers import (
+    FORGET_MAX_ENTRIES,
+    MEMORY_ENTRY_KINDS,
     handle_ask_user,
     handle_create_artifact,
+    handle_forget,
     handle_generate_artifact,
     handle_generate_image,
     handle_inspect_artifact,
@@ -164,7 +167,8 @@ LEAN_TOOL_DESCRIPTIONS = {
     ),
     "memorize": (
         "Save a rule (always, never, when), a lesson (a fact) or a profile fact (who the user is) to "
-        "long-term memory. Scope is 'project' unless the user says it applies to all their projects."
+        "long-term memory. Use 'global' for profile facts. Rules default to 'project' unless the "
+        "user says they apply to all projects."
     ),
     "list_artifacts": "List this workspace's artifacts, newest first; pass match for one artifact's full record and files.",
     "launch_backend": (
@@ -274,7 +278,9 @@ MEMORIZE_TOOL = ToolDef(
         "(e.g. 'Always show amounts in EUR' is 'project'). Choose 'global' only when the user "
         "says it applies to all their projects, for general knowledge that holds in any project "
         "(such as a library quirk), or for `profile` (always global). Never store "
-        "point-in-time query answers, specific numbers, or one-off results that can go stale."
+        "point-in-time query answers, specific numbers, or one-off results that can go stale.\n"
+        "memorize only adds. To remove or replace a saved entry, call forget "
+        "with its line; a new rule that contradicts an old one leaves both saved."
     ),
     input_schema={
         "type": "object",
@@ -287,7 +293,7 @@ MEMORIZE_TOOL = ToolDef(
                         "text": {"type": "string", "description": "Memory text"},
                         "kind": {
                             "type": "string",
-                            "enum": ["always", "never", "when", "lesson", "profile"],
+                            "enum": list(MEMORY_ENTRY_KINDS),
                         },
                         "scope": {
                             "type": "string",
@@ -306,6 +312,60 @@ MEMORIZE_TOOL = ToolDef(
         "required": ["entries"],
     },
     handler=handle_memorize,
+)
+
+
+FORGET_TOOL = ToolDef(
+    name="forget",
+    description=(
+        "Remove saved rules, lessons and profile facts from long-term memory, or "
+        "ask the host that keeps memory to remove them. Use this when the user "
+        "asks you to forget something, or to stop applying a saved rule or "
+        "preference.\n\n"
+        "Copy each entry's line exactly as it appears under a 'Your Memory' "
+        "heading of your instructions, one entry per line to remove, at most "
+        f"{FORGET_MAX_ENTRIES} per call. Case, extra spaces, the '- ' that starts "
+        "the line, a trailing <!-- ... --> note and the line's final . ! ? ; or : "
+        "don't matter; any other change, such as a paraphrase or part of a line, "
+        "matches nothing. Lines "
+        "under an Operator Memory heading can't be removed.\n\n"
+        "The result says which entries were removed, which removals were only "
+        "asked of the host (it decides after this turn, and keeps an entry the "
+        "user may not change), and which lines matched nothing. Tell the user "
+        "only what it says: an asked-for removal is a request, not a removal, "
+        "and never say an entry is gone when the result doesn't say it was "
+        "removed. The user can also remove saved memory where the host's memory "
+        "settings allow it."
+    ),
+    input_schema={
+        "type": "object",
+        "properties": {
+            "entries": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "text": {
+                            "type": "string",
+                            "description": "The saved line, copied exactly from your instructions",
+                        },
+                        "scope": {
+                            "type": "string",
+                            "enum": ["global", "project", "any"],
+                            "description": (
+                                "'global' for a line under an Identity or Global heading, "
+                                "'project' for one under a Project heading, 'any' to "
+                                "search both."
+                            ),
+                        },
+                    },
+                    "required": ["text", "scope"],
+                },
+            },
+        },
+        "required": ["entries"],
+    },
+    handler=handle_forget,
 )
 
 
