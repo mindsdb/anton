@@ -187,6 +187,7 @@ from anton.core.utils.write_hold import parse_relay_hosts, unchecked_mode
 # here, since this inline streaming exec bypasses that handler entirely.
 from anton.core.tools.tool_handlers import (
     UNANSWERED_QUESTION_REASONS,
+    ArtifactLint,
     _fire_post_execute,
     _fire_pre_execute,
     capture_turn_pages,
@@ -8092,6 +8093,17 @@ class ChatSession:
                                         result_text, lint,
                                         cell_ok=not (cell.error or "").strip(),
                                     )
+                                elif artifact_store is not None:
+                                    # No result (stopped, or the pad died):
+                                    # a staged copy this cell removed must
+                                    # not stay marked for the next write.
+                                    from anton.core.tools.artifact_staging import lost_copy_lines
+
+                                    lost = await lost_copy_lines(artifact_store)
+                                    if lost:
+                                        result_text = cell_content_with_lint(
+                                            result_text, ArtifactLint(messages=lost), cell_ok=False,
+                                        )
                                 # The runtime's verdict, not a text guess: a
                                 # cell with a raised error/timeout/kill failed;
                                 # stderr-only output (warnings) is not a

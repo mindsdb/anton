@@ -784,3 +784,51 @@ def test_a_checkout_after_a_lost_metadata_file_keeps_the_turns_edits(session, ro
     assert store.checkout(slug).folder == folder  # e.g. TurnPages putting a page back
 
     assert (folder / "metadata.json").is_file() and (folder / "data.csv").read_text() == "new"
+
+
+class _PadThatLosesTheCopy:
+    """A pad whose cell removes the staged copy and ends with no result (a crash or a stop)."""
+
+    def __init__(self, folder: Path) -> None:
+        self.folder = folder
+
+    async def execute_streaming(self, code, **kwargs):
+        import shutil
+
+        shutil.rmtree(self.folder)
+        return
+        yield
+
+
+async def test_a_streamed_cell_with_no_result_still_drops_a_lost_staged_copy(tmp_path, root, staging):
+    from unittest.mock import AsyncMock, MagicMock
+
+    from anton.core.artifacts import ArtifactStore
+    from anton.core.llm.provider import StreamComplete
+    from anton.core.session import ChatSession, ChatSessionConfig
+    from tests.conftest import make_mock_llm
+    from tests.test_streaming_exec_artifact_lint import _FakeAsyncIter, _scratchpad_exec_response, _text_response
+
+    slug = ArtifactStore(root).create(name="Page", description="d", type="html-app", primary="index.html").slug
+    (root / slug / "index.html").write_text("<p>v1</p>")
+    workspace = MagicMock(base=tmp_path)
+    workspace.artifacts_dir = root
+    llm = make_mock_llm()
+    responses = iter([_scratchpad_exec_response("Edit"), _text_response("Done")])
+    llm.plan_stream = lambda **kw: _FakeAsyncIter([StreamComplete(response=next(responses, _text_response("Done")))])
+    chat = ChatSession(ChatSessionConfig(llm_client=llm, workspace=workspace, artifact_staging_root=staging.root))
+    pad = _PadThatLosesTheCopy(resolve_artifact_store(chat).checkout(slug).folder)
+    chat._scratchpads.get_or_create = AsyncMock(return_value=pad)
+    try:
+        async for _ in chat.turn_stream("Edit the page"):
+            pass
+        results = [
+            block["content"] for message in chat.history
+            if message["role"] == "user" and isinstance(message["content"], list)
+            for block in message["content"] if block.get("type") == "tool_result"
+        ]
+    finally:
+        await chat.close()
+
+    assert not staging.is_marked(slug)
+    assert any("lost its checked-out folder" in str(content) for content in results)

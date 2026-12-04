@@ -229,6 +229,19 @@ def _drop_lost_copies(store) -> list[str]:
     return lines
 
 
+async def lost_copy_lines(store) -> list[str]:
+    """After a cell with no result (stopped, or its pad died): drop the staged
+    copies it removed, so the next write into such a slug starts from the
+    shared folder. Never raises."""
+    if store is None or store.staging is None:
+        return []
+    try:
+        return await asyncio.to_thread(_drop_lost_copies, store)
+    except Exception:
+        _log.warning("staging checks after a cell with no result failed", exc_info=True)
+        return []
+
+
 async def after_cell_lines(session, store, *, cell_error: str) -> list[str]:
     """What the model must read about staging after a cell, then the commit's own lines."""
     from anton.core.artifacts.staging import commit_staged

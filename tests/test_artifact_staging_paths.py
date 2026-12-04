@@ -222,6 +222,26 @@ async def test_an_image_path_into_a_slug_not_checked_out_goes_through_a_checkout
     assert payload["path"].startswith(f".anton/artifacts/{slug}/")
 
 
+async def test_an_image_into_a_lost_staged_copy_does_not_send_the_shared_files_as_deleted(session, shared, staging):
+    import shutil
+
+    from anton.core.tools.tool_handlers import handle_generate_image, resolve_artifact_store
+
+    session._llm = _ImageLLM()
+    slug = _page(shared)
+    # A cell removed the staged copy and its pad died, so no check after it ran.
+    shutil.rmtree(resolve_artifact_store(session).checkout(slug).folder)
+
+    outcome = await _last(handle_generate_image(
+        session, {"prompt": "a cat", "filename": f".anton/artifacts/{slug}/cat.png"}))
+
+    assert outcome.ok
+    change = staging.changes(slug)
+    assert change.deleted == []
+    assert any(path.endswith(".png") for path in change.changed)
+    assert (staging.root / slug / "index.html").is_file()
+
+
 def test_edit_artifact_finds_by_name_an_artifact_created_this_turn(store):
     from anton.core.tools.edit_artifact import _resolve
 

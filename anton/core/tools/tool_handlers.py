@@ -3764,7 +3764,9 @@ async def handle_generate_image(session: "ChatSession", tc_input: dict):
     if ref_error is not None:
         yield ToolOutcome(content=f"Error: {ref_error}", ok=False, reason="invalid_path")
         return
-    if destination.slug is not None and store.staging is not None and destination.root != store.staging.root:
+    if destination.slug is not None and store.staging is not None:
+        # Also for a path already in staging: the copy there may be gone, and
+        # a write into an empty folder would send every other file as deleted.
         from anton.core.artifacts.staging import CheckoutRefused
 
         try:
