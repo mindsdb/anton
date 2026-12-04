@@ -36,6 +36,7 @@ from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from anton.cloud_turn.contract import TurnRequestV1, TurnSkillEntry, parse_turn_skills
+from anton.cloud_turn.artifact_commit import ArtifactCommitClient
 from anton.cloud_turn.host_tools import CloudHostTools, proxy_tool_defs
 from anton.cloud_turn.scheduled_connectors import blocked_connector_tool
 from anton.core.llm.tracing import HARNESS_ANTON
@@ -1225,6 +1226,11 @@ def build_cloud_chat_session(
         # (`anton/core/backends/local.py`); one turn runs per pod process.
         os.environ[STAGING_ENV] = str(staging_root)
 
+    committer = (
+        ArtifactCommitClient(host_tools)
+        if request.artifact_staging and request.artifact_commit and host_tools is not None else None
+    )
+
     config = ChatSessionConfig(
         llm_client=llm_client,
         settings=settings,
@@ -1282,6 +1288,7 @@ def build_cloud_chat_session(
         # Other members' artifacts in this project; the artifact tools refuse to change them.
         foreign_artifacts=request.foreign_artifacts,
         artifact_staging_root=staging_root,
+        artifact_committer=committer,
         # Whether cowork renders a tool's message to the user (UI turns do,
         # channel turns do not); only the request can say.
         tool_messages=request.tool_messages,

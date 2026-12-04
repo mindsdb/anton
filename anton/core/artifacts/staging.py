@@ -9,6 +9,7 @@ base only tell it which slugs to look at and which files the turn left alone.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import logging
@@ -18,9 +19,10 @@ import stat
 import hashlib
 import shutil
 import tempfile
-from collections.abc import Iterator
-from dataclasses import dataclass
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
+from typing import Protocol
 
 from anton.core.artifacts.internal_files import METADATA_FILENAME
 from anton.core.artifacts.staging_contract import (
@@ -399,3 +401,35 @@ class StagingArea:
             pass
         except (OSError, ValueError):
             _log.warning("could not remove the staged copy of an artifact", exc_info=True)
+
+
+@dataclass(frozen=True)
+class CommitReport:
+    """The lines the model must read, and how each manifest slug fared."""
+
+    lines: list[str] = field(default_factory=list)
+    statuses: dict[str, str] = field(default_factory=dict)
+
+
+class ArtifactCommitter(Protocol):
+    async def commit(self, store, slugs: Sequence[str]) -> CommitReport: ...
+
+
+async def commit_staged(session, store) -> CommitReport:
+    """Send every slug in the manifest that changed since its last commit.
+
+    Nothing without a staging area or without a committer (scheduled turns
+    commit only at the end, on the host). Never raises: a change that did not
+    reach the host is saved by the commit at the end of the turn.
+    """
+    committer = getattr(session, "_artifact_committer", None)
+    staging = getattr(store, "staging", None)
+    if committer is None or staging is None:
+        return CommitReport()
+    try:
+        slugs = await asyncio.to_thread(staging.marked_slugs)
+        return await committer.commit(store, slugs)
+    except Exception:
+        _log.warning("could not send staged artifacts to the host", exc_info=True,
+                     extra={"event": "artifact_commit_call_failed"})
+        return CommitReport()
