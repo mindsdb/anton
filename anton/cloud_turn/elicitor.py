@@ -126,7 +126,7 @@ class CloudElicitor:
 
 def ask_user_event(event: StreamAskUser) -> dict:
     request = event.request
-    return {
+    wire_event = {
         "kind": "ask_user",
         "id": event.id,
         "prompt": request.prompt,
@@ -138,6 +138,11 @@ def ask_user_event(event: StreamAskUser) -> dict:
         "allow_custom": request.allow_custom,
         "timeout_s": request.timeout_s,
     }
+    # An approval card's one-line change; only sent when the card has one.
+    summary = getattr(request, "summary", "")
+    if summary:
+        wire_event["summary"] = summary
+    return wire_event
 
 
 def ask_user_answered_event(

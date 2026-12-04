@@ -181,6 +181,7 @@ async def test_the_card_is_the_relay_s_text_exactly_under_the_held_request_s_id(
     assert card.id == HELD_ID == elicitor.question_ids[0]
     assert [o.value for o in card.request.options] == ["approve", "cancel"]
     assert card.request.allow_custom is False, "a typed answer approves nothing"
+    assert card.request.summary == f"send the held POST request to {HOST}"
 
 
 async def test_approve_waits_for_the_send_and_returns_the_host_s_answer(held_session):
