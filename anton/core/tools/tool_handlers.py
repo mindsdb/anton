@@ -3164,6 +3164,12 @@ async def handle_scratchpad(
                 if artifact_store is not None
                 else ArtifactLint()
             )
+        elif artifact_store is not None:
+            # No result (stopped, or the pad died): a staged copy this cell
+            # removed must not stay marked for the next write.
+            from anton.core.tools.artifact_staging import lost_copy_lines
+
+            lint = ArtifactLint(messages=await lost_copy_lines(artifact_store))
         else:
             lint = ArtifactLint()
         # The runtime's verdict: a raised error/timeout/kill is a failure;
@@ -3173,7 +3179,9 @@ async def handle_scratchpad(
         # the machine-comparable key ENG-1286's thrash breaker will consume.
         error = (cell.error or "").strip() if cell is not None else ""
         return ToolOutcome(
-            content=cell_content_with_lint(format_cell_result(cell), lint, cell_ok=not error),
+            content=cell_content_with_lint(
+                format_cell_result(cell) if cell is not None else "No result produced.", lint, cell_ok=not error,
+            ),
             ok=not error,
             reason=cell_failure_reason(error),
         )

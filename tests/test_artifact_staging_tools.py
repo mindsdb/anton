@@ -786,6 +786,116 @@ def test_a_checkout_after_a_lost_metadata_file_keeps_the_turns_edits(session, ro
     assert (folder / "metadata.json").is_file() and (folder / "data.csv").read_text() == "new"
 
 
+def _commit_metadata_change(session, root, staging, *, committed_base: str | None = None, committed: bytes | None = None):
+    """Check out an artifact, change `primary`, and record the commit state the
+    server writes after it saves that change. Returns the store, slug and folder."""
+    import hashlib
+
+    from anton.core.artifacts import ArtifactStore
+    from anton.core.artifacts.staging_contract import BASE_DIRNAME, COMMITTED_DIRNAME, STATE_FORMAT_VERSION
+
+    slug = ArtifactStore(root).create(name="Page", description="d", type="html-app", primary="index.html").slug
+    store = resolve_artifact_store(session)
+    folder = store.checkout(slug).folder
+    store.update(slug, primary="other.html")
+    staging.accept(slug, staging.changes(slug).stamps)
+    if committed is None:
+        base = (staging.root / BASE_DIRNAME / f"{slug}.json").read_bytes()
+        committed = json.dumps({
+            "version": STATE_FORMAT_VERSION,
+            "base_sha256": committed_base or hashlib.sha256(base).hexdigest(),
+            "files": {},
+            "metadata": json.loads((folder / "metadata.json").read_text()),
+        }).encode("ascii")
+    (staging.root / COMMITTED_DIRNAME).mkdir(parents=True, exist_ok=True)
+    (staging.root / COMMITTED_DIRNAME / f"{slug}.json").write_bytes(committed)
+    (folder / "metadata.json").unlink()
+    return store, slug, folder
+
+
+def test_a_lost_metadata_file_comes_back_as_this_turn_committed_it(session, root, staging):
+    from anton.core.tools.artifact_staging import _drop_lost_copies
+
+    store, slug, folder = _commit_metadata_change(session, root, staging)
+
+    assert _drop_lost_copies(store) == []
+
+    assert json.loads((folder / "metadata.json").read_text())["primary"] == "other.html"
+
+
+def test_a_checkout_after_a_lost_metadata_file_keeps_the_committed_metadata(session, root, staging):
+    store, slug, folder = _commit_metadata_change(session, root, staging)
+
+    assert store.checkout(slug).folder == folder
+
+    assert json.loads((folder / "metadata.json").read_text())["primary"] == "other.html"
+
+
+@pytest.mark.parametrize("committed_base, committed", [
+    ("0" * 64, None),  # built on a copy the turn dropped
+    (None, b"{not json"),
+    (None, b"[]"),
+    (None, json.dumps({"version": 99, "metadata": {}}).encode()),
+])
+def test_a_commit_state_for_another_base_or_unreadable_is_ignored(session, root, staging, committed_base, committed):
+    from anton.core.tools.artifact_staging import _drop_lost_copies
+
+    store, slug, folder = _commit_metadata_change(
+        session, root, staging, committed_base=committed_base, committed=committed)
+
+    _drop_lost_copies(store)
+
+    assert json.loads((folder / "metadata.json").read_text())["primary"] == "index.html"
+
+
+class _PadWithNoResult:
+    """A non-streaming pad whose cell removes the staged copy and ends with no result."""
+
+    def __init__(self, folder: Path, result) -> None:
+        self.folder = folder
+        self.result = result
+
+    async def execute(self, code, **kwargs):
+        import shutil
+
+        shutil.rmtree(self.folder)
+        return self.result
+
+
+@pytest.mark.parametrize("result", [
+    None,
+    # What a pad that died returns from `execute`.
+    "error-cell",
+])
+async def test_a_cell_with_no_result_outside_the_stream_drops_a_lost_staged_copy(tmp_path, root, staging, result):
+    from unittest.mock import AsyncMock, MagicMock
+
+    from anton.core.artifacts import ArtifactStore
+    from anton.core.session import ChatSession, ChatSessionConfig
+    from anton.core.tools.tool_handlers import handle_scratchpad
+    from tests.conftest import make_mock_llm
+
+    slug = ArtifactStore(root).create(name="Page", description="d", type="html-app", primary="index.html").slug
+    workspace = MagicMock(base=tmp_path)
+    workspace.artifacts_dir = root
+    chat = ChatSession(ChatSessionConfig(llm_client=make_mock_llm(), workspace=workspace,
+                                         artifact_staging_root=staging.root))
+    if result == "error-cell":
+        from anton.core.backends.base import Cell
+
+        result = Cell(code="pass", stdout="", stderr="", error="No result produced.")
+    chat._scratchpads.get_or_create = AsyncMock(
+        return_value=_PadWithNoResult(resolve_artifact_store(chat).checkout(slug).folder, result))
+    try:
+        result = await handle_scratchpad(
+            chat, {"action": "exec", "name": "main", "code": "pass"}, origin="page_builder")
+    finally:
+        await chat.close()
+
+    assert not staging.is_marked(slug)
+    assert "lost its checked-out folder" in str(result.content)
+
+
 class _PadThatLosesTheCopy:
     """A pad whose cell removes the staged copy and ends with no result (a crash or a stop)."""
 

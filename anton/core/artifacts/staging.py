@@ -33,6 +33,7 @@ from anton.core.artifacts.staging_contract import (
     COMMIT_MAX_BYTES,
     COMMIT_MAX_DEPTH,
     COMMIT_MAX_FILES,
+    COMMITTED_DIRNAME,
     DOC_FILENAME,
     MANIFEST_DIRNAME,
     MARKER_SAVED,
@@ -236,6 +237,44 @@ def map_pad_path(text: str, *, artifacts_root: str | None, staging_root: str | N
     return Path(workspace) / path
 
 
+def _read_record(path: Path) -> bytes | None:
+    """A staging record's bytes; None when it is missing, unreadable, not a
+    regular file or over STATE_FILE_MAX_BYTES."""
+    try:
+        fd = os.open(path, os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        with os.fdopen(os.dup(fd), "rb") as src:
+            data = src.read(STATE_FILE_MAX_BYTES + 1)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    return data if len(data) <= STATE_FILE_MAX_BYTES else None
+
+
+def _record_metadata(data: bytes | None, *, base_sha256: str | None = None) -> dict | None:
+    """The `metadata` of a base or commit state record; with `base_sha256`,
+    only from a commit state built on that base, as the server reads it."""
+    if data is None:
+        return None
+    try:
+        document = json.loads(data)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(document, dict):
+        return None
+    if base_sha256 is not None and (
+        document.get("version") != STATE_FORMAT_VERSION or document.get("base_sha256") != base_sha256
+    ):
+        return None
+    metadata = document.get("metadata")
+    return metadata if isinstance(metadata, dict) else None
+
+
 def _base_bytes(kind: str, files: dict[str, str], metadata: dict) -> bytes:
     payload = {"version": STATE_FORMAT_VERSION, "kind": kind, "files": files, "metadata": metadata}
     # ASCII JSON: a lone surrogate from an undecodable name cannot be written as UTF-8.
@@ -322,15 +361,19 @@ class StagingArea:
         _replace_file(path, _base_bytes(kind, files, metadata))
 
     def restore_metadata(self, slug: str) -> None:
-        """Write metadata.json back from the base when a cell removed only that file."""
-        try:
-            base = json.loads(self._base_path(slug).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        """Write metadata.json back when a cell removed only that file: as the
+        turn's last commit on this base left it, else as the base has it. The
+        base alone would undo metadata already committed in this turn."""
+        key = self.key(slug)
+        base = _read_record(self._base_path(key))
+        if base is None:
             return
-        metadata = base.get("metadata") if isinstance(base, dict) else None
-        if isinstance(metadata, dict):
-            _replace_file(self._root / self.key(slug) / METADATA_FILENAME,
-                          json.dumps(metadata, indent=2).encode("ascii"))
+        committed = _read_record(self._root / COMMITTED_DIRNAME / f"{key}.json")
+        metadata = _record_metadata(committed, base_sha256=hashlib.sha256(base).hexdigest())
+        if metadata is None:
+            metadata = _record_metadata(base)
+        if metadata is not None:
+            _replace_file(self._root / key / METADATA_FILENAME, json.dumps(metadata, indent=2).encode("ascii"))
 
     def base_kind(self, slug: str) -> str | None:
         try:
