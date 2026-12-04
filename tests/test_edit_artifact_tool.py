@@ -171,22 +171,24 @@ def test_every_artifacts_section_routes_edits_to_the_editor():
 def test_a_data_refresh_is_kept_out_of_the_editor_wherever_edits_are_routed_to_it():
     """The editor cannot query a source and restores a page's embedded data on
     save, so a refresh handed to it fails. Every place that sends edits to it
-    says a refresh is the agent's own scratchpad work."""
+    says a refresh is a `generate_artifact` rebuild."""
     from anton.core.llm import prompts
     from anton.core.llm.static_artifact_prompt import ARTIFACTS, ARTIFACTS_PUBLISHED_APPS, STATIC_ARTIFACTS
     from anton.core.tools.edit_artifact import DATA_REFRESH_RULE, EDIT_ARTIFACT_TOOL
-    from anton.core.tools.generate_artifact.observed_data import DATA_ID, MARKER
+    from anton.core.tools.generate_artifact.observed_data import DATA_ID
 
     assert DATA_REFRESH_RULE in EDIT_ARTIFACT_TOOL.prompt
     assert "Never hand a data refresh to `edit_artifact`" in DATA_REFRESH_RULE
-    # The rule names the element observed_data.bind writes, so the agent finds it.
-    assert DATA_ID in DATA_REFRESH_RULE and MARKER in DATA_REFRESH_RULE
-    assert "refresh data yourself in the scratchpad" in EDIT_ARTIFACT_TOOL.description
+    # The refresh goes through the rebuild, never a hand edit of the element observed_data.bind writes.
+    assert "`generate_artifact` on the artifact's slug" in DATA_REFRESH_RULE
+    assert DATA_ID in DATA_REFRESH_RULE and "by hand" in DATA_REFRESH_RULE
+    assert "refresh data with `generate_artifact` on its slug" in EDIT_ARTIFACT_TOOL.description
     for section in (ARTIFACTS, STATIC_ARTIFACTS, ARTIFACTS_PUBLISHED_APPS, prompts.ARTIFACTS_PROMPT,
                     prompts.STATIC_ARTIFACTS_PROMPT, prompts.ARTIFACTS_PROMPT_PUBLISHED_APPS):
         routed = " ".join(route_section_to_editor(section).split())
         if "edit_artifact(slug, task)" in routed:
-            assert "Refreshing or adding data is not an edit" in routed
+            assert "is not an edit: rebuild it with" in routed
+            assert "fullstack app reads its data from its backend" in routed
 
 
 def _tool_names(session) -> list[str]:

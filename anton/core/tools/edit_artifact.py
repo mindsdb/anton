@@ -365,17 +365,21 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
 
 
 # The editor only rewrites files: it cannot query a source, and it restores a
-# page's embedded data (observed_data.bind's block) unchanged on save. So a
-# request for new data is the agent's own work. The quick-edit bar's router
-# sends the same requests to the agent (artifact_editor/router.py).
+# page's embedded data (observed_data.bind's blocks) unchanged on save. So a
+# request for new data goes to `generate_artifact` on the existing slug, which
+# fetches the data and rebinds it with the escaping, credential check, places
+# and figure checks that only that path applies. Hand-editing the embedded
+# JSON would skip all of them. The quick-edit bar's router sends the same
+# requests to the agent (artifact_editor/router.py).
 DATA_REFRESH_RULE = (
     "`edit_artifact` cannot query a source, fetch new data or change an artifact's embedded data "
     "(window.ARTIFACT_DATA): it keeps that data as it is. To refresh an artifact's data, or to add rows, "
-    "periods, columns or metrics its data does not have, query the source yourself in the scratchpad, then "
-    "write the new data into the artifact's files there: the JSON in the page's "
-    '<script id="cowork-observed-json" data-cowork-observed> element, and observed-data.json when the folder '
-    "has one, keeping their keys and shape. Never hand a data refresh to `edit_artifact`; call it afterwards "
-    "only if the page itself must change."
+    "periods, columns or metrics its data does not have, call `generate_artifact` on the artifact's slug "
+    "with that request: it fetches the data and rebinds it into the page. Never hand a data refresh to "
+    "`edit_artifact`, and never write the data into the page's `cowork-observed-json` element or "
+    "observed-data.json by hand: the rebuild also refreshes the places and figure checks derived from the "
+    "data and keeps untrusted text and credentials out of the page. A fullstack app reads its data live "
+    "from its backend, so a change to what the backend returns still goes to `edit_artifact`."
 )
 
 EDIT_ARTIFACT_PROMPT = f"""EDITING AN EXISTING ARTIFACT:
@@ -406,7 +410,7 @@ def _tool():
             "bug fixes, or failed browser-check repairs). Reads, patches, browser-checks, and rolls back "
             "on failure in one call. Use instead of scratchpad patching or `generate_artifact` (unless "
             "rebuilding). Registered artifacts only — never for plain project files. Cannot fetch or change "
-            "the artifact's data: refresh data yourself in the scratchpad."
+            "the artifact's data: refresh data with `generate_artifact` on its slug."
         ),
         input_schema={
             "type": "object",
@@ -461,16 +465,18 @@ SECTION_ROUTES: tuple[tuple[str, str], ...] = (
         "edit_artifact(slug, task): it edits, checks and repairs the page in one call;\n"
         "do not read and patch the files in the scratchpad first, and pass the\n"
         "artifact's name as `slug` when you do not know the slug. Refreshing or\n"
-        "adding data is not an edit: query it yourself and write it in the scratchpad,\n"
-        "as EDITING AN EXISTING ARTIFACT says. For a substantial\n"
+        "adding data to a page that embeds it is not an edit: rebuild it with\n"
+        "generate_artifact on the existing slug, as EDITING AN EXISTING ARTIFACT says\n"
+        "(a fullstack app reads its data from its backend, so that is an edit). For a substantial\n"
         "rebuild, use generate_artifact with the existing slug and requested change.",
     ),
     # prompts.ARTIFACTS_PROMPT step 4 and its browser_check_failed exception
     (
         "Read the files you will change with `read_text_file`, then edit them in the scratchpad.",
         "Change it with `edit_artifact(slug, task)`, which edits, checks and repairs it in one call; do not "
-        "read and patch its files in the scratchpad first. Refreshing or adding data is not an edit: query it "
-        "yourself and write it in the scratchpad, as EDITING AN EXISTING ARTIFACT says.",
+        "read and patch its files in the scratchpad first. Refreshing or adding data to a page that embeds "
+        "it is not an edit: rebuild it with `generate_artifact` on the existing slug, as EDITING AN EXISTING "
+        "ARTIFACT says (a fullstack app reads its data from its backend, so that is an edit).",
     ),
     (
         "you repair it in a scratchpad cell as its `instruction` says.",
