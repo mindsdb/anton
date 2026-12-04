@@ -23,6 +23,7 @@ import uuid
 from collections.abc import Iterable, Iterator
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from anton.core.artifacts.models import (
     ARTIFACT_DISPLAYS,
@@ -49,6 +50,9 @@ from anton.core.artifacts.internal_files import (
     README_FILENAME,
     is_bytecode_name,
 )
+
+if TYPE_CHECKING:
+    from anton.core.artifacts.staging import CheckoutResult, StagingArea
 
 
 logger = logging.getLogger(__name__)
@@ -175,11 +179,82 @@ class ArtifactStore:
     don't race on the same artifact slug.
     """
 
-    def __init__(self, root: Path | str, *, read_only_slugs: Iterable[str] = ()) -> None:
+    def __init__(
+        self, root: Path | str, *, read_only_slugs: Iterable[str] = (), staging: "StagingArea | None" = None,
+    ) -> None:
         self._root = Path(root)
         # Artifacts whose metadata.json and README.md a read must leave as
         # they are: they belong to someone else.
         self._read_only_slugs = frozenset(read_only_slugs)
+        # With a staging area the shared root is read-only: new artifacts and
+        # checked-out copies live in staging, and reads prefer the staged copy.
+        self._staging = staging
+
+    @property
+    def staging(self) -> "StagingArea | None":
+        return self._staging
+
+    def _staged_key(self, slug: str) -> str | None:
+        """`slug`'s folder name when this turn has a staged copy of it."""
+        if self._staging is None:
+            return None
+        try:
+            key = self._staging.key(slug)
+        except ValueError:
+            return None
+        if not self._staging.is_marked(key):
+            return None
+        folder = self._staging.root / key
+        # A marker whose folder a cell removed: reads go to the shared folder
+        # until the next checkout starts over.
+        return key if folder.is_dir() and not folder.is_symlink() else None
+
+    def root_for(self, slug: str) -> tuple[Path, Path]:
+        """(the root a nofollow helper must stay inside, the artifact's folder)."""
+        key = self._staged_key(slug)
+        if key is not None:
+            return self._staging.root, self._staging.root / key
+        return self._root, self.folder_for(slug)
+
+    def iter_folders(self) -> Iterator[tuple[str, Path]]:
+        """(slug, folder) of every artifact folder, the staged copy in place of
+        the shared one. Raises OSError when the shared root cannot be listed."""
+        staged: set[str] = set()
+        if self._staging is not None:
+            for key in self._staging.marked_slugs():
+                folder = self._staging.root / key
+                if folder.is_dir() and not folder.is_symlink():
+                    staged.add(key)
+                    yield key, folder
+        if not self._root.is_dir():
+            return
+        for child in self._root.iterdir():
+            if child.name not in staged and child.is_dir():
+                yield child.name, child
+
+    def checkout(self, slug: str) -> "CheckoutResult":
+        """The folder to write `slug` into: its staged copy, made now if needed."""
+        from anton.core.artifacts.staging import CheckoutRefused, CheckoutResult
+
+        if self._staging is None:
+            return CheckoutResult(self.folder_for(slug))
+        try:
+            key = self._staging.key(slug)
+        except ValueError:
+            raise CheckoutRefused("artifact_not_found", f"`{slug}` is not an artifact slug.") from None
+        return self._staging.checkout(self._root / key, key)
+
+    def discard(self, slug: str) -> None:
+        """Drop `slug`'s staged copy; without staging, remove its folder."""
+        if self._staging is not None:
+            self._staging.discard(slug)
+            return
+        from anton.utils.nofollow import rmtree_nofollow
+
+        rmtree_nofollow(self._root, self.folder_for(slug))
+
+    def _writable_folder(self, slug: str) -> Path:
+        return self.checkout(slug).folder if self._staging is not None else self.folder_for(slug)
 
     # ── Path helpers ────────────────────────────────────────────
 
@@ -192,6 +267,9 @@ class ArtifactStore:
         return self._root
 
     def folder_for(self, slug: str) -> Path:
+        key = self._staged_key(slug)
+        if key is not None:
+            return self._staging.root / key
         # `open`/`update` take the slug straight from tool input. Reject anything
         # that resolves outside the root (``..``, absolute, or symlink escape);
         # nested-but-contained paths are fine (create never emits them).
@@ -209,6 +287,11 @@ class ArtifactStore:
 
     # ── Slug uniqueness ─────────────────────────────────────────
 
+    def _taken(self, slug: str) -> bool:
+        if self.folder_for(slug).exists() or os.path.lexists(self._root / slug):
+            return True
+        return self._staging is not None and os.path.lexists(self._staging.root / slug)
+
     def _unique_slug(self, base: str) -> str:
         """Append `-2`, `-3`, … on collision. Mirrors
         `projects_store.unique_name` semantics.
@@ -218,12 +301,12 @@ class ArtifactStore:
         help across stores (see `create`), which is why it is not the
         thing keeping slugs distinct.
         """
-        if not self.folder_for(base).exists():
+        if not self._taken(base):
             return base
         i = 2
         while True:
             candidate = f"{base}-{i}"
-            if not self.folder_for(candidate).exists():
+            if not self._taken(candidate):
                 return candidate
             i += 1
 
@@ -302,6 +385,13 @@ class ArtifactStore:
             files=[],
             provenance=[],
         )
+        if self._staging is not None:
+            folder = self._staging.root / slug
+            folder.mkdir(parents=True, exist_ok=False)
+            self._save(artifact, folder=folder)
+            metadata = json.loads((folder / METADATA_FILENAME).read_text(encoding="utf-8"))
+            self._staging.begin_create(slug, metadata)
+            return artifact
         folder = self.folder_for(slug)
         folder.mkdir(parents=True, exist_ok=True)
         self._save(artifact)
@@ -376,10 +466,8 @@ class ArtifactStore:
         """
         self.ensure_root()
         out: list[Artifact] = []
-        for child in self._root.iterdir():
-            if not child.is_dir():
-                continue
-            artifact = self.read_metadata(child.name)
+        for slug, _folder in self.iter_folders():
+            artifact = self.read_metadata(slug)
             if artifact is not None:
                 # Reconcile against disk so file counts are accurate even
                 # though scratchpad writes bypass the store (see _reconcile_files).
@@ -423,13 +511,13 @@ class ArtifactStore:
             artifact_id = _as_id(key)
             if artifact_id is not None:
                 by_id.setdefault(artifact_id, []).append(key)
-        if by_id and self._root.is_dir():
+        if by_id:
             # A slug ends with `-<id[:8]>`, so the folders that do are loaded
             # first, and the scan stops once every id (unique in a store) has
             # its artifact.
             suffixes = tuple({f"-{artifact_id[:ARTIFACT_ID_SLUG_PREFIX_LEN]}" for artifact_id in by_id})
             children = sorted(
-                (child for child in self._root.iterdir() if child.is_dir()),
+                (folder for _slug, folder in self.iter_folders()),
                 key=lambda child: not child.name.endswith(suffixes),
             )
             matched: set[str] = set()
@@ -563,7 +651,9 @@ class ArtifactStore:
             return artifact  # nothing changed on disk — don't rewrite metadata
 
         artifact.files = entries
-        if artifact.slug in self._read_only_slugs:
+        if artifact.slug in self._read_only_slugs or (
+            self._staging is not None and self._staged_key(artifact.slug) is None
+        ):
             # The caller sees the files as they are on disk; the folder is not written.
             return artifact
         artifact.updatedAt = _utc_now()
@@ -577,16 +667,17 @@ class ArtifactStore:
         if artifact is None:
             return None
         text = self._render_readme_text(artifact)
-        self.readme_path(slug).write_text(text, encoding="utf-8")
+        (self._writable_folder(slug) / README_FILENAME).write_text(text, encoding="utf-8")
         return text
 
     # ── Internals ───────────────────────────────────────────────
 
-    def _save(self, artifact: Artifact) -> None:
-        """Atomic write of metadata.json + re-render of README.md."""
-        folder = self.folder_for(artifact.slug)
+    def _save(self, artifact: Artifact, *, folder: Path | None = None) -> None:
+        """Atomic write of metadata.json + re-render of README.md. With staging
+        a write goes into the staged copy, checked out first when needed."""
+        folder = folder or self._writable_folder(artifact.slug)
         folder.mkdir(parents=True, exist_ok=True)
-        metadata_path = self.metadata_path(artifact.slug)
+        metadata_path = folder / METADATA_FILENAME
         # Pydantic v2: model_dump_json renders the JSON; round-trip
         # through json.loads → dump for indented output (writeable).
         payload = json.loads(artifact.model_dump_json())
@@ -594,7 +685,7 @@ class ArtifactStore:
         tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
         tmp.replace(metadata_path)
         readme = self._render_readme_text(artifact)
-        self.readme_path(artifact.slug).write_text(readme, encoding="utf-8")
+        (folder / README_FILENAME).write_text(readme, encoding="utf-8")
 
     def read_metadata(self, slug: str) -> Artifact | None:
         """The artifact's metadata as stored, without reconciling its file
@@ -623,7 +714,10 @@ class ArtifactStore:
         except Exception:
             logger.warning("Could not load artifact metadata at %s", path, exc_info=True)
             return None
-        artifact.slug = path.parent.resolve().relative_to(self._root.resolve()).as_posix()
+        staged = self._staged_key(slug)
+        artifact.slug = staged if staged is not None else (
+            path.parent.resolve().relative_to(self._root.resolve()).as_posix()
+        )
         return artifact
 
     @staticmethod

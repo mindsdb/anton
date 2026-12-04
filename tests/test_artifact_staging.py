@@ -399,3 +399,123 @@ def test_begin_create_records_an_empty_base_and_an_empty_snapshot(staging):
     assert base == {"version": 1, "kind": "create", "files": {}, "metadata": {"name": "New"}}
     assert staging.is_marked("new-1")
     assert staging.snapshot("new-1") == {}
+
+
+from anton.core.artifacts import ArtifactStore
+
+
+@pytest.fixture
+def shared(tmp_path: Path) -> Path:
+    return tmp_path / "shared"
+
+
+def _snapshot_bytes(root: Path) -> dict[str, bytes]:
+    return {str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+def _existing(shared: Path, name: str = "Sales") -> str:
+    slug = ArtifactStore(shared).create(name=name, description="d", type="html-app", primary="index.html").slug
+    (shared / slug / "index.html").write_text("<p>v1</p>", encoding="utf-8")
+    ArtifactStore(shared).open(slug)
+    return slug
+
+
+def test_create_with_staging_writes_only_into_staging(shared, staging):
+    shared.mkdir()
+    store = ArtifactStore(shared, staging=staging)
+
+    artifact = store.create(name="New", description="d", type="dataset")
+
+    assert list(shared.iterdir()) == []
+    assert (staging.root / artifact.slug / "metadata.json").is_file()
+    assert staging.is_marked(artifact.slug) and staging.base_kind(artifact.slug) == "create"
+    assert store.folder_for(artifact.slug) == staging.root / artifact.slug
+    assert store.read_metadata(artifact.slug).slug == artifact.slug
+    assert store.root_for(artifact.slug) == (staging.root, staging.root / artifact.slug)
+
+
+def test_reads_without_a_staged_copy_never_write_the_shared_folder(shared, staging):
+    slug = _existing(shared)
+    (shared / slug / "extra.csv").write_text("a,b")
+    before = _snapshot_bytes(shared)
+    store = ArtifactStore(shared, staging=staging)
+
+    assert [a.slug for a in store.list()] == [slug]
+    assert "extra.csv" in [f.path for f in store.open(slug).files]
+    assert store.find([slug])[0][0].slug == slug
+    assert _snapshot_bytes(shared) == before
+    assert not staging.is_marked(slug)
+    assert store.root_for(slug) == (shared, shared / slug)
+
+
+def test_a_write_checks_the_artifact_out_first(shared, staging):
+    slug = _existing(shared)
+    before = _snapshot_bytes(shared)
+    store = ArtifactStore(shared, staging=staging)
+
+    store.update(slug, primary="main.html")
+    store.record_turn(slug, conversation_id="c-1", conversation_title=None, turn_index=1,
+                      summary="s", files_touched=[])
+
+    assert _snapshot_bytes(shared) == before
+    staged = json.loads((staging.root / slug / "metadata.json").read_text())
+    assert staged["primary"] == "main.html" and staged["provenance"][-1]["conversation"] == "c-1"
+    assert staging.base_kind(slug) == "checkout"
+
+
+def test_the_staged_copy_wins_in_every_read(shared, staging):
+    slug = _existing(shared)
+    store = ArtifactStore(shared, staging=staging)
+    store.checkout(slug)
+    (staging.root / slug / "index.html").write_text("<p>staged</p>")
+    store.update(slug, primary="index.html")
+
+    assert [a.slug for a in store.list()] == [slug]
+    assert dict(store.iter_folders()) == {slug: staging.root / slug}
+    assert store.open(slug).files[0].bytes == len("<p>staged</p>")
+
+
+def test_new_slugs_are_unique_across_both_roots(shared, staging, monkeypatch):
+    from anton.core.artifacts import store as store_mod
+
+    slug = _existing(shared, "Same")
+    monkeypatch.setattr(store_mod, "_new_id", lambda: slug.rsplit("-", 1)[1] + "0" * 24)
+
+    created = ArtifactStore(shared, staging=staging).create(name="Same", description="d", type="dataset")
+
+    assert created.slug == f"{slug}-2"
+
+
+def test_a_slug_taken_only_in_staging_is_not_reused(shared, staging, monkeypatch):
+    from anton.core.artifacts import store as store_mod
+
+    shared.mkdir()
+    (staging.root / "same-abcdef12").mkdir(parents=True)
+    monkeypatch.setattr(store_mod, "_new_id", lambda: "abcdef12" + "0" * 24)
+
+    created = ArtifactStore(shared, staging=staging).create(name="Same", description="d", type="dataset")
+
+    assert created.slug == "same-abcdef12-2"
+
+
+def test_discard_drops_the_staged_copy(shared, staging):
+    slug = _existing(shared)
+    store = ArtifactStore(shared, staging=staging)
+    store.checkout(slug)
+
+    store.discard(slug)
+
+    assert store.folder_for(slug) == shared / slug
+    assert not (staging.root / slug).exists()
+
+
+def test_without_staging_the_store_is_unchanged(shared):
+    slug = _existing(shared)
+    store = ArtifactStore(shared)
+
+    assert store.staging is None
+    assert store.checkout(slug).folder == shared / slug
+    assert store.root_for(slug) == (shared, shared / slug)
+    assert dict(store.iter_folders()) == {slug: shared / slug}
+    store.discard(slug)
+    assert not (shared / slug).exists()
