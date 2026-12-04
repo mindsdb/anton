@@ -1569,6 +1569,8 @@ async def handle_update_artifact_metadata(session: "ChatSession", tc_input: dict
     - `display`: "inline" or "widget" to show an html-app live in the chat
       reply, "card" to go back to the usual card.
     """
+    import asyncio
+
     store = resolve_artifact_store(session)
     if store is None:
         return SideEffectResult.failed(
@@ -1591,6 +1593,13 @@ async def handle_update_artifact_metadata(session: "ChatSession", tc_input: dict
             foreign_artifact_refusal(theirs.name, tool="update_artifact"),
             reason=FOREIGN_ARTIFACT_REASON,
         )
+    if store.staging is not None and theirs is not None:
+        from anton.core.artifacts.staging import CheckoutRefused
+
+        try:
+            await asyncio.to_thread(store.checkout, theirs.slug)
+        except CheckoutRefused as exc:
+            return SideEffectResult.failed(f"Error: {exc}", reason=exc.reason)
 
     kwargs: dict = {}
     if "primary" in tc_input:
@@ -2438,7 +2447,17 @@ async def handle_generate_artifact(session: "ChatSession", tc_input: dict):
     attachments = [str(p).strip() for p in raw_attachments if str(p or "").strip()] \
         if isinstance(raw_attachments, list) else []
 
-    folder = store.folder_for(slug)
+    from anton.core.artifacts.staging import CheckoutRefused
+
+    try:
+        if getattr(store, "staging", None) is None:
+            folder = store.folder_for(slug)
+        else:
+            # Up to COMMIT_MAX_BYTES copied from EFS: off the event loop.
+            folder = (await asyncio.to_thread(store.checkout, slug)).folder
+    except CheckoutRefused as exc:
+        yield ToolOutcome(content=f"Error: {exc}", ok=False, reason=exc.reason)
+        return
     from anton.core.llm.client import model_route
     from anton.core.tools.generate_artifact import generate
     from anton.core.tools.generate_artifact.state import artifact_model_route

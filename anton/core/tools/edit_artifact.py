@@ -397,6 +397,7 @@ _PUBLISHED_EDIT_LINE = (
 
 
 def _tool():
+    from anton.core.tools.artifact_staging import committing
     from anton.core.tools.tool_defs import ToolDef
 
     return ToolDef(
@@ -423,7 +424,7 @@ def _tool():
             },
             "required": ["slug", "task"],
         },
-        handler=handle_edit_artifact,
+        handler=committing(handle_edit_artifact),
         prompt=EDIT_ARTIFACT_PROMPT,
     )
 

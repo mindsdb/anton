@@ -1,3 +1,4 @@
+from anton.core.tools.artifact_staging import committing
 from anton.core.tools.progress import ToolProgress as ToolProgress
 from anton.core.tools.tool_handlers import (
     handle_ask_user,
@@ -530,7 +531,7 @@ UPDATE_ARTIFACT_METADATA_TOOL = ToolDef(
         },
         "required": ["slug"],
     },
-    handler=handle_update_artifact_metadata,
+    handler=committing(handle_update_artifact_metadata),
 )
 
 
@@ -811,7 +812,7 @@ GENERATE_ARTIFACT_TOOL = ToolDef(
         },
         "required": ["slug", "user_request", "user_language", "agent_understanding"],
     },
-    handler=handle_generate_artifact,
+    handler=committing(handle_generate_artifact),
     prompt=(
         "ARTIFACT GENERATION:\n"
         "`generate_artifact` builds an already-registered artifact end to "
@@ -1163,7 +1164,7 @@ GENERATE_IMAGE_TOOL = ToolDef(
         },
         "required": ["prompt"],
     },
-    handler=handle_generate_image,
+    handler=committing(handle_generate_image),
 )
 
 # Where the scratchpad's model provider has no images API (an Anthropic coding

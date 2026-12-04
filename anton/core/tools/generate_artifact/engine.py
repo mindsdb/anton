@@ -496,11 +496,13 @@ async def generate(
     # The artifacts root is anton's own, so an image `generate_image` saved
     # there can go into the page.
     artifacts_root = getattr(getattr(session, "_workspace", None), "artifacts_dir", None)
+    staging_root = getattr(getattr(session, "_artifact_staging", None), "root", None)
+    owned = tuple(r for r in (artifacts_root, staging_root) if isinstance(r, Path))
     kept, dropped = resolve_attachments(
         attachments,
         workspace=ws_base if isinstance(ws_base, Path) else None,
         policy=cell_sandbox_of(getattr(session, "_scratchpads", None)),
-        owned_roots=(artifacts_root,) if isinstance(artifacts_root, Path) else (),
+        owned_roots=owned,
     )
     state.attachments = kept
     if kept or dropped:

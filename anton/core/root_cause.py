@@ -175,6 +175,10 @@ _SENTINEL_REASONS = {
     # choice of step, never an environment wall; it is told not to retry.
     "write_refused_read_only": (TIER_SELF, "invalid_argument"),
     "artifact_read_only": (TIER_SELF, "invalid_argument"),
+    "checkout_document": (TIER_SELF, "invalid_argument"),
+    "artifact_too_large": (TIER_SELF, "invalid_argument"),
+    "invalid_target": (TIER_SELF, "invalid_argument"),
+    "checkout_failed": (TIER_SELF, "invalid_argument"),
     # `read_image`, ENG-2248: both are the agent's own file choice, and both
     # messages tell it what to do instead (use a real image / resize).
     "not_an_image": (TIER_SELF, "invalid_argument"),

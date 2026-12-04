@@ -1,6 +1,7 @@
 """Artifact tools and cells with a staging area."""
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
@@ -78,3 +79,154 @@ async def test_the_entrypoint_acknowledges_staging_once():
     entry.acknowledge_staging(lines.append, staging=False)
 
     assert lines == [{"kind": "progress", "phase": "artifact_staging", "message": ""}]
+
+
+import json
+
+from anton.core.tools.progress import ToolProgress
+from anton.core.tools.registry import ToolOutcome
+
+
+class RecordingCommitter:
+    def __init__(self, lines=(), status="saved"):
+        self.lines = list(lines)
+        self.status = status
+        self.calls: list[list[str]] = []
+
+    async def commit(self, store, slugs):
+        from anton.core.artifacts.staging import CommitReport
+
+        self.calls.append(list(slugs))
+        return CommitReport(list(self.lines), {slug: self.status for slug in slugs})
+
+
+async def _collect(result):
+    items = []
+    if hasattr(result, "__aiter__"):
+        async for item in result:
+            items.append(item)
+    else:
+        items.append(await result)
+    return items
+
+
+async def test_committing_sends_after_the_last_result_and_appends_its_lines(session, staging):
+    from anton.core.tools.artifact_staging import committing
+
+    session._artifact_committer = RecordingCommitter(["Not saved: 'X' has no owner, so it can't be changed here."])
+    order = []
+
+    async def handler(sess, tc_input):
+        yield ToolProgress(text="working")
+        order.append("handler done")
+        yield ToolOutcome(content="Done.", ok=True)
+
+    items = await _collect(committing(handler)(session, {}))
+
+    assert isinstance(items[0], ToolProgress)
+    assert items[-1].content == "Done.\n\nNot saved: 'X' has no owner, so it can't be changed here."
+    assert session._artifact_committer.calls == [[]]
+
+
+async def test_committing_wraps_a_coroutine_handler_and_a_text_result(session):
+    from anton.core.tools.artifact_staging import committing
+
+    session._artifact_committer = RecordingCommitter(["line"])
+
+    async def handler(sess, tc_input):
+        return "Updated."
+
+    assert await _collect(committing(handler)(session, {})) == ["Updated.\n\nline"]
+
+
+async def test_committing_leaves_the_result_alone_without_lines(session):
+    from anton.core.tools.artifact_staging import committing
+
+    session._artifact_committer = None
+
+    async def handler(sess, tc_input):
+        return ToolOutcome(content=[{"type": "text", "text": "a"}], ok=True)
+
+    (result,) = await _collect(committing(handler)(session, {}))
+    assert result.content == [{"type": "text", "text": "a"}]
+
+
+def test_lines_go_into_a_json_result_as_a_field():
+    from anton.core.tools.artifact_staging import with_lines
+
+    result = with_lines(ToolOutcome(content=json.dumps({"status": "generated"}), ok=True), ["Not saved: x"])
+
+    assert json.loads(result.content) == {"status": "generated", "not_saved": ["Not saved: x"]}
+
+
+async def test_update_artifact_reports_a_document_it_cannot_check_out(session, root, staging):
+    from anton.core.artifacts import ArtifactStore
+    from anton.core.tools.tool_defs import UPDATE_ARTIFACT_METADATA_TOOL
+
+    slug = ArtifactStore(root).create(name="Doc", description="d", type="document").slug
+    (root / slug / "doc.cdoc.json").write_text("{}")
+
+    (outcome,) = await _collect(UPDATE_ARTIFACT_METADATA_TOOL.handler(session, {"slug": slug, "primary": "x"}))
+
+    assert outcome.ok is False and outcome.reason == "checkout_document"
+
+
+@pytest.mark.parametrize("tool", ["update", "generate", "edit", pytest.param("checkout", marks=pytest.mark.skip(reason="needs the checkout tool"))])
+async def test_early_refusal_with_staging_copies_nothing(session, root, staging, tool):
+    import importlib
+
+    from anton.core.artifacts import ArtifactStore
+    from anton.core.tools.edit_artifact import handle_edit_artifact
+    from anton.core.tools.tool_handlers import handle_generate_artifact, handle_update_artifact_metadata
+
+    slug = ArtifactStore(root).create(name="Theirs", description="d", type="html-app", primary="index.html").slug
+    session._foreign_artifacts = frozenset({slug})
+    staging_tools = importlib.import_module("anton.core.tools.artifact_staging")
+    calls = {
+        "update": lambda: handle_update_artifact_metadata(session, {"slug": slug, "primary": "x"}),
+        "generate": lambda: handle_generate_artifact(session, {
+            "slug": slug, "user_request": "r", "agent_understanding": "u", "user_language": "English"}),
+        "edit": lambda: handle_edit_artifact(session, {"slug": slug, "task": "t"}),
+        "checkout": lambda: staging_tools.handle_checkout_artifact(session, {"slug": slug}),
+    }
+
+    items = await _collect(calls[tool]())
+
+    assert any("You can't change 'Theirs' here" in str(getattr(i, "content", i)) for i in items)
+    assert not staging.is_marked(slug) and not (staging.root / slug).exists()
+
+
+async def test_update_artifact_writes_the_staged_copy_and_commits(session, root, staging):
+    from anton.core.artifacts import ArtifactStore
+    from anton.core.tools.tool_defs import UPDATE_ARTIFACT_METADATA_TOOL
+
+    slug = ArtifactStore(root).create(name="Mine", description="d", type="dataset").slug
+    before = (root / slug / "metadata.json").read_bytes()
+    session._artifact_committer = RecordingCommitter()
+
+    await _collect(UPDATE_ARTIFACT_METADATA_TOOL.handler(session, {"slug": slug, "primary": "data.csv"}))
+
+    assert (root / slug / "metadata.json").read_bytes() == before
+    assert json.loads((staging.root / slug / "metadata.json").read_text())["primary"] == "data.csv"
+    assert session._artifact_committer.calls == [[slug]]
+
+
+async def test_generate_artifact_checks_out_an_existing_slug_before_it_runs(session, root, staging, monkeypatch):
+    from anton.core.artifacts import ArtifactStore
+    from anton.core.tools import tool_handlers
+
+    slug = ArtifactStore(root).create(name="Page", description="d", type="html-app", primary="index.html").slug
+    (root / slug / "index.html").write_text("<p>v1</p>")
+    seen = {}
+
+    async def fake_generate(*args, **kwargs):
+        seen["folder"] = Path(kwargs["artifact_path"])
+        return {"status": "generated"}
+
+    monkeypatch.setattr("anton.core.tools.generate_artifact.generate", fake_generate)
+    await _collect(tool_handlers.handle_generate_artifact(session, {
+        "slug": slug, "user_request": "r", "agent_understanding": "u", "user_language": "English",
+    }))
+
+    assert staging.is_marked(slug)
+    assert seen["folder"] == staging.root / slug
