@@ -1830,6 +1830,7 @@ def test_a_folder_that_lists_both_spellings_byte_for_byte_keeps_a_name_apart_fro
     [
         ("THEIRMOUNT", "theirmount", True),
         ("caf\u00e9", "cafe\u0301", True),
+        ("\u03b1\u0345\u0301", "\u1fb4", True),
         ("STRASSE", "stra\u00dfe", True),
         ("m\u0131ne", "mine", True),
         ("M\u0131NE", "MINE", True),
@@ -1841,6 +1842,7 @@ def test_a_folder_that_lists_both_spellings_byte_for_byte_keeps_a_name_apart_fro
     ids=[
         "case",
         "unicode-form",
+        "unicode-form-before-case",
         "case-fold",
         "dotless-i",
         "dotless-i-in-upper-case",
@@ -1853,7 +1855,15 @@ def test_a_folder_that_lists_both_spellings_byte_for_byte_keeps_a_name_apart_fro
 def test_two_names_fold_to_one_by_nfc_and_lower_upper_and_lower_case_and_bytes_that_arent_utf_8_only_as_they_are(
     one, other, folded
 ):
-    """The gate's fold compares names as a disk that ignores case and Unicode's form may: NFC, then lower, upper and lower case, then NFC again, so a dotless i (U+0131), which is I in upper case, folds to i; a name that isn't valid UTF-8 is compared byte for byte."""
+    """The gate's fold compares names as a disk that ignores case and Unicode's form may: NFC, then lower, upper and lower case, then NFC again, so a dotless i (U+0131), which is I in upper case, folds to i; a name that isn't valid UTF-8 is compared byte for byte.
+
+    The first NFC matters where a name's marks come in another order than
+    NFC's: alpha, the ypogegrammeni (U+0345) and the acute accent, in that
+    order, is U+1FB4 to NFC, which puts the accent first and composes the
+    three. Upper case turns the ypogegrammeni into an iota, so with no NFC
+    before it, the iota would come before the accent in that spelling and
+    after it in U+1FB4's, and the two would fold apart.
+    """
     from anton.utils import private_dir
 
     assert private_dir._fold_to_one_name(one, other) is folded
@@ -1926,10 +1936,12 @@ def test_the_start_gates_fold_joins_every_two_names_str_casefold_joins():
 #: does: each as the name on the way and the name of the entry another
 #: account's mount sits on. A dotless i (U+0131) is I in upper case, so
 #: ``mıne`` is ``MINE`` there, as ``mine`` is, and ``theırmount`` is
-#: ``THEIRMOUNT``.
+#: ``THEIRMOUNT``. Alpha, the ypogegrammeni (U+0345) and the acute accent, in
+#: that order, is U+1FB4 once NFC puts the accent first.
 _LISTED_NAMES_THAT_FOLD_TO_ONE = {
     "case": ("THEIRMOUNT", "theirmount"),
     "unicode-form": ("caf\u00e9", "cafe\u0301"),
+    "unicode-form-before-case": ("\u03b1\u0345\u0301", "\u1fb4"),
     "dotless-i-in-the-mounts-name": ("mine", "m\u0131ne"),
     "dotless-i-on-the-way": ("the\u0131rmount", "theirmount"),
 }
