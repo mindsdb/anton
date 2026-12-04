@@ -133,7 +133,7 @@ class ModelCallTracker:
         awaiting the provider inside its idle timeout. A call parked between
         events, waiting for its consumer, is not waiting on the provider.
         """
-        if self._closed or self._questions_open:
+        if self._closed or self._questions_open or self._expiry is not None:
             return None
         now = time.monotonic()
         waiting = [

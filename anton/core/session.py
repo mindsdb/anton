@@ -919,6 +919,8 @@ class _VerifierLatch:
     # The LAST such class, which is a different question: it predicts what a
     # re-probe would hit, so it picks the window. See `_reprobe_turns_for`.
     last_no_verdict: str = ""
+    # True while one session sharing this latch is actively running a re-probe.
+    reprobing: bool = False
 
 
 @dataclass
@@ -6168,10 +6170,12 @@ class ChatSession:
         """A context for background work of the turn `trace` identifies.
 
         LLM calls made in it are attributed to that turn, but kept out of the
-        conversation's session (see `detached_from_session`). Tasks started in
-        it inherit it.
+        conversation's session (see `detached_from_session`) and detached from
+        the active turn's `ModelCallTracker` so background work can never keep
+        a turn's wait line alive or latch its deadline.
         """
         context = contextvars.copy_context()
+        context.run(arm_turn_tracker, None)
         if trace is not None:
             context.run(set_trace_context, detached_from_session(trace))
         return context
@@ -7220,6 +7224,11 @@ class ChatSession:
                         )
                         try:
                             self._validate_history_for_provider(self._history)
+                            if _replacement_pending:
+                                # Not the replacement answer: without handback a consumer
+                                # drops the answer the user already read for this apology.
+                                yield StreamTaskProgress(phase="handback", message="")
+                                _replacement_pending = False
                             # ...with_recovery, not the raw call: a history too
                             # long to SUMMARIZE is the one overflow where
                             # shrinking it is exactly the remedy, and this is
@@ -7327,17 +7336,21 @@ class ChatSession:
             # finally and drop the turn's books entirely (#309 review). The
             # guard passes the books this turn opened so a late finalizer
             # can't close a newer turn's.
+            is_turn_owner = self._turn_cost is _turn_cost_books
             self._emit_turn_cost(expected=_turn_cost_books, exc=_turn_exc)
             # The browser is tidied (by the cloud turn, else close()) only after
             # a turn that completed and used it; a cancelled, failed, paused or
-            # limit-stopped one leaves it as it is.
-            browser = self._browser_state
-            self._tidy_browser = bool(
-                browser is not None and browser.used and not _turn_raised
-                and _turn_cost_books.ended_by == "completed"
-            )
-            if browser is not None:
-                browser.used = False
+            # limit-stopped one leaves it as it is. Guarded by `is_turn_owner`
+            # so a late finalizer of an abandoned turn never clobbers a newer turn's
+            # browser state.
+            if is_turn_owner:
+                browser = self._browser_state
+                self._tidy_browser = bool(
+                    browser is not None and browser.used and not _turn_raised
+                    and _turn_cost_books.ended_by == "completed"
+                )
+                if browser is not None:
+                    browser.used = False
             if _turn_raised and usage_log_enabled():
                 # A turn that raised starts no end-of-turn work, so it is done now.
                 log_background_done(_turn_trace)
@@ -8745,7 +8758,18 @@ class ChatSession:
             # TransientProviderError still falls through to the honest
             # diagnosis and leaves the latch set — those never latch by
             # definition, so only a successful verdict clears it.
+            was_reprobe = False
             if self._verifier_latch.latched:
+                if self._verifier_latch.reprobing:
+                    logger.info(
+                        "completion-verifier skipped — another session is already re-probing latched verifier"
+                    )
+                    if self._turn_cost is not None:
+                        self._turn_cost.verification_skipped = True
+                        self._turn_cost.verifier_failure = (
+                            f"latched_{self._verifier_latch.reason}"
+                        )
+                    break
                 self._verifier_latch.skips += 1
                 reprobe_turns = _reprobe_turns_for(self._verifier_latch.last_no_verdict)
                 if self._verifier_latch.skips < reprobe_turns:
@@ -8802,134 +8826,96 @@ class ChatSession:
                     self._verifier_latch.skips,
                 )
                 self._verifier_latch.skips = 0
+                self._verifier_latch.reprobing = True
+                was_reprobe = True
 
             # Ask the cheap coding model to self-assess completion over a compact,
             # text-rendered view of the recent conversation (ENG-716). The
             # assistant's latest reply is already in history (appended above).
             # With what the user added mid-turn, so a retraction counts (ENG-4194).
-            _verify_request = self._verify_request_text(user_message)
-            verifier_system, verify_messages = _build_verify_request(
-                self._history, _verify_request
-            )
-            # Still latched here means this is the LLM re-probe: only an LLM verdict can clear it.
-            jev_result = None if self._verifier_latch.latched else await self._jev_verdict(_verify_request)
-            jev_decided = self._jev_decides(jev_result)
-            verdict = (
-                _VerifierVerdict(status=jev_result.status, reason=f"Decided by Jev (p={jev_result.p_status:.2f}).")
-                if jev_decided
-                else None
-            )
-            # Which class of no-verdict failure this was. Everything except a
-            # typed transient counts toward the latch; the class is kept so the
-            # books can name it (ENG-1155/ENG-1858).
-            verdict_failure: str | None = None
-            # The last attempt's exception, kept only long enough to stamp
-            # its TYPE on the turn books below (ENG-1858). `except ... as exc`
-            # unbinds `exc` at the end of each clause, hence the copy.
-            verdict_exc: BaseException | None = None
-            # Skipped when Jev decided; otherwise exactly the LLM verifier as before.
-            verdict_budgets = () if jev_decided else _verifier_token_budgets(self._llm)
-            for attempt, budget in enumerate(verdict_budgets):
-                try:
-                    verdict = await self._llm.generate_object_code(
-                        _VerifierVerdict,
-                        system=verifier_system,
-                        messages=verify_messages,
-                        max_tokens=budget,
-                    )
-                    break
-                except StructuredOutputError as exc:
-                    # A truncated verdict is a budget problem, not a verdict: the
-                    # model narrated past `budget` before it reached the tool call
-                    # (ENG-1081). Retry with more room. Any other structured-output
-                    # failure won't be fixed by a bigger budget, so don't pay for it.
-                    retrying = exc.truncated and attempt + 1 < len(verdict_budgets)
-                    verdict_failure = "truncated" if exc.truncated else "hard"
-                    verdict_exc = exc
-                    # WARNING only when this attempt ends the loop: a truncation
-                    # the larger budget recovers from is not a failure to report.
-                    logger.log(
-                        logging.INFO if retrying else logging.WARNING,
-                        "completion-verifier verdict=%s budget=%d output_tokens=%d "
-                        "stop_reason=%s error=%s retrying=%s",
-                        truncation_verdict(exc),
-                        budget, exc.output_tokens, exc.stop_reason,
-                        _safe_error_detail(exc), retrying,
-                    )
-                    if not retrying:
+            try:
+                _verify_request = self._verify_request_text(user_message)
+                verifier_system, verify_messages = _build_verify_request(
+                    self._history, _verify_request
+                )
+                # Still latched here means this is the LLM re-probe: only an LLM verdict can clear it.
+                jev_result = None if self._verifier_latch.latched else await self._jev_verdict(_verify_request)
+                jev_decided = self._jev_decides(jev_result)
+                verdict = (
+                    _VerifierVerdict(status=jev_result.status, reason=f"Decided by Jev (p={jev_result.p_status:.2f}).")
+                    if jev_decided
+                    else None
+                )
+                # Which class of no-verdict failure this was. Everything except a
+                # typed transient counts toward the latch; the class is kept so the
+                # books can name it (ENG-1155/ENG-1858).
+                verdict_failure: str | None = None
+                # The last attempt's exception, kept only long enough to stamp
+                # its TYPE on the turn books below (ENG-1858). `except ... as exc`
+                # unbinds `exc` at the end of each clause, hence the copy.
+                verdict_exc: BaseException | None = None
+                # Skipped when Jev decided; otherwise exactly the LLM verifier as before.
+                verdict_budgets = () if jev_decided else _verifier_token_budgets(self._llm)
+                for attempt, budget in enumerate(verdict_budgets):
+                    try:
+                        verdict = await self._llm.generate_object_code(
+                            _VerifierVerdict,
+                            system=verifier_system,
+                            messages=verify_messages,
+                            max_tokens=budget,
+                        )
                         break
-                except ModelCallTimeoutError as exc:
-                    # The verdict call sent nothing for its whole deadline, or
-                    # an earlier call in the turn did and the latch failed this
-                    # one before it was sent; exc.role names which. The answer
-                    # already streamed, so the turn ends quietly on it,
-                    # unverified, below. A retry would wait out another
-                    # deadline, and a hand-back would need the same provider.
-                    verdict_failure = "timeout"
-                    verdict_exc = exc
-                    logger.warning(
-                        "completion-verifier verdict=TIMEOUT budget=%d role=%s model=%s",
-                        budget, exc.role, exc.model,
-                    )
-                    break
-                except ProviderAuthError:
-                    # The client already made the one bounded confirmation
-                    # attempt. ProviderAuthError subclasses ConnectionError,
-                    # so it must stay ahead of the broad transient-verdict
-                    # catch below or a confirmed verifier 401 is swallowed.
-                    #
-                    # This is deliberately unlike the wallet 402 and model 403
-                    # on this same call, which break and latch quietly per the
-                    # aux-surface reasoning at _DENIED_VERDICT_ERRORS: those
-                    # say the request was refused, while a confirmed 401 says
-                    # the credential is dead for every later call too. ENG-2116
-                    # requires a confirmed refusal on a required planning,
-                    # coding, or verifier call to reach the host as
-                    # provider_auth so the reconnect action survives. The cost
-                    # is that a turn whose reply already streamed still ends in
-                    # an auth error.
-                    raise
-                except _DENIED_VERDICT_ERRORS as exc:
-                    # Deterministic denial — see _DENIED_VERDICT_ERRORS (and the
-                    # ordering note there: this clause must stay ahead of the
-                    # transient tuple). Retrying, diagnosing, or telling the
-                    # user buys nothing: handled below by latching silently.
-                    verdict_failure = "denied"
-                    verdict_exc = exc
-                    logger.warning(
-                        "completion-verifier verdict=DENIED budget=%d model=%s error=%s",
-                        budget, self._llm.coding_model, _safe_error_detail(exc),
-                    )
-                    break
-                except _TRANSIENT_VERDICT_ERRORS as exc:
-                    # Explicitly NOT a latch candidate. The latch is for a model
-                    # that cannot produce a verdict at all (kimi-K3 rejecting the
-                    # forced tool_choice with a 400, ENG-1095) — a statement about
-                    # capability. A transient failure is the opposite claim:
-                    # retryable, and typed ones are already retried upstream
-                    # (ENG-673). Counting them would let two provider blips
-                    # disable verification for a whole re-probe window. The turn
-                    # still gets its honest diagnosis (ENG-1079); it just doesn't
-                    # latch. See `_TRANSIENT_VERDICT_ERRORS` for what qualifies.
-                    verdict_failure = "transient"
-                    verdict_exc = exc
-                    logger.warning(
-                        "completion-verifier verdict=TRANSIENT budget=%d error=%s",
-                        budget, _safe_error_detail(exc),
-                    )
-                    break
-                except Exception as exc:
-                    # Enough to tell the failure modes apart — four used to
-                    # collapse into one "verifier unavailable" line — but never
-                    # the exception message, which can carry conversation
-                    # content (ENG-1081).
-                    verdict_failure = "hard"
-                    verdict_exc = exc
-                    logger.warning(
-                        "completion-verifier verdict=ERROR budget=%d error=%s",
-                        budget, _safe_error_detail(exc),
-                    )
-                    break
+                    except StructuredOutputError as exc:
+                        retrying = exc.truncated and attempt + 1 < len(verdict_budgets)
+                        verdict_failure = "truncated" if exc.truncated else "hard"
+                        verdict_exc = exc
+                        logger.log(
+                            logging.INFO if retrying else logging.WARNING,
+                            "completion-verifier verdict=%s budget=%d output_tokens=%d "
+                            "stop_reason=%s error=%s retrying=%s",
+                            truncation_verdict(exc),
+                            budget, exc.output_tokens, exc.stop_reason,
+                            _safe_error_detail(exc), retrying,
+                        )
+                        if not retrying:
+                            break
+                    except ModelCallTimeoutError as exc:
+                        verdict_failure = "timeout"
+                        verdict_exc = exc
+                        logger.warning(
+                            "completion-verifier verdict=TIMEOUT budget=%d role=%s model=%s",
+                            budget, exc.role, exc.model,
+                        )
+                        break
+                    except ProviderAuthError:
+                        raise
+                    except _DENIED_VERDICT_ERRORS as exc:
+                        verdict_failure = "denied"
+                        verdict_exc = exc
+                        logger.warning(
+                            "completion-verifier verdict=DENIED budget=%d model=%s error=%s",
+                            budget, self._llm.coding_model, _safe_error_detail(exc),
+                        )
+                        break
+                    except _TRANSIENT_VERDICT_ERRORS as exc:
+                        verdict_failure = "transient"
+                        verdict_exc = exc
+                        logger.warning(
+                            "completion-verifier verdict=TRANSIENT budget=%d error=%s",
+                            budget, _safe_error_detail(exc),
+                        )
+                        break
+                    except Exception as exc:
+                        verdict_failure = "hard"
+                        verdict_exc = exc
+                        logger.warning(
+                            "completion-verifier verdict=ERROR budget=%d error=%s",
+                            budget, _safe_error_detail(exc),
+                        )
+                        break
+            finally:
+                if was_reprobe:
+                    self._verifier_latch.reprobing = False
 
             if jev_result is not None:
                 llm_status = verdict.status if verdict is not None and not jev_decided else None
@@ -8942,6 +8928,7 @@ class ChatSession:
                 if not jev_decided:
                     self._verifier_latch.no_verdict_failures = 0
                     self._verifier_latch.latched = False
+                    self._verifier_latch.skips = 0
                     self._verifier_latch.reason = ""
                     self._verifier_latch.last_no_verdict = ""
                 status = verdict.status
@@ -9010,12 +8997,13 @@ class ChatSession:
                     # evidence rather than leaving the books naming only
                     # whichever class happened to latch first.
                     self._note_latch_class(verdict_failure)
-                    if self._verifier_latch.latched:
+                    if self._verifier_latch.latched or was_reprobe:
                         # A failed re-probe: the cause is still there. Stay
                         # latched with its own log line — re-announcing "latched
                         # after N failures" with an ever-growing N would read as
                         # a new event each cycle. No re-diagnosis (one per
                         # latch).
+                        self._verifier_latch.latched = True
                         logger.warning(
                             "completion-verifier re-probe failed — staying latched"
                         )
@@ -9332,10 +9320,16 @@ class ChatSession:
             if consolidator.should_replay(new_cells):
                 watermarks[pad_name] = len(cells)
                 updated = True
+                # Keep the turn's trace context (session attribution), but disarm
+                # the active turn's ModelCallTracker so background consolidation
+                # can never keep a wait line alive or latch a turn deadline.
+                ctx = contextvars.copy_context()
+                ctx.run(arm_turn_tracker, None)
                 asyncio.create_task(
                     self._consolidate(
                         new_cells, pad_name=pad_name, advanced_to=len(cells), previous=watermark
-                    )
+                    ),
+                    context=ctx,
                 )
         if updated:
             self._save_consolidated_watermarks(watermarks)
