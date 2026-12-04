@@ -321,6 +321,7 @@ async def approve_held_write(
             cancel_detail="Drop the request, and nothing is sent",
             log_label="held write approval",
             question_id=f"write:held:{held.pending_id}:{held.sha256}",
+            summary=f"send the {_request(held)}",
         )
     except asyncio.CancelledError:
         # The turn stopped with the card open. Drop the request now rather

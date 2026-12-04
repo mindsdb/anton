@@ -201,7 +201,7 @@ async def test_a_streamed_anthropic_call_is_logged_even_when_it_ends_empty(usage
         SimpleNamespace(type="message_start", message=SimpleNamespace(
             model="claude-served", usage=SimpleNamespace(input_tokens=30, output_tokens=0))),
     ]
-    with _anthropic(stream=MagicMock(return_value=_AnthropicStream(events))) as provider:
+    with _anthropic(create=AsyncMock(return_value=_AnthropicStream(events))) as provider:
         with pytest.raises(TransientProviderError):
             async for _ in provider.stream(model="claude-alias", system="s", messages=MESSAGES):
                 pass
@@ -219,7 +219,7 @@ _TEXT_DELTA = SimpleNamespace(type="content_block_delta", index=0,
 def _streaming_anthropic(monkeypatch, stream):
     """A real provider, so its `except` clauses match the SDK's own error types."""
     provider = AnthropicProvider(api_key="k")
-    monkeypatch.setattr(provider._client.messages, "stream", MagicMock(return_value=stream))
+    monkeypatch.setattr(provider._client.messages, "create", AsyncMock(return_value=stream))
     return provider
 
 

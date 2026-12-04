@@ -2206,7 +2206,7 @@ class OpenAIProvider(LLMProvider):
                 # Function-call arguments complete — finalize this call.
                 elif etype == "response.function_call_arguments.done":
                     idx = event.output_index
-                    info = fc_state.get(idx)
+                    info = fc_state.pop(idx, None)
                     if info is None:
                         continue
                     raw_json = "".join(info["args_parts"]) or getattr(
@@ -2331,6 +2331,21 @@ class OpenAIProvider(LLMProvider):
 
         finally:
             await _aclose_stream(stream)
+
+        # Calls still open here never saw `.done` (the stream was cut at the
+        # token budget): finalize them like the chat reader so a cut call
+        # reaches the session flagged instead of vanishing.
+        for idx in sorted(fc_state):
+            info = fc_state[idx]
+            parsed, parse_error, repaired = safe_parse_tool_input(
+                "".join(info["args_parts"])
+            )
+            tool_calls.append(ensure_replayable_tool_call(ToolCall(
+                id=info["call_id"], name=info["name"], input=parsed,
+                parse_error=parse_error, repaired=repaired,
+            )))
+            if info["started"]:
+                yield StreamToolUseEnd(id=info["call_id"])
 
         usage = Usage(
             input_tokens=input_tokens,

@@ -444,7 +444,14 @@ class AnthropicProvider(LLMProvider):
         from .tracing import get_call_role
 
         web_entries, beta_headers = _build_native_web_tools(native_web_tools)
-        merged_tools = list(tools or []) + web_entries
+        # Without the flag Anthropic buffers a tool argument until the whole
+        # value is generated, so a large argument (a file body) arrives as one
+        # burst after a long silence. Server tools do not accept it.
+        streamed_tools = [
+            {**tool, "eager_input_streaming": True} if "input_schema" in tool else tool
+            for tool in tools or []
+        ]
+        merged_tools = streamed_tools + web_entries
 
         # One-off compaction calls (`router` role) never resend the same
         # transcript, so skip message-level cache breakpoints (matching `complete`).
@@ -483,7 +490,11 @@ class AnthropicProvider(LLMProvider):
         usage_seen = False
 
         try:
-            async with self._client.messages.stream(**kwargs) as stream:
+            # Raw events, not `messages.stream()`: that helper re-parses the
+            # partial tool JSON on every event and raises on malformed input,
+            # which eager input streaming can produce. The loop below collects
+            # and repairs arguments itself.
+            async with await self._client.messages.create(**kwargs, stream=True) as stream:
                 stream_started = True
                 async for event in stream:
                     if event.type == "message_start":

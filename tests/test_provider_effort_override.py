@@ -31,7 +31,6 @@ def _anthropic(effort="max"):
     client_cls = patcher.start()
     client = MagicMock()
     client.messages.create = AsyncMock(side_effect=_Stop())
-    client.messages.stream = MagicMock(side_effect=_Stop())
     client_cls.return_value = client
     return AnthropicProvider(api_key="k", reasoning_effort=effort), client, patcher
 
@@ -113,6 +112,6 @@ async def test_anthropic_complete_and_stream(override, expected):
         with pytest.raises(_Stop):
             async for _ in provider.stream(model="m", system="s", messages=MSGS, reasoning_effort=override):
                 pass
-        assert client.messages.stream.call_args.kwargs["extra_body"] == {"output_config": {"effort": expected}}
+        assert client.messages.create.call_args.kwargs["extra_body"] == {"output_config": {"effort": expected}}
     finally:
         patcher.stop()

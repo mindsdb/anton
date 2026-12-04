@@ -348,47 +348,28 @@ async def test_a_launched_backend_leaves_no_bytecode_in_the_artifact_folder(tmp_
 
 
 async def test_backend_launcher_reaps_proc_on_cancel_during_readiness(tmp_path, monkeypatch):
+    """Cancelling a launch mid-readiness must stop the spawned backend and
+    drop its record, then still raise the cancellation."""
     import asyncio
+    import sys
     from types import SimpleNamespace
+    import psutil
     import pytest
 
     folder = tmp_path / "my-app"
     folder.mkdir()
+    # Never binds the port, so the launcher keeps polling until cancelled.
     (folder / "backend.py").write_text("import time; time.sleep(60)\n", encoding="utf-8")
-    terminated = False
-    waited = False
-
-    class _FakeProc:
-        pid = 424242
-        returncode: int | None = None
-
-        def terminate(self) -> None:
-            nonlocal terminated
-            terminated = True
-            self.returncode = -15
-
-        def kill(self) -> None:
-            self.returncode = -9
-
-        async def wait(self) -> int:
-            nonlocal waited
-            waited = True
-            return self.returncode or -15
-
-    async def fake_spawn(*a, **kw):
-        return _FakeProc()
-
-    monkeypatch.setattr(backend_launcher.asyncio, "create_subprocess_exec", fake_spawn)
     monkeypatch.setattr(backend_launcher, "_anton_state_pythonpath_dir", lambda: str(tmp_path))
 
     class _DummyPool:
         cell_sandbox = None
 
         async def venv_python(self, name: str):
-            return "/usr/bin/python3"
+            return sys.executable
 
         async def get_or_create(self, name: str):
-            return SimpleNamespace(venv_python=lambda: "/usr/bin/python3")
+            return SimpleNamespace(venv_python=lambda: sys.executable)
 
     tracked: dict = {}
     task = asyncio.create_task(
@@ -397,15 +378,27 @@ async def test_backend_launcher_reaps_proc_on_cancel_during_readiness(tmp_path, 
             artifact_folder=folder,
             scratchpad_pool=_DummyPool(),  # type: ignore[arg-type]
             tracked_backends=tracked,
-            health_timeout=10.0,
+            health_timeout=30.0,
         )
     )
-    await asyncio.sleep(0.1)
+    pid = None
+    for _ in range(100):
+        await asyncio.sleep(0.1)
+        recorded = await asyncio.to_thread(backend_launcher.backend_record.find_recorded_process, folder)
+        if recorded is not None:
+            pid = recorded.process.pid
+            break
+    assert pid is not None, "backend was never recorded"
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    assert terminated is True and waited is True
+    for _ in range(50):
+        if not psutil.pid_exists(pid) or psutil.Process(pid).status() == psutil.STATUS_ZOMBIE:
+            break
+        await asyncio.sleep(0.1)
+    assert not psutil.pid_exists(pid) or psutil.Process(pid).status() == psutil.STATUS_ZOMBIE
     assert "my-app" not in tracked
+    assert await asyncio.to_thread(backend_launcher.backend_record.find_recorded_process, folder) is None
 
 
 def test_anton_state_copy_fallback_refreshes_after_upgrade(monkeypatch, tmp_path):
