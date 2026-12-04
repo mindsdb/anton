@@ -2094,6 +2094,10 @@ class ChatSessionConfig:
     # after its own checks; None or "unavailable" counts as unverified, never
     # as passed. None (the default) asks no preview.
     preview_checker: "Callable[[str, float], Awaitable[dict | None]] | None" = None
+    # Slugs of the project's artifacts that belong to other members. The
+    # artifact tools refuse to change them. Only a host that knows who owns
+    # an artifact passes any.
+    foreign_artifacts: frozenset[str] = frozenset()
 
 
 class ChatSession:
@@ -2129,6 +2133,7 @@ class ChatSession:
         # session stays decoupled from the host's settings shape.
         self._settings = config.settings
         self._preview_checker = config.preview_checker
+        self._foreign_artifacts = frozenset(config.foreign_artifacts)
         self._max_tool_rounds = s.max_tool_rounds
         self._max_continuations = s.max_continuations
         self._verify_min_tool_rounds = s.verify_min_tool_rounds

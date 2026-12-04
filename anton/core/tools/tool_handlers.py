@@ -117,6 +117,32 @@ async def _fire_post_execute(session: "ChatSession", cell: Cell) -> None:
             )
 
 
+FOREIGN_ARTIFACT_REASON = "artifact_read_only"
+
+
+def foreign_artifacts_of(session: "ChatSession") -> frozenset[str]:
+    """Slugs of other members' artifacts, which this turn reads and never changes.
+
+    Empty for a host that sends no list, and for the partial sessions tests pass.
+    """
+    foreign = getattr(session, "_foreign_artifacts", None)
+    return foreign if isinstance(foreign, frozenset) else frozenset()
+
+
+def foreign_artifact_refusal(name: str, *, tool: str = "") -> str:
+    """What a tool answers instead of changing another member's artifact.
+
+    Logs the refusal with the tool's name and without the artifact's. A
+    warning, because the pod logs nothing below that level and a refusal is
+    the event to see when this ships.
+    """
+    _log.warning(
+        "refused to change another member's artifact",
+        extra={"event": "artifact_read_only_refused", "reason": FOREIGN_ARTIFACT_REASON, "tool": tool},
+    )
+    return f"You can't change '{name}' here; you can read it."
+
+
 def resolve_artifact_store(session: "ChatSession"):
     """Return the artifact store rooted at the session's workspace.
 
@@ -128,7 +154,7 @@ def resolve_artifact_store(session: "ChatSession"):
     if workspace is None:
         return None
     from anton.core.artifacts import ArtifactStore
-    return ArtifactStore(workspace.artifacts_dir)
+    return ArtifactStore(workspace.artifacts_dir, read_only_slugs=foreign_artifacts_of(session))
 
 
 def _track_artifact(session: "ChatSession", store, slug: str, *, summary: str = "") -> None:
@@ -1192,6 +1218,37 @@ async def capture_turn_pages(session: "ChatSession", store) -> None:
         _log.warning("keeping the turn's copies of the artifacts' pages failed", exc_info=True)
 
 
+def foreign_edit_lines(
+    session: "ChatSession", before: dict[str, ArtifactFiles], after: dict[str, ArtifactFiles]
+) -> list[str]:
+    """One `[artifact lint]` line per other member's artifact whose files
+    changed between a cell's two snapshots.
+
+    The owner's turn, the preview and the doc tools can change it in the same
+    window, so the line names the files and leaves it to the agent whether
+    its cell changed them. A folder missing from `after` is skipped, as
+    `track_edits_since` skips it: a snapshot the mount could not read holds
+    no folders at all.
+    """
+    from anton.core.artifacts.listing import _escape
+
+    lines = []
+    for slug in sorted(foreign_artifacts_of(session)):
+        files_before, files_after = before.get(slug), after.get(slug)
+        if files_before is None or files_after is None or files_after == files_before:
+            continue
+        changed = sorted(
+            rel for rel in files_before.stamps.keys() | files_after.stamps.keys()
+            if files_before.stamps.get(rel) != files_after.stamps.get(rel)
+        )
+        named = ", ".join(_escape(rel) for rel in changed[:5]) + (f" and {len(changed) - 5} more" if len(changed) > 5 else "")
+        lines.append(
+            f"`{_escape(slug)}` — {named} changed while this cell ran. The artifact belongs to another member "
+            "and is read-only for you. If this cell changed them, tell the user that the change was not allowed."
+        )
+    return lines
+
+
 async def check_cell_artifacts(
     session: "ChatSession", *, store, before: dict[str, ArtifactFiles]
 ) -> ArtifactLint:
@@ -1225,6 +1282,11 @@ async def check_cell_artifacts(
 
     after = await snapshot_cell_artifacts(session=session, store=store)
     track_edits_since(session, store, before, after=after)
+    foreign_lines = foreign_edit_lines(session, before, after)
+    # Pages of other members' artifacts are not checked: a finding would ask
+    # the agent to repair an artifact it must not change.
+    foreign = foreign_artifacts_of(session)
+    checked_before = {slug: files for slug, files in before.items() if slug not in foreign}
     turn_pages = turn_pages_of(session)
     spent = getattr(session, "_out_of_repairs", None)
     held_back: frozenset[PageKey] = frozenset()
@@ -1257,7 +1319,7 @@ async def check_cell_artifacts(
     try:
         # The checkers take seconds; run them off the event loop.
         lint = await asyncio.to_thread(
-            lint_changed_artifact_files, store, before,
+            lint_changed_artifact_files, store, checked_before,
             cell_sandbox=cell_sandbox_of(getattr(session, "_scratchpads", None)), screenshot=not refused,
             findings_listed_earlier=findings_listed_earlier,
             failing=failing, repairs_used=repairs_used, failed_views=failed_views, turn_pages=turn_pages,
@@ -1268,7 +1330,7 @@ async def check_cell_artifacts(
     except Exception:
         # Best-effort: a lint crash must never fail the cell's own result.
         _log.warning("artifact lint failed for this cell", exc_info=True)
-        return ArtifactLint(live_app_lines=live_app_lines)
+        return ArtifactLint(messages=foreign_lines, live_app_lines=live_app_lines)
     record_page_checks(
         session, checks=lint.page_checks, findings_listed=lint.findings_listed,
         repaired=lint.repaired, failed_views=lint.failed_views, restored=lint.restored,
@@ -1284,8 +1346,9 @@ async def check_cell_artifacts(
                 _log.warning("could not keep the pages out of repair cells", exc_info=True)
     if refused:
         # A service that sends a screenshot it was not asked for.
-        return replace(lint, screenshot=None, screenshot_page="", live_app_lines=live_app_lines)
-    return replace(lint, live_app_lines=live_app_lines)
+        return replace(lint, messages=[*foreign_lines, *lint.messages], screenshot=None, screenshot_page="",
+                       live_app_lines=live_app_lines)
+    return replace(lint, messages=[*foreign_lines, *lint.messages], live_app_lines=live_app_lines)
 
 
 async def _relaunch_live_apps(
@@ -1509,6 +1572,18 @@ async def handle_update_artifact_metadata(session: "ChatSession", tc_input: dict
     slug = (tc_input.get("slug") or "").strip()
     if not slug:
         return SideEffectResult.failed("Error: `slug` is required.", reason="missing_slug")
+
+    # The stored slug, not the argument: the store resolves `<slug>/` and
+    # `./<slug>` to the same folder.
+    try:
+        theirs = store.read_metadata(slug)
+    except (OSError, ValueError):
+        theirs = None
+    if theirs is not None and theirs.slug in foreign_artifacts_of(session):
+        return SideEffectResult.failed(
+            foreign_artifact_refusal(theirs.name, tool="update_artifact"),
+            reason=FOREIGN_ARTIFACT_REASON,
+        )
 
     kwargs: dict = {}
     if "primary" in tc_input:
@@ -2300,6 +2375,13 @@ async def handle_generate_artifact(session: "ChatSession", tc_input: dict):
     if artifact is None:
         yield f"Error: no artifact found for slug `{slug}`."
         return
+    # `artifact.slug`, not the argument: the store resolves `<slug>/` to the same folder.
+    if artifact.slug in foreign_artifacts_of(session):
+        yield ToolOutcome(
+            content=foreign_artifact_refusal(artifact.name, tool="generate_artifact"),
+            ok=False, reason=FOREIGN_ARTIFACT_REASON,
+        )
+        return
     spent = getattr(session, "_out_of_repairs", None)
     out_of_repairs = sorted(key.page for key in spent if key.slug == slug) if isinstance(spent, set) else []
     if out_of_repairs:
@@ -2754,7 +2836,10 @@ async def handle_list_artifacts(
     root = Path(store.root).absolute()
     # Tier 1: a listing was produced. No artifacts, or unmatched keys, is still
     # a correct answer, not a failure.
-    return ToolOutcome(content=render_listing([(root, artifacts)], fields, unmatched), ok=True)
+    return ToolOutcome(
+        content=render_listing([(root, artifacts)], fields, unmatched, read_only=foreign_artifacts_of(session)),
+        ok=True,
+    )
 
 
 async def handle_inspect_artifact(
@@ -3550,6 +3635,13 @@ async def handle_generate_image(session: "ChatSession", tc_input: dict):
     destination = _image_destination(session, store, filename)
     if isinstance(destination, str):
         yield ToolOutcome(content=f"Error: {destination}", ok=False, reason="invalid_path")
+        return
+    theirs = store.read_metadata(destination.slug) if destination.slug is not None else None
+    if theirs is not None and theirs.slug in foreign_artifacts_of(session):
+        yield ToolOutcome(
+            content=foreign_artifact_refusal(theirs.name, tool="generate_image"),
+            ok=False, reason=FOREIGN_ARTIFACT_REASON,
+        )
         return
 
     limit = getattr(session, "_max_images_per_turn", DEFAULT_MAX_IMAGES)

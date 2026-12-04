@@ -24,6 +24,8 @@ SUMMARY_FIELDS = ("name", "type", "updatedAt", "description", "primary", "displa
 
 LEGEND = "Artifact folder = <root>/<slug>; primary and file paths are relative to it."
 SIZE_LEGEND = "The number before a file path is its size in bytes."
+READ_ONLY_MARK = "access: read-only for you"
+READ_ONLY_LEGEND = f"{READ_ONLY_MARK} = the artifact belongs to another member: read it, never change its files."
 NO_ARTIFACTS = "No artifacts yet."
 NO_MATCHES = "No artifacts matched."
 
@@ -118,8 +120,10 @@ def _file_lines(label: str, entries: Sequence[tuple[str, int]]) -> list[str]:
     return [f"{label}:"] + [f"  {size}  {_escape(path)}" for path, size in entries]
 
 
-def _entry(artifact: Artifact, folder: Path, fields: Sequence[str]) -> list[str]:
+def _entry(artifact: Artifact, folder: Path, fields: Sequence[str], *, read_only: bool = False) -> list[str]:
     lines = [f"## {_escape(artifact.slug)}"]
+    if read_only:
+        lines.append(READ_ONLY_MARK)
     for field in FIELDS:
         if field not in fields:
             continue
@@ -154,21 +158,26 @@ def render_listing(
     groups: Sequence[tuple[Path, Sequence[Artifact]]],
     fields: Sequence[str],
     unmatched: Sequence[str] = (),
+    *,
+    read_only: frozenset[str] = frozenset(),
 ) -> str:
-    """`groups` holds (artifacts root, its artifacts newest first) per root."""
+    """`groups` holds (artifacts root, its artifacts newest first) per root.
+    `read_only` names the artifacts that belong to other members."""
     unmatched_line = f"unmatched: {', '.join(_escape(key) for key in unmatched)}"
     if not any(artifacts for _, artifacts in groups):
         return f"{NO_MATCHES}\n{unmatched_line}" if unmatched else NO_ARTIFACTS
     lines = [LEGEND]
     if "files" in fields or "service_files" in fields:
         lines.append(SIZE_LEGEND)
+    if any(artifact.slug in read_only for _, artifacts in groups for artifact in artifacts):
+        lines.append(READ_ONLY_LEGEND)
     for root, artifacts in groups:
         if not artifacts:
             continue
         lines += ["", f"Artifacts root: {_escape(str(root))}"]
         for artifact in artifacts:
             lines.append("")
-            lines += _entry(artifact, root / artifact.slug, fields)
+            lines += _entry(artifact, root / artifact.slug, fields, read_only=artifact.slug in read_only)
     if unmatched:
         lines += ["", unmatched_line]
     return "\n".join(lines)

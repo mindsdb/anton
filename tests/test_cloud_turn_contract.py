@@ -530,3 +530,28 @@ def test_a_host_tools_block_that_is_not_a_list_is_dropped_and_logged(caplog, mon
     [line] = _pod_log_lines(caplog)
     assert line["reason"] == "host_tools_not_a_list"
     assert line["conversation_id"] == "conv-7"
+
+
+def _request_with(**extra):
+    import json
+
+    from anton.cloud_turn.contract import TURN_PROTOCOL_VERSION, TurnRequestV1
+
+    return TurnRequestV1.from_json(json.dumps(
+        {"protocol_version": TURN_PROTOCOL_VERSION, "conversation_id": "c", "input": "hi", **extra}
+    ))
+
+
+def test_foreign_artifacts_are_read_as_a_set_of_slugs():
+    request = _request_with(foreign_artifacts=["theirs-2", "report-9", "theirs-2"])
+
+    assert request.foreign_artifacts == frozenset({"theirs-2", "report-9"})
+
+
+def test_a_request_without_foreign_artifacts_names_none():
+    assert _request_with().foreign_artifacts == frozenset()
+
+
+def test_foreign_artifacts_that_are_not_a_list_of_strings_name_none():
+    for value in ("theirs-2", ["theirs-2", 7], {"theirs-2": True}, None, 5):
+        assert _request_with(foreign_artifacts=value).foreign_artifacts == frozenset()

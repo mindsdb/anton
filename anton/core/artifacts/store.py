@@ -175,8 +175,11 @@ class ArtifactStore:
     don't race on the same artifact slug.
     """
 
-    def __init__(self, root: Path | str) -> None:
+    def __init__(self, root: Path | str, *, read_only_slugs: Iterable[str] = ()) -> None:
         self._root = Path(root)
+        # Artifacts whose metadata.json and README.md a read must leave as
+        # they are: they belong to someone else.
+        self._read_only_slugs = frozenset(read_only_slugs)
 
     # ── Path helpers ────────────────────────────────────────────
 
@@ -560,6 +563,9 @@ class ArtifactStore:
             return artifact  # nothing changed on disk — don't rewrite metadata
 
         artifact.files = entries
+        if artifact.slug in self._read_only_slugs:
+            # The caller sees the files as they are on disk; the folder is not written.
+            return artifact
         artifact.updatedAt = _utc_now()
         self._save(artifact)
         return artifact

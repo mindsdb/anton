@@ -1040,6 +1040,10 @@ class TurnRequestV1:
     #: block. Only a turn whose stdin is open offers them, one proxy tool each.
     #: Empty means none.
     host_tools: tuple[HostToolSpecV1, ...] = ()
+    #: Slugs of the project's artifacts that belong to other members. The
+    #: artifact tools refuse to change them and `list_artifacts` marks them.
+    #: Empty when the host sends none, so an older host changes nothing.
+    foreign_artifacts: frozenset[str] = frozenset()
     #: Engine and display name pairs excluded from this scheduled run.
     scheduled_excluded_connectors: tuple[tuple[str, str], ...] = ()
 
@@ -1092,8 +1096,16 @@ class TurnRequestV1:
             browser=BrowserConfig.from_dict(d.get("browser")),
             limits=_parse_limits(d.get("limits"), str(d["conversation_id"])),
             host_tools=parse_host_tools(d.get("host_tools"), str(d["conversation_id"])),
+            foreign_artifacts=_parse_foreign_artifacts(d.get("foreign_artifacts")),
             scheduled_excluded_connectors=_parse_scheduled_exclusions(d.get("scheduled_excluded_connectors")),
         )
+
+
+def _parse_foreign_artifacts(value: object) -> frozenset[str]:
+    """The request's `foreign_artifacts`; anything but a list of strings names none."""
+    if not isinstance(value, list) or not all(isinstance(slug, str) for slug in value):
+        return frozenset()
+    return frozenset(slug for slug in value if slug)
 
 
 def _parse_scheduled_exclusions(value: object) -> tuple[tuple[str, str], ...]:

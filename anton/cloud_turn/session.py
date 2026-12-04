@@ -969,6 +969,24 @@ _POD_PROMPT_SUFFIX_WITH_TEMPLATES = "\n\n".join(
     (CLOUD_ARTIFACT_DELIVERY_GUIDANCE, _CREDENTIAL_CONTEXT_WITH_TEMPLATES)
 )
 
+_FOREIGN_ARTIFACTS_RULE = (
+    "Some artifacts in this project belong to other members. `list_artifacts` marks each one "
+    "`access: read-only for you`. You may read them, but never change, rename or delete their files, "
+    "with a tool or in the scratchpad. If the user asks you to change one, say that it belongs to "
+    "another member and offer to build a copy as a new artifact. Build the copy only when the user "
+    "asks for it. Make the copy a new artifact with `create_artifact` (or `generate_artifact` with a "
+    "new `name`) and copy only its content files into it: never `metadata.json`, `README.md`, or a "
+    "file or folder whose name starts with a dot."
+)
+
+
+def foreign_artifacts_rule(foreign: frozenset[str]) -> str:
+    """The prompt suffix for a turn whose project holds other members' artifacts; empty without any.
+
+    Names no artifact, so the text is the same on every turn that has it.
+    """
+    return f"\n\n{_FOREIGN_ARTIFACTS_RULE}" if foreign else ""
+
 
 def _connector_usage_notes(connectors: dict | None) -> dict[str, str]:
     """engine -> usage notes from the turn's `connectors` block.
@@ -1232,6 +1250,7 @@ def build_cloud_chat_session(
             suffix=(
                 (f"{custom_api_notes}\n\n" if custom_api_notes else "")
                 + (_POD_PROMPT_SUFFIX_WITH_TEMPLATES if connector_drafts is not None else _POD_PROMPT_SUFFIX)
+                + foreign_artifacts_rule(request.foreign_artifacts)
                 + render_always_on_skills(_always_on_skills(turn_skills))
             ),
         ),
@@ -1251,6 +1270,8 @@ def build_cloud_chat_session(
         console=None,                       # headless
         elicitor=elicitor,                  # interactive turns only; None = no ask_user
         preview_checker=preview_checker,    # requests with preview_checks only; None = unverified
+        # Other members' artifacts in this project; the artifact tools refuse to change them.
+        foreign_artifacts=request.foreign_artifacts,
         # Whether cowork renders a tool's message to the user (UI turns do,
         # channel turns do not); only the request can say.
         tool_messages=request.tool_messages,

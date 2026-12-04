@@ -174,6 +174,7 @@ _SENTINEL_REASONS = {
     # with no card because the page builder only reads. The builder's own
     # choice of step, never an environment wall; it is told not to retry.
     "write_refused_read_only": (TIER_SELF, "invalid_argument"),
+    "artifact_read_only": (TIER_SELF, "invalid_argument"),
     # `read_image`, ENG-2248: both are the agent's own file choice, and both
     # messages tell it what to do instead (use a real image / resize).
     "not_an_image": (TIER_SELF, "invalid_argument"),
