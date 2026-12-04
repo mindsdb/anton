@@ -684,6 +684,84 @@ async def test_a_page_held_back_is_what_the_commit_sends(session, root, staging,
     assert seen == ["<p>held</p>"]
 
 
+async def test_a_shared_page_changed_during_a_cell_is_not_checked_or_put_back(session, root, staging, monkeypatch):
+    from anton.core.artifacts import ArtifactStore, page_copies
+    from anton.core.tools import tool_handlers
+    from anton.core.tools.tool_handlers import PageKey, snapshot_existing_artifacts
+
+    slug = ArtifactStore(root).create(name="Theirs", description="d", type="html-app", primary="index.html").slug
+    (root / slug / "index.html").write_text("<p>old</p>")
+    store = tool_handlers.resolve_artifact_store(session)
+    before = snapshot_existing_artifacts(store)
+    (root / slug / "index.html").write_text("<p>edited by the owner</p>")
+    seen: list[set[str]] = []
+    held: list[object] = []
+    relaunched: list[list[str]] = []
+
+    def fake_lint(store, before, **kwargs):
+        seen.append(set(before))
+        return tool_handlers.ArtifactLint()
+
+    class Pages:
+        captured = True
+
+        def put_held_back(self, keys, store):
+            held.append(keys)
+            return frozenset()
+
+        def record(self, *args, **kwargs):
+            pass
+
+        def hold(self, *args, **kwargs):
+            held.append("hold")
+
+    from anton.core.artifacts import live_app_slots
+
+    async def fake_relaunch(session, store, slugs):
+        relaunched.append(list(slugs))
+        return []
+
+    monkeypatch.setattr(tool_handlers, "lint_changed_artifact_files", fake_lint)
+    monkeypatch.setattr(page_copies, "turn_pages_of", lambda session: Pages())
+    monkeypatch.setattr(live_app_slots, "live_apps_enabled", lambda: True)
+    monkeypatch.setattr(live_app_slots, "relaunch_changed_apps", fake_relaunch)
+    monkeypatch.setattr(tool_handlers, "cell_sandbox_of", lambda scratchpads: object())
+    session._out_of_repairs = {PageKey(slug=slug, page="index.html")}
+
+    lint = await tool_handlers.check_cell_artifacts(session, store=store, before=before, cell_error="")
+
+    assert seen == [set()]
+    assert held == [] or all(k != "hold" for k in held)
+    assert relaunched in ([], [[]])
+    assert lint.messages == []
+    assert not staging.is_marked(slug)
+    assert (root / slug / "index.html").read_text() == "<p>edited by the owner</p>"
+
+
+async def test_without_staging_a_changed_page_is_still_checked(root, monkeypatch):
+    from anton.core.artifacts import ArtifactStore
+    from anton.core.tools import tool_handlers
+    from anton.core.tools.tool_handlers import snapshot_existing_artifacts
+
+    session = FakeSession(root)
+    slug = ArtifactStore(root).create(name="Mine", description="d", type="html-app", primary="index.html").slug
+    (root / slug / "index.html").write_text("<p>old</p>")
+    store = tool_handlers.resolve_artifact_store(session)
+    before = snapshot_existing_artifacts(store)
+    (root / slug / "index.html").write_text("<p>new</p>")
+    seen: list[set[str]] = []
+
+    def fake_lint(store, before, **kwargs):
+        seen.append(set(before))
+        return tool_handlers.ArtifactLint()
+
+    monkeypatch.setattr(tool_handlers, "lint_changed_artifact_files", fake_lint)
+
+    await tool_handlers.check_cell_artifacts(session, store=store, before=before, cell_error="")
+
+    assert seen == [{slug}]
+
+
 async def test_without_staging_a_cell_gets_no_staging_lines(root):
     from anton.core.tools.artifact_staging import after_cell_lines
     from anton.core.tools.tool_handlers import resolve_artifact_store

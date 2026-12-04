@@ -1287,6 +1287,14 @@ async def _check_cell_artifacts(
 
     after = await snapshot_cell_artifacts(session=session, store=store)
     track_edits_since(session, store, before, after=after)
+    # With a staging area the shared root is read-only here: only the staged
+    # copies hold this turn's changes. Others' edits to shared artifacts
+    # during the cell are not this turn's to check, report or write over.
+    staging = getattr(store, "staging", None)
+    marked = frozenset(staging.marked_slugs()) if staging is not None else None
+    if marked is not None:
+        before = {slug: files for slug, files in before.items() if slug in marked}
+        after = {slug: files for slug, files in after.items() if slug in marked}
     foreign_lines = foreign_edit_lines(session, before, after)
     # Pages of other members' artifacts are not checked: a finding would ask
     # the agent to repair an artifact it must not change.
@@ -1294,6 +1302,8 @@ async def _check_cell_artifacts(
     checked_before = {slug: files for slug, files in before.items() if slug not in foreign}
     turn_pages = turn_pages_of(session)
     spent = getattr(session, "_out_of_repairs", None)
+    if marked is not None and isinstance(spent, set):
+        spent = {key for key in spent if key.slug in marked}
     held_back: frozenset[PageKey] = frozenset()
     if turn_pages is not None and isinstance(spent, set) and spent:
         try:
@@ -1307,6 +1317,8 @@ async def _check_cell_artifacts(
         # here keeps that one, so an app this cell edited still relaunches.
         try:
             after = await asyncio.to_thread(snapshot_existing_artifacts, store)
+            if marked is not None:
+                after = {slug: files for slug, files in after.items() if slug in marked}
         except OSError:
             _log.warning("could not read the artifacts folder after putting pages back", exc_info=True)
     live_app_lines = await _relaunch_live_apps(session, store, before, after=after)
