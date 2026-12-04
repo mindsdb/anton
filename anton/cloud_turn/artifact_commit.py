@@ -15,6 +15,7 @@ from collections.abc import Sequence
 from anton.core.artifacts.staging import CommitReport
 from anton.core.artifacts.staging_contract import (
     COMMIT_MAX_CALL_BYTES,
+    COMMIT_MAX_DEPTH,
     COMMIT_MAX_SLUGS,
     COMMIT_TIMEOUT_S,
     COMMIT_TOOL_NAME,
@@ -43,10 +44,10 @@ def refusal_line(name: str, result: dict) -> str | None:
     return None
 
 
-def skipped_line(name: str, paths: Sequence[str]) -> str | None:
+def skipped_line(name: str, paths: Sequence[str], *, why: str = "links and special files are not saved") -> str | None:
     if not paths:
         return None
-    return f"Not saved in '{name}': {', '.join(paths)} (links and special files are not saved)."
+    return f"Not saved in '{name}': {', '.join(paths)} ({why})."
 
 
 def _wire_size(entries: list[dict]) -> int:
@@ -81,6 +82,8 @@ class ArtifactCommitClient:
     def __init__(self, bridge, *, timeout_s: float = COMMIT_TIMEOUT_S) -> None:
         self._bridge = bridge
         self._timeout_s = timeout_s
+        # (slug, path) too deep to send that the model was already told about.
+        self._told_too_deep: set[tuple[str, str]] = set()
 
     async def _call(self, batch: list[dict]) -> dict[str, dict]:
         outcome = None
@@ -108,6 +111,7 @@ class ArtifactCommitClient:
         entries: list[dict] = []
         lists = {}
         statuses: dict[str, str] = {}
+        lines: list[str] = []
         for slug in slugs:
             if not staging.is_marked(slug):
                 continue
@@ -118,12 +122,17 @@ class ArtifactCommitClient:
                 _log.warning("could not list a staged artifact's changes", exc_info=True)
                 statuses[slug] = "failed"
                 continue
+            untold = [path for path in change.too_deep if (slug, path) not in self._told_too_deep]
+            if untold:
+                self._told_too_deep.update((slug, path) for path in untold)
+                name = await asyncio.to_thread(self._name, store, slug)
+                lines.append(skipped_line(
+                    name, untold, why=f"folders nested deeper than {COMMIT_MAX_DEPTH} are not saved"))
             if change.known and not change.changed and not change.deleted:
                 statuses[slug] = "unchanged"
                 continue
             lists[slug] = change
             entries.append({"slug": slug, "changed": change.changed, "deleted": change.deleted})
-        lines: list[str] = []
         for batch in _batches(entries):
             results = await self._call(batch)
             for entry in batch:

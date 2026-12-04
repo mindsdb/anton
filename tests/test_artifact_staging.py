@@ -171,6 +171,23 @@ def test_staged_files_skip_names_the_server_refuses(tmp_path):
     assert [rel for rel, _ in iter_staged_files(folder)] == ["ok.csv"]
 
 
+def test_staged_files_deeper_than_the_commit_depth_are_left_out_and_named(tmp_path):
+    folder = tmp_path / "a-1"
+    deepest = folder.joinpath(*[f"d{i}" for i in range(contract.COMMIT_MAX_DEPTH - 1)])
+    deepest.mkdir(parents=True)
+    (deepest / "last.txt").write_text("x")  # at the depth limit
+    (deepest / "more").mkdir()
+    (deepest / "more" / "too-deep.txt").write_text("x")
+    (deepest / "far.txt").write_text("x")
+    too_deep: list[str] = []
+
+    files = [rel for rel, _ in iter_staged_files(folder, too_deep=too_deep)]
+
+    prefix = "/".join(f"d{i}" for i in range(contract.COMMIT_MAX_DEPTH - 1))
+    assert sorted(files) == [f"{prefix}/far.txt", f"{prefix}/last.txt"]
+    assert too_deep == [f"{prefix}/more/too-deep.txt"]
+
+
 def test_mark_does_not_hang_on_a_fifo_planted_as_a_marker(staging):
     (staging.root / ".manifest").mkdir(parents=True)
     os.mkfifo(staging.root / ".manifest" / "a-1")
@@ -549,6 +566,19 @@ def test_changes_after_checkout_name_written_new_and_deleted_files(staging, tmp_
     assert lists.known
     assert lists.changed == ["data.csv", "index.html"]
     assert lists.deleted == ["static/app.js"]
+
+
+def test_changes_name_paths_too_deep_to_send(staging, tmp_path):
+    source = _shared_artifact(tmp_path / "shared")
+    folder = staging.checkout(source, "sales-a1b2c3d4").folder
+    deep = folder.joinpath(*[f"d{i}" for i in range(contract.COMMIT_MAX_DEPTH)])
+    deep.mkdir(parents=True)
+    (deep / "x.txt").write_text("x")
+
+    lists = staging.changes("sales-a1b2c3d4")
+
+    assert lists.changed == [] and lists.deleted == []
+    assert lists.too_deep == ["/".join([*(f"d{i}" for i in range(contract.COMMIT_MAX_DEPTH)), "x.txt"])]
 
 
 def test_the_snapshot_moves_only_when_accepted(staging, tmp_path):

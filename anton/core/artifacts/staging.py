@@ -49,10 +49,14 @@ _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 
 
-def iter_staged_files(folder: Path) -> Iterator[tuple[str, os.stat_result]]:
+def iter_staged_files(
+    folder: Path, *, too_deep: list[str] | None = None,
+) -> Iterator[tuple[str, os.stat_result]]:
     """(relative path, lstat) of each regular file a commit carries: never a
     protected name, a link or a special file. Directories are not followed
-    through links. A missing folder yields nothing."""
+    through links. A missing folder yields nothing. An entry deeper than
+    COMMIT_MAX_DEPTH is left out and added to `too_deep`: the server takes
+    no such path."""
     stack: list[tuple[str, tuple[str, ...]]] = [(os.fspath(folder), ())]
     while stack:
         current, prefix = stack.pop()
@@ -64,6 +68,10 @@ def iter_staged_files(folder: Path) -> Iterator[tuple[str, os.stat_result]]:
         for entry in entries:
             parts = (*prefix, entry.name)
             if is_commit_protected(parts) or not is_transportable_path(parts):
+                continue
+            if len(parts) > COMMIT_MAX_DEPTH:
+                if too_deep is not None:
+                    too_deep.append("/".join(parts))
                 continue
             try:
                 st = entry.stat(follow_symlinks=False)
@@ -108,6 +116,8 @@ class ChangeLists:
     deleted: list[str]
     stamps: dict[str, tuple[int, int]]
     known: bool
+    # Paths no commit carries (`iter_staged_files`).
+    too_deep: list[str] = field(default_factory=list)
 
 
 def _stamps(folder: Path) -> dict[str, tuple[int, int]]:
@@ -337,13 +347,16 @@ class StagingArea:
 
     def changes(self, slug: str) -> ChangeLists:
         key = self.key(slug)
-        current = _stamps(self._root / key)
+        too_deep: list[str] = []
+        current = {rel: (st.st_mtime_ns, st.st_size)
+                   for rel, st in iter_staged_files(self._root / key, too_deep=too_deep)}
+        too_deep.sort()
         before = self._snapshots.get(key)
         if before is None:
-            return ChangeLists(sorted(current), [], current, known=False)
+            return ChangeLists(sorted(current), [], current, known=False, too_deep=too_deep)
         changed = sorted(rel for rel, stamp in current.items() if before.get(rel) != stamp)
         deleted = sorted(rel for rel in before if rel not in current)
-        return ChangeLists(changed, deleted, current, known=True)
+        return ChangeLists(changed, deleted, current, known=True, too_deep=too_deep)
 
     def accept(self, slug: str, stamps: dict[str, tuple[int, int]]) -> None:
         self._snapshots[self.key(slug)] = dict(stamps)

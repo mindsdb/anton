@@ -125,6 +125,26 @@ async def test_skipped_paths_are_named(store, shared):
     assert report.lines == ["Not saved in 'Sales': latest.csv, pipe (links and special files are not saved)."]
 
 
+async def test_paths_too_deep_to_send_are_named_once_as_not_saved(store, shared):
+    from anton.core.artifacts.staging_contract import COMMIT_MAX_DEPTH
+
+    slug = _checked_out(store, shared)
+    deep = store.folder_for(slug).joinpath(*[f"d{i}" for i in range(COMMIT_MAX_DEPTH)])
+    deep.mkdir(parents=True)
+    (deep / "x.txt").write_text("x")
+    bridge = FakeBridge(lambda payload: _results(_row(slug, "saved")))
+    client = ArtifactCommitClient(bridge)
+
+    first = await client.commit(store, [slug])
+    second = await client.commit(store, [slug])
+
+    path = "/".join([*(f"d{i}" for i in range(COMMIT_MAX_DEPTH)), "x.txt"])
+    assert first.lines == [
+        f"Not saved in 'Sales': {path} (folders nested deeper than {COMMIT_MAX_DEPTH} are not saved)."]
+    assert bridge.calls[0]["artifacts"][0]["changed"] == ["index.html"]
+    assert second.lines == [] and second.statuses == {slug: "unchanged"}
+
+
 async def test_a_created_artifact_is_marked_saved_after_its_first_save(store):
     artifact = store.create(name="New", description="d", type="dataset")
     bridge = FakeBridge(lambda payload: _results(_row(artifact.slug, "saved")))
