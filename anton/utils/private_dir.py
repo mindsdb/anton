@@ -4104,7 +4104,9 @@ class StartGate:
         (`same_entry`). A look that failed refuses the start only once every
         folder is walked and none is refused by a top, since that refusal
         names what to unmount, where a failed look can only say to start
-        anton again.
+        anton again. A top at, above or inside the folder by its path as
+        given, which needs no look, refuses it in place of a failed look on
+        its walk (`_top_on_the_path_as_spelled`).
 
         Another account names a mount it makes inside a gated folder, so the
         refusal shows each path in one line (`_shown_in_one_line`), and
@@ -4122,8 +4124,11 @@ class StartGate:
             try:
                 reach = _resolve_beside_others_fuse(folder, self)
             except _HolderUnseen as exc:
-                unseen = unseen or (exc, shown_folder)
-                continue
+                spelled = _top_on_the_path_as_spelled(folder, self.tops)
+                if spelled is None:
+                    unseen = unseen or (exc, shown_folder)
+                    continue
+                reach = _GateReach(real=os.path.join(*folder.parts), top=spelled)
             except OSError as exc:
                 raise StartRefused(
                     exc.errno or errno.EIO,
@@ -4584,6 +4589,21 @@ def _at_above_or_inside(top: str, real: str) -> bool:
 def _top_at_above_or_inside(real: str, tops: frozenset[str]) -> str | None:
     """The first of ``tops``, in order, that is the path ``real``, a folder above it or an entry inside it; None when none is."""
     return next((top for top in sorted(tops) if _at_above_or_inside(top, real)), None)
+
+
+def _top_on_the_path_as_spelled(path: Path, tops: frozenset[str]) -> str | None:
+    """The first of ``tops``, in order, at, above or inside the absolute path ``path`` as it is spelled; None when none is, or when the path holds a ``..``.
+
+    The table names each top by the kernel's own path, every name of it a
+    folder rather than a link, so a top whose path starts with ``path``,
+    name for name, sits inside the folder ``path`` names, with no look at
+    all. `StartGate.refuse` takes it in place of a look that failed on the
+    walk of ``path`` (`_HolderUnseen`). A ``..`` would take the path up
+    from where a link led, which the spelling doesn't show.
+    """
+    if not path.is_absolute() or ".." in path.parts:
+        return None
+    return _top_at_above_or_inside(os.path.join(*path.parts), tops)
 
 
 def _top_held_at_above_or_inside(at: str, real: str, gate: StartGate, listings: _Listings) -> str | None:
