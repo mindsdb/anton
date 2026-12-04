@@ -357,7 +357,7 @@ def test_the_prompt_rule_is_added_only_when_there_are_foreign_artifacts():
     assert "theirs-2" not in rule
 
 
-def _cloud_session(tmp_path, monkeypatch, **fields):
+def _cloud_session(tmp_path, monkeypatch, *, host_tools=None, **fields):
     """A real cloud ChatSession for a request with ``fields``, built the way
     tests/test_cloud_turn_custom_api_prompt.py builds one."""
     from unittest.mock import MagicMock
@@ -374,7 +374,7 @@ def _cloud_session(tmp_path, monkeypatch, **fields):
     monkeypatch.setattr(
         llm_client_mod.LLMClient, "from_settings", classmethod(lambda cls, settings: _mock_llm()),
     )
-    built = cloud_session.build_cloud_chat_session(_request(**fields))
+    built = cloud_session.build_cloud_chat_session(_request(**fields), host_tools=host_tools)
     built._scratchpads = MagicMock(available_packages=[])
     return built
 

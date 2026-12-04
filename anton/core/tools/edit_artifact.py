@@ -136,18 +136,22 @@ def _resolve(store, key: str):
         return [w for w in re.split(r"[^0-9a-z]+", text.casefold()) if w]
 
     wanted = words(key)
-    if not wanted or not store.root.is_dir():
+    if not wanted:
+        return None, [], []
+    try:
+        folders = sorted(store.iter_folders(), key=lambda item: item[0])
+    except OSError:
         return None, [], []
     exact, loose, everything = [], [], []
-    for child in sorted(store.root.iterdir()):
-        if not child.is_dir() or child.name.startswith("."):
+    for slug_name, _folder in folders:
+        if slug_name.startswith("."):
             continue
-        meta = store.read_metadata(child.name)
+        meta = store.read_metadata(slug_name)
         if meta is None:
             continue
         everything.append(meta)
         name = words(meta.name)
-        base = words(child.name.rsplit("-", 1)[0])
+        base = words(slug_name.rsplit("-", 1)[0])
         if wanted in (name, base):
             exact.append(meta)
         elif name and (set(name) <= set(wanted) or set(wanted) <= set(name)):
@@ -230,7 +234,16 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
             "turn: tell the user what its last browser check found.", ok=False, reason="out_of_repairs")
         return
 
-    folder = store.folder_for(slug)
+    from anton.core.artifacts.staging import CheckoutRefused
+    from anton.core.tools.artifact_staging import commit_gate, with_lines
+
+    try:
+        folder = (await asyncio.to_thread(store.checkout, slug)).folder
+    except CheckoutRefused as exc:
+        yield ToolOutcome(f"Error: {exc}", ok=False, reason=exc.reason)
+        return
+    commit_lines: list[str] = []
+    gate = commit_gate(session, store, commit_lines) if store.staging is not None else None
     sandbox = cell_sandbox_of(getattr(session, "_scratchpads", None))
     kind = artifact.type
     primary = artifact.primary if artifact.primary and (Path(folder) / artifact.primary).is_file() else None
@@ -260,7 +273,7 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
     checker = select_checker(
         kind, slug=slug, cell_sandbox=sandbox, previous_html=previous_html, screenshot=screenshots,
         preview_checker=None if published_only else getattr(session, "_preview_checker", None),
-        live_app_address=live_address,
+        live_app_address=live_address, preview_gate=gate,
     )
     settings = getattr(session, "_settings", None)
     queue: asyncio.Queue = asyncio.Queue()
@@ -313,17 +326,20 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
                 "Nothing was changed. You may call edit_artifact once more with a more specific task (name the "
                 "exact element, label or function), or tell the user what could not be done.")
             reason = "edit_not_applied"
-        yield ToolOutcome("\n".join(lines), ok=False, reason=reason)
+        yield with_lines(ToolOutcome("\n".join(lines), ok=False, reason=reason), commit_lines)
         return
 
     if outcome.status == "answered":
-        yield ToolOutcome(
+        yield with_lines(ToolOutcome(
             f"The artifact editor changed nothing in “{name}” (`{slug}`) and said:\n{outcome.reply}\n\n"
             "Relay that to the user. If the request needs data or work the artifact's files cannot provide, say "
-            "so; do not make the change another way unless the user asks.", ok=True)
+            "so; do not make the change another way unless the user asks.", ok=True), commit_lines)
         return
 
-    _track_artifact(session, store, slug, summary=f"Edited: {task[:160]}")
+    # A refusal at the preview gate dropped the staged copy: recording the
+    # turn now would check the artifact out again.
+    if store.staging is None or store.staging.is_marked(slug):
+        _track_artifact(session, store, slug, summary=f"Edited: {task[:160]}")
     track_edits_since(session, store, before, after=after)
     live_lines = await _relaunch_live_apps(session, store, before, after=after)
     check = outcome.check
@@ -369,7 +385,7 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
             "reloads with it and shows any errors there. Tell the user what changed. Do not bring up checks, "
             "verification or browser availability (mention a check only when it found a problem), and never say "
             "the change was tested or verified. Do not open the files looking for problems.")
-    yield ToolOutcome("\n".join(lines), ok=True)
+    yield with_lines(ToolOutcome("\n".join(lines), ok=True), commit_lines)
 
 
 EDIT_ARTIFACT_PROMPT = """EDITING AN EXISTING ARTIFACT:
@@ -397,6 +413,7 @@ _PUBLISHED_EDIT_LINE = (
 
 
 def _tool():
+    from anton.core.tools.artifact_staging import committing
     from anton.core.tools.tool_defs import ToolDef
 
     return ToolDef(
@@ -423,7 +440,7 @@ def _tool():
             },
             "required": ["slug", "task"],
         },
-        handler=handle_edit_artifact,
+        handler=committing(handle_edit_artifact),
         prompt=EDIT_ARTIFACT_PROMPT,
     )
 

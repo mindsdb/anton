@@ -313,9 +313,6 @@ async def test_nested_name_matching_a_non_content_name_is_an_edit(session, root)
 def test_lint_walk_skips_revision_blobs(tmp_path, monkeypatch):
     import anton.core.tools.tool_handlers as th
 
-    class Store:
-        root = tmp_path
-
     folder = tmp_path / "art"
     (folder / ".revisions").mkdir(parents=True)
     (folder / "metadata.json").write_text("{}")
@@ -329,7 +326,7 @@ def test_lint_walk_skips_revision_blobs(tmp_path, monkeypatch):
         ),
     )
 
-    messages = lint_changed_artifact_files(Store(), {"art": ArtifactFiles()}).messages
+    messages = lint_changed_artifact_files(ArtifactStore(tmp_path), {"art": ArtifactFiles()}).messages
 
     assert messages == ["art/index.html — bad index.html"]
 

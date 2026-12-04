@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+from pathlib import Path
 import functools
 import hashlib
 import httpx2 as httpx
@@ -186,6 +187,7 @@ from anton.core.utils.write_hold import parse_relay_hosts, unchecked_mode
 # here, since this inline streaming exec bypasses that handler entirely.
 from anton.core.tools.tool_handlers import (
     UNANSWERED_QUESTION_REASONS,
+    ArtifactLint,
     _fire_post_execute,
     _fire_pre_execute,
     capture_turn_pages,
@@ -2098,6 +2100,10 @@ class ChatSessionConfig:
     # artifact tools refuse to change them. Only a host that knows who owns
     # an artifact passes any.
     foreign_artifacts: frozenset[str] = frozenset()
+    # The conversation's artifact staging folder; None writes artifacts in place.
+    artifact_staging_root: Path | None = None
+    # Sends staged changes to the host mid-turn (`anton/cloud_turn/artifact_commit.py`).
+    artifact_committer: object | None = None
 
 
 class ChatSession:
@@ -2134,6 +2140,12 @@ class ChatSession:
         self._settings = config.settings
         self._preview_checker = config.preview_checker
         self._foreign_artifacts = frozenset(config.foreign_artifacts)
+        from anton.core.artifacts.staging import StagingArea
+
+        self._artifact_staging = (
+            StagingArea(config.artifact_staging_root) if config.artifact_staging_root is not None else None
+        )
+        self._artifact_committer = config.artifact_committer
         self._max_tool_rounds = s.max_tool_rounds
         self._max_continuations = s.max_continuations
         self._verify_min_tool_rounds = s.verify_min_tool_rounds
@@ -8061,7 +8073,8 @@ class ChatSession:
                                         # prepare's card does above.
                                         lint = None
                                         agen = self._run_draining(check_cell_artifacts(
-                                            self, store=artifact_store, before=before_artifacts
+                                            self, store=artifact_store, before=before_artifacts,
+                                            cell_error=(cell.error or ""),
                                         ))
                                         try:
                                             async for _kind, _payload in agen:
@@ -8073,12 +8086,24 @@ class ChatSession:
                                             await agen.aclose()
                                     else:
                                         lint = await check_cell_artifacts(
-                                            self, store=artifact_store, before=before_artifacts
+                                            self, store=artifact_store, before=before_artifacts,
+                                            cell_error=(cell.error or ""),
                                         )
                                     result_text = cell_content_with_lint(
                                         result_text, lint,
                                         cell_ok=not (cell.error or "").strip(),
                                     )
+                                elif artifact_store is not None:
+                                    # No result (stopped, or the pad died):
+                                    # a staged copy this cell removed must
+                                    # not stay marked for the next write.
+                                    from anton.core.tools.artifact_staging import lost_copy_lines
+
+                                    lost = await lost_copy_lines(artifact_store)
+                                    if lost:
+                                        result_text = cell_content_with_lint(
+                                            result_text, ArtifactLint(messages=lost), cell_ok=False,
+                                        )
                                 # The runtime's verdict, not a text guess: a
                                 # cell with a raised error/timeout/kill failed;
                                 # stderr-only output (warnings) is not a

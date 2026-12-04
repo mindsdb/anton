@@ -36,6 +36,7 @@ from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from anton.cloud_turn.contract import TurnRequestV1, TurnSkillEntry, parse_turn_skills
+from anton.cloud_turn.artifact_commit import ArtifactCommitClient
 from anton.cloud_turn.host_tools import CloudHostTools, proxy_tool_defs
 from anton.cloud_turn.scheduled_connectors import blocked_connector_tool
 from anton.core.llm.tracing import HARNESS_ANTON
@@ -988,6 +989,20 @@ def foreign_artifacts_rule(foreign: frozenset[str]) -> str:
     return f"\n\n{_FOREIGN_ARTIFACTS_RULE}" if foreign else ""
 
 
+_STAGING_RULE = (
+    "Artifact folders are read-only in this turn. Before you change an existing artifact's files in a "
+    "scratchpad cell, call `checkout_artifact(slug)` and write only under the folder it returns; "
+    "create_artifact, generate_artifact, generate_image, update_artifact and edit_artifact do this for you. "
+    "A folder path from an earlier turn may be gone: call `checkout_artifact` again. When a tool says "
+    "\"Not saved\", the change did not reach the artifact: tell the user."
+)
+
+
+def staging_rule(enabled: bool) -> str:
+    """The prompt suffix for a turn that writes artifacts through staging; empty otherwise."""
+    return f"\n\n{_STAGING_RULE}" if enabled else ""
+
+
 def _connector_usage_notes(connectors: dict | None) -> dict[str, str]:
     """engine -> usage notes from the turn's `connectors` block.
 
@@ -1201,6 +1216,11 @@ def build_cloud_chat_session(
         if report_tool.name not in tool_allowlist:
             extra_tools.append(report_tool)
             tool_allowlist |= {report_tool.name}
+    if request.artifact_staging:
+        from anton.core.tools.artifact_staging import checkout_artifact_tool
+
+        extra_tools.append(checkout_artifact_tool())
+        tool_allowlist |= {checkout_artifact_tool().name}
 
     # Tools the host runs, offered only with a bridge to carry their answers.
     # A name another tool of this turn has, or one core may register, is
@@ -1216,6 +1236,20 @@ def build_cloud_chat_session(
         tool_allowlist |= {p.name for p in proxies}
 
     custom_api_notes = render_custom_api_notes(request.custom_api, request.connectors)
+    staging_root = None
+    if request.artifact_staging:
+        from anton.core.artifacts.staging_contract import STAGING_ENV, STAGING_RELPATH
+
+        staging_root = Path(base) / STAGING_RELPATH
+        # The cell's process maps `.anton/artifacts/<slug>` into staging
+        # (`anton/core/backends/local.py`); one turn runs per pod process.
+        os.environ[STAGING_ENV] = str(staging_root)
+
+    committer = (
+        ArtifactCommitClient(host_tools)
+        if request.artifact_staging and request.artifact_commit and host_tools is not None else None
+    )
+
     config = ChatSessionConfig(
         llm_client=llm_client,
         settings=settings,
@@ -1251,6 +1285,7 @@ def build_cloud_chat_session(
                 (f"{custom_api_notes}\n\n" if custom_api_notes else "")
                 + (_POD_PROMPT_SUFFIX_WITH_TEMPLATES if connector_drafts is not None else _POD_PROMPT_SUFFIX)
                 + foreign_artifacts_rule(request.foreign_artifacts)
+                + staging_rule(request.artifact_staging)
                 + render_always_on_skills(_always_on_skills(turn_skills))
             ),
         ),
@@ -1272,6 +1307,8 @@ def build_cloud_chat_session(
         preview_checker=preview_checker,    # requests with preview_checks only; None = unverified
         # Other members' artifacts in this project; the artifact tools refuse to change them.
         foreign_artifacts=request.foreign_artifacts,
+        artifact_staging_root=staging_root,
+        artifact_committer=committer,
         # Whether cowork renders a tool's message to the user (UI turns do,
         # channel turns do not); only the request can say.
         tool_messages=request.tool_messages,

@@ -174,6 +174,28 @@ async def test_a_dotenv_value_never_configures_the_pad_in_place_of_the_servers(t
     assert report["hashes"]["ANTON_SCRATCHPAD_ARTIFACTS_ROOT"] == _sha(server_root)
 
 
+async def test_a_dotenv_value_never_configures_the_pad_staging_folder_in_place_of_the_servers(
+    tmp_path, planted, monkeypatch
+):
+    server_staging = str(tmp_path / "server-staging")
+    monkeypatch.setenv("ANTON_CLOUD_ARTIFACTS_STAGING", server_staging)
+
+    report = await _report(
+        tmp_path,
+        workspace_env_overlay={"ANTON_CLOUD_ARTIFACTS_STAGING": str(tmp_path / "project-staging")},
+    )
+
+    assert report["hashes"]["ANTON_SCRATCHPAD_ARTIFACTS_STAGING"] == _sha(server_staging)
+
+
+async def test_the_pad_has_no_staging_folder_without_the_server_one(tmp_path, planted, monkeypatch):
+    monkeypatch.delenv("ANTON_CLOUD_ARTIFACTS_STAGING", raising=False)
+
+    report = await _report(tmp_path)
+
+    assert "ANTON_SCRATCHPAD_ARTIFACTS_STAGING" not in report["names"]
+
+
 async def test_a_dotenv_never_replaces_a_host_folder_name_the_cell_keeps_from_the_server(
     tmp_path, planted, monkeypatch
 ):
