@@ -1,13 +1,9 @@
 ---
 name: build-fullstack-backend
 description: 'ONLY for writing backend or fullstack code BY HAND. NOT needed on the
-  normal path — create_artifact(fullstack-stateless-app or fullstack-stateful-app)
-  followed by generate_artifact writes the backend, verifies it by importing it and
-  launches it. Recall this when editing an existing fullstack artifact, or when
-  generate_artifact failed and the user asked you to continue manually: it is the hard
-  contract — canonical FastAPI+Mangum backend.py template, SECRETS handling, /api/*
-  route prefix rules, static/ frontend layout, requirements.txt, launch and preview.
-  Covers backend, API and server code.'
+  normal path (generate_artifact writes, verifies, and launches it). Recall only for
+  manual edits or fallback: FastAPI+Mangum backend.py template, SECRETS, /api/*
+  routes, static/ layout, requirements.txt, and launch contract.'
 metadata:
   display_name: Backend & fullstack app generation
   provenance: builtin
@@ -235,7 +231,7 @@ These are the same checks `generate_artifact` runs on its own output (see the `#
     const api = (path) => `${API_BASE}${path}`;
     // usage: fetch(api('/api/items'))
     ```
-  - NEVER hardcode an absolute URL in the source — no `fetch('http://localhost:PORT/...')`, no `fetch('https://api.example.com/...')`, no `const API_BASE = 'http://...'`. The meta tag is the ONLY place the base URL is configured.
+  - NEVER hardcode the backend's address in the source — no `fetch('http://localhost:PORT/...')`, no `fetch('https://api.example.com/...')`, no `const API_BASE = 'http://...'`. The meta tag is the ONLY place the base URL is configured. CDN addresses (scripts and data files from `https://cdn.jsdelivr.net/npm/`) are not the backend and stay as written.
   - API addresses go ONLY through `api()`, with the path's leading `/` kept: `api('/api/items')`. When one is needed in an attribute (a download link, an `<img>`), set it from JS — `a.href = api('/api/export')` — and never write `href="/api/export"` in the markup: a root-relative path drops the path prefix the page is served under, in the app preview and once published, and the request fails.
 
 6. LAUNCH THE BACKEND: Call the `launch_backend` tool with the artifact's slug:

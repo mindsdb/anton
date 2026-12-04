@@ -13,8 +13,12 @@ What it finds:
   string or bytes literal, an f-string, a ``+`` chain, ``str.format`` or ``%``
   on a template, a ``str.join``, a name built up with ``+=`` or ``.append``,
   a name an earlier cell bound, or code passed to ``exec`` or ``eval`` as a
-  literal. Each statement in a string that holds a write is its own
-  finding, writes or not, since one Approve runs them all. A
+  literal. A name called directly stops holding its text once a plain def
+  or class replaces it at the top level of a cell that ran
+  (``_rebound_by_def``), unless a function declares it ``global``, an earlier
+  step read it other than as a bare ``print`` argument, or the call's result
+  is run as SQL. Each statement in a string that holds a write is
+  its own finding, writes or not, since one Approve runs them all. A
   statement only printed, logged or written to a file doesn't count, and
   neither does one run on an in-process DuckDB or SQLite handle: one that
   opens a file the turn began with counts as that file's overwrite, below.
@@ -4522,6 +4526,8 @@ class _Reader:
         # Where read code binds each name other than by an import, read once
         # per name (`bound_aside`).
         self._bound_aside: dict[str, tuple[tuple[_Cell, ast.AST], ...]] = {}
+        # `_rebound_by_def`'s answer for each read.
+        self.rebound_read: dict[int, tuple[int, ...] | None] = {}
         # The names a with's context may start from that hold what code the
         # check can't read made (`_tainted_contexts`): such a with may
         # swallow an error its body raises (`swallowers`).
@@ -7713,7 +7719,12 @@ def _name_statements(
         return reader.named[key]
     cell = reader.cell_of(use)
     found: list[str] = []
+    rebound = _rebound_by_def(use, reader)
     for b in reader.bindings_of(use.id, node=use):
+        # A def or class that ran after this top-level binding replaced what it
+        # held. A binding in a function body runs when it is called, not where it sits.
+        if rebound is not None and b.scope is None and (*b.cell.order, b.line) < rebound:
+            continue
         own = b.cell is cell and not cell.builds_up(use.id, scope=b.scope)
         if root is None and own:
             continue
@@ -7722,6 +7733,87 @@ def _name_statements(
         found += reader.statements_held(use.id, b, prose=prose)
     reader.named[key] = tuple(dict.fromkeys(found))
     return reader.named[key]
+
+
+def _rebound_by_def(use: ast.Name, reader: _Reader) -> tuple[int, ...] | None:
+    """Where a plain top-level def or class that surely ran replaced `use`'s name
+    before this direct call of it, or None when the name may still hold its old text."""
+    if id(use) in reader.rebound_read:
+        return reader.rebound_read[id(use)]
+    # None while this read is worked out, so a walk that comes back to it keeps the old text.
+    reader.rebound_read[id(use)] = None
+    found: tuple[int, ...] | None = None
+    cell = reader.cell_of(use)
+    runs_later = any(isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))
+                     for scope in cell.scopes_around(use))
+    defined = any(use.id in table for table in (reader.functions, reader.classes, cell.functions, cell.classes))
+    call = cell.parents.get(use)
+    # Passed on as a value, the new function may be called anywhere and return the old text.
+    called = isinstance(call, ast.Call) and call.func is use
+    # Any function that declares `global name` may rebind it, however it is called.
+    declared = any(use.id in g.names for c in reader.cells for g in c.signs.globals_declared)
+    if called and not runs_later and defined and not declared and not reader.global_setters(use.id):
+        read_at = reader.position(use)
+        made = [(ran, d) for ran in reader.ran_ahead(use) for d in ran.definitions
+                if d.name == use.id and ran.scope_of(d) is None and reader.position(d) < read_at]
+        if made:
+            ran, last = max(made, key=lambda m: reader.position(m[1]))
+            if (ran.index == ran.host and last in ran.tree.body and ran.surely_run
+                    and ran.host not in reader.stopped_early and ran.index not in reader.errored
+                    and not last.decorator_list and not getattr(last, "bases", None)
+                    and not getattr(last, "keywords", None)
+                    and not _copied_before(use.id, last, reader)
+                    and _reaches_a_runner(call, reader) is not _Reach.RUNNER):
+                found = reader.position(last)
+    reader.rebound_read[id(use)] = found
+    return found
+
+
+def _copied_before(name: str, made: ast.AST, reader: _Reader) -> bool:
+    """Whether code that ran before `made` read `name` other than as a bare positional
+    `print` argument, or the def or class itself reads it as it runs, so a
+    copy of the old text may live on where the new def or class can reach it."""
+    # Python runs a default, an annotation and a class body before it binds the new name.
+    if any(n.id == name for n in _loads_run_at_definition(made)):
+        return True
+    made_at = reader.position(made)
+    for cell in reader.cells:
+        # An earlier def's decorator, default or annotation reads the name when its statement runs.
+        if any(n.id == name for d in cell.definitions if cell.scope_of(d) is None and reader.position(d) < made_at
+               for n in _loads_run_at_definition(d)):
+            return True
+        for load in cell.loads.get(name, ()):
+            if reader.position(load) >= made_at or any(
+                    isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)) for s in cell.scopes_around(load)):
+                continue
+            parent = cell.parents.get(load)
+            # print(name, file=buf) keeps a copy in buf; sep and end do not.
+            if not (isinstance(parent, ast.Call) and load in parent.args
+                    and isinstance(parent.func, ast.Name) and parent.func.id == "print"
+                    and all(k.arg in ("sep", "end", "flush") for k in parent.keywords)):
+                return True
+    return False
+
+
+def _loads_run_at_definition(node: ast.AST) -> list[ast.Name]:
+    """The names a def or class reads when its statement runs, not when it is called:
+    a def's defaults, annotations and decorators, and a class body outside the bodies of its functions."""
+    funcs = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+    found: list[ast.Name] = []
+    if isinstance(node, funcs):
+        a = node.args
+        parts = [*getattr(node, "decorator_list", ()), *a.defaults, *(d for d in a.kw_defaults if d is not None),
+                 *(x.annotation for x in (*a.posonlyargs, *a.args, a.vararg, *a.kwonlyargs, a.kwarg)
+                   if x is not None and x.annotation is not None), getattr(node, "returns", None)]
+        for part in parts:
+            if part is not None:
+                found += _loads_run_at_definition(part)
+        return found
+    if isinstance(node, ast.Name):
+        return [node] if isinstance(node.ctx, ast.Load) else []
+    for child in ast.iter_child_nodes(node):
+        found += _loads_run_at_definition(child)
+    return found
 
 
 def _held_texts(name: str, binding: _Binding, reader: _Reader, *, depth: int) -> list[str]:
@@ -7998,6 +8090,13 @@ def _reaches_a_runner(
             uses = [u for u in uses if not (
                 isinstance(u, ast.Name) and reader.cell_of(u) is cell and cell.scope_of(u) is None
                 and _reads_another(reader.bindings_of(u.id, node=u), given)
+            )]
+        # A read after a def or class rebinds the name gets the function or class,
+        # unless the binding is in a function body, which runs when it is called.
+        if reader.cell_of(at).scope_of(at) is None:
+            bound_at = reader.position(at)
+            uses = [u for u in uses if not (
+                isinstance(u, ast.Name) and (rebound := _rebound_by_def(u, reader)) is not None and rebound > bound_at
             )]
         return via(uses)
 

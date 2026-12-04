@@ -12,16 +12,16 @@ they are all available for scripting and overrides.
 
 ## The .env loading chain
 
-Anton reads configuration from three locations:
+At startup, Anton reads the following files in order. A later file overrides an earlier one when both set the same variable.
 
-1. `.env` in the current directory
-2. `.anton/.env` in the workspace (project-local config)
-3. `~/.anton/.env` (global config — LLM keys, search keys)
+1. `.env` in the directory where you launch Anton
+2. `.anton/.env` in that same directory
+3. `~/.anton/.env`
+4. `~/.cowork/.env`
 
-Variables set in your actual shell environment always take precedence over
-values from any file. Setup flows write LLM and search provider keys to the
-global file so they carry across workspaces, and workspace-specific settings
-to the local one.
+Shell environment variables take precedence over all four files. With `anton --folder`, the CLI ignores the selected workspace's `ANTON_ANALYTICS_ENABLED` for most usage events. To stop usage events with any launch directory, export `ANTON_ANALYTICS_ENABLED=false` in your shell before running Anton, or set it in the launch directory's `.anton/.env`.
+
+Setup flows save LLM and search provider keys globally so you can use them across workspaces. Workspace-specific settings go in the local file.
 
 ## Providers and models
 
@@ -70,11 +70,11 @@ see [Search providers](/configure/search-providers).
 | --- | --- | --- |
 | `ANTON_THEME` | `auto` | Terminal color theme |
 | `ANTON_DISABLE_AUTOUPDATES` | `false` | Skip automatic update checks — see [Updating](/start/updating) |
-| `ANTON_ANALYTICS_ENABLED` | `true` | Anonymous usage events, all transports — see [Analytics](/configure/analytics) |
-| `ANTON_ANALYTICS_URL` | MindsDB collector | The collector endpoint. Set empty to stop **every** event; re-point it to send the collector-path events elsewhere (the measurement events are unaffected by re-pointing) |
-| `ANTON_POSTHOG_HOST` | `https://us.i.posthog.com` | Where the measurement events are POSTed |
-| `ANTON_POSTHOG_KEY` | built-in | PostHog project key the measurement events are written with. Set empty to disable just those |
-| `ANTON_DEPLOYMENT_ENV` | unset | A short label for the deployment, such as `staging`, sent as `environment` on the measurement events — see [Analytics](/configure/analytics) |
+| `ANTON_ANALYTICS_ENABLED` | `true` | Set to `false` to stop all of Anton's usage events. See [Analytics](/configure/analytics). |
+| `ANTON_ANALYTICS_URL` | MindsDB collector | Set an empty URL to stop all agent events. A different URL redirects only events Anton sends through the collector. |
+| `ANTON_POSTHOG_HOST` | `https://us.i.posthog.com` | Destination for events Anton sends directly to PostHog. |
+| `ANTON_POSTHOG_KEY` | built-in | Project key for events sent directly to PostHog. Set an empty key to disable those events. |
+| `ANTON_DEPLOYMENT_ENV` | unset | A short deployment label, such as `staging`, sent as `environment` on direct PostHog events. See [Analytics](/configure/analytics). |
 | `ANTON_LANGFUSE_HEADERS` | unset | Set to `1` to attach Langfuse trace headers on any OpenAI-compatible endpoint — see [Trace headers](/configure/trace-headers) |
 | `ANTON_PROACTIVE_DASHBOARDS` | `false` | When `true`, Anton builds HTML dashboards proactively; when `false`, CLI output only |
 | `ANTON_MAX_IMAGES_PER_TURN` | `8` | Most images one turn makes, the `generate_image` tool and the scratchpad's `generate_image()` together |

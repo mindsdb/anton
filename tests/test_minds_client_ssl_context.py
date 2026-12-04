@@ -11,7 +11,7 @@ implicit ssl.create_default_context() fallback.
 from __future__ import annotations
 
 import ssl
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import truststore
 
@@ -21,7 +21,7 @@ from anton.minds_client import minds_request
 def test_verified_request_uses_truststore_context():
     """verify=True (the default) must build a truststore.SSLContext, not
     rely on the implicit default context urllib would otherwise use."""
-    with patch("urllib.request.urlopen") as mock_urlopen:
+    with patch("anton.minds_client.open_same_origin_request") as mock_urlopen:
         mock_urlopen.return_value.__enter__.return_value.read.return_value = b"{}"
         minds_request("https://view.mindshub.ai/upload", "key")
 
@@ -34,7 +34,7 @@ def test_verified_request_uses_truststore_context():
 def test_unverified_request_disables_hostname_and_cert_checks():
     """verify=False must still fully disable verification (used only for
     explicit user opt-out via ANTON_MINDS_SSL_VERIFY=false)."""
-    with patch("urllib.request.urlopen") as mock_urlopen:
+    with patch("anton.minds_client.open_same_origin_request") as mock_urlopen:
         mock_urlopen.return_value.__enter__.return_value.read.return_value = b"{}"
         minds_request("https://view.mindshub.ai/upload", "key", verify=False)
 

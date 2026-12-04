@@ -1,213 +1,233 @@
-"""The file-body protocol: content as text, `write_file` for the path only.
+"""The write protocol: `write_file(path, content)`.
 
-Why the protocol exists at all: a body sent as a tool argument leaves the
-connection silent for the whole generation, because the API buffers a
-parameter before streaming it.
-
-What this file guards is the other half: a protocol built out of markers in
-free text can fail in ways a JSON schema could not, and every one of those
-failures must be loud. A file written from a body we guessed at is worse than
-no file, because nothing downstream can tell.
+A file written from a cut-off argument is worse than no file, because nothing
+downstream can tell. Every refusal here says that nothing was written, and a
+`finish` in the same reply as a refused write is refused too.
 """
 from __future__ import annotations
 
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
+import pytest
+
 from anton.core.llm.provider import LLMResponse, StreamComplete, ToolCall, Usage
-from anton.core.tools.generate_artifact.engine import _run_loop
-from anton.core.tools.generate_artifact.sub_tools import (
-    FILE_BEGIN_MARKER,
-    FILE_END_MARKER,
-    NOTE_TEXT_AFTER,
-    NOTE_TEXT_BEFORE,
-    extract_file_body,
+from anton.core.tools.generate_artifact import sub_tools
+from anton.core.tools.generate_artifact.engine import (
+    _FINISH_REFUSED_WRITE_FAILED_MSG,
+    _WRITE_SKIPPED_AFTER_FAILED_MSG,
+    _WRITE_CUT_OFF_MSG,
+    _WRITE_MALFORMED_MSG,
+    _WRITE_NO_CONTENT_MSG,
+    _run_loop,
 )
 
 
-def _wrap(text: str, *, closed: bool = True) -> str:
-    tail = f"\n{FILE_END_MARKER}" if closed else ""
-    return f"{FILE_BEGIN_MARKER}\n{text}{tail}"
+def _write(call_id: str, path: str, content=None, *, mode=None, repaired=False, parse_error=None) -> ToolCall:
+    inp = {"path": path}
+    if content is not None:
+        inp["content"] = content
+    if mode is not None:
+        inp["mode"] = mode
+    return ToolCall(id=call_id, name="write_file", input=inp, repaired=repaired, parse_error=parse_error)
 
 
-def _resp(tool_calls=(), body: str = "") -> LLMResponse:
-    return LLMResponse(
-        content=body,
-        tool_calls=[ToolCall(id=str(i), name=n, input=inp) for i, (n, inp) in enumerate(tool_calls)],
-        usage=Usage(input_tokens=1, output_tokens=1),
-        stop_reason="tool_use",
-    )
+def _finish(call_id: str = "f") -> ToolCall:
+    return ToolCall(id=call_id, name="finish", input={"summary": "done"})
+
+
+def _resp(*calls, stop_reason: str = "tool_use") -> LLMResponse:
+    return LLMResponse(content="", tool_calls=list(calls), usage=Usage(input_tokens=1, output_tokens=1),
+                       stop_reason=stop_reason)
 
 
 async def _one(response):
     yield StreamComplete(response=response)
 
 
-async def _drive(tmp_path: Path, responses, **kw):
-    """Run the loop over a fixed sequence of replies."""
+async def _drive(tmp_path: Path, *responses):
+    """Run the loop over a fixed sequence of replies; return the result and the shared history."""
     it = iter(responses)
     session = AsyncMock()
+    session._scratchpads.cell_sandbox = None
     session._llm.plan_stream = Mock(side_effect=lambda **k: _one(next(it)))
     session._llm.code_stream = Mock(side_effect=lambda **k: _one(next(it)))
-    kw.setdefault("require_files", False)
-    return await _run_loop(
+    result = await _run_loop(
         session=session, system="s", kickoff="k", artifact_path=tmp_path,
-        node_label="generate_frontend", skipped_steps=[], **kw,
+        require_files=False, node_label="generate_frontend", skipped_steps=[],
     )
+    calls = session._llm.code_stream.call_args_list or session._llm.plan_stream.call_args_list
+    return result, calls[-1].kwargs["messages"]
 
 
-class _Trace:
-    """Records only what these tests ask about; everything else is a no-op."""
-
-    def __init__(self) -> None:
-        self.notes: list[str] = []
-
-    def protocol_note(self, *, node, kind):
-        self.notes.append(kind)
-
-    def __getattr__(self, _name):
-        return lambda *a, **k: None
+def _answer(history, call_id: str) -> str:
+    for message in history:
+        if message["role"] == "user" and isinstance(message["content"], list):
+            for block in message["content"]:
+                if block.get("type") == "tool_result" and block.get("tool_use_id") == call_id:
+                    return block["content"]
+    raise AssertionError(f"no tool_result for {call_id}")
 
 
-# ── The parser ──────────────────────────────────────────────────────────────
-
-def test_a_well_formed_body_comes_back_verbatim():
-    body, err, notes = extract_file_body(_wrap("<html>\n  <p>hi</p>\n</html>"))
-    assert err is None and notes == []
-    # Interior newlines and indentation survive; only the two newlines that
-    # belong to the marker lines are removed.
-    assert body == "<html>\n  <p>hi</p>\n</html>"
+def test_the_schema_requires_content():
+    schema = sub_tools.WRITE_FILE_SCHEMA["input_schema"]
+    assert schema["required"] == ["path", "content"]
+    assert schema["properties"]["content"]["type"] == "string"
+    assert "ANTON_FILE" not in sub_tools.WRITE_FILE_SCHEMA["description"]
 
 
-def test_no_markers_at_all_is_an_error_naming_them():
-    body, err, _ = extract_file_body("I will now write the file.")
-    assert body is None
-    assert FILE_BEGIN_MARKER in err and FILE_END_MARKER in err
-
-
-def test_a_duplicated_marker_refuses_instead_of_taking_the_first_pair():
-    """The one case where guessing would be silent data loss.
-
-    If the file's own content contains a marker, every rule for picking "the
-    real pair" is a rule for deciding where the file ends — and picking wrong
-    truncates it with nothing to show for it.
-    """
-    two = _wrap("first") + "\n" + _wrap("second")
-    body, err, _ = extract_file_body(two)
-    assert body is None
-    assert "exactly once" in err
-
-
-def test_an_empty_body_is_an_error():
-    body, err, _ = extract_file_body(_wrap("   \n  "))
-    assert body is None
-    assert "empty" in err
-
-
-def test_markers_in_the_wrong_order_are_an_error():
-    body, err, _ = extract_file_body(f"{FILE_END_MARKER}\nx\n{FILE_BEGIN_MARKER}")
-    assert body is None
-    assert "before" in err
-
-
-def test_prose_around_the_body_is_accepted_and_noted():
-    """Not a failure — an observation.
-
-    A live run opened a continuation round with "Let me append the
-    JavaScript section." before the body. Under the plan's first draft that was
-    an error and would have cost a round; it costs nothing, because the body was
-    complete and the file was written. The note exists so a CHANGE in the
-    model's formatting is visible, not so anything acts on it.
-    """
-    body, err, notes = extract_file_body("Sure!\n" + _wrap("x") + "\nDone.")
-    assert err is None
-    assert body == "x"
-    assert notes == [NOTE_TEXT_BEFORE, NOTE_TEXT_AFTER]
-
-
-# ── The loop ────────────────────────────────────────────────────────────────
-
-async def test_the_body_reaches_disk_and_the_call_carries_no_content(tmp_path: Path):
-    result = await _drive(tmp_path, [
-        _resp([("write_file", {"path": "index.html"})], body=_wrap("<html></html>")),
-        _resp([("finish", {"summary": "ok"})]),
-    ])
+async def test_content_reaches_disk(tmp_path: Path):
+    result, _ = await _drive(tmp_path, _resp(_write("w", "index.html", "<html></html>")), _resp(_finish()))
     assert result["files_written"] == ["index.html"]
     assert (tmp_path / "index.html").read_text(encoding="utf-8") == "<html></html>"
 
 
-async def test_a_content_argument_is_refused_and_not_written(tmp_path: Path):
-    """Two ways to deliver a body would drift: the model would sometimes send
-    both and sometimes neither. There is one way."""
-    result = await _drive(tmp_path, [
-        # A body IS present, so silently ignoring the stray argument would look
-        # identical to refusing it — the file would land either way. The call
-        # has to be refused outright, or the model keeps sending both and the
-        # day one of them disagrees with the other is the day a wrong file is
-        # written with nothing to notice it.
-        _resp([("write_file", {"path": "a.html", "content": "from the argument"})],
-              body=_wrap("from the body")),
-        _resp([("finish", {"summary": "gave up"})]),
-    ])
+async def test_append_mode_adds_a_part(tmp_path: Path):
+    await _drive(
+        tmp_path,
+        _resp(_write("w1", "index.html", "<head>")),
+        _resp(_write("w2", "index.html", "<body></body>", mode="a")),
+        _resp(_finish()),
+    )
+    assert (tmp_path / "index.html").read_text(encoding="utf-8") == "<head><body></body>"
+
+
+@pytest.mark.parametrize("content", [None, "", "  \n\t", 5])
+async def test_missing_or_blank_content_writes_nothing(tmp_path: Path, content):
+    call = _write("w", "index.html", content)
+    result, history = await _drive(tmp_path, _resp(call), _resp(_finish()))
+    assert result["files_written"] == []
+    assert not (tmp_path / "index.html").exists()
+    assert _answer(history, "w") == _WRITE_NO_CONTENT_MSG
+
+
+async def test_a_cut_off_call_asks_for_a_shorter_part(tmp_path: Path):
+    cut = _write("w", "index.html", "<head></head><body><div", repaired=True)
+    result, history = await _drive(tmp_path, _resp(cut, stop_reason="length"), _resp(_finish()))
+    assert result["files_written"] == []
+    assert not (tmp_path / "index.html").exists()
+    advice = _answer(history, "w")
+    assert advice == _WRITE_CUT_OFF_MSG
+    assert "nothing was written" in advice and "SHORTER" in advice and "NEXT REPLY" in advice
+
+
+@pytest.mark.parametrize("content", [None, "", "  \n", 5])
+async def test_a_truncated_reply_without_content_asks_for_a_shorter_part(tmp_path: Path, content):
+    """The cut came before the first argument fragment: re-sending the same
+    size would be cut again, so the advice is the shorter-part one."""
+    call = _write("w", "index.html", content)
+    result, history = await _drive(tmp_path, _resp(call, stop_reason="length"), _resp(_finish()))
+    assert result["files_written"] == []
+    assert _answer(history, "w") == _WRITE_CUT_OFF_MSG
+
+
+async def test_a_cut_off_call_that_could_not_be_parsed_gets_the_same_advice(tmp_path: Path):
+    cut = ToolCall(id="w", name="write_file", input={}, parse_error="Unterminated string")
+    _, history = await _drive(tmp_path, _resp(cut, stop_reason="length"), _resp(_finish()))
+    assert _answer(history, "w") == _WRITE_CUT_OFF_MSG
+
+
+async def test_a_repaired_call_is_refused_without_any_truncation_signal(tmp_path: Path):
+    """A provider without usage or finish_reason: `repaired` alone means the
+    reply was cut mid-value, so the advice is to send a shorter part, not to
+    re-send the same size."""
+    cut = _write("w", "index.html", "<head>", repaired=True)
+    result, history = await _drive(tmp_path, _resp(cut), _resp(_finish()))
+    assert result["files_written"] == []
+    assert _answer(history, "w") == _WRITE_CUT_OFF_MSG
+
+
+async def test_a_parse_error_without_a_truncation_signal_is_called_malformed(tmp_path: Path):
+    bad = ToolCall(id="w", name="write_file", input={}, parse_error="Expecting value")
+    _, history = await _drive(tmp_path, _resp(bad), _resp(_finish()))
+    assert _answer(history, "w") == _WRITE_MALFORMED_MSG
+
+
+async def test_a_repaired_call_that_is_not_last_is_refused(tmp_path: Path):
+    result, history = await _drive(
+        tmp_path,
+        _resp(_write("w1", "a.html", "<head>", repaired=True), _write("w2", "b.html", "<p>b</p>")),
+        _resp(_finish()),
+    )
     assert result["files_written"] == []
     assert not (tmp_path / "a.html").exists()
+    assert _answer(history, "w1") == _WRITE_CUT_OFF_MSG
+    assert _answer(history, "w2") == _WRITE_SKIPPED_AFTER_FAILED_MSG
 
 
-async def test_a_body_with_no_write_file_is_retried_without_regenerating_it(tmp_path: Path):
-    """The expensive half is the body; the cheap half is the call.
-
-    A retry that asked for both would pay twice for the same file, so the body
-    is kept and the second reply only has to name the path.
-    """
-    result = await _drive(tmp_path, [
-        _resp([], body=_wrap("<html>kept</html>")),          # forgot the call
-        _resp([("write_file", {"path": "i.html"})]),          # no body this time
-        _resp([("finish", {"summary": "ok"})]),
-    ])
-    assert result["files_written"] == ["i.html"]
-    assert (tmp_path / "i.html").read_text(encoding="utf-8") == "<html>kept</html>"
-
-
-async def test_a_body_alongside_finish_does_not_end_the_run(tmp_path: Path):
-    """The failure this branch exists for, and it is the model's normal ending.
-
-    "Final part plus `finish` in one reply" is how it finishes today. Accept the
-    `finish` and the last section never reaches disk — while `require_files`
-    passes on the parts written by earlier rounds, so the artifact ships
-    truncated and is reported as a success.
-    """
-    result = await _drive(tmp_path, [
-        _resp([("write_file", {"path": "i.html"})], body=_wrap("<html>part1")),
-        _resp([("finish", {"summary": "done"})], body=_wrap("part2</html>")),  # trap
-        _resp([("write_file", {"path": "i.html", "mode": "a"})]),
-        _resp([("finish", {"summary": "ok"})]),
-    ])
-    assert result["finished"] is True
-    assert (tmp_path / "i.html").read_text(encoding="utf-8") == "<html>part1part2</html>"
-
-
-async def test_a_reply_with_neither_body_nor_calls_still_ends_the_loop(tmp_path: Path):
-    """A writer that simply stopped is a failed node, not a protocol slip to
-    retry forever."""
-    result = await _drive(
-        tmp_path, [_resp([], body="I am not sure what to do.")], require_files=True
+async def test_an_append_after_a_refused_part_in_one_reply_is_not_run(tmp_path: Path):
+    _, history = await _drive(
+        tmp_path,
+        _resp(_write("w1", "index.html", "<head>")),
+        _resp(_write("w2", "index.html", "", mode="a"), _write("w3", "index.html", "<body>", mode="a")),
+        _resp(_finish()),
     )
-    assert isinstance(result, str)
-    assert "without writing files" in result
+    assert (tmp_path / "index.html").read_text(encoding="utf-8") == "<head>"
+    assert _answer(history, "w2") == _WRITE_NO_CONTENT_MSG
+    assert _answer(history, "w3") == _WRITE_SKIPPED_AFTER_FAILED_MSG
 
 
-async def test_prose_around_the_body_reaches_the_trace(tmp_path: Path):
-    """Countable, and countable APART from refusals.
+async def test_an_append_after_a_failed_write_in_one_reply_is_not_run(tmp_path: Path):
+    _, history = await _drive(
+        tmp_path,
+        _resp(_write("w1", "index.html", "<head>")),
+        _resp(
+            _write("w2", "index.html", "<x>", mode="bogus"),
+            _write("w3", "index.html", "<body>", mode="a"),
+        ),
+        _resp(_finish()),
+    )
+    assert (tmp_path / "index.html").read_text(encoding="utf-8") == "<head>"
+    assert _answer(history, "w3") == _WRITE_SKIPPED_AFTER_FAILED_MSG
 
-    A refusal costs a round and belongs in the acceptance thresholds; this does
-    not and must stay out of them — lumping the two made a healthy run read as
-    50% failing.
-    """
-    trace = _Trace()
-    await _drive(tmp_path, [
-        _resp([("write_file", {"path": "i.html"})],
-              body="Here you go:\n" + _wrap("<html></html>") + "\nAll set."),
-        _resp([("finish", {"summary": "ok"})]),
-    ], trace=trace)
-    assert trace.notes == [NOTE_TEXT_BEFORE, NOTE_TEXT_AFTER]
-    assert (tmp_path / "i.html").read_text(encoding="utf-8") == "<html></html>"
+
+async def test_a_complete_call_in_a_capped_reply_is_written(tmp_path: Path):
+    result, _ = await _drive(
+        tmp_path, _resp(_write("w", "index.html", "<html></html>"), stop_reason="length"), _resp(_finish())
+    )
+    assert result["files_written"] == ["index.html"]
+
+
+async def test_two_writes_in_one_reply_run_in_order(tmp_path: Path):
+    result, _ = await _drive(
+        tmp_path,
+        _resp(_write("w1", "index.html", "<head>"), _write("w2", "index.html", "<body>", mode="a")),
+        _resp(_finish()),
+    )
+    assert result["files_written"] == ["index.html"]
+    assert (tmp_path / "index.html").read_text(encoding="utf-8") == "<head><body>"
+
+
+async def test_finish_next_to_a_refused_write_is_refused(tmp_path: Path):
+    result, history = await _drive(
+        tmp_path,
+        _resp(_write("w1", "index.html", "<head>")),
+        _resp(_write("w2", "index.html", ""), _finish("f1")),
+        _resp(_finish("f2")),
+    )
+    assert _answer(history, "f1") == _FINISH_REFUSED_WRITE_FAILED_MSG
+    assert result["finished"] is True
+    assert result["rounds_used"] == 3
+
+
+async def test_finish_before_a_refused_write_is_refused(tmp_path: Path):
+    result, history = await _drive(
+        tmp_path,
+        _resp(_write("w1", "index.html", "<head>")),
+        _resp(_finish("f1"), _write("w2", "index.html", "")),
+        _resp(_finish("f2")),
+    )
+    assert _answer(history, "f1") == _FINISH_REFUSED_WRITE_FAILED_MSG
+    assert _answer(history, "w2") == _WRITE_NO_CONTENT_MSG
+    assert result["finished"] is True
+    assert result["rounds_used"] == 3
+
+
+async def test_a_reply_with_no_calls_still_ends_the_loop(tmp_path: Path):
+    session = AsyncMock()
+    session._llm.plan_stream = Mock(side_effect=lambda **k: _one(_resp()))
+    result = await _run_loop(
+        session=session, system="s", kickoff="k", artifact_path=tmp_path,
+        node_label="generate_frontend", skipped_steps=[],
+    )
+    assert isinstance(result, str) and "stopped without writing files" in result

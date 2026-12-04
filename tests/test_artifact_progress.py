@@ -15,7 +15,6 @@ from anton.core.llm.provider import StreamComplete
 from anton.core.tools.generate_artifact import orchestrator
 from anton.core.tools.generate_artifact.discovery import checkpoint as cp
 from anton.core.tools.generate_artifact import engine
-from anton.core.tools.generate_artifact import sub_tools as file_tools
 from anton.core.tools.generate_artifact.progress import (
     PEEK_GROUPS,
     PEEK_LINE_MAX,
@@ -405,19 +404,16 @@ def _peeks(queue: asyncio.Queue) -> list[str]:
 
 def test_the_peek_prefix_cannot_be_mistaken_for_a_step_line():
     """Same queue as the step lines and the question sentinels; a control
-    byte keeps the three apart, and the markers the tail hides are the ones
-    the file protocol really uses."""
+    byte keeps the three apart."""
     assert PEEK_PREFIX.startswith("\x00")
     assert not QUESTION_OPEN.startswith(PEEK_PREFIX)
     assert not QUESTION_CLOSED.startswith(PEEK_PREFIX)
-    for marker in (file_tools.FILE_BEGIN_MARKER, file_tools.FILE_END_MARKER):
-        assert marker.startswith("<<<ANTON_FILE_")
 
 
-def test_the_tail_keeps_the_last_lines_and_hides_protocol_and_blanks():
+def test_the_tail_keeps_the_last_lines_and_hides_blanks():
     q: asyncio.Queue = asyncio.Queue()
     peek = LivePeek(q, lines=3, clock=_Clock())
-    peek.feed("frontend", file_tools.FILE_BEGIN_MARKER + "\n<!DOCTYPE html>\n<html>\n\n  <head>\n    <ti")
+    peek.feed("frontend", "<!DOCTYPE html>\n<html>\n\n  <head>\n    <ti")
     assert _peeks(q) == ["<html>\n  <head>\n    <ti"]
     # The partial last line grows as the stream continues.
     peek.feed("frontend", "tle>Clock</title>\n" + "x" * 300 + "\n")
@@ -478,7 +474,7 @@ async def test_the_stream_drain_hands_text_deltas_to_on_text():
     from anton.core.llm.provider import StreamComplete
 
     async def events():
-        yield StreamTextDelta(text="<<<ANTON_FILE_BEGIN>>>\n")
+        yield StreamTextDelta(text="Writing the page.\n")
         yield StreamTextDelta(text="<html>")
         yield StreamTextDelta(text="")
         yield StreamComplete(response=type("R", (), {"content": "done"})())
@@ -486,7 +482,7 @@ async def test_the_stream_drain_hands_text_deltas_to_on_text():
     seen: list[str] = []
     response = await engine._drain_stream(events(), seen.append)
     assert response.content == "done"
-    assert seen == ["<<<ANTON_FILE_BEGIN>>>\n", "<html>"]
+    assert seen == ["Writing the page.\n", "<html>"]
     # Without a taker the drain is what it always was.
     assert (await engine._drain_stream(events())).content == "done"
 
@@ -496,7 +492,7 @@ async def test_the_generation_loop_streams_its_tail_and_clears_it_after(tmp_path
     st.gathering_complete = True
 
     async def fake_loop(**kw):
-        kw["on_text"]("<<<ANTON_FILE_BEGIN>>>\n<html>\n<body>\n")
+        kw["on_text"]("<html>\n<body>\n")
         (tmp_path / "index.html").write_text("<html><body></body></html>")
         return {"files_written": ["index.html"], "rounds_used": 1, "summary": "s"}
 
@@ -538,3 +534,73 @@ def test_settling_a_new_type_rebuilds_the_plan_but_keeps_the_numbers(tmp_path):
     assert st.artifact_type == "fullstack-stateless-app"
     st.step_started("make_tech_spec")
     assert q.get_nowait() == "Writing the technical specification (step 2 of 9)"
+
+
+async def test_the_stream_drain_feeds_write_file_content_to_on_text():
+    from anton.core.llm.provider import StreamToolUseDelta, StreamToolUseStart
+
+    args = '{"path": "index.html", "content": "<html>\\n<body>\\n</body>\\n</html>"}'
+
+    async def events():
+        yield StreamTextDelta(text="Writing the page.")
+        yield StreamToolUseStart(id="w1", name="write_file")
+        for i in range(0, len(args), 7):
+            yield StreamToolUseDelta(id="w1", json_delta=args[i:i + 7])
+        yield StreamToolUseDelta(id="orphan", json_delta='{"content": "never shown"}')
+        yield StreamToolUseStart(id="r1", name="read_text_file")
+        yield StreamToolUseDelta(id="r1", json_delta='{"content": "not a write"}')
+        yield StreamComplete(response=type("R", (), {"content": "done"})())
+
+    seen: list[str] = []
+    response = await engine._drain_stream(events(), seen.append)
+    assert response.content == "done"
+    assert "".join(seen) == "Writing the page.\n<html>\n<body>\n</body>\n</html>"
+
+
+async def test_a_decoder_failure_drops_the_tail_but_not_the_response(monkeypatch):
+    from anton.core.llm.provider import StreamToolUseDelta, StreamToolUseStart
+    from anton.core.tools.generate_artifact import content_stream
+
+    def boom(self, delta):
+        raise RuntimeError("decoder bug")
+
+    monkeypatch.setattr(content_stream.ContentArgDecoder, "feed", boom)
+
+    async def events():
+        yield StreamToolUseStart(id="w1", name="write_file")
+        yield StreamToolUseDelta(id="w1", json_delta='{"content": "x"}')
+        yield StreamToolUseDelta(id="w1", json_delta="more")
+        yield StreamComplete(response=type("R", (), {"content": "done"})())
+
+    seen: list[str] = []
+    response = await engine._drain_stream(events(), seen.append)
+    assert response.content == "done"
+    assert seen == []
+
+
+def test_a_line_that_looks_like_an_old_marker_is_shown_like_any_other():
+    q: asyncio.Queue = asyncio.Queue()
+    peek = LivePeek(q, lines=3, clock=_Clock())
+    peek.feed("frontend", "<<<ANTON_FILE_BEGIN>>>\n<html>\n")
+    assert _peeks(q) == ["<<<ANTON_FILE_BEGIN>>>\n<html>"]
+
+
+async def test_an_on_text_failure_on_content_drops_the_tail_but_not_the_response():
+    from anton.core.llm.provider import StreamToolUseDelta, StreamToolUseStart
+
+    calls: list[str] = []
+
+    def on_text(text):
+        calls.append(text)
+        raise RuntimeError("sink bug")
+
+    async def events():
+        yield StreamToolUseStart(id="w1", name="write_file")
+        yield StreamToolUseDelta(id="w1", json_delta='{"content": "abc')
+        yield StreamToolUseDelta(id="w1", json_delta='def')
+        yield StreamToolUseDelta(id="w1", json_delta='ghi"}')
+        yield StreamComplete(response=type("R", (), {"content": "done"})())
+
+    response = await engine._drain_stream(events(), on_text)
+    assert response.content == "done"
+    assert len(calls) == 1

@@ -22,6 +22,7 @@ from .provider import (
     ProviderAuthError,
     StreamComplete,
     StreamEvent,
+    TransientProviderError,
 )
 from .tracing import call_role
 
@@ -166,6 +167,13 @@ def _resolve_openai_compatible_flavor(settings: AntonSettings) -> str:
     if minds and base in (minds, f"{minds}/v1", f"{minds}/api/v1"):
         return OpenAIProvider.FLAVOR_MINDS_PASSTHROUGH
     return OpenAIProvider.FLAVOR_OPENAI_COMPATIBLE_GENERIC
+
+
+# Streamed history compaction is retried on a transient provider failure
+# (the SDK does not retry one that drops after the 200).
+_SUMMARIZE_STREAM_RETRIES = 2
+_SUMMARIZE_STREAM_BACKOFF_S = 1.0
+_SUMMARIZE_STREAM_MAX_DELAY_S = 10.0
 
 
 class LLMClient:
@@ -772,6 +780,39 @@ class LLMClient:
                     self._notify_usage("coding", model, event.response.usage, listener)
                 yield event
 
+    async def _summarize_streamed(
+        self, *, system: str, messages: list[dict], budget: int
+    ) -> LLMResponse:
+        """One streamed history-compaction attempt (no retry)."""
+        events = self._guarded_stream(
+            make_stream=lambda: _stream_with_auth_confirmation(
+                lambda: self._router_provider.stream(
+                    model=self._router_model,
+                    system=system,
+                    messages=messages,
+                    max_tokens=budget,
+                ),
+                role=self._router_auth_role,
+            ),
+            role="router",
+            model=self._router_model,
+            max_tokens=budget,
+        )
+        response: LLMResponse | None = None
+        async with contextlib.aclosing(events):
+            async for event in events:
+                if isinstance(event, StreamComplete):
+                    response = event.response
+        if response is None:
+            raise TransientProviderError(
+                "Model stream ended without a completion response during history summarization.",
+                provider="The model provider",
+                code="truncated_stream",
+                session_backoff=False,
+                model=self._router_model,
+            )
+        return response
+
     async def summarize(
         self,
         *,
@@ -784,9 +825,42 @@ class LLMClient:
         Falls back to the coding role when no router model is configured
         (the router_* kwargs default to the coding role in __init__), so
         this is behavior-preserving unless a distinct model is selected.
+
+        Real streaming providers (`supports_streamed_summarize`) run via
+        ``stream()`` so large reasoning-model compactions avoid gateway
+        non-streaming assembly timeouts (e.g. 110s non-streaming caps) and
+        continuously refresh the idle-timeout watchdog as deltas arrive.
         """
         listener = self.usage_listener
         budget = max_tokens or self._max_tokens
+        if getattr(self._router_provider, "supports_streamed_summarize", False) is True:
+            # The SDK retries a failed request, but not one that drops after
+            # the 200 (a mid-stream overload event, a dropped connection, a
+            # truncated stream), so retry those here: a failed compaction
+            # otherwise falls through to a hard truncate of the history. A
+            # summary has no side effects until it completes, so a retry is
+            # safe.
+            for attempt in range(_SUMMARIZE_STREAM_RETRIES + 1):
+                try:
+                    response = await self._summarize_streamed(
+                        system=system, messages=messages, budget=budget
+                    )
+                    break
+                except TransientProviderError as exc:
+                    if attempt >= _SUMMARIZE_STREAM_RETRIES:
+                        raise
+                    hint = exc.retry_after
+                    # A hint longer than we will wait: retrying sooner only spends
+                    # the attempts inside a window that is still closed, so fail
+                    # now (the caller falls back) instead of clamping the hint.
+                    if hint is not None and hint > _SUMMARIZE_STREAM_MAX_DELAY_S:
+                        raise
+                    curve = _SUMMARIZE_STREAM_BACKOFF_S * (attempt + 1)
+                    # A hint is a floor on the wait, never a replacement for the curve.
+                    await asyncio.sleep(max(float(hint), curve) if hint and hint > 0 else curve)
+            self._notify_usage("router", self._router_model, response.usage, listener)
+            return response
+
         response = await self._guarded_call(
             operation=lambda: _call_with_auth_confirmation(
                 lambda: self._router_provider.complete(
@@ -802,6 +876,37 @@ class LLMClient:
             max_tokens=budget,
         )
         self._notify_usage("router", self._router_model, response.usage, listener)
+        return response
+
+    async def route(
+        self,
+        *,
+        system: str,
+        messages: list[dict],
+        max_tokens: int | None = None,
+    ) -> LLMResponse:
+        """Lightweight classification/filtering call on the cheap router role.
+
+        Falls back to the coding role when no distinct router model is configured
+        (matching `summarize`).
+        """
+        listener = self.usage_listener
+        budget = max_tokens or self._max_tokens
+        response = await self._guarded_call(
+            operation=lambda: _call_with_auth_confirmation(
+                lambda: self._router_provider.complete(
+                    model=self._router_model,
+                    system=system,
+                    messages=messages,
+                    max_tokens=budget,
+                ),
+                role=self._router_auth_role,
+            ),
+            role=self._router_auth_role,
+            model=self._router_model,
+            max_tokens=budget,
+        )
+        self._notify_usage(self._router_auth_role, self._router_model, response.usage, listener)
         return response
 
     async def _generate_object_with(
@@ -984,6 +1089,29 @@ class LLMClient:
             provider=self._coding_provider,
             model=asked_model(self, "coding"),
             role="coding",
+            system=system,
+            messages=messages,
+            max_tokens=max_tokens,
+        )
+
+    async def generate_object_router(
+        self,
+        schema_class,
+        *,
+        system: str,
+        messages: list[dict],
+        max_tokens: int | None = None,
+    ):
+        """Generate a structured object using the cheap *router* provider.
+
+        Falls back to the coding provider/role when no distinct router is
+        configured, so hosts without a separate router stay behavior-identical.
+        """
+        return await self._generate_object_with(
+            schema_class,
+            provider=self._router_provider,
+            model=self._router_model,
+            role=self._router_auth_role,
             system=system,
             messages=messages,
             max_tokens=max_tokens,

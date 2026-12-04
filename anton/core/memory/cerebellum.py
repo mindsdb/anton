@@ -133,7 +133,8 @@ _DIFF_SYSTEM_PROMPT = (
     "scratchpad cells the agent just ran in one turn — for each cell, the "
     "agent's stated intent and what actually happened. Your job is to "
     "extract any *generalizable* lessons that future code-writing agents "
-    "should know to avoid the same trap."
+    "should know to avoid the same trap. Never store ephemeral query results, "
+    "specific numeric values, or one-off entity lookups."
 )
 
 
@@ -368,8 +369,13 @@ class Cerebellum:
         # 600 sat inside the measured narration range (245–1,654+ tokens of
         # prose before the forced call on narrating models), so the diff pass
         # truncated routinely and flush() logged it away (ENG-1084).
+        gen_fn = (
+            self._llm.generate_object_router
+            if callable(getattr(type(self._llm), "generate_object_router", None))
+            else self._llm.generate_object_code
+        )
         result: _DiffPassResult = await generate_with_truncation_retry(
-            self._llm.generate_object_code,
+            gen_fn,
             _DiffPassResult,
             system=_DIFF_SYSTEM_PROMPT + no_preamble_instruction(_DiffPassResult),
             messages=[{"role": "user", "content": prompt}],

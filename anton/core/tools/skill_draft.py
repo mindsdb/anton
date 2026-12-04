@@ -34,14 +34,9 @@ _NOT_CONTENT = {"stats.json"}
 
 
 _DESCRIPTION = (
-    "Claim a staging folder for a skill you are building or improving for the "
-    "user (e.g. while running the skill-creator skill). Call this BEFORE writing "
-    "the skill; it returns {slug, path, skill_file} — write your SKILL.md to "
-    "`skill_file` (and any sibling files into `path`). If a skill with this name "
-    "is already saved, the folder is pre-filled with its current contents so you "
-    "edit from the saved version. The skill is staged, NOT saved: it surfaces as "
-    "a card the user explicitly saves or downloads. NEVER write a skill into the "
-    "project `skills/` directory and NEVER use `create_artifact` for a skill."
+    "Claim a staging folder before writing/editing a user skill; returns {slug, path, skill_file} "
+    "(pre-filled if already saved). Write SKILL.md to `skill_file` so the user can save it from a "
+    "card. NEVER write skills into project `skills/` or use `create_artifact`."
 )
 
 _INPUT_SCHEMA = {
@@ -49,11 +44,11 @@ _INPUT_SCHEMA = {
     "properties": {
         "name": {
             "type": "string",
-            "description": "The skill's name (becomes its slug, e.g. 'competitive-analysis').",
+            "description": "Skill name (becomes its slug).",
         },
         "description": {
             "type": "string",
-            "description": "Optional one-line trigger description shown on the card.",
+            "description": "Optional one-line trigger description for the card.",
         },
     },
     "required": ["name"],

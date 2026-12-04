@@ -1088,7 +1088,6 @@ class _GeneratorModel:
 
     async def _reply(self, n: int, *, images: int):
         from anton.core.llm.provider import LLMResponse, StreamComplete, ToolCall, Usage
-        from anton.core.tools.generate_artifact.sub_tools import FILE_BEGIN_MARKER, FILE_END_MARKER
 
         if n > _REQUEST_CAP:
             raise _RequestCapExceeded(f"request {n}: more than {_REQUEST_CAP}")
@@ -1096,9 +1095,9 @@ class _GeneratorModel:
             raise _ImagePart400("Invalid content type. image_url is only supported by certain models.")
         finish = [ToolCall(id=f"f{n}", name="finish", input={"summary": "wrote the page"})]
         yield StreamComplete(response=LLMResponse(
-            content=f"{FILE_BEGIN_MARKER}\n{_PAGE}\n{FILE_END_MARKER}",
+            content="",
             tool_calls=[
-                ToolCall(id=f"w{n}", name="write_file", input={"path": "index.html"}),
+                ToolCall(id=f"w{n}", name="write_file", input={"path": "index.html", "content": _PAGE}),
                 *(finish if self.finishes(n, images) else []),
             ],
             usage=Usage(input_tokens=1, output_tokens=1),

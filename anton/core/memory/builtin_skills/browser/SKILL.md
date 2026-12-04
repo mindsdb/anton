@@ -1,10 +1,8 @@
 ---
 name: browser
-description: 'Recall BEFORE the first browser tool call in a task, and whenever a
-  site needs a sign-in, a CAPTCHA, a code or a payment. How to work in the browser
-  you share with the user: when to use it instead of a connector, how to split a
-  task between run and act, when to hand over to the user, how their logins are
-  recorded (never the credentials), and what waits for their approval.'
+description: 'Recall BEFORE the first browser tool call or when a site needs
+  sign-in, CAPTCHA, 2FA, or payment: shared-browser etiquette, run vs act, user
+  handover, login recording, and approvals.'
 metadata:
   display_name: Working in the shared browser
   provenance: builtin
