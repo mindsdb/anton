@@ -112,7 +112,12 @@ class ArtifactCommitClient:
             if not staging.is_marked(slug):
                 continue
             # A walk of up to COMMIT_MAX_FILES files on EFS: off the event loop.
-            change = await asyncio.to_thread(staging.changes, slug)
+            try:
+                change = await asyncio.to_thread(staging.changes, slug)
+            except Exception:
+                _log.warning("could not list a staged artifact's changes", exc_info=True)
+                statuses[slug] = "failed"
+                continue
             if change.known and not change.changed and not change.deleted:
                 statuses[slug] = "unchanged"
                 continue
@@ -125,8 +130,14 @@ class ArtifactCommitClient:
                 slug = entry["slug"]
                 result = results.get(slug) or {"status": "failed"}
                 status = result.get("status") if result.get("status") in _STATUSES else "failed"
+                try:
+                    lines += await asyncio.to_thread(
+                        self._apply, store, slug, {**result, "status": status}, lists[slug])
+                except Exception:
+                    # One slug's error must not cost the other slugs their lines.
+                    _log.warning("could not apply a commit result", exc_info=True)
+                    status = "failed"
                 statuses[slug] = status
-                lines += await asyncio.to_thread(self._apply, store, slug, {**result, "status": status}, lists[slug])
         return CommitReport(lines, statuses)
 
     @staticmethod

@@ -211,6 +211,38 @@ async def test_a_bridge_that_raises_fails_that_call_and_the_next_call_still_goes
     assert any("commit_artifacts" in r.getMessage() for r in caplog.records)
 
 
+async def test_an_error_reading_or_applying_one_slug_fails_that_slug_only(store, shared, monkeypatch):
+    from anton.cloud_turn import artifact_commit
+
+    monkeypatch.setattr(artifact_commit, "COMMIT_MAX_SLUGS", 2)
+    slugs = sorted(_checked_out(store, shared, f"A{i}") for i in range(4))
+    staging = store.staging
+    real_changes, real_accept = staging.changes, staging.accept
+
+    def changes(slug):
+        if slug == slugs[0]:
+            raise OSError("Input/output error")
+        return real_changes(slug)
+
+    def accept(slug, stamps):
+        if slug == slugs[1]:
+            raise OSError("Input/output error")
+        real_accept(slug, stamps)
+
+    monkeypatch.setattr(staging, "changes", changes)
+    monkeypatch.setattr(staging, "accept", accept)
+    bridge = FakeBridge(lambda payload: _results(
+        *[_row(a["slug"], "saved", skipped=["pipe"]) for a in payload["artifacts"]]))
+
+    report = await ArtifactCommitClient(bridge).commit(store, slugs)
+
+    assert report.statuses == {slugs[0]: "failed", slugs[1]: "failed", slugs[2]: "saved", slugs[3]: "saved"}
+    assert [[a["slug"] for a in call["artifacts"]] for call in bridge.calls] == [[slugs[1], slugs[2]], [slugs[3]]]
+    assert report.lines == [
+        f"Not saved in 'A{i}': pipe (links and special files are not saved)." for i in (2, 3)
+    ]
+
+
 async def test_commit_staged_is_a_no_op_without_a_committer_or_staging(shared):
     class Session:
         _artifact_committer = None
