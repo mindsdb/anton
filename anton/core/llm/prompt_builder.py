@@ -153,7 +153,7 @@ class ChatSystemPromptBuilder:
 
         return "\n\n".join(chunks)
 
-    def _build_procedural_memory_section(
+    def _build_procedural_memory_sections(
         self,
         skill_store: "SkillStore | None",
         *,
@@ -163,47 +163,56 @@ class ChatSystemPromptBuilder:
         internet_research: bool = True,
         reading_files_offered: bool = True,
         chart_blocks: bool = False,
-    ) -> str:
-        """Build the '## Procedural memory' section listing available skills.
+    ) -> tuple[str, str]:
+        """Build static (built-in) and session-specific (custom/project) skill sections.
 
-        Lists each skill as `- label: description` (one line) plus a short
-        instruction telling the LLM to call `recall_skill(label)` to load
-        the full procedure. Returns an empty string if no store is wired
-        or no skills are saved — the caller skips the section entirely.
-        ``fullstack_offered`` False leaves out `build-fullstack-backend`,
-        whose line offers the fullstack types the tools leave out.
-        ``internet_research`` False leaves out `public-data-sources`, a
-        catalog of internet endpoints the session must not use.
-        ``reading_files_offered`` False leaves out `reading-files`, whose code
-        imports libraries this interpreter does not have.
-        ``chart_blocks`` False leaves out `inline-pages` (inline charts and
-        widgets), which only a host with `inline_visuals` draws.
+        Returns ``(static_section, custom_section)``. Built-in skills shipped with
+        anton stay ahead of ``SESSION_CONTEXT_MARKER`` so every project shares the
+        same cached static prefix; user, host, managed, and shadowed skills go
+        after ``SESSION_CONTEXT_MARKER``.
         """
         if skill_store is None:
-            return ""
+            return "", ""
         try:
             summaries = skill_store.list_summaries()
         except Exception:
-            return ""
+            return "", ""
         if not summaries:
-            return ""
+            return "", ""
+
+        builtin_labels: frozenset[str] = frozenset()
+        builtin_fn = getattr(skill_store, "builtin_labels", None)
+        if callable(builtin_fn):
+            try:
+                builtin_labels = frozenset(builtin_fn())
+            except Exception:
+                builtin_labels = frozenset()
 
         instructions = (
-                "These are reusable procedures you've previously refined for "
-                "recurring tasks. When the user's request matches one of "
-                "them, call `recall_skill(label)` to load the full step-by-"
-                "step procedure into your context. You may recall multiple "
-                "skills if the task spans several. If none apply, proceed "
-                "with normal reasoning."
+            "Reusable procedures for recurring tasks. When one or more apply, "
+            "recall all of them together in ONE round (parallel `recall_skill` "
+            "calls, or pass extra `labels`). For large reference skills marked "
+            "`supports query`, pass `query` with the specific topics, tables, "
+            "or fields you need so only the overview, syntax, and matching "
+            "entries load. If none apply, proceed normally."
         )
         if direct_generation:
             instructions = (
-                "These are reusable procedures. Call recall_skill(label) when a procedure "
-                "matches. For an HTML artifact delegated to generate_artifact, pass what "
-                "a recalled source procedure says about access in known_data instead of "
+                "Reusable procedures. Recall all matching skills together in "
+                "one round via `recall_skill(label)` (pass `query` on large "
+                "reference skills marked `supports query`). For an HTML "
+                "artifact delegated to generate_artifact, pass what a recalled "
+                "source procedure says about access in known_data instead of "
                 "querying the same source beforehand."
             )
-        lines: list[str] = ["", "", "## Procedural memory (skills available)", "", instructions, ""]
+        large_fn = getattr(skill_store, "list_queryable_large_skills", None)
+        try:
+            large_skills = large_fn() if callable(large_fn) else {}
+        except Exception:
+            large_skills = {}
+
+        builtin_bullets: list[str] = []
+        custom_bullets: list[str] = []
         for s in summaries:
             label = s.get("label", "")
             when = s.get("description", "").strip()
@@ -217,11 +226,59 @@ class ChatSystemPromptBuilder:
                 continue
             if not chart_blocks and label == INLINE_PAGES_SKILL:
                 continue
-            if when:
-                lines.append(f"- `{label}` — {when}")
+            size_chars = large_skills.get(label, 0)
+            size_note = f" (~{max(1, round(size_chars / 1024))} KB, supports `query`)" if size_chars else ""
+            bullet = f"- `{label}`{size_note} — {when}" if when else f"- `{label}`{size_note}"
+            if label in builtin_labels:
+                builtin_bullets.append(bullet)
             else:
-                lines.append(f"- `{label}`")
-        return "\n".join(lines)
+                custom_bullets.append(bullet)
+
+        static_lines: list[str] = [
+            "", "", "## Procedural memory (skills available)", "", instructions,
+        ]
+        if builtin_bullets:
+            static_lines.append("")
+            static_lines.extend(builtin_bullets)
+        static_section = "\n".join(static_lines)
+
+        custom_section = ""
+        if custom_bullets:
+            custom_section = "\n".join([
+                "## Project and custom skills",
+                "",
+                "Authoritative project procedures — call `recall_skill(label)` when relevant before acting "
+                "(recall multiple together in one round; pass `query` on skills marked `supports query`):",
+                "",
+                *custom_bullets,
+            ])
+
+        return static_section, custom_section
+
+    def _build_procedural_memory_section(
+        self,
+        skill_store: "SkillStore | None",
+        *,
+        direct_generation: bool = False,
+        fullstack_offered: bool = True,
+        direct_reports: bool = True,
+        internet_research: bool = True,
+        reading_files_offered: bool = True,
+        chart_blocks: bool = False,
+    ) -> str:
+        """Build the '## Procedural memory' section listing available skills."""
+        static_section, custom_section = self._build_procedural_memory_sections(
+            skill_store,
+            direct_generation=direct_generation,
+            fullstack_offered=fullstack_offered,
+            direct_reports=direct_reports,
+            internet_research=internet_research,
+            reading_files_offered=reading_files_offered,
+            chart_blocks=chart_blocks,
+        )
+        if static_section and custom_section:
+            return f"{static_section}\n\n{custom_section}"
+        return static_section or custom_section
 
     def _build_visualizations_section(
         self,
@@ -405,9 +462,10 @@ class ChatSystemPromptBuilder:
             "not part of the message text.)"
         )
 
-        # Saved skills change rarely (the built-ins plus the user's own), so
-        # they stay in the shared part ahead of anything project-specific.
-        procedural_memory = self._build_procedural_memory_section(
+        # Built-in skills are identical across every project, so they stay in
+        # the shared prefix; user/project/managed skills ride in SESSION CONTEXT
+        # so different projects still share the same cached static prefix.
+        procedural_memory, custom_skills = self._build_procedural_memory_sections(
             skill_store, direct_generation=direct_generation, fullstack_offered=fullstack_offered,
             direct_reports=direct_reports, internet_research=internet_research,
             reading_files_offered=reading_files_offered, chart_blocks=chart_blocks,
@@ -419,6 +477,8 @@ class ChatSystemPromptBuilder:
         # per-session content first, the volatile tail last, so within a
         # session the prefix still stays cache-stable across turns.
         session = ""
+        if custom_skills:
+            session += f"\n\n{custom_skills}"
         if project_context:
             session += project_context
         if self_awareness_context:

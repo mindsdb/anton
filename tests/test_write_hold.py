@@ -181,6 +181,7 @@ async def test_the_card_is_the_relay_s_text_exactly_under_the_held_request_s_id(
     assert card.id == HELD_ID == elicitor.question_ids[0]
     assert [o.value for o in card.request.options] == ["approve", "cancel"]
     assert card.request.allow_custom is False, "a typed answer approves nothing"
+    assert card.request.summary == f"send the held POST request to {HOST}"
 
 
 async def test_approve_waits_for_the_send_and_returns_the_host_s_answer(held_session):
@@ -492,7 +493,7 @@ async def test_the_tool_is_offered_with_the_relay_and_a_way_to_ask(make_session)
     [tool] = [t for t in session.tool_registry.get_tool_defs() if t.name == "approve_held_write"]
     assert tool.input_schema["required"] == ["pending_id"]
     assert "428" in tool.description and "held_for_approval" in tool.description
-    assert "nothing was written" in tool.description and "A person must approve" in tool.description
+    assert "nothing was written" in tool.description and "only user Approve sends the request" in tool.description
 
 
 class _PathOnly(_Elicitor):
