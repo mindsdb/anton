@@ -832,8 +832,8 @@ def _gate_folder(folder: Path) -> None:
 
 
 def _same_entry_on_a_lenient_disk(path: str) -> str:
-    """``path`` as a filesystem that ignores case and Unicode's form compares it."""
-    return unicodedata.normalize("NFC", path).casefold()
+    """``path`` as a filesystem that ignores case and Unicode's form may compare it: NFC, then lower, upper and lower case, then NFC again, as the gate folds a name, so ``mıne`` with a dotless i is ``mine``."""
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", path).lower().upper().lower())
 
 
 def _no_look_at_or_below(monkeypatch, *paths: Path | str) -> None:
@@ -1747,7 +1747,7 @@ def test_a_users_dot_anton_link_into_tmp_that_dangles_beside_another_accounts_mo
 def test_a_folder_that_lists_both_spellings_byte_for_byte_keeps_a_name_apart_from_another_accounts_mount(
     start_here, linux_table, monkeypatch, variant
 ):
-    """A folder that lists both ``.anton`` and ``.anton.`` byte for byte keeps the dots at a name's end, so another account's mount on its own ``.anton.``, ``.anton `` or ``.antón`` lets the user's ``~/.anton`` start: none of them is ``.anton`` once NFC-normalized and case-folded."""
+    """A folder that lists both ``.anton`` and ``.anton.`` byte for byte keeps the dots at a name's end, so another account's mount on its own ``.anton.``, ``.anton `` or ``.antón`` lets the user's ``~/.anton`` start: none of them folds to ``.anton`` (`_fold_to_one_name`)."""
     home = start_here.home
     _listing_of(monkeypatch, home, sorted({*os.listdir(home), variant}))
     linux_table(_table(_fuse_line(40, str(home / variant), uid=os.getuid() + 1)))
@@ -1761,30 +1761,107 @@ def test_a_folder_that_lists_both_spellings_byte_for_byte_keeps_a_name_apart_fro
         ("THEIRMOUNT", "theirmount", True),
         ("caf\u00e9", "cafe\u0301", True),
         ("STRASSE", "stra\u00dfe", True),
+        ("m\u0131ne", "mine", True),
+        ("M\u0131NE", "MINE", True),
         (".anton.", ".anton", False),
         (".ant\u00f3n", ".anton", False),
         (os.fsdecode(b"x\xff"), os.fsdecode(b"x\xff"), True),
         (os.fsdecode(b"X\xff"), os.fsdecode(b"x\xff"), False),
     ],
-    ids=["case", "unicode-form", "case-fold", "trailing-dot", "accent", "not-utf-8-same", "not-utf-8-case"],
+    ids=[
+        "case",
+        "unicode-form",
+        "case-fold",
+        "dotless-i",
+        "dotless-i-in-upper-case",
+        "trailing-dot",
+        "accent",
+        "not-utf-8-same",
+        "not-utf-8-case",
+    ],
 )
-def test_two_names_fold_to_one_once_nfc_normalized_and_case_folded_and_bytes_that_arent_utf_8_only_as_they_are(
+def test_two_names_fold_to_one_by_nfc_and_lower_upper_and_lower_case_and_bytes_that_arent_utf_8_only_as_they_are(
     one, other, folded
 ):
-    """The gate's fold compares names as a disk that ignores case and Unicode's form does, and a name that isn't valid UTF-8 byte for byte."""
+    """The gate's fold compares names as a disk that ignores case and Unicode's form may: NFC, then lower, upper and lower case, then NFC again, so a dotless i (U+0131), which is I in upper case, folds to i; a name that isn't valid UTF-8 is compared byte for byte."""
     from anton.utils import private_dir
 
     assert private_dir._fold_to_one_name(one, other) is folded
     assert private_dir._fold_to_one_name(other, one) is folded
 
 
+#: The fold of every code point a Unicode database assigns, made with Python
+#: (tests/fixtures/fold_to_one_name.json, which cowork-server holds too): the
+#: ranges it assigns, and each code point whose fold isn't itself, by its
+#: number in hex.
+_FOLD_FIXTURE = Path(__file__).parent / "fixtures" / "fold_to_one_name.json"
+
+
+def test_the_start_gate_folds_every_assigned_code_point_as_the_fold_fixture_does():
+    """The fixture holds the fold of every code point that Python 3.12's Unicode 15.0 database assigns: NFC, then lower, upper and lower case, then NFC again.
+
+    TypeScript's ``toLowerCase`` and ``toUpperCase`` give the same fold for
+    each of them, so cowork's start gate, which folds a name that way, takes
+    the same names for one name as this one, and so does cowork-server's.
+    The gate's fold must give the fixture's fold for every code point the
+    fixture's database and this Python's both assign.
+    """
+    from anton.utils import private_dir
+
+    fixture = json.loads(_FOLD_FIXTURE.read_text(encoding="utf-8"))
+    folds = fixture["folds"]
+
+    differ = [
+        f"{number:04X}"
+        for start, end in fixture["assigned"]
+        for number in range(start, end + 1)
+        if unicodedata.category(chr(number)) != "Cn"
+        and private_dir._folded_name(chr(number)) != folds.get(f"{number:04X}", chr(number))
+    ]
+
+    assert differ == []
+    assert len(folds) > 2000
+
+
+def test_the_start_gates_fold_joins_every_two_names_str_casefold_joins():
+    """The fold joins every two code points that NFC and ``str.casefold`` take as one name, and each code point with the string ``str.casefold`` gives it, such as the capital sharp s (U+1E9E) with ss.
+
+    It joins a dotless i (U+0131) with i besides, which ``str.casefold``
+    keeps apart, so the start gate refuses more than a comparison by
+    ``str.casefold`` would, and never less.
+    """
+    from anton.utils import private_dir
+
+    folds_by_casefold: dict[str, set[str]] = {}
+    apart: list[str] = []
+    for number in range(0x110000):
+        character = chr(number)
+        if unicodedata.category(character) in ("Cn", "Cs", "Co"):
+            continue
+        casefolded = unicodedata.normalize("NFC", character).casefold()
+        folds_by_casefold.setdefault(casefolded, set()).add(private_dir._folded_name(character))
+        if not private_dir._fold_to_one_name(character, casefolded):
+            apart.append(f"{number:04X}")
+
+    assert apart == []
+    assert [casefolded for casefolded, folds in folds_by_casefold.items() if len(folds) > 1] == []
+    assert "ı".casefold() != "i"
+    assert private_dir._fold_to_one_name("ı", "i")
+    assert private_dir._fold_to_one_name("ı", "I")
+    assert not private_dir._fold_to_one_name(".anton.", ".anton")
+
+
 #: Names a folder that ignores case but keeps both spellings lists byte for
 #: byte, as a CIFS share mounted with nocase over a server that keeps case
 #: does: each as the name on the way and the name of the entry another
-#: account's mount sits on.
+#: account's mount sits on. A dotless i (U+0131) is I in upper case, so
+#: ``mıne`` is ``MINE`` there, as ``mine`` is, and ``theırmount`` is
+#: ``THEIRMOUNT``.
 _LISTED_NAMES_THAT_FOLD_TO_ONE = {
     "case": ("THEIRMOUNT", "theirmount"),
     "unicode-form": ("caf\u00e9", "cafe\u0301"),
+    "dotless-i-in-the-mounts-name": ("mine", "m\u0131ne"),
+    "dotless-i-on-the-way": ("the\u0131rmount", "theirmount"),
 }
 
 
@@ -1799,9 +1876,12 @@ def test_a_listed_name_that_folds_to_another_accounts_mounts_own_name_refuses_th
     names there without case, so a lookup of ``THEIRMOUNT`` can find the
     ``theirmount`` entry and cross into that account's mount. The gate took
     a name the folder lists byte for byte as its own entry, and looked
-    ``share/THEIRMOUNT`` up on the way to ``~/.anton``. A listed name that is
-    a mount's own name once both are NFC-normalized and case-folded now
-    refuses the start, naming the mount, before any lookup of either name.
+    ``share/THEIRMOUNT`` up on the way to ``~/.anton``. A listed name that
+    folds to a mount's own name (`_fold_to_one_name`) now refuses the
+    start, naming the mount, before any lookup of either name. The fold
+    took NFC and ``str.casefold`` before, which keeps a dotless i apart from
+    i, so ``mine`` beside a mount on ``mıne`` let the start go on; it now
+    takes lower, upper and lower case in turn, which joins them.
     """
     from anton.utils.private_dir import StartRefused
 
@@ -1851,9 +1931,9 @@ def test_a_folder_the_way_spells_another_way_from_another_accounts_way_is_looked
 
     The gate took two names the listing shows byte for byte for two
     entries, so it never looked at ``share`` and passed the gated folder
-    with that mount inside it. Two names that are one name once
-    NFC-normalized and case-folded are now looked at by device and inode,
-    and the start is refused, naming the mount.
+    with that mount inside it. Two names that fold to one name
+    (`_fold_to_one_name`) are now looked at by device and inode, and the
+    start is refused, naming the mount.
     """
     from anton.utils.private_dir import StartRefused
 
@@ -1878,7 +1958,7 @@ def test_two_names_a_folder_lists_that_fold_to_one_but_find_two_folders_let_the_
 ):
     """The table names another account's mount at ``share/x/mnt``, a gated folder's path spells that folder ``SHARE/x``, and the folder above lists both ``SHARE`` and ``share`` byte for byte, as a disk that keeps case does, where they are two folders.
 
-    The two names are one name once NFC-normalized and case-folded, so the
+    The two names fold to one name (`_fold_to_one_name`), so the
     listing can't tell them apart, and the gate compares the two folders by
     device and inode. They differ, so ``SHARE/x`` holds no mount of that
     account's, and the start goes on, with no look below ``share``. A gate
