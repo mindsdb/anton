@@ -4297,7 +4297,7 @@ class StartGate:
 
 
 def _listed_apart(mine: tuple[str, ...], theirs: tuple[str, ...], listings: _Listings) -> bool:
-    """Whether the folder that holds the last names of the paths whose names are ``mine`` and ``theirs``, which ``mine`` names without its last name and the walk stood in, lists both byte for byte, and they aren't one name once NFC-normalized and case-folded (`_fold_to_one_name`), so they find two entries.
+    """Whether the folder that holds the last names of the paths whose names are ``mine`` and ``theirs``, which ``mine`` names without its last name and the walk stood in, lists both byte for byte, and they don't fold to one name (`_fold_to_one_name`), so they find two entries.
 
     Its listing (`_listed`) reads its names as bytes and asks nothing of a
     mount on one of them, and a name it shows byte for byte is that entry.
@@ -4315,16 +4315,32 @@ def _listed_apart(mine: tuple[str, ...], theirs: tuple[str, ...], listings: _Lis
 
 
 def _fold_to_one_name(one: str, other: str) -> bool:
-    """Whether the names ``one`` and ``other`` are one name once NFC-normalized and case-folded, as a disk that ignores case and Unicode's form compares names; a name that isn't valid UTF-8 is compared byte for byte only.
+    """Whether the names ``one`` and ``other`` are one name once folded (`_folded_name`), as a disk that ignores case and Unicode's form may compare names; a name that isn't valid UTF-8 is compared byte for byte only.
 
     cowork's ``foldToOneName`` and cowork-server's ``_fold_to_one_name``
-    compare two names the same way.
+    fold two names the same way.
     """
     try:
-        folded = [unicodedata.normalize("NFC", os.fsencode(name).decode("utf-8")).casefold() for name in (one, other)]
+        texts = [os.fsencode(name).decode("utf-8") for name in (one, other)]
     except UnicodeDecodeError:
         return one == other
-    return folded[0] == folded[1]
+    return _folded_name(texts[0]) == _folded_name(texts[1])
+
+
+def _folded_name(name: str) -> str:
+    """``name`` NFC-normalized, then in lower case, upper case and lower case again, with no locale, then NFC-normalized again.
+
+    Two names that ``str.casefold`` takes as one name fold to one name here
+    too, and so does a dotless i (U+0131) with i and I, which
+    ``str.casefold`` keeps apart, though an ntfs3 disk or a CIFS share
+    mounted with nocase may find one entry by either, since ``ı`` is ``I``
+    in upper case. So the start gate refuses a little more, and never less,
+    than a comparison by ``str.casefold`` would. TypeScript's
+    ``toLowerCase`` and ``toUpperCase`` give the same fold with no table of
+    their own, so cowork's start gate folds each name as this one does
+    (tests/fixtures/fold_to_one_name.json).
+    """
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", name).lower().upper().lower())
 
 
 def _shown_in_one_line(path: str) -> str:
@@ -4400,17 +4416,18 @@ def _tops_the_listing_leaves_open(folder: str, name: str, entries: list[str], li
     table names ``ANTON~1`` while the folder lists ``.anton``, which may sit
     on any entry there; and a listing that fails, as for a folder the user
     may search but not list. A name the listing shows byte for byte isn't
-    that entry alone where it is a top's own name once both are
-    NFC-normalized and case-folded (`_fold_to_one_name`): a CIFS share
-    mounted with nocase over a server that keeps case, or an ntfs3 disk
-    mounted with nocase, lists both ``THEIRMOUNT`` and ``theirmount`` and may
-    find the entry a mount sits on by either, so such a name gives that top
-    too. The tops whose own name isn't listed come first, then those whose
-    own name folds to ``name``, and then, where the listing fails or shows
-    no ``name`` at all, the rest (`_LeftOpen.name_unlisted`). A top not
-    given can't be reached by a lookup of ``name`` wherever it sits, so the
-    gate never asks whether ``folder`` holds it (`StartGate.first_held`).
-    The walk lists each folder once (`_listed`).
+    that entry alone where it folds to a top's own name
+    (`_fold_to_one_name`): a CIFS share mounted with nocase over a server
+    that keeps case, or an ntfs3 disk mounted with nocase, lists both
+    ``THEIRMOUNT`` and ``theirmount``, or ``mine`` and ``mıne`` with a
+    dotless i, and may find the entry a mount sits on by either, so such a
+    name gives that top too. The tops whose own name isn't listed come
+    first, then those whose own name folds to ``name``, and then, where
+    the listing fails or shows no ``name`` at all, the rest
+    (`_LeftOpen.name_unlisted`). A top not given can't be reached by a
+    lookup of ``name`` wherever it sits, so the gate never asks whether
+    ``folder`` holds it (`StartGate.first_held`). The walk lists each
+    folder once (`_listed`).
     """
     if not entries:
         return []
@@ -4459,7 +4476,7 @@ def _resolve_beside_others_fuse(path: Path, gate: StartGate) -> _GateReach:
     that holds a top as an entry, whatever spelling of its path the walk
     took (`StartGate.first_held`), the walk goes on only with a name the
     folder's listing shows byte for byte, that is no such top's own name,
-    even once both are NFC-normalized and case-folded, while the listing
+    even once both are folded (`_fold_to_one_name`), while the listing
     shows each such top's own name byte for byte too
     (`_tops_the_listing_leaves_open`). A top's own name stops the walk at
     that top, and any other case stops it with the top it can't tell the
