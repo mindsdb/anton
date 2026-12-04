@@ -1045,35 +1045,51 @@ def test_another_spelling_of_the_folder_that_holds_another_accounts_fuse_mount_r
     assert refused.value.strerror == _refused_on_others_fuse(top=top, folder=gated)
 
 
-@pytest.mark.parametrize("top_at", ["inside-the-rest", "beside-the-rest"])
-def test_a_walk_that_ends_early_in_a_folder_spelled_another_way_counts_the_tops_that_folder_holds_below_it(
-    tmp_path, linux_table, monkeypatch, top_at
-):
-    """The gated folder ``X/SHARE/locked/anton``, where the user may not search ``locked``, and the table names another account's mount at ``X/share/locked/anton/sub``, which the disk finds by either spelling.
+#: Where another account's mount sits, by its path below the last folder an
+#: early-ended walk stood in, joined to the walk's spelling of that folder:
+#: above the rest of the path, at it, inside it or beside it.
+_TOPS_BY_THE_REST = {
+    "above-the-rest": ("home", "user"),
+    "at-the-rest": ("home", "user", ".anton"),
+    "inside-the-rest": ("home", "user", ".anton", "sub"),
+    "beside-the-rest": ("home", "other", "sub"),
+}
 
-    The walk ends early at ``anton``, as every lookup of the user's ends
+
+@pytest.mark.parametrize("below", _TOPS_BY_THE_REST.values(), ids=_TOPS_BY_THE_REST.keys())
+def test_a_walk_that_ends_early_in_a_folder_spelled_another_way_counts_the_tops_that_folder_holds_below_it(
+    tmp_path, linux_table, monkeypatch, below
+):
+    """The gated folder ``X/SHARE/locked/home/user/.anton``, where the user may not search ``locked``, and the table names another account's mount below ``X/share/locked``, which the disk finds by either spelling.
+
+    The walk ends early at ``home``, as every lookup of the user's ends
     there, and judged the rest of the path by its names alone, so it took
-    ``X/SHARE/locked/anton`` for no folder that holds ``X/share/...`` and
-    let the start go on, though the mount sits inside the gated folder. It
-    now takes each top that ``X/SHARE/locked``, the last folder it stood
-    in, holds, by the names of the top's path below that folder joined to
-    the walk's own spelling, ``X/SHARE/locked/anton/sub``, which sits
-    inside the gated folder, so the start is refused, naming the mount. A
-    mount at ``X/share/locked/other`` sits beside the gated folder, and the
-    start goes on. cowork's gate counts such a top the same way.
+    ``X/SHARE/locked/home`` for no folder that holds ``X/share/...`` and
+    let the start go on, though the mount sits at, above or inside the
+    gated folder. It now takes each top that ``X/SHARE/locked``, the last
+    folder it stood in, holds, by the names of the top's path below that
+    folder joined to the walk's own spelling. A mount at
+    ``X/share/locked/home/user``, above the gated folder, at
+    ``X/share/locked/home/user/.anton``, or inside it, then sits at, above
+    or inside the gated folder, so the start is refused, naming the mount.
+    A mount at ``X/share/locked/home/other/sub`` sits beside the gated
+    folder, and the start goes on. Each mount sits two names or more below
+    the folder the walk ended in, so the check of that folder's entries,
+    which meets a mount at the next name, never sees it. cowork's and
+    cowork-server's gates count such a top the same way.
     """
     from anton.utils.private_dir import StartRefused
 
     base = Path(os.path.realpath(tmp_path))
-    top = base / "share" / "locked" / ("anton" if top_at == "inside-the-rest" else "other") / "sub"
+    top = base.joinpath("share", "locked", *below)
     top.mkdir(parents=True)
-    gated = base / "SHARE" / "locked" / "anton"
+    gated = base / "SHARE" / "locked" / "home" / "user" / ".anton"
     linux_table(_table(_fuse_line(40, str(top), uid=os.getuid() + 1)))
     _no_look_at_or_below(monkeypatch, top)
     _lookups_find(monkeypatch, base / "SHARE", base / "share")
-    _lookup_fails(monkeypatch, gated, errno.EACCES)
+    _lookup_fails(monkeypatch, base / "SHARE" / "locked" / "home", errno.EACCES)
 
-    if top_at == "beside-the-rest":
+    if "other" in below:
         _gate_folder(gated)
         return
     with pytest.raises(StartRefused) as refused:
@@ -1103,6 +1119,41 @@ def test_a_listing_that_fails_in_the_folder_that_holds_another_accounts_fuse_mou
 
     assert refused.value.filename == str(top)
     assert refused.value.strerror == _refused_by_the_listing(top=top, folder="~/.anton")
+
+
+def test_a_mount_on_the_next_name_is_named_before_one_a_failed_listing_leaves_open_in_a_folder_spelled_another_way(
+    tmp_path, linux_table, monkeypatch
+):
+    """The gated folder ``X/B/.anton``, where the disk finds ``X/b`` by ``B`` and the user may search ``B`` but not list it, and the table names another account's mounts at ``X/b/.anton`` and ``X/b/mnt``.
+
+    The walk stands in ``B``, which holds both, and its next name,
+    ``.anton``, is the first mount's own name, so the start is refused by
+    the mount on the way, in the words for a mount at, above or inside the
+    gated folder, naming ``X/b/.anton``. The failed listing leaves open
+    whether ``.anton`` finds ``mnt``'s entry too, but the gate takes a top
+    the next name sits on before such a top (`StartGate.first_held`), so the
+    refusal names the mount that sits on the way rather than one that may.
+    """
+    from anton.utils.private_dir import StartRefused
+
+    base = Path(os.path.realpath(tmp_path))
+    on_it = base / "b" / ".anton"
+    beside = base / "b" / "mnt"
+    on_it.mkdir(parents=True)
+    beside.mkdir()
+    gated = base / "B" / ".anton"
+    linux_table(
+        _table(_fuse_line(40, str(on_it), uid=os.getuid() + 1), _fuse_line(41, str(beside), uid=os.getuid() + 1))
+    )
+    _no_look_at_or_below(monkeypatch, on_it, beside)
+    _lookups_find(monkeypatch, base / "B", base / "b")
+    _listing_of(monkeypatch, base / "B", PermissionError(errno.EACCES, os.strerror(errno.EACCES)))
+
+    with pytest.raises(StartRefused) as refused:
+        _gate_folder(gated)
+
+    assert refused.value.filename == str(on_it)
+    assert refused.value.strerror == _refused_on_others_fuse(top=on_it, folder=gated)
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root lists every folder")
@@ -1645,6 +1696,25 @@ def test_another_accounts_fuse_mount_on_another_entry_the_folder_lists_lets_the_
     """A name the folder lists byte for byte is that entry, so another account's mount on its own folder beside ``~/.anton``, such as ``~/shared``, whose name the folder lists too, lets the start go on."""
     (start_here.home / "shared").mkdir()
     linux_table(_table(_fuse_line(40, str(start_here.home / "shared"), uid=os.getuid() + 1)))
+
+    _gate([])
+
+
+def test_another_accounts_fuse_mount_in_a_folder_whose_name_only_starts_with_dot_anton_lets_the_start_go_on(
+    start_here, linux_table, monkeypatch
+):
+    """The table names another account's mount at ``~/.antonx/mnt``, in a folder beside ``~/.anton`` whose name starts with ``.anton``.
+
+    The gate compares the two paths a name at a time, and the home folder
+    lists ``.anton`` and ``.antonx`` byte for byte, so ``~/.antonx`` is no
+    folder at, above or inside ``~/.anton``, and the start goes on, with no
+    look at the mount. A gate that took a top for one a folder holds by its
+    path's text alone would refuse this start.
+    """
+    top = start_here.home / ".antonx" / "mnt"
+    top.mkdir(parents=True)
+    linux_table(_table(_fuse_line(40, str(top), uid=os.getuid() + 1)))
+    _no_look_at_or_below(monkeypatch, top)
 
     _gate([])
 
