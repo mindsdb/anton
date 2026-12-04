@@ -991,7 +991,10 @@ def lint_changed_artifact_files(
         if files is None or files == files_before:
             continue
 
-        artifact_dir = store.folder_for(slug)
+        try:
+            artifact_dir = store.folder_for(slug)
+        except ValueError:
+            continue  # a folder linked from outside the root is not checked
         for rel, stamp in files.stamps.items():
             path = artifact_dir / rel
             if path.suffix.lower() == ".html":

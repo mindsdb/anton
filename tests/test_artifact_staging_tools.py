@@ -832,3 +832,33 @@ async def test_a_streamed_cell_with_no_result_still_drops_a_lost_staged_copy(tmp
 
     assert not staging.is_marked(slug)
     assert any("lost its checked-out folder" in str(content) for content in results)
+
+
+async def test_without_staging_a_linked_artifact_folder_does_not_stop_the_other_pages_checks(tmp_path, root, monkeypatch):
+    from anton.core.artifacts import ArtifactStore
+    from anton.core.tools import tool_handlers
+    from anton.core.tools.tool_handlers import snapshot_existing_artifacts
+
+    session = FakeSession(root)
+    slug = ArtifactStore(root).create(name="Mine", description="d", type="html-app", primary="index.html").slug
+    (root / slug / "index.html").write_text("<p>old</p>")
+    other = tmp_path / "other"
+    outside = other / ArtifactStore(other).create(name="Linked", description="d", type="html-app").slug
+    (outside / "index.html").write_text("<p>old</p>")
+    (root / "linked").symlink_to(outside, target_is_directory=True)
+    store = tool_handlers.resolve_artifact_store(session)
+    before = snapshot_existing_artifacts(store)
+    assert "linked" in before
+    (root / slug / "index.html").write_text("<p>new</p>")
+    (outside / "index.html").write_text("<p>new</p>")
+    checked: list[str] = []
+
+    def fake_check_pages(store, pages, **kwargs):
+        checked.extend(page.slug for page in pages)
+        return tool_handlers.ArtifactLint()
+
+    monkeypatch.setattr(tool_handlers, "_check_pages", fake_check_pages)
+
+    await tool_handlers.check_cell_artifacts(session, store=store, before=before, cell_error="")
+
+    assert checked == [slug]
