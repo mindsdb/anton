@@ -229,7 +229,9 @@ class ArtifactStore:
         if not self._root.is_dir():
             return
         for child in self._root.iterdir():
-            if child.name in staged:
+            # A dot name is never a slug: the server's `.commit-new-*` folders
+            # exist only while a commit runs.
+            if child.name in staged or child.name.startswith("."):
                 continue
             try:
                 is_dir = child.is_dir()

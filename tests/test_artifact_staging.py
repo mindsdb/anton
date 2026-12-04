@@ -554,6 +554,16 @@ def test_without_staging_the_store_is_unchanged(shared):
     assert not (shared / slug).exists()
 
 
+def test_folders_skip_dot_names_in_the_shared_root(shared, staging):
+    slug = _existing(shared)
+    temporary = shared / ".commit-new-1234"  # the server's folder while a commit runs
+    temporary.mkdir()
+    (temporary / "metadata.json").write_text((shared / slug / "metadata.json").read_text())
+
+    assert dict(ArtifactStore(shared, staging=staging).iter_folders()) == {slug: shared / slug}
+    assert dict(ArtifactStore(shared).iter_folders()) == {slug: shared / slug}
+
+
 def test_changes_after_checkout_name_written_new_and_deleted_files(staging, tmp_path):
     source = _shared_artifact(tmp_path / "shared")
     folder = staging.checkout(source, "sales-a1b2c3d4").folder
