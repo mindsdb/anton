@@ -253,6 +253,73 @@ def test_the_refusal_shows_a_projects_dot_anton_in_the_home_folder_from_home(
     assert refused.value.strerror == _refused_on_others_fuse(top=top, folder=shown)
 
 
+@pytest.mark.parametrize(
+    ("given", "shown"),
+    [("{home}/../v", "{home}/../v/.anton"), ("{home}/a/../b", "~/b/.anton")],
+    ids=["steps-out-of-the-home", "stays-in-the-home"],
+)
+def test_the_refusal_shows_a_folder_option_with_a_dotdot_step_as_cowork_shows_it(
+    tmp_path, linux_table, monkeypatch, given, shown
+):
+    """``--folder`` may hold a ``..`` step, which the start keeps as it reads for the gate to follow.
+
+    The refusal showed ``/home/u/../v/.anton`` as ``~/../v/.anton``, which
+    reads as a folder in the home, and ``/home/u/a/../b/.anton`` as
+    ``~/a/../b/.anton``. It now takes each step by name, as cowork's
+    ``shownFromHome`` does: a folder the steps lead out of the home is shown
+    in full, as it reads, and one they keep in the home is shown from ``~``.
+    """
+    from anton.utils.private_dir import StartRefused
+
+    base = Path(os.path.realpath(tmp_path))
+    home = base / "home" / "u"
+    for folder in (
+        home / ".anton",
+        home / "a",
+        home / "b" / ".anton" / "memory",
+        base / "home" / "v" / ".anton" / "memory",
+    ):
+        folder.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(home)
+    given, shown = given.format(home=home), shown.format(home=home)
+    top = Path(os.path.normpath(given)) / ".anton" / "memory"
+    linux_table(_table(_fuse_line(40, str(top), uid=os.getuid() + 1)))
+
+    with pytest.raises(StartRefused) as refused:
+        _gate(["--folder", given, "chat"])
+
+    assert refused.value.filename == str(top)
+    assert refused.value.strerror == _refused_on_others_fuse(top=top, folder=shown)
+
+
+@pytest.mark.parametrize(
+    ("path", "shown"),
+    [
+        ("{home}", "~"),
+        ("{home}/./proj/.anton", "~/proj/.anton"),
+        ("{home}/x/../../etc/.anton", "{home}/x/../../etc/.anton"),
+        ("{home}/../{name}-other/.anton", "{home}/../{name}-other/.anton"),
+        ("/elsewhere/.anton", "/elsewhere/.anton"),
+    ],
+    ids=[
+        "the-home-itself",
+        "a-dot-step",
+        "steps-out-past-the-home",
+        "a-sibling-whose-name-starts-with-the-homes",
+        "outside",
+    ],
+)
+def test_a_folder_is_shown_from_home_only_where_its_steps_keep_it_in_the_home(tmp_path, monkeypatch, path, shown):
+    """The gate's refusal names a folder from ``~`` only where it is in the home folder once each step is taken by name, as cowork's ``shownFromHome`` names it."""
+    from anton.entry import _shown_from_home
+
+    home = Path(os.path.realpath(tmp_path)) / "u"
+    monkeypatch.setenv("HOME", str(home))
+
+    assert _shown_from_home(Path(path.format(home=home, name=home.name))) == shown.format(home=home, name=home.name)
+
+
 @pytest.mark.parametrize("owner", ["the-user", "root", "an-administrator"])
 @pytest.mark.parametrize("where", ["at", "above", "inside"])
 def test_a_fuse_mount_of_the_users_roots_or_an_administrators_lets_the_start_go_on(

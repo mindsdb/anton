@@ -66,14 +66,24 @@ def start_folders(args: list[str]) -> list[tuple[Path, str]]:
 def _shown_from_home(path: Path) -> str:
     """The absolute path ``path`` as the start gate's refusal shows it: from ``~`` where it is in the home folder, else in full.
 
-    It compares the paths as they read, as cowork-server's
-    ``shown_from_home`` and cowork's ``shownFromHome`` do, so their gates
-    and this one show a folder the same way.
+    It compares the two paths as cowork's ``shownFromHome`` does, by their
+    text with each ``.`` and ``..`` step taken by name and nothing looked
+    up (`os.path.relpath`, as Node's ``path.relative`` takes them), so the
+    two gates show a folder the user names the same way. A ``--folder`` may
+    hold such a step: ``/home/u/a/../b/.anton`` is shown as
+    ``~/b/.anton``, and ``/home/u/../v/.anton``, which the steps lead out of
+    the home folder, is shown in full, as it reads. cowork-server's
+    ``shown_from_home`` takes the paths as they read, with no step taken,
+    so it shows a path the same way unless the path holds such a step.
     """
     try:
-        relative = path.relative_to(Path.home()).as_posix()
+        relative = os.path.relpath(path, Path.home())
     except ValueError:
+        # On Windows, a path on another drive than the home folder's.
         return str(path)
+    if relative == os.pardir or relative.startswith(os.pardir + os.sep) or os.path.isabs(relative):
+        return str(path)
+    relative = Path(relative).as_posix()
     return "~" if relative == "." else f"~/{relative}"
 
 
