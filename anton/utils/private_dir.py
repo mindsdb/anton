@@ -4062,6 +4062,7 @@ class StartGate:
     that was mounted before the start. It asks nothing of a mount the table
     lists: it looks a name up only in a folder no such mount holds, and in a
     folder that holds one only by a name the folder lists byte for byte
+    that isn't the mount's own name, even once both are folded
     (`_resolve_beside_others_fuse`). Off the walk's way it looks only at an
     entry of a folder on that way, where the walk's way and a top's way part
     there and the folder's listing can't tell the two names apart, at most
@@ -4070,8 +4071,8 @@ class StartGate:
     at all (`first_held`). The checks each reader and writer makes stay, as
     a second line, for a mount made after the gate read the table.
     cowork-server's ``StartGate`` and cowork's ``FuseMountsSync`` keep the
-    placed tops, ``seen`` and ``walked`` too. Their ``seen`` keeps no look
-    that failed, which they make again at each compare that needs it.
+    same state: the placed tops, ``seen`` and ``walked``, with a look that
+    failed kept in ``seen`` for the rest of the start, as here.
     """
 
     #: The mount points of the FUSE mounts another account made, as the kernel resolves them.
