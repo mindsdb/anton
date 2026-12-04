@@ -1610,6 +1610,37 @@ def test_a_failed_look_refuses_the_start_only_where_no_folders_walk_is_refused_b
     assert looks == [str(way.bob)]
 
 
+def test_a_failed_look_on_the_way_gives_way_to_a_mount_the_folders_own_path_shows_inside_it(
+    tmp_path, linux_table, monkeypatch
+):
+    """The walk of ``~/.anton`` stands in the home folder, which doesn't list ``mnt``, where the table names another account's mount at ``bob/mnt`` beside it in a folder the user may search but not list, and the look at ``bob`` fails with EIO; that account's other mount sits inside ``~/.anton`` itself.
+
+    The failed look ended the walk, and the gate refused the start with
+    words that say only to start anton again, while the mount inside
+    ``~/.anton``, which the folder's own path shows with no look, stays. It
+    now refuses the start by that mount, named, with the command that
+    unmounts it.
+    """
+    from anton.utils.private_dir import StartRefused
+
+    way = _bobs_mount_off_the_way(tmp_path, monkeypatch)
+    beside = way.bob / "mnt"
+    beside.mkdir()
+    inside = way.home / ".anton" / "sub"
+    inside.mkdir()
+    linux_table(
+        _table(_fuse_line(40, str(beside), uid=os.getuid() + 1), _fuse_line(41, str(inside), uid=os.getuid() + 1))
+    )
+    _listing_of(monkeypatch, way.base, PermissionError(errno.EACCES, os.strerror(errno.EACCES)))
+    _lookup_fails(monkeypatch, way.bob, errno.EIO)
+
+    with pytest.raises(StartRefused) as refused:
+        _gate([])
+
+    assert refused.value.filename == str(inside)
+    assert refused.value.strerror == _refused_on_others_fuse(top=inside, folder="~/.anton")
+
+
 def test_another_accounts_fuse_mount_on_another_entry_the_folder_lists_lets_the_start_go_on(start_here, linux_table):
     """A name the folder lists byte for byte is that entry, so another account's mount on its own folder beside ``~/.anton``, such as ``~/shared``, whose name the folder lists too, lets the start go on."""
     (start_here.home / "shared").mkdir()
