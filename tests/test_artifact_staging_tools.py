@@ -171,7 +171,7 @@ async def test_update_artifact_reports_a_document_it_cannot_check_out(session, r
     assert outcome.ok is False and outcome.reason == "checkout_document"
 
 
-@pytest.mark.parametrize("tool", ["update", "generate", "edit", pytest.param("checkout", marks=pytest.mark.skip(reason="needs the checkout tool"))])
+@pytest.mark.parametrize("tool", ["update", "generate", "edit", "checkout"])
 async def test_early_refusal_with_staging_copies_nothing(session, root, staging, tool):
     import importlib
 
@@ -230,3 +230,94 @@ async def test_generate_artifact_checks_out_an_existing_slug_before_it_runs(sess
 
     assert staging.is_marked(slug)
     assert seen["folder"] == staging.root / slug
+
+
+async def test_checkout_artifact_returns_the_writable_folder_and_its_files(session, root, staging):
+    from anton.core.artifacts import ArtifactStore
+    from anton.core.tools.artifact_staging import handle_checkout_artifact
+
+    slug = ArtifactStore(root).create(name="Sales", description="d", type="dataset", primary="data.csv").slug
+    (root / slug / "data.csv").write_text("a,b")
+    os.symlink(root / slug / "data.csv", root / slug / "latest.csv")
+
+    outcome = await handle_checkout_artifact(session, {"slug": slug})
+
+    assert outcome.ok
+    assert str(staging.root / slug) in outcome.content
+    assert "primary: data.csv" in outcome.content and "data.csv" in outcome.content
+    assert "latest.csv" in outcome.content and "links and special files" in outcome.content
+    assert staging.is_marked(slug)
+
+
+async def test_checkout_artifact_refuses_another_members_artifact_before_copying(session, root, staging):
+    from anton.core.artifacts import ArtifactStore
+    from anton.core.tools.artifact_staging import handle_checkout_artifact
+
+    slug = ArtifactStore(root).create(name="Theirs", description="d", type="dataset").slug
+    session._foreign_artifacts = frozenset({slug})
+
+    outcome = await handle_checkout_artifact(session, {"slug": f"./{slug}"})
+
+    assert not outcome.ok and outcome.reason == "artifact_read_only"
+    assert outcome.content == "You can't change 'Theirs' here; you can read it."
+    assert not staging.is_marked(slug)
+
+
+@pytest.mark.parametrize("prepare, reason", [
+    (lambda root, slug: (root / slug / "doc.cdoc.json").write_text("{}"), "checkout_document"),
+    (None, "artifact_not_found"),
+])
+async def test_checkout_artifact_refusals(session, root, prepare, reason):
+    from anton.core.artifacts import ArtifactStore
+    from anton.core.tools.artifact_staging import handle_checkout_artifact
+
+    slug = ArtifactStore(root).create(name="Doc", description="d", type="document").slug
+    if prepare is not None:
+        prepare(root, slug)
+    else:
+        slug = "missing-00000000"
+
+    outcome = await handle_checkout_artifact(session, {"slug": slug})
+
+    assert not outcome.ok and outcome.reason == reason
+
+
+async def test_checkout_artifact_needs_a_staging_area(root):
+    from anton.core.tools.artifact_staging import handle_checkout_artifact
+
+    outcome = await handle_checkout_artifact(FakeSession(root), {"slug": "x"})
+
+    assert not outcome.ok and outcome.reason == "store_unavailable"
+
+
+async def test_a_staging_turn_offers_checkout_and_the_rule(tmp_path, monkeypatch):
+    from anton.cloud_turn.session import _STAGING_RULE
+
+    _no_staging_env(monkeypatch)
+    built = _cloud_session(tmp_path, monkeypatch, artifact_staging=True)
+
+    names = {tool["name"] for tool in built._build_tools()}
+    assert "checkout_artifact" in names
+    assert _STAGING_RULE in await built._build_system_prompt()
+
+
+async def test_a_turn_without_staging_has_neither(tmp_path, monkeypatch):
+    from anton.cloud_turn.session import _STAGING_RULE
+
+    built = _cloud_session(tmp_path, monkeypatch)
+
+    assert "checkout_artifact" not in {tool["name"] for tool in built._build_tools()}
+    assert _STAGING_RULE not in await built._build_system_prompt()
+
+
+async def test_a_new_turn_keeps_what_an_earlier_turn_left_in_staging(tmp_path, monkeypatch):
+    _no_staging_env(monkeypatch)
+    leftover = tmp_path / ".anton" / "artifact-staging"
+    (leftover / "old-1").mkdir(parents=True)
+    (leftover / ".manifest").mkdir()
+    (leftover / ".manifest" / "old-1").write_text("")
+
+    built = _cloud_session(tmp_path, monkeypatch, artifact_staging=True)
+
+    assert built._artifact_staging.marked_slugs() == ["old-1"]
+    assert (leftover / "old-1").is_dir()

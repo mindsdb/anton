@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import functools
 import inspect
@@ -76,3 +77,66 @@ def committing(handler):
             yield with_lines(held, lines)
 
     return run
+
+
+async def handle_checkout_artifact(session, tc_input: dict) -> ToolOutcome:
+    """Copy an existing artifact into this turn's staging area and say where to write."""
+    from anton.core.artifacts.staging import CheckoutRefused
+    from anton.core.tools.tool_handlers import (
+        FOREIGN_ARTIFACT_REASON,
+        foreign_artifact_refusal,
+        foreign_artifacts_of,
+        resolve_artifact_store,
+    )
+
+    store = resolve_artifact_store(session)
+    if store is None or store.staging is None:
+        return ToolOutcome(content="Artifact staging is not available in this session.", ok=False,
+                           reason="store_unavailable")
+    slug = str(tc_input.get("slug") or "").strip()
+    if not slug:
+        return ToolOutcome(content="Error: `slug` is required.", ok=False, reason="missing_slug")
+    artifact = store.read_metadata(slug)
+    if artifact is None:
+        return ToolOutcome(content=f"Error: no artifact found for slug `{slug}`.", ok=False,
+                           reason="artifact_not_found")
+    if artifact.slug in foreign_artifacts_of(session):
+        return ToolOutcome(content=foreign_artifact_refusal(artifact.name, tool="checkout_artifact"), ok=False,
+                           reason=FOREIGN_ARTIFACT_REASON)
+    try:
+        result = await asyncio.to_thread(store.checkout, artifact.slug)
+    except CheckoutRefused as exc:
+        return ToolOutcome(content=f"Error: {exc}", ok=False, reason=exc.reason)
+    opened = await asyncio.to_thread(store.open, artifact.slug) or artifact
+    names = [f.path for f in opened.files]
+    files = ", ".join(names[:50]) + (f" and {len(names) - 50} more" if len(names) > 50 else "") or "none yet"
+    lines = [
+        f"Checked out `{artifact.slug}` ({opened.name}). Write its files under: {result.folder}"
+        + (f" (primary: {opened.primary})" if opened.primary else ""),
+        f"Files: {files}",
+    ]
+    if result.skipped:
+        lines.append(f"Not copied: {', '.join(result.skipped)} (links and special files are not saved).")
+    return ToolOutcome(content="\n".join(lines), ok=True)
+
+
+@functools.cache
+def checkout_artifact_tool():
+    from anton.core.tools.tool_defs import ToolDef
+
+    return ToolDef(
+        name="checkout_artifact",
+        description=(
+            "Make an existing artifact writable in this turn and get the folder to write it in. The project's "
+            "artifact folders are read-only here: before you change an existing artifact's files in a "
+            "scratchpad cell, call this and write only under the folder it returns. create_artifact, "
+            "generate_artifact, generate_image, update_artifact and edit_artifact do it for you.\n\n"
+            "Inputs:\n- `slug`: the artifact's slug."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {"slug": {"type": "string", "description": "The artifact's slug."}},
+            "required": ["slug"],
+        },
+        handler=handle_checkout_artifact,
+    )

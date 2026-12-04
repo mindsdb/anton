@@ -989,6 +989,20 @@ def foreign_artifacts_rule(foreign: frozenset[str]) -> str:
     return f"\n\n{_FOREIGN_ARTIFACTS_RULE}" if foreign else ""
 
 
+_STAGING_RULE = (
+    "Artifact folders are read-only in this turn. Before you change an existing artifact's files in a "
+    "scratchpad cell, call `checkout_artifact(slug)` and write only under the folder it returns; "
+    "create_artifact, generate_artifact, generate_image, update_artifact and edit_artifact do this for you. "
+    "A folder path from an earlier turn may be gone: call `checkout_artifact` again. When a tool says "
+    "\"Not saved\", the change did not reach the artifact: tell the user."
+)
+
+
+def staging_rule(enabled: bool) -> str:
+    """The prompt suffix for a turn that writes artifacts through staging; empty otherwise."""
+    return f"\n\n{_STAGING_RULE}" if enabled else ""
+
+
 def _connector_usage_notes(connectors: dict | None) -> dict[str, str]:
     """engine -> usage notes from the turn's `connectors` block.
 
@@ -1202,6 +1216,11 @@ def build_cloud_chat_session(
         if report_tool.name not in tool_allowlist:
             extra_tools.append(report_tool)
             tool_allowlist |= {report_tool.name}
+    if request.artifact_staging:
+        from anton.core.tools.artifact_staging import checkout_artifact_tool
+
+        extra_tools.append(checkout_artifact_tool())
+        tool_allowlist |= {checkout_artifact_tool().name}
 
     # Tools the host runs, offered only with a bridge to carry their answers.
     # A name another tool of this turn has, or one core may register, is
@@ -1266,6 +1285,7 @@ def build_cloud_chat_session(
                 (f"{custom_api_notes}\n\n" if custom_api_notes else "")
                 + (_POD_PROMPT_SUFFIX_WITH_TEMPLATES if connector_drafts is not None else _POD_PROMPT_SUFFIX)
                 + foreign_artifacts_rule(request.foreign_artifacts)
+                + staging_rule(request.artifact_staging)
                 + render_always_on_skills(_always_on_skills(turn_skills))
             ),
         ),
