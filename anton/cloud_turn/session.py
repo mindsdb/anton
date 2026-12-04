@@ -1216,6 +1216,15 @@ def build_cloud_chat_session(
         tool_allowlist |= {p.name for p in proxies}
 
     custom_api_notes = render_custom_api_notes(request.custom_api, request.connectors)
+    staging_root = None
+    if request.artifact_staging:
+        from anton.core.artifacts.staging_contract import STAGING_ENV, STAGING_RELPATH
+
+        staging_root = Path(base) / STAGING_RELPATH
+        # The cell's process maps `.anton/artifacts/<slug>` into staging
+        # (`anton/core/backends/local.py`); one turn runs per pod process.
+        os.environ[STAGING_ENV] = str(staging_root)
+
     config = ChatSessionConfig(
         llm_client=llm_client,
         settings=settings,
@@ -1272,6 +1281,7 @@ def build_cloud_chat_session(
         preview_checker=preview_checker,    # requests with preview_checks only; None = unverified
         # Other members' artifacts in this project; the artifact tools refuse to change them.
         foreign_artifacts=request.foreign_artifacts,
+        artifact_staging_root=staging_root,
         # Whether cowork renders a tool's message to the user (UI turns do,
         # channel turns do not); only the request can say.
         tool_messages=request.tool_messages,

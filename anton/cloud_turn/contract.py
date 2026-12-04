@@ -1044,6 +1044,11 @@ class TurnRequestV1:
     #: artifact tools refuse to change them and `list_artifacts` marks them.
     #: Empty when the host sends none, so an older host changes nothing.
     foreign_artifacts: frozenset[str] = frozenset()
+    #: The host moves artifacts into the shared folder: write them into the
+    #: conversation's staging area (`anton/core/artifacts/staging.py`).
+    artifact_staging: bool = False
+    #: The host answers `commit_artifacts` during this turn, not only at its end.
+    artifact_commit: bool = False
     #: Engine and display name pairs excluded from this scheduled run.
     scheduled_excluded_connectors: tuple[tuple[str, str], ...] = ()
 
@@ -1097,6 +1102,8 @@ class TurnRequestV1:
             limits=_parse_limits(d.get("limits"), str(d["conversation_id"])),
             host_tools=parse_host_tools(d.get("host_tools"), str(d["conversation_id"])),
             foreign_artifacts=_parse_foreign_artifacts(d.get("foreign_artifacts")),
+            artifact_staging=d.get("artifact_staging") is True,
+            artifact_commit=d.get("artifact_staging") is True and d.get("artifact_commit") is True,
             scheduled_excluded_connectors=_parse_scheduled_exclusions(d.get("scheduled_excluded_connectors")),
         )
 

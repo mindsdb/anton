@@ -154,7 +154,14 @@ def resolve_artifact_store(session: "ChatSession"):
     if workspace is None:
         return None
     from anton.core.artifacts import ArtifactStore
-    return ArtifactStore(workspace.artifacts_dir, read_only_slugs=foreign_artifacts_of(session))
+    from anton.core.artifacts.staging import StagingArea
+
+    staging = getattr(session, "_artifact_staging", None)
+    return ArtifactStore(
+        workspace.artifacts_dir,
+        read_only_slugs=foreign_artifacts_of(session),
+        staging=staging if isinstance(staging, StagingArea) else None,
+    )
 
 
 def _track_artifact(session: "ChatSession", store, slug: str, *, summary: str = "") -> None:

@@ -247,6 +247,16 @@ def _accepts(builder, name: str) -> bool:
     return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
+def acknowledge_staging(wire: Callable[[dict], None], *, staging: bool) -> None:
+    """Tell the host this pod writes artifacts into staging. Sent once, before
+    the model runs, and never rate limited: a host that sees no acknowledgement
+    logs a pod running an anton without staging."""
+    from anton.core.artifacts.staging_contract import STAGING_ACK_PHASE
+
+    if staging:
+        wire({"kind": "progress", "phase": STAGING_ACK_PHASE, "message": ""})
+
+
 def _run_all(callbacks: list[Callable[[], None]]) -> None:
     """Run each callback in order (stdin EOF closes every bridge that waits on it)."""
     for callback in callbacks:
@@ -331,6 +341,7 @@ async def _stream_turn(
     try:
         req = TurnRequestV1.from_json(raw_line)
         bind_contextvars(conversation_id=req.conversation_id)
+        acknowledge_staging(wire, staging=req.artifact_staging)
         build = functools.partial(builder, req)
         if req.interactive and stdin is not None:
             # Before the build: the build is what registers `ask_user`, and a
@@ -342,7 +353,8 @@ async def _stream_turn(
             # answers on stdin (cloud_turn/preview_check.py).
             preview_checks = CloudPreviewChecks(wire)
             build = functools.partial(build, preview_checker=preview_checks)
-        if req.host_tools and stdin is not None and _accepts(builder, "host_tools"):
+        wants_host_tools = bool(req.host_tools) or (req.artifact_staging and req.artifact_commit)
+        if wants_host_tools and stdin is not None and _accepts(builder, "host_tools"):
             # Tools the host runs; their progress and results come back on
             # stdin (cloud_turn/host_tools.py), so there are none without it.
             host_tools = CloudHostTools(wire)

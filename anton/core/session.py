@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+from pathlib import Path
 import functools
 import hashlib
 import httpx2 as httpx
@@ -2098,6 +2099,10 @@ class ChatSessionConfig:
     # artifact tools refuse to change them. Only a host that knows who owns
     # an artifact passes any.
     foreign_artifacts: frozenset[str] = frozenset()
+    # The conversation's artifact staging folder; None writes artifacts in place.
+    artifact_staging_root: Path | None = None
+    # Sends staged changes to the host mid-turn (`anton/cloud_turn/artifact_commit.py`).
+    artifact_committer: object | None = None
 
 
 class ChatSession:
@@ -2134,6 +2139,12 @@ class ChatSession:
         self._settings = config.settings
         self._preview_checker = config.preview_checker
         self._foreign_artifacts = frozenset(config.foreign_artifacts)
+        from anton.core.artifacts.staging import StagingArea
+
+        self._artifact_staging = (
+            StagingArea(config.artifact_staging_root) if config.artifact_staging_root is not None else None
+        )
+        self._artifact_committer = config.artifact_committer
         self._max_tool_rounds = s.max_tool_rounds
         self._max_continuations = s.max_continuations
         self._verify_min_tool_rounds = s.verify_min_tool_rounds

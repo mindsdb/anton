@@ -599,3 +599,31 @@ def test_a_builder_that_takes_no_bridge_still_runs():
         return _FakeSession()
 
     assert _run_turn(TURN, builder)[-1]["kind"] == "turn_completed"
+
+
+class _TextSession(_HostToolSession):
+    """Records the bridge it is built with and only says "done"."""
+
+    async def turn_stream(self, user_input, **kwargs):
+        yield StreamTextDelta(text="done")
+
+
+def test_a_commit_turn_gets_a_host_tools_bridge_and_acknowledges_staging():
+    session = _TextSession()
+    request = {"protocol_version": 1, "conversation_id": "c", "input": "hi",
+               "artifact_staging": True, "artifact_commit": True}
+    events = _run_turn(request, session.builder)
+
+    assert session.bridge is not None
+    acks = [e for e in events if e.get("kind") == "progress" and e.get("phase") == "artifact_staging"]
+    assert len(acks) == 1
+    assert events.index(acks[0]) < next(i for i, e in enumerate(events) if e.get("kind") == "delta")
+
+
+def test_a_turn_without_staging_sends_no_acknowledgement():
+    session = _TextSession()
+    request = {"protocol_version": 1, "conversation_id": "c", "input": "hi"}
+    events = _run_turn(request, session.builder)
+
+    assert session.bridge is None
+    assert not [e for e in events if e.get("phase") == "artifact_staging"]

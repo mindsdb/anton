@@ -555,3 +555,17 @@ def test_a_request_without_foreign_artifacts_names_none():
 def test_foreign_artifacts_that_are_not_a_list_of_strings_name_none():
     for value in ("theirs-2", ["theirs-2", 7], {"theirs-2": True}, None, 5):
         assert _request_with(foreign_artifacts=value).foreign_artifacts == frozenset()
+
+
+def test_staging_fields_default_to_off():
+    request = _request_with()
+    assert (request.artifact_staging, request.artifact_commit) == (False, False)
+
+
+def test_staging_fields_take_only_a_json_true():
+    assert _request_with(artifact_staging=True, artifact_commit=True).artifact_commit is True
+    assert _request_with(artifact_staging="true", artifact_commit=1).artifact_staging is False
+
+
+def test_commit_without_staging_is_off():
+    assert _request_with(artifact_commit=True).artifact_commit is False
