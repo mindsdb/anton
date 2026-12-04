@@ -177,3 +177,22 @@ async def test_a_private_answer_is_a_refusal_not_an_unresolved_host():
     with pytest.raises(McpEgressBlocked) as caught:
         await resolve_public("mcp.example.com", 443, resolver=_resolver("10.0.0.5"))
     assert not isinstance(caught.value, McpHostUnresolved)
+
+
+async def test_egress_transport_refuses_immediately_when_guard_already_refused():
+    import httpx2
+    from anton.core.mcp.egress import EgressGuard
+
+    resolved = False
+
+    async def fail_if_called(host, port):
+        nonlocal resolved
+        resolved = True
+        raise AssertionError("resolver must not be called after refusal")
+
+    guard = EgressGuard(resolver=fail_if_called)
+    guard.refuse(McpEgressBlocked("earlier private address"))
+    transport = guard.transport("mcp.example.com", 443)
+    resp = await transport.handle_async_request(httpx2.Request("POST", "https://mcp.example.com/mcp"))
+    assert resp.status_code == 421
+    assert resolved is False
