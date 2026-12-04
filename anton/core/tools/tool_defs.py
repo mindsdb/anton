@@ -266,15 +266,17 @@ def lean_scratchpad_description(*, internet_research: bool = True, classify: boo
 MEMORIZE_TOOL = ToolDef(
     name="memorize",
     description=(
-        "Save reusable rules, facts, or user profile info to long-term memory.\n"
+        "Save reusable rules, facts, or user profile info to long-term memory, "
+        "and anything the user asks you to remember.\n"
         "Kinds: `always` (do always), `never` (do never), `when` (conditional rule), "
         "`lesson` (factual knowledge), `profile` (who the user is). An instruction on how to "
         "answer or work is a rule, not a profile entry.\n"
         "Scope: a rule given in a project is 'project', even when it says 'always' "
         "(e.g. 'Always show amounts in EUR' is 'project'). Choose 'global' only when the user "
         "says it applies to all their projects, for general knowledge that holds in any project "
-        "(such as a library quirk), or for `profile` (always global). Never store "
-        "point-in-time query answers, specific numbers, or one-off results that can go stale."
+        "(such as a library quirk), or for `profile` (always global). Unless the user asks "
+        "you to remember them, never store point-in-time query answers, specific numbers, "
+        "or one-off results that can go stale."
     ),
     input_schema={
         "type": "object",
