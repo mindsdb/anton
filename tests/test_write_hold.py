@@ -493,7 +493,7 @@ async def test_the_tool_is_offered_with_the_relay_and_a_way_to_ask(make_session)
     [tool] = [t for t in session.tool_registry.get_tool_defs() if t.name == "approve_held_write"]
     assert tool.input_schema["required"] == ["pending_id"]
     assert "428" in tool.description and "held_for_approval" in tool.description
-    assert "nothing was written" in tool.description and "A person must approve" in tool.description
+    assert "nothing was written" in tool.description and "only user Approve sends the request" in tool.description
 
 
 class _PathOnly(_Elicitor):

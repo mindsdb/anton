@@ -1,12 +1,8 @@
 ---
 name: public-data-sources
 description: 'Recall BEFORE fetching public news, market, economic, or world data
-  from the scratchpad. Catalog of free, open, no-API-key data endpoints and URL
-  patterns — news RSS (Google News, Reuters, AP, BBC, NPR), financial/market
-  (yfinance, FRED, CoinGecko), economic/global (World Bank, OECD, exchange rates),
-  and social/sentiment (Reddit, HackerNews) — plus how to layer them for "state of
-  affairs" and country dashboards. When in doubt about where to get free live data,
-  recall it.'
+  in the scratchpad: free no-API-key endpoints for news RSS, yfinance, FRED,
+  CoinGecko, World Bank, OECD, FX, Reddit, and HackerNews.'
 metadata:
   display_name: Public data & world-event sources
   provenance: builtin
