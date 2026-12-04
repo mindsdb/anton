@@ -16,6 +16,7 @@ from anton.core.backends.wire import (
     CELL_TRACE_MARKER,
     CLASSIFY_ENV,
     ARTIFACTS_ROOT_ENV,
+    ARTIFACTS_STAGING_ENV,
     EXPLAINABILITY_QUERIES_NAME,
     IMAGE_MARKER,
     IMAGE_MODEL_ENV,
@@ -930,17 +931,14 @@ if _scratchpad_model:
         def _pad_path(value):
             """A path argument as an absolute path, mapped like the host tool's `_image_path`:
             `.anton/artifacts/...` under the artifacts root (a cloud pod's mount), else the workspace."""
-            from pathlib import Path as _Path
+            from anton.core.artifacts.staging import map_pad_path
 
-            text = os.fspath(value)
-            path = _Path(text).expanduser()
-            if path.is_absolute():
-                return path
-            parts = _Path(text.replace("\\", "/")).parts
-            artifacts_root = os.environ.get(ARTIFACTS_ROOT_ENV)
-            if artifacts_root and parts[:2] == (".anton", "artifacts"):
-                return _Path(artifacts_root).joinpath(*parts[2:])
-            return _Path(_resolved_workspace() or os.getcwd()) / path
+            return map_pad_path(
+                os.fspath(value),
+                artifacts_root=os.environ.get(ARTIFACTS_ROOT_ENV),
+                staging_root=os.environ.get(ARTIFACTS_STAGING_ENV),
+                workspace=_resolved_workspace() or os.getcwd(),
+            )
 
         def generate_image(prompt, *, size=None, quality=None, reference_images=None, path=None):
             """Generate one image with the configured image model, save it, return its path.
@@ -1040,9 +1038,14 @@ if _scratchpad_model:
             # An image artifact of its own, like the tool's: the artifacts
             # folder is the one every host keeps and shows, where a cloud
             # pod's workspace may be a copy nothing syncs back.
+            from anton.core.artifacts.staging import StagingArea
             from anton.core.artifacts.store import ArtifactStore
 
-            store = ArtifactStore(str(_pad_path(".anton/artifacts")))
+            staging_root = os.environ.get(ARTIFACTS_STAGING_ENV)
+            store = ArtifactStore(
+                str(_pad_path(".anton/artifacts")),
+                staging=StagingArea(staging_root) if staging_root else None,
+            )
             stem = _images.file_stem(None, prompt)
             title = _images.image_title(None, prompt)
             artifact = store.create(
@@ -1070,10 +1073,8 @@ if _scratchpad_model:
                 saved = _images.write_new_image_file(result.data, directory, stem, result.extension)
             except BaseException:
                 # No empty image artifact left behind, as the host tool does.
-                from anton.utils.nofollow import rmtree_nofollow
-
                 with contextlib.suppress(OSError, ValueError):
-                    rmtree_nofollow(store.root, directory)
+                    store.discard(artifact.slug)
                 raise
             return str(saved.resolve())
 

@@ -210,6 +210,21 @@ def _replace_file(path: Path, data: bytes) -> None:
         raise
 
 
+def map_pad_path(text: str, *, artifacts_root: str | None, staging_root: str | None, workspace: str) -> Path:
+    """A cell's path argument as an absolute path: `.anton/artifacts/<slug>/...`
+    goes to the staged copy when this turn has one, else to the artifacts root."""
+    path = Path(text).expanduser()
+    if path.is_absolute():
+        return path
+    parts = Path(text.replace("\\", "/")).parts
+    if artifacts_root and parts[:2] == (".anton", "artifacts"):
+        rest = parts[2:]
+        if staging_root and rest and StagingArea(staging_root).is_marked(rest[0]):
+            return Path(staging_root).joinpath(*rest)
+        return Path(artifacts_root).joinpath(*rest)
+    return Path(workspace) / path
+
+
 class StagingArea:
     """The staging folder of one conversation, shared by every store of a turn."""
 

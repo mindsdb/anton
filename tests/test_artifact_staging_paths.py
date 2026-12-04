@@ -1,6 +1,7 @@
 """Code that finds an artifact's folder sees the staged copy."""
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -229,3 +230,38 @@ def test_edit_artifact_finds_by_name_an_artifact_created_this_turn(store):
     artifact, ambiguous, _known = _resolve(store, "Quarterly revenue")
 
     assert artifact is not None and artifact.slug == created.slug and ambiguous == []
+
+
+def test_no_code_in_core_joins_the_store_root_with_a_slug():
+    core = Path(__file__).resolve().parent.parent / "anton" / "core"
+    pattern = re.compile(r"store\.root\s*/")
+    offenders = [
+        f"{path.relative_to(core)}:{number}"
+        for path in core.rglob("*.py")
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+        if pattern.search(line)
+    ]
+    assert offenders == [], "use store.folder_for / store.root_for, which know the staged copy"
+
+
+def test_a_pad_path_into_a_staged_artifact_goes_to_staging(staging, shared):
+    from anton.core.artifacts.staging import map_pad_path
+
+    staging.mark("a-1")
+    kwargs = dict(artifacts_root=str(shared), staging_root=str(staging.root), workspace="/ws")
+
+    assert map_pad_path(".anton/artifacts/a-1/x.png", **kwargs) == staging.root / "a-1" / "x.png"
+    assert map_pad_path(".anton/artifacts/b-2/x.png", **kwargs) == shared / "b-2" / "x.png"
+    assert map_pad_path(".anton/artifacts", **kwargs) == shared
+    assert map_pad_path("out/x.png", **kwargs) == Path("/ws/out/x.png")
+    assert map_pad_path(
+        ".anton/artifacts/a-1/x.png", artifacts_root=str(shared), staging_root=None, workspace="/ws"
+    ) == shared / "a-1" / "x.png"
+
+
+def test_the_cell_process_learns_the_staging_folder():
+    from anton.core.artifacts.staging_contract import STAGING_ENV
+    from anton.core.backends.wire import ARTIFACTS_STAGING_ENV
+
+    assert ARTIFACTS_STAGING_ENV == "ANTON_SCRATCHPAD_ARTIFACTS_STAGING"
+    assert STAGING_ENV == "ANTON_CLOUD_ARTIFACTS_STAGING"

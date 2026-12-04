@@ -29,12 +29,14 @@ from anton.core.backends.sandbox import (
     parent_value_passes,
     validate_pad_name,
 )
+from anton.core.artifacts.staging_contract import STAGING_ENV
 from anton.core.backends.wire import (
     CELL_DELIM,
     CELL_IMAGES_MARKER,
     CELL_TOKEN_MARKER,
     CELL_TRACE_MARKER,
     ARTIFACTS_ROOT_ENV,
+    ARTIFACTS_STAGING_ENV,
     HEARTBEAT_MARKER,
     IMAGE_MARKER,
     IMAGE_MODEL_ENV,
@@ -1281,6 +1283,11 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
             env[ARTIFACTS_ROOT_ENV] = cloud_artifacts
         else:
             env.pop(ARTIFACTS_ROOT_ENV, None)
+        staging = env.get(STAGING_ENV, "").strip()
+        if staging and os.path.isabs(staging):
+            env[ARTIFACTS_STAGING_ENV] = staging
+        else:
+            env.pop(ARTIFACTS_STAGING_ENV, None)
         # Set or cleared here, after the workspace overlay, so neither an
         # inherited value nor a project .env decides it.
         if self._internet_research_enabled:
