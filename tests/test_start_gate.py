@@ -1945,12 +1945,11 @@ def test_the_start_gate_folds_to_one_name_each_set_of_names_the_fold_fixtures_st
     assert len(sets) > 1000
 
 
-def test_the_start_gates_fold_joins_every_two_names_str_casefold_joins():
-    """The fold joins every two code points that NFC and ``str.casefold`` take as one name, and each code point with the string ``str.casefold`` gives it, such as the capital sharp s (U+1E9E) with ss.
+def test_the_start_gates_fold_joins_each_character_with_what_nfc_and_str_casefold_give_it():
+    """The fold joins each code point with the string NFC and ``str.casefold`` give it, such as the capital sharp s (U+1E9E) with ss, and so every two code points that NFC and ``str.casefold`` take as one name.
 
     It joins a dotless i (U+0131) with i besides, which ``str.casefold``
-    keeps apart, so the start gate refuses more than a comparison by
-    ``str.casefold`` would, and never less.
+    keeps apart.
     """
     from anton.utils import private_dir
 

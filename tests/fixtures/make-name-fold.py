@@ -3,14 +3,15 @@
 Run it with the Python whose Unicode version the fixture should carry, from
 this folder: ``python3 make-name-fold.py``. It records, for each code point
 that version assigns, what the fold below gives where that isn't the code
-point itself, and each set of names that ``str.casefold`` takes as one name.
+point itself, and each set of characters that NFC and ``str.casefold`` take
+as one name, with the string they give.
 
 The fold is the one anton's, cowork-server's and Cowork's start gates use to
 tell whether two names a folder lists may find one entry on a disk that
 ignores case: NFC, then lower case, then upper case, then lower case again,
-then NFC, with no locale. It joins every pair ``str.casefold`` joins, which
-this script checks, and more, such as the dotless i with i, and both
-Python and TypeScript have it built in.
+then NFC, with no locale. It joins each character with what NFC and
+``str.casefold`` give it, which this script checks, and more, such as the
+dotless i with i, and both Python and TypeScript have it built in.
 """
 
 import json

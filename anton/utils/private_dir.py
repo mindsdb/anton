@@ -4331,18 +4331,24 @@ def _fold_to_one_name(one: str, other: str) -> bool:
 def _folded_name(name: str) -> str:
     """``name`` NFC-normalized, then in lower case, upper case and lower case again, with no locale, then NFC-normalized again.
 
-    Two names that ``str.casefold`` takes as one name fold to one name here
-    too, and so does a dotless i (U+0131) with i and I, which
+    The fold joins each character with what NFC and ``str.casefold`` give
+    it, such as the capital sharp s (U+1E9E) with ss, so two characters
+    that NFC and ``str.casefold`` take as one name fold to one name here
+    too. It joins a dotless i (U+0131) with i and I besides, which
     ``str.casefold`` keeps apart, though an ntfs3 disk or a CIFS share
     mounted with nocase may find one entry by either, since ``ı`` is ``I``
-    in upper case. So the start gate refuses a little more, and never less,
-    than a comparison by ``str.casefold`` would. TypeScript's
-    ``toLowerCase`` and ``toUpperCase`` give the same fold with no table of
-    their own, so cowork's start gate folds a name as this one does where
-    both runtimes' Unicode versions assign each of its code points
-    (tests/fixtures/name-fold.json). A code point only the newer version
-    assigns may fold to something else in it, as U+A7DC does to U+019B in
-    Unicode 16.0, which Python 3.12's Unicode 15.0 leaves apart.
+    in upper case. A longer name whose marks NFC puts in another order may
+    fold apart from one that ``str.casefold`` alone takes for it: ``x``
+    with an iota and a grave accent, and ``x`` with a ypogegrammeni
+    (U+0345) and a grave accent, which upper case takes as one name too,
+    fold apart, since NFC puts the accent before the ypogegrammeni.
+
+    TypeScript's ``toLowerCase`` and ``toUpperCase`` give the same fold
+    with no table of their own, so cowork's start gate folds a name as this
+    one does where both runtimes' Unicode versions assign each of its code
+    points (tests/fixtures/name-fold.json). A code point only the newer
+    version assigns may fold to something else in it, as U+A7DC does to
+    U+019B in Unicode 16.0, which Python 3.12's Unicode 15.0 leaves apart.
     """
     return unicodedata.normalize("NFC", unicodedata.normalize("NFC", name).lower().upper().lower())
 
