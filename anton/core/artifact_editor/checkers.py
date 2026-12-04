@@ -582,13 +582,23 @@ class PreviewChecker:
 
     channel = "preview"
 
-    def __init__(self, preview_checker: PreviewCheckFn, *, slug: str, timeout_s: float = 20.0) -> None:
+    def __init__(
+        self, preview_checker: PreviewCheckFn, *, slug: str, timeout_s: float = 20.0,
+        before_ask: Callable[[str], Awaitable[bool]] | None = None,
+    ) -> None:
         self._ask = preview_checker
+        self._before_ask = before_ask
         self.slug = slug
         self.timeout_s = timeout_s
 
     async def check(self, ws: "ArtifactWorkspace", changed: list[str]) -> CheckResult:
         started = time.monotonic()
+        # Before the timeout starts: a slow commit must not eat the check's time.
+        if self._before_ask is not None and not await self._before_ask(self.slug):
+            return CheckResult(
+                "unverified", self.channel,
+                note="the edit did not reach the shared folder, so the preview could not show it", ms=_ms(started),
+            )
         try:
             answer = await asyncio.wait_for(self._ask(self.slug, self.timeout_s), self.timeout_s + 5)
         except TimeoutError:
@@ -672,6 +682,7 @@ def select_checker(
     screenshot: bool = True,
     preview_checker: PreviewCheckFn | None = None,
     live_app_address: Callable[[], Awaitable[str | None]] | None = None,
+    preview_gate: Callable[[str], Awaitable[bool]] | None = None,
 ) -> ChainChecker:
     """The checks this environment can run for an artifact of ``kind``.
 
@@ -699,5 +710,5 @@ def select_checker(
         elif cell_sandbox is None and html_lint.discover_browser() is not None:
             chain.append(ElectronChecker())
     if preview_checker is not None and slug:
-        chain.append(PreviewChecker(preview_checker, slug=slug))
+        chain.append(PreviewChecker(preview_checker, slug=slug, before_ask=preview_gate))
     return ChainChecker(chain)

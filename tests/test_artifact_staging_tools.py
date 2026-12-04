@@ -321,3 +321,170 @@ async def test_a_new_turn_keeps_what_an_earlier_turn_left_in_staging(tmp_path, m
 
     assert built._artifact_staging.marked_slugs() == ["old-1"]
     assert (leftover / "old-1").is_dir()
+
+
+@pytest.mark.parametrize("status, opens", [("saved", True), ("unchanged", True), ("failed", False), ("refused", False)])
+async def test_the_gate_opens_only_when_the_edit_reached_the_shared_folder(session, root, staging, status, opens):
+    from anton.core.artifacts import ArtifactStore
+    from anton.core.tools.artifact_staging import commit_gate
+    from anton.core.tools.tool_handlers import resolve_artifact_store
+
+    slug = ArtifactStore(root).create(name="P", description="d", type="html-app").slug
+    store = resolve_artifact_store(session)
+    store.checkout(slug)
+    session._artifact_committer = RecordingCommitter(["Not saved: x"], status=status)
+    lines: list[str] = []
+    gate = commit_gate(session, store, lines)
+
+    assert await gate(slug) is opens
+    assert await gate(slug) is opens
+    assert lines == ["Not saved: x"]
+
+
+async def test_a_gate_without_a_committer_stays_closed(session, root, staging):
+    from anton.core.tools.artifact_staging import commit_gate
+    from anton.core.tools.tool_handlers import resolve_artifact_store
+
+    session._artifact_committer = None
+
+    assert await commit_gate(session, resolve_artifact_store(session), [])("p-1") is False
+
+
+async def test_a_closed_gate_makes_the_preview_check_unverified_without_asking():
+    from anton.core.artifact_editor.checkers import PreviewChecker
+
+    asked = []
+
+    async def ask(slug, timeout_s):
+        asked.append(slug)
+        return {"status": "passed"}
+
+    async def closed(slug):
+        return False
+
+    result = await PreviewChecker(ask, slug="p-1", before_ask=closed).check(None, ["index.html"])
+
+    assert result.status == "unverified" and asked == []
+    assert "did not reach the shared folder" in result.note
+
+
+async def test_the_commit_runs_before_the_checks_timeout_starts(monkeypatch):
+    from anton.core.artifact_editor import checkers
+
+    order: list[str] = []
+    real_wait_for = checkers.asyncio.wait_for
+
+    async def recording_wait_for(aw, timeout):
+        order.append("wait_for")
+        return await real_wait_for(aw, timeout)
+
+    async def gate(slug):
+        order.append("commit")
+        return True
+
+    async def ask(slug, timeout_s):
+        return {"status": "passed"}
+
+    monkeypatch.setattr(checkers.asyncio, "wait_for", recording_wait_for)
+    result = await checkers.PreviewChecker(ask, slug="p-1", before_ask=gate).check(None, [])
+
+    assert order == ["commit", "wait_for"] and result.status == "passed"
+
+
+async def test_edit_artifact_commits_after_it_restores_the_files(session, root, staging, monkeypatch):
+    from anton.core.artifact_editor import editor as editor_mod
+    from anton.core.artifacts import ArtifactStore
+    from anton.core.tools.edit_artifact import _tool
+
+    slug = ArtifactStore(root).create(name="Page", description="d", type="html-app", primary="index.html").slug
+    (root / slug / "index.html").write_text("<html><body><p>v1</p></body></html>")
+    commits: list[str] = []
+
+    class Committer:
+        async def commit(self, store, slugs):
+            from anton.core.artifacts.staging import CommitReport
+
+            assert slug in slugs and store.folder_for(slug) == staging.root / slug
+            commits.append((store.folder_for(slug) / "index.html").read_text())
+            return CommitReport([], {s: "saved" for s in slugs})
+
+    class FakeEditor:
+        def __init__(self, ws, *args, **kwargs):
+            self.ws = ws
+
+        async def edit(self, task):
+            page = Path(self.ws.folder) / "index.html"
+            original = page.read_text()
+            page.write_text("<html><body><p>broken</p></body></html>")
+            page.write_text(original)
+            return editor_mod.Outcome("restored", reply="", check=None, error="could not apply")
+
+    session._artifact_committer = Committer()
+    monkeypatch.setattr(editor_mod, "ArtifactEditor", FakeEditor)
+    session._llm = object()
+
+    items = await _collect(_tool().handler(session, {"slug": slug, "task": "make it blue"}))
+
+    assert items[-1].ok is False
+    assert commits and commits[-1] == "<html><body><p>v1</p></body></html>"
+    assert (root / slug / "index.html").read_text() == "<html><body><p>v1</p></body></html>"
+
+
+async def test_edit_artifact_edits_the_checked_out_copy(session, root, staging, monkeypatch):
+    from anton.core.artifacts import ArtifactStore
+    from anton.core.artifact_editor import workspace as editor_workspace
+    from anton.core.tools.edit_artifact import handle_edit_artifact
+
+    slug = ArtifactStore(root).create(name="Page", description="d", type="html-app", primary="index.html").slug
+    (root / slug / "index.html").write_text("<p>v1</p>")
+    seen = {}
+
+    class Stop(ValueError):
+        pass
+
+    def fake_workspace(folder, **kwargs):
+        seen["folder"] = Path(folder)
+        raise Stop("stop here")
+
+    monkeypatch.setattr(editor_workspace, "ArtifactWorkspace", fake_workspace)
+    outcome = await _collect(handle_edit_artifact(session, {"slug": slug, "task": "make it blue"}))
+
+    assert seen["folder"] == staging.root / slug
+    assert staging.is_marked(slug)
+    assert outcome[-1].ok is False
+
+
+async def test_edit_artifact_gives_the_preview_check_a_commit_gate(session, root, staging, monkeypatch):
+    from anton.core.artifact_editor import checkers
+    from anton.core.artifacts import ArtifactStore
+    from anton.core.tools.edit_artifact import handle_edit_artifact
+
+    slug = ArtifactStore(root).create(name="Page", description="d", type="html-app", primary="index.html").slug
+    (root / slug / "index.html").write_text("<p>v1</p>")
+    seen = {}
+
+    class Stop(Exception):
+        pass
+
+    def capturing(kind, **kwargs):
+        seen.update(kwargs)
+        raise Stop
+
+    monkeypatch.setattr(checkers, "select_checker", capturing)
+    with pytest.raises(Stop):
+        await _collect(handle_edit_artifact(session, {"slug": slug, "task": "t"}))
+
+    assert callable(seen.get("preview_gate"))
+
+
+async def test_edit_artifact_refuses_a_document_before_editing(session, root, staging):
+    from anton.core.artifacts import ArtifactStore
+    from anton.core.tools.edit_artifact import handle_edit_artifact
+
+    slug = ArtifactStore(root).create(name="Doc", description="d", type="html-app", primary="index.html").slug
+    (root / slug / "doc.cdoc.json").write_text("{}")
+
+    (outcome,) = await _collect(handle_edit_artifact(session, {"slug": slug, "task": "t"}))
+
+    assert outcome.ok is False and outcome.reason == "checkout_document"
+    assert not staging.is_marked(slug)

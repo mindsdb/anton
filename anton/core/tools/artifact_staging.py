@@ -79,6 +79,20 @@ def committing(handler):
     return run
 
 
+def commit_gate(session, store, lines: list[str]):
+    """A step before each preview check: the preview loads the shared folder,
+    so the edit must reach it first. Open only when it did (`saved` or
+    `unchanged`); otherwise the check is unverified, not a pass of the old page."""
+    from anton.core.artifacts.staging import commit_staged
+
+    async def gate(slug: str) -> bool:
+        report = await commit_staged(session, store)
+        lines.extend(line for line in report.lines if line not in lines)
+        return report.statuses.get(slug) in ("saved", "unchanged")
+
+    return gate
+
+
 async def handle_checkout_artifact(session, tc_input: dict) -> ToolOutcome:
     """Copy an existing artifact into this turn's staging area and say where to write."""
     from anton.core.artifacts.staging import CheckoutRefused
