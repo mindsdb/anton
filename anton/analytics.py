@@ -71,7 +71,10 @@ characters. The raw MAC stays on the device. The installation ID stays
 stable while the adapter address stays the same.
 
 If Python returns a generated node ID, Anton saves a random 16-character
-ID to ``~/.anton/.installation_id`` and reuses it across restarts.
+ID to ``~/.anton/.installation_id`` and reuses it across restarts. While
+the start refuses ``~/.anton``, or passes over root's ID there, such as
+one its group or others can write, the run keeps an ID of its own and
+saves none.
 """
 
 from __future__ import annotations
