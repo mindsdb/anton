@@ -206,3 +206,196 @@ def test_discard_removes_the_marker_first(staging, monkeypatch):
     staging.discard("a-1")
 
     assert seen == {"marked": False, "base": False}
+
+
+import hashlib
+
+from anton.core.artifacts.staging import CheckoutRefused
+
+
+def _shared_artifact(shared: Path, slug: str = "sales-a1b2c3d4") -> Path:
+    folder = shared / slug
+    (folder / "static").mkdir(parents=True)
+    (folder / ".revisions").mkdir()
+    (folder / "metadata.json").write_text(json.dumps({"name": "Sales", "slug": slug}), encoding="utf-8")
+    (folder / "README.md").write_text("# Sales", encoding="utf-8")
+    (folder / "index.html").write_text("<p>v1</p>", encoding="utf-8")
+    (folder / "static" / "app.js").write_text("x()", encoding="utf-8")
+    (folder / "run.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+    (folder / "run.sh").chmod(0o755)
+    for rel in (".revisions/journal.jsonl", ".published.json", "backend.log", ".anton_state.db", "draft-review.json"):
+        (folder / rel).write_text("private", encoding="utf-8")
+    return folder
+
+
+def test_checkout_copies_content_and_records_the_base(staging, tmp_path):
+    source = _shared_artifact(tmp_path / "shared")
+
+    result = staging.checkout(source, "sales-a1b2c3d4")
+
+    folder = staging.root / "sales-a1b2c3d4"
+    assert result.folder == folder and result.skipped == ()
+    assert sorted(rel for rel, _ in iter_staged_files(folder)) == [
+        "README.md", "index.html", "metadata.json", "run.sh", "static/app.js"]
+    assert not (folder / ".revisions").exists() and not (folder / "backend.log").exists()
+    assert os.stat(folder / "run.sh").st_mode & 0o777 == 0o755
+    base = json.loads((staging.root / ".base" / "sales-a1b2c3d4.json").read_text())
+    assert base["kind"] == "checkout"
+    assert base["files"]["index.html"] == hashlib.sha256(b"<p>v1</p>").hexdigest()
+    assert set(base["files"]) == {"README.md", "index.html", "metadata.json", "run.sh", "static/app.js"}
+    assert base["metadata"] == {"name": "Sales", "slug": "sales-a1b2c3d4"}
+    assert staging.is_marked("sales-a1b2c3d4")
+    assert not [p for p in staging.root.iterdir() if p.name.startswith(".checkout-")]
+
+
+def test_a_second_checkout_returns_the_staged_copy(staging, tmp_path):
+    source = _shared_artifact(tmp_path / "shared")
+    staging.checkout(source, "sales-a1b2c3d4")
+    (staging.root / "sales-a1b2c3d4" / "index.html").write_text("<p>mine</p>")
+    (source / "index.html").write_text("<p>theirs</p>")
+
+    staging.checkout(source, "sales-a1b2c3d4")
+
+    assert (staging.root / "sales-a1b2c3d4" / "index.html").read_text() == "<p>mine</p>"
+
+
+def test_checkout_names_links_and_special_files_and_leaves_them_in_place(staging, tmp_path):
+    source = _shared_artifact(tmp_path / "shared")
+    os.symlink(source / "index.html", source / "latest.html")
+    os.mkfifo(source / "pipe")
+
+    result = staging.checkout(source, "sales-a1b2c3d4")
+
+    assert result.skipped == ("latest.html", "pipe")
+    assert not (staging.root / "sales-a1b2c3d4" / "latest.html").exists()
+    assert (source / "latest.html").is_symlink()
+
+
+def test_checkout_replaces_a_folder_nobody_checked_out(staging, tmp_path):
+    source = _shared_artifact(tmp_path / "shared")
+    stray = staging.root / "sales-a1b2c3d4"
+    stray.mkdir(parents=True)
+    (stray / "old.txt").write_text("from an earlier turn's path")
+
+    staging.checkout(source, "sales-a1b2c3d4")
+
+    assert not (stray / "old.txt").exists()
+    assert (stray / "index.html").read_text() == "<p>v1</p>"
+
+
+@pytest.mark.parametrize("limit, value, word", [
+    ("COMMIT_MAX_FILES", 3, "files"), ("COMMIT_MAX_BYTES", 10, "bytes"), ("COMMIT_MAX_DEPTH", 1, "depth"),
+])
+def test_checkout_refuses_a_folder_over_a_limit_and_leaves_nothing(staging, tmp_path, monkeypatch, limit, value, word):
+    from anton.core.artifacts import staging as staging_mod
+
+    monkeypatch.setattr(staging_mod, limit, value)
+    source = _shared_artifact(tmp_path / "shared")
+
+    with pytest.raises(CheckoutRefused) as refused:
+        staging.checkout(source, "sales-a1b2c3d4")
+
+    assert refused.value.reason == "artifact_too_large"
+    assert word in str(refused.value)
+    assert not staging.is_marked("sales-a1b2c3d4")
+    assert [p.name for p in staging.root.iterdir() if not p.name.startswith(".manifest")] == []
+
+
+def test_checkout_refuses_a_document(staging, tmp_path):
+    source = _shared_artifact(tmp_path / "shared")
+    (source / "doc.cdoc.json").write_text("{}")
+
+    with pytest.raises(CheckoutRefused) as refused:
+        staging.checkout(source, "sales-a1b2c3d4")
+
+    assert refused.value.reason == "checkout_document"
+    assert "doc tools" in str(refused.value)
+
+
+def test_checkout_refuses_a_missing_or_linked_folder(staging, tmp_path):
+    shared = tmp_path / "shared"
+    real = _shared_artifact(shared, "real-1")
+    os.symlink(real, shared / "link-1")
+
+    with pytest.raises(CheckoutRefused) as missing:
+        staging.checkout(shared / "gone-1", "gone-1")
+    with pytest.raises(CheckoutRefused) as linked:
+        staging.checkout(shared / "link-1", "link-1")
+
+    assert missing.value.reason == "artifact_not_found"
+    assert linked.value.reason == "invalid_target"
+
+
+def test_checkout_leaves_out_names_the_server_refuses(staging, tmp_path):
+    source = _shared_artifact(tmp_path / "shared")
+    (source / "a\\b.txt").write_text("x")
+
+    result = staging.checkout(source, "sales-a1b2c3d4")
+
+    assert result.skipped == ("a\\b.txt",)
+    base = json.loads((staging.root / ".base" / "sales-a1b2c3d4.json").read_text())
+    assert "a\\b.txt" not in base["files"]
+
+
+def test_a_staged_folder_a_cell_removed_is_checked_out_again(staging, tmp_path):
+    import shutil
+
+    source = _shared_artifact(tmp_path / "shared")
+    folder = staging.checkout(source, "sales-a1b2c3d4").folder
+    shutil.rmtree(folder)
+
+    again = staging.checkout(source, "sales-a1b2c3d4")
+
+    assert (again.folder / "static" / "app.js").read_text() == "x()"
+    assert staging.is_marked("sales-a1b2c3d4") and staging.base_kind("sales-a1b2c3d4") == "checkout"
+
+
+def test_a_checked_out_folder_is_readable_like_a_created_one(staging, tmp_path):
+    source = _shared_artifact(tmp_path / "shared")
+
+    folder = staging.checkout(source, "sales-a1b2c3d4").folder
+
+    assert os.stat(folder).st_mode & 0o777 == 0o755
+
+
+def test_a_file_that_vanishes_during_checkout_is_skipped(staging, tmp_path, monkeypatch):
+    from anton.core.artifacts import staging as staging_mod
+
+    source = _shared_artifact(tmp_path / "shared")
+    real = staging_mod._copy_file
+
+    def vanishing(src, dst):
+        if src.name == "run.sh":
+            raise FileNotFoundError(src)
+        return real(src, dst)
+
+    monkeypatch.setattr(staging_mod, "_copy_file", vanishing)
+    folder = staging.checkout(source, "sales-a1b2c3d4").folder
+
+    assert not (folder / "run.sh").exists() and (folder / "index.html").exists()
+
+
+def test_an_unreadable_file_refuses_the_checkout_cleanly(staging, tmp_path, monkeypatch):
+    from anton.core.artifacts import staging as staging_mod
+
+    source = _shared_artifact(tmp_path / "shared")
+
+    def broken(src, dst):
+        raise PermissionError(src)
+
+    monkeypatch.setattr(staging_mod, "_copy_file", broken)
+    with pytest.raises(CheckoutRefused) as refused:
+        staging.checkout(source, "sales-a1b2c3d4")
+
+    assert refused.value.reason == "checkout_failed"
+    assert not staging.is_marked("sales-a1b2c3d4")
+
+
+def test_begin_create_records_an_empty_base_and_an_empty_snapshot(staging):
+    (staging.root / "new-1").mkdir(parents=True)
+    staging.begin_create("new-1", {"name": "New"})
+
+    base = json.loads((staging.root / ".base" / "new-1.json").read_text())
+    assert base == {"version": 1, "kind": "create", "files": {}, "metadata": {"name": "New"}}
+    assert staging.is_marked("new-1")
+    assert staging.snapshot("new-1") == {}

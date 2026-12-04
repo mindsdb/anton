@@ -15,11 +15,23 @@ import logging
 import os
 import secrets
 import stat
+import hashlib
+import shutil
+import tempfile
 from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
+from anton.core.artifacts.internal_files import METADATA_FILENAME
 from anton.core.artifacts.staging_contract import (
     BASE_DIRNAME,
+    BASE_KIND_CHECKOUT,
+    BASE_KIND_CREATE,
+    CHECKOUT_TMP_PREFIX,
+    COMMIT_MAX_BYTES,
+    COMMIT_MAX_DEPTH,
+    COMMIT_MAX_FILES,
+    DOC_FILENAME,
     MANIFEST_DIRNAME,
     MARKER_SAVED,
     STATE_FORMAT_VERSION,
@@ -60,6 +72,111 @@ def iter_staged_files(folder: Path) -> Iterator[tuple[str, os.stat_result]]:
                 yield "/".join(parts), st
 
 
+_CHUNK = 1024 * 1024
+
+
+class CheckoutRefused(Exception):
+    """A checkout that did not happen; `str()` is the text for the model."""
+
+    def __init__(self, reason: str, message: str) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class CheckoutResult:
+    """The writable folder, and the paths a checkout left out (links and special files)."""
+
+    folder: Path
+    skipped: tuple[str, ...] = ()
+
+
+def _stamps(folder: Path) -> dict[str, tuple[int, int]]:
+    return {rel: (st.st_mtime_ns, st.st_size) for rel, st in iter_staged_files(folder)}
+
+
+def _copy_file(source: Path, target: Path) -> str:
+    """Copy one regular file through a descriptor that refuses a link; its sha256."""
+    digest = hashlib.sha256()
+    fd = os.open(source, os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"not a regular file: {source}")
+        with os.fdopen(os.dup(fd), "rb") as src, open(target, "xb") as dst:
+            while chunk := src.read(_CHUNK):
+                digest.update(chunk)
+                dst.write(chunk)
+        os.chmod(target, st.st_mode & 0o777)
+        # The source's times: `_reconcile_files` compares them, and a new mtime
+        # would rewrite metadata.json and send it with no edit made.
+        os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns))
+    finally:
+        os.close(fd)
+    return digest.hexdigest()
+
+
+def _copy_tree(source: Path, target: Path, slug: str) -> tuple[dict[str, str], list[str]]:
+    """Copy `source` into the empty `target`: content files only, within the
+    commit limits. Returns path -> sha256 and the links and special files left out."""
+    files: dict[str, str] = {}
+    skipped: list[str] = []
+    total = 0
+    stack: list[tuple[Path, tuple[str, ...]]] = [(source, ())]
+    while stack:
+        current, prefix = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                entries = sorted(it, key=lambda entry: entry.name)
+        except FileNotFoundError:
+            continue  # the owner removed the folder meanwhile
+        except OSError as exc:
+            raise CheckoutRefused(
+                "checkout_failed", f"`{slug}` could not be read for editing ({exc.strerror or exc})."
+            ) from exc
+        for entry in entries:
+            parts = (*prefix, entry.name)
+            if is_commit_protected(parts):
+                continue
+            rel = "/".join(parts)
+            if not is_transportable_path(parts):
+                skipped.append(rel)
+                continue
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue  # the owner removed it meanwhile
+            if len(parts) > COMMIT_MAX_DEPTH:
+                raise CheckoutRefused(
+                    "artifact_too_large",
+                    f"`{slug}` is too deep to change here (depth over {COMMIT_MAX_DEPTH}).")
+            if stat.S_ISDIR(st.st_mode):
+                (target / rel).mkdir(mode=0o755)
+                stack.append((Path(entry.path), parts))
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                skipped.append(rel)
+                continue
+            total += st.st_size
+            if len(files) + 1 > COMMIT_MAX_FILES:
+                raise CheckoutRefused(
+                    "artifact_too_large",
+                    f"`{slug}` has too many files to change here (more than {COMMIT_MAX_FILES} files).")
+            if total > COMMIT_MAX_BYTES:
+                raise CheckoutRefused(
+                    "artifact_too_large",
+                    f"`{slug}` is too large to change here (more than {COMMIT_MAX_BYTES} bytes).")
+            try:
+                files[rel] = _copy_file(Path(entry.path), target / rel)
+            except FileNotFoundError:
+                continue  # the owner removed it meanwhile
+            except OSError as exc:
+                raise CheckoutRefused(
+                    "checkout_failed", f"`{slug}` could not be copied for editing ({rel}: {exc.strerror or exc})."
+                ) from exc
+    return files, sorted(skipped)
+
+
 def _replace_file(path: Path, data: bytes) -> None:
     """Write `path` through a fresh temporary name that a cell cannot have
     planted (exclusive create, no link followed), then rename over it."""
@@ -80,6 +197,8 @@ class StagingArea:
 
     def __init__(self, root: Path | str) -> None:
         self._root = Path(root)
+        # slug -> {path: (mtime_ns, size)} as the shared folder last received it.
+        self._snapshots: dict[str, dict[str, tuple[int, int]]] = {}
 
     @property
     def root(self) -> Path:
@@ -162,11 +281,73 @@ class StagingArea:
         kind = data.get("kind") if isinstance(data, dict) else None
         return kind if isinstance(kind, str) else None
 
+    # ── checkout and create ─────────────────────────────────────
+
+    def snapshot(self, slug: str) -> dict[str, tuple[int, int]] | None:
+        return self._snapshots.get(self.key(slug))
+
+    def begin_create(self, slug: str, metadata: dict) -> None:
+        """Record a new artifact whose folder the store just made in staging.
+        Its snapshot is empty, so the first commit carries every file."""
+        key = self.key(slug)
+        self.write_base(key, kind=BASE_KIND_CREATE, files={}, metadata=metadata)
+        self.mark(key)
+        self._snapshots[key] = {}
+
+    def checkout(self, source: Path, slug: str) -> CheckoutResult:
+        """Copy the shared folder `source` into staging, or return the copy this turn already made."""
+        from anton.utils.nofollow import rmtree_nofollow
+
+        key = self.key(slug)
+        folder = self._root / key
+        if self.is_marked(key):
+            if (folder / METADATA_FILENAME).is_file() and not folder.is_symlink():
+                return CheckoutResult(folder)
+            # A cell removed the staged copy. A `_save` into an empty folder
+            # would send every other file as deleted, so start over from the
+            # shared folder.
+            self.discard(key)
+        try:
+            st = os.lstat(source)
+        except FileNotFoundError:
+            raise CheckoutRefused("artifact_not_found", f"There is no artifact `{key}`.") from None
+        if not stat.S_ISDIR(st.st_mode):
+            raise CheckoutRefused("invalid_target", f"`{key}` is not an artifact folder, so it can't be changed here.")
+        if (source / DOC_FILENAME).exists():
+            raise CheckoutRefused(
+                "checkout_document",
+                f"`{key}` is a document: change it with the doc tools, not in a scratchpad cell.")
+        self._root.mkdir(parents=True, exist_ok=True)
+        tmp = Path(tempfile.mkdtemp(prefix=CHECKOUT_TMP_PREFIX, dir=self._root))
+        try:
+            os.chmod(tmp, 0o755)  # mkdtemp makes 0700; a created artifact's folder is 0755
+            files, skipped = _copy_tree(source, tmp, key)
+            try:
+                metadata = json.loads((tmp / METADATA_FILENAME).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                metadata = {}
+            if os.path.lexists(folder):
+                # A folder a cell made from an earlier turn's path; nobody checked it out.
+                if stat.S_ISLNK(os.lstat(folder).st_mode):
+                    folder.unlink()
+                else:
+                    rmtree_nofollow(self._root, folder)
+            os.rename(tmp, folder)
+        except BaseException:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise
+        self.write_base(key, kind=BASE_KIND_CHECKOUT, files=files,
+                        metadata=metadata if isinstance(metadata, dict) else {})
+        self.mark(key)
+        self._snapshots[key] = _stamps(folder)
+        return CheckoutResult(folder, tuple(skipped))
+
     # ── removal ─────────────────────────────────────────────────
 
     def discard(self, slug: str) -> None:
         """Remove the staged folder, base and marker of `slug`; reads then see the shared folder."""
         key = self.key(slug)
+        self._snapshots.pop(key, None)
         # Marker, then base, then folder: a process killed half way leaves a
         # folder nobody marked, which the next checkout replaces and the server
         # never reads, never a marker that points at half a folder.
