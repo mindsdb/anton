@@ -992,6 +992,25 @@ async def test_a_cloud_move_to_another_tier_removes_only_the_tier_it_was_found_i
     ]
 
 
+async def test_a_cloud_project_profile_fact_is_forgotten_in_the_tier_cowork_keeps_it(
+    tmp_path, monkeypatch, memory_dir,
+):
+    """The pod moves a project profile fact up to its global tier when it builds
+    the Cortex, so it matches as global. cowork stores it in the project tier,
+    so the forget names both."""
+    from anton.cloud_turn.session import drain_pending_forget
+
+    memory = {"global": {}, "project": {"profile": "# Profile\n- Charts: teal"}}
+    session = _real_cloud_session(tmp_path, monkeypatch, memory=memory)
+
+    result = await handle_forget(session, {"entries": [{"text": "Charts: teal", "scope": "global"}]})
+
+    assert result.ok is True
+    assert sorted(
+        (e["text"], e["scope"]) for e in drain_pending_forget(session)
+    ) == [("charts: teal", "global"), ("charts: teal", "project")]
+
+
 async def test_a_cloud_entry_saved_with_a_bullet_is_sent_in_coworks_form(tmp_path, monkeypatch, memory_dir):
     """An entry whose own text starts with "- " keeps it in the form cowork
     compares, so cowork removes the entry anton reported."""

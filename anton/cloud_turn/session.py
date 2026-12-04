@@ -669,6 +669,17 @@ def _cloud_cortex_class():
 
     class _CloudCortex(Cortex):
         def __init__(self, *args, **kwargs) -> None:
+            # Cortex moves the project's profile facts into the global tier when
+            # it is built, but cowork keeps them in the project tier. Note what
+            # the request's project slot held before that move, so a forget can
+            # name the tier cowork stores the fact in.
+            project_hc = kwargs.get("project_hc")
+            try:
+                self._project_profile_texts = {
+                    normalize_entry_text(e.text) for e in project_hc.get_identities()
+                } if project_hc is not None else set()
+            except (OSError, UnicodeError):
+                self._project_profile_texts = set()
             super().__init__(*args, **kwargs)
             self.pending_memory: list[dict] = []
             # The saved entries this turn asked to remove, each once.
@@ -679,11 +690,20 @@ def _cloud_cortex_class():
             # queued earlier in this turn can still be withdrawn locally.
             matches, not_found = self._find_saved(requests)
             for match in matches:
-                entry = MemoryForgetEntry(
-                    text=normalize_entry_text(match.entry.text), scope=match.tier
-                )
-                if entry not in self.pending_forget:
-                    self.pending_forget.append(entry)
+                text = normalize_entry_text(match.entry.text)
+                scopes = [match.tier]
+                if (
+                    match.slot == "profile"
+                    and match.tier == "global"
+                    and text in self._project_profile_texts
+                ):
+                    # Held in cowork's project tier before the pod moved it up;
+                    # ask for both so the stored copy goes, wherever it sits.
+                    scopes.append("project")
+                for scope in scopes:
+                    entry = MemoryForgetEntry(text=text, scope=scope)
+                    if entry not in self.pending_forget:
+                        self.pending_forget.append(entry)
             targets: dict[tuple[str, str], list[ForgetRequest]] = {}
             for request in requests:
                 text = normalize_prompt_line(request.text)
