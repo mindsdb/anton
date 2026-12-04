@@ -75,6 +75,7 @@ def _build_scratchpad_manager(
         coding_base_url=coding_conn.base_url or "",
         coding_flavor=coding_conn.flavor,
         image_model=llm_client.image_model,
+        scratchpad_web_search_enabled=settings.scratchpad_web_search == "on",
         workspace_path=settings.workspace_path,
         # Without a vault the manager cannot derive a pad's DS_* and the pad
         # falls back to inheriting the whole process env.

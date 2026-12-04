@@ -13,7 +13,7 @@ from anton.core.llm.prompt_builder import ChatSystemPromptBuilder, SystemPromptC
 from anton.core.session import ChatSession, ChatSessionConfig
 from anton.core.settings import CoreSettings
 from anton.core.tools.generate_artifact.state import GenState
-from anton.core.tools.tool_defs import scratchpad_tool
+from anton.core.tools.tool_defs import NO_INTERNET_SCRATCHPAD_TOOL, NO_WEB_SEARCH_SCRATCHPAD_TOOL, scratchpad_tool
 from anton.workspace import Workspace
 from tests.conftest import make_mock_llm, run_turn
 
@@ -84,6 +84,20 @@ def test_the_scratchpad_tool_without_web_search(classify):
     assert ("classify(texts, categories)" in off) is classify
 
 
+def test_zero_data_retention_has_its_own_scratchpad_description():
+    """Not the no-internet one reused: wording added there must not reach a session that still has internet."""
+    assert scratchpad_tool(web_search=False) is NO_WEB_SEARCH_SCRATCHPAD_TOOL
+    assert scratchpad_tool(internet_research=False) is NO_INTERNET_SCRATCHPAD_TOOL
+    assert scratchpad_tool(internet_research=False, web_search=False) is NO_INTERNET_SCRATCHPAD_TOOL
+    assert NO_WEB_SEARCH_SCRATCHPAD_TOOL is not NO_INTERNET_SCRATCHPAD_TOOL
+    full = scratchpad_tool().description
+    # Only the web_search() spans go: the rest of the description is the full one's.
+    cut = NO_WEB_SEARCH_SCRATCHPAD_TOOL.description
+    assert len(cut) < len(full)
+    assert "web_search" not in cut
+    assert cut.startswith(full[:full.index("web_search(query) routes")])
+
+
 @pytest.mark.parametrize(("session", "offered"), [({}, True), ({"_scratchpad_web_search_enabled": False}, False)],
                          ids=["predates-flag", "off"])
 def test_the_gathering_loop_follows_the_session(tmp_path, session, offered):
@@ -140,6 +154,28 @@ def test_the_install_nudge_leaves_out_web_search_when_off():
     off = install_nudge(_scratchpad_web_search_enabled=False)
     assert off.endswith(NO_INTERNET_SCRATCHPAD_INSTALL_NUDGE)
     assert "web_search" not in off
+    # With classify() off too, it is not a global either.
+    both = install_nudge(_scratchpad_web_search_enabled=False, _classify_enabled=False)
+    assert "classify" not in both
+    assert "classify" not in install_nudge(_classify_enabled=False)
+    assert "web_search" in install_nudge(_classify_enabled=False)
+
+
+def test_the_main_agent_drops_native_web_tools_when_web_search_is_off(tmp_path, monkeypatch):
+    """ZDR refuses the provider-side search, so a host that left web_search_enabled on still gets none."""
+    monkeypatch.delenv("ANTON_SCRATCHPAD_WEB_SEARCH", raising=False)
+
+    def web_tools(**settings):
+        workspace = Workspace(tmp_path / "workspace")
+        workspace.initialize()
+        session = ChatSession(ChatSessionConfig(
+            llm_client=make_mock_llm(), workspace=workspace, settings=CoreSettings(**settings),
+            web_search_enabled=True, web_fetch_enabled=True,
+        ))
+        return session._native_web_tools | session._fallback_web_tools
+
+    assert web_tools() == {"web_search", "web_fetch"}
+    assert web_tools(scratchpad_web_search="off") == set()
 
 
 def test_the_pad_env_is_not_the_settings_env(monkeypatch):

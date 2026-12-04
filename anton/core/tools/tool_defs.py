@@ -151,17 +151,31 @@ SCRATCHPAD_TOOL = ToolDef(
     handler=handle_scratchpad,
 )
 
-# With internet research off the pad's web_search() only raises, so the
-# description doesn't offer it.
-NO_INTERNET_SCRATCHPAD_TOOL = replace(SCRATCHPAD_TOOL, description=cut_spans(
-    SCRATCHPAD_TOOL.description,
-    ("web_search(query) routes", "sample(var) inspects", ""),
-    (
-        "get_llm, agentic_loop, classify, classify_yes_no, web_search, sample, and progress",
-        " are already",
-        "get_llm, agentic_loop, classify, classify_yes_no, sample, and progress",
-    ),
-))
+def _without_web_search_description(text: str) -> str:
+    """``text`` (the scratchpad description) with web_search() left out."""
+    return cut_spans(
+        text,
+        ("web_search(query) routes", "sample(var) inspects", ""),
+        (
+            "get_llm, agentic_loop, classify, classify_yes_no, web_search, sample, and progress",
+            " are already",
+            "get_llm, agentic_loop, classify, classify_yes_no, sample, and progress",
+        ),
+    )
+
+
+# Without web_search() (zero data retention) the pad's helper only raises, so
+# the description doesn't offer it. Internet research stays on here.
+NO_WEB_SEARCH_SCRATCHPAD_TOOL = replace(
+    SCRATCHPAD_TOOL, description=_without_web_search_description(SCRATCHPAD_TOOL.description)
+)
+
+# With internet research off the pad's web_search() only raises as well. This
+# is its own variant, so wording added for "no internet" never reaches a
+# zero-data-retention session, which still has internet access.
+NO_INTERNET_SCRATCHPAD_TOOL = replace(
+    SCRATCHPAD_TOOL, description=_without_web_search_description(SCRATCHPAD_TOOL.description)
+)
 
 
 
@@ -177,6 +191,7 @@ def _without_classify(tool: ToolDef) -> ToolDef:
 
 
 NO_CLASSIFY_SCRATCHPAD_TOOL = _without_classify(SCRATCHPAD_TOOL)
+NO_WEB_SEARCH_NO_CLASSIFY_SCRATCHPAD_TOOL = _without_classify(NO_WEB_SEARCH_SCRATCHPAD_TOOL)
 NO_INTERNET_NO_CLASSIFY_SCRATCHPAD_TOOL = _without_classify(NO_INTERNET_SCRATCHPAD_TOOL)
 
 
@@ -184,10 +199,11 @@ def scratchpad_tool(
     *, internet_research: bool = True, classify: bool = True, web_search: bool = True
 ) -> ToolDef:
     """The scratchpad tool for a session with or without internet research, classify() and web_search()."""
-    # The no-internet description differs only in leaving out web_search().
-    if internet_research and web_search:
-        return SCRATCHPAD_TOOL if classify else NO_CLASSIFY_SCRATCHPAD_TOOL
-    return NO_INTERNET_SCRATCHPAD_TOOL if classify else NO_INTERNET_NO_CLASSIFY_SCRATCHPAD_TOOL
+    if not internet_research:
+        return NO_INTERNET_SCRATCHPAD_TOOL if classify else NO_INTERNET_NO_CLASSIFY_SCRATCHPAD_TOOL
+    if not web_search:
+        return NO_WEB_SEARCH_SCRATCHPAD_TOOL if classify else NO_WEB_SEARCH_NO_CLASSIFY_SCRATCHPAD_TOOL
+    return SCRATCHPAD_TOOL if classify else NO_CLASSIFY_SCRATCHPAD_TOOL
 
 
 # The lean prompt (`lean_prompt` setting): every tool and schema stays, with these

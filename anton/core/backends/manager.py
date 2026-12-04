@@ -150,8 +150,9 @@ class ScratchpadManager:
         # Zero data retention requires web_search() gone, so like the sandbox policy it is never dropped.
         if not scratchpad_web_search_enabled and not self._factory_takes_web_search:
             raise TypeError(
-                "this scratchpad runtime factory does not name a scratchpad_web_search_enabled "
-                "parameter, so its pads would keep web_search() although it is off"
+                "web search is off (zero data retention), but this scratchpad runtime factory "
+                "does not name a scratchpad_web_search_enabled parameter (e.g. the remote backend "
+                "does not support it), so its pads would keep web_search()"
             )
         # Unlike the kwargs above, a policy is never dropped: a factory that
         # cannot take it would run agent code unlocked. It must name the
