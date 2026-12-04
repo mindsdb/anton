@@ -555,7 +555,9 @@ async def test_after_a_cell_the_commit_comes_last(session, root, staging, monkey
     class Committer:
         async def commit(self, store, slugs):
             order.append("commit")
-            return []
+            from anton.core.artifacts.staging import CommitReport
+
+            return CommitReport()
 
     def fake_lint(store, before, **kwargs):
         order.append("lint")

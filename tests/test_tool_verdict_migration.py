@@ -486,6 +486,7 @@ def test_create_skill_draft_with_no_store_is_an_accepted_wall(tmp_path):
 #: both ways (a new handler; a migrated one regressing to bare returns).
 _ALL_HANDLERS = frozenset({
     "handle_ask_user",
+    "handle_checkout_artifact",
     "handle_create_artifact",
     "handle_create_skill_draft",
     "handle_edit_artifact",
@@ -512,6 +513,10 @@ _VERDICT_DECLARING_HANDLERS = frozenset({
     # Tier 1 on a question that timed out or was skipped: the tool worked, and
     # its reason ends the turn. Every other result stays a bare return.
     "handle_ask_user",
+    # Tier 1 when the staged copy is ready; tier 2 on every refusal
+    # (store_unavailable, missing_slug, artifact_not_found, artifact_read_only,
+    # and the reason of a CheckoutRefused).
+    "handle_checkout_artifact",
     "handle_create_skill_draft",
     # Streaming handler: it YIELDS its verdicts rather than returning them.
     # Tier 1 on success (every listed file was statically verified by the

@@ -189,6 +189,28 @@ async def test_one_call_carries_at_most_fifty_slugs(store, shared, monkeypatch):
     assert [len(call["artifacts"]) for call in bridge.calls] == [2, 2, 1]
 
 
+async def test_a_bridge_that_raises_fails_that_call_and_the_next_call_still_goes(store, shared, monkeypatch, caplog):
+    from anton.cloud_turn import artifact_commit
+
+    monkeypatch.setattr(artifact_commit, "COMMIT_MAX_SLUGS", 1)
+    slugs = sorted(_checked_out(store, shared, f"A{i}") for i in range(2))
+    seen: list[str] = []
+
+    class Bridge:
+        async def call(self, tool, tool_input, timeout_s):
+            seen.append(tool_input["artifacts"][0]["slug"])
+            if len(seen) == 1:
+                raise RuntimeError("stream closed")
+            yield _results(_row(tool_input["artifacts"][0]["slug"], "saved"))
+
+    with caplog.at_level("WARNING"):
+        report = await ArtifactCommitClient(Bridge()).commit(store, slugs)
+
+    assert seen == slugs
+    assert report.statuses == {slugs[0]: "failed", slugs[1]: "saved"}
+    assert any("commit_artifacts" in r.getMessage() for r in caplog.records)
+
+
 async def test_commit_staged_is_a_no_op_without_a_committer_or_staging(shared):
     class Session:
         _artifact_committer = None

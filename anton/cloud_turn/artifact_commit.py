@@ -84,9 +84,13 @@ class ArtifactCommitClient:
 
     async def _call(self, batch: list[dict]) -> dict[str, dict]:
         outcome = None
-        async for item in self._bridge.call(COMMIT_TOOL_NAME, {"artifacts": batch}, self._timeout_s):
-            if isinstance(item, ToolOutcome):
-                outcome = item
+        try:
+            async for item in self._bridge.call(COMMIT_TOOL_NAME, {"artifacts": batch}, self._timeout_s):
+                if isinstance(item, ToolOutcome):
+                    outcome = item
+        except Exception:
+            _log.warning("the commit_artifacts call failed", exc_info=True)
+            return {}
         if outcome is None or not outcome.ok or not isinstance(outcome.content, str):
             return {}
         try:

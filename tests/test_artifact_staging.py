@@ -301,6 +301,22 @@ def test_checkout_refuses_a_folder_over_a_limit_and_leaves_nothing(staging, tmp_
     assert [p.name for p in staging.root.iterdir() if not p.name.startswith(".manifest")] == []
 
 
+def test_checkout_refuses_a_base_over_the_state_file_limit_and_leaves_nothing(staging, tmp_path, monkeypatch):
+    from anton.core.artifacts import staging as staging_mod
+
+    monkeypatch.setattr(staging_mod, "STATE_FILE_MAX_BYTES", 20)
+    source = _shared_artifact(tmp_path / "shared")
+
+    with pytest.raises(CheckoutRefused) as refused:
+        staging.checkout(source, "sales-a1b2c3d4")
+
+    assert refused.value.reason == "artifact_too_large"
+    assert not staging.is_marked("sales-a1b2c3d4")
+    assert not (staging.root / "sales-a1b2c3d4").exists()
+    assert [p.name for p in staging.root.iterdir() if not p.name.startswith(".manifest")] == []
+    assert not any(p.is_file() for p in (staging.root / ".manifest").rglob("*"))
+
+
 def test_checkout_refuses_a_document(staging, tmp_path):
     source = _shared_artifact(tmp_path / "shared")
     (source / "doc.cdoc.json").write_text("{}")

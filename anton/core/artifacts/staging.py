@@ -36,6 +36,7 @@ from anton.core.artifacts.staging_contract import (
     DOC_FILENAME,
     MANIFEST_DIRNAME,
     MARKER_SAVED,
+    STATE_FILE_MAX_BYTES,
     STATE_FORMAT_VERSION,
     is_commit_protected,
     is_transportable_path,
@@ -225,6 +226,12 @@ def map_pad_path(text: str, *, artifacts_root: str | None, staging_root: str | N
     return Path(workspace) / path
 
 
+def _base_bytes(kind: str, files: dict[str, str], metadata: dict) -> bytes:
+    payload = {"version": STATE_FORMAT_VERSION, "kind": kind, "files": files, "metadata": metadata}
+    # ASCII JSON: a lone surrogate from an undecodable name cannot be written as UTF-8.
+    return json.dumps(payload).encode("ascii")
+
+
 class StagingArea:
     """The staging folder of one conversation, shared by every store of a turn."""
 
@@ -302,9 +309,7 @@ class StagingArea:
         if path.exists():
             return
         path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {"version": STATE_FORMAT_VERSION, "kind": kind, "files": files, "metadata": metadata}
-        # ASCII JSON: a lone surrogate from an undecodable name cannot be written as UTF-8.
-        _replace_file(path, json.dumps(payload).encode("ascii"))
+        _replace_file(path, _base_bytes(kind, files, metadata))
 
     def restore_metadata(self, slug: str) -> None:
         """Write metadata.json back from the base when a cell removed only that file."""
@@ -389,12 +394,16 @@ class StagingArea:
                     folder.unlink()
                 else:
                     rmtree_nofollow(self._root, folder)
+            metadata = metadata if isinstance(metadata, dict) else {}
+            if len(_base_bytes(BASE_KIND_CHECKOUT, files, metadata)) > STATE_FILE_MAX_BYTES:
+                raise CheckoutRefused(
+                    "artifact_too_large",
+                    f"`{key}` is too large to change here (its file list is over {STATE_FILE_MAX_BYTES} bytes).")
             os.rename(tmp, folder)
         except BaseException:
             shutil.rmtree(tmp, ignore_errors=True)
             raise
-        self.write_base(key, kind=BASE_KIND_CHECKOUT, files=files,
-                        metadata=metadata if isinstance(metadata, dict) else {})
+        self.write_base(key, kind=BASE_KIND_CHECKOUT, files=files, metadata=metadata)
         self.mark(key)
         self._snapshots[key] = _stamps(folder)
         return CheckoutResult(folder, tuple(skipped))
