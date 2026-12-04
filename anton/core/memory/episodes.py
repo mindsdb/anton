@@ -9,9 +9,12 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+from anton.utils.filelock import exclusive_lock
 
 
 @dataclass
@@ -66,23 +69,24 @@ class EpisodicMemory:
         self._file = self._dir / f"{self._session_id}.jsonl"
         return self._session_id
 
+    def _lock_path(self) -> Path:
+        assert self._file is not None
+        return self._file.with_suffix(".lock")
+
+    @staticmethod
+    def _locked(lock_path: Path):
+        return exclusive_lock(lock_path)
+
     def log(self, episode: Episode) -> None:
         """Append an episode to the current session file.  Never raises."""
         if not self._enabled or self._file is None:
             return
         try:
-            import sys
-
             line = json.dumps(asdict(episode), ensure_ascii=False) + "\n"
-            with self._file.open("a", encoding="utf-8") as f:
-                if sys.platform != "win32":
-                    import fcntl
-
-                    fcntl.flock(f, fcntl.LOCK_EX)
+            with self._locked(self._lock_path()):
+                with self._file.open("a", encoding="utf-8") as f:
                     f.write(line)
-                    fcntl.flock(f, fcntl.LOCK_UN)
-                else:
-                    f.write(line)
+                    f.flush()
         except Exception:
             pass  # Fire-and-forget
 
@@ -214,24 +218,52 @@ class EpisodicMemory:
         """Remove all episode lines for *turn* from the current session file."""
         if self._file is None or not self._file.is_file():
             return False
-        kept = []
-        removed = 0
-        for line in self._file.read_text(encoding="utf-8").splitlines(keepends=True):
-            if not line.strip():
-                kept.append(line)
-                continue
-            try:
-                ep = Episode(**json.loads(line))
-                if ep.turn == turn:
-                    removed += 1
+        import os
+        import tempfile
+
+        with self._locked(self._lock_path()):
+            if not self._file.is_file():
+                return False
+            kept = []
+            removed = 0
+            for line in self._file.read_text(encoding="utf-8").splitlines(keepends=True):
+                if not line.strip():
+                    kept.append(line)
                     continue
-            except Exception:
-                pass
-            kept.append(line)
-        if removed == 0:
-            return False
-        self._file.write_text("".join(kept), encoding="utf-8")
-        return True
+                try:
+                    ep = Episode(**json.loads(line))
+                    if ep.turn == turn:
+                        removed += 1
+                        continue
+                except Exception:
+                    pass
+                kept.append(line)
+            if removed == 0:
+                return False
+            fd, tmp_name = tempfile.mkstemp(
+                dir=self._file.parent, prefix=f".{self._file.name}.", suffix=".tmp"
+            )
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write("".join(kept))
+                    f.flush()
+                for attempt in range(5):
+                    try:
+                        os.replace(tmp_name, self._file)
+                        break
+                    except PermissionError:
+                        # Windows refuses to replace a file another handle has
+                        # open; those handles are short-lived, so retry briefly.
+                        if attempt == 4:
+                            raise
+                        time.sleep(0.05)
+            except BaseException:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+            return True
 
     def recall_formatted(
         self,
