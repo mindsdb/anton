@@ -44,7 +44,9 @@ def start_folders(args: list[str]) -> list[tuple[Path, str]]:
     and the ``.anton`` of the project ``--folder`` names, read from ``args``
     (`folder_option`). Each path is absolute and kept as it reads, links and
     ``..`` included, for the gate to follow. A working folder that is gone
-    gives no folder of its own: nothing can be looked up through it.
+    gives no folder of its own: nothing can be looked up through it. A
+    refusal shows each folder from ``~`` where it is in the home folder
+    (`_shown_from_home`).
     """
     try:
         cwd: Path | None = Path(os.getcwd())
@@ -52,13 +54,27 @@ def start_folders(args: list[str]) -> list[tuple[Path, str]]:
         cwd = None
     folders = [(_absolute(Path.home() / ".anton", cwd=cwd), "~/.anton")]
     if cwd is not None:
-        folders.append((cwd / ".anton", str(cwd / ".anton")))
-        folders.extend((folder, str(folder)) for folder in (cwd, *cwd.parents) if folder.name == ".anton")
+        folders.append((cwd / ".anton", _shown_from_home(cwd / ".anton")))
+        folders.extend((folder, _shown_from_home(folder)) for folder in (cwd, *cwd.parents) if folder.name == ".anton")
     project = folder_option(args)
     if project:
         anton_dir = _absolute(Path(project), cwd=cwd) / ".anton"
-        folders.append((anton_dir, str(anton_dir)))
+        folders.append((anton_dir, _shown_from_home(anton_dir)))
     return folders
+
+
+def _shown_from_home(path: Path) -> str:
+    """The absolute path ``path`` as the start gate's refusal shows it: from ``~`` where it is in the home folder, else in full.
+
+    It compares the paths as they read, as cowork-server's
+    ``shown_from_home`` and cowork's ``shownFromHome`` do, so their gates
+    and this one show a folder the same way.
+    """
+    try:
+        relative = path.relative_to(Path.home()).as_posix()
+    except ValueError:
+        return str(path)
+    return "~" if relative == "." else f"~/{relative}"
 
 
 def folder_option(args: list[str]) -> str | None:

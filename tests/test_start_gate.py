@@ -213,6 +213,46 @@ def test_another_accounts_fuse_mount_at_above_or_inside_a_folder_the_start_uses_
     assert refused.value.filename == str(top)
 
 
+@pytest.mark.parametrize("folder", ["project", "sits-in", "folder-option"])
+def test_the_refusal_shows_a_projects_dot_anton_in_the_home_folder_from_home(
+    tmp_path, linux_table, monkeypatch, folder
+):
+    """A project in the home folder, ``~/proj``, where another account's FUSE mount sits inside the ``.anton`` the start checks.
+
+    The refusal showed that ``.anton`` by its full path, as
+    ``/home/u/proj/.anton``, while it showed ``~/.anton`` from ``~``, and
+    cowork's and cowork-server's gates show every folder in the home from
+    ``~``. It now shows ``~/proj/.anton``, for the working folder's
+    ``.anton``, a ``.anton`` the working folder sits in, and the ``.anton``
+    of ``--folder``'s project. A folder outside the home keeps its full
+    path, as the other cases here show.
+    """
+    from anton.utils.private_dir import StartRefused
+
+    base = Path(os.path.realpath(tmp_path))
+    home = base / "home"
+    (home / ".anton").mkdir(parents=True)
+    for name in ("proj", "other"):
+        (home / name / ".anton" / "memory").mkdir(parents=True)
+    (home / "proj" / ".anton" / "sub").mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(home / "proj")
+    args: list[str] = []
+    if folder == "sits-in":
+        monkeypatch.chdir(home / "proj" / ".anton" / "sub")
+    if folder == "folder-option":
+        args = ["--folder", str(home / "other"), "chat"]
+    shown = "~/other/.anton" if folder == "folder-option" else "~/proj/.anton"
+    top = home / shown.removeprefix("~/") / "memory"
+    linux_table(_table(_fuse_line(40, str(top), uid=os.getuid() + 1)))
+
+    with pytest.raises(StartRefused) as refused:
+        _gate(args)
+
+    assert refused.value.filename == str(top)
+    assert refused.value.strerror == _refused_on_others_fuse(top=top, folder=shown)
+
+
 @pytest.mark.parametrize("owner", ["the-user", "root", "an-administrator"])
 @pytest.mark.parametrize("where", ["at", "above", "inside"])
 def test_a_fuse_mount_of_the_users_roots_or_an_administrators_lets_the_start_go_on(
@@ -1522,7 +1562,8 @@ def test_a_failed_look_where_the_walk_ends_early_refuses_the_start_only_for_a_to
 
     if top_at == "held-with-no-look":
         assert refused.value.filename == str(inside)
-        assert refused.value.strerror == _refused_on_others_fuse(top=inside, folder=project / ".anton")
+        # The project sits in the home folder, so the refusal shows it from ~.
+        assert refused.value.strerror == _refused_on_others_fuse(top=inside, folder="~/locked/proj/.anton")
         assert not looks
         return
     assert refused.value.filename == str(way.bob)
