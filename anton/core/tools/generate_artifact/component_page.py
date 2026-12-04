@@ -54,7 +54,10 @@ zero rows) for an empty table, timeline, or map, an all-zero chart, or a table r
 columns are all 0.
 
 Use normal JavaScript to select, join, group, sort and transform the complete bound data into
-these views. A filter's render callback must update the requested views consistently. For edits,
+these views. Keep the JavaScript concise and factored: extract small shared helpers for repeated
+chart options, KPI cards, table columns, and formatters; omit dead code and verbose comments; and
+use exact field names from the source contract instead of redundant fallback wrappers, while
+preserving every requested metric, label, tooltip, and interaction. A filter's render callback must update the requested views consistently. For edits,
 preserve existing correct content and interactions. No DOM manipulation, CSS, HTML, imports,
 script tags, fetch, storage, backend, eval, new Function or extra library setup.
 

@@ -878,6 +878,37 @@ class LLMClient:
         self._notify_usage("router", self._router_model, response.usage, listener)
         return response
 
+    async def route(
+        self,
+        *,
+        system: str,
+        messages: list[dict],
+        max_tokens: int | None = None,
+    ) -> LLMResponse:
+        """Lightweight classification/filtering call on the cheap router role.
+
+        Falls back to the coding role when no distinct router model is configured
+        (matching `summarize`).
+        """
+        listener = self.usage_listener
+        budget = max_tokens or self._max_tokens
+        response = await self._guarded_call(
+            operation=lambda: _call_with_auth_confirmation(
+                lambda: self._router_provider.complete(
+                    model=self._router_model,
+                    system=system,
+                    messages=messages,
+                    max_tokens=budget,
+                ),
+                role=self._router_auth_role,
+            ),
+            role=self._router_auth_role,
+            model=self._router_model,
+            max_tokens=budget,
+        )
+        self._notify_usage(self._router_auth_role, self._router_model, response.usage, listener)
+        return response
+
     async def _generate_object_with(
         self,
         schema_class,
@@ -1058,6 +1089,29 @@ class LLMClient:
             provider=self._coding_provider,
             model=asked_model(self, "coding"),
             role="coding",
+            system=system,
+            messages=messages,
+            max_tokens=max_tokens,
+        )
+
+    async def generate_object_router(
+        self,
+        schema_class,
+        *,
+        system: str,
+        messages: list[dict],
+        max_tokens: int | None = None,
+    ):
+        """Generate a structured object using the cheap *router* provider.
+
+        Falls back to the coding provider/role when no distinct router is
+        configured, so hosts without a separate router stay behavior-identical.
+        """
+        return await self._generate_object_with(
+            schema_class,
+            provider=self._router_provider,
+            model=self._router_model,
+            role=self._router_auth_role,
             system=system,
             messages=messages,
             max_tokens=max_tokens,
