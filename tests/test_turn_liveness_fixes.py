@@ -41,7 +41,7 @@ async def test_maybe_consolidate_scratchpads_disarms_tracker_but_keeps_trace(mon
     observed: dict = {}
     done = asyncio.Event()
 
-    async def fake_consolidate(self, cells):
+    async def fake_consolidate(self, cells, **kwargs):
         observed["tracker"] = current_turn_tracker()
         observed["trace"] = get_trace_context()
         done.set()
