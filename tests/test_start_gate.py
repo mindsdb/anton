@@ -1982,7 +1982,11 @@ class _NameFoldFixture(BaseModel):
 
     cowork's and cowork-server's repositories hold the same fixture, written
     by the same script, and cowork's test checks its TypeScript fold against
-    it, so the three start gates take the same names for one name.
+    it, so the three start gates take the same names for one name where the
+    fixture's Unicode version and each runtime's own assign every code point
+    of those names. A code point only the newer version assigns may fold
+    another way in it, as U+A7DC folds to U+019B in Unicode 16.0, which
+    Python 3.12's Unicode 15.0 leaves as it is.
     """
 
     #: The Python version that wrote it.
