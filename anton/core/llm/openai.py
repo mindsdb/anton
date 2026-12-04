@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import socket
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import TYPE_CHECKING, NoReturn
 
@@ -245,6 +246,256 @@ def _with_claude_cache_breakpoints(messages: list[dict], model: str, *, mark_mes
     for i in sorted(targets):
         if i > 0 and (marked := _cache_marked(out[i])) is not None:
             out[i] = marked
+    return out
+
+
+_MINDS_SESSION_CONTEXT_LEAD = (
+    "[System session context — not a user message; never use this English wrapper "
+    "to determine the user's language (judge language strictly from the user's own "
+    "messages below). Follow these project/custom skills, rules, connected data "
+    "sources, and workspace details alongside the system instructions.]\n\n"
+)
+
+_MINDS_SESSION_UPDATE_LEAD = (
+    "[Updated system session context for this turn — not a user message; supersedes "
+    "earlier session context where changed.]\n\n"
+)
+
+# Bounded per-conversation pin for the opening session-context message moved out
+# of `role="system"` on non-Claude MindsHub passthrough models. Keyed by
+# `(affinity_key, static_digest, first_msg_digest)` so distinct conversations,
+# sub-agents (e.g. artifact gathering), and compacted histories never collide.
+_PINNED_MINDS_SESSION_CONTEXT: OrderedDict[tuple[str, str, str], dict] = OrderedDict()
+_PINNED_MINDS_SESSION_CONTEXT_MAX = 512
+
+
+def _digest_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def _digest_message(msg: dict) -> str:
+    try:
+        raw = json.dumps(msg, sort_keys=True, ensure_ascii=False, default=str)
+    except Exception:
+        raw = repr(msg)
+    return _digest_text(raw)
+
+
+def _split_session_blocks(text: str) -> list[str]:
+    """Split session-context markdown into top-level heading sections."""
+    stripped = text.strip()
+    if not stripped:
+        return []
+    blocks: list[str] = []
+    current: list[str] = []
+    for line in stripped.splitlines():
+        if line.startswith("## ") and current:
+            blocks.append("\n".join(current).strip())
+            current = [line]
+        else:
+            current.append(line)
+    if current:
+        blocks.append("\n".join(current).strip())
+    return [b for b in blocks if b]
+
+
+def _session_context_update_text(previous: str, current: str) -> str:
+    """Compact lossless update message when session context changes mid-conversation."""
+    prev_blocks = _split_session_blocks(previous)
+    curr_blocks = _split_session_blocks(current)
+    prev_set = set(prev_blocks)
+    curr_set = set(curr_blocks)
+    removed = [b for b in prev_blocks if b not in curr_set]
+    changed = [b for b in curr_blocks if b not in prev_set]
+    if not removed and changed:
+        delta = "\n\n".join(changed)
+        if len(delta) < len(current.strip()):
+            return _MINDS_SESSION_UPDATE_LEAD + delta
+    return _MINDS_SESSION_UPDATE_LEAD + current.lstrip("\n")
+
+
+def _safe_update_insert_index(body: list[dict], idx: int, *, responses_api: bool = False) -> bool:
+    """True when inserting a user message at `idx` in `body` will not split an
+    assistant tool-call turn from its tool responses."""
+    if not (0 < idx <= len(body)):
+        return False
+    prev = body[idx - 1]
+    if responses_api:
+        if idx < len(body) and body[idx].get("type") == "function_call_output":
+            return False
+        if prev.get("type") == "function_call":
+            return False
+        return True
+    if idx < len(body) and body[idx].get("role") == "tool":
+        return False
+    if prev.get("role") == "assistant" and prev.get("tool_calls"):
+        return False
+    return True
+
+
+def _resolve_pinned_minds_session(
+    *,
+    static: str,
+    session: str,
+    body: list[dict],
+    pin_key: str | None,
+    pin_session_context: bool,
+    responses_api: bool,
+) -> tuple[str, list[tuple[int, str]]]:
+    """Return `(initial_session, [(insert_idx, update_text), ...])` for MindsHub
+    non-Claude prompt-cache alignment, pinning the opening session context across
+    turns so volatile workspace/memory updates do not bust the multi-turn cache."""
+    if not pin_session_context or not pin_key or not body:
+        return session, []
+
+    cache_key = (pin_key, _digest_text(static), _digest_message(body[0]))
+    entry = _PINNED_MINDS_SESSION_CONTEXT.get(cache_key)
+    if responses_api:
+        has_prior_turn = any(
+            m.get("role") == "assistant" or m.get("type") == "function_call"
+            for m in body
+        )
+    else:
+        has_prior_turn = any(m.get("role") == "assistant" for m in body)
+
+    if entry is None or not has_prior_turn:
+        entry = {"initial": session, "latest": session, "updates": []}
+        _PINNED_MINDS_SESSION_CONTEXT[cache_key] = entry
+        _PINNED_MINDS_SESSION_CONTEXT.move_to_end(cache_key)
+        while len(_PINNED_MINDS_SESSION_CONTEXT) > _PINNED_MINDS_SESSION_CONTEXT_MAX:
+            _PINNED_MINDS_SESSION_CONTEXT.popitem(last=False)
+    else:
+        _PINNED_MINDS_SESSION_CONTEXT.move_to_end(cache_key)
+        valid = True
+        prev_idx = 0
+        for idx, _text, _prev_session in entry["updates"]:
+            if idx <= prev_idx or not _safe_update_insert_index(
+                body, idx, responses_api=responses_api
+            ):
+                valid = False
+                break
+            prev_idx = idx
+        if not valid:
+            entry = {"initial": session, "latest": session, "updates": []}
+            _PINNED_MINDS_SESSION_CONTEXT[cache_key] = entry
+        elif session != entry["latest"]:
+            insert_idx = len(body) - 1 if body[-1].get("role") == "user" else len(body)
+            if _safe_update_insert_index(body, insert_idx, responses_api=responses_api):
+                if entry["updates"] and entry["updates"][-1][0] == insert_idx:
+                    base_before = entry["updates"][-1][2]
+                    if session == base_before:
+                        entry["updates"].pop()
+                    else:
+                        update_text = _session_context_update_text(base_before, session)
+                        entry["updates"][-1] = (insert_idx, update_text, base_before)
+                else:
+                    base_before = entry["latest"]
+                    update_text = _session_context_update_text(base_before, session)
+                    entry["updates"].append((insert_idx, update_text, base_before))
+                entry["latest"] = session
+            else:
+                entry = {"initial": session, "latest": session, "updates": []}
+                _PINNED_MINDS_SESSION_CONTEXT[cache_key] = entry
+
+    return entry["initial"], [(idx, text) for idx, text, _ in entry["updates"]]
+
+
+def _with_minds_non_claude_cache_boundary(
+    messages: list[dict],
+    model: str,
+    *,
+    pin_key: str | None = None,
+    pin_session_context: bool = True,
+) -> list[dict]:
+    """Align the prompt-cache boundary on MindsHub chat.completions for non-Claude models.
+
+    MindsHub merges multiple system/developer messages and ignores `cache_control`
+    sub-blocks on non-Claude models (e.g. `gpt-6-luna`), caching at the end of
+    `role="system"`. Keeping the static prefix in `role="system"` and moving the
+    per-session tail after `SESSION_CONTEXT_MARKER` into a pinned leading `user`
+    context message enables cross-conversation prefix caching on `tools` +
+    `system` while preserving multi-turn prefix caching if volatile workspace,
+    memory, or attachment context updates on later turns.
+    """
+    from .prompt_builder import SESSION_CONTEXT_MARKER
+
+    if not messages or any(word in model.lower() for word in _CLAUDE_MODEL_WORDS):
+        return messages
+    first = messages[0]
+    if first.get("role") != "system":
+        return messages
+    system = first.get("content")
+    if not isinstance(system, str) or system.count(SESSION_CONTEXT_MARKER) != 1:
+        return messages
+    static, session = system.split(SESSION_CONTEXT_MARKER, 1)
+    if not static.strip() or not session.strip():
+        return messages
+
+    static_system = {**first, "content": static}
+    body = list(messages[1:])
+    initial_session, updates = _resolve_pinned_minds_session(
+        static=static,
+        session=session,
+        body=body,
+        pin_key=pin_key,
+        pin_session_context=pin_session_context,
+        responses_api=False,
+    )
+    initial_msg = {
+        "role": "user",
+        "content": _MINDS_SESSION_CONTEXT_LEAD + SESSION_CONTEXT_MARKER.lstrip("\n") + initial_session,
+    }
+    if not updates:
+        return [static_system, initial_msg, *body]
+
+    out: list[dict] = [static_system, initial_msg]
+    updates_by_idx = dict(updates)
+    for idx, msg in enumerate(body):
+        if idx in updates_by_idx:
+            out.append({"role": "user", "content": updates_by_idx[idx]})
+        out.append(msg)
+    if len(body) in updates_by_idx:
+        out.append({"role": "user", "content": updates_by_idx[len(body)]})
+    return out
+
+
+def _with_minds_non_claude_responses_session(
+    responses_input: list[dict],
+    *,
+    static: str,
+    session: str,
+    pin_key: str | None = None,
+    pin_session_context: bool = True,
+) -> list[dict]:
+    """Build Responses API `input` with pinned leading session-context user item
+    for MindsHub non-Claude models (where `instructions` holds `static`)."""
+    from .prompt_builder import SESSION_CONTEXT_MARKER
+
+    body = list(responses_input)
+    initial_session, updates = _resolve_pinned_minds_session(
+        static=static,
+        session=session,
+        body=body,
+        pin_key=pin_key,
+        pin_session_context=pin_session_context,
+        responses_api=True,
+    )
+    initial_item = {
+        "role": "user",
+        "type": "message",
+        "content": _MINDS_SESSION_CONTEXT_LEAD + SESSION_CONTEXT_MARKER.lstrip("\n") + initial_session,
+    }
+    if not updates:
+        return [initial_item, *body]
+
+    out: list[dict] = [initial_item]
+    updates_by_idx = dict(updates)
+    for idx, item in enumerate(body):
+        if idx in updates_by_idx:
+            out.append({"role": "user", "type": "message", "content": updates_by_idx[idx]})
+        out.append(item)
+    if len(body) in updates_by_idx:
+        out.append({"role": "user", "type": "message", "content": updates_by_idx[len(body)]})
     return out
 
 
@@ -1279,6 +1530,10 @@ class OpenAIProvider(LLMProvider):
         from .endpoints import ENDPOINT_LOCAL, ENDPOINT_MINDSHUB, classify_base_url
 
         endpoint_class = classify_base_url(base_url or "")
+        self._is_mindshub_endpoint = (
+            self._flavor == self.FLAVOR_MINDS_PASSTHROUGH
+            or endpoint_class == ENDPOINT_MINDSHUB
+        )
         self._emit_session_affinity = (
             self._flavor == self.FLAVOR_MINDS_PASSTHROUGH
             or endpoint_class in (ENDPOINT_MINDSHUB, ENDPOINT_LOCAL)
@@ -1508,6 +1763,16 @@ class OpenAIProvider(LLMProvider):
             # No mark on the messages: one-off calls (structured output,
             # compaction) never send the same history again.
             oai_messages = _with_claude_cache_breakpoints(oai_messages, model, mark_messages=False)
+        if self._is_mindshub_endpoint:
+            from .tracing import get_call_role
+
+            pin_session = (get_call_role() or self.trace_role) != "router"
+            oai_messages = _with_minds_non_claude_cache_boundary(
+                oai_messages,
+                model,
+                pin_key=self._session_affinity_key() if pin_session else None,
+                pin_session_context=pin_session,
+            )
 
         kwargs = build_chat_completion_kwargs(
             model=model,
@@ -1648,15 +1913,23 @@ class OpenAIProvider(LLMProvider):
             return
 
         oai_messages = _translate_messages(system, messages, supports_vision=self._supports_vision, vision_format=self._vision_format)
-        if self._flavor == self.FLAVOR_MINDS_PASSTHROUGH:
+        if self._flavor == self.FLAVOR_MINDS_PASSTHROUGH or self._is_mindshub_endpoint:
             # One-off compaction calls (`router` role) never resend the same
             # transcript, so mark only the reusable system prompt (matching `complete`).
             from .tracing import get_call_role
 
             mark_messages = (get_call_role() or self.trace_role) != "router"
-            oai_messages = _with_claude_cache_breakpoints(
-                oai_messages, model, mark_messages=mark_messages
-            )
+            if self._flavor == self.FLAVOR_MINDS_PASSTHROUGH:
+                oai_messages = _with_claude_cache_breakpoints(
+                    oai_messages, model, mark_messages=mark_messages
+                )
+            if self._is_mindshub_endpoint:
+                oai_messages = _with_minds_non_claude_cache_boundary(
+                    oai_messages,
+                    model,
+                    pin_key=self._session_affinity_key() if mark_messages else None,
+                    pin_session_context=mark_messages,
+                )
 
         kwargs = build_chat_completion_kwargs(
             model=model,
@@ -1969,6 +2242,33 @@ class OpenAIProvider(LLMProvider):
         from .prompt_builder import SESSION_CONTEXT_MARKER
 
         if (
+            self._flavor == self.FLAVOR_OPENAI
+            and self._is_mindshub_endpoint
+            and not any(word in model.lower() for word in _CLAUDE_MODEL_WORDS)
+            and system.count(SESSION_CONTEXT_MARKER) == 1
+        ):
+            # MindsHub /v1/responses merges developer messages and ignores
+            # explicit prompt_cache_breakpoint on non-Claude models (e.g.
+            # gpt-6-luna), placing its automatic prefix cache boundary after
+            # `instructions` + `tools`. Keep the shared static prefix in
+            # `instructions` and move SESSION CONTEXT into a pinned leading
+            # `user` item for cross-conversation and multi-turn cache hits.
+            static, session = system.split(SESSION_CONTEXT_MARKER, 1)
+            if static.strip() and session.strip():
+                from .tracing import get_call_role
+
+                pin_session = (get_call_role() or self.trace_role) != "router"
+                kwargs["instructions"] = static
+                kwargs["input"] = _with_minds_non_claude_responses_session(
+                    responses_input,
+                    static=static,
+                    session=session,
+                    pin_key=self._session_affinity_key() if pin_session else None,
+                    pin_session_context=pin_session,
+                )
+            elif system:
+                kwargs["instructions"] = system
+        elif (
             self._flavor == self.FLAVOR_OPENAI
             and system.count(SESSION_CONTEXT_MARKER) == 1
             and (self._base_url or "", model) not in _CACHE_BREAKPOINT_REFUSED
