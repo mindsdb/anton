@@ -36,6 +36,7 @@ from anton.core.artifacts.render_check import (
     joined,
     state_label,
 )
+from anton.core.artifacts.staging import CheckoutRefused
 from anton.utils.nofollow import read_bytes_nofollow, replace_bytes_nofollow
 
 if TYPE_CHECKING:
@@ -207,14 +208,15 @@ class TurnPages:
         """`capture`'s reads, under its lock."""
         from anton.core.tools.tool_handlers import PageKey
 
-        root = store.root
-        if not root.is_dir():
-            return
         candidates: list[tuple[int, int, PageKey, Path]] = []
-        for child in root.iterdir():
-            if not child.is_dir() or not (child / "metadata.json").is_file():
+        try:
+            folders = list(store.iter_folders())
+        except OSError:
+            return
+        for slug, child in folders:
+            if not (child / "metadata.json").is_file():
                 continue
-            metadata = store.read_metadata(child.name)
+            metadata = store.read_metadata(slug)
             if metadata is None or metadata.type in FULLSTACK_TYPES:
                 continue
             name = main_page_name(child, metadata.primary)
@@ -224,7 +226,7 @@ class TurnPages:
                 info = (child / name).lstat()
             except OSError:
                 continue
-            candidates.append((info.st_mtime_ns, info.st_size, PageKey(slug=child.name, page=name), child / name))
+            candidates.append((info.st_mtime_ns, info.st_size, PageKey(slug=slug, page=name), child / name))
         copies: dict[PageKey, bytes] = {}
         total = 0
         for _, size, key, path in sorted(candidates, key=lambda candidate: candidate[0], reverse=True):
@@ -300,19 +302,19 @@ class TurnPages:
         """KEY's page on disk, read under the store root, never through a
         link, never past `render_check.MAX_PAGE_BYTES`; None when it can't
         be read so. Blocks on a file read: call it off the event loop."""
+        root, folder = store.root_for(key.slug)
         try:
-            return read_bytes_nofollow(
-                store.root, store.root / key.slug / key.page, limit=render_check.MAX_PAGE_BYTES
-            )
-        except OSError:
+            return read_bytes_nofollow(root, folder / key.page, limit=render_check.MAX_PAGE_BYTES)
+        except (OSError, ValueError):
             return None
 
     def _on_disk_is(self, key: PageKey, store, data: bytes) -> bool:
         """Whether KEY's page on disk is DATA, byte for byte. The page is
         read (`read_current`) only when its `lstat` size matches; a page
         that can't be stat'ed or read differs. Blocks on file I/O."""
+        _root, folder = store.root_for(key.slug)
         try:
-            if os.lstat(store.root / key.slug / key.page).st_size != len(data):
+            if os.lstat(folder / key.page).st_size != len(data):
                 return False
         except OSError:
             return False
@@ -320,10 +322,13 @@ class TurnPages:
 
     def _write(self, key: PageKey, store, data: bytes) -> bool:
         """Write DATA over KEY's page through a rename that never follows a
-        link. Whether it did; a failure is logged."""
+        link. Whether it did; a failure is logged. With staging it writes the
+        staged copy, checked out first."""
         try:
-            replace_bytes_nofollow(store.root, store.root / key.slug / key.page, data)
-        except OSError:
+            folder = store.checkout(key.slug).folder
+            root, _folder = store.root_for(key.slug)
+            replace_bytes_nofollow(root, folder / key.page, data)
+        except (OSError, ValueError, CheckoutRefused):
             _log.warning("could not put %s/%s back", key.slug, key.page, exc_info=True)
             return False
         return True

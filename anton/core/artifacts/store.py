@@ -229,7 +229,13 @@ class ArtifactStore:
         if not self._root.is_dir():
             return
         for child in self._root.iterdir():
-            if child.name not in staged and child.is_dir():
+            if child.name in staged:
+                continue
+            try:
+                is_dir = child.is_dir()
+            except OSError:
+                is_dir = True  # the caller's own stat names it unreadable
+            if is_dir:
                 yield child.name, child
 
     def checkout(self, slug: str) -> "CheckoutResult":
