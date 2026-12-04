@@ -4070,7 +4070,8 @@ class StartGate:
     at all (`first_held`). The checks each reader and writer makes stay, as
     a second line, for a mount made after the gate read the table.
     cowork-server's ``StartGate`` and cowork's ``FuseMountsSync`` keep the
-    same state: the placed tops, ``seen`` and ``walked``.
+    placed tops, ``seen`` and ``walked`` too. Their ``seen`` keeps no look
+    that failed, which they make again at each compare that needs it.
     """
 
     #: The mount points of the FUSE mounts another account made, as the kernel resolves them.
