@@ -4544,12 +4544,20 @@ def _resolve_beside_others_fuse(path: Path, gate: StartGate) -> _GateReach:
     asks about any of them, it takes one held with no look, and then a top
     at, above or inside the path it is walking by the table's own path,
     where no ``..`` is left among its names, since either refuses the start
-    whatever a look would show. So a look off the walk's way, such as at
-    another account's home folder beside the user's in a ``/home`` the user
-    may search but not list, is made only where its answer could change the
-    verdict as the walk's paths and listings show it, and a look that fails
-    refuses the start only where the walk found no top that refuses it with
-    no look.
+    whatever a look would show. Only at an entry can that second take find
+    a top the first didn't, such as one inside the folder a link of the
+    user's led to. At the early end and at the end it finds none: each
+    folder from ``/`` down to the one the walk stands in was a step the walk
+    compared with the tops, and stopped at if it was one, and a top inside
+    that folder by the table's path is a top below it whose path matches
+    the walk's, which the first take holds with no look. The take stays at
+    those two places for parity with cowork-server's gate, which makes it
+    at the same three, though no test there can tell it is made. So a look
+    off the walk's way, such as at another account's home folder beside the
+    user's in a ``/home`` the user may search but not list, is made only
+    where its answer could change the verdict as the walk's paths and
+    listings show it, and a look that fails refuses the start only where
+    the walk found no top that refuses it with no look.
     """
     tops = gate.tops
     listings: _Listings = {}
@@ -4681,7 +4689,12 @@ def _top_held_at_above_or_inside(at: str, real: str, gate: StartGate, listings: 
     as with EIO, refuses nothing. Among the tops asked about, one the
     folder holds with no look is taken first, and then, before any look,
     one at, above or inside ``real`` by the table's own path, since no
-    ``..`` is left among the rest of the names. ``listings`` are the
+    ``..`` is left among the rest of the names. That second take finds no
+    top here that the first doesn't: a top at or above ``at``, or at the
+    name the walk ended on, is a step the walk already stopped at, and one
+    below ``at`` whose path leads at, above or inside ``real`` is held with
+    no look. It stays for parity with cowork-server's gate, which makes it
+    here too (`_resolve_beside_others_fuse`). ``listings`` are the
     listings the walk read, by folder. cowork-server's
     ``_top_held_at_above_or_inside`` asks about the same tops.
     """
