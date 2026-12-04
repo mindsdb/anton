@@ -56,6 +56,15 @@ def _require_everystate() -> list[str]:
     pytest.skip(msg)
 
 
+# Skip the whole module, recorders included, where there is no everystate binary
+# (the ordinary unit-test shards). `ANTON_REQUIRE_FORMAL=1` keeps it running so a
+# missing binary fails hard in the `formal-verification` job.
+pytestmark = pytest.mark.skipif(
+    _everystate_cmd() is None and os.environ.get("ANTON_REQUIRE_FORMAL") != "1",
+    reason="everystate CLI not found; conformance checks run in the `formal-verification` CI job",
+)
+
+
 def _conform(tmp_path: Path, name: str, rows: list[dict], spec: str, cfg: str) -> tuple[int, str]:
     cmd = _require_everystate()
     trace_path = tmp_path / name
@@ -950,11 +959,10 @@ async def _record_host_tools_timeout_drop_trace() -> list[dict]:
     ht.deliver({
         "kind": RESULT_KIND,
         "call_id": emitted[0]["call_id"],
-        "part": 0,
+        "seq": 0,
         "last": True,
         "ok": True,
-        "content": "FINAL_ANSWER",
-        "reason": "",
+        "text": "FINAL_ANSWER",
     })
     rows.append({"action": "HostToolResultArrivesDuringYield", "state": {"htResultArrived": True}})
     item2 = await gen.__anext__()
@@ -973,7 +981,7 @@ async def test_conform_host_tools_timeout_drop_matches_current_bug_model(tmp_pat
     assert code == 12 and "NoDroppedHostToolResult" in msg, msg
 
 
-@pytest.mark.xfail(strict=True, reason="Follow-up fix PR: host_tools.py:124-138 drops host_tool_result arriving during timed-out progress yield")
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="Follow-up fix PR: host_tools.py:124-138 drops host_tool_result arriving during timed-out progress yield")
 async def test_conform_host_tools_timeout_drop_against_target_spec(tmp_path: Path) -> None:
     rows = await _record_host_tools_timeout_drop_trace()
     code, msg = _conform(tmp_path, "ht_drop_tgt.jsonl", rows, "CloudInteractive.tla", "CloudInteractive.cfg")
@@ -1090,7 +1098,7 @@ async def test_conform_scratchpad_get_or_create_matches_current_bug_model(tmp_pa
     assert code == 12 and "NoLeakedSubprocess" in msg, msg
 
 
-@pytest.mark.xfail(strict=True, reason="Fixed in #884 (ENG-4963): ScratchpadManager.get_or_create leaks duplicate runtime")
+@pytest.mark.xfail(strict=True, reason="Pending #884 (ENG-4963): ScratchpadManager.get_or_create leaks duplicate runtime")
 async def test_conform_scratchpad_get_or_create_against_target_spec(tmp_path: Path) -> None:
     rows = await _record_scratchpad_get_or_create_race_trace()
     code, msg = _conform(tmp_path, "sp_goc_tgt.jsonl", rows, "ScratchpadLifecycle.tla", "ScratchpadLifecycle.cfg")
@@ -1166,7 +1174,7 @@ async def test_conform_scratchpad_generator_exit_matches_current_bug_model(tmp_p
     assert code == 12 and "NoLeakedSubprocess" in msg, msg
 
 
-@pytest.mark.xfail(strict=True, reason="Fixed in #884 (ENG-4963): LocalScratchpadRuntime.execute_streaming leaks child on GeneratorExit")
+@pytest.mark.xfail(strict=True, reason="Pending #884 (ENG-4963): LocalScratchpadRuntime.execute_streaming leaks child on GeneratorExit")
 async def test_conform_scratchpad_generator_exit_against_target_spec(tmp_path: Path) -> None:
     rows = await _record_scratchpad_generator_exit_trace(tmp_path)
     code, msg = _conform(tmp_path, "sp_ge_tgt.jsonl", rows, "ScratchpadLifecycle.tla", "ScratchpadLifecycle.cfg")
@@ -1181,13 +1189,15 @@ async def test_conform_scratchpad_generator_exit_against_target_spec(tmp_path: P
 async def test_conform_artifact_pipeline_clean(tmp_path: Path) -> None:
     from anton.core.llm.provider import LLMResponse, StreamComplete, ToolCall
     from anton.core.tools.generate_artifact import engine
-    from anton.core.tools.generate_artifact.sub_tools import FILE_BEGIN_MARKER, FILE_END_MARKER
 
     responses = iter([
         LLMResponse(
-            content=f"{FILE_BEGIN_MARKER}\n<html>ok</html>\n{FILE_END_MARKER}",
+            content="",
             tool_calls=[
-                ToolCall(id="tc_w1", name="write_file", input={"path": "index.html", "mode": "w"}),
+                ToolCall(
+                    id="tc_w1", name="write_file",
+                    input={"path": "index.html", "mode": "w", "content": "<html>ok</html>\n"},
+                ),
                 ToolCall(id="tc_f1", name="finish", input={"summary": "done"}),
             ],
         ),
@@ -1215,86 +1225,6 @@ async def test_conform_artifact_pipeline_clean(tmp_path: Path) -> None:
         {"action": "VerifyPass", "state": {"phase": "done", "shippedPartial": False}},
     ]
     code, msg = _conform(tmp_path, "ap_clean.jsonl", rows, "ArtifactPipeline.tla", "ArtifactPipeline.cfg")
-    assert code == 0, msg
-
-
-async def _record_artifact_finish_failed_write_trace(tmp_path: Path) -> list[dict]:
-    from anton.core.llm.provider import LLMResponse, StreamComplete, ToolCall
-    from anton.core.tools.generate_artifact import engine
-    from anton.core.tools.generate_artifact.sub_tools import FILE_BEGIN_MARKER, FILE_END_MARKER
-
-    responses = iter([
-        # Round 1: writes part 1 so `files_written` is non-empty.
-        LLMResponse(
-            content=f"{FILE_BEGIN_MARKER}\n<html><body>part1\n{FILE_END_MARKER}",
-            tool_calls=[
-                ToolCall(id="tc_w1", name="write_file", input={"path": "index.html", "mode": "w"}),
-            ],
-        ),
-        # Round 2: failing append `write_file` (missing body markers) + `finish` in same batch!
-        LLMResponse(
-            content="",
-            tool_calls=[
-                ToolCall(id="tc_w2", name="write_file", input={"path": "index.html", "mode": "a"}),
-                ToolCall(id="tc_f1", name="finish", input={"summary": "done"}),
-            ],
-        ),
-        # Round 3 (only reached when fixed): repairs append + finishes cleanly.
-        LLMResponse(
-            content=f"{FILE_BEGIN_MARKER}\npart2</body></html>\n{FILE_END_MARKER}",
-            tool_calls=[
-                ToolCall(id="tc_w3", name="write_file", input={"path": "index.html", "mode": "a"}),
-                ToolCall(id="tc_f2", name="finish", input={"summary": "actually done"}),
-            ],
-        ),
-    ])
-
-    async def fake_stream(**kw):
-        yield StreamComplete(response=next(responses))
-
-    sess = SimpleNamespace(_llm=SimpleNamespace(plan_stream=fake_stream, code_stream=fake_stream))
-    res = await engine._run_loop(
-        session=sess,
-        system="sys",
-        kickoff="build it",
-        artifact_path=tmp_path,
-        node_label="generate_frontend",
-        attempt=0,
-        skipped_steps=[],
-    )
-    shipped_partial = isinstance(res, dict) and res.get("rounds_used") == 2 and res.get("finished") is True
-    rows = [
-        {"state": {"entry": "ENTRY_FULL", "phase": "init", "shippedPartial": False}},
-        {"action": "RestoreOrStart", "state": {"phase": "restored"}},
-        {"action": "EnterGenLoop", "state": {"phase": "gen_loop"}},
-        {
-            "action": "RunLoopFinishWithFailedWrite",
-            "state": {
-                "writeFailedInBatch": True,
-                "shippedPartial": shipped_partial,
-                "phase": "done" if shipped_partial else "gen_loop",
-            },
-        },
-    ]
-    if not shipped_partial:
-        rows.append({"action": "RunLoopWriteAndClose", "state": {"phase": "verify", "writeFailedInBatch": False}})
-        rows.append({"action": "VerifyPass", "state": {"phase": "done", "shippedPartial": False}})
-    return rows
-
-
-async def test_conform_artifact_finish_failed_write_matches_current_bug_model(tmp_path: Path) -> None:
-    rows = await _record_artifact_finish_failed_write_trace(tmp_path)
-    code, msg = _conform(
-        tmp_path, "ap_ffw_cur.jsonl", rows,
-        "ArtifactPipeline.tla", "ArtifactPipelineCurrent_FinishFailedWrite.cfg",
-    )
-    assert code == 12 and "FinishRequiresValidWrite" in msg, msg
-
-
-@pytest.mark.xfail(strict=True, reason="Fixed in #885 (ENG-4964): engine._run_loop accepts finish after failed write_file")
-async def test_conform_artifact_finish_failed_write_against_target_spec(tmp_path: Path) -> None:
-    rows = await _record_artifact_finish_failed_write_trace(tmp_path)
-    code, msg = _conform(tmp_path, "ap_ffw_tgt.jsonl", rows, "ArtifactPipeline.tla", "ArtifactPipeline.cfg")
     assert code == 0, msg
 
 
@@ -1358,7 +1288,7 @@ def test_conform_artifact_editor_cancel_race_matches_current_bug_model(tmp_path:
     assert code == 12 and "CancelledEditLeavesDiskClean" in msg, msg
 
 
-@pytest.mark.xfail(strict=True, reason="Fixed in #886 (ENG-4965): ArtifactEditor._restore does not block late worker _write")
+@pytest.mark.xfail(strict=True, reason="Pending #886 (ENG-4965): ArtifactEditor._restore does not block late worker _write")
 def test_conform_artifact_editor_cancel_race_against_target_spec(tmp_path: Path) -> None:
     rows = _record_artifact_editor_cancel_race_trace(tmp_path)
     code, msg = _conform(tmp_path, "ae_cr_tgt.jsonl", rows, "ArtifactEditor.tla", "ArtifactEditor.cfg")
@@ -1409,7 +1339,7 @@ def test_conform_artifact_workspace_rollback_matches_current_bug_model(tmp_path:
     assert code == 12 and "RollbackTruthful" in msg, msg
 
 
-@pytest.mark.xfail(strict=True, reason="Fixed in #886 (ENG-4965): ArtifactWorkspace._commit swallows rollback failure")
+@pytest.mark.xfail(strict=True, reason="Pending #886 (ENG-4965): ArtifactWorkspace._commit swallows rollback failure")
 def test_conform_artifact_workspace_rollback_against_target_spec(tmp_path: Path) -> None:
     rows = _record_artifact_workspace_rollback_trace(tmp_path)
     code, msg = _conform(tmp_path, "ae_rb_tgt.jsonl", rows, "ArtifactEditor.tla", "ArtifactEditor.cfg")
@@ -1483,7 +1413,7 @@ async def test_conform_mcp_dial_after_refusal_matches_current_bug_model(tmp_path
     assert code == 12 and "NoDialAfterEgressRefusal" in msg, msg
 
 
-@pytest.mark.xfail(strict=True, reason="Fixed in #887 (ENG-4966): PinnedHostTransport dials DNS after EgressGuard refusal")
+@pytest.mark.xfail(strict=True, reason="Pending #887 (ENG-4966): PinnedHostTransport dials DNS after EgressGuard refusal")
 async def test_conform_mcp_dial_after_refusal_against_target_spec(tmp_path: Path) -> None:
     rows = await _record_mcp_dial_after_refusal_trace()
     code, msg = _conform(tmp_path, "mcp_dar_tgt.jsonl", rows, "McpSession.tla", "McpSession.cfg")
@@ -1550,7 +1480,7 @@ async def test_conform_mcp_write_double_exec_matches_current_bug_model(tmp_path:
     assert code == 12 and "WriteToolAtMostOnce" in msg, msg
 
 
-@pytest.mark.xfail(strict=True, reason="Fixed in #887 (ENG-4966): write-tier MCP tools retry on transport error")
+@pytest.mark.xfail(strict=True, reason="Pending #887 (ENG-4966): write-tier MCP tools retry on transport error")
 async def test_conform_mcp_write_double_exec_against_target_spec(tmp_path: Path) -> None:
     rows = await _record_mcp_write_double_exec_trace()
     code, msg = _conform(tmp_path, "mcp_wd_tgt.jsonl", rows, "McpSession.tla", "McpSession.cfg")
@@ -1636,7 +1566,7 @@ def test_conform_resident_sigterm_pending_matches_current_bug_model(tmp_path: Pa
     assert code == 12 and "NoPendingCrashOnSigterm" in msg, msg
 
 
-@pytest.mark.xfail(strict=True, reason="Fixed in #888 (ENG-4967): resident._should_exit drops _pending and launcher.hand_off crashes on BrokenPipeError")
+@pytest.mark.xfail(strict=True, reason="Pending #888 (ENG-4967): resident._should_exit drops _pending and launcher.hand_off crashes on BrokenPipeError")
 def test_conform_resident_sigterm_pending_against_target_spec(tmp_path: Path) -> None:
     rows = _record_resident_sigterm_pending_trace()
     code, msg = _conform(tmp_path, "rh_sp_tgt.jsonl", rows, "ResidentHandoff.tla", "ResidentHandoff.cfg")
@@ -1728,7 +1658,7 @@ async def test_conform_turn_liveness_consolidate_leak_matches_current_bug_model(
     assert code == 12 and "BackgroundDetachedFromTurn" in msg, msg
 
 
-@pytest.mark.xfail(strict=True, reason="Fixed in #892 (ENG-4971): ChatSession._maybe_consolidate_scratchpads inherits active ModelCallTracker")
+@pytest.mark.xfail(strict=True, reason="Pending #892 (ENG-4971): ChatSession._maybe_consolidate_scratchpads inherits active ModelCallTracker")
 async def test_conform_turn_liveness_consolidate_leak_against_target_spec(tmp_path: Path) -> None:
     rows = await _record_turn_liveness_consolidate_leak_trace()
     code, msg = _conform(tmp_path, "tl_cl_tgt.jsonl", rows, "TurnLivenessAndHandback.tla", "TurnLivenessAndHandback.cfg")

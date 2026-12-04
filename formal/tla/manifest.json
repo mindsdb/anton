@@ -10,6 +10,7 @@
         "anton/core/artifacts/live_app_slots.py"
       ],
       "passing_config": "LiveAppSlots.cfg",
+      "distinct_states": 99,
       "mutations": [
         {
           "config": "LiveAppSlotsCurrent_OrphanClaim.cfg",
@@ -43,6 +44,7 @@
         "anton/core/utils/scratchpad.py"
       ],
       "passing_config": "WriteHold.cfg",
+      "distinct_states": 59,
       "mutations": [
         {
           "config": "WriteHoldCurrent_FalseNothingSent.cfg",
@@ -69,6 +71,7 @@
         "anton/core/session.py"
       ],
       "passing_config": "CloudAddons.cfg",
+      "distinct_states": 104,
       "mutations": [
         {
           "config": "CloudAddonsCurrent_WithdrawReturned.cfg",
@@ -102,6 +105,7 @@
         "anton_state/http_driver.py"
       ],
       "passing_config": "StateStore.cfg",
+      "distinct_states": 676,
       "mutations": [
         {
           "config": "StateStoreCurrent_ABA.cfg",
@@ -135,6 +139,7 @@
         "anton/core/backends/manager.py"
       ],
       "passing_config": "ScratchpadLifecycle.cfg",
+      "distinct_states": 31,
       "mutations": [
         {
           "config": "ScratchpadLifecycleCurrent_AutoResumeLivelock.cfg",
@@ -177,6 +182,7 @@
         "anton/core/tools/generate_artifact/spend.py"
       ],
       "passing_config": "ArtifactPipeline.cfg",
+      "distinct_states": 115,
       "mutations": [
         {
           "config": "ArtifactPipelineCurrent_FastStaticWipe.cfg",
@@ -210,6 +216,7 @@
         "anton/core/artifact_editor/workspace.py"
       ],
       "passing_config": "ArtifactEditor.cfg",
+      "distinct_states": 31,
       "mutations": [
         {
           "config": "ArtifactEditorCurrent_CancelThreadRace.cfg",
@@ -244,6 +251,7 @@
         "anton/core/mcp/wiring.py"
       ],
       "passing_config": "McpSession.cfg",
+      "distinct_states": 18,
       "mutations": [
         {
           "config": "McpSessionCurrent_ReconnectSwallowsRefusal.cfg",
@@ -284,6 +292,7 @@
         "anton/cloud_turn/launcher.py"
       ],
       "passing_config": "ResidentHandoff.cfg",
+      "distinct_states": 17,
       "mutations": [
         {
           "config": "ResidentHandoffCurrent_SigtermDropsPending.cfg",
@@ -311,6 +320,7 @@
         "anton/cloud_turn/__main__.py"
       ],
       "passing_config": "CloudInteractive.cfg",
+      "distinct_states": 30,
       "mutations": [
         {
           "config": "CloudInteractiveCurrent_EofHangsElicitor.cfg",
@@ -345,6 +355,7 @@
         "anton/core/memory/hippocampus.py"
       ],
       "passing_config": "MemoryMigrationAndCompaction.cfg",
+      "distinct_states": 30,
       "mutations": [
         {
           "config": "MemoryMigrationCurrent_CrashAbandonsLegacy.cfg",
@@ -371,6 +382,7 @@
         "anton/memory/store.py"
       ],
       "passing_config": "SessionAndEpisodeStore.cfg",
+      "distinct_states": 72,
       "mutations": [
         {
           "config": "SessionAndEpisodeCurrent_UnlockBeforeFlush.cfg",
@@ -398,6 +410,7 @@
         "anton/core/turn_cost.py"
       ],
       "passing_config": "TurnLivenessAndHandback.cfg",
+      "distinct_states": 54,
       "mutations": [
         {
           "config": "TurnLivenessCurrent_MissingHandback.cfg",
@@ -438,6 +451,7 @@
         "anton/core/datasources/data_vault.py"
       ],
       "passing_config": "LocalBackendAndVault.cfg",
+      "distinct_states": 45,
       "mutations": [
         {
           "config": "LocalBackendAndVaultCurrent_CancelOrphan.cfg",

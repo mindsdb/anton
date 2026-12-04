@@ -62,4 +62,5 @@ The `formal-verification` job in [`.github/workflows/tests.yml`](../../.github/w
 
 When changing any module listed above:
 1. Update the corresponding `.tla` action comments/transitions if the protocol changed, and update `verified_against_commit` in `manifest.json` + this README.
-2. When fixing one of the tracked current-code bugs in a follow-up PR, remove the corresponding `@pytest.mark.xfail(strict=True, ...)` in `tests/test_formal_conform.py` so strict target conformance (`exit 0`) is enforced permanently in CI.
+2. When fixing one of the tracked current-code bugs in a follow-up PR, delete or convert the whole conform pair in `tests/test_formal_conform.py`, not only the marker. The fix also breaks the paired `*_matches_current_bug_model` test (it expects exit `12` against the `*Current_*.cfg`), so drop that test or turn it into a plain target-spec test that expects exit `0`, and remove the `@pytest.mark.xfail(strict=True, ...)` from the `*_against_target_spec` test. If the fix takes a different design from the spec, change the spec's canonical config in the same PR.
+3. `scripts/check_formal_tla.py` pins each canonical config's `distinct_states` in `manifest.json`, and requires every mutation's property to be checked by that config. When a spec change moves the state count on purpose, update `distinct_states` in the same PR.

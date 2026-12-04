@@ -49,6 +49,16 @@ def run_check(cmd_prefix: list[str], spec_file: Path, cfg_file: Path) -> tuple[i
     return proc.returncode, payload
 
 
+def canonical_properties(cfg_file: Path) -> set[str]:
+    """Names listed on the INVARIANT(S) and PROPERTY(IES) lines of a canonical config."""
+    names: set[str] = set()
+    for line in cfg_file.read_text(encoding="utf-8").splitlines():
+        head, _, rest = line.strip().partition(" ")
+        if head in {"INVARIANT", "INVARIANTS", "PROPERTY", "PROPERTIES"}:
+            names.update(rest.split())
+    return names
+
+
 def main() -> int:
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
     cmd_prefix = find_everystate()
@@ -68,14 +78,27 @@ def main() -> int:
                 f"expected exit=0/ok, got exit={code} payload={payload}"
             )
             print(f"[FAIL] {entry['name']:30s} {pass_cfg.name:48s} exit={code}")
+        elif payload.get("distinct") != entry.get("distinct_states"):
+            # A weakened spec changes the state count, so a silent edit shows up here.
+            failures.append(
+                f"FAIL [distinct] {entry['name']} ({pass_cfg.name}): manifest pins "
+                f"distinct_states={entry.get('distinct_states')}, run found {payload.get('distinct')}"
+            )
+            print(f"[FAIL] {entry['name']:30s} {pass_cfg.name:48s} distinct={payload.get('distinct')}")
         else:
             distinct = payload.get("distinct", "?")
             depth = payload.get("depth", "?")
             print(f"[ OK ] {entry['name']:30s} {pass_cfg.name:48s} exit=0  (distinct={distinct}, depth={depth})")
 
+        checked_by_canonical = canonical_properties(pass_cfg)
         for mut in entry["mutations"]:
             mut_cfg = TLA_DIR / mut["config"]
             total += 1
+            if mut["expected_property"] not in checked_by_canonical:
+                failures.append(
+                    f"FAIL [mutation] {entry['name']} ({mut_cfg.name}): "
+                    f"{mut['expected_property']} is not checked by {pass_cfg.name}"
+                )
             code, payload = run_check(cmd_prefix, spec_path, mut_cfg)
             exp_exit = mut["expected_exit"]
             exp_status = mut["expected_status"]
