@@ -1529,6 +1529,11 @@ def _rebuild_ds_registries(vault: DataVault) -> None:
     # the scope: that would hide a mid-turn rebuild from its own turn.
     _DS_SECRET_VARS.clear()
     _DS_KNOWN_VARS.clear()
+    # A vault that held a connection back after a transient failure retries it
+    # here, so the values it then returns land in this rebuild's scrub map.
+    retry = getattr(vault, "retry_transient_failures", None)
+    if callable(retry):
+        retry()
     dreg = DatasourceRegistry()
     env_values: dict[str, str] = {}
     for conn in vault.list_connections():

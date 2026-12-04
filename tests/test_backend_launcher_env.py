@@ -1,5 +1,6 @@
 import os
 import sys
+import tempfile
 import threading
 from pathlib import Path
 
@@ -344,3 +345,105 @@ async def test_a_launched_backend_leaves_no_bytecode_in_the_artifact_folder(tmp_
     assert isinstance(result, str) and "exited early" in result
     assert list(tmp_path.rglob("__pycache__")) == []
     assert list(tmp_path.rglob("*.pyc")) == []
+
+
+async def test_backend_launcher_reaps_proc_on_cancel_during_readiness(tmp_path, monkeypatch):
+    """Cancelling a launch mid-readiness must stop the spawned backend and
+    drop its record, then still raise the cancellation."""
+    import asyncio
+    import sys
+    from types import SimpleNamespace
+    import psutil
+    import pytest
+
+    folder = tmp_path / "my-app"
+    folder.mkdir()
+    # Never binds the port, so the launcher keeps polling until cancelled.
+    (folder / "backend.py").write_text("import time; time.sleep(60)\n", encoding="utf-8")
+    monkeypatch.setattr(backend_launcher, "_anton_state_pythonpath_dir", lambda: str(tmp_path))
+
+    class _DummyPool:
+        cell_sandbox = None
+
+        async def venv_python(self, name: str):
+            return sys.executable
+
+        async def get_or_create(self, name: str):
+            return SimpleNamespace(venv_python=lambda: sys.executable)
+
+    tracked: dict = {}
+    task = asyncio.create_task(
+        launch_artifact_backend(
+            slug="my-app",
+            artifact_folder=folder,
+            scratchpad_pool=_DummyPool(),  # type: ignore[arg-type]
+            tracked_backends=tracked,
+            health_timeout=30.0,
+        )
+    )
+    pid = None
+    for _ in range(100):
+        await asyncio.sleep(0.1)
+        recorded = await asyncio.to_thread(backend_launcher.backend_record.find_recorded_process, folder)
+        if recorded is not None:
+            pid = recorded.process.pid
+            break
+    assert pid is not None, "backend was never recorded"
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    for _ in range(50):
+        if not psutil.pid_exists(pid) or psutil.Process(pid).status() == psutil.STATUS_ZOMBIE:
+            break
+        await asyncio.sleep(0.1)
+    assert not psutil.pid_exists(pid) or psutil.Process(pid).status() == psutil.STATUS_ZOMBIE
+    assert "my-app" not in tracked
+    assert await asyncio.to_thread(backend_launcher.backend_record.find_recorded_process, folder) is None
+
+
+def test_anton_state_copy_fallback_refreshes_after_upgrade(monkeypatch, tmp_path):
+    """Without symlink support the copied package must be replaced when the
+    installed anton_state changes, not kept forever."""
+    import anton_state
+
+    pkg = tmp_path / "pkg" / "anton_state"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("VERSION = 1\n")
+    monkeypatch.setattr(anton_state, "__file__", str(pkg / "__init__.py"))
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path / "tmp"))
+    (tmp_path / "tmp").mkdir()
+
+    def no_symlink(self, *a, **kw):
+        raise OSError("symlinks unavailable")
+
+    monkeypatch.setattr(Path, "symlink_to", no_symlink)
+
+    root = Path(_anton_state_pythonpath_dir())
+    assert (root / "anton_state" / "__init__.py").read_text() == "VERSION = 1\n"
+
+    (pkg / "__init__.py").write_text("VERSION = 22\n")
+    root = Path(_anton_state_pythonpath_dir())
+    assert (root / "anton_state" / "__init__.py").read_text() == "VERSION = 22\n"
+    assert not [p for p in root.iterdir() if p.name != "anton_state"]
+
+
+def test_anton_state_root_is_private_per_user():
+    if not hasattr(os, "getuid"):
+        return
+    d = Path(_anton_state_pythonpath_dir())
+    assert str(os.getuid()) in d.name
+    assert d.stat().st_uid == os.getuid()
+    assert d.stat().st_mode & 0o022 == 0
+
+
+def test_anton_state_root_refuses_group_writable_dir(monkeypatch, tmp_path):
+    if not hasattr(os, "getuid"):
+        return
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
+    bad = tmp_path / f"anton_state_pp_{os.getuid()}"
+    bad.mkdir()
+    bad.chmod(0o777)
+    import pytest
+
+    with pytest.raises(OSError):
+        _anton_state_pythonpath_dir()

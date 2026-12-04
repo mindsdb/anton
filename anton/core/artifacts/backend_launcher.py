@@ -23,10 +23,12 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import sys
 import tempfile
 import urllib.error
 import urllib.request
+import uuid
 import weakref
 from pathlib import Path
 from typing import Any, Protocol
@@ -128,6 +130,30 @@ def build_datasource_env(vault, datasources, *, slug: str = "") -> dict[str, str
     return ds_env
 
 
+def _private_state_root() -> Path:
+    """Per-user, owner-only directory for the PYTHONPATH shim.
+
+    The system temp dir can be shared; a fixed shared name would let another
+    local user plant an `anton_state` that a backend then imports. On POSIX we
+    use a uid-named dir and refuse one we don't own or others can write to.
+    """
+    getuid = getattr(os, "getuid", None)
+    if getuid is None:  # Windows: temp dir is already per-user
+        root = Path(tempfile.gettempdir()) / "anton_state_pp"
+        root.mkdir(parents=True, exist_ok=True)
+        return root
+    root = Path(tempfile.gettempdir()) / f"anton_state_pp_{getuid()}"
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    st = os.lstat(root)
+    if (
+        not stat.S_ISDIR(st.st_mode)
+        or st.st_uid != getuid()
+        or st.st_mode & 0o022
+    ):
+        raise OSError(f"refusing unsafe anton_state directory: {root}")
+    return root
+
+
 def _anton_state_pythonpath_dir() -> str:
     """A private directory exposing ONLY the `anton_state` package, for PYTHONPATH.
 
@@ -140,20 +166,72 @@ def _anton_state_pythonpath_dir() -> str:
     import anton_state
 
     pkg = Path(anton_state.__file__).resolve().parent
-    root = Path(tempfile.gettempdir()) / "anton_state_pp"
+    root = _private_state_root()
     link = root / "anton_state"
-    root.mkdir(parents=True, exist_ok=True)
-    # Always reset the entry, then (re)link — keeps it fresh and simple.
-    if link.is_symlink() or link.exists():
-        if link.is_dir() and not link.is_symlink():
-            shutil.rmtree(link)
-        else:
-            link.unlink()
+    # Atomic symlink swap so concurrent backend launches never see a missing link.
+    if link.is_symlink():
+        try:
+            if link.resolve() == pkg:
+                return str(root)
+        except OSError:
+            pass
+    tmp_link = root / f".anton_state.{os.getpid()}.{uuid.uuid4().hex[:8]}"
     try:
-        link.symlink_to(pkg, target_is_directory=True)
+        tmp_link.symlink_to(pkg, target_is_directory=True)
+        if link.is_dir() and not link.is_symlink():
+            shutil.rmtree(link, ignore_errors=True)
+        os.replace(tmp_link, link)
     except OSError:
-        shutil.copytree(pkg, link)
+        try:
+            tmp_link.unlink(missing_ok=True)
+        except OSError:
+            pass
+        sig = _tree_signature(pkg)
+        if not link.exists() or _read_copy_signature(link) != sig:
+            # No symlink support (e.g. non-elevated Windows): keep a copy, and
+            # refresh it whenever the installed package changed so an upgrade
+            # never leaves backends importing a stale `anton_state`.
+            tmp_dir = root / f".anton_state_copy.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+            old_dir = root / f".anton_state_old.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+            try:
+                shutil.copytree(pkg, tmp_dir)
+                (tmp_dir / _COPY_SIGNATURE_FILE).write_text(sig)
+                if link.exists():
+                    os.replace(link, old_dir)
+                os.replace(tmp_dir, link)
+                shutil.rmtree(old_dir, ignore_errors=True)
+            except OSError:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                if old_dir.exists() and not link.exists():
+                    try:
+                        os.replace(old_dir, link)
+                    except OSError:
+                        pass
+                if not link.exists():
+                    raise
     return str(root)
+
+
+_COPY_SIGNATURE_FILE = ".anton_state_signature"
+
+
+def _tree_signature(pkg: Path) -> str:
+    """Cheap fingerprint (path, size, mtime) of the package's files."""
+    import hashlib
+
+    h = hashlib.sha256(str(pkg).encode())
+    for f in sorted(pkg.rglob("*")):
+        if f.is_file() and "__pycache__" not in f.parts:
+            st = f.stat()
+            h.update(f"{f.relative_to(pkg)}:{st.st_size}:{st.st_mtime_ns}".encode())
+    return h.hexdigest()
+
+
+def _read_copy_signature(link: Path) -> str | None:
+    try:
+        return (link / _COPY_SIGNATURE_FILE).read_text()
+    except OSError:
+        return None
 
 
 def build_backend_env(
@@ -562,46 +640,55 @@ async def _relaunch_locked(
     deadline = loop.time() + health_timeout
     ready = False
     last_err: str | None = None
-    while loop.time() < deadline:
-        if proc.returncode is not None:
-            # Children it started are no longer its children, so nothing here
-            # can find or stop them.
-            backend_record.remove_record(folder)
-            tail = ""
+    # Bypass any ambient HTTP_PROXY for the 127.0.0.1 probe.
+    direct_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        while loop.time() < deadline:
+            if proc.returncode is not None:
+                # Children it started are no longer its children, so nothing here
+                # can find or stop them.
+                backend_record.remove_record(folder)
+                tail = ""
+                try:
+                    tail = await asyncio.to_thread(_scrubbed_log_tail, log_path)
+                except OSError:
+                    pass
+                return (
+                    f"Error: backend exited early (rc={proc.returncode}) before "
+                    f"binding to :{port}.\nLog tail:\n{tail}"
+                )
+            url = f"http://127.0.0.1:{port}{health_path}"
             try:
-                tail = await asyncio.to_thread(_scrubbed_log_tail, log_path)
-            except OSError:
-                pass
-            return (
-                f"Error: backend exited early (rc={proc.returncode}) before "
-                f"binding to :{port}.\nLog tail:\n{tail}"
-            )
-        url = f"http://127.0.0.1:{port}{health_path}"
-        try:
-            await asyncio.wait_for(
-                loop.run_in_executor(
-                    None, lambda: urllib.request.urlopen(url, timeout=1).close()
-                ),
-                timeout=1.5,
-            )
-            ready = True
-            break
-        except urllib.error.HTTPError:
-            ready = True
-            break
-        except Exception as exc:
-            last_err = str(exc)
-            try:
-                await loop.run_in_executor(
-                    None,
-                    lambda: socket.create_connection(
-                        ("127.0.0.1", port), timeout=0.5
-                    ).close(),
+                await asyncio.wait_for(
+                    loop.run_in_executor(
+                        None, lambda: direct_opener.open(url, timeout=1).close()
+                    ),
+                    timeout=1.5,
                 )
                 ready = True
                 break
-            except OSError:
-                await asyncio.sleep(0.2)
+            except urllib.error.HTTPError:
+                ready = True
+                break
+            except Exception as exc:
+                last_err = str(exc)
+                try:
+                    await loop.run_in_executor(
+                        None,
+                        lambda: socket.create_connection(
+                            ("127.0.0.1", port), timeout=0.5
+                        ).close(),
+                    )
+                    ready = True
+                    break
+                except OSError:
+                    await asyncio.sleep(0.2)
+    except BaseException:
+        # Cancelled mid-poll: stop the child (and its children) before
+        # leaving, and finish that even if a second cancel arrives.
+        with contextlib.suppress(Exception):
+            await asyncio.shield(_discard_failed(slug, folder, proc, port))
+        raise
 
     if not ready:
         await _discard_failed(slug, folder, proc, port)
