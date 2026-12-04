@@ -5197,6 +5197,42 @@ def test_a_skills_folder_root_left_unreadable_lists_no_skill(home, seen_with, un
     assert SkillStore(root=skills).list_summaries() == []
 
 
+def test_a_backend_record_root_left_in_the_home_folders_artifacts_names_no_backend(home, seen_with):
+    """A workspace at the home folder keeps its artifacts in ``~/.anton/artifacts``, where the launcher records each folder's backend.
+
+    Root's record there that its group or others can write is passed over
+    (`left_unread`), and the launcher's one reader of the record
+    (`backend_record.find_recorded_process`) treats it as absent, as every
+    reader of such an entry does. It names a live process that runs from the
+    artifact's folder, so a launch that took it would stop that process, or
+    hand it back as the folder's running backend. The user's own record is
+    read.
+    """
+    from anton.core.artifacts import backend_record
+    from anton.utils.private_dir import anton_home, left_unread
+
+    anton_dir = home / ".anton"
+    folder = anton_dir / "artifacts" / "app"
+    folder.mkdir(parents=True)
+    os.chmod(anton_dir, 0o700)
+    backend = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], cwd=folder)
+    try:
+        backend_record.write_record(folder, pid=backend.pid, port=8765, script=folder / "backend.py")
+        recorded = backend_record.find_recorded_process(folder)
+        assert recorded is not None and recorded.process.pid == backend.pid
+        record = backend_record.record_path(folder)
+        os.chmod(record, 0o664)
+        seen_with(record, st_uid=0)
+
+        anton_home()
+
+        assert left_unread(record)
+        assert backend_record.find_recorded_process(folder) is None
+    finally:
+        backend.kill()
+        backend.wait()
+
+
 @pytest.mark.parametrize("mode", [0o711, 0o744], ids=["search-only", "list-only"])
 def test_a_folder_root_left_that_the_user_can_only_partly_use_is_passed_over(home, seen_with, env_chain_here, mode):
     """A folder the user can search but not list holds entries a reader could open by name that no check saw.
