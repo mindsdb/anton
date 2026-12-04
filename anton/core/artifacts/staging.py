@@ -91,6 +91,22 @@ class CheckoutResult:
     skipped: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class ChangeLists:
+    """What changed in a staged folder since the shared folder last received it.
+
+    `stamps` is the state the lists were taken from: after a `saved` or
+    `unchanged` commit it becomes the new snapshot, so a write during the
+    commit is sent next time.
+    Without a snapshot (`known` false) every file counts as changed.
+    """
+
+    changed: list[str]
+    deleted: list[str]
+    stamps: dict[str, tuple[int, int]]
+    known: bool
+
+
 def _stamps(folder: Path) -> dict[str, tuple[int, int]]:
     return {rel: (st.st_mtime_ns, st.st_size) for rel, st in iter_staged_files(folder)}
 
@@ -285,6 +301,19 @@ class StagingArea:
 
     def snapshot(self, slug: str) -> dict[str, tuple[int, int]] | None:
         return self._snapshots.get(self.key(slug))
+
+    def changes(self, slug: str) -> ChangeLists:
+        key = self.key(slug)
+        current = _stamps(self._root / key)
+        before = self._snapshots.get(key)
+        if before is None:
+            return ChangeLists(sorted(current), [], current, known=False)
+        changed = sorted(rel for rel, stamp in current.items() if before.get(rel) != stamp)
+        deleted = sorted(rel for rel in before if rel not in current)
+        return ChangeLists(changed, deleted, current, known=True)
+
+    def accept(self, slug: str, stamps: dict[str, tuple[int, int]]) -> None:
+        self._snapshots[self.key(slug)] = dict(stamps)
 
     def begin_create(self, slug: str, metadata: dict) -> None:
         """Record a new artifact whose folder the store just made in staging.

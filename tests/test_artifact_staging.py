@@ -519,3 +519,75 @@ def test_without_staging_the_store_is_unchanged(shared):
     assert dict(store.iter_folders()) == {slug: shared / slug}
     store.discard(slug)
     assert not (shared / slug).exists()
+
+
+def test_changes_after_checkout_name_written_new_and_deleted_files(staging, tmp_path):
+    source = _shared_artifact(tmp_path / "shared")
+    folder = staging.checkout(source, "sales-a1b2c3d4").folder
+    (folder / "index.html").write_text("<p>v2</p>")
+    (folder / "data.csv").write_text("a,b")
+    (folder / "static" / "app.js").unlink()
+
+    lists = staging.changes("sales-a1b2c3d4")
+
+    assert lists.known
+    assert lists.changed == ["data.csv", "index.html"]
+    assert lists.deleted == ["static/app.js"]
+
+
+def test_the_snapshot_moves_only_when_accepted(staging, tmp_path):
+    source = _shared_artifact(tmp_path / "shared")
+    folder = staging.checkout(source, "sales-a1b2c3d4").folder
+    (folder / "index.html").write_text("<p>v2</p>")
+    first = staging.changes("sales-a1b2c3d4")
+
+    assert staging.changes("sales-a1b2c3d4").changed == ["index.html"]
+    staging.accept("sales-a1b2c3d4", first.stamps)
+    assert staging.changes("sales-a1b2c3d4").changed == []
+
+
+def test_a_slug_without_a_snapshot_sends_every_file(staging):
+    folder = staging.root / "img-1"
+    folder.mkdir(parents=True)
+    (folder / "metadata.json").write_text("{}")
+    (folder / "cat.png").write_bytes(b"png")
+    staging.mark("img-1")
+
+    lists = staging.changes("img-1")
+
+    assert not lists.known
+    assert lists.changed == ["cat.png", "metadata.json"] and lists.deleted == []
+
+
+def test_a_created_artifact_sends_every_file_first(staging):
+    (staging.root / "new-1").mkdir(parents=True)
+    (staging.root / "new-1" / "metadata.json").write_text("{}")
+    staging.begin_create("new-1", {})
+    (staging.root / "new-1" / "index.html").write_text("<p>x</p>")
+
+    assert staging.changes("new-1").changed == ["index.html", "metadata.json"]
+
+
+def test_a_rewrite_with_the_same_size_and_a_new_mtime_is_a_change(staging, tmp_path):
+    source = _shared_artifact(tmp_path / "shared")
+    folder = staging.checkout(source, "sales-a1b2c3d4").folder
+    st = os.stat(folder / "index.html")
+    (folder / "index.html").write_text("<p>v9</p>")
+    os.utime(folder / "index.html", ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+
+    assert staging.changes("sales-a1b2c3d4").changed == ["index.html"]
+
+
+def test_a_checkout_without_an_edit_has_nothing_to_send(staging, tmp_path):
+    from anton.core.artifacts import ArtifactStore
+
+    shared = tmp_path / "shared"
+    slug = ArtifactStore(shared).create(name="Sales", description="d", type="dataset").slug
+    (shared / slug / "data.csv").write_text("a,b")
+    ArtifactStore(shared).open(slug)
+    store = ArtifactStore(shared, staging=staging)
+    store.checkout(slug)
+
+    store.open(slug)
+
+    assert staging.changes(slug).changed == []
