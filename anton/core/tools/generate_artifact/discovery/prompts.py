@@ -7,23 +7,23 @@ neither has to re-derive it — only the task-specific instructions differ.
 from __future__ import annotations
 
 from anton.core.artifacts.geography_guidance import GEOGRAPHY_GUIDANCE
+from anton.core.llm.prompt_builder import SESSION_CONTEXT_MARKER
 from anton.core.llm.prompts import ANTON_NOTE
 from anton.core.utils.scratchpad import WriteGate
 
 from ..attachments import render_for_gathering
-from ..prompts import KNOWN_DATA_HEADER, READ_ONLY_CELLS, datasources_or_none, with_project_rules
+from ..prompts import KNOWN_DATA_HEADER, READ_ONLY_CELLS, datasources_or_none
 from .state import PrdState
 
 
 def build_pipeline_system_prompt(state: PrdState) -> str:
     """The ONE system prompt for phases A-D.
 
-    Immutable content only. Everything that changes during the run — the
-    current artifact type, the remaining question budget, the instruction for
-    the step being executed — arrives as a user message instead, because
-    rewriting this string at a phase switch would discard the prefix cache
-    for the whole shared history. The project's rules qualify: they are read
-    once per run, before this is first built.
+    Immutable content only. Everything that changes per artifact or during
+    the run — the artifact slug/folder, current artifact type, remaining
+    question budget, and step instructions — arrives in user messages instead,
+    so both cross-artifact and multi-round prefix caches hold. Project rules
+    sit behind ``SESSION_CONTEXT_MARKER`` when present.
     """
     types = state.buildable_types
     types_list = ", ".join(f"`{t}`" for t in types)
@@ -42,7 +42,7 @@ def build_pipeline_system_prompt(state: PrdState) -> str:
         if "fullstack-stateless-app" in types
         else ""
     )
-    return with_project_rules(
+    static_prompt = (
         "You are producing a web artifact end to end, in one pipeline of "
         "steps. Each step has its own output — do not do the next step's "
         "work early:\n"
@@ -56,8 +56,6 @@ def build_pipeline_system_prompt(state: PrdState) -> str:
         "- `write_prd` — the requirements from the latest brief.\n"
         "- `tech_spec` — what the build needs beyond the PRD: implementation "
         "notes and the exact values to reproduce, not a retelling.\n\n"
-        f"Artifact slug: {state.slug}\n"
-        f"Artifact folder: {state.artifact_path}\n"
         f"Valid artifact types: {types_list}\n\n"
         "HOW THIS CONVERSATION WORKS. Each step's instruction arrives as a "
         "user message. Do exactly what the CURRENT instruction says and "
@@ -85,9 +83,11 @@ def build_pipeline_system_prompt(state: PrdState) -> str:
         "external web geocoders during gathering; the page builder resolves "
         "unambiguous place names offline."
         + fullstack_choice
-        + "\n\n" + GEOGRAPHY_GUIDANCE,
-        state.project_rules,
+        + "\n\n" + GEOGRAPHY_GUIDANCE
     )
+    if state.project_rules:
+        return static_prompt + SESSION_CONTEXT_MARKER + state.project_rules.lstrip("\n")
+    return static_prompt
 
 
 SCRATCHPADS_HEADER = "## Scratchpads already in this session"
@@ -138,6 +138,10 @@ def build_call_kickoff(state: PrdState) -> str:
     pads = (state.scratchpads_context or "").strip()
     attached = render_for_gathering(state.attachments)
     return (
+        f"## Artifact target\n"
+        f"Artifact slug: {state.slug}\n"
+        f"Artifact folder: {state.artifact_path}\n"
+        f"Observed data file: {state.artifact_path / 'observed-data.json'}\n\n"
         f"## User request\n{state.user_request}\n\n"
         f"## Agent's understanding\n{state.agent_understanding}\n\n"
         f"{KNOWN_DATA_HEADER}\n{state.known_data or '(none provided)'}\n\n"
