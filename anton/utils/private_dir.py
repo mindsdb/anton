@@ -4068,8 +4068,10 @@ class StartGate:
     there and the folder's listing can't tell the two names apart, at most
     once per start (`same_entry`), and only for a top that would change the
     verdict if that folder held it, where no such top is held with no look
-    at all (`first_held`). The checks each reader and writer makes stay, as
-    a second line, for a mount made after the gate read the table.
+    at all and no top sits at, above or inside the path the walk is walking
+    by the table's own path (`first_held`). The checks each reader and
+    writer makes stay, as a second line, for a mount made after the gate
+    read the table.
     cowork-server's ``StartGate`` and cowork's ``FuseMountsSync`` keep the
     same state: the placed tops, ``seen`` and ``walked``, with a look that
     failed kept in ``seen`` for the rest of the start, as here.
@@ -4161,8 +4163,10 @@ class StartGate:
                 holder_unseen.holder,
             ) from cause
 
-    def first_held(self, at: str, candidates: list[_PlacedTop], listings: _Listings) -> _PlacedTop | None:
-        """The first of ``candidates`` that the folder the walk stands in at the path ``at`` holds (`holds`), taking one held with no look first; None when it holds none.
+    def first_held(
+        self, at: str, candidates: list[_PlacedTop], listings: _Listings, *, real: str | None
+    ) -> _PlacedTop | None:
+        """The first of ``candidates`` that the folder the walk stands in at the path ``at`` holds (`holds`), taking one held with no look first; or, before any of them needs a look, a top at, above or inside ``real``; None when it holds none.
 
         ``candidates`` are the tops that would change the gate's verdict if
         that folder held them, in the order a refusal names them, as each
@@ -4170,11 +4174,21 @@ class StartGate:
         no look whose answer can't change the verdict
         (`_resolve_beside_others_fuse`). A candidate whose path matches the
         walk's byte for byte down to ``at`` is held with no look, and the
-        first such one is taken. Otherwise each is asked in turn, and the
-        first held is taken. A look that fails (`_HolderUnseen`) is raised
-        only where no candidate is held, since a held one refuses the start
-        whatever that look would have shown. ``listings`` are the listings
-        the walk read, by folder.
+        first such one is taken. Otherwise, where any candidate is left to
+        ask, the first of the gate's tops at, above or inside ``real`` by the
+        table's own path is taken (`_top_at_above_or_inside`), with no look:
+        ``real`` is the path the walk is walking, the folders it resolved
+        with the rest of its names joined on, and the table's paths are the
+        kernel's own, every name of them a folder, so such a top sits at,
+        above or inside where that path leads, and refuses the start whatever
+        a look would show. ``real`` is None where a ``..`` is among the rest
+        of the names, since a link before it may lead elsewhere, which the
+        joined names don't show. Otherwise each candidate is asked in turn,
+        and the first held is taken. A look that fails (`_HolderUnseen`) is
+        raised only where no candidate is held, since a held one refuses the
+        start whatever that look would have shown. ``listings`` are the
+        listings the walk read, by folder. cowork-server's ``first_held`` and
+        cowork's ``firstHeld`` take a top the same way.
         """
         names = Path(at).parts
         known = next(
@@ -4183,6 +4197,9 @@ class StartGate:
         )
         if known is not None:
             return known
+        on_the_way = _top_at_above_or_inside(real, self.tops) if candidates and real is not None else None
+        if on_the_way is not None:
+            return _PlacedTop(top=on_the_way, names=Path(on_the_way).parts)
         unseen: _HolderUnseen | None = None
         for placed in candidates:
             try:
@@ -4523,10 +4540,16 @@ def _resolve_beside_others_fuse(path: Path, gate: StartGate) -> _GateReach:
     (`_tops_the_listing_leaves_open`); at the early end, one whose path,
     joined as above, is at, above or inside the path; and at the end, any
     top below the folder. At all three, a top the listings show that folder
-    can't hold is passed over with no look (`StartGate.may_hold`). So a look
-    off the walk's way that fails, such as at another account's home folder
-    beside the user's in a ``/home`` the user may search but not list,
-    refuses the start only where its answer could.
+    can't hold is passed over with no look (`StartGate.may_hold`). Before it
+    asks about any of them, it takes one held with no look, and then a top
+    at, above or inside the path it is walking by the table's own path,
+    where no ``..`` is left among its names, since either refuses the start
+    whatever a look would show. So a look off the walk's way, such as at
+    another account's home folder beside the user's in a ``/home`` the user
+    may search but not list, is made only where its answer could change the
+    verdict as the walk's paths and listings show it, and a look that fails
+    refuses the start only where the walk found no top that refuses it with
+    no look.
     """
     tops = gate.tops
     listings: _Listings = {}
@@ -4545,7 +4568,7 @@ def _resolve_beside_others_fuse(path: Path, gate: StartGate) -> _GateReach:
         real = os.path.normpath(os.path.join(step, *names))
         if step in tops:
             return _GateReach(real=real, top=step)
-        reach = _reach_at_an_entry(at, name, real, gate, listings)
+        reach = _reach_at_an_entry(at, name, real, gate, listings, spelled_out=".." not in names)
         if reach is not None:
             return reach
         try:
@@ -4573,21 +4596,27 @@ def _resolve_beside_others_fuse(path: Path, gate: StartGate) -> _GateReach:
         else:
             names = [*link.parts, *names]
     depth = len(Path(at).parts)
-    held = gate.first_held(at, [placed for placed in gate.placed if len(placed.names) > depth], listings)
+    held = gate.first_held(at, [placed for placed in gate.placed if len(placed.names) > depth], listings, real=at)
     return _GateReach(real=at, top=held.top if held is not None else None)
 
 
-def _reach_at_an_entry(at: str, name: str, real: str, gate: StartGate, listings: _Listings) -> _GateReach | None:
-    """Where the start gate's walk stops at ``name`` in the folder it stands in at the path ``at``, by a top that folder may hold as an entry; None where it holds none that would stop it.
+def _reach_at_an_entry(
+    at: str, name: str, real: str, gate: StartGate, listings: _Listings, *, spelled_out: bool
+) -> _GateReach | None:
+    """Where the start gate's walk stops at ``name`` in the folder it stands in at the path ``at``, by a top that folder may hold as an entry, or by one at, above or inside ``real``; None where it holds none that would stop it.
 
     ``real`` is the path the walk was walking, from ``name`` on
-    (`_resolve_beside_others_fuse`). A top stops the walk there when the
-    folder holds it as an entry (`StartGate.first_held`), and its own name
-    is ``name``, or the folder's listing leaves open whether a lookup of
-    ``name`` reaches it (`_tops_the_listing_leaves_open`). Only those tops
-    are asked about, the first in that order, and the folder's listing is
-    read only where a top may sit at one of its entries
-    (`StartGate.may_hold`).
+    (`_resolve_beside_others_fuse`), and ``spelled_out`` says whether no
+    ``..`` is among its names after ``name``. A top stops the walk there
+    when the folder holds it as an entry (`StartGate.first_held`), and its
+    own name is ``name``, or the folder's listing leaves open whether a
+    lookup of ``name`` reaches it (`_tops_the_listing_leaves_open`). Only
+    those tops are asked about, the first in that order, and the folder's
+    listing is read only where a top may sit at one of its entries
+    (`StartGate.may_hold`). Where one of those tops needs a look, a top at,
+    above or inside ``real`` by the table's own path, such as one inside
+    the folder a link of the user's led to, stops the walk first, with no
+    look, when ``spelled_out``.
     """
     names = Path(at).parts
     entries = [
@@ -4599,7 +4628,9 @@ def _reach_at_an_entry(at: str, name: str, real: str, gate: StartGate, listings:
     beside = [placed.top for placed in entries if placed.names[-1] != name]
     left_open = {left.top: left for left in _tops_the_listing_leaves_open(at, name, beside, listings)}
     by_top = {placed.top: placed for placed in entries}
-    held = gate.first_held(at, [*on_it, *(by_top[top] for top in left_open)], listings)
+    held = gate.first_held(
+        at, [*on_it, *(by_top[top] for top in left_open)], listings, real=real if spelled_out else None
+    )
     if held is None:
         return None
     left = left_open.get(held.top)
@@ -4635,7 +4666,7 @@ def _top_on_the_path_as_spelled(path: Path, tops: frozenset[str]) -> str | None:
 
 
 def _top_held_at_above_or_inside(at: str, real: str, gate: StartGate, listings: _Listings) -> str | None:
-    """The first of the gate's tops that the folder at the path ``at`` holds (`StartGate.first_held`) and whose path below that folder, joined to ``at``, is the path ``real``, a folder above it or an entry inside it; None when it holds none.
+    """The first of the gate's tops that the folder at the path ``at`` holds (`StartGate.first_held`) and whose path below that folder, joined to ``at``, is the path ``real``, a folder above it or an entry inside it, or one at, above or inside ``real`` by the table's own path; None when it holds none.
 
     The start gate's walk ended early, in the folder at ``at``, at the path
     ``real``, with the rest of the path joined on by name
@@ -4648,9 +4679,11 @@ def _top_held_at_above_or_inside(at: str, real: str, gate: StartGate, listings: 
     another account's home folder beside the user's, is passed over with no
     look at that account's folder, and a look there that would fail, such
     as with EIO, refuses nothing. Among the tops asked about, one the
-    folder holds with no look is taken first. ``listings`` are the listings
-    the walk read, by folder. cowork-server's ``_top_held_at_above_or_inside``
-    asks about the same tops.
+    folder holds with no look is taken first, and then, before any look,
+    one at, above or inside ``real`` by the table's own path, since no
+    ``..`` is left among the rest of the names. ``listings`` are the
+    listings the walk read, by folder. cowork-server's
+    ``_top_held_at_above_or_inside`` asks about the same tops.
     """
     depth = len(Path(at).parts)
     held = gate.first_held(
@@ -4661,6 +4694,7 @@ def _top_held_at_above_or_inside(at: str, real: str, gate: StartGate, listings: 
             if len(placed.names) > depth and _at_above_or_inside(os.path.join(at, *placed.names[depth:]), real)
         ],
         listings,
+        real=real,
     )
     return held.top if held is not None else None
 

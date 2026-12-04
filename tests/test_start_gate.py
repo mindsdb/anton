@@ -1693,6 +1693,71 @@ def test_a_failed_look_on_the_way_gives_way_to_a_mount_the_folders_own_path_show
     assert refused.value.strerror == _refused_on_others_fuse(top=inside, folder="~/.anton")
 
 
+@pytest.mark.parametrize("look", ["works", "fails"])
+@pytest.mark.parametrize("way", ["spelled-out", "past-a-dotdot"])
+def test_another_accounts_mount_inside_where_the_users_link_leads_refuses_the_start_before_any_look_off_the_way(
+    tmp_path, linux_table, monkeypatch, look, way
+):
+    """``~/.anton`` is the user's link to ``X/SHARE/u/anton`` on a disk that ignores case, where the user may search ``X/SHARE`` but not list it, and another account's mounts sit at ``X/share/bob`` and ``X/SHARE/u/anton/sub``.
+
+    The walk stands in ``X/SHARE``, whose next name ``u`` may be the entry
+    ``bob`` sits on if ``X/SHARE`` is ``X/share``, which only a look at
+    ``X/share`` tells. The path the walk is walking holds the second mount
+    by the table's own path, which refuses the start whatever that look
+    shows. The gate made the look first: where it worked, it refused by
+    ``bob``, whose unmount leaves the start refused by the second mount, and
+    where it failed with EIO, it refused with words that say only to start
+    anton again. It now takes the second mount before any look, names it,
+    and looks at nothing of ``X/share``, as cowork's and cowork-server's
+    gates do. Where the link's text is ``X/SHARE/u/past/../anton`` and
+    ``past`` is the user's link to ``Y/deep``, the path leads to
+    ``Y/anton``, which the names joined as they read don't show, so the gate
+    takes no mount by them, and the look still tells.
+    """
+    from anton.utils.private_dir import StartRefused
+
+    base = Path(os.path.realpath(tmp_path))
+    home = base / "h" / "home"
+    home.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(home)
+    share = base / "X" / "SHARE"
+    (share / "bob").mkdir(parents=True)
+    bob = base / "X" / "share" / "bob"
+    inside = share / "u" / "anton" / "sub"
+    inside.mkdir(parents=True)
+    if way == "spelled-out":
+        (home / ".anton").symlink_to(share / "u" / "anton")
+    else:
+        (base / "Y" / "deep").mkdir(parents=True)
+        (base / "Y" / "anton").mkdir()
+        (share / "u" / "past").symlink_to(base / "Y" / "deep")
+        (home / ".anton").symlink_to(f"{share}/u/past/../anton")
+    linux_table(_table(_fuse_line(40, str(bob), uid=os.getuid() + 1), _fuse_line(41, str(inside), uid=os.getuid() + 1)))
+    _no_look_at_or_below(monkeypatch, bob, inside)
+    _lookups_find(monkeypatch, base / "X" / "share", share)
+    _listing_of(monkeypatch, share, PermissionError(errno.EACCES, os.strerror(errno.EACCES)))
+    if look == "fails":
+        _lookup_fails(monkeypatch, base / "X" / "share", errno.EIO)
+    looks = _looks_at(monkeypatch, base / "X" / "share")
+
+    with pytest.raises(StartRefused) as refused:
+        _gate([])
+
+    if way == "spelled-out":
+        assert refused.value.filename == str(inside)
+        assert refused.value.strerror == _refused_on_others_fuse(top=inside, folder="~/.anton")
+        assert looks == []
+        return
+    assert looks == [str(base / "X" / "share")]
+    if look == "works":
+        assert refused.value.filename == str(bob)
+        assert refused.value.strerror == _refused_by_the_listing(top=bob, folder="~/.anton")
+        return
+    assert refused.value.filename == str(base / "X" / "share")
+    assert refused.value.strerror == _refused_holder_unseen(holder=base / "X" / "share", top=bob, folder="~/.anton")
+
+
 def test_another_accounts_fuse_mount_on_another_entry_the_folder_lists_lets_the_start_go_on(start_here, linux_table):
     """A name the folder lists byte for byte is that entry, so another account's mount on its own folder beside ``~/.anton``, such as ``~/shared``, whose name the folder lists too, lets the start go on."""
     (start_here.home / "shared").mkdir()
