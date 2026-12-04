@@ -136,18 +136,22 @@ def _resolve(store, key: str):
         return [w for w in re.split(r"[^0-9a-z]+", text.casefold()) if w]
 
     wanted = words(key)
-    if not wanted or not store.root.is_dir():
+    if not wanted:
+        return None, [], []
+    try:
+        folders = sorted(store.iter_folders(), key=lambda item: item[0])
+    except OSError:
         return None, [], []
     exact, loose, everything = [], [], []
-    for child in sorted(store.root.iterdir()):
-        if not child.is_dir() or child.name.startswith("."):
+    for slug_name, _folder in folders:
+        if slug_name.startswith("."):
             continue
-        meta = store.read_metadata(child.name)
+        meta = store.read_metadata(slug_name)
         if meta is None:
             continue
         everything.append(meta)
         name = words(meta.name)
-        base = words(child.name.rsplit("-", 1)[0])
+        base = words(slug_name.rsplit("-", 1)[0])
         if wanted in (name, base):
             exact.append(meta)
         elif name and (set(name) <= set(wanted) or set(wanted) <= set(name)):

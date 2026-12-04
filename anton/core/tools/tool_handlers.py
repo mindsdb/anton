@@ -2858,10 +2858,22 @@ async def handle_list_artifacts(
     else:
         artifacts, unmatched = store.list(), []
     root = Path(store.root).absolute()
+    staging_root = Path(store.staging.root).absolute() if store.staging is not None else None
+    if staging_root is None:
+        groups = [(root, artifacts)]
+    else:
+        staged = set(store.staging.marked_slugs())
+        groups = [
+            (staging_root, [a for a in artifacts if a.slug in staged]),
+            (root, [a for a in artifacts if a.slug not in staged]),
+        ]
     # Tier 1: a listing was produced. No artifacts, or unmatched keys, is still
     # a correct answer, not a failure.
     return ToolOutcome(
-        content=render_listing([(root, artifacts)], fields, unmatched, read_only=foreign_artifacts_of(session)),
+        content=render_listing(
+            groups, fields, unmatched, read_only=foreign_artifacts_of(session),
+            read_only_roots=frozenset({root}) if staging_root is not None else frozenset(),
+        ),
         ok=True,
     )
 
@@ -2896,6 +2908,8 @@ async def handle_inspect_artifact(
         )
     # Tier 1: the page files were read. "Nothing reported yet" is a correct
     # answer, not a failure; the refusals above are tier 2 (a retry cannot help).
+    # The preview writes the user's input into the shared folder during the turn;
+    # a staged copy of it is stale.
     root = Path(store.root).absolute()
     return ToolOutcome(content=render_inspection(artifact, root / artifact.slug), ok=True)
 
@@ -3466,6 +3480,11 @@ def _image_roots(session: "ChatSession") -> "tuple[Path, Path | None]":
     )
 
 
+def _staging_root(session: "ChatSession") -> "Path | None":
+    root = getattr(getattr(session, "_artifact_staging", None), "root", None)
+    return root if isinstance(root, Path) else None
+
+
 def _image_path(session: "ChatSession", text: str, policy: "CellSandbox | None") -> Path:
     """`text` as an absolute path, unresolved: as given when absolute (or
     `~`), under the artifacts root when it starts `.anton/artifacts/` (true on
@@ -3477,7 +3496,11 @@ def _image_path(session: "ChatSession", text: str, policy: "CellSandbox | None")
     base, artifacts = _image_roots(session)
     parts = Path(text.replace("\\", "/")).parts
     if artifacts is not None and parts[: len(_PROJECT_ARTIFACTS)] == _PROJECT_ARTIFACTS:
-        return artifacts.joinpath(*parts[len(_PROJECT_ARTIFACTS):])
+        rest = parts[len(_PROJECT_ARTIFACTS):]
+        staging = getattr(session, "_artifact_staging", None)
+        if rest and staging is not None and staging.is_marked(rest[0]):
+            return staging.root.joinpath(*rest)
+        return artifacts.joinpath(*rest)
     return base / path
 
 
@@ -3485,7 +3508,8 @@ def _project_path(session: "ChatSession", saved: Path) -> str:
     """`saved` as a path relative to the project root, the form Cowork's
     `files-raw` route resolves; the absolute path when it is in neither root."""
     base, artifacts = _image_roots(session)
-    for root, prefix in ((base, ()), (artifacts, _PROJECT_ARTIFACTS)):
+    staging = _staging_root(session)
+    for root, prefix in ((staging, _PROJECT_ARTIFACTS), (base, ()), (artifacts, _PROJECT_ARTIFACTS)):
         if root is None:
             continue
         try:
@@ -3536,9 +3560,16 @@ def _image_destination(session: "ChatSession", store, filename: str | None) -> "
     except (OSError, RuntimeError, ValueError) as exc:
         return f"invalid filename '{filename}': {exc}"
     base, artifacts = _image_roots(session)
+    staging_root = _staging_root(session)
+    if staging_root is not None and artifacts is not None:
+        # A staged path left from an earlier turn: treat it as the shared
+        # folder so the write goes through a fresh checkout.
+        inside = _relative_inside(target, staging_root)
+        if inside is not None and inside.parts and not session._artifact_staging.is_marked(inside.parts[0]):
+            target = artifacts.joinpath(*inside.parts)
     if not target.name or not target.stem:
         return f"filename must end in a file name: {filename}"
-    for root, is_artifacts in ((artifacts, True), (base, False)):
+    for root, is_artifacts in ((staging_root, True), (artifacts, True), (base, False)):
         if root is None:
             continue
         rel = _relative_inside(target, root)
@@ -3689,6 +3720,16 @@ async def handle_generate_image(session: "ChatSession", tc_input: dict):
     if ref_error is not None:
         yield ToolOutcome(content=f"Error: {ref_error}", ok=False, reason="invalid_path")
         return
+    if destination.slug is not None and store.staging is not None and destination.root != store.staging.root:
+        from anton.core.artifacts.staging import CheckoutRefused
+
+        try:
+            staged = (await asyncio.to_thread(store.checkout, destination.slug)).folder
+        except CheckoutRefused as exc:
+            yield ToolOutcome(content=f"Error: {exc}", ok=False, reason=exc.reason)
+            return
+        inside = destination.directory.relative_to(destination.root.joinpath(destination.slug))
+        destination = destination._replace(directory=staged / inside, root=store.staging.root)
     # Counted before the call: a refused or failed request may still be billed,
     # and a loop of refusals must hit the cap too.
     with contextlib.suppress(AttributeError):
@@ -3730,7 +3771,7 @@ async def handle_generate_image(session: "ChatSession", tc_input: dict):
             primary=f"{stem}.{result.extension}",
         )
         slug = artifact.slug
-        directory, root = store.folder_for(slug), store.root
+        root, directory = store.root_for(slug)
     else:
         slug = destination.slug
         directory, root = destination.directory, destination.root
@@ -3739,10 +3780,8 @@ async def handle_generate_image(session: "ChatSession", tc_input: dict):
         saved = write_new_image_file(result.data, directory, stem, result.extension, root=root)
     except (OSError, ValueError) as exc:
         if new_artifact:
-            from anton.utils.nofollow import rmtree_nofollow
-
             with contextlib.suppress(OSError, ValueError):
-                rmtree_nofollow(store.root, directory)
+                store.discard(slug)
         yield ToolOutcome(
             content=f"Error: the image was generated but could not be saved: {exc}",
             ok=False, reason="image_failed",
@@ -3815,6 +3854,9 @@ def _read_roots(session: "ChatSession") -> "tuple[Path, tuple[Path, ...]]":
     artifacts_dir = getattr(workspace, "artifacts_dir", None)
     if isinstance(artifacts_dir, (str, Path)):
         owned.append(Path(artifacts_dir))
+    staging_root = _staging_root(session)
+    if staging_root is not None:
+        owned.append(staging_root)
     drafts_root = getattr(session, "_skill_drafts_root", None)
     if isinstance(drafts_root, (str, Path)):
         owned.append(Path(drafts_root))

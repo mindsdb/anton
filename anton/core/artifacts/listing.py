@@ -160,9 +160,11 @@ def render_listing(
     unmatched: Sequence[str] = (),
     *,
     read_only: frozenset[str] = frozenset(),
+    read_only_roots: frozenset[Path] = frozenset(),
 ) -> str:
     """`groups` holds (artifacts root, its artifacts newest first) per root.
-    `read_only` names the artifacts that belong to other members."""
+    `read_only` names the artifacts that belong to other members;
+    `read_only_roots` the roots whose files change only after a checkout."""
     unmatched_line = f"unmatched: {', '.join(_escape(key) for key in unmatched)}"
     if not any(artifacts for _, artifacts in groups):
         return f"{NO_MATCHES}\n{unmatched_line}" if unmatched else NO_ARTIFACTS
@@ -174,7 +176,10 @@ def render_listing(
     for root, artifacts in groups:
         if not artifacts:
             continue
-        lines += ["", f"Artifacts root: {_escape(str(root))}"]
+        header = f"Artifacts root: {_escape(str(root))}"
+        if root in read_only_roots:
+            header += " (read-only: call checkout_artifact before changing files here)"
+        lines += ["", header]
         for artifact in artifacts:
             lines.append("")
             lines += _entry(artifact, root / artifact.slug, fields, read_only=artifact.slug in read_only)
