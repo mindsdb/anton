@@ -85,6 +85,7 @@ class ScratchpadManager:
         coding_flavor: str | None = None,
         internet_research_enabled: bool = True,
         classify_enabled: bool = True,
+        scratchpad_web_search_enabled: bool = True,
         image_model: str | None = None,
     ) -> None:
         self._pads: dict[str, ScratchpadRuntime] = {}
@@ -142,6 +143,17 @@ class ScratchpadManager:
             )
         self._classify_enabled = classify_enabled
         self._factory_takes_classify = self._probe_factory_kwarg(runtime_factory, "classify_enabled")
+        self._scratchpad_web_search_enabled = scratchpad_web_search_enabled
+        self._factory_takes_web_search = self._factory_names_kwarg(
+            runtime_factory, "scratchpad_web_search_enabled"
+        )
+        # Zero data retention requires web_search() gone, so like the sandbox policy it is never dropped.
+        if not scratchpad_web_search_enabled and not self._factory_takes_web_search:
+            raise TypeError(
+                "web search is off (zero data retention), but this scratchpad runtime factory "
+                "does not name a scratchpad_web_search_enabled parameter (e.g. the remote backend "
+                "does not support it), so its pads would keep web_search()"
+            )
         # Unlike the kwargs above, a policy is never dropped: a factory that
         # cannot take it would run agent code unlocked. It must name the
         # parameter, since a bare **kwargs can swallow it, and get_or_create
@@ -393,6 +405,11 @@ class ScratchpadManager:
                 **(
                     {"classify_enabled": False}
                     if not self._classify_enabled and self._factory_takes_classify
+                    else {}
+                ),
+                **(
+                    {"scratchpad_web_search_enabled": False}
+                    if not self._scratchpad_web_search_enabled
                     else {}
                 ),
                 **(

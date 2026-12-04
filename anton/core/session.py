@@ -2448,6 +2448,7 @@ class ChatSession:
             getattr(s, "classify_jev", "on") == "on"
             and classify_base_url(coding_conn.base_url or "") == ENDPOINT_MINDSHUB
         )
+        self._scratchpad_web_search_enabled = getattr(s, "scratchpad_web_search", "on") == "on"
         self._scratchpads = ScratchpadManager(
             runtime_factory=config.runtime_factory,
             coding_provider=coding_conn.provider,
@@ -2464,6 +2465,7 @@ class ChatSession:
             cell_sandbox=config.cell_sandbox,
             internet_research_enabled=config.internet_research_enabled,
             classify_enabled=self._classify_enabled,
+            scratchpad_web_search_enabled=self._scratchpad_web_search_enabled,
             image_model=_named_model(getattr(self._llm, "image_model", None)),
         )
         # Sandboxed without live apps, nothing starts an app backend, so the
@@ -2645,10 +2647,13 @@ class ChatSession:
         # through every ``plan*`` call); ``_fallback_web_tools`` is the set
         # we run ourselves via handler-dispatched ToolDefs (registered in
         # ``_build_core_tools``). The two sets are disjoint by construction.
+        # Zero data retention (`scratchpad_web_search` off) refuses the
+        # provider-side search too, so it drops both here whatever the host set.
+        web_allowed = config.internet_research_enabled and self._scratchpad_web_search_enabled
         desired_web: set[str] = set()
-        if config.web_search_enabled and config.internet_research_enabled:
+        if config.web_search_enabled and web_allowed:
             desired_web.add("web_search")
-        if config.web_fetch_enabled and config.internet_research_enabled:
+        if config.web_fetch_enabled and web_allowed:
             desired_web.add("web_fetch")
         provider_native = self._llm.planning_provider.native_web_tools()
         self._native_web_tools: set[str] = desired_web & provider_native
@@ -2941,6 +2946,13 @@ class ChatSession:
             nudge = self._select_resilience_nudge(tool_name, result_text, reason)
             if not getattr(self, "_internet_research_enabled", True):
                 nudge = _NO_INTERNET_NUDGES.get(nudge, nudge)
+            elif nudge == SCRATCHPAD_INSTALL_NUDGE and not getattr(self, "_scratchpad_web_search_enabled", True):
+                nudge = NO_INTERNET_SCRATCHPAD_INSTALL_NUDGE  # Same text minus web_search().
+            if (
+                nudge in (SCRATCHPAD_INSTALL_NUDGE, NO_INTERNET_SCRATCHPAD_INSTALL_NUDGE)
+                and not getattr(self, "_classify_enabled", True)
+            ):
+                nudge = nudge.replace("classify, classify_yes_no, ", "")  # Not globals here either.
             if nudge:
                 result_text += nudge
                 resilience_nudged.add(tool_name)
@@ -3467,6 +3479,7 @@ class ChatSession:
             app_backends_reachable=getattr(self, "_app_backends_reachable", True),
             internet_research=getattr(self, "_internet_research_enabled", True),
             classify=getattr(self, "_classify_enabled", True),
+            web_search=getattr(self, "_scratchpad_web_search_enabled", True),
             reading_files_offered=self._reading_files_offered(),
             direct_reports=self._direct_reports_enabled(),
             lean=self._lean_prompt_enabled(),
@@ -3662,11 +3675,13 @@ class ChatSession:
         scratchpad_tool = replace(_scratchpad_tool_def(
             internet_research=getattr(self, "_internet_research_enabled", True),
             classify=getattr(self, "_classify_enabled", True),
+            web_search=getattr(self, "_scratchpad_web_search_enabled", True),
         ))
         if self._lean_prompt_enabled():
             scratchpad_tool.description = lean_scratchpad_description(
                 internet_research=getattr(self, "_internet_research_enabled", True),
                 classify=getattr(self, "_classify_enabled", True),
+                web_search=getattr(self, "_scratchpad_web_search_enabled", True),
             )
         pkg_list = self._scratchpads.available_packages
         if pkg_list:
