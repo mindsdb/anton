@@ -532,3 +532,23 @@ async def test_an_edit_whose_gathering_marks_nothing_keeps_the_pages_data(tmp_pa
     assert (await fast_static.run(state))["status"] == "generated"
     assert observed_data.previous_data((tmp_path / "index.html").read_text()) == {observed_data.identity(bound): bound}
     assert not any("replaces that data with the caller-provided data" in call["system"] for call in calls)
+
+
+@pytest.mark.parametrize("last_exec_failed", [False, True], ids=["last exec passed", "last exec failed"])
+async def test_recovery_from_a_fresh_hand_off_needs_the_last_exec_to_have_passed(tmp_path, monkeypatch, last_exec_failed):
+    """A cell that wrote observed-data.json but then failed its own checks
+    leaves a fresh, valid-looking file. The gathering stopped without
+    completing: recovery must not bind that data unless the last exec ran."""
+    import json
+
+    from anton.core.tools.generate_artifact.discovery import engine
+
+    async def gather(received):
+        (tmp_path / "observed-data.json").write_text(json.dumps({"sites": [{"site": "Toronto", "qty": 4}]}))
+        received.scratchpad_execs.append({"name": "main", "code": "load()", "output": "2 sites"})
+        received.last_exec_failed = last_exec_failed
+
+    monkeypatch.setattr(engine, "run_gathering_loop", gather)
+    state = GenState(session=SimpleNamespace(history=[]), artifact_type="html-app", artifact_path=tmp_path,
+                     slug="sites", act_first=True, agent_understanding="Map the sites")
+    assert await fast_static.prepare(state) is (not last_exec_failed)

@@ -84,8 +84,10 @@ Events written back on stdout (JSONL):
       failure too: the next turn re-seeds the same history and compacts it
       again.
   {"kind": "ask_user", "id", "prompt", "options": [{"value", "label",
-      "detail"}], "select", "allow_custom", "timeout_s"}  - interactive turns
-      only: a question the turn is now blocked on. Never rate limited.
+      "detail"}], "select", "allow_custom", "timeout_s", "summary"?}  -
+      interactive turns only: a question the turn is now blocked on. Never
+      rate limited. `summary` is present only on an approval card that has
+      one: the card's change in one line.
   {"kind": "ask_user_answered", "id", "status", "values", "text",
       "answer_id"}  - retires that question. `answer_id` names the stdin answer
       that closed it (a Skip too, with status "cancelled"); null on timeout or

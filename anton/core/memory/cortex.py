@@ -388,8 +388,13 @@ async def plan_compaction(llm: LLMClient, source: CompactionInput) -> Compaction
         # The response is a list of integers, so it no longer scales with
         # the file. The ladder stays because the narration some models emit
         # before the forced tool call does not shrink with it.
+        gen_fn = (
+            llm.generate_object_router
+            if callable(getattr(type(llm), "generate_object_router", None))
+            else llm.generate_object_code
+        )
         result: _CompactionResult = await generate_with_truncation_retry(
-            llm.generate_object_code,
+            gen_fn,
             _CompactionResult,
             system=_COMPACTION_PROMPT + no_preamble_instruction(_CompactionResult),
             messages=[{"role": "user", "content": numbered}],
@@ -771,7 +776,9 @@ Do NOT add, modify, or summarize rules — return them verbatim.
         # 1. Operator rules and lessons, ahead of everything the person's own
         # tiers hold. The first operator heading carries the precedence line.
         # The lessons get the same budget as each of the person's tiers,
-        # counted apart from theirs.
+        # counted apart from theirs. Deduplicate normalized duplicates within
+        # each tier so repeated consolidation never bloats a tier's block.
+        managed_engrams = self._dedupe_engrams(managed_engrams, set())
         if managed_engrams:
             preferences.append(
                 f"## Operator Memory — Rules\n{operator_precedence}\n"
@@ -779,8 +786,11 @@ Do NOT add, modify, or summarize rules — return them verbatim.
             )
             sections.append(preferences[-1])
         if self.managed_hc is not None:
-            managed_lessons = self.managed_hc.recall_lessons(
-                token_budget=self._LESSONS_BUDGET_TOKENS, exclude_scratchpad=True
+            managed_lessons = self._dedupe_lessons_text(
+                self.managed_hc.recall_lessons(
+                    token_budget=self._LESSONS_BUDGET_TOKENS, exclude_scratchpad=True
+                ),
+                set(),
             )
             if managed_lessons:
                 precedence = "" if managed_engrams else f"{operator_precedence}\n"
@@ -797,11 +807,13 @@ Do NOT add, modify, or summarize rules — return them verbatim.
             sections.append(preferences[-1])
 
         # 3. Global rules, then 4. project rules.
+        global_engrams = self._dedupe_engrams(global_engrams, set())
         if global_engrams:
             preferences.append(
                 f"## {memory_label} — Global Rules\n{self._format_rules_engrams(global_engrams)}"
             )
             sections.append(preferences[-1])
+        project_engrams = self._dedupe_engrams(project_engrams, set())
         if project_engrams:
             preferences.append(
                 f"## {memory_label} — Project Rules\n{self._format_rules_engrams(project_engrams)}"
@@ -812,15 +824,21 @@ Do NOT add, modify, or summarize rules — return them verbatim.
 
         # 5. Global lessons. recall_lessons() excludes scratchpad-related
         # entries internally — same reasoning as the rules exclusion above.
-        global_lessons = self.global_hc.recall_lessons(
-            token_budget=self._LESSONS_BUDGET_TOKENS, exclude_scratchpad=True
+        global_lessons = self._dedupe_lessons_text(
+            self.global_hc.recall_lessons(
+                token_budget=self._LESSONS_BUDGET_TOKENS, exclude_scratchpad=True
+            ),
+            set(),
         )
         if global_lessons:
             sections.append(f"## {memory_label} — Global Lessons\n{global_lessons}")
 
         # 6. Project lessons — same scratchpad exclusion.
-        project_lessons = self.project_hc.recall_lessons(
-            token_budget=self._LESSONS_BUDGET_TOKENS, exclude_scratchpad=True
+        project_lessons = self._dedupe_lessons_text(
+            self.project_hc.recall_lessons(
+                token_budget=self._LESSONS_BUDGET_TOKENS, exclude_scratchpad=True
+            ),
+            set(),
         )
         if project_lessons:
             sections.append(f"## {memory_label} — Project Lessons\n{project_lessons}")
@@ -863,6 +881,47 @@ Do NOT add, modify, or summarize rules — return them verbatim.
         return "\n\n" + "\n\n".join(sections)
 
     @staticmethod
+    def _norm_memory_text(text: str) -> str:
+        """Normalize memory text for duplicate suppression across tiers."""
+        return " ".join(text.strip().lower().rstrip(".").split())
+
+    @classmethod
+    def _dedupe_engrams(cls, engrams: list[Engram], seen: set[str]) -> list[Engram]:
+        """Drop engrams whose normalized text was already rendered in this or an earlier tier."""
+        out: list[Engram] = []
+        for e in engrams:
+            key = cls._norm_memory_text(e.text)
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            out.append(e)
+        return out
+
+    @classmethod
+    def _dedupe_lessons_text(cls, text: str, seen: set[str]) -> str:
+        """Drop duplicate lesson bullet lines (case/whitespace/trailing-period normalized)."""
+        if not text:
+            return ""
+        kept_lines: list[str] = []
+        has_entry = False
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("- "):
+                body = re.sub(r"\s*<!--[\s\S]*?-->\s*$", "", stripped[2:]).strip()
+                key = cls._norm_memory_text(body)
+                if key in seen:
+                    continue
+                if key:
+                    seen.add(key)
+                has_entry = True
+                kept_lines.append(line)
+            else:
+                kept_lines.append(line)
+        if not has_entry:
+            return ""
+        return "\n".join(kept_lines) + ("\n" if text.endswith("\n") else "")
+
+    @staticmethod
     def _format_rules_engrams(engrams: list[Engram]) -> str:
         """Format rule engrams to section display format (## Always / Never / When)."""
         by_kind: dict[str, list[Engram]] = {}
@@ -902,7 +961,7 @@ Do NOT add, modify, or summarize rules — return them verbatim.
             return engrams
 
         when_text = "\n".join(f"- {e.text}" for e in when_engrams)
-        if len(when_text) < 1000:
+        if len(when_engrams) <= 5 and len(when_text) < 1200:
             return engrams
 
         # ENG-1390 instrumentation. Purely observational — every branch below
@@ -920,9 +979,16 @@ Do NOT add, modify, or summarize rules — return them verbatim.
         early: list[Engram] | None = None
         started = time.monotonic()
         try:
-            # Isolate this call from every other `llm.code` caller in the trace.
+            # Prefer the lightweight router role (effort=none) when defined on
+            # the client class; fall back to `code` for test doubles / older clients.
+            filter_call = (
+                self._llm.route
+                if callable(getattr(type(self._llm), "route", None))
+                else self._llm.code
+            )
+            # Isolate this call from every other auxiliary caller in the trace.
             with tagged_trace(_RULE_RETRIEVAL_TAG):
-                response = await self._llm.code(
+                response = await filter_call(
                     system=self._RULES_RETRIEVAL_PROMPT,
                     messages=[
                         {
@@ -1256,8 +1322,13 @@ Do NOT add, modify, or summarize rules — return them verbatim.
             # silent except below hid it — confirmed live in prod in 2026-07 on
             # `mindshub_air`, which served Kimi K2.6 then and serves a GPT model
             # now (ENG-1084, ENG-1687).
+            gen_fn = (
+                self._llm.generate_object_router
+                if callable(getattr(type(self._llm), "generate_object_router", None))
+                else self._llm.generate_object_code
+            )
             result: _IdentityFacts = await generate_with_truncation_retry(
-                self._llm.generate_object_code,
+                gen_fn,
                 _IdentityFacts,
                 system=_IDENTITY_EXTRACT_PROMPT + no_preamble_instruction(_IdentityFacts),
                 messages=[{"role": "user", "content": user_message}],

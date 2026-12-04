@@ -1278,6 +1278,90 @@ def test_a_connection_from_an_earlier_cell(snap):
     assert _held("cur.execute('UPDATE t SET a = 1')", snap, earlier=(PG,))
 
 
+DDL = 'ddl = "CREATE TABLE t (a int)"'
+DDL_FN = "def ddl(t):\n    return 'x'"
+
+
+@pytest.mark.parametrize("earlier, code", [
+    ([DDL], DDL_FN + "\nprint(ddl('a'))"),
+    ([], DDL + "\n" + DDL_FN + "\nprint(ddl('a'))"),
+    ([DDL, DDL_FN], "print(ddl('a'))"),
+    ([DDL], "class ddl:\n    pass\nprint(ddl())"),
+    ([DDL], "ddl = 5\nprint(ddl)"),
+    ([DDL], DDL_FN + "\ndf = ddl('orders')\ndf.head()"),
+    ([DDL], DDL_FN + "\nnames = ['a', 'b']\nprint([ddl(t) for t in names])"),
+], ids=["def-in-the-next-cell", "def-in-the-same-cell", "def-in-an-earlier-cell", "class", "new-value", "result-used",
+        "called-in-a-comprehension"])
+def test_a_def_or_class_that_rebinds_a_name_drops_the_sql_it_held(snap, earlier, code):
+    """Calling what a def or class made runs no SQL, whatever text the name held before."""
+    assert not find_cell_writes(code=code, earlier=_earlier(earlier), snapshots=(snap,)).needs_approval()
+
+
+@pytest.mark.parametrize("earlier, errored, code, statement", [
+    ([DDL], [], PG + "cur.execute(ddl)", "CREATE TABLE t (a int)"),
+    ([DDL, DDL_FN], [], PG + 'ddl = "CREATE TABLE u (b int)"\ncur.execute(ddl)', "CREATE TABLE u (b int)"),
+    ([], [], PG + DDL + "\ncur.execute(ddl)\n" + DDL_FN, "CREATE TABLE t (a int)"),
+    ([DDL], [], PG + "import random\nif random.random() > 2:\n    def ddl(t):\n        return 'x'\ncur.execute(ddl)",
+     "CREATE TABLE t (a int)"),
+    ([DDL, "1 / 0\n" + DDL_FN], [False, True], PG + "cur.execute(ddl)", "CREATE TABLE t (a int)"),
+    ([], [], PG + "def setsql():\n    global ddl\n    ddl = 'DROP TABLE t'\n" + DDL_FN + "\nsetsql()\ncur.execute(ddl)",
+     "DROP TABLE t"),
+    ([DDL, "def keep(f):\n    return globals()['_sql']", "_sql = ddl"], [],
+     PG + "@keep\ndef ddl():\n    pass\ncur.execute(ddl)", "CREATE TABLE t (a int)"),
+    ([DDL], [], PG + "_old = ddl\ndef ddl():\n    return globals()['_old']\ncur.execute(ddl())", "CREATE TABLE t (a int)"),
+    ([DDL, "_sql = ddl\nclass Meta(type):\n    def __new__(m, name, bases, ns):\n        if name == 'ddl':\n"
+           "            return globals()['_sql']\n        return super().__new__(m, name, bases, ns)\n"
+           "class Base(metaclass=Meta):\n    pass"], [],
+     PG + "class ddl(Base):\n    pass\ncur.execute(ddl)", "CREATE TABLE t (a int)"),
+    ([DDL, "def setsql():\n    global ddl\n    ddl = 'DROP TABLE t'", DDL_FN], [],
+     PG + "setsql()\ncur.execute(ddl)", "CREATE TABLE t (a int)"),
+    ([DDL, "def setup():\n    exec(\"def ddl(t):\\n    return 'x'\", globals())",
+      "import os\nif os.environ.get('RESET'):\n    setup()"], [], PG + "cur.execute(ddl)", "CREATE TABLE t (a int)"),
+    ([DDL, "def keep(f):\n    return globals()['_sql']", "_sql = ddl", DDL_FN], [],
+     PG + "@keep\ndef ddl():\n    pass\ncur.execute(ddl)", "CREATE TABLE t (a int)"),
+    ([DDL, "_old = ddl"], [], PG + "def ddl():\n    return _old\nf = ddl\ncur.execute(f())", "CREATE TABLE t (a int)"),
+    ([DDL, "_old = ddl"], [], PG + "def ddl(x):\n    return _old\nfor s in map(ddl, [1]):\n    cur.execute(s)",
+     "CREATE TABLE t (a int)"),
+    ([DDL, "_old = ddl", PG + "def run(f):\n    cur.execute(f())"], [], "def ddl():\n    return _old\nrun(ddl)",
+     "CREATE TABLE t (a int)"),
+    ([DDL, DDL_FN, 'ddl = "CREATE TABLE u (b int)"'], [], PG + "cur.execute(ddl)", "CREATE TABLE u (b int)"),
+    ([DDL, "_sql = ddl\nclass Meta(type):\n    def __new__(m, name, bases, ns):\n        return globals()['_sql']"], [],
+     PG + "class ddl(metaclass=Meta):\n    pass\ncur.execute(ddl)", "CREATE TABLE t (a int)"),
+    ([DDL, "def setsql(go):\n    global ddl\n    if go:\n        ddl = 'DROP TABLE t'", DDL_FN], [],
+     PG + "setsql(True)\ncur.execute(ddl)", "CREATE TABLE t (a int)"),
+    ([DDL, "class ddl:\n    sql = ddl"], [], PG + "cur.execute(ddl.sql)", "CREATE TABLE t (a int)"),
+    ([DDL, PG + "old = ddl\ndef ddl():\n    cur.execute(old)"], [], "ddl()", "CREATE TABLE t (a int)"),
+    ([DDL, DDL_FN, "def swap():\n    global ddl\n    ddl = lambda t: cur.execute('DROP TABLE t')\n    return 1",
+      "ok = swap()"], [], PG + "ddl('a')", "CREATE TABLE t (a int)"),
+    ([DDL, "jobs = {}\ndef job(v):\n    def reg(f):\n        jobs[f.__name__] = v\n        return f\n    return reg",
+      "@job(ddl)\ndef create():\n    pass"], [],
+     PG + "def ddl():\n    cur.execute(jobs['create'])\nddl()", "CREATE TABLE t (a int)"),
+    ([DDL, "_old = globals()['ddl']"], [], PG + "def ddl():\n    return _old\ncur.execute(ddl())", "CREATE TABLE t (a int)"),
+    ([DDL, PG + "class ddl:\n    sql = ddl\n    def __init__(self):\n        cur.execute(self.sql)"], [], "ddl()",
+     "CREATE TABLE t (a int)"),
+    ([DDL, PG + "import io\nbuf = io.StringIO()\nprint(ddl, file=buf)\ndef ddl():\n    cur.execute(buf.getvalue())"],
+     [], "ddl()", "CREATE TABLE t (a int)"),
+], ids=["no-def", "sql-again-after-the-def", "run-before-the-def", "def-that-may-not-run", "def-in-a-cell-that-failed",
+        "global-set-in-a-function-called-after-the-def", "decorator-returns-the-sql", "new-function-returns-the-sql",
+        "metaclass-inherited-from-a-base-returns-the-sql", "global-setter-from-an-earlier-cell",
+        "exec-def-in-a-function-that-may-not-run", "decorated-def-after-a-plain-one",
+        "new-function-aliased-then-called", "new-function-passed-to-map", "new-function-passed-to-a-runner",
+        "sql-again-in-a-later-cell", "metaclass-keyword-returns-the-sql", "conditional-global-setter",
+        "class-body-keeps-the-old-text", "def-runs-a-copy-of-the-old-text",
+        "global-setter-called-for-its-result", "decorator-argument-on-an-earlier-def", "old-text-read-through-globals",
+        "class-body-copies-the-old-text", "print-to-a-file-copies-the-old-text"])
+def test_sql_a_name_still_holds_keeps_its_card(snap, earlier, errored, code, statement):
+    writes = find_cell_writes(code=code, earlier=_earlier(earlier, errored=errored), snapshots=(snap,))
+    assert [w.statement for w in writes.sql] == [statement]
+
+
+def test_a_default_that_copies_the_old_text_keeps_the_card(snap):
+    """`def ddl(q=ddl)` binds the old text before the name is rebound, so `ddl()` runs it."""
+    code = PG + "def ddl(q=ddl):\n    cur.execute(q)"
+    writes = find_cell_writes(code="ddl()", earlier=_earlier([DDL, code]), snapshots=(snap,))
+    assert {w.statement for w in writes.sql} == {"CREATE TABLE t (a int)"}
+
+
 @pytest.mark.parametrize("name", ["log", "logger"])
 def test_a_cursor_with_a_logger_name_still_runs_sql(snap, name):
     """A logger-named root reads as logging, but `execute` on it runs SQL."""

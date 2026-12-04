@@ -365,19 +365,12 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
 
 
 EDIT_ARTIFACT_PROMPT = """EDITING AN EXISTING ARTIFACT:
-For any change to an artifact that already exists — a color, a label, a chart \
-type, a new filter or sort, a bug the user reports, a repair after a failed \
-browser check — call edit_artifact(slug, task) with the user's request in your \
-own clear words. `slug` may be the artifact's name as the user calls it, so \
-no list_artifacts call is needed first. It reads the artifact, edits only what the request needs, \
-checks the page in a browser and repairs it, all in one call. Do NOT read the \
-files with read_text_file or patch them in a scratchpad cell first, and do not \
-rebuild the artifact with generate_artifact for a change like that. Use \
-generate_artifact(slug) only when the user asks for a different artifact \
-(a new page structure, new data sources, a rebuild). Only use edit_artifact \
-for registered artifacts — never for plain project files (edit those directly \
-in the scratchpad). If edit_artifact says it \
-could not make the change, follow its instruction."""
+For any change to an existing registered artifact (style, label, chart, filter, sort, \
+bug fix, or failed browser check), call `edit_artifact(slug, task)` directly — `slug` \
+may be the artifact's name (no `list_artifacts` needed first). Do not patch artifact \
+files in the scratchpad first or rebuild with `generate_artifact` unless a full rebuild \
+is requested. Registered artifacts only — never for plain project files (edit those in \
+the scratchpad)."""
 
 # An unverified full-stack edit where the user sees the app only through its
 # published preview, which shows the old version until the next publish.
@@ -394,24 +387,16 @@ def _tool():
     return ToolDef(
         name="edit_artifact",
         description=(
-            "Change an existing artifact: restyle it, rename or rewrite labels and text, add or change a filter, "
-            "sort, toggle, column or chart, or fix a bug the user reports or a failed browser check. It reads the "
-            "artifact's files, edits only what the task needs (usually in one model call), checks the page in a "
-            "browser when one is available and repairs it, and puts every file back if it cannot make the change "
-            "safely. Use it instead of reading the files and patching them in a scratchpad cell, and instead of "
-            "generate_artifact for any change short of a rebuild. Only for registered artifacts — never call "
-            "edit_artifact on plain project files (edit those directly in the scratchpad).\n\n"
-            "Inputs:\n"
-            "- `slug`: the artifact to change: its slug, or its exact name when you do not know the slug "
-            "(no need to call list_artifacts first).\n"
-            "- `task`: what to change, in plain words, with every concrete requirement from the user (exact "
-            "labels, colors, names, behaviour). One task may ask for several changes."
+            "Edit an existing registered artifact in place (restyle, relabel, filter/sort/chart changes, "
+            "bug fixes, or failed browser-check repairs). Reads, patches, browser-checks, and rolls back "
+            "on failure in one call. Use instead of scratchpad patching or `generate_artifact` (unless "
+            "rebuilding). Registered artifacts only — never for plain project files."
         ),
         input_schema={
             "type": "object",
             "properties": {
-                "slug": {"type": "string", "description": "The artifact's slug, or its exact name."},
-                "task": {"type": "string", "description": "What to change, in plain words."},
+                "slug": {"type": "string", "description": "Artifact slug or exact name."},
+                "task": {"type": "string", "description": "Concrete changes requested (exact labels, colors, behavior)."},
             },
             "required": ["slug", "task"],
         },

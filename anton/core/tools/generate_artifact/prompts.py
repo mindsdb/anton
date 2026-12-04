@@ -21,11 +21,6 @@ from anton.utils.datasources import DATASOURCES_HEADER
 
 from .discovery.notes import EXEC_OUTPUT_MAX
 
-# The body markers are quoted to the model in several places here and parsed in
-# `sub_tools.extract_file_body`; every surface reads the one constant, because a
-# literal that drifts breaks the protocol silently.
-from .sub_tools import FILE_BEGIN_MARKER as BEGIN, FILE_END_MARKER as END
-
 # How much file content fits in one reply, in characters — the unit the model
 # can compare against what it is about to write. Derived from the output budget
 # in state.py; quoted from the constant so the two cannot drift.
@@ -876,8 +871,8 @@ def _gen_html_workflow(target: str, *, fullstack: bool = False) -> str:
 A typical run takes one or two rounds.
 1. Read the PRD, `## Data` and the specification. Plan the page.
 {data_step}
-3. Write the whole file in one reply: the body between the markers plus one
-   `write_file(path="{target}")` call — see Output protocol.
+3. Write the whole file in one reply: one
+   `write_file(path="{target}", content=...)` call — see Output protocol.
 4. Call `finish`. Do not read the file back and do not run checks.\
 """
 
@@ -897,22 +892,18 @@ import argparse
 def _gen_html_output_protocol(target: str, example: str = _HTML_BODY_EXAMPLE) -> str:
     return f"""\
 ## Output protocol
-A file is written in TWO parts of the SAME reply:
-  1. the file content, as plain text between two marker lines;
-  2. a `write_file` call naming the path — with NO content argument.
+A file is written with ONE `write_file` call whose `content` argument is the
+complete file text (or, when splitting, one part — see Size and splitting),
+written verbatim:
 
-{BEGIN}
+write_file(path="{target}", content=<the entire file>)
+
+`content` starts and ends like this:
+
 {example}
-{END}
-
-…and in the same reply: `write_file(path="{target}")`.
 
 Rules:
-- The body is TEXT between the markers. `write_file` takes `path` and `mode`
-  only; there is no `content` argument.
-- One body per reply, so one `write_file` per reply.
-- Nothing but the file goes between the markers; the closing marker ends the
-  file. A reply without the closing marker writes nothing.
+- `content` is the file itself: no Markdown fences, no prose before or after.
 - All paths are relative to the artifact root. Never write outside it.\
 """
 
@@ -921,16 +912,16 @@ def _gen_size_rules(last_part_rule: str) -> str:
     return f"""\
 ### Size and splitting
 One reply holds about {REPLY_BODY_CHARS:,} characters of file content. Almost
-every artifact fits, so the default is the whole file in a single body with
-`write_file(path, mode="w")`. Split ONLY a file that will clearly exceed it:
+every artifact fits, so the default is the whole file in a single `write_file`
+call with `mode="w"`. Split ONLY a file that will clearly exceed it:
 - Each part costs a round; splitting a file that would have fit wastes it.
 - Continue exactly where the file now ends and append with `mode="a"`.
   The `write_file` result reports the characters added,
   the lines this part occupies and the file's new totals, so you know where
   the part landed without reading.
-- If a reply is cut off before the closing marker, nothing is written and
-  the tool result tells you what to send next. Follow it; never re-emit the
-  whole file to "fix" something.
+- If a reply is cut off, nothing is written and the tool result tells you
+  what to send next. Follow it; never re-emit the whole file to "fix"
+  something.
 - {last_part_rule}\
 """
 
@@ -957,7 +948,7 @@ _GEN_TOOLS = """\
   credentials are environment variables `DS_<ENGINE>_<NAME>__<FIELD>`; read
   them from `os.environ`, never from `data_vault` files. If a cell fails the
   same way twice, change strategy instead of re-running it.
-- `write_file(path, mode="w"|"a")` — writes the body of THIS reply.
+- `write_file(path, content, mode="w"|"a")` — writes `content` to the file.
 - `read_text_file(path, start_line?, end_line?)` — read a file you wrote,
   only when you must see it to keep writing; never to check finished work.
   `path` is relative to the artifact folder. To see where your last part
@@ -969,7 +960,7 @@ _GEN_TOOLS = """\
 
 Python → JS: if you ever build file text inside a scratchpad cell, escape
 sequences resolve in Python first, so `'\\n'` breaks a JS string literal; use
-raw strings. Writing the text directly between the markers avoids this.\
+raw strings. Writing the text directly in `content` avoids this.\
 """
 
 
@@ -1039,9 +1030,8 @@ def _kickoff_closing(*, fullstack: bool) -> str:
     )
     return (
         "Read the sections above, then follow the workflow from your "
-        f"instructions: {data_clause}; write the file as text between "
-        f"`{BEGIN}` and `{END}` plus one `write_file` call in the same reply; "
-        "then call `finish`."
+        f"instructions: {data_clause}; write the file with one "
+        "`write_file(path, content)` call; then call `finish`."
     )
 
 
@@ -1385,9 +1375,9 @@ def build_backend_kickoff(
         "Read the sections above, then follow the workflow from your "
         "instructions: a scratchpad cell only when `## Data` shows a source "
         "the backend queries and its shape is unclear; write `backend.py` "
-        f"first, as text between `{BEGIN}` and `{END}` plus "
-        "`write_file(path=\"backend.py\")` in the same reply — the tool "
-        "result then asks for the next file; then call `finish`."
+        "first, with one `write_file(path=\"backend.py\", content=...)` "
+        "call — the tool result then asks for the next file; then call "
+        "`finish`."
     )
     return "\n\n".join(parts)
 

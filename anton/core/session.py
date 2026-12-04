@@ -3687,18 +3687,25 @@ class ChatSession:
                     and block.get("type") == "tool_use"
                     and block.get("name") == "recall_skill"
                 ):
-                    raw = (block.get("input") or {}).get("label")
-                    if not isinstance(raw, str):
-                        continue
-                    raw = raw.strip()
+                    inp = block.get("input") or {}
+                    raw_labels: list[str] = []
+                    primary = inp.get("label")
+                    if isinstance(primary, str) and primary.strip():
+                        raw_labels.append(primary.strip())
+                    extra = inp.get("labels")
+                    if isinstance(extra, list):
+                        for item in extra:
+                            if isinstance(item, str) and item.strip():
+                                raw_labels.append(item.strip())
                     # Resolve to the canonical label through the store, exactly
                     # as the live recall paths do: history keeps the raw
                     # as-typed label (e.g. `connect_datasource`), but bundle
                     # keys are canonical skill labels (`connect-datasource`).
                     # Fall back to the raw label so a missing store never
                     # regresses an already-matching key.
-                    skill = store.load(raw) if store is not None else None
-                    self._register_tool_bundle(skill.label if skill else raw)
+                    for raw in raw_labels:
+                        skill = store.load(raw) if store is not None else None
+                        self._register_tool_bundle(skill.label if skill else raw)
 
     def _build_core_tools(self) -> None:
         # Copy — SCRATCHPAD_TOOL is a module-level singleton; mutating its
@@ -9352,22 +9359,89 @@ class ChatSession:
         if self._background_memory_active:
             self._maybe_consolidate_scratchpads()
 
+    def _load_consolidated_watermarks(self) -> dict[str, int]:
+        """Return `{pad_name: cell_count}` already consolidated by this session.
+
+        Kept in memory only. A host may build a fresh session, and with it fresh
+        scratchpads whose cell lists start empty, for every message of a
+        conversation; a count saved by an earlier session would then skip the
+        new session's first cells.
+        """
+        cache = getattr(self, "_consolidated_cell_counts", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            self._consolidated_cell_counts = cache
+        return cache
+
+    def _save_consolidated_watermarks(self, watermarks: dict[str, int]) -> None:
+        self._consolidated_cell_counts = watermarks
+
     def _maybe_consolidate_scratchpads(self) -> None:
-        """Check if any scratchpad sessions warrant consolidation and fire it off."""
+        """Check if any scratchpad sessions have NEW unconsolidated cells worth replaying."""
         from anton.core.memory.consolidator import Consolidator
 
         consolidator = Consolidator()
-        for pad in self._scratchpads.pads.values():
+        watermarks = self._load_consolidated_watermarks()
+        updated = False
+        for pad_name, pad in self._scratchpads.pads.items():
             cells = list(pad.cells)
-            if consolidator.should_replay(cells):
-                asyncio.create_task(self._consolidate(cells))
+            watermark = watermarks.get(pad_name, 0)
+            if watermark > len(cells):
+                # Scratchpad was reset since last consolidation.
+                watermark = 0
+                watermarks[pad_name] = 0
+                updated = True
+            new_cells = cells[watermark:]
+            if not new_cells:
+                continue
+            if consolidator.should_replay(new_cells):
+                watermarks[pad_name] = len(cells)
+                updated = True
+                asyncio.create_task(
+                    self._consolidate(
+                        new_cells, pad_name=pad_name, advanced_to=len(cells), previous=watermark
+                    )
+                )
+        if updated:
+            self._save_consolidated_watermarks(watermarks)
 
-    async def _consolidate(self, cells: list) -> None:
-        """Run offline consolidation on a completed scratchpad session."""
+    def _rewind_consolidated_watermark(self, pad_name: str, advanced_to: int, previous: int) -> None:
+        """Make a pad's cells eligible for consolidation again after a failed attempt.
+
+        Only rewinds the mark this attempt advanced: if another attempt or a
+        scratchpad reset has moved it since, it is left alone.
+        """
+        watermarks = self._load_consolidated_watermarks()
+        if watermarks.get(pad_name) == advanced_to:
+            watermarks[pad_name] = previous
+            self._save_consolidated_watermarks(watermarks)
+
+    async def _consolidate(
+        self,
+        cells: list,
+        *,
+        pad_name: str | None = None,
+        advanced_to: int = 0,
+        previous: int = 0,
+    ) -> None:
+        """Run offline consolidation on a completed scratchpad session.
+
+        `pad_name`, `advanced_to` and `previous` describe the watermark move
+        made when this was scheduled; a failed or cancelled attempt puts it
+        back so the cells are retried on a later turn.
+        """
         from anton.core.memory.consolidator import Consolidator
 
         consolidator = Consolidator()
-        engrams = await consolidator.replay_and_extract(cells, self._llm)
+        try:
+            engrams = await consolidator.replay_and_extract(cells, self._llm)
+        except BaseException:
+            if pad_name is not None:
+                self._rewind_consolidated_watermark(pad_name, advanced_to, previous)
+            raise
+        if consolidator.last_replay_failed and pad_name is not None:
+            self._rewind_consolidated_watermark(pad_name, advanced_to, previous)
+            return
         if not engrams or self._cortex is None:
             return
 
