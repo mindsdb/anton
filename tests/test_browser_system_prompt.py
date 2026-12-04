@@ -34,7 +34,7 @@ from tests.test_browser_tool import (
 )
 
 URL_LINE = "- For any URL the user provides: fetch it directly with requests."
-INTERNET_ACCESS = "Always use the scratchpad for any internet access"
+INTERNET_ACCESS = "You DO have access to the internet via the scratchpad"
 OFFLINE_BROWSER_LINE = (
     "- Internet research being off covers the shared browser too. A link the user asks about as a possible scam "
     "(\"Is this legit?\") stays shut there, even if they ask you to open it, unless its domain is exactly the "
@@ -293,8 +293,7 @@ def test_the_browser_skill_is_recalled_before_the_first_browser_call_and_names_n
     BROWSER section says which requests open a page."""
     description = store.load("browser").description
     assert description.startswith(
-        "Recall BEFORE the first browser tool call in a task, and whenever a site needs a sign-in, a CAPTCHA, a code "
-        "or a payment."
+        "Recall BEFORE the first browser tool call or when a site needs sign-in, CAPTCHA, 2FA, or payment"
     )
     for word in ("web address", "open", "show", "see a page", "summarize"):
         assert word not in description

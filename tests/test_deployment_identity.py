@@ -97,10 +97,10 @@ def test_default_product_lines_are_byte_identical(surface, line):
 
 
 @pytest.mark.parametrize(("surface", "digest"), [
-    (None, "203152f6f5e1b5fae65f90ef62c8390f3783a908d142be5af2901dea8d61ff17"),
-    ("desktop", "f5300f2985518d9f1b0b3073e5fe7c67cb4970d97a26a00b53b3e2070c049535"),
-    ("web", "7757dbd915beb6d3abdbedcf118fcd63a6d4a4f56ab621730173eb738cc22b30"),
-    ("cli", "87d621c1626793cac4d90e499a67fdb6deeb48c8d1b83f87f083ee33a385ed00"),
+    (None, "2d02e8e4165d6a6503c698a4dfcadcab9571a4ff97b71e30704e3e6ed40c68f1"),
+    ("desktop", "ab0e433a3f617876d02b815479a54d7ab6e286d32c53d428a19c253de2b9ae39"),
+    ("web", "47565f0a32348bfc6afedad3136f2a72fb04e2bbbba7cb41e8d23d2241b64730"),
+    ("cli", "a31b33325e6f8f48f99c4172cd66639cd815596c0eb1d5cec161f24ff30962dc"),
 ])
 def test_complete_default_builder_output_is_byte_identical(surface, digest):
     # Snapshot the current complete default prompt for each surface (no host
@@ -300,4 +300,4 @@ def test_draw_with_code_sentence_does_not_contradict_the_image_tool():
     for word in ("icon", "logo", "illustration"):
         assert word not in drawn
     # The image prompt still draws charts and diagrams with code, as this line does.
-    assert "Charts, plots and diagrams of data are still drawn with code" in _IMAGES_PROMPT_HEAD
+    assert "charts/data diagrams still use code" in _IMAGES_PROMPT_HEAD

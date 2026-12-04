@@ -449,7 +449,7 @@ class TestProvidersSurfaceServedModel:
         ]
         with patch("anton.core.llm.anthropic.anthropic") as mock_anthropic:
             client = AsyncMock()
-            client.messages.stream = MagicMock(return_value=_FakeAnthropicStream(events_in))
+            client.messages.create = AsyncMock(return_value=_FakeAnthropicStream(events_in))
             mock_anthropic.AsyncAnthropic.return_value = client
             provider = AnthropicProvider(api_key="k")
             events = [e async for e in provider.stream(
