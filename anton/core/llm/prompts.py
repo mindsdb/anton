@@ -195,6 +195,10 @@ that returned path.
 WHEN TO REGISTER:
 - HTML dashboards, charts, reports, infographics → `type="html-app"`, \
 `primary="index.html"` (or whichever filename you'll use).
+- Presentations, decks and slides → a web presentation: `type="html-app"`, built \
+by `generate_artifact`. A PowerPoint file (.pptx) only when the user asks for \
+PowerPoint or .pptx: then `type="document"`. A .pptx the user gives you to edit is \
+changed where it is, never registered again.
 - Reports and written analyses you produce for the user to read → \
 `type="document"`, `primary="report.md"` (or `.pdf`, `.docx`, …).
 - Data files the user will download or feed elsewhere (CSV, JSON, parquet) → \
