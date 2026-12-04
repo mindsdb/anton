@@ -56,3 +56,153 @@ def test_ordinary_names_are_transportable(name):
 def test_a_path_too_long_for_the_server_is_not_transportable():
     assert contract.is_transportable_path(("data", "x.csv"))
     assert not contract.is_transportable_path(("d" * 250,) * 17)
+
+
+import json
+import os
+from pathlib import Path
+
+from anton.core.artifacts.staging import StagingArea, iter_staged_files
+
+
+@pytest.fixture
+def staging(tmp_path: Path) -> StagingArea:
+    return StagingArea(tmp_path / "ws" / ".anton" / "artifact-staging")
+
+
+@pytest.mark.parametrize("slug", ["", ".", "..", "a/b", "../x", ".manifest", ".checkout-1", "/abs", "a\x00b"])
+def test_a_key_is_one_plain_path_segment(staging, slug):
+    with pytest.raises(ValueError):
+        staging.key(slug)
+
+
+@pytest.mark.parametrize("spelling", ["sales-a1b2c3d4", "sales-a1b2c3d4/", "./sales-a1b2c3d4"])
+def test_spellings_of_one_slug_share_a_key(staging, spelling):
+    assert staging.key(spelling) == "sales-a1b2c3d4"
+
+
+def test_a_marker_is_a_file_per_slug(staging):
+    assert staging.marked_slugs() == []
+    staging.mark("b-2")
+    staging.mark("a-1")
+    staging.mark("a-1")
+
+    assert staging.marked_slugs() == ["a-1", "b-2"]
+    assert staging.is_marked("a-1") and not staging.is_marked("c-3")
+    assert (staging.root / ".manifest" / "a-1").read_text() == ""
+
+
+def test_marked_slugs_ignore_what_is_not_a_plain_marker(staging):
+    staging.mark("a-1")
+    (staging.root / ".manifest" / "sub").mkdir()
+    (staging.root / ".manifest" / ".hidden").write_text("")
+    os.symlink(staging.root / ".manifest" / "a-1", staging.root / ".manifest" / "link-1")
+
+    assert staging.marked_slugs() == ["a-1"]
+    assert not staging.is_marked("link-1")
+
+
+def test_a_saved_marker_says_saved(staging):
+    staging.mark("a-1")
+    staging.mark_saved("a-1")
+    staging.mark("a-1")
+
+    assert (staging.root / ".manifest" / "a-1").read_text() == "saved"
+
+
+def test_the_base_is_written_once(staging):
+    staging.write_base("a-1", kind="checkout", files={"index.html": "ab" * 32}, metadata={"name": "A"})
+    staging.write_base("a-1", kind="create", files={}, metadata={})
+
+    base = json.loads((staging.root / ".base" / "a-1.json").read_text())
+    assert base == {"version": 1, "kind": "checkout", "files": {"index.html": "ab" * 32}, "metadata": {"name": "A"}}
+    assert staging.base_kind("a-1") == "checkout"
+    assert staging.base_kind("b-2") is None
+
+
+def test_discard_removes_the_folder_base_and_marker(staging):
+    (staging.root / "a-1").mkdir(parents=True)
+    (staging.root / "a-1" / "index.html").write_text("x")
+    staging.write_base("a-1", kind="create", files={}, metadata={})
+    staging.mark("a-1")
+
+    staging.discard("a-1")
+
+    assert not (staging.root / "a-1").exists()
+    assert not (staging.root / ".base" / "a-1.json").exists()
+    assert not staging.is_marked("a-1")
+    staging.discard("a-1")
+
+
+def test_discard_does_not_follow_a_link_out_of_staging(staging, tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("keep")
+    staging.root.mkdir(parents=True)
+    os.symlink(outside, staging.root / "a-1")
+    staging.mark("a-1")
+
+    staging.discard("a-1")
+
+    assert (outside / "keep.txt").read_text() == "keep"
+
+
+def test_staged_files_skip_protected_names_links_and_special_files(tmp_path):
+    folder = tmp_path / "a-1"
+    (folder / "static").mkdir(parents=True)
+    (folder / ".revisions").mkdir()
+    (folder / "__pycache__").mkdir()
+    for rel in ("index.html", "metadata.json", "README.md", "static/app.js", ".revisions/j.jsonl",
+                "__pycache__/m.pyc", "backend.log"):
+        (folder / rel).write_text("x")
+    os.symlink(folder / "index.html", folder / "latest.html")
+    os.mkfifo(folder / "pipe")
+
+    assert sorted(rel for rel, _ in iter_staged_files(folder)) == [
+        "README.md", "index.html", "metadata.json", "static/app.js"]
+
+
+def test_staged_files_skip_names_the_server_refuses(tmp_path):
+    folder = tmp_path / "a-1"
+    folder.mkdir()
+    (folder / "ok.csv").write_text("x")
+    (folder / "a\\b.txt").write_text("x")
+
+    assert [rel for rel, _ in iter_staged_files(folder)] == ["ok.csv"]
+
+
+def test_mark_does_not_hang_on_a_fifo_planted_as_a_marker(staging):
+    (staging.root / ".manifest").mkdir(parents=True)
+    os.mkfifo(staging.root / ".manifest" / "a-1")
+
+    with pytest.raises(OSError):
+        staging.mark("a-1")
+    assert not staging.is_marked("a-1")
+
+
+def test_mark_saved_does_not_bring_back_a_discarded_marker(staging):
+    staging.mark("a-1")
+    staging.discard("a-1")
+
+    staging.mark_saved("a-1")
+
+    assert not staging.is_marked("a-1")
+
+
+def test_discard_removes_the_marker_first(staging, monkeypatch):
+    from anton.utils import nofollow
+
+    (staging.root / "a-1").mkdir(parents=True)
+    staging.write_base("a-1", kind="create", files={}, metadata={})
+    staging.mark("a-1")
+    seen = {}
+
+    def interrupted(root, path):
+        seen["marked"] = staging.is_marked("a-1")
+        seen["base"] = (staging.root / ".base" / "a-1.json").exists()
+        raise OSError("pod killed")
+
+    monkeypatch.setattr(nofollow, "rmtree_nofollow", interrupted)
+    staging.discard("a-1")
+
+    assert seen == {"marked": False, "base": False}
