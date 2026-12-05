@@ -811,6 +811,7 @@ def test_the_tool_list_without_extra_tools_has_one_order_and_the_same_bytes_each
     assert [tool["name"] for tool in json.loads(first)] == [
         "scratchpad", "read_image", "read_text_file", "memorize", "recall_skill", "create_skill_draft",
         "create_artifact", "list_artifacts", "update_artifact", "edit_artifact", "generate_artifact",
+        "update_artifact_data",
     ]
 
 
@@ -1848,6 +1849,8 @@ def test_no_pod_tool_can_capture_a_credential(tmp_path, monkeypatch):
         "create_skill_draft",
         # Takes a prompt and image paths: nothing a credential could ride in.
         "generate_image",
+        # Takes a slug and a file path, and refuses data that holds a credential.
+        "update_artifact_data",
         # Takes an artifact slug and reads two page files: no credential field.
         "inspect_artifact",
         # Take an artifact slug or name and free-text request fields: no field a credential is asked for.
