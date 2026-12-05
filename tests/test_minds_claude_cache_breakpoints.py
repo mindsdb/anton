@@ -1,6 +1,10 @@
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import openai as oai_mod
+import pytest
+
+from anton.core.llm import openai as anton_oai
 from anton.core.llm.openai import OpenAIProvider, _with_claude_cache_breakpoints
 from anton.core.llm.prompt_builder import SESSION_CONTEXT_MARKER
 
@@ -104,3 +108,88 @@ async def test_stream_marks_the_messages():
     sent = create.call_args.kwargs["messages"]
     assert sent[1]["content"] == [{"type": "text", "text": "hi", "cache_control": EPHEMERAL}]
     assert sent[-1]["content"] == [{"type": "text", "text": "more", "cache_control": EPHEMERAL}]
+
+
+PROXY = "http://llm-proxy.internal:4000/v1"
+
+
+def _ok_response():
+    response = MagicMock()
+    response.choices = [MagicMock(message=MagicMock(content="ok", tool_calls=None), finish_reason="stop")]
+    return response
+
+
+def _marked(messages):
+    return [m for m in messages if "cache_control" in str(m)]
+
+
+async def test_a_claude_model_behind_another_proxy_gets_cache_marks():
+    with patch("anton.core.llm.openai.openai") as mock_openai:
+        create = mock_openai.AsyncOpenAI.return_value.chat.completions.create = AsyncMock(return_value=_ok_response())
+        provider = OpenAIProvider(api_key="k", base_url=PROXY)
+        await provider.complete(model="claude-opus-5-5", system=SYSTEM, messages=HISTORY)
+
+    sent = create.call_args.kwargs["messages"]
+    assert all(p["cache_control"] == EPHEMERAL for p in sent[0]["content"])
+    assert [m["content"] for m in sent[1:]] == ["hi", "hello", "more"]
+
+
+async def test_streaming_a_claude_model_behind_another_proxy_marks_the_messages():
+    async def chunks():
+        yield SimpleNamespace(usage=None, choices=[SimpleNamespace(
+            delta=SimpleNamespace(content="ok", tool_calls=None), finish_reason="stop")])
+
+    with patch("anton.core.llm.openai.openai") as mock_openai:
+        create = mock_openai.AsyncOpenAI.return_value.chat.completions.create = AsyncMock(return_value=chunks())
+        provider = OpenAIProvider(api_key="k", base_url=PROXY)
+        [e async for e in provider.stream(model="opus-5-5", system=SYSTEM, messages=HISTORY)]
+
+    sent = create.call_args.kwargs["messages"]
+    assert sent[-1]["content"] == [{"type": "text", "text": "more", "cache_control": EPHEMERAL}]
+
+
+async def test_other_models_behind_another_proxy_get_no_marks():
+    with patch("anton.core.llm.openai.openai") as mock_openai:
+        create = mock_openai.AsyncOpenAI.return_value.chat.completions.create = AsyncMock(return_value=_ok_response())
+        provider = OpenAIProvider(api_key="k", base_url=PROXY)
+        await provider.complete(model="gpt-6-luna", system=SYSTEM, messages=HISTORY)
+
+    assert _marked(create.call_args.kwargs["messages"]) == []
+
+
+async def test_a_proxy_that_refuses_cache_marks_is_retried_and_remembered():
+    refused = oai_mod.BadRequestError(
+        "Extra inputs are not permitted: cache_control",
+        response=MagicMock(status_code=400, headers={}, request=MagicMock()),
+        body={"error": {"message": "messages.0.content.0.cache_control: Extra inputs are not permitted"}},
+    )
+    anton_oai._CACHE_CONTROL_REFUSED.clear()
+    try:
+        with patch("anton.core.llm.openai.openai.AsyncOpenAI") as ctor:
+            create = ctor.return_value.chat.completions.create = AsyncMock(
+                side_effect=[refused, _ok_response(), _ok_response()])
+            provider = OpenAIProvider(api_key="k", base_url=PROXY)
+            first = await provider.complete(model="claude-opus-5-5", system=SYSTEM, messages=HISTORY)
+            await provider.complete(model="claude-opus-5-5", system=SYSTEM, messages=HISTORY)
+
+        assert first.content == "ok"
+        calls = [c.kwargs["messages"] for c in create.call_args_list]
+        assert _marked(calls[0]) and not _marked(calls[1]) and not _marked(calls[2])
+        assert (PROXY, "claude-opus-5-5") in anton_oai._CACHE_CONTROL_REFUSED
+    finally:
+        anton_oai._CACHE_CONTROL_REFUSED.clear()
+
+
+async def test_an_unrelated_bad_request_is_not_retried_without_marks():
+    other = oai_mod.BadRequestError(
+        "max_tokens too large",
+        response=MagicMock(status_code=400, headers={}, request=MagicMock()),
+        body={"error": {"message": "max_tokens: too large"}},
+    )
+    with patch("anton.core.llm.openai.openai.AsyncOpenAI") as ctor:
+        create = ctor.return_value.chat.completions.create = AsyncMock(side_effect=[other])
+        provider = OpenAIProvider(api_key="k", base_url=PROXY)
+        with pytest.raises(oai_mod.BadRequestError):
+            await provider.complete(model="claude-opus-5-5", system=SYSTEM, messages=HISTORY)
+
+    assert create.call_count == 1
