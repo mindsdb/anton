@@ -30,7 +30,7 @@ _DESCRIPTION = (
     "Load procedural skills from '## Procedural memory'. Batch multiple in ONE round via "
     "parallel calls or extra `labels`. For >8 KB reference skills, pass `query` (topics/"
     "tables/fields) for TOC + overview + matching entries; omitting `query` auto-filters "
-    "from the request."
+    "from the request. Pass `full: true` to load the complete procedure of a >8 KB skill."
 )
 
 
@@ -49,6 +49,10 @@ _INPUT_SCHEMA = {
         "query": {
             "type": "string",
             "description": "Comma-separated topic/table/field filter for >8 KB skills (auto-filtered if omitted).",
+        },
+        "full": {
+            "type": "boolean",
+            "description": "Load the complete skill instead of a filtered excerpt (>8 KB skills; use when an excerpt omits needed steps).",
         },
     },
     "required": ["label"],
