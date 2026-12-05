@@ -116,6 +116,15 @@ def _rejects_cache_breakpoint(exc: "openai.BadRequestError") -> bool:
 # because Cowork builds a provider per turn: one refusal is enough.
 _CACHE_BREAKPOINT_REFUSED: set[tuple[str, str]] = set()
 
+# (base_url, model) pairs whose chat.completions endpoint refused `cache_control`.
+_CACHE_CONTROL_REFUSED: set[tuple[str, str]] = set()
+
+
+def _rejects_cache_control(exc: "openai.APIStatusError") -> bool:
+    """True when a 400/422 names the ``cache_control`` field."""
+    return "cache_control" in f"{_error_body(exc)} {getattr(exc, 'message', '')}"
+
+
 # Process-wide salt so distinct OpenAIProvider instances within the same
 # process (Cowork per-turn providers, planning/coding roles) hash the same
 # TraceContext.session_id to the exact same opaque sticky routing key.
@@ -214,12 +223,13 @@ def _cache_marked(message: dict) -> dict | None:
 
 
 def _with_claude_cache_breakpoints(messages: list[dict], model: str, *, mark_messages: bool = True) -> list[dict]:
-    """Chat messages for MindsHub with the Anthropic cache marks placed here.
+    """Chat messages with the Anthropic cache marks placed here, for Claude models.
 
     MindsHub marks the system prompt as one block whose tail differs per
     conversation, so every conversation re-wrote the shared rules. Any mark we
     send turns MindsHub's own off, so the history marks come from here too,
-    or not at all when ``mark_messages`` is False.
+    or not at all when ``mark_messages`` is False. Other OpenAI-compatible
+    proxies in front of Claude cache nothing unless the request is marked.
     """
     from .prompt_builder import SESSION_CONTEXT_MARKER
 
@@ -1734,6 +1744,31 @@ class OpenAIProvider(LLMProvider):
             headers["Langfuse-Metadata"] = json.dumps(extra)
         return headers or None
 
+    def _marks_claude_cache(self, model: str) -> bool:
+        """Whether chat.completions requests carry Claude cache marks (only Claude models get them)."""
+        if self._flavor == self.FLAVOR_MINDS_PASSTHROUGH:
+            return True
+        return (
+            self._flavor == self.FLAVOR_OPENAI_COMPATIBLE_GENERIC
+            and (self._base_url or "", model) not in _CACHE_CONTROL_REFUSED
+        )
+
+    def _chat_retry_kwargs(self, kwargs: dict, exc, model: str, unmarked_messages: list[dict]) -> dict | None:
+        """The request again without a field the endpoint refused, or None to raise."""
+        if "user" in kwargs and _rejects_chat_user_field(exc):
+            logger.warning("chat.completions `user` field refused for %s; continuing without it", model)
+            _CHAT_USER_REFUSED.add((self._base_url or "", model))
+            return {k: v for k, v in kwargs.items() if k != "user"}
+        if (
+            self._flavor == self.FLAVOR_OPENAI_COMPATIBLE_GENERIC
+            and kwargs.get("messages") is not unmarked_messages
+            and _rejects_cache_control(exc)
+        ):
+            logger.warning("cache_control refused for %s; continuing without cache marks", model)
+            _CACHE_CONTROL_REFUSED.add((self._base_url or "", model))
+            return {**kwargs, "messages": unmarked_messages}
+        return None
+
     async def complete(
         self,
         *,
@@ -1759,7 +1794,8 @@ class OpenAIProvider(LLMProvider):
             )
 
         oai_messages = _translate_messages(system, messages, supports_vision=self._supports_vision, vision_format=self._vision_format)
-        if self._flavor == self.FLAVOR_MINDS_PASSTHROUGH:
+        unmarked_messages = oai_messages
+        if self._marks_claude_cache(model):
             # No mark on the messages: one-off calls (structured output,
             # compaction) never send the same history again.
             oai_messages = _with_claude_cache_breakpoints(oai_messages, model, mark_messages=False)
@@ -1808,13 +1844,10 @@ class OpenAIProvider(LLMProvider):
             try:
                 response = await self._client.chat.completions.create(**kwargs)
             except (openai.BadRequestError, openai.UnprocessableEntityError) as exc:
-                if "user" in kwargs and _rejects_chat_user_field(exc):
-                    logger.warning("chat.completions `user` field refused for %s; continuing without it", model)
-                    _CHAT_USER_REFUSED.add((self._base_url or "", model))
-                    retry_kwargs = {k: v for k, v in kwargs.items() if k != "user"}
-                    response = await self._client.chat.completions.create(**retry_kwargs)
-                else:
+                retry_kwargs = self._chat_retry_kwargs(kwargs, exc, model, unmarked_messages)
+                if retry_kwargs is None:
                     raise
+                response = await self._client.chat.completions.create(**retry_kwargs)
         except openai.BadRequestError as exc:
             _raise_for_bad_request(exc)
             raise
@@ -1913,13 +1946,15 @@ class OpenAIProvider(LLMProvider):
             return
 
         oai_messages = _translate_messages(system, messages, supports_vision=self._supports_vision, vision_format=self._vision_format)
-        if self._flavor == self.FLAVOR_MINDS_PASSTHROUGH or self._is_mindshub_endpoint:
+        unmarked_messages = oai_messages
+        marks_claude_cache = self._marks_claude_cache(model)
+        if marks_claude_cache or self._is_mindshub_endpoint:
             # One-off compaction calls (`router` role) never resend the same
             # transcript, so mark only the reusable system prompt (matching `complete`).
             from .tracing import get_call_role
 
             mark_messages = (get_call_role() or self.trace_role) != "router"
-            if self._flavor == self.FLAVOR_MINDS_PASSTHROUGH:
+            if marks_claude_cache:
                 oai_messages = _with_claude_cache_breakpoints(
                     oai_messages, model, mark_messages=mark_messages
                 )
@@ -1983,13 +2018,10 @@ class OpenAIProvider(LLMProvider):
             try:
                 stream = await self._client.chat.completions.create(**kwargs)
             except (openai.BadRequestError, openai.UnprocessableEntityError) as exc:
-                if "user" in kwargs and _rejects_chat_user_field(exc):
-                    logger.warning("chat.completions `user` field refused for %s; continuing without it", model)
-                    _CHAT_USER_REFUSED.add((self._base_url or "", model))
-                    retry_kwargs = {k: v for k, v in kwargs.items() if k != "user"}
-                    stream = await self._client.chat.completions.create(**retry_kwargs)
-                else:
+                retry_kwargs = self._chat_retry_kwargs(kwargs, exc, model, unmarked_messages)
+                if retry_kwargs is None:
                     raise
+                stream = await self._client.chat.completions.create(**retry_kwargs)
             stream_started = True
             async for chunk in stream:
                 served_model = getattr(chunk, "model", None) or served_model
