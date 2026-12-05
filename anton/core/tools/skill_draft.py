@@ -34,9 +34,8 @@ _NOT_CONTENT = {"stats.json"}
 
 
 _DESCRIPTION = (
-    "Claim a staging folder before writing/editing a user skill; returns {slug, path, skill_file} "
-    "(pre-filled if already saved). Write SKILL.md to `skill_file` so the user can save it from a "
-    "card. NEVER write skills into project `skills/` or use `create_artifact`."
+    "Claim staging folder for a user skill (pre-filled if saved); returns {slug, path, "
+    "skill_file}. Write SKILL.md to `skill_file` (never write to `skills/` or use `create_artifact`)."
 )
 
 _INPUT_SCHEMA = {
@@ -44,11 +43,11 @@ _INPUT_SCHEMA = {
     "properties": {
         "name": {
             "type": "string",
-            "description": "Skill name (becomes its slug).",
+            "description": "Skill name.",
         },
         "description": {
             "type": "string",
-            "description": "Optional one-line trigger description for the card.",
+            "description": "Optional one-line trigger description.",
         },
     },
     "required": ["name"],

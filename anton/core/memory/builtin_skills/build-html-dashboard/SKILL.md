@@ -1,10 +1,8 @@
 ---
 name: build-html-dashboard
-description: 'ONLY for writing dashboard or chart HTML BY HAND. NOT needed on the normal
-  path (generate_artifact carries this contract). NOT needed to change the content
-  of a report or add sections (report_tools does that; see DIRECT REPORTS). Recall
-  only for manual rewrites or fallback: self-contained HTML, Apache ECharts, theme,
-  layout, large-dataset contract.
+description: 'ONLY for writing dashboard/chart HTML BY HAND. NOT needed with
+  generate_artifact. NOT needed to change the content of a report (DIRECT REPORTS).
+  Self-contained HTML, ECharts, theme, layout.
   Not needed to repair a page generate_artifact returned as browser_check_failed.'
 metadata:
   display_name: HTML dashboard & visualization output format
