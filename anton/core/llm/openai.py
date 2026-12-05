@@ -221,19 +221,44 @@ def _with_claude_cache_breakpoints(messages: list[dict], model: str, *, mark_mes
     send turns MindsHub's own off, so the history marks come from here too,
     or not at all when ``mark_messages`` is False.
     """
-    from .prompt_builder import SESSION_CONTEXT_MARKER
+    from .prompt_builder import SESSION_CONTEXT_MARKER, VOLATILE_CONTEXT_MARKER
 
     if not messages or not any(word in model.lower() for word in _CLAUDE_MODEL_WORDS):
         return messages
     out = list(messages)
     system = out[0].get("content") if out[0].get("role") == "system" else None
     if isinstance(system, str) and system:
-        parts = [system]
+        blocks: list[dict] = []
         if system.count(SESSION_CONTEXT_MARKER) == 1:
-            static, session = system.split(SESSION_CONTEXT_MARKER, 1)
-            parts = [static, SESSION_CONTEXT_MARKER + session]
-        out[0] = {**out[0], "content": [
-            {"type": "text", "text": p, "cache_control": _EPHEMERAL} for p in parts if p]}
+            static, rest = system.split(SESSION_CONTEXT_MARKER, 1)
+            if rest.count(VOLATILE_CONTEXT_MARKER) == 1:
+                project_part, volatile_part = rest.split(VOLATILE_CONTEXT_MARKER, 1)
+                if static:
+                    blocks.append({"type": "text", "text": static, "cache_control": _EPHEMERAL})
+                if project_part.strip():
+                    blocks.append({
+                        "type": "text",
+                        "text": SESSION_CONTEXT_MARKER + project_part,
+                        "cache_control": _EPHEMERAL,
+                    })
+                    blocks.append({"type": "text", "text": VOLATILE_CONTEXT_MARKER + volatile_part})
+                else:
+                    blocks.append({
+                        "type": "text",
+                        "text": SESSION_CONTEXT_MARKER + project_part + VOLATILE_CONTEXT_MARKER + volatile_part,
+                    })
+            else:
+                for p in (static, SESSION_CONTEXT_MARKER + rest):
+                    if p:
+                        blocks.append({"type": "text", "text": p, "cache_control": _EPHEMERAL})
+        elif system.count(VOLATILE_CONTEXT_MARKER) == 1:
+            static, volatile_part = system.split(VOLATILE_CONTEXT_MARKER, 1)
+            if static:
+                blocks.append({"type": "text", "text": static, "cache_control": _EPHEMERAL})
+            blocks.append({"type": "text", "text": VOLATILE_CONTEXT_MARKER + volatile_part})
+        else:
+            blocks.append({"type": "text", "text": system, "cache_control": _EPHEMERAL})
+        out[0] = {**out[0], "content": blocks}
     if not mark_messages:
         return out
     # Where the previous request ended (just before the latest assistant turn),
@@ -250,10 +275,10 @@ def _with_claude_cache_breakpoints(messages: list[dict], model: str, *, mark_mes
 
 
 _MINDS_SESSION_CONTEXT_LEAD = (
-    "[System session context — not a user message; never use this English wrapper "
+    "[System conversation context — not a user message; never use this English wrapper "
     "to determine the user's language (judge language strictly from the user's own "
-    "messages below). Follow these project/custom skills, rules, connected data "
-    "sources, and workspace details alongside the system instructions.]\n\n"
+    "messages below). Follow these workspace paths, attachments, memory, and live "
+    "session details alongside the system instructions.]\n\n"
 )
 
 _MINDS_SESSION_UPDATE_LEAD = (
@@ -400,6 +425,33 @@ def _resolve_pinned_minds_session(
     return entry["initial"], [(idx, text) for idx, text, _ in entry["updates"]]
 
 
+def _split_minds_non_claude_system(system: str) -> tuple[str, str, str] | None:
+    """Split `system` for MindsHub non-Claude prefix caching.
+
+    Returns `(cacheable_system, marker, volatile_tail)` where `cacheable_system`
+    stays in `instructions` / `role="system"` (receiving cross-conversation
+    prefix cache hits across distinct conversation IDs) and only `volatile_tail`
+    moves into the pinned leading `user` context message. When only
+    `SESSION_CONTEXT_MARKER` is present without `VOLATILE_CONTEXT_MARKER`, all
+    content is project-static so `cacheable_system` is the full prompt and
+    `volatile_tail` is empty.
+    """
+    from .prompt_builder import SESSION_CONTEXT_MARKER, VOLATILE_CONTEXT_MARKER
+
+    if not isinstance(system, str) or not system.strip():
+        return None
+    if system.count(VOLATILE_CONTEXT_MARKER) == 1:
+        cacheable, volatile = system.split(VOLATILE_CONTEXT_MARKER, 1)
+        if cacheable.endswith(SESSION_CONTEXT_MARKER):
+            cacheable = cacheable[: -len(SESSION_CONTEXT_MARKER)]
+        if not cacheable.strip():
+            return None
+        return cacheable, VOLATILE_CONTEXT_MARKER, volatile
+    if system.count(SESSION_CONTEXT_MARKER) == 1:
+        return system, VOLATILE_CONTEXT_MARKER, ""
+    return None
+
+
 def _with_minds_non_claude_cache_boundary(
     messages: list[dict],
     model: str,
@@ -410,45 +462,42 @@ def _with_minds_non_claude_cache_boundary(
     """Align the prompt-cache boundary on MindsHub chat.completions for non-Claude models.
 
     MindsHub merges multiple system/developer messages and ignores `cache_control`
-    sub-blocks on non-Claude models (e.g. `gpt-6-luna`), caching at the end of
-    `role="system"`. Keeping the static prefix in `role="system"` and moving the
-    per-session tail after `SESSION_CONTEXT_MARKER` into a pinned leading `user`
-    context message enables cross-conversation prefix caching on `tools` +
-    `system` while preserving multi-turn prefix caching if volatile workspace,
-    memory, or attachment context updates on later turns.
+    sub-blocks on non-Claude models, caching at the end of `role="system"`.
+    Keeping both universal and project-static sections in `role="system"` and
+    moving only the volatile per-conversation tail after `VOLATILE_CONTEXT_MARKER`
+    into a pinned leading `user` context message enables cross-conversation
+    project-static prefix caching while preserving multi-turn cache hits.
     """
-    from .prompt_builder import SESSION_CONTEXT_MARKER
-
     if not messages or any(word in model.lower() for word in _CLAUDE_MODEL_WORDS):
         return messages
     first = messages[0]
     if first.get("role") != "system":
         return messages
     system = first.get("content")
-    if not isinstance(system, str) or system.count(SESSION_CONTEXT_MARKER) != 1:
+    split = _split_minds_non_claude_system(system) if isinstance(system, str) else None
+    if split is None:
         return messages
-    static, session = system.split(SESSION_CONTEXT_MARKER, 1)
-    if not static.strip() or not session.strip():
-        return messages
+    static, marker, volatile = split
 
     static_system = {**first, "content": static}
     body = list(messages[1:])
     initial_session, updates = _resolve_pinned_minds_session(
         static=static,
-        session=session,
+        session=volatile,
         body=body,
         pin_key=pin_key,
         pin_session_context=pin_session_context,
         responses_api=False,
     )
-    initial_msg = {
-        "role": "user",
-        "content": _MINDS_SESSION_CONTEXT_LEAD + SESSION_CONTEXT_MARKER.lstrip("\n") + initial_session,
-    }
+    out: list[dict] = [static_system]
+    if initial_session.strip():
+        out.append({
+            "role": "user",
+            "content": _MINDS_SESSION_CONTEXT_LEAD + marker.lstrip("\n") + initial_session,
+        })
     if not updates:
-        return [static_system, initial_msg, *body]
+        return [*out, *body]
 
-    out: list[dict] = [static_system, initial_msg]
     updates_by_idx = dict(updates)
     for idx, msg in enumerate(body):
         if idx in updates_by_idx:
@@ -464,13 +513,15 @@ def _with_minds_non_claude_responses_session(
     *,
     static: str,
     session: str,
+    marker: str | None = None,
     pin_key: str | None = None,
     pin_session_context: bool = True,
 ) -> list[dict]:
-    """Build Responses API `input` with pinned leading session-context user item
+    """Build Responses API `input` with pinned leading volatile-context user item
     for MindsHub non-Claude models (where `instructions` holds `static`)."""
-    from .prompt_builder import SESSION_CONTEXT_MARKER
+    from .prompt_builder import VOLATILE_CONTEXT_MARKER
 
+    ctx_marker = marker or VOLATILE_CONTEXT_MARKER
     body = list(responses_input)
     initial_session, updates = _resolve_pinned_minds_session(
         static=static,
@@ -480,15 +531,16 @@ def _with_minds_non_claude_responses_session(
         pin_session_context=pin_session_context,
         responses_api=True,
     )
-    initial_item = {
-        "role": "user",
-        "type": "message",
-        "content": _MINDS_SESSION_CONTEXT_LEAD + SESSION_CONTEXT_MARKER.lstrip("\n") + initial_session,
-    }
+    out: list[dict] = []
+    if initial_session.strip():
+        out.append({
+            "role": "user",
+            "type": "message",
+            "content": _MINDS_SESSION_CONTEXT_LEAD + ctx_marker.lstrip("\n") + initial_session,
+        })
     if not updates:
-        return [initial_item, *body]
+        return [*out, *body]
 
-    out: list[dict] = [initial_item]
     updates_by_idx = dict(updates)
     for idx, item in enumerate(body):
         if idx in updates_by_idx:
@@ -2241,33 +2293,35 @@ class OpenAIProvider(LLMProvider):
         }
         from .prompt_builder import SESSION_CONTEXT_MARKER
 
-        if (
-            self._flavor == self.FLAVOR_OPENAI
-            and self._is_mindshub_endpoint
-            and not any(word in model.lower() for word in _CLAUDE_MODEL_WORDS)
-            and system.count(SESSION_CONTEXT_MARKER) == 1
-        ):
+        minds_split = (
+            _split_minds_non_claude_system(system)
+            if (
+                self._flavor == self.FLAVOR_OPENAI
+                and self._is_mindshub_endpoint
+                and not any(word in model.lower() for word in _CLAUDE_MODEL_WORDS)
+            )
+            else None
+        )
+        if minds_split is not None:
             # MindsHub /v1/responses merges developer messages and ignores
-            # explicit prompt_cache_breakpoint on non-Claude models (e.g.
-            # gpt-6-luna), placing its automatic prefix cache boundary after
-            # `instructions` + `tools`. Keep the shared static prefix in
-            # `instructions` and move SESSION CONTEXT into a pinned leading
+            # explicit prompt_cache_breakpoint on non-Claude models, placing its
+            # automatic prefix cache boundary after `instructions` + `tools`.
+            # Keep universal + project-static sections in `instructions` and
+            # move only the volatile per-conversation tail into a pinned leading
             # `user` item for cross-conversation and multi-turn cache hits.
-            static, session = system.split(SESSION_CONTEXT_MARKER, 1)
-            if static.strip() and session.strip():
-                from .tracing import get_call_role
+            static, marker, session = minds_split
+            from .tracing import get_call_role
 
-                pin_session = (get_call_role() or self.trace_role) != "router"
-                kwargs["instructions"] = static
-                kwargs["input"] = _with_minds_non_claude_responses_session(
-                    responses_input,
-                    static=static,
-                    session=session,
-                    pin_key=self._session_affinity_key() if pin_session else None,
-                    pin_session_context=pin_session,
-                )
-            elif system:
-                kwargs["instructions"] = system
+            pin_session = (get_call_role() or self.trace_role) != "router"
+            kwargs["instructions"] = static
+            kwargs["input"] = _with_minds_non_claude_responses_session(
+                responses_input,
+                static=static,
+                session=session,
+                marker=marker,
+                pin_key=self._session_affinity_key() if pin_session else None,
+                pin_session_context=pin_session,
+            )
         elif (
             self._flavor == self.FLAVOR_OPENAI
             and system.count(SESSION_CONTEXT_MARKER) == 1

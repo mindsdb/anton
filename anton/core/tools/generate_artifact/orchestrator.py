@@ -1825,7 +1825,18 @@ def _result_shell(state: GenState, *, built: bool = False) -> dict:
         # The handler picks the agent's instruction by it.
         "verified_in_browser": state.browser_status == "passed",
         "summary": "; ".join(f"{s.node}:{s.outcome}" for s in state.trace),
-        "trace": [{"node": s.node, "outcome": s.outcome, "detail": s.detail} for s in state.trace],
+        "trace": [
+            {
+                "node": s.node,
+                "outcome": s.outcome,
+                **(
+                    {"detail": s.detail[:200]}
+                    if s.detail and s.outcome not in ("done", "ok", "skipped")
+                    else {}
+                ),
+            }
+            for s in state.trace
+        ],
     }
     # Beside a pass: the views the check measured and the tabs and toggles it
     # did not press. The agent's instruction lets it call only the views
