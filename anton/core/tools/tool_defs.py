@@ -173,8 +173,9 @@ LEAN_TOOL_DESCRIPTIONS = {
     ),
     "edit_artifact": (
         "Change an existing artifact: restyle, relabel, add or change a filter, sort, column or chart, "
-        "or fix a reported bug or a failed browser check. Pass its slug (or exact name) and a task with "
-        "every concrete requirement. Use it instead of patching files in the scratchpad, and instead of "
+        "add a visible note stating a figure was verified against source data (even if unchanged), or fix a "
+        "reported bug or failed browser check. Pass its slug (or exact name) and a task with every "
+        "concrete requirement. Use it instead of patching files in the scratchpad, and instead of "
         "generate_artifact for any change short of a rebuild."
     ),
     "connect_new_datasource": (
