@@ -11,7 +11,7 @@ permissions:
 # cowork-server tests-unit.yml reusable pattern).
 on:
   pull_request:
-    branches: [main, staging]
+    branches: [main, staging, next]
   workflow_call:
 
 jobs:
