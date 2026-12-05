@@ -51,6 +51,13 @@ FIRST_CALL_TIMEOUT_S = 115.0
 #: calls are in flight, before the call reaches the browser, so sending it
 #: again is safe, a step included. The waits before each new try:
 BUSY_RETRY_S = (0.5, 1.0, 2.0)
+#: After a page read or a screenshot answers 409 human_in_control, how long
+#: the client asks GET /sessions/{id} for the agent to hold the browser
+#: again, and how often (action.json). A Done that comes just after a slow
+#: read answered lands inside it, and a person who keeps the browser holds
+#: the turn this much longer before the refusal ends it.
+REFUSED_READ_WAIT_S = 2.0
+REFUSED_READ_POLL_S = 0.25
 #: The longest hand-over reason a host takes (spec §5.4, A.4). The hosts
 #: count it as JavaScript's .length does, in UTF-16 units, and answer a longer
 #: one 400.
@@ -70,6 +77,7 @@ def cut_reason(reason: str) -> str:
 
 
 _Model = TypeVar("_Model", bound=BaseModel)
+_Read = TypeVar("_Read")
 
 
 @dataclass
@@ -168,8 +176,41 @@ class BrowserClient:
             body["url"] = url
         await self._request("POST", "/sessions", json=body)
 
+    async def _read_once_handed_back(self, *, read: Callable[[], Awaitable[_Read]], session_id: str) -> _Read:
+        """``read``'s answer. A host answers a page read or a screenshot 409
+        human_in_control when control passed to the person during it, even
+        when they handed it back before it ended or hand it back a moment
+        after. So after that refusal the client asks the control record
+        (``GET /sessions/{id}``, which answers while the person holds it)
+        every REFUSED_READ_POLL_S for up to REFUSED_READ_WAIT_S, as tool.py
+        ``_wait_for_done`` asks after a step a Take over cut short, and reads
+        once more as soon as it says the agent holds the browser. Otherwise
+        it raises as the host refused it: while the person still holds the
+        browser after that, and when that record can't be read."""
+        try:
+            return await read()
+        except BrowserError as exc:
+            if exc.code != "human_in_control":
+                raise
+            refused = exc
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + REFUSED_READ_WAIT_S
+        while True:
+            try:
+                holder = (await self.control(session_id=session_id)).holder
+            except BrowserError:
+                raise refused
+            if holder == "agent":
+                return await read()
+            if loop.time() >= deadline:
+                raise refused
+            await asyncio.sleep(REFUSED_READ_POLL_S)
+
     async def page(self, *, session_id: str, max_text: int = 3000) -> Page:
-        return await self._read(Page, "GET", f"/sessions/{quote(session_id)}/page", params={"max_text": max_text})
+        path = f"/sessions/{quote(session_id)}/page"
+        return await self._read_once_handed_back(
+            read=lambda: self._read(Page, "GET", path, params={"max_text": max_text}), session_id=session_id,
+        )
 
     async def act(self, *, session_id: str, step: dict) -> ActionResult:
         return await self._read(ActionResult, "POST", f"/sessions/{quote(session_id)}/action", json=step)
@@ -178,7 +219,10 @@ class BrowserClient:
         """The JPEG and its (width, height), when the host says: the space the
         model's x/y coordinates are in."""
         params = {"annotate": "true" if annotate else "false", "format": "jpeg", "quality": 70}
-        response = await self._request("GET", f"/sessions/{quote(session_id)}/screenshot", params=params)
+        path = f"/sessions/{quote(session_id)}/screenshot"
+        response = await self._read_once_handed_back(
+            read=lambda: self._request("GET", path, params=params), session_id=session_id,
+        )
         try:
             size = (int(response.headers["x-image-width"]), int(response.headers["x-image-height"]))
         except (KeyError, ValueError):
