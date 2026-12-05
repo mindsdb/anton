@@ -209,6 +209,21 @@ _SENTINEL_REASONS = {
     # template in one turn. The message says which field or the cap.
     "invalid_draft": (TIER_SELF, "invalid_argument"),
     "draft_limit": (TIER_SELF, "invalid_argument"),
+    # `update_artifact_data`: the agent's own data file or choice of artifact,
+    # and each message says what to change. A failed check means the new data
+    # broke the page, so it was put back: self-inflicted, like an edit's.
+    "missing_data_file": (TIER_SELF, "missing_argument"),
+    "invalid_json": (TIER_SELF, "invalid_argument"),
+    "data_has_credentials": (TIER_SELF, "invalid_argument"),
+    "shape_changed": (TIER_SELF, "invalid_argument"),
+    "no_page": (TIER_SELF, "invalid_argument"),
+    "no_embedded_data": (TIER_SELF, "invalid_argument"),
+    "several_datasets": (TIER_SELF, "invalid_argument"),
+    "bind_failed": (TIER_SELF, "invalid_argument"),
+    "data_check_failed": (TIER_SELF, "edit_check_failed"),
+    # The folder refused the write (a full disk, a sandbox rule): nothing
+    # says whether the agent or the environment is at fault.
+    "write_failed": (TIER_UNCLASSIFIED, "unclassified"),
     # Genuine walls: the environment is missing something the agent cannot add.
     "package_install_failed": (TIER_WALL, "missing_dependency"),
     "store_unavailable": (TIER_WALL, "service_unavailable"),

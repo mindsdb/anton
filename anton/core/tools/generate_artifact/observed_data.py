@@ -330,22 +330,29 @@ def strip_binding(html):
     return re.sub(r'<meta\b(?=[^>]*\bdata-cowork-observed\b)[^>]*>', "", html, flags=re.I)
 
 
-def previous_data(html):
+def previous_data(html, trusted=None):
+    """The page's bound data whose key is its own identity.
+
+    `trusted`: the folder's observed-data.json. update_artifact_data binds
+    fresh data under the page's old key, so the key no longer hashes the data;
+    an entry equal to the hand-off is kept all the same.
+    """
+    trusted_identity = identity(trusted) if trusted is not None else None
     match = re.search(r'<script\b(?=[^>]*\bid=["\']cowork-observed-json["\'])[^>]*>(.*?)</script\b[^>]*>',
                       html, re.S | re.I)
     if match:
         try:
             value = json.loads(match.group(1), parse_constant=_invalid_constant)
             if isinstance(value, dict):
-                return {key: item for key, item in value.items() if key == identity(item) and not credential_bearing(item)}
+                return {key: item for key, item in value.items() if identity(item) in (key, trusted_identity) and not credential_bearing(item)}
         except (ValueError, RecursionError):
             pass
     return {}
 
 
-def collect(handoff, existing=""):
+def collect(handoff, existing="", trusted=None):
     """Bind a fresh handoff; an edit without one keeps only the page's previous data."""
-    data = {identity(handoff): handoff} if handoff is not None else previous_data(existing)
+    data = {identity(handoff): handoff} if handoff is not None else previous_data(existing, trusted)
     schemas = []
     for key, value in data.items():
         schemas.extend(runtime_contract(value, "window.ARTIFACT_DATA[" + json.dumps(key) + "]", compact=True))
