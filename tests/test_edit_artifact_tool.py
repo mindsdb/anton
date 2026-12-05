@@ -168,6 +168,29 @@ def test_every_artifacts_section_routes_edits_to_the_editor():
             assert old not in routed
 
 
+def test_a_data_refresh_is_kept_out_of_the_editor_wherever_edits_are_routed_to_it():
+    """The editor cannot query a source and restores a page's embedded data on
+    save, so a refresh handed to it fails. Every place that sends edits to it
+    sends a refresh to update_artifact_data."""
+    from anton.core.llm import prompts
+    from anton.core.llm.static_artifact_prompt import ARTIFACTS, ARTIFACTS_PUBLISHED_APPS, STATIC_ARTIFACTS
+    from anton.core.tools.edit_artifact import DATA_REFRESH_RULE, EDIT_ARTIFACT_TOOL
+    from anton.core.tools.generate_artifact.observed_data import DATA_ID
+
+    assert DATA_REFRESH_RULE in EDIT_ARTIFACT_TOOL.prompt
+    assert "Never hand a data refresh to `edit_artifact`" in DATA_REFRESH_RULE
+    assert "update_artifact_data(slug, data_file)" in DATA_REFRESH_RULE
+    # Never a hand edit of the element observed_data.bind writes.
+    assert DATA_ID in DATA_REFRESH_RULE and "by hand" in DATA_REFRESH_RULE
+    assert "use update_artifact_data" in EDIT_ARTIFACT_TOOL.description
+    for section in (ARTIFACTS, STATIC_ARTIFACTS, ARTIFACTS_PUBLISHED_APPS, prompts.ARTIFACTS_PROMPT,
+                    prompts.STATIC_ARTIFACTS_PROMPT, prompts.ARTIFACTS_PROMPT_PUBLISHED_APPS):
+        routed = " ".join(route_section_to_editor(section).split())
+        if "edit_artifact(slug, task)" in routed:
+            assert "is not an edit: query it yourself and call" in routed and "update_artifact_data" in routed
+            assert "fullstack app reads its data from its backend" in routed
+
+
 def _tool_names(session) -> list[str]:
     session._build_tools()
     return [tool.name for tool in session.tool_registry.get_tool_defs()]

@@ -3895,6 +3895,10 @@ class ChatSession:
                 generate = route_edits_to_editor(generate)
                 self.tool_registry.register_tool(EDIT_ARTIFACT_TOOL)
             self.tool_registry.register_tool(generate)
+            # A data refresh keeps the page: neither the editor nor a rebuild does that.
+            from anton.core.tools.update_artifact_data import UPDATE_ARTIFACT_DATA_TOOL
+
+            self.tool_registry.register_tool(UPDATE_ARTIFACT_DATA_TOOL)
             # Pictures, saved as image artifacts — so also only with a
             # workspace, and only once `_settle_image_offer` found an images
             # API to send them to.
