@@ -121,8 +121,17 @@ _CACHE_CONTROL_REFUSED: set[tuple[str, str]] = set()
 
 
 def _rejects_cache_control(exc: "openai.APIStatusError") -> bool:
-    """True when a 400/422 names the ``cache_control`` field."""
-    return "cache_control" in f"{_error_body(exc)} {getattr(exc, 'message', '')}"
+    """True when a 400/422 refuses the ``cache_control`` field itself, not a limit on its use."""
+    body = _error_body(exc)
+    err = body.get("error", body) if isinstance(body, dict) else {}
+    if not isinstance(err, dict):
+        return False
+    if "cache_control" in str(err.get("param") or ""):
+        return True
+    msg = str(err.get("message") or "").lower()
+    refusals = ("extra inputs", "not permitted", "not allowed", "unknown", "unrecognized",
+                "unsupported", "unexpected", "additional properties")
+    return "cache_control" in msg and any(phrase in msg for phrase in refusals)
 
 
 # Process-wide salt so distinct OpenAIProvider instances within the same
@@ -1748,17 +1757,22 @@ class OpenAIProvider(LLMProvider):
         """Whether chat.completions requests carry Claude cache marks (only Claude models get them)."""
         if self._flavor == self.FLAVOR_MINDS_PASSTHROUGH:
             return True
+        # A MindsHub URL keeps MindsHub's own system mark, as before.
         return (
             self._flavor == self.FLAVOR_OPENAI_COMPATIBLE_GENERIC
+            and not self._is_mindshub_endpoint
             and (self._base_url or "", model) not in _CACHE_CONTROL_REFUSED
         )
 
-    def _chat_retry_kwargs(self, kwargs: dict, exc, model: str, unmarked_messages: list[dict]) -> dict | None:
+    def _chat_retry_kwargs(
+        self, kwargs: dict, exc: "openai.APIStatusError", model: str, unmarked_messages: list[dict],
+    ) -> dict | None:
         """The request again without a field the endpoint refused, or None to raise."""
         if "user" in kwargs and _rejects_chat_user_field(exc):
             logger.warning("chat.completions `user` field refused for %s; continuing without it", model)
             _CHAT_USER_REFUSED.add((self._base_url or "", model))
             return {k: v for k, v in kwargs.items() if k != "user"}
+        # The marking helper returns the very list it was given when it adds no marks.
         if (
             self._flavor == self.FLAVOR_OPENAI_COMPATIBLE_GENERIC
             and kwargs.get("messages") is not unmarked_messages
@@ -1768,6 +1782,18 @@ class OpenAIProvider(LLMProvider):
             _CACHE_CONTROL_REFUSED.add((self._base_url or "", model))
             return {**kwargs, "messages": unmarked_messages}
         return None
+
+    async def _create_chat(self, kwargs: dict, model: str, unmarked_messages: list[dict]):
+        """chat.completions.create, sent again without each field the endpoint refuses."""
+        for _ in range(2):  # `user` and `cache_control`, in either order
+            try:
+                return await self._client.chat.completions.create(**kwargs)
+            except (openai.BadRequestError, openai.UnprocessableEntityError) as exc:
+                retry_kwargs = self._chat_retry_kwargs(kwargs, exc, model, unmarked_messages)
+                if retry_kwargs is None:
+                    raise
+                kwargs = retry_kwargs
+        return await self._client.chat.completions.create(**kwargs)
 
     async def complete(
         self,
@@ -1841,13 +1867,7 @@ class OpenAIProvider(LLMProvider):
             kwargs["extra_headers"] = trace_headers
 
         try:
-            try:
-                response = await self._client.chat.completions.create(**kwargs)
-            except (openai.BadRequestError, openai.UnprocessableEntityError) as exc:
-                retry_kwargs = self._chat_retry_kwargs(kwargs, exc, model, unmarked_messages)
-                if retry_kwargs is None:
-                    raise
-                response = await self._client.chat.completions.create(**retry_kwargs)
+            response = await self._create_chat(kwargs, model, unmarked_messages)
         except openai.BadRequestError as exc:
             _raise_for_bad_request(exc)
             raise
@@ -2015,13 +2035,7 @@ class OpenAIProvider(LLMProvider):
 
         stream = None
         try:
-            try:
-                stream = await self._client.chat.completions.create(**kwargs)
-            except (openai.BadRequestError, openai.UnprocessableEntityError) as exc:
-                retry_kwargs = self._chat_retry_kwargs(kwargs, exc, model, unmarked_messages)
-                if retry_kwargs is None:
-                    raise
-                stream = await self._client.chat.completions.create(**retry_kwargs)
+            stream = await self._create_chat(kwargs, model, unmarked_messages)
             stream_started = True
             async for chunk in stream:
                 served_model = getattr(chunk, "model", None) or served_model
