@@ -4,6 +4,7 @@ A page in the preview and once published reaches no host but jsDelivr, so a
 "real-time stock dashboard" that fetched prices from the browser showed
 nothing in either place.
 """
+import re
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -43,35 +44,36 @@ def test_the_agent_learns_what_live_can_mean_where_it_runs(fullstack_offered, re
     system = _agent_prompt(fullstack_offered=fullstack_offered, app_backends_reachable=reachable)
     assert system.count(expected) == 1
     assert (LIVE_DATA_AGENT_STATIC in system) is (not fullstack_offered)
-    assert ("runs once it is published" in system) is (fullstack_offered and not reachable)
+    assert ("runs once published" in system) is (fullstack_offered and not reachable)
 
 
 def test_with_a_backend_live_data_goes_to_a_polling_fullstack_app_and_never_fakes():
     assert '`type="fullstack-stateless-app"`' in LIVE_DATA_AGENT
-    assert "its preview shows the page with the values you passed" in LIVE_DATA_AGENT_PUBLISHED
+    assert "until then its preview shows those values" in LIVE_DATA_AGENT_PUBLISHED
     for text in (LIVE_DATA_AGENT, LIVE_DATA_AGENT_STATIC):
-        assert "never fake updates" in text
-        assert "time you fetched it" in text
+        assert "never fake updates" in text.lower()
+        assert "time and source" in text
+        # Single-call mode lets the generator gather: the agent is never told to fetch first.
+        assert "scratchpad" not in text
     assert "runs no app backends" in LIVE_DATA_AGENT_STATIC
     assert "fullstack" not in LIVE_DATA_AGENT_STATIC
+    assert len(LIVE_DATA_AGENT_STATIC) < 450 and len(LIVE_DATA_AGENT) < 450
 
 
-def test_every_page_writer_forbids_browser_data_calls_and_labels_snapshots(tmp_path):
+def test_the_html_app_writer_labels_snapshots_and_the_fullstack_writer_polls(tmp_path):
     html = prompts.build_subagent_system_prompt(tmp_path)
     frontend = prompts.build_frontend_system_prompt(tmp_path)
-    for system in (html, frontend):
-        assert system.count(LIVE_DATA_PAGE) == 1
-    # Only a fullstack frontend has a backend to poll.
-    assert LIVE_DATA_POLLING in frontend
-    assert LIVE_DATA_POLLING not in html
+    assert html.count(LIVE_DATA_PAGE) == 1 and LIVE_DATA_POLLING not in html
+    # A fullstack frontend gets one LIVE DATA rule: polling its own backend.
+    assert frontend.count(LIVE_DATA_POLLING) == 1 and LIVE_DATA_PAGE not in frontend
+    assert frontend.count("- LIVE DATA:") == 1
     assert "Data as of" in LIVE_DATA_PAGE
-    assert "through a URL held in a\n  variable" in LIVE_DATA_PAGE
-    assert "setTimeout" in LIVE_DATA_POLLING and "hidden" in LIVE_DATA_POLLING
+    assert "never calls outside hosts itself; it polls its own\n  backend" in LIVE_DATA_POLLING
 
 
 def test_a_live_fullstack_page_starts_from_the_snapshot_it_was_given(tmp_path):
     """So it shows numbers in a preview before the app is published (ENG-5126)."""
-    assert "pass them as `known_data`" in LIVE_DATA_AGENT
+    assert "Pass any current values you already have in `known_data`" in LIVE_DATA_AGENT
     frontend = " ".join(prompts.build_frontend_system_prompt(tmp_path).split())
     assert "except the snapshot of a live view" in frontend
     assert "a preview that has no backend" in frontend
@@ -82,6 +84,10 @@ def test_the_backend_caches_briefly_and_says_when_it_fetched(tmp_path):
     system = prompts.build_backend_system_prompt(tmp_path, stateless=True)
     assert system.count(LIVE_DATA_BACKEND) == 1
     assert "fetched_at" in LIVE_DATA_BACKEND
+    # The stateless rules carry the same exception, so the prompt doesn't fight itself.
+    assert "one\n  exception: LIVE DATA's 10-30 s copy" in system
+    assert "beyond LIVE DATA's short copy" in system
+    assert "is the one exception" in prompts._API_SPEC_STATELESS
 
 
 @pytest.mark.parametrize("fullstack_offered", [True, False])
@@ -116,8 +122,8 @@ def test_the_runner_blocks_other_hosts_only_for_a_static_page():
 def test_each_rule_starts_on_its_own_line(builder, tmp_path):
     """GEOGRAPHY_GUIDANCE ends without a newline; the next item was glued to it."""
     system = builder(tmp_path)
-    assert "\n- LIVE DATA:" in system
-    assert ".- LIVE DATA" not in system and ".- CRAFT" not in system
+    assert "\n- LIVE DATA:" in system and "\n- CRAFT:" in system
+    assert not re.search(r"[^\n]- (LIVE DATA|CRAFT):", system)
 
 
 def test_the_html_app_prompt_still_says_nothing_of_servers(tmp_path):

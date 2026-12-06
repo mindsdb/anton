@@ -147,7 +147,7 @@ VISUAL DESIGN (for every HTML file you produce):
 - Dark theme: background #0d1117, text #e6edf3, surface #161b22, lines
   #30363d, muted text #9da7b3, one accent (#58a6ff unless the request or a
   brand says otherwise). System sans-serif font stack, generous padding,
-  responsive layout. CRAFT below says how to use them.
+  responsive layout.
 - STYLING: Tailwind CSS is the recommended way to style the page. Load it
   once in `<head>` via CDN:
   `<script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4.3.3"></script>`
@@ -168,7 +168,7 @@ VISUAL DESIGN (for every HTML file you produce):
   `<script src="https://cdn.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js"></script>`
   Initialise with `echarts.init(dom, 'dark')` and customise background to #0d1117.
   NEVER use Plotly, matplotlib, or other chart libraries unless explicitly asked.
-""" + GEOGRAPHY_GUIDANCE + "\n" + LIVE_DATA_PAGE + CRAFT_GUIDANCE + PRESENTATION_GUIDANCE + """
+""" + GEOGRAPHY_GUIDANCE + "\n" + CRAFT_GUIDANCE + """
 - PREVIEW POLICY: the web app preview runs the page in a sandboxed frame
   under a content security policy that blocks what it does not allow. Build
   to that policy so the page renders on every deployment: no external
@@ -204,8 +204,9 @@ VISUAL DESIGN (for every HTML file you produce):
   `runView(title, el)`, the helper in the verifier contract, so a view whose
   script fails on a tab fails alone and the tab's other views still draw.
 - Layout composition:
-  - Hero KPI cards at the top (large numbers, colour-coded ±, delta arrows).
-  - Main narrative chart immediately below KPIs.
+  - KPI cards at the top only when a few numbers are the point (large
+    numbers, colour-coded ±, delta arrows); otherwise the main chart leads.
+  - Main narrative chart immediately below any KPIs.
   - Supporting charts below, each with a subtitle explaining what it reveals.
   - Use ECharts `markLine` for thresholds, `markPoint` for outliers,
     `markArea` for highlighted regions.
@@ -508,7 +509,8 @@ DEPLOYMENT — why the SECRETS rules are shaped this way:
 _STATELESS_RULES = """\
 LOCAL STATE — this app MUST NOT persist anything between requests:
 - No local database (no sqlite), no local files used as storage, no on-disk
-  caches, no module-level mutable store carried across requests. In Lambda,
+  caches, no module-level mutable store carried across requests (one
+  exception: LIVE DATA's 10-30 s copy of an outside source's answer). In Lambda,
   module globals may or may not survive an invocation — never rely on them.
 - Treat the filesystem as read-only and non-persistent. NEVER write into the
   artifact folder at runtime. If a request genuinely needs scratch space, use
@@ -516,7 +518,7 @@ LOCAL STATE — this app MUST NOT persist anything between requests:
   request ends.
 - Connecting to an EXTERNAL database or API to read/write data IS allowed — that
   is a data source, not local state. Open a fresh connection per request and do
-  not cache results in memory across requests.
+  not cache results in memory across requests, beyond LIVE DATA's short copy.
 - Do NOT import `anton_state` — the platform STATE store belongs to
   `fullstack-stateful-app` backends only; this app persists nothing of its own.\
 """
@@ -978,8 +980,13 @@ def build_subagent_system_prompt(
     user_language: str = "",
     project_rules: str = "",
     artifact_skills: str = "",
+    presentation: bool = False,
 ) -> str:
     """System prompt for the single-generator path — the `html-app` page.
+
+    `presentation` adds the deck rules after the fixed blocks, so a deck's
+    build shares every other build's cached prefix and no other build pays
+    for them (`presentation_guidance.is_presentation_request`).
 
     Serves one artifact type, so it takes none: `orchestrator._gen_verify_frontend`
     calls this only in its non-fullstack branch, and fullstack generation uses
@@ -1007,10 +1014,11 @@ def build_subagent_system_prompt(
             _gen_html_output_protocol(target),
             _GEN_SIZE_RULES,
             _verifier_contract(served=False),
-            "## Design rules\n" + _DESIGN_RULES,
+            "## Design rules\n" + _DESIGN_RULES + "\n" + LIVE_DATA_PAGE,
             _GEN_TOOLS,
             project_rules,
             artifact_skills,
+            ("## Slide presentation\n" + PRESENTATION_GUIDANCE) if presentation else "",
             _ui_language(user_language),
         ]
         if part
@@ -1055,7 +1063,8 @@ _API_SPEC_STATELESS = (
     "## Stateless constraint\n"
     "The backend implementing this spec MUST NOT persist any state between "
     "requests: no local storage (sqlite, local files, on-disk caches) and no "
-    "in-memory store carried across requests. Connecting to an EXTERNAL "
+    "in-memory store carried across requests (a 10-30 s copy of an outside "
+    "source's answer for a polled live view is the one exception). Connecting to an EXTERNAL "
     "database or API to read/write data IS allowed. Design endpoints "
     "accordingly — do NOT assume server-side sessions or mutable persisted "
     "collections."

@@ -13,7 +13,7 @@ import re
 
 from anton.core.artifacts.geography_guidance import GEOGRAPHY_GUIDANCE
 from anton.core.artifacts.live_data_guidance import LIVE_DATA_PAGE
-from anton.core.artifacts.presentation_guidance import CRAFT_GUIDANCE, PRESENTATION_GUIDANCE
+from anton.core.artifacts.presentation_guidance import CRAFT_GUIDANCE, PRESENTATION_GUIDANCE, is_presentation_request
 from anton.core.artifacts.geography_pages import generated_requirement
 from anton.core.llm.structured import looks_truncated
 from anton.utils.datasources import scrub_output
@@ -333,7 +333,10 @@ async def run(state):
     if bound_data:
         evidence = contract + ("\n" + places.CONTRACT if _needs_places_contract(state, existing) else "")
     # The component program reads window.ARTIFACT_DATA, so it needs bound data.
-    components = bool(bound_data)
+    # A deck is never a component page: it goes straight to the HTML writer
+    # with the deck rules, without a round trip that answers USE_HTML_WRITER.
+    deck = is_presentation_request(state.user_request, state.agent_understanding)
+    components = bool(bound_data) and not deck
     existing_html = existing
     if components and (program := component_page.existing_program(existing)):
         existing = "Existing presentation program (preserve correct views and interactions):\n" + program
@@ -366,7 +369,9 @@ async def run(state):
         "explicitly asks for motion. Do not use placeholder data or print code as UI. When editing, make the requested change and "
         "keep existing correct figures, views and interactions. Do not claim a check you did not run."
     )
-    system += "\n\n" + GEOGRAPHY_GUIDANCE + "\n" + LIVE_DATA_PAGE + CRAFT_GUIDANCE + PRESENTATION_GUIDANCE
+    system += "\n\n" + GEOGRAPHY_GUIDANCE + "\n" + LIVE_DATA_PAGE + CRAFT_GUIDANCE
+    if deck:
+        system += "\n## Slide presentation\n" + PRESENTATION_GUIDANCE
     if bound_data:
         system += (
             "\nThe host inserts all observed JSON verbatim before your scripts run, at "

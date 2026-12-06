@@ -382,6 +382,12 @@ class ChatSystemPromptBuilder:
             from anton.core.tools.edit_artifact import route_section_to_editor
 
             artifacts_section = route_section_to_editor(artifacts_section)
+        # What "live" can mean for a page here (ENG-5126), on the same
+        # deployment switch as the section itself.
+        if not fullstack_offered:
+            artifacts_section += "\n\n" + LIVE_DATA_AGENT_STATIC
+        else:
+            artifacts_section += "\n\n" + (LIVE_DATA_AGENT if app_backends_reachable else LIVE_DATA_AGENT_PUBLISHED)
 
         prompt = ""
 
@@ -436,12 +442,6 @@ class ChatSystemPromptBuilder:
 
         # Geography must reach direct writes and repairs even without a skill store.
         prompt += "\n\n" + GEOGRAPHY_GUIDANCE
-        # What "live" can mean for a page here (ENG-5126): a backend that polls,
-        # or an honest snapshot.
-        if not fullstack_offered:
-            prompt += "\n\n" + LIVE_DATA_AGENT_STATIC
-        else:
-            prompt += "\n\n" + (LIVE_DATA_AGENT if app_backends_reachable else LIVE_DATA_AGENT_PUBLISHED)
 
         # Short pointer only — the full backend/fullstack contract lives in the
         # built-in `build-fullstack-backend` skill (recalled on demand).

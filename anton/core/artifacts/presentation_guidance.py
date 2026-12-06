@@ -2,11 +2,12 @@
 
 Two blocks, read after the stack rules (theme, Tailwind, ECharts):
 
-- `CRAFT_GUIDANCE`, for every page: type, colour, layout, motion, words, the
-  tells of a generated page, and what keeps the page fast.
-- `PRESENTATION_GUIDANCE`, only when the request is a slide presentation (an
-  html-app too): the deck's mechanics, palettes and type, which replace the
-  app defaults.
+- `CRAFT_GUIDANCE`, inside every page's design rules: type, colour, layout,
+  motion and the tells of a generated page. Hosts and web fonts are left to
+  the design rules and the browser check.
+- `PRESENTATION_GUIDANCE`, added after the shared prefix only to a deck's
+  build (`is_presentation_request`): the deck's mechanics, palettes and type,
+  which replace the app defaults.
 
 The rules distil two open design skills, restated in our own words:
 taste-skill (https://github.com/Leonxlnx/taste-skill, MIT, (c) 2026
@@ -16,50 +17,29 @@ because a published page may not load a web font (PREVIEW POLICY), which also
 keeps pages fast.
 """
 
+import re
+
+
 CRAFT_GUIDANCE = """\
-- CRAFT (every page): the page should look designed, not generated, and stay fast.
-  TYPE: at most two families from system stacks (no web fonts): text in the
-  system sans; for a reading page or a title, a serif display stack such as
-  `Charter, 'Bitstream Charter', 'Sitka Text', Cambria, serif`. One size
-  scale, each level about 1.25-1.33x the next (for example 13/15/18/24/32/40px);
-  nothing under 12px. Headings weight 600, letter-spacing -0.01em to -0.02em,
-  `text-wrap: balance`; body line-height 1.5, prose at most ~72 characters a
-  line. Sentence case; no all-caps sentences, no justified text. Figures in
-  tables, KPIs and axes use `font-variant-numeric: tabular-nums`.
-  COLOUR: define roles once as CSS variables (background, surface, ink, muted,
-  line, accent, and status colours only where status is shown) and use only
-  those. ONE accent, for the primary action, the key number or series, focus
-  and links; everything else neutral. Body text contrast at least 4.5:1,
-  large text and UI at least 3:1. Chart series: the key series in the accent,
-  the rest in muted tones; never colour as the only signal.
-  LAYOUT: one spacing scale (4 8 12 16 24 32 48 64), one content width, equal
-  side margins, everything aligned to a grid. More space between groups than
-  inside them; group with space and headings before adding boxes. Never nest
-  cards. One radius, and a border OR a shadow, not both. The most important
-  thing on the page is the biggest and comes first; a KPI row only when the
-  numbers are the point.
-  MOTION: only feedback and state changes, 150-250ms, ease-out
-  (`cubic-bezier(.2,.8,.2,1)`), transform and opacity only, and none when the
-  reader prefers reduced motion. No entrance animation on every element, no
-  bounce, parallax, pulsing, glow or typing effects.
-  WORDS: labels and headings say what the thing is, in plain words ("Revenue
-  by region", not "Unlock regional insights"). No filler ("seamless",
-  "powerful", "unlock", "leverage", "elevate"), no exclamation marks, no
-  emoji as icons or bullets.
-  AVOID (the tells of a generated page): purple-blue or violet gradients,
-  gradient text, glassmorphism and `backdrop-filter`, neon or coloured glows,
-  radial spotlight or dot-grid backgrounds, a pill label above every heading,
-  rows of identical icon-tile cards, a coloured stripe down one side of every
-  card, decorative SVG scenes, placeholder text.
-  FAST: no library beyond the ones these rules name, no web font, images
-  embedded at the size shown, no `backdrop-filter`, large blur or many layered
-  shadows, no infinite animation or requestAnimationFrame loop unless the
-  request asks for motion, and charts created once and resized, not rebuilt.
+- CRAFT: at most two font families from system stacks (a serif display stack
+  such as `Charter, 'Bitstream Charter', Cambria, serif` may title a reading
+  page); one size scale, each step about 1.25x, nothing under 12px; headings
+  weight 600, letter-spacing -0.01em, `text-wrap: balance`; prose at most ~72
+  characters a line at line-height 1.5; `font-variant-numeric: tabular-nums`
+  on figures. Colours as CSS variables per role, with ONE accent for the key
+  number or series, actions and focus; body text contrast at least 4.5:1; the
+  key chart series in the accent, the rest muted, never colour alone. One
+  spacing scale (4 8 12 16 24 32 48 64), equal margins, group with space
+  before boxes, no nested cards, one radius, a border or a shadow (not both).
+  Motion only for feedback: 150-250ms ease-out, transform and opacity, none
+  under `prefers-reduced-motion`. Avoid the tells of a generated page:
+  purple-blue gradients, gradient text, glass panels (`backdrop-filter`),
+  glows, a pill label over every heading, rows of identical icon cards,
+  side-stripe cards, emoji icons, filler words ("seamless", "unlock").
 """
 
 PRESENTATION_GUIDANCE = """\
-- SLIDE PRESENTATIONS (only when the request is a presentation, deck, slides,
-  pitch or talk; skip this whole item otherwise). A deck is not an app: these
+- SLIDE PRESENTATION (this request is one). A deck is not an app: these
   rules replace the app defaults (the dark theme, the system sans, cards),
   and their sizes and timings replace CRAFT's screen scale and motion; the
   rest of CRAFT and SCOPE still hold. Charts: `echarts.init(dom)` without the
@@ -109,3 +89,20 @@ PRESENTATION_GUIDANCE = """\
   one pairing, one accent; navigation, counter, full screen, hash and print
   all work.
 """
+
+
+# A deck asked for in any of the UI languages. Read on the request and the
+# agent's understanding, as fast_static reads geography: the deck block goes
+# only into a deck's build, and a deck skips the component writer.
+_PRESENTATION_REQUEST_RE = re.compile(
+    r"\b(?:presentations?|slides?|slide ?decks?|decks?|pitch(?:es)?|keynotes?|"
+    r"presentaci[oó]n(?:es)?|diapositivas?|apresenta[cç](?:[aã]o|[oõ]es)|"
+    r"pr[äa]sentation(?:en)?|pr[ée]sentations?|presentazion[ei]|diapositive)\b"
+    r"|プレゼン|スライド|프레젠테이션|슬라이드|演示文稿|幻灯片",
+    re.I,
+)
+
+
+def is_presentation_request(*texts: str | None) -> bool:
+    """Whether the request asks for a slide presentation."""
+    return bool(_PRESENTATION_REQUEST_RE.search(" ".join(t or "" for t in texts)))

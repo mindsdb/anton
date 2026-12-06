@@ -14,41 +14,30 @@ taken. These blocks say so to the agent, to the generator's planning step and
 to its page writers.
 """
 
-# The main agent, where a fullstack app can start (`fullstack_offered`).
-LIVE_DATA_AGENT = """\
-LIVE DATA IN ARTIFACTS: a page cannot fetch prices, metrics or any other data
-from the browser: the preview and a published page reach no host but jsDelivr.
-When the user wants live, real-time or auto-refreshing data (stock prices,
-metrics, a feed), register `type="fullstack-stateless-app"`: its backend
-fetches the source and the page polls it. Fetch the current values in the
-scratchpad too and pass them as `known_data` with their time and source: the
-page shows them first, including in a preview before the app is published. Anything else is a snapshot: fetch
-the data in the scratchpad, hand it to `generate_artifact` as `known_data` with the time you fetched it
-(timezone included) and the source, and tell the user the page shows data as of the time you fetched it and how
-to get fresh numbers (ask again, or a scheduled task). Never present a
-snapshot as live, and never fake updates.\
-"""
+# The main agent, folded into its artifacts section (prompt_builder), one
+# variant per deployment. Says nothing of fetching beforehand: with
+# direct generation the generator gathers the data itself.
+LIVE_DATA_AGENT = (
+    "LIVE DATA: a page cannot call outside services from the browser. A request for live, "
+    "real-time or auto-refreshing data gets `type=\"fullstack-stateless-app\"`: its backend "
+    "fetches the source and the page polls it. Pass any current values you already have in "
+    "`known_data` with their time and source, so the page shows them first. Never present a "
+    "snapshot as live, and never fake updates."
+)
 
-# The main agent where a fullstack app runs only once published (the cloud:
-# the user's browser cannot reach a backend in the agent's pod).
-LIVE_DATA_AGENT_PUBLISHED = LIVE_DATA_AGENT + """
-Here a fullstack app runs once it is published, a few minutes after your
-turn ends: until then its preview shows the page with the values you passed,
-and the live data starts once it is published. Say so.\
-"""
+# Where a fullstack app runs only once published (the cloud).
+LIVE_DATA_AGENT_PUBLISHED = LIVE_DATA_AGENT + (
+    " Here it runs once published, a few minutes after your turn: until then its preview "
+    "shows those values. Say so."
+)
 
-# The main agent, where nothing starts an app backend.
-LIVE_DATA_AGENT_STATIC = """\
-LIVE DATA IN ARTIFACTS: this deployment runs no app backends, and a page cannot
-fetch data from the browser (the preview and a published page reach no host
-but jsDelivr). A request for live, real-time or auto-refreshing data (stock
-prices, metrics, a feed) becomes a snapshot: fetch the data in the scratchpad,
-hand it to `generate_artifact` as `known_data` with the time you fetched it
-(timezone included) and the source, and say plainly in your reply
-that the page shows data as of the time you fetched it, not live, and that
-asking again or a scheduled task refreshes it. Never present a snapshot as
-live, and never fake updates.\
-"""
+# Where nothing starts an app backend.
+LIVE_DATA_AGENT_STATIC = (
+    "LIVE DATA: this deployment runs no app backends, and a page cannot call outside services "
+    "from the browser, so a request for live, real-time or auto-refreshing data becomes a "
+    "snapshot: the data goes in with its time and source, the page labels it, and you tell the "
+    "user it isn't live (asking again or a scheduled task refreshes it). Never fake updates."
+)
 
 # The generator's gathering step, choosing the artifact type.
 LIVE_DATA_CHOICE = (
@@ -58,22 +47,20 @@ LIVE_DATA_CHOICE = (
     "shows the data gathered now, as a snapshot."
 )
 
-# Every page writer: what the page itself may not do, and the snapshot it
-# shows when the data was gathered into it. Says nothing of servers: the
-# html-app writer's prompt carries no fullstack wording.
+# The html-app writer: a page with no server of its own. Its prompt names no
+# server, and the browser check enforces the hosts, so this says only what
+# the page shows.
 LIVE_DATA_PAGE = """\
-- LIVE DATA: the page itself never calls an outside data service (a market
-  feed, a metrics or weather API), directly or through a URL held in a
-  variable: the preview and a published page reach no host but jsDelivr.
-  It never makes up numbers with timers or random values either. A page
-  that only shows the data gathered into it shows a snapshot: when the
-  request asks for live or real-time data, say so on the page, "Data as of
-  <date and time with timezone> from <source>", taken from the gathered data.
+- LIVE DATA: the page never calls an outside data service from the browser
+  and never makes up numbers with timers or random values. Data gathered into
+  it is a snapshot: when the request asks for live or real-time data, label
+  it "Data as of <date, time and timezone> from <source>".
 """
 
 # The fullstack frontend writer: the page polls its own backend.
 LIVE_DATA_POLLING = """\
-- LIVE DATA: a view of live or real-time data starts from the data gathered
+- LIVE DATA: the page never calls outside hosts itself; it polls its own
+  backend. A view of live or real-time data starts from the data gathered
   at build time when there is any, labelled "As of <time>", so it shows
   numbers at once, then loads through `fetch(api('/api/...'))` and every
   15-60 seconds with `setTimeout` (never overlapping
