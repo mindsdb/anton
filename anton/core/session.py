@@ -124,6 +124,7 @@ from anton.core.llm.tracing import (
     VALID_SURFACES,
     TraceContext,
     call_role,
+    call_subpipeline,
     detached_from_session,
     reset_trace_context,
     set_trace_context,
@@ -6717,6 +6718,12 @@ class ChatSession:
         # inside this turn via tools / scratchpad) to the right session.
         # Tasks spawned during the turn inherit it. The end-of-turn memory
         # tasks start after it is reset, so they get it from `_background_context`.
+        _has_ds = False
+        if self._data_vault is not None:
+            try:
+                _has_ds = bool(self._data_vault.list_connections())
+            except Exception:
+                _has_ds = False
         _turn_trace = TraceContext(
             session_id=self._session_id,
             turn_id=turn_id if turn_id is not None else self._turn_count + 1,
@@ -6724,6 +6731,7 @@ class ChatSession:
             surface=self._surface,
             tags=tuple(trace_tags or ()),
             metadata=trace_metadata or None,
+            has_datasources=_has_ds,
         )
         _trace_token = set_trace_context(_turn_trace)
 
@@ -8831,12 +8839,13 @@ class ChatSession:
             verdict_budgets = () if jev_decided else _verifier_token_budgets(self._llm)
             for attempt, budget in enumerate(verdict_budgets):
                 try:
-                    verdict = await self._llm.generate_object_code(
-                        _VerifierVerdict,
-                        system=verifier_system,
-                        messages=verify_messages,
-                        max_tokens=budget,
-                    )
+                    with call_subpipeline("completion_verifier"):
+                        verdict = await self._llm.generate_object_code(
+                            _VerifierVerdict,
+                            system=verifier_system,
+                            messages=verify_messages,
+                            max_tokens=budget,
+                        )
                     break
                 except StructuredOutputError as exc:
                     # A truncated verdict is a budget problem, not a verdict: the

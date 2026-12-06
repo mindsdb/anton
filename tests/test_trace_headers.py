@@ -208,3 +208,47 @@ def test_trace_context_survives_the_trip_to_a_scratchpad():
 def test_an_unreadable_trace_line_yields_no_context():
     assert trace_context_from_json("not json") is None
     assert trace_context_from_json('{"unknown": 1}') is None
+
+
+def test_fusion_headers_emit_explicit_subpipeline_datasources_and_turn():
+    from anton.core.llm.tracing import call_subpipeline, detached_from_session
+
+    ctx = TraceContext(
+        session_id="sess-42",
+        turn_id=3,
+        harness="anton",
+        surface=SURFACE_WEB,
+        has_datasources=True,
+    )
+    tok = set_trace_context(ctx)
+    try:
+        with call_role("coding"), call_subpipeline("artifact_discovery"):
+            hdrs = _provider()._build_trace_headers()
+        assert hdrs["X-Fusion-Session-Id"] == "sess-42"
+        assert hdrs["X-Fusion-Subpipeline"] == "artifact_discovery"
+        assert hdrs["X-Fusion-Has-Datasources"] == "true"
+        assert hdrs["X-Fusion-Turn-Index"] == "3"
+
+        # Without call_subpipeline, derive cleanly from call_role
+        with call_role("router"):
+            hdrs_r = _provider()._build_trace_headers()
+        assert hdrs_r["X-Fusion-Subpipeline"] == "router_aux"
+
+        with call_role("planning"):
+            hdrs_p = _provider()._build_trace_headers()
+        assert hdrs_p["X-Fusion-Subpipeline"] == "main_planning"
+    finally:
+        reset_trace_context(tok)
+
+    # Local-only workspace emits false; detached background trace omits session id
+    ctx_local = TraceContext(session_id="sess-99", turn_id=1, has_datasources=False)
+    tok2 = set_trace_context(detached_from_session(ctx_local))
+    try:
+        hdrs_bg = _provider()._build_trace_headers()
+        assert "X-Fusion-Session-Id" not in hdrs_bg
+        assert hdrs_bg["X-Fusion-Has-Datasources"] == "false"
+    finally:
+        reset_trace_context(tok2)
+
+    # Round-trip serialization preserves has_datasources
+    assert trace_context_from_json(trace_context_to_json(ctx)) == ctx

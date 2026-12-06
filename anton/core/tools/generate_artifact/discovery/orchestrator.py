@@ -191,26 +191,29 @@ async def run_discovery(state: PrdState, *, entry: str) -> str:
     When `state.act_first` is set, `_run_act_first` runs instead: the brief is
     shown without waiting and never cancelled.
     """
-    if state.act_first:
-        return await _run_act_first(state, entry=entry)
+    from anton.core.llm.tracing import call_subpipeline
 
-    if entry == cp.ENTRY_FULL:
-        await _run_gathering(state)
-        await draft_brief(state)
-        return await _confirm_loop(state)
+    with call_subpipeline("artifact_discovery"):
+        if state.act_first:
+            return await _run_act_first(state, entry=entry)
 
-    if entry == cp.ENTRY_NEW_ITERATION:
-        await draft_brief(state)
-        return await _confirm_loop(state)
+        if entry == cp.ENTRY_FULL:
+            await _run_gathering(state)
+            await draft_brief(state)
+            return await _confirm_loop(state)
 
-    if entry == cp.ENTRY_CONFIRM:
-        if state.call_changed:
-            await redraw_brief(state)
-            if _elicit_available(state.session):
-                return await _confirm_loop(state)
-        await write_prd(state)
-        return cp.STAGE_PRD_WRITTEN
+        if entry == cp.ENTRY_NEW_ITERATION:
+            await draft_brief(state)
+            return await _confirm_loop(state)
 
-    raise ValueError(
-        f"run_discovery called with an entry it does not own: {entry!r}"
-    )
+        if entry == cp.ENTRY_CONFIRM:
+            if state.call_changed:
+                await redraw_brief(state)
+                if _elicit_available(state.session):
+                    return await _confirm_loop(state)
+            await write_prd(state)
+            return cp.STAGE_PRD_WRITTEN
+
+        raise ValueError(
+            f"run_discovery called with an entry it does not own: {entry!r}"
+        )

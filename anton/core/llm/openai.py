@@ -1678,7 +1678,7 @@ class OpenAIProvider(LLMProvider):
         """
         if not self._emit_trace_headers:
             return None
-        from .tracing import get_call_role, get_trace_context, surface_tag
+        from .tracing import get_call_role, get_call_subpipeline, get_trace_context, surface_tag
 
         ctx = get_trace_context()
         if ctx is None:
@@ -1686,6 +1686,7 @@ class OpenAIProvider(LLMProvider):
         headers: dict[str, str] = {}
         if ctx.session_id:
             headers["Langfuse-Session-Id"] = ctx.session_id
+            headers["X-Fusion-Session-Id"] = ctx.session_id
         # Langfuse-Tags: the harness identity plus any caller-supplied tags
         # (e.g. an eval harness adding "eval", "eval_run:<id>"). Comma-joined;
         # the MindsHub router splits, trims and de-dupes them. Caller tags are
@@ -1732,6 +1733,25 @@ class OpenAIProvider(LLMProvider):
         extra["anton_version"] = _anton_version
         if extra:
             headers["Langfuse-Metadata"] = json.dumps(extra)
+
+        # Generic Smart Fusion routing hints (strictly optional metadata; no
+        # routing logic lives in Anton). Explicit sub-pipeline context wins,
+        # otherwise derive cleanly from the active LLMClient call role.
+        subpipeline = get_call_subpipeline()
+        if not subpipeline:
+            if role == "router":
+                subpipeline = "router_aux"
+            elif role == "coding":
+                subpipeline = "coding_other"
+            elif role == "planning":
+                subpipeline = "main_planning"
+        if subpipeline:
+            headers["X-Fusion-Subpipeline"] = subpipeline
+        if ctx.has_datasources is not None:
+            headers["X-Fusion-Has-Datasources"] = "true" if ctx.has_datasources else "false"
+        if ctx.turn_id is not None and ctx.turn_id >= 1:
+            headers["X-Fusion-Turn-Index"] = str(ctx.turn_id)
+
         return headers or None
 
     async def complete(

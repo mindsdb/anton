@@ -290,6 +290,12 @@ async def prepare(state):
 
 
 async def run(state):
+    from anton.core.llm.tracing import call_subpipeline
+    with call_subpipeline("artifact_writer"):
+        return await _run_inner(state)
+
+
+async def _run_inner(state):
     from anton.core.tools.tool_handlers import render_screenshots_refused
 
     from . import component_page, observed_data, places, static_gathering

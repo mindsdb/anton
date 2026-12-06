@@ -106,6 +106,9 @@ class TraceContext:
     # an eval-run id — without changing this structure.
     tags: tuple[str, ...] = ()
     metadata: dict[str, str] | None = None
+    # True when the session has at least one active external datasource
+    # connection, False when local-only, None when unknown.
+    has_datasources: bool | None = None
 
 
 _trace_ctx: ContextVar[TraceContext | None] = ContextVar(
@@ -180,6 +183,28 @@ def call_role(role: str):
         yield
     finally:
         _call_role.reset(token)
+
+
+# Semantic sub-pipeline of the model call in flight, emitted on outbound
+# X-Fusion-Subpipeline headers so external routers do not scrape prompts.
+_call_subpipeline: ContextVar[str | None] = ContextVar(
+    "anton_call_subpipeline", default=None
+)
+
+
+def get_call_subpipeline() -> str | None:
+    """Return the semantic sub-pipeline of the model call in flight, or None."""
+    return _call_subpipeline.get()
+
+
+@contextlib.contextmanager
+def call_subpipeline(name: str):
+    """Mark model calls made inside the block as belonging to sub-pipeline `name`."""
+    token = _call_subpipeline.set(name)
+    try:
+        yield
+    finally:
+        _call_subpipeline.reset(token)
 
 
 @contextlib.contextmanager
