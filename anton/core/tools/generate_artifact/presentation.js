@@ -410,12 +410,7 @@
         } else if (item != null) ids.push(String(item));
         return ids;
       };
-      const applyGraphFocus = sel => {
-        if (!sel) {
-          if (!locked) return;
-          const prevIdx = locked.seriesIndex;
-          locked = null;
-          focusBar.hidden = true;
+      const restoreSeries = prevIdx => {
           const s = origSeries[prevIdx];
           if (s && (s.type === 'graph' || s.type === 'sankey')) {
             const nk = Array.isArray(s.data) ? 'data' : 'nodes';
@@ -432,6 +427,14 @@
             } : link);
             chart.setOption({series: origSeries.map((_, idx) => idx === prevIdx ? {[nk]: restoredNodes, [lk]: restoredLinks} : {})});
           }
+      };
+      const applyGraphFocus = sel => {
+        if (!sel) {
+          if (!locked) return;
+          const prevIdx = locked.seriesIndex;
+          locked = null;
+          focusBar.hidden = true;
+          restoreSeries(prevIdx);
           return;
         }
         const s = origSeries[sel.seriesIndex];
@@ -441,6 +444,7 @@
         const nodes = s[nk] || [], links = s[lk] || [];
         const target = nodes[sel.dataIndex];
         if (target === undefined) return;
+        if (locked && locked.seriesIndex !== sel.seriesIndex) restoreSeries(locked.seriesIndex);
         locked = sel;
         const targetSet = new Set(nodeIds(target, sel.dataIndex));
         const activeKeys = new Set(targetSet);
