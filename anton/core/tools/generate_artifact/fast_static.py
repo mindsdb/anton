@@ -12,7 +12,7 @@ import copy
 import re
 
 from anton.core.artifacts.geography_guidance import GEOGRAPHY_GUIDANCE
-from anton.core.artifacts.presentation_guidance import PRESENTATION_GUIDANCE
+from anton.core.artifacts.presentation_guidance import CRAFT_GUIDANCE, PRESENTATION_GUIDANCE
 from anton.core.artifacts.geography_pages import generated_requirement
 from anton.core.llm.structured import looks_truncated
 from anton.utils.datasources import scrub_output
@@ -365,7 +365,7 @@ async def run(state):
         "explicitly asks for motion. Do not use placeholder data or print code as UI. When editing, make the requested change and "
         "keep existing correct figures, views and interactions. Do not claim a check you did not run."
     )
-    system += "\n\n" + GEOGRAPHY_GUIDANCE + PRESENTATION_GUIDANCE
+    system += "\n\n" + GEOGRAPHY_GUIDANCE + CRAFT_GUIDANCE + PRESENTATION_GUIDANCE
     if bound_data:
         system += (
             "\nThe host inserts all observed JSON verbatim before your scripts run, at "

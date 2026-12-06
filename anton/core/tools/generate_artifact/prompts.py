@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from anton.core.artifacts.geography_guidance import GEOGRAPHY_GUIDANCE
-from anton.core.artifacts.presentation_guidance import PRESENTATION_GUIDANCE
+from anton.core.artifacts.presentation_guidance import CRAFT_GUIDANCE, PRESENTATION_GUIDANCE
 from anton.utils.datasources import DATASOURCES_HEADER
 
 from .discovery.notes import EXEC_OUTPUT_MAX
@@ -143,8 +143,10 @@ VISUAL DESIGN (for every HTML file you produce):
   functional states (loading, empty, error and API error messages) and what
   the rules below require: chart subtitles, units, estimated or converted
   notes. The layout rules arrange that content; they never add other content.
-- Dark theme: background #0d1117, text #e6edf3.
-  System sans-serif font stack, generous padding, responsive layout.
+- Dark theme: background #0d1117, text #e6edf3, surface #161b22, lines
+  #30363d, muted text #9da7b3, one accent (#58a6ff unless the request or a
+  brand says otherwise). System sans-serif font stack, generous padding,
+  responsive layout. CRAFT below says how to use them.
 - STYLING: Tailwind CSS is the recommended way to style the page. Load it
   once in `<head>` via CDN:
   `<script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4.3.3"></script>`
@@ -165,7 +167,7 @@ VISUAL DESIGN (for every HTML file you produce):
   `<script src="https://cdn.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js"></script>`
   Initialise with `echarts.init(dom, 'dark')` and customise background to #0d1117.
   NEVER use Plotly, matplotlib, or other chart libraries unless explicitly asked.
-""" + GEOGRAPHY_GUIDANCE + PRESENTATION_GUIDANCE + """
+""" + GEOGRAPHY_GUIDANCE + CRAFT_GUIDANCE + PRESENTATION_GUIDANCE + """
 - PREVIEW POLICY: the web app preview runs the page in a sandboxed frame
   under a content security policy that blocks what it does not allow. Build
   to that policy so the page renders on every deployment: no external
