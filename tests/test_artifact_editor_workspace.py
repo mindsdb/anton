@@ -691,3 +691,28 @@ def test_patch_composition_shape(tmp_path):
     ws.write({"index.html": new})
     assert "<title>Q3</title>" in (tmp_path / "index.html").read_text()
     assert observed_data.previous_data((tmp_path / "index.html").read_text())
+
+
+def test_commit_reports_rollback_failure_truthfully_and_cleans_temps(tmp_path, monkeypatch):
+    from anton.core.artifact_editor import workspace as ws_mod
+
+    (tmp_path / "a.md").write_text("a-old\n", encoding="utf-8")
+    (tmp_path / "b.md").write_text("b-old\n", encoding="utf-8")
+    ws = ArtifactWorkspace(tmp_path, kind="html-app")
+
+    real_replace = ws_mod._replace_at
+    calls = {"n": 0}
+
+    def fail_on_second_and_rollback(src, dst, dir_fd):
+        calls["n"] += 1
+        if calls["n"] >= 2:
+            raise OSError(5, "Input/output error")
+        return real_replace(src, dst, dir_fd)
+
+    monkeypatch.setattr(ws_mod, "_replace_at", fail_on_second_and_rollback)
+    with pytest.raises(WorkspaceError) as exc_info:
+        ws.write({"a.md": "a-new\n", "b.md": "b-new\n"})
+    msg = str(exc_info.value)
+    assert "every file was put back" not in msg
+    assert "rollback failed for a.md" in msg
+    assert not [p for p in tmp_path.iterdir() if ".anton-tmp" in p.name]

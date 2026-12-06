@@ -695,3 +695,57 @@ async def test_a_header_glued_to_a_separator_is_read_as_the_header(tmp_path):
     llm = ScriptedLLM([reply(diff(patch))])
     outcome = await editor(folder, llm, kind="fullstack-stateless-app").edit("navy")
     assert outcome.status == "applied" and outcome.model_calls == 1
+
+
+async def test_restore_blocks_late_worker_write(tmp_path):
+    from types import SimpleNamespace
+    from anton.core.artifact_editor.editor import ArtifactEditor
+    from anton.core.artifact_editor.workspace import ArtifactWorkspace, WorkspaceError
+
+    (tmp_path / "index.html").write_text("<h1>Original</h1>\n", encoding="utf-8")
+    ws = ArtifactWorkspace(tmp_path, kind="html-app")
+    ed = ArtifactEditor(llm=SimpleNamespace(), workspace=ws, checker=SimpleNamespace())
+    ed._restore()
+    with pytest.raises(WorkspaceError, match="cancelled"):
+        ed._write({"index.html": "<h1>Stale</h1>\n"})
+    assert (tmp_path / "index.html").read_text(encoding="utf-8") == "<h1>Original</h1>\n"
+
+
+async def test_stale_worker_from_a_cancelled_run_cannot_write_into_the_next_run(tmp_path):
+    from types import SimpleNamespace
+    from anton.core.artifact_editor.editor import ArtifactEditor
+    from anton.core.artifact_editor.workspace import ArtifactWorkspace, WorkspaceError
+
+    (tmp_path / "index.html").write_text("<h1>Original</h1>\n", encoding="utf-8")
+    ws = ArtifactWorkspace(tmp_path, kind="html-app")
+    ed = ArtifactEditor(llm=SimpleNamespace(), workspace=ws, checker=SimpleNamespace())
+    stale = ed._generation
+    ed._restore()
+    ed._reset()  # the next edit() starts: fresh guard, but the old worker still carries its generation
+    with pytest.raises(WorkspaceError, match="cancelled"):
+        ed._write({"index.html": "<h1>Stale</h1>\n"}, stale)
+    assert (tmp_path / "index.html").read_text(encoding="utf-8") == "<h1>Original</h1>\n"
+    ed._write({"index.html": "<h1>Fresh</h1>\n"}, ed._generation)
+    assert (tmp_path / "index.html").read_text(encoding="utf-8") == "<h1>Fresh</h1>\n"
+
+
+async def test_rewrite_still_runs_when_the_last_edit_completes_but_a_file_never_placed(tmp_path):
+    folder = tmp_path / "artifacts" / "orders"
+    (folder / "static").mkdir(parents=True)
+    (folder / "static" / "index.html").write_text(PAGE)
+    (folder / "backend.py").write_text("def total():\n    return 1\n")
+    (folder / "requirements.txt").write_text("fastapi\n")
+    both = COLOR_PATCH.replace("@index.html", "@static/index.html") + "\n@backend.py\n-    return 2\n+    return 3\n"
+    bad_backend = "@backend.py\n-    return 2\n+    return 3\n"
+    title = TITLE_PATCH.replace("@index.html", "@static/index.html")
+    rewritten = "def total():\n    return 3\n"
+    llm = ScriptedLLM([
+        reply(diff(both, complete=False)),
+        reply(diff(bad_backend, complete=False)),
+        reply(diff(bad_backend, complete=False)),
+        reply(diff(title, complete=True)),  # the quota's last call completes without touching backend.py
+        reply(text=json.dumps({"summary": "Set the total.", "content": rewritten}), stop="stop"),
+    ])
+    outcome = await editor(folder, llm, kind="fullstack-stateless-app").edit("navy heading, total 3")
+    assert outcome.status == "applied" and outcome.rewrote
+    assert (folder / "backend.py").read_text() == rewritten

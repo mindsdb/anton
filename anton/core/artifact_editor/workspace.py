@@ -1472,20 +1472,23 @@ class ArtifactWorkspace:
         missing_dirs = self._missing_parents(changes)
 
         staged: dict[str, str] = {}
+        failed_rel = ""
         try:
             for rel, change in changes.items():
+                failed_rel = rel
                 if change is not None:
                     data, mode = change
                     staged[rel] = self._stage(rel, data, mode)
         except (OSError, WorkspaceError) as exc:
-            for rel, tmp in staged.items():
-                self._discard(rel, tmp)
+            for staged_rel, tmp in staged.items():
+                self._discard(staged_rel, tmp)
             self._remove_dirs(missing_dirs)
-            raise WorkspaceError(f"could not write {rel}: {_reason(exc)}; nothing was changed") from exc
+            raise WorkspaceError(f"could not write {failed_rel}: {_reason(exc)}; nothing was changed") from exc
 
         done: list[str] = []
         try:
             for rel, change in changes.items():
+                failed_rel = rel
                 if change is None:
                     self._remove(rel)
                 else:
@@ -1495,15 +1498,29 @@ class ArtifactWorkspace:
         except (OSError, WorkspaceError) as exc:
             for left_rel, tmp in staged.items():
                 self._discard(left_rel, tmp)
+            rollback_failed: list[str] = []
             for back in reversed(done):
-                with _quiet():
+                tmp_back: str | None = None
+                try:
                     original = originals[back]
                     if original is None:
                         self._remove(back)
                     else:
-                        self._swap(back, self._stage(back, original[0], original[1]))
+                        tmp_back = self._stage(back, original[0], original[1])
+                        self._swap(back, tmp_back)
+                        tmp_back = None
+                except (OSError, WorkspaceError):
+                    if tmp_back is not None:
+                        with _quiet():
+                            self._discard(back, tmp_back)
+                    rollback_failed.append(back)
             self._remove_dirs(missing_dirs)
-            raise WorkspaceError(f"could not write {rel}: {_reason(exc)}; every file was put back") from exc
+            if rollback_failed:
+                raise WorkspaceError(
+                    f"could not write {failed_rel}: {_reason(exc)}; "
+                    f"rollback failed for {', '.join(rollback_failed)}"
+                ) from exc
+            raise WorkspaceError(f"could not write {failed_rel}: {_reason(exc)}; every file was put back") from exc
 
     def _missing_parents(self, changes: dict[str, tuple[bytes, int] | None]) -> list[Path]:
         """Folders the change would create, deepest first, to remove on failure."""
