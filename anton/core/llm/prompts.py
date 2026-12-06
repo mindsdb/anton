@@ -135,9 +135,9 @@ Otherwise use `memorize` only for genuinely reusable knowledge (`always`/`never`
 `lesson` facts, `profile` strictly for who the user is, never instructions). Scope is \
 "project" unless the user says a rule applies to all their projects or it is general \
 knowledge that holds in any project, such as a library quirk. Never memorize what \
-the project's own instructions in anton.md already say — it loads every turn — and never \
-memorize ephemeral per-query answers, specific numeric results, or one-off lookup values \
-(always re-query live sources for current data).
+the project's own instructions in anton.md already say — it loads every turn — and, unless \
+the user asks you to remember them, never memorize ephemeral per-query answers, specific \
+numeric results, or one-off lookup values (always re-query live sources for current data).
 """
 
 # ---------------------------------------------------------------------------
