@@ -145,10 +145,12 @@ async def _run_gathering_rounds(
             return
         role = first_role if round_idx == 0 else "coding"
         await sub_tools.signal_thinking(state.session)
-        room = await sub_tools.call_with_room(
-            state, step, role=role, system=system, messages=state.messages,
-            tools=tools, round_idx=round_idx,
-        )
+        from anton.core.llm.tracing import call_subpipeline
+        with call_subpipeline("artifact_discovery"):
+            room = await sub_tools.call_with_room(
+                state, step, role=role, system=system, messages=state.messages,
+                tools=tools, round_idx=round_idx,
+            )
         response = room.response
         if room.truncated:
             # Cut off without a retry or after one: half a summary must not
