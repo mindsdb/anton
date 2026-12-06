@@ -340,6 +340,9 @@
             const maxSymW = Math.max(46, Math.floor((availW / nCols) * (compact ? 0.72 : 0.62)));
             const maxSymH = Math.max(20, Math.floor((availH / maxPerCol) * (compact ? 0.66 : 0.62)));
             const clampSym = sz => {
+              if (typeof sz === 'function') {
+                return (...args) => clampSym(sz(...args));
+              }
               if (Array.isArray(sz) && sz.length >= 2) {
                 return [Math.min(Number(sz[0]) || maxSymW, maxSymW), Math.min(Number(sz[1]) || maxSymH, maxSymH)];
               }
