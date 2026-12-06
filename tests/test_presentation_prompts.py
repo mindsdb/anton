@@ -109,3 +109,13 @@ def test_a_slide_always_fits_the_window_without_scrolling():
     assert "`overflow: hidden`" in PRESENTATION_GUIDANCE
     assert "Never let a slide's height\n  follow its content" in PRESENTATION_GUIDANCE
     assert "the\n  whole slide shows without scrolling" in PRESENTATION_GUIDANCE
+
+
+def test_references_are_plain_and_controls_stay_clear():
+    """A deck's controls covered its source line, which named a library and
+    a field ("via yfinance for daily OHLC history")."""
+    from anton.core.artifacts.presentation_guidance import CRAFT_GUIDANCE, PRESENTATION_GUIDANCE
+
+    assert "Cite sources by\n  publisher and readable date" in CRAFT_GUIDANCE
+    assert "never by library,\n  API or field name" in CRAFT_GUIDANCE
+    assert "Controls sit in a corner clear\n  of slide content and fade when idle" in PRESENTATION_GUIDANCE
