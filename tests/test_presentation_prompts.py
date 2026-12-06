@@ -27,8 +27,9 @@ def test_the_rules_apply_to_decks_only_and_replace_the_app_defaults():
     head = PRESENTATION_GUIDANCE.split("\n", 4)[:4]
     assert "only when the request is a presentation" in " ".join(head)
     assert "skip this whole item otherwise" in " ".join(head)
-    assert "replace the dark theme, the system sans and the card styling above" in PRESENTATION_GUIDANCE
-    assert "CRAFT and SCOPE still hold" in PRESENTATION_GUIDANCE
+    assert "replace the app defaults (the dark theme, the system sans, cards)" in PRESENTATION_GUIDANCE
+    assert "replace CRAFT's screen scale and motion" in PRESENTATION_GUIDANCE
+    assert "without the\n  'dark' theme on a light deck" in PRESENTATION_GUIDANCE
 
 
 def test_the_rules_load_no_web_font_and_name_real_colours():

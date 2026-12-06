@@ -168,7 +168,7 @@ VISUAL DESIGN (for every HTML file you produce):
   `<script src="https://cdn.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js"></script>`
   Initialise with `echarts.init(dom, 'dark')` and customise background to #0d1117.
   NEVER use Plotly, matplotlib, or other chart libraries unless explicitly asked.
-""" + GEOGRAPHY_GUIDANCE + LIVE_DATA_PAGE + CRAFT_GUIDANCE + PRESENTATION_GUIDANCE + """
+""" + GEOGRAPHY_GUIDANCE + "\n" + LIVE_DATA_PAGE + CRAFT_GUIDANCE + PRESENTATION_GUIDANCE + """
 - PREVIEW POLICY: the web app preview runs the page in a sandboxed frame
   under a content security policy that blocks what it does not allow. Build
   to that policy so the page renders on every deployment: no external
@@ -635,7 +635,7 @@ DURABLE STATE — this app persists data through the platform `STATE` store:
 # Frontend rules for fullstack types
 # ---------------------------------------------------------------------------
 
-_FRONTEND_RULES = LIVE_DATA_POLLING + """\
+_FRONTEND_RULES = """\
 Four of these are verifier checks as well: a page without the api-base meta
 tag, one that calls the backend outside `/api/*`, one that calls it with a
 root-relative path instead of `api()`, or one whose `fetch()` names a path
@@ -674,7 +674,7 @@ root-relative path instead of `api()`, or one whose `fetch()` names a path
   `static/` too — never at the artifact root, or it will 404 at runtime.
   The page itself is in `static/`, so reference such a file by its name
   there: `app.js`, not `static/app.js` or `/static/app.js`.\
-"""
+""" + "\n" + LIVE_DATA_POLLING
 
 
 # ---------------------------------------------------------------------------

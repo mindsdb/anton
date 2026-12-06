@@ -60,8 +60,10 @@ CRAFT_GUIDANCE = """\
 PRESENTATION_GUIDANCE = """\
 - SLIDE PRESENTATIONS (only when the request is a presentation, deck, slides,
   pitch or talk; skip this whole item otherwise). A deck is not an app: these
-  rules replace the dark theme, the system sans and the card styling above;
-  CRAFT and SCOPE still hold.
+  rules replace the app defaults (the dark theme, the system sans, cards),
+  and their sizes and timings replace CRAFT's screen scale and motion; the
+  rest of CRAFT and SCOPE still hold. Charts: `echarts.init(dom)` without the
+  'dark' theme on a light deck, with a transparent background.
   MECHANICS: one slide per view, 16:9, scaled to fit any window without
   scrolling or clipping. Next and previous with the arrow keys, Page Up and
   Page Down, space, a click on the right or left half, and small on-screen

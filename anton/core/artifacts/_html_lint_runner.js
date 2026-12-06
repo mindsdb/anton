@@ -123,7 +123,7 @@ app.whenReady().then(() => {
     // A static page (a file) is loaded the way the app preview and a published
     // page load it: they reach no host but jsDelivr (ENG-5126). Without this a
     // page that fetched a market API passed here and showed nothing there.
-    const isWeb = url.protocol === 'http:' || url.protocol === 'https:';
+    const isWeb = ['http:', 'https:', 'ws:', 'wss:'].includes(url.protocol);
     if (!isUrl && isWeb && !isLoopback && url.hostname !== 'cdn.jsdelivr.net') {
       result.blockedRequests.push({ url: details.url });
       callback({ cancel: true });
@@ -133,7 +133,8 @@ app.whenReady().then(() => {
       callback({});
       return;
     }
-    // External, state-changing request: neutralize as an empty SUCCESS
+    // External, state-changing request from a page its backend serves:
+    // neutralize as an empty SUCCESS
     // rather than a cancel, so a correctly-written artifact's own
     // `.catch(...)` doesn't fire and log a spurious console error that
     // would be an artifact of our interception, not a real bug.

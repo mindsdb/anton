@@ -43,12 +43,12 @@ def test_the_agent_learns_what_live_can_mean_where_it_runs(fullstack_offered, re
     system = _agent_prompt(fullstack_offered=fullstack_offered, app_backends_reachable=reachable)
     assert system.count(expected) == 1
     assert (LIVE_DATA_AGENT_STATIC in system) is (not fullstack_offered)
-    assert ("opens in the preview once it is published" in system) is (fullstack_offered and not reachable)
+    assert ("runs once it is published" in system) is (fullstack_offered and not reachable)
 
 
 def test_with_a_backend_live_data_goes_to_a_polling_fullstack_app_and_never_fakes():
     assert '`type="fullstack-stateless-app"`' in LIVE_DATA_AGENT
-    assert "opens in the preview once it is published" in LIVE_DATA_AGENT_PUBLISHED
+    assert "its preview shows the page with the values you passed" in LIVE_DATA_AGENT_PUBLISHED
     for text in (LIVE_DATA_AGENT, LIVE_DATA_AGENT_STATIC):
         assert "never fake updates" in text
         assert "time you fetched it" in text
@@ -108,3 +108,18 @@ def test_the_runner_blocks_other_hosts_only_for_a_static_page():
     runner = (Path(html_lint.__file__).parent / "_html_lint_runner.js").read_text()
     assert "if (!isUrl && isWeb && !isLoopback && url.hostname !== 'cdn.jsdelivr.net')" in runner
     assert "result.blockedRequests.push" in runner
+    # Websockets to another host are blocked too; data: and blob: never are.
+    assert "['http:', 'https:', 'ws:', 'wss:'].includes(url.protocol)" in runner
+
+
+@pytest.mark.parametrize("builder", [prompts.build_subagent_system_prompt, prompts.build_frontend_system_prompt])
+def test_each_rule_starts_on_its_own_line(builder, tmp_path):
+    """GEOGRAPHY_GUIDANCE ends without a newline; the next item was glued to it."""
+    system = builder(tmp_path)
+    assert "\n- LIVE DATA:" in system
+    assert ".- LIVE DATA" not in system and ".- CRAFT" not in system
+
+
+def test_the_html_app_prompt_still_says_nothing_of_servers(tmp_path):
+    system = prompts.build_subagent_system_prompt(tmp_path).lower()
+    assert "fullstack" not in system and "backend" not in system and "api(" not in system

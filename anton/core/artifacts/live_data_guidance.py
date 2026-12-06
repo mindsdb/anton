@@ -32,8 +32,9 @@ snapshot as live, and never fake updates.\
 # The main agent where a fullstack app runs only once published (the cloud:
 # the user's browser cannot reach a backend in the agent's pod).
 LIVE_DATA_AGENT_PUBLISHED = LIVE_DATA_AGENT + """
-Here a fullstack app opens in the preview once it is published, a few
-minutes after your turn ends: say so, so an empty preview is expected.\
+Here a fullstack app runs once it is published, a few minutes after your
+turn ends: until then its preview shows the page with the values you passed,
+and the live data starts once it is published. Say so.\
 """
 
 # The main agent, where nothing starts an app backend.
@@ -64,10 +65,10 @@ LIVE_DATA_PAGE = """\
 - LIVE DATA: the page itself never calls an outside data service (a market
   feed, a metrics or weather API), directly or through a URL held in a
   variable: the preview and a published page reach no host but jsDelivr.
-  It never invents updates with timers or random numbers either. Data
-  gathered into the page is a snapshot: when the request asks for live or
-  real-time data, say so on the page, "Data as of <date and time with
-  timezone> from <source>", taken from the gathered data.
+  It never makes up numbers with timers or random values either. A page
+  that only shows the data gathered into it shows a snapshot: when the
+  request asks for live or real-time data, say so on the page, "Data as of
+  <date and time with timezone> from <source>", taken from the gathered data.
 """
 
 # The fullstack frontend writer: the page polls its own backend.
