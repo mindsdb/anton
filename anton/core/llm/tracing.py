@@ -150,7 +150,12 @@ def reset_trace_context(token: Token) -> None:
 def trace_context_to_json(ctx: TraceContext) -> str:
     """One-line form of `ctx`, sent to a scratchpad with each cell."""
     # default=str: a host's odd metadata value must not stop the cell being sent.
-    return json.dumps(asdict(ctx), default=str)
+    fields = asdict(ctx)
+    # Unknown stays off the wire, as before the field existed; the reader
+    # defaults it back to None.
+    if fields.get("has_datasources") is None:
+        fields.pop("has_datasources", None)
+    return json.dumps(fields, default=str)
 
 
 def trace_context_from_json(text: str) -> TraceContext | None:
