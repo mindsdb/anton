@@ -76,7 +76,9 @@ async def test_a_data_backed_deck_skips_the_component_writer(tmp_path, monkeypat
     data = {"slides": [{"title": "Q3 results"}]}
     (tmp_path / "observed-data.json").write_text(json.dumps(data))
     html = ("<!doctype html><html lang=\"en\"><head><meta name=\"viewport\" "
-            "content=\"width=device-width, initial-scale=1.0\"></head><body><main>Q3 results</main></body></html>")
+            "content=\"width=device-width, initial-scale=1.0\"></head><body><main>Q3 results</main>"
+            "<script>m.style.transform=`scale(${Math.min(innerWidth / 1920, innerHeight / 1080)})`</script>"
+            "</body></html>")
     calls = []
 
     async def stream(**kwargs):
@@ -119,3 +121,21 @@ def test_references_are_plain_and_controls_stay_clear():
     assert "Cite sources by\n  publisher and readable date" in CRAFT_GUIDANCE
     assert "never by library,\n  API or field name" in CRAFT_GUIDANCE
     assert "Controls sit in a corner clear\n  of slide content and fade when idle" in PRESENTATION_GUIDANCE
+
+
+@pytest.mark.parametrize("page,fits", [
+    ("<script>s=Math.min(innerWidth/1920, innerHeight/1080); st.style.transform=`scale(${s})`</script>", True),
+    ("<style>.stage{transform:scale(min(100vw/1920px,100vh/1080px))}</style>", True),
+    ("<script>st.style.transform=`scale(${innerHeight/1080})`</script>", False),
+    ("<style>.slide{width:1920px;height:100vh}</style>", False),
+])
+def test_a_deck_must_scale_to_the_window_both_ways(page, fits):
+    """A deck scaled by its height alone ran past the window's right edge."""
+    from anton.core.tools.generate_artifact import verifiers
+
+    html = f'<html><head><meta name="viewport" content="width=device-width"></head><body>{page}</body></html>'
+    deck = verifiers.verify_frontend(html, is_fullstack=False, presentation=True)
+    assert any(e.startswith("A slide must fit the window's width and height") for e in deck.errors) is not fits
+    # Only decks are checked.
+    page_check = verifiers.verify_frontend(html, is_fullstack=False)
+    assert not any(e.startswith("A slide must fit") for e in page_check.errors)
