@@ -35,7 +35,8 @@ CRAFT_GUIDANCE = """\
   under `prefers-reduced-motion`. Avoid the tells of a generated page:
   purple-blue gradients, gradient text, glass panels (`backdrop-filter`),
   glows, a pill label over every heading, rows of identical icon cards,
-  side-stripe cards, emoji icons, filler words ("seamless", "unlock").
+  side-stripe cards, a small all-caps label (eyebrow) above headings, emoji
+  icons, filler words ("seamless", "unlock"). Sentence case.
 """
 
 PRESENTATION_GUIDANCE = """\
@@ -84,6 +85,9 @@ PRESENTATION_GUIDANCE = """\
   Slide changes instant or a 300-450ms ease-out fade; at most one staged
   build where the order means something. Nothing is hidden at rest: every
   slide reads fully in print. No invented figures, quotes, names or logos.
+  A deck's numbers are a snapshot: it never polls or calls a data service,
+  and never says it is live or "always on"; label them "as of <time> from
+  <source>".
   BEFORE YOU FINISH, check every slide: one idea and a claim title; nothing
   overflows or overlaps at 16:9, in a narrow window or in print; one palette,
   one pairing, one accent; navigation, counter, full screen, hash and print

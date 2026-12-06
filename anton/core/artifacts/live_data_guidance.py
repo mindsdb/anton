@@ -39,6 +39,16 @@ LIVE_DATA_AGENT_STATIC = (
     "user it isn't live (asking again or a scheduled task refreshes it). Never fake updates."
 )
 
+# Every gathering step (ENG-5126): a page starts from what was fetched now.
+# Without it a live page, a deck or a fullstack frontend before it is
+# published had nothing to show: a BTC deck opened on blank numbers.
+LIVE_DATA_GATHER = (
+    " Live data: when the request asks for live, real-time or auto-refreshing "
+    "data, fetch the current values once now and keep them with `fetched_at` "
+    "(ISO 8601, timezone) and `source`: the page starts from them, labelled "
+    "as of that time, whatever else refreshes them later."
+)
+
 # The generator's gathering step, choosing the artifact type.
 LIVE_DATA_CHOICE = (
     "\n\nLive data: when the request asks for live, real-time or "

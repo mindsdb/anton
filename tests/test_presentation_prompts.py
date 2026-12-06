@@ -61,7 +61,7 @@ def test_the_craft_rules_are_tight_and_not_repeated_elsewhere():
     for must in ("ONE accent", "4.5:1", "tabular-nums", "spacing scale", "no nested cards",
                  "prefers-reduced-motion", "purple-blue", "backdrop-filter"):
         assert must in CRAFT_GUIDANCE, must
-    assert len(CRAFT_GUIDANCE) < 1400
+    assert len(CRAFT_GUIDANCE) < 1500
     # Hosts and web fonts are the design rules' and the browser check's to say.
     assert "jsdelivr" not in CRAFT_GUIDANCE.lower() and "web font" not in CRAFT_GUIDANCE
 

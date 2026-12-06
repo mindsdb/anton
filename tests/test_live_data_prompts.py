@@ -129,3 +129,41 @@ def test_each_rule_starts_on_its_own_line(builder, tmp_path):
 def test_the_html_app_prompt_still_says_nothing_of_servers(tmp_path):
     system = prompts.build_subagent_system_prompt(tmp_path).lower()
     assert "fullstack" not in system and "backend" not in system and "api(" not in system
+
+
+@pytest.mark.parametrize(("script", "flagged"), [
+    ("const URL = 'https://api.coingecko.com/api/v3/simple/price?ids=bitcoin';", True),
+    ("const u = `https://query1.finance.yahoo.com/v8/finance/chart/${t}`;", True),
+    ("new WebSocket('wss://stream.binance.com:9443/ws/btcusdt@trade');", True),
+    ("a.href = 'https://www.coingecko.com/en/coins/bitcoin';", False),
+    ("fetch('https://cdn.jsdelivr.net/npm/world-atlas@2.0.2/countries-110m.json');", False),
+    ("fetch(api('/api/quote'));", False),
+])
+def test_a_page_that_calls_a_data_service_from_the_browser_fails(script, flagged):
+    """ENG-5126: a BTC deck polled CoinGecko from the browser and showed nothing."""
+    html = ('<!doctype html><html><head><meta name="viewport" content="width=device-width, '
+            f'initial-scale=1.0"></head><body><p>BTC</p><script>{script}</script></body></html>')
+    errors = verifiers.verify_frontend(html, is_fullstack=False).errors
+    assert any("A data service is called from the browser" in e for e in errors) is flagged
+
+
+@pytest.mark.parametrize("fullstack_offered", [True, False])
+def test_gathering_always_keeps_a_starting_snapshot_for_live_data(tmp_path, fullstack_offered):
+    """ENG-5126: a live BTC deck opened on blank numbers: nothing fetched them."""
+    from anton.core.artifacts.live_data_guidance import LIVE_DATA_GATHER
+
+    session = AsyncMock(question_count=0, _fullstack_offered=fullstack_offered)
+    state = GenState(session=session, artifact_type="html-app", artifact_path=tmp_path, slug="btc",
+                     user_request="A live BTC price deck")
+    assert LIVE_DATA_GATHER in state.pipeline_system
+    assert "fetch the current values once now" in LIVE_DATA_GATHER and "fetched_at" in LIVE_DATA_GATHER
+    source = (Path(prompts.__file__).parent / "fast_static.py").read_text()
+    assert "LIVE_DATA_GATHER" in source.split("Structured data handoff", 1)[1][:1200]
+
+
+def test_a_deck_never_polls_and_labels_its_numbers():
+    from anton.core.artifacts.presentation_guidance import CRAFT_GUIDANCE, PRESENTATION_GUIDANCE
+
+    assert "never polls or calls a data service" in PRESENTATION_GUIDANCE
+    assert '"always on"' in PRESENTATION_GUIDANCE
+    assert "eyebrow" in CRAFT_GUIDANCE and "Sentence case" in CRAFT_GUIDANCE

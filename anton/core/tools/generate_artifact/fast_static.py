@@ -12,7 +12,7 @@ import copy
 import re
 
 from anton.core.artifacts.geography_guidance import GEOGRAPHY_GUIDANCE
-from anton.core.artifacts.live_data_guidance import LIVE_DATA_PAGE
+from anton.core.artifacts.live_data_guidance import LIVE_DATA_GATHER, LIVE_DATA_PAGE
 from anton.core.artifacts.presentation_guidance import CRAFT_GUIDANCE, PRESENTATION_GUIDANCE, is_presentation_request
 from anton.core.artifacts.geography_pages import generated_requirement
 from anton.core.llm.structured import looks_truncated
@@ -175,7 +175,7 @@ async def prepare(state):
         "`Observed data file` path (`observed-data.json` in the artifact folder) listed "
         "under `## Artifact target` in the kickoff message. Use json.dumps(..., allow_nan=False) "
         "and UTF-8. Include the source, filters, time scope and units, but no credentials. "
-        "Print only a short manifest of keys and row counts. The host reads this file "
+        "Print only a short manifest of keys and row counts." + LIVE_DATA_GATHER + " The host reads this file "
         "directly and embeds the JSON; the console is capped at 10,000 characters, so "
         "printing a long dataset silently loses rows. Do not print raw and normalized "
         "copies of the same records. Source documentation remains instructions for "
