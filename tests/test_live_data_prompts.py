@@ -69,6 +69,15 @@ def test_every_page_writer_forbids_browser_data_calls_and_labels_snapshots(tmp_p
     assert "setTimeout" in LIVE_DATA_POLLING and "hidden" in LIVE_DATA_POLLING
 
 
+def test_a_live_fullstack_page_starts_from_the_snapshot_it_was_given(tmp_path):
+    """So it shows numbers in a preview before the app is published (ENG-5126)."""
+    assert "pass them as `known_data`" in LIVE_DATA_AGENT
+    frontend = " ".join(prompts.build_frontend_system_prompt(tmp_path).split())
+    assert "except the snapshot of a live view" in frontend
+    assert "a preview that has no backend" in frontend
+    assert "except the snapshot of a live view" not in prompts.build_subagent_system_prompt(tmp_path)
+
+
 def test_the_backend_caches_briefly_and_says_when_it_fetched(tmp_path):
     system = prompts.build_backend_system_prompt(tmp_path, stateless=True)
     assert system.count(LIVE_DATA_BACKEND) == 1

@@ -746,7 +746,10 @@ backend is generated in parallel
 and serves the endpoints listed under `## API Specification`: take exact
 paths and response shapes from there and call every one of them through the
 `api()` helper (see Fullstack rules). Embed no data — the page fetches it
-from the backend at run time. The only local files the page may reference
+from the backend at run time — except the snapshot of a live view (LIVE DATA
+in the design rules): the data handed over under known data, embedded as the
+view's first state so it shows numbers before the first answer and in a
+preview that has no backend. The only local files the page may reference
 are the assets listed under `## Attached files`, already in `static/`, by
 the relative name given there."""
     else:

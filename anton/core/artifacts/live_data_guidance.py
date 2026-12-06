@@ -20,7 +20,9 @@ LIVE DATA IN ARTIFACTS: a page cannot fetch prices, metrics or any other data
 from the browser: the preview and a published page reach no host but jsDelivr.
 When the user wants live, real-time or auto-refreshing data (stock prices,
 metrics, a feed), register `type="fullstack-stateless-app"`: its backend
-fetches the source and the page polls it. Anything else is a snapshot: fetch
+fetches the source and the page polls it. Fetch the current values in the
+scratchpad too and pass them as `known_data` with their time and source: the
+page shows them first, including in a preview before the app is published. Anything else is a snapshot: fetch
 the data in the scratchpad, hand it to `generate_artifact` as `known_data` with the time you fetched it
 (timezone included) and the source, and tell the user the page shows data as of the time you fetched it and how
 to get fresh numbers (ask again, or a scheduled task). Never present a
