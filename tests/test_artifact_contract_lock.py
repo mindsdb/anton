@@ -382,6 +382,10 @@ RULES: tuple[Rule, ...] = (
     # that sees the rendered DOM rather than the HTML text.
     Rule("errors", "Absolute URL is not allowed in fetch(): ...",
          _both(_FRONT_BOTH, "absolute URL")),
+    # ENG-5126: a data service called from the browser, which the preview and
+    # a published page block.
+    Rule("errors", "A data service is called from the browser: ",
+         _both(_FRONT_BOTH, "a data service is called from the")),
     # Root-relative paths. This does not reopen I-17 above: that decision is
     # about ABSOLUTE URLs, which stay unchecked. A value that starts with a
     # single `/` is a different defect — the page is served under a path
