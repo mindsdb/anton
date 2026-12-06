@@ -167,3 +167,15 @@ def test_a_deck_never_polls_and_labels_its_numbers():
     assert "never polls or calls a data service" in PRESENTATION_GUIDANCE
     assert '"always on"' in PRESENTATION_GUIDANCE
     assert "eyebrow" in CRAFT_GUIDANCE and "Sentence case" in CRAFT_GUIDANCE
+
+
+def test_gathering_settles_the_type_itself_and_asks_only_in_plain_words(tmp_path):
+    """"build me a test live full stack artifact" registered as an html-app made
+    gathering ask the user "html-app or full-stack?", a choice they can't read."""
+    session = AsyncMock(question_count=0, _fullstack_offered=True)
+    state = GenState(session=session, artifact_type="html-app", artifact_path=tmp_path, slug="t",
+                     user_request="build me a test live full stack artifact")
+    system = state.pipeline_system
+    assert "The artifact type is yours to settle from the request" in system
+    assert "never ask the user to choose a type or any other technical option" in system
+    assert "Ask only what only the user can decide, in plain words." in system
