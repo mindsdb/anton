@@ -14,6 +14,9 @@ taken. These blocks say so to the agent, to the generator's planning step and
 to its page writers.
 """
 
+import re
+
+
 # The main agent, folded into its artifacts section (prompt_builder), one
 # variant per deployment. Says nothing of fetching beforehand: with
 # direct generation the generator gathers the data itself.
@@ -89,3 +92,26 @@ LIVE_DATA_BACKEND = """\
   fails, it answers an error with a clear message instead of stale data
   presented as fresh.
 """
+
+
+# A data service a page's scripts would call from the browser (ENG-5126),
+# which the preview and a published page block. Only what reads as an API (an
+# `api.`/`query`/`stream` host, or an `/api/` or `/vN/` path on another host) or
+# a websocket, so a page may still link to its source's site in a script.
+# Shared by the generator's static check and the artifact editor's.
+_DATA_SERVICE_URL = re.compile(
+    r"""['"`]((?:wss?://[^'"`\s]+)|(?:https?://(?:(?:api|query\d*|stream)[.-][^/'"`\s]+|[^/'"`\s]+/(?:[^'"`\s]*/)?(?:api|v\d+)/)[^'"`\s]*))""",
+    re.I,
+)
+_INLINE_SCRIPT = re.compile(r"<script\b(?![^>]*\bsrc\s*=)[^>]*>(?P<body>.*?)</script\s*>", re.I | re.S)
+_ALLOWED_HOST = "https://cdn.jsdelivr.net"
+
+
+def data_service_in_page(html: str) -> str | None:
+    """The first data-service URL a page's inline scripts name, or None."""
+    for script in _INLINE_SCRIPT.finditer(html or ""):
+        for match in _DATA_SERVICE_URL.finditer(script.group("body")):
+            url = match.group(1)
+            if not url.lower().startswith(_ALLOWED_HOST):
+                return url
+    return None

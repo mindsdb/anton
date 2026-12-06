@@ -27,6 +27,8 @@ from anton.core.backends.sandbox import CellSandbox, SandboxedSpawn, cell_sandbo
 from anton.core.utils.scratchpad import install_call_failed
 from anton.utils.datasources import scrub_output
 
+from anton.core.artifacts.live_data_guidance import data_service_in_page
+
 from .state import BrowserCheck, VerifyResult
 
 _FETCH_CALL = re.compile(r"""fetch\s*\(\s*(?:api\s*\(\s*)?['"]([^'"]+)['"]""")
@@ -43,16 +45,6 @@ _FETCH_TARGET = re.compile(
     r"""fetch\s*\(\s*(?:api\s*\(\s*)?(['"`])(.*?)\1(\s*\+)?""", re.S
 )
 _API_METHODS = ("get", "post", "put", "patch", "delete")
-# Rule 4b (ENG-5126): a data service the page would call from the browser,
-# which the preview and a published page block. Only what reads as an API
-# (an `api.`/`query`/`stream` host, or an `/api/` or `/vN/` path) or a
-# websocket, so a page may still link to its source (`https://www.coingecko.com`)
-# in a script, which rule 4 explains is legitimate.
-_DATA_SERVICE_URL = re.compile(
-    r"""['"`]((?:wss?://[^'"`\s]+)|(?:https?://(?:(?:api|query\d*|stream)[.-][^/'"`\s]+|[^/'"`\s]+/(?:[^'"`\s]*/)?(?:api|v\d+)/)[^'"`\s]*))""",
-    re.I,
-)
-_SCRIPT_BODY = re.compile(r"<script\b(?![^>]*\bsrc\s*=)[^>]*>(?P<body>.*?)</script\s*>", re.I | re.S)
 _HEALTH_PATH = "/api/health"
 
 
@@ -536,15 +528,12 @@ def verify_frontend(
 
     # 4b. No data service called from the browser (ENG-5126): a page that did
     #     showed nothing in the preview and once published.
-    for body in (m.group("body") for m in _SCRIPT_BODY.finditer(html)):
-        hit = next((u for u in (m.group(1) for m in _DATA_SERVICE_URL.finditer(body))
-                    if not u.lower().startswith(_JSDELIVR_DATA_HOST)), None)
-        if hit:
-            errors.append(
-                f"A data service is called from the browser: {hit[:80]!r}. The preview and a "
-                "published page reach no host but jsDelivr: gather the data into the page."
-            )
-            break
+    hit = data_service_in_page(html)
+    if hit:
+        errors.append(
+            f"A data service is called from the browser: {hit[:80]!r}. The preview and a "
+            "published page reach no host but jsDelivr: gather the data into the page."
+        )
 
     # 4a. No root-relative path in a `src`/`href` value or a literal `fetch()`
     #     / `new EventSource()` target. The page is served under a path prefix
