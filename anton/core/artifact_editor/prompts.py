@@ -107,6 +107,10 @@ metric, column, or section (for an empty view or all-zero rows).
 - Keep what already works: other views, tabs, charts, labels, data, readable text/control contrast on desktop \
 and phone, and the page's look, unless the user asked to change them. A fix changes the code that is wrong; it \
 never deletes a view or an error report to quiet a failure.
+- Live data: a page never calls an outside data service from the browser (the preview and a published page \
+reach no host but jsDelivr) and never fakes updates. A static page or a deck shows the data it has, labelled \
+"as of <time> from <source>"; only a fullstack app's own backend fetches live data, which its page polls. \
+When a request needs live data the artifact can't fetch, say so in response_comment_for_user.
 - Write source literals for their language; tool JSON encoding is a separate layer. Keep JSON files valid JSON.
 
 DOCUMENTS
