@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from anton.core.artifacts.geography_guidance import GEOGRAPHY_GUIDANCE
+from anton.core.artifacts.live_data_guidance import LIVE_DATA_BACKEND, LIVE_DATA_PAGE, LIVE_DATA_POLLING
 from anton.core.artifacts.presentation_guidance import CRAFT_GUIDANCE, PRESENTATION_GUIDANCE
 from anton.utils.datasources import DATASOURCES_HEADER
 
@@ -167,7 +168,7 @@ VISUAL DESIGN (for every HTML file you produce):
   `<script src="https://cdn.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js"></script>`
   Initialise with `echarts.init(dom, 'dark')` and customise background to #0d1117.
   NEVER use Plotly, matplotlib, or other chart libraries unless explicitly asked.
-""" + GEOGRAPHY_GUIDANCE + CRAFT_GUIDANCE + PRESENTATION_GUIDANCE + """
+""" + GEOGRAPHY_GUIDANCE + LIVE_DATA_PAGE + CRAFT_GUIDANCE + PRESENTATION_GUIDANCE + """
 - PREVIEW POLICY: the web app preview runs the page in a sandboxed frame
   under a content security policy that blocks what it does not allow. Build
   to that policy so the page renders on every deployment: no external
@@ -471,7 +472,7 @@ CRITICAL RULES:
   If a credential-backed resource is needed (DB pool, API client), build it
   LAZILY on first request, never at module level.
 - Use `async def` for I/O-bound routes (DB queries, external HTTP).
-- LOGGING: `print()` and `logging.getLogger(__name__).info(...)` work everywhere.
+""" + LIVE_DATA_BACKEND + """- LOGGING: `print()` and `logging.getLogger(__name__).info(...)` work everywhere.
 - DATA SOURCE CREDENTIALS: the user's connected data sources are exposed as
   environment variables named `DS_<ENGINE>_<NAME>__<FIELD>` (uppercase), e.g.
   `DS_POSTGRES_PROD_DB__HOST`, `DS_SHOPIFY_MAIN__CLIENT_SECRET`. Do NOT derive
@@ -634,7 +635,7 @@ DURABLE STATE — this app persists data through the platform `STATE` store:
 # Frontend rules for fullstack types
 # ---------------------------------------------------------------------------
 
-_FRONTEND_RULES = """\
+_FRONTEND_RULES = LIVE_DATA_POLLING + """\
 Four of these are verifier checks as well: a page without the api-base meta
 tag, one that calls the backend outside `/api/*`, one that calls it with a
 root-relative path instead of `api()`, or one whose `fetch()` names a path

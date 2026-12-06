@@ -5,6 +5,11 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from anton.core.artifacts.geography_guidance import GEOGRAPHY_GUIDANCE
+from anton.core.artifacts.live_data_guidance import (
+    LIVE_DATA_AGENT,
+    LIVE_DATA_AGENT_PUBLISHED,
+    LIVE_DATA_AGENT_STATIC,
+)
 
 from .identity import DeploymentIdentity, build_runtime_identity_section
 from .prompts import (
@@ -431,6 +436,12 @@ class ChatSystemPromptBuilder:
 
         # Geography must reach direct writes and repairs even without a skill store.
         prompt += "\n\n" + GEOGRAPHY_GUIDANCE
+        # What "live" can mean for a page here (ENG-5126): a backend that polls,
+        # or an honest snapshot.
+        if not fullstack_offered:
+            prompt += "\n\n" + LIVE_DATA_AGENT_STATIC
+        else:
+            prompt += "\n\n" + (LIVE_DATA_AGENT if app_backends_reachable else LIVE_DATA_AGENT_PUBLISHED)
 
         # Short pointer only — the full backend/fullstack contract lives in the
         # built-in `build-fullstack-backend` skill (recalled on demand).

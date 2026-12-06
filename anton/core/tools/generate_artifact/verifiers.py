@@ -1006,6 +1006,13 @@ def _browser_verdict(findings, *, served: bool) -> VerifyResult:
                 "Loaded in a headless browser, the page requested a local file that "
                 f"does not exist: {f.detail}"
             )
+        elif f.kind == "blocked_request":
+            # The local browser loads a page the way the preview does
+            # (ENG-5126): no host but jsDelivr.
+            errors.append(
+                "Loaded in a headless browser, the page broke the app preview's content "
+                f"security policy (it reaches no host but https://cdn.jsdelivr.net): {f.detail}"
+            )
         elif f.kind == "empty_page":
             # A warning, not an error: the runner calls this a heuristic. A
             # canvas-only page or one that fills in from a timer renders no

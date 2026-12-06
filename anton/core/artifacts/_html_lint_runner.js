@@ -49,7 +49,7 @@ const EMPTY_PAGE_CHECK = `(() => {
 
 app.whenReady().then(() => {
   const targetPath = process.env.ANTON_HTML_LINT_TARGET;
-  const result = { consoleErrors: [], failedRequests: [], crashed: false, crashDetails: null, emptyPage: false };
+  const result = { consoleErrors: [], failedRequests: [], blockedRequests: [], crashed: false, crashDetails: null, emptyPage: false };
 
   if (!targetPath) {
     emitAndExit(result);
@@ -120,6 +120,15 @@ app.whenReady().then(() => {
     }
     const isLocal = url.protocol === 'file:';
     const isLoopback = url.hostname === 'localhost' || url.hostname === '127.0.0.1' || url.hostname === '::1';
+    // A static page (a file) is loaded the way the app preview and a published
+    // page load it: they reach no host but jsDelivr (ENG-5126). Without this a
+    // page that fetched a market API passed here and showed nothing there.
+    const isWeb = url.protocol === 'http:' || url.protocol === 'https:';
+    if (!isUrl && isWeb && !isLoopback && url.hostname !== 'cdn.jsdelivr.net') {
+      result.blockedRequests.push({ url: details.url });
+      callback({ cancel: true });
+      return;
+    }
     if (isLocal || isLoopback || details.method === 'GET') {
       callback({});
       return;
