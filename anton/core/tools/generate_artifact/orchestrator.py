@@ -31,6 +31,7 @@ from anton.core.utils.scratchpad import WriteGate
 from anton.utils.datasources import scrub_output
 from anton.utils.nofollow import read_text_nofollow, write_text_nofollow
 
+from anton.core.artifacts.presentation_guidance import is_presentation_request
 from . import attachments, engine, prompts, verifiers
 from .discovery import checkpoint as cp
 from .discovery.orchestrator import CANCELLED, run_discovery
@@ -1093,6 +1094,7 @@ async def _gen_verify_frontend(
             artifact_skills=state.artifact_skills,
             recalled_preferences=state.recalled_preferences,
             stated_preferences=state.user_preferences,
+            presentation=is_presentation_request(state.user_request, state.agent_understanding),
         )
     verdict = None  # guards the terminal message when no attempt ever verified
     # The loop's failure reason (round budget, no tool calls) is kept separately:

@@ -66,10 +66,10 @@ def _slug(text: str) -> str:
 _CSS = """
 :root{--bg:#f6f7f9;--fg:#18202b;--muted:#566070;--card:#fff;--line:#d9dee5;--accent:#2462b8;--mark:#b5531e}
 [data-theme=dark]{--bg:#11161d;--fg:#e8edf3;--muted:#a3adba;--card:#1a212b;--line:#334050;--accent:#7fb0ff;--mark:#f0a070}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
-main{max-width:1100px;margin:0 auto;padding:24px 16px}h1{font-size:1.7rem;margin:.2em 0 .6em}
-h2{font-size:1.15rem;margin:0 0 .6em}section{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px 18px;margin:0 0 16px}
-p{margin:.4em 0}.subtitle{color:var(--muted);margin-top:-.4em}a{color:var(--accent)}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}
+main{max-width:1100px;margin:0 auto;padding:32px 16px 48px}h1,h2{font-weight:600;letter-spacing:-.015em;line-height:1.25;text-wrap:balance}
+h1{font-size:2rem;margin:0 0 .5em}h2{font-size:1.25rem;margin:0 0 .75em}section{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:20px 24px;margin:0 0 24px}
+p{margin:.5em 0;max-width:72ch;text-wrap:pretty}.subtitle{color:var(--muted);margin:-.25em 0 1.5em}a{color:var(--accent);text-underline-offset:.15em}
 .table-wrap{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:.95rem}
 caption{text-align:left;color:var(--muted);padding:0 0 6px}th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--line);overflow-wrap:break-word}
 th{font-weight:600;background:color-mix(in srgb,var(--line) 35%,transparent)}td.num,th.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
