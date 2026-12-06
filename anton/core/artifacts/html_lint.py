@@ -45,7 +45,7 @@ _RESULT_END = "RESULT_JSON_END"
 class HtmlFinding:
     """A console error, failed local-asset request, crash, or empty-body render."""
 
-    kind: str  # "console_error" | "failed_request" | "crashed" | "empty_page"
+    kind: str  # "console_error" | "failed_request" | "blocked_request" | "crashed" | "empty_page"
     detail: str
 
     def message(self) -> str:
@@ -226,6 +226,8 @@ def _findings_from_result(result: dict) -> list[HtmlFinding]:
     for req in result.get("failedRequests") or []:
         detail = f"{req.get('url', '?')} — {req.get('error', 'unknown error')}"
         findings.append(HtmlFinding(kind="failed_request", detail=scrub_output(detail)))
+    for req in result.get("blockedRequests") or []:
+        findings.append(HtmlFinding(kind="blocked_request", detail=scrub_output(req.get("url", "?"))))
     if result.get("crashed"):
         findings.append(
             HtmlFinding(kind="crashed", detail="renderer process crashed while loading the page")

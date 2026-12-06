@@ -20,7 +20,7 @@ News & current events (via RSS — parse with BeautifulSoup and lxml):
 - Parse a feed with `BeautifulSoup(response.content, "xml")` (needs `lxml`): each `item` has `title`, `link`, `pubDate` and `description`. Store them as a list of dicts for dashboard integration. Don't use feedparser; it is usually not installed.
 
 Financial & market data:
-- yfinance: stocks, ETFs, indices, crypto, forex — historical and real-time. Use tickers like ^GSPC (S&P 500), ^DJI (Dow), ^IXIC (Nasdaq), BTC-USD, etc. It is usually not installed: list `yfinance` in the cell's `packages` array, and it is installed before the cell runs.
+- yfinance: stocks, ETFs, indices, crypto, forex — historical, and quotes as of the moment you fetch them (a page built from them is a snapshot unless a backend refreshes it). Use tickers like ^GSPC (S&P 500), ^DJI (Dow), ^IXIC (Nasdaq), BTC-USD, etc. It is usually not installed: list `yfinance` in the cell's `packages` array, and it is installed before the cell runs.
 - FRED (Federal Reserve): `https://fred.stlouisfed.org/` — macro indicators (GDP, CPI, unemployment, interest rates, money supply). Fetch the CSV directly: `https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}` (no key needed).
 - CoinGecko: `https://api.coingecko.com/api/v3/` — crypto prices, market cap, volume, trending coins. Free, no key.
 
