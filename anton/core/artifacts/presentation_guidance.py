@@ -36,7 +36,9 @@ CRAFT_GUIDANCE = """\
   purple-blue gradients, gradient text, glass panels (`backdrop-filter`),
   glows, a pill label over every heading, rows of identical icon cards,
   side-stripe cards, a small all-caps label (eyebrow) above headings, emoji
-  icons, filler words ("seamless", "unlock"). Sentence case.
+  icons, filler words ("seamless", "unlock"). Sentence case. Cite sources by
+  publisher and readable date ("Yahoo Finance, Dec 6"), never by library,
+  API or field name.
 """
 
 PRESENTATION_GUIDANCE = """\
@@ -54,7 +56,8 @@ PRESENTATION_GUIDANCE = """\
   follow its content: what doesn't fit at 1920x1080 goes on another slide. Next and previous with the arrow keys, Page Up and
   Page Down, space, a click on the right or left half, and small on-screen
   buttons; a quiet counter ("3 / 12"); a full-screen button; the slide in the
-  URL hash so a reload or link lands on it. Print and Save as PDF give exactly
+  URL hash so a reload or link lands on it. Controls sit in a corner clear
+  of slide content and fade when idle. Print and Save as PDF give exactly
   one slide per page at 16:9 (`@page { size: 1920px 1080px; margin: 0 }`),
   with every slide visible and no controls. Speaker notes, when the request
   has them, stay hidden until the presenter presses N, and never print.

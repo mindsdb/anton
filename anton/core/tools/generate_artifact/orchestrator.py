@@ -1200,6 +1200,8 @@ async def _gen_verify_frontend(
                     verifiers.contract_operations(state.api_spec)
                 ) if state.is_fullstack else None,
                 live_app=state.is_fullstack and _runs_live_apps(state),
+                presentation=not state.is_fullstack
+                and is_presentation_request(state.user_request, state.agent_understanding),
                 geography=generated_requirement(state, entry_file),
             )
             if verdict.ok and not state.is_fullstack:
