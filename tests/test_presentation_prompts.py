@@ -97,3 +97,15 @@ async def test_a_data_backed_deck_skips_the_component_writer(tmp_path, monkeypat
     assert calls[0]["system"].count(PRESENTATION_GUIDANCE) == 1
     assert calls[0]["system"].count(CRAFT_GUIDANCE) == 1
     assert observed_data.strip_binding((tmp_path / "index.html").read_text()) == html
+
+
+def test_a_slide_always_fits_the_window_without_scrolling():
+    """A deck whose slides grew with their content made people scroll up and
+    down to read one."""
+    from anton.core.artifacts.presentation_guidance import PRESENTATION_GUIDANCE
+
+    assert "nobody\n  scrolls up or down to read one" in PRESENTATION_GUIDANCE
+    assert "transform: scale(min(innerWidth / 1920" in PRESENTATION_GUIDANCE
+    assert "`overflow: hidden`" in PRESENTATION_GUIDANCE
+    assert "Never let a slide's height\n  follow its content" in PRESENTATION_GUIDANCE
+    assert "the\n  whole slide shows without scrolling" in PRESENTATION_GUIDANCE
