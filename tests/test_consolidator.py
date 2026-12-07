@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -96,6 +97,16 @@ class TestReplayAndExtract:
 
         engrams = await consolidator.replay_and_extract(cells, mock_llm)
         assert engrams == []
+        assert consolidator.last_replay_failed is True
+
+    async def test_empty_result_is_not_a_failure(self, consolidator):
+        mock_llm = AsyncMock()
+        mock_llm.generate_object_code = AsyncMock(
+            return_value=_ConsolidatedLessons(items=[])
+        )
+
+        await consolidator.replay_and_extract([MockCell(), MockCell()], mock_llm)
+        assert consolidator.last_replay_failed is False
 
     async def test_skips_blank_text_entries(self, consolidator):
         """Defensive: even with forced schema, blank text should be skipped."""
@@ -128,3 +139,62 @@ class TestReplayAndExtract:
 
         engrams = await consolidator.replay_and_extract(cells, mock_llm)
         assert len(engrams) == 5
+
+
+class TestConsolidationWatermarkRewind:
+    """A failed or cancelled consolidation must not consume its cells."""
+
+    @staticmethod
+    def _session(llm):
+        from anton.core.session import ChatSession
+
+        session = ChatSession.__new__(ChatSession)
+        session._llm = llm
+        session._cortex = None
+        session._scratchpads = SimpleNamespace()
+        session._consolidated_cell_counts = {"pad": 3}
+        return session
+
+    async def test_failed_call_rewinds_the_watermark(self):
+        llm = AsyncMock()
+        llm.generate_object_code = AsyncMock(side_effect=Exception("API error"))
+        session = self._session(llm)
+
+        await session._consolidate(
+            [MockCell(), MockCell(), MockCell()], pad_name="pad", advanced_to=3, previous=1
+        )
+        assert session._consolidated_cell_counts == {"pad": 1}
+
+    async def test_cancelled_call_rewinds_the_watermark(self):
+        import asyncio
+
+        llm = AsyncMock()
+        llm.generate_object_code = AsyncMock(side_effect=asyncio.CancelledError())
+        session = self._session(llm)
+
+        with pytest.raises(asyncio.CancelledError):
+            await session._consolidate(
+                [MockCell(), MockCell(), MockCell()], pad_name="pad", advanced_to=3, previous=1
+            )
+        assert session._consolidated_cell_counts == {"pad": 1}
+
+    async def test_success_keeps_the_watermark(self):
+        llm = AsyncMock()
+        llm.generate_object_code = AsyncMock(return_value=_ConsolidatedLessons(items=[]))
+        session = self._session(llm)
+
+        await session._consolidate(
+            [MockCell(), MockCell(), MockCell()], pad_name="pad", advanced_to=3, previous=1
+        )
+        assert session._consolidated_cell_counts == {"pad": 3}
+
+    async def test_a_moved_watermark_is_left_alone(self):
+        llm = AsyncMock()
+        llm.generate_object_code = AsyncMock(side_effect=Exception("API error"))
+        session = self._session(llm)
+        session._consolidated_cell_counts = {"pad": 0}  # pad was reset meanwhile
+
+        await session._consolidate(
+            [MockCell(), MockCell(), MockCell()], pad_name="pad", advanced_to=3, previous=1
+        )
+        assert session._consolidated_cell_counts == {"pad": 0}

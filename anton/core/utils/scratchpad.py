@@ -9,10 +9,13 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict
 
 from anton.core.backends.sandbox import cell_sandbox_of, validate_pad_name
+from anton.core.llm.prompts import ANTON_NOTE
+from anton.core.llm.provider import usable_call_id
 from anton.core.settings import UncheckedMode
 from anton.core.tools.registry import ToolOutcome
 from anton.core.utils.write_check import (
@@ -47,6 +50,104 @@ WRITE_REFUSED_READ_ONLY = "write_refused_read_only"
 # (`discovery.engine`, `generate_artifact.engine._run_loop` and the turn's
 # hand-back report).
 CELL_NOT_RUN_REASONS = frozenset({"new_scratchpad_challenged", "write_not_approved", WRITE_REFUSED_READ_ONLY})
+
+MISSING_CODE_MESSAGE = (
+    "Scratchpad exec failed: the call arrived without a `code` argument (missing, null or "
+    "not a string), so nothing ran. Put the cell's Python source in the `code` argument of "
+    "the scratchpad call itself. Saying in your reply that you are writing or running "
+    "something does not run it."
+)
+EMPTY_CODE_MESSAGE = (
+    "Scratchpad exec failed: the `code` argument was empty. This usually "
+    "means the code payload was too large and got truncated in transit. "
+    "Do NOT retry the same large cell — instead write the output to disk in "
+    "small append steps (open(path, 'a'), keep each cell's string under ~5KB), "
+    "or generate the content inside the cell rather than passing a big literal."
+)
+_CODELESS_RESULTS = {
+    "missing": (MISSING_CODE_MESSAGE, "scratchpad_missing_code"),
+    "empty": (EMPTY_CODE_MESSAGE, "scratchpad_empty_code"),
+}
+# Present in every note below, so a result that already carries one is not
+# nudged again (`ChatSession._select_resilience_nudge`).
+CODELESS_NOTE_MARK = "ran no code because `code` was"
+
+
+def codeless_kind(code: object) -> str | None:
+    """"missing" or "empty" for an exec `code` that cannot run, None for one that can."""
+    if not isinstance(code, str):
+        return "missing"
+    return None if code.strip() else "empty"
+
+
+def count_codeless_execs(history: object, kind: str) -> int:
+    """Answered scratchpad execs of `kind` in `history` since the last one that carried code.
+
+    The per-turn error streak resets every turn and cowork-server builds a new
+    ChatSession per message, so only the history shows earlier turns. Best
+    effort: rows stored as text only, or tool results removed by compaction or
+    summarisation, are not counted. A result marked `is_error` is anton's own
+    answer to a call it never dispatched (a reply cut mid-call, a round past
+    the time limit), so it neither counts nor resets.
+    """
+    if not isinstance(history, list):
+        return 0
+    kinds: dict[str, str | None] = {}
+    count = 0
+    for message in history:
+        blocks = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(blocks, list):
+            continue
+        for block in blocks:
+            if not isinstance(block, dict):
+                continue
+            tc_input = block.get("input")
+            if (block.get("type") == "tool_use" and block.get("name") == "scratchpad"
+                    and usable_call_id(block.get("id")) and isinstance(tc_input, dict)
+                    and scratchpad_action(tc_input) == "exec"):
+                kinds[block["id"]] = codeless_kind(tc_input.get("code"))
+            elif (block.get("type") == "tool_result" and not block.get("is_error")
+                    and usable_call_id(block.get("tool_use_id")) and block["tool_use_id"] in kinds):
+                found = kinds[block["tool_use_id"]]
+                if found is None:
+                    count = 0
+                elif found == kind:
+                    count += 1
+    return count
+
+
+def codeless_exec_note(kind: str, *, repeat: bool) -> str:
+    """The note for a code-less exec: a repeat in the conversation, or this call alone.
+
+    Only a repeat of a missing `code` points at the model; an empty one is a
+    payload lost in transit. No count in the text: the identical-call guard
+    keys on the result text, and a changing number would hide a loop.
+    """
+    if kind == "missing" and repeat:
+        exit_ = (
+            "Either send the complete cell in `code` now, or stop and tell the user plainly "
+            "that no code ran and that the current model is not passing code to the "
+            "scratchpad tool, so switching to another model may help."
+        )
+    elif kind == "missing":
+        exit_ = "Send the complete cell in `code`, or tell the user plainly that no code ran."
+    else:
+        exit_ = "Send a smaller, complete cell in `code`, or tell the user plainly that no code ran."
+    calls = "Earlier scratchpad exec calls in this conversation" if repeat else "This scratchpad exec"
+    return (
+        f"\n\n{ANTON_NOTE} {calls} {CODELESS_NOTE_MARK} {kind}. Do not tell the user that "
+        f"anything is being written, built or run. {exit_}"
+    )
+
+
+def _codeless_exec_outcome(session: ChatSession, kind: str, *, origin: CardOrigin) -> ToolOutcome:
+    message, reason = _CODELESS_RESULTS[kind]
+    # The page builder's own results never reach the chat history, so counting
+    # there would pin the chat's failures on it.
+    if origin == "chat" and count_codeless_execs(getattr(session, "_history", None), kind):
+        message += codeless_exec_note(kind, repeat=True)
+    return ToolOutcome(content=message, ok=False, reason=reason)
+
 
 # Every `action` the scratchpad tool takes, in the order its schema lists them.
 SCRATCHPAD_ACTIONS: tuple[str, ...] = ("exec", "view", "reset", "remove", "dump", "install")
@@ -96,6 +197,22 @@ _WHY = {
     "unavailable": "there is no way to ask them here",
     "error": "the approval request failed",
     "unanswered_earlier": "an earlier approval request in this turn went unanswered",
+}
+
+
+# What the refusal tells the model to tell the user. The card of an approval
+# no one gave in time is closed and can't be approved any more, so the user
+# asks again when they can answer it.
+_ASK_AGAIN = (
+    "Tell the user what the step would change, that no one approved it in time so it didn't run, and that "
+    "they can ask again when they can answer the approval card."
+)
+_NEXT: dict[RefusalCause, str] = {
+    "cancelled": "Tell the user what the step would change and that it needs their approval.",
+    "timeout": _ASK_AGAIN,
+    "unavailable": "Tell the user what the step would change and that it needs their approval.",
+    "error": "Tell the user what the step would change and that it needs their approval.",
+    "unanswered_earlier": _ASK_AGAIN,
 }
 
 
@@ -203,6 +320,21 @@ def _shown_path(path: str) -> str:
     return repr(path)
 
 
+def _script_span(name: str) -> str:
+    """A script's name as the card's prose names it: as a path is named
+    (`_shown_path`), with its comment marks split (`_inert`), in a code
+    span. The agent picks the name, the path of the script it saves, so a
+    line break in it would end the span and write prose of its own, and a
+    `<!--` in it would hide the rest of the card."""
+    return _code_span(_inert(_shown_path(name)))
+
+
+def _script_in(name: str) -> list[str]:
+    """The card's line for the script a write sits in, after the code or
+    the statement it quotes; none for a write the step's own code makes."""
+    return [f"It's in {_script_span(name)}.", ""] if name else []
+
+
 def _wholes(change: FileChange) -> str:
     """The root folders `change` takes whole, as the card names them; "" for none."""
     wholes = []
@@ -261,7 +393,7 @@ def _request_summary(write: HttpWrite) -> str:
     return text
 
 
-def _describe_files(writes: CellWrites) -> list[str]:
+def _describe_files(writes: CellWrites, *, include_code: bool = True) -> list[str]:
     """Each held file change for the refusal: the first paths it names, or
     the code that picks the path when it runs. The card names every path.
     A change to a SQLite or DuckDB file reads as a change, as the card says,
@@ -277,7 +409,8 @@ def _describe_files(writes: CellWrites) -> list[str]:
             more = len(change.paths) - _REFUSAL_PATHS
             out.append(f"{action} {named}" + (f" and {more} more" if more > 0 else ""))
         if not (wholes or change.paths):
-            out.append(f"{action} a file or folder it picks when it runs, in {_code_span(change.call)}")
+            detail = f", in {_code_span(change.call)}" if include_code else ""
+            out.append(f"{action} a file or folder it picks when it runs{detail}")
     return out
 
 
@@ -293,6 +426,41 @@ def _summary(writes: CellWrites) -> str:
     return "; ".join(parts)
 
 
+def _report_request(write: HttpWrite) -> str:
+    action = "send a request"
+    if write.method_code is None and write.method.isascii() and write.method.isalpha():
+        action = f"send {write.method}"
+    if write.url_code is not None or write.run_time_parts:
+        return action
+    try:
+        url = urlsplit(write.url)
+    except ValueError:
+        return action
+    if url.scheme not in ("https", "http") or not url.hostname:
+        return action
+    if "@" in write.url:
+        # Credentials can sit in the userinfo, or spill into the path when a
+        # password holds a `/`, `?` or `#`. With an `@` anywhere, name no target.
+        return action
+    # Only scheme and host: a path can hold a token (a webhook URL, a bot path).
+    target = f"{url.scheme}://{url.netloc}"
+    return f"{action} to {_code_span(_shown_path(target))}"
+
+
+def _report_summary(writes: CellWrites) -> str:
+    """Name operations and known targets for the run record. Source code can contain row values."""
+    parts = ["change data in a connected source"] if writes.sql else []
+    parts.extend(dict.fromkeys(_CALL_VIA[call.via] for call in writes.calls))
+    parts.extend(_describe_files(writes, include_code=False))
+    parts.extend(_report_request(write) for write in writes.http[:_REFUSAL_PATHS])
+    if len(writes.http) > _REFUSAL_PATHS:
+        parts.append(f"send {len(writes.http) - _REFUSAL_PATHS} more such requests")
+    if writes.unchecked:
+        parts.append("run code the check couldn't read")
+    summary = "; ".join(parts)
+    return summary if len(summary) <= 400 else summary[:399].rstrip() + "…"
+
+
 def _statement_text(write: SqlWrite) -> str:
     """One statement as the card fences it, with the values it passes."""
     return write.statement + (f"\nwith values {write.values}" if write.values else "")
@@ -303,7 +471,8 @@ def _file_lines(change: FileChange, *, also: bool = False) -> list[str]:
     path it names, or the code that picks the path when it runs. With
     `also`, the change raises no card on its own, but the Approve runs it
     too. A change to a SQLite or DuckDB file names the file and quotes each
-    statement it runs, as a SQL write's statements are quoted."""
+    statement it runs, as a SQL write's statements are quoted. When a script
+    the step saves makes the change, the card names it (`FileChange.script`)."""
     would = "This step would also" if also else "This step would"
     if change.statements:
         files = "this database file" if len(change.paths) == 1 else "these database files"
@@ -311,7 +480,7 @@ def _file_lines(change: FileChange, *, also: bool = False) -> list[str]:
                  "It would run:", ""]
         for write in change.statements:
             lines += [_fence(_statement_text(write)), ""]
-        return lines
+        return lines + _script_in(change.script)
     lead = f"{would} {'append to' if change.action == 'append' else change.action}"
     lines: list[str] = []
     wholes = _wholes(change)
@@ -321,6 +490,9 @@ def _file_lines(change: FileChange, *, also: bool = False) -> list[str]:
         lines += [f"{lead}:", "", _fence("\n".join(_shown_path(p) for p in change.paths)), ""]
     if not (wholes or change.paths):
         lines += [f"{lead} a file or folder it picks when it runs, in this code:", "", _fence(change.call), ""]
+        lines += _script_in(change.script)
+    elif change.script:
+        lines += [f"It's this line in {_script_span(change.script)}:", "", _fence(change.call), ""]
     return lines
 
 
@@ -344,25 +516,30 @@ def _request_lines(request: HttpWrite) -> list[str]:
         lines = [f"This step would send {method} to:", "", _fence(_shown_path(request.url)), "", _fence(request.call), ""]
     if request.method_code is not None:
         lines += [f"The code decides the request's method when it runs{_run_time_from(request.method_code)}.", ""]
-    return lines
+    return lines + _script_in(request.script)
 
 
 def _card_prompt(writes: CellWrites, code: str = "") -> str:
     """The card: every statement, file change and request the step would
     make, whole, since one Approve runs them all. Statements, paths, URLs and
-    code go in fences, so Cowork's Markdown shows them as written. A step the
-    check can't read also shows its `code`, so the person can judge it."""
+    code go in fences, so Cowork's Markdown shows them as written. A script's
+    name goes in a code span, written as a path is (`_script_span`). A step
+    the check can't read also shows its `code`, so the person can judge it."""
     lines = ["**Approve this change?**", ""]
+    if writes.scripts and not writes.unchecked:
+        lines += [_scripts_line(writes.scripts), ""]
     if writes.sql:
         lines += ["This step would change data in a connected source:", ""]
         for write in writes.sql:
             lines += [_fence(_statement_text(write)), ""]
+            lines += _script_in(write.script)
         if any(write.run_time_parts for write in writes.sql):
             lines += ["A part in braces, `{...}`, is the code that fills in that value when the step runs.", ""]
     for call in writes.calls:
         lines += [f"This step would {_CALL_VIA[call.via]}:", "", _fence(call.call), ""]
         if call.runs and call.runs != call.call:
             lines += ["That call runs:", "", _fence(call.runs), ""]
+        lines += _script_in(call.script)
     for change in writes.held_files:
         lines += _file_lines(change)
     # An append, or an overwrite of a file the agent owns, raises no card on
@@ -374,7 +551,8 @@ def _card_prompt(writes: CellWrites, code: str = "") -> str:
     later = [*writes.http, *(w for change in writes.files for w in change.statements)]
     if any(w.run_time_parts for w in later) and not any(w.run_time_parts for w in writes.sql):
         lines += ["A part in braces, `{...}`, is the code that fills in that value when the step runs.", ""]
-    shown = [*(p for change in writes.files for p in change.paths), *(r.url for r in writes.http)]
+    shown = [*(p for change in writes.files for p in change.paths), *(r.url for r in writes.http),
+             *_card_scripts(writes)]
     if any(_shown_path(p) != p for p in shown):
         lines += ["A name in quotes is written with escapes, as Python writes it: `\\n` is a line break "
                   "and `\\\\` a backslash.", ""]
@@ -391,6 +569,25 @@ def _card_prompt(writes: CellWrites, code: str = "") -> str:
             lines += ["The step's code:", "", shown, ""]
     lines.append("It runs only if you approve. Cancel, Skip or no answer stops it.")
     return "\n".join(lines)
+
+
+def _scripts_line(scripts: tuple[str, ...]) -> str:
+    """The card's line for the scripts a step saves and runs whose text the
+    check read (`CellWrites.scripts`)."""
+    if len(scripts) == 1:
+        return (f"This step saves the script {_script_span(scripts[0])} and runs it. The check read the script, "
+                "so this card shows what it would change.")
+    names = ", ".join(_script_span(s) for s in scripts[:-1]) + f" and {_script_span(scripts[-1])}"
+    return (f"This step saves the scripts {names} and runs them. The check read the scripts, "
+            "so this card shows what they would change.")
+
+
+def _card_scripts(writes: CellWrites) -> list[str]:
+    """Every script name the card shows: in its scripts line, which a step
+    the check can't read whole doesn't get, and in the line under each write
+    a script makes."""
+    lined = () if writes.unchecked else writes.scripts
+    return [*lined, *(w.script for w in (*writes.sql, *writes.calls, *writes.files, *writes.http) if w.script)]
 
 
 _WHOLE_STEP_CAUSES = {
@@ -429,8 +626,7 @@ def _refusal(writes: CellWrites, cause: RefusalCause) -> ToolOutcome:
             f"Not run: this step would {_summary(writes)}. That needs the user's approval, "
             f"and {_WHY[cause]}. Nothing in this cell ran. The user didn't approve this "
             "change, so it must not be made another way: don't rewrite the cell, build the "
-            "statement, path or URL at run time, or use another tool for it. Tell the user what "
-            "the step would change and that it needs their approval."
+            f"statement, path or URL at run time, or use another tool for it. {_NEXT[cause]}"
         ),
         ok=True,
         reason="write_not_approved",
@@ -499,6 +695,7 @@ async def _ask_approval(session: ChatSession, writes: CellWrites, code: str) -> 
     return await ask_approval_card(
         session, _card_prompt(writes, code),
         approve_detail="Run this step once", cancel_detail="Leave the data and files as they are",
+        summary=_report_summary(writes),
     )
 
 
@@ -509,6 +706,7 @@ async def ask_approval_card(
     approve_detail: str,
     cancel_detail: str,
     log_label: str = "write approval",
+    summary: str = "",
 ) -> RefusalCause | None:
     """Ask the gate's Approve or Cancel card with `prompt`. None when the user
     picks Approve, else why not. The live-app launch card asks through it too.
@@ -522,7 +720,7 @@ async def ask_approval_card(
     choice = await ask_approval_choice(
         session, prompt,
         options=(AskOption(value="approve", label="Approve", detail=approve_detail),),
-        cancel_detail=cancel_detail, log_label=log_label,
+        cancel_detail=cancel_detail, log_label=log_label, summary=summary,
     )
     return choice.cause
 
@@ -543,6 +741,7 @@ async def ask_approval_choice(
     cancel_detail: str = "Leave things as they are",
     log_label: str = "write approval",
     question_id: str | None = None,
+    summary: str = "",
 ) -> ApprovalChoice:
     """Choose one host-built action, or return why none was approved.
 
@@ -550,6 +749,7 @@ async def ask_approval_choice(
     Cancel is always explicit, and no default or typed answer authorizes work.
     `question_id` names the card when the host reads it, as the recording
     proxy reads a held request's (`write_hold`); else a fresh `write:` id.
+    `summary` is the change in one line (ApprovalRequest.summary).
     """
     from anton.core.interaction.elicit import ApprovalRequest, AskOption, elicit
 
@@ -560,6 +760,7 @@ async def ask_approval_choice(
         prompt=prompt,
         options=(*options, AskOption(value="cancel", label="Cancel", detail=cancel_detail)),
         timeout_s=getattr(session.elicitor, "timeout_s", None),
+        summary=summary,
     )
     try:
         answer = await elicit(session, question_id or f"write:{uuid.uuid4().hex}", request, counted=False)
@@ -649,6 +850,10 @@ async def hold_unapproved_write(
     neither read nor set. A builder cell that a chat cell's checks would let
     run with no card still runs.
     """
+    # Drop code to run that an earlier check left for a cell that never ran.
+    expect = getattr(pad, "expect_run", None)
+    if callable(expect):
+        expect(code, None)
     gate = getattr(session, "_write_gate", None)
     if not isinstance(gate, WriteGate):
         return None
@@ -659,15 +864,19 @@ async def hold_unapproved_write(
         # that failed stopped is the line the boot read from the traceback, not
         # from its text, which the cell shapes; None where the runtime doesn't
         # say. A cell whose process ended has the pad start a new one before
-        # the next cell. Built inside the try: a value `EarlierCell` refuses
-        # gets the card too.
+        # the next cell. A cell that gives the line it stopped at stopped on
+        # an error, whatever its `error` says. A cell the pad ran as the code
+        # its check handed it says so (`Cell.ran_checked`). Built inside the
+        # try: a value `EarlierCell` refuses gets the card too.
         earlier = (
             *(EarlierCell(code=cell.code, errored=cell.errored, stopped_at=cell.stopped_at,
-                          ended_process=cell.ended_process)
+                          ended_process=cell.ended_process, ran_checked=cell.ran_checked)
               for cell in getattr(pad, "compacted_cells", ())),
-            *(EarlierCell(code=cell.code, errored=bool(getattr(cell, "error", None)),
+            *(EarlierCell(code=cell.code,
+                          errored=bool(getattr(cell, "error", None)) or getattr(cell, "stopped_at", None) is not None,
                           stopped_at=getattr(cell, "stopped_at", None),
-                          ended_process=getattr(cell, "ended_process", False) is True)
+                          ended_process=getattr(cell, "ended_process", False) is True,
+                          ran_checked=getattr(cell, "ran_checked", False) is True)
               for cell in getattr(pad, "cells", ()) or ()),
         )
         if earlier and getattr(pad, "process_running", True) is False:
@@ -677,12 +886,17 @@ async def hold_unapproved_write(
             earlier = (*earlier[:-1], earlier[-1].model_copy(update={"ended_process": True}))
         writes = await asyncio.to_thread(
             find_cell_writes, code=code, earlier=earlier, snapshots=gate.snapshots, http_rules=gate.http_rules,
+            swaps=getattr(pad, "runs_checked_code", False) is True,
         )
     except Exception as exc:
         # The type only, as for a failed question.
         logger.warning("write approval: the check failed (%s)", type(exc).__name__)
         # `stopped`: a check that read nothing can't clear the cell, whatever the setting.
         writes = CellWrites(unchecked=True, stopped=True, causes=(UncheckedCause(kind="failed"),))
+    # The pad runs only the script text the check read, whether the cell
+    # runs with no card or on an Approve.
+    if callable(expect):
+        expect(code, writes.run_code)
     if gate.relayed_hosts and writes.http:
         # The write relay holds a request to a host it relays and raises its
         # own card through approve_held_write, so a second card here would
@@ -992,7 +1206,7 @@ async def prepare_scratchpad_exec(session: ChatSession, tc_input: dict, *, origi
 
     Returns (pad, code, description, estimated_time, estimated_seconds) or
     a ToolOutcome whose content is the message when the call should not run
-    (empty code, a single-scratchpad challenge, a change the user didn't
+    (missing or empty code, a single-scratchpad challenge, a change the user didn't
     approve, or a failed package install).
     The outcome carries the explicit failure verdict, so the error streak no
     longer depends on the message's wording (ENG-1276).
@@ -1006,31 +1220,20 @@ async def prepare_scratchpad_exec(session: ChatSession, tc_input: dict, *, origi
     the streaming one included, is the chat's.
     """
     name = tc_input.get("name", "")
-    code = tc_input.get("code", "")
+    code = tc_input.get("code")
     refused_name = refuse_pad_name(name)
     if refused_name is not None:
         return refused_name
-    if not code or not code.strip():
-        # An empty `code` on an exec call is almost never the model meaning
-        # to run nothing — it's the large-payload drop: an oversized `code`
-        # argument gets truncated to "" in transit. Returning a bare "no
-        # code" here used to read as a no-op, so the model would retry the
-        # same oversized cell. The explicit ok=False is what counts it toward
-        # the circuit breaker — the message's wording no longer matters to
-        # classification (it used to need the word "failed" for the substring
-        # matcher, ENG-1276).
-        _acc_observe(session, "scratchpad_empty_code", {"name": name}, severity=7)
-        return ToolOutcome(
-            content=(
-                "Scratchpad exec failed: the `code` argument was empty. This usually "
-                "means the code payload was too large and got truncated in transit. "
-                "Do NOT retry the same large cell — instead write the output to disk in "
-                "small append steps (open(path, 'a'), keep each cell's string under ~5KB), "
-                "or generate the content inside the cell rather than passing a big literal."
-            ),
-            ok=False,
-            reason="scratchpad_empty_code",
-        )
+    kind = codeless_kind(code)
+    if kind is not None:
+        # A missing `code` (or null, how many OpenAI-compatible models leave an
+        # argument out) is the model not sending code; a reply cut at the
+        # output cap is answered as damaged before it gets here. Only an empty
+        # string is a payload lost in transit, so only it feeds the ACC
+        # oversized-cell lesson.
+        if kind == "empty":
+            _acc_observe(session, "scratchpad_empty_code", {"name": name}, severity=7)
+        return _codeless_exec_outcome(session, kind, origin=origin)
 
     # Single-scratchpad guard: the agent should reuse ONE scratchpad per task.
     # A new name spins up a separate, empty process — state from the existing

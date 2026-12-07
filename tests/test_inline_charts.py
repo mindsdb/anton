@@ -155,9 +155,44 @@ async def test_update_artifact_sets_and_clears_display(tmp_path):
     assert outcome.ok is True
     assert _metadata(tmp_path)["display"] == "inline"
 
+    outcome = await handle_update_artifact_metadata(session, {"slug": slug, "display": "card"})
+    assert outcome.ok is True
+    assert _metadata(tmp_path)["display"] is None
+
+    # "" still clears, for a model that sends the old value.
+    await handle_update_artifact_metadata(session, {"slug": slug, "display": "inline"})
     outcome = await handle_update_artifact_metadata(session, {"slug": slug, "display": ""})
     assert outcome.ok is True
     assert _metadata(tmp_path)["display"] is None
+
+
+@pytest.mark.parametrize("card", ["CARD", " card "])
+async def test_update_artifact_card_ignores_case_and_spaces(tmp_path, card):
+    session = _session(tmp_path)
+    await handle_create_artifact(session, {"name": "Dashboard", "description": "d", "type": "html-app", "display": "inline"})
+    slug = next(tmp_path.iterdir()).name
+    outcome = await handle_update_artifact_metadata(session, {"slug": slug, "display": card})
+    assert outcome.ok is True
+    assert _metadata(tmp_path)["display"] is None
+
+
+async def test_update_artifact_card_on_a_document_is_a_no_op(tmp_path):
+    session = _session(tmp_path)
+    await handle_create_artifact(session, {"name": "Notes", "description": "d", "type": "document"})
+    slug = next(tmp_path.iterdir()).name
+    outcome = await handle_update_artifact_metadata(session, {"slug": slug, "display": "card"})
+    assert outcome.ok is True
+    assert _metadata(tmp_path)["display"] is None
+
+
+async def test_update_artifact_bad_display_names_card_and_keeps_the_value(tmp_path):
+    session = _session(tmp_path)
+    await handle_create_artifact(session, {"name": "Dashboard", "description": "d", "type": "html-app", "display": "inline"})
+    slug = next(tmp_path.iterdir()).name
+    outcome = await handle_update_artifact_metadata(session, {"slug": slug, "display": "none"})
+    assert outcome.ok is False
+    assert '"card" for the usual card' in json.loads(outcome.content)["message"]
+    assert _metadata(tmp_path)["display"] == "inline"
 
 
 async def test_update_artifact_refuses_inline_for_a_document(tmp_path):
@@ -186,7 +221,7 @@ def test_every_create_artifact_variant_offers_display(tool):
     tool_defs.STATIC_UPDATE_ARTIFACT_METADATA_TOOL,
 ])
 def test_every_update_artifact_variant_can_set_and_clear_display(tool):
-    assert tool.input_schema["properties"]["display"]["enum"] == ["inline", "widget", ""]
+    assert tool.input_schema["properties"]["display"]["enum"] == ["inline", "widget", "card"]
     assert "keep or share a widget" in tool.description
 
 
