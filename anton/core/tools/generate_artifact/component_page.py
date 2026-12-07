@@ -1,4 +1,5 @@
 """Compile a small presentation program into an ordinary self-contained HTML artifact."""
+import difflib
 import re
 from pathlib import Path
 
@@ -552,15 +553,16 @@ def document(program):
             f"Unsupported CoworkPage section type {bad_types[0]!r}: supported types are "
             "'chart', 'table', 'map', 'globe', 'timeline', and 'text'."
         )
-    if unknown_keys:
-        sec_type, bad_list = unknown_keys[0]
-        valid = ", ".join(sorted(_COWORK_SECTION_ALLOWED_KEYS[sec_type]))
-        shown = ", ".join(repr(k) for k in bad_list)
-        label = "key" if len(bad_list) == 1 else "keys"
-        raise ValueError(
-            f"Unsupported {label} {shown} on CoworkPage {sec_type!r} section: "
-            f"valid keys for {sec_type!r} are {valid}."
-        )
+    # Only a near-miss of a real key fails: other extra keys were always ignored, and rejecting them costs a repair.
+    for sec_type, bad_list in unknown_keys:
+        allowed = _COWORK_SECTION_ALLOWED_KEYS[sec_type]
+        for key in bad_list:
+            match = difflib.get_close_matches(key, allowed, n=1, cutoff=0.8)
+            if match:
+                raise ValueError(
+                    f"Unsupported key {key!r} on CoworkPage {sec_type!r} section: did you mean {match[0]!r}? "
+                    f"Valid keys for {sec_type!r} are {', '.join(sorted(allowed))}."
+                )
     if _has_injected_style(tokens):
         raise ValueError(
             "Do not inject <style> elements inside a CoworkPage program: the host runtime already supplies "
