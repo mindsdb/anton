@@ -148,6 +148,43 @@ def test_a_cell_cannot_list_the_person_s_home(layout):
 
 
 @windows
+def test_a_cell_resolves_full_paths_in_its_project(layout):
+    """realpath and the full-name lookup it uses, step by step: tarfile and uv need them."""
+    sandbox, project, _, _ = layout
+    result = run_cell(sandbox, f"""
+        import ctypes, nt, os
+        path = {str(project / "data.csv")!r}
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateFileW.restype = ctypes.c_void_p
+
+        def final(flag):
+            handle = k32.CreateFileW(path, 0x80, 7, None, 3, 0x02000000, None)
+            if handle in (None, ctypes.c_void_p(-1).value):
+                return "open failed %d" % ctypes.get_last_error()
+            buf = ctypes.create_unicode_buffer(1024)
+            n = k32.GetFinalPathNameByHandleW(ctypes.c_void_p(handle), buf, 1024, flag)
+            err = ctypes.get_last_error()
+            k32.CloseHandle(ctypes.c_void_p(handle))
+            return buf.value if n else "failed %d" % err
+
+        steps = {{
+            "stat": lambda: os.stat(path).st_size,
+            "final DOS name": lambda: final(0),
+            "final NT name": lambda: final(2),
+            "nt._getfinalpathname": lambda: nt._getfinalpathname(path),
+            "realpath": lambda: os.path.realpath(path, strict=os.path.ALLOW_MISSING),
+            "realpath of a missing child": lambda: os.path.realpath(path + "-new", strict=os.path.ALLOW_MISSING),
+        }}
+        for name, step in steps.items():
+            try:
+                print(name, "->", step())
+            except Exception as exc:
+                print(name, "-> ERROR", type(exc).__name__, exc)
+    """)
+    assert "ERROR" not in result.stdout and "failed" not in result.stdout, result.stdout + result.stderr
+
+
+@windows
 def test_a_cell_reads_and_writes_its_project_and_temp(layout):
     sandbox, project, _, _ = layout
     result = run_cell(sandbox, """

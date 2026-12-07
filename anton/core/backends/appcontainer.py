@@ -153,29 +153,38 @@ def _grant(path: Path, rights: str) -> None:
     Python by a junction to the real install, so both are granted.
     """
     real = Path(os.path.realpath(path))
-    _grant_one(Path(path), rights)
-    if os.path.normcase(str(real)) != os.path.normcase(str(path)):
-        _grant_one(real, rights)
+    folders = [Path(path)] if os.path.normcase(str(real)) == os.path.normcase(str(path)) else [Path(path), real]
+    for folder in folders:
+        _grant_one(folder, f"(OI)(CI){rights}")
+        # Resolving a path to its full name (Python's realpath, which tarfile
+        # calls on every archive; uv on every interpreter) looks up each folder
+        # above it. This folder only, and no listing or reading: the folders
+        # above stay as closed as before. A folder a person can't change, such
+        # as C:\Users, is left as it is.
+        for parent in folder.parents:
+            _grant_one(parent, "(RA,X,S)", required=False)
 
 
-def _grant_one(path: Path, rights: str) -> None:
-    """Give the container ``rights`` on ``path`` and everything below it, once per server.
+def _grant_one(path: Path, ace: str, *, required: bool = True) -> None:
+    """Add the ACE ``ace`` for the container to ``path``, once per server.
 
-    One inheritable ACE on the folder: Windows hands it down to what is in the
-    folder now and what is made there later.
+    An inheritable ACE (``(OI)(CI)``) is handed down by Windows to what is in
+    the folder now and what is made there later.
     """
-    key = (os.path.normcase(str(path)), rights)
+    key = (os.path.normcase(str(path)), ace)
     with _grant_lock:
         if key in _granted:
             return
         sid = container_sid()
         result = subprocess.run(
-            ["icacls", str(path), "/grant", f"*{sid}:(OI)(CI){rights}", "/Q"],
+            ["icacls", str(path), "/grant", f"*{sid}:{ace}", "/Q"],
             capture_output=True,
             text=True,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if result.returncode != 0:
+            if not required:
+                return
             raise SeatbeltUnavailable(
                 f"could not let agent code reach {path}: {(result.stdout + result.stderr).strip()}"
             )
