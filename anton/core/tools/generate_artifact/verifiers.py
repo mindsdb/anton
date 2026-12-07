@@ -27,6 +27,8 @@ from anton.core.backends.sandbox import CellSandbox, SandboxedSpawn, cell_sandbo
 from anton.core.utils.scratchpad import install_call_failed
 from anton.utils.datasources import scrub_output
 
+from anton.core.artifacts.live_data_guidance import data_service_in_page
+
 from .state import BrowserCheck, VerifyResult
 
 _FETCH_CALL = re.compile(r"""fetch\s*\(\s*(?:api\s*\(\s*)?['"]([^'"]+)['"]""")
@@ -460,9 +462,19 @@ def _root_relative_detail(html: str, *, is_fullstack: bool) -> str | None:
     )
 
 
+# A deck's stage scaled by the window's width and height (ENG-5126): one
+# scaled by a single axis ran past the right edge.
+_READS_WIDTH = re.compile(r"\b(?:innerWidth|clientWidth|\d*vw)\b")
+_READS_HEIGHT = re.compile(r"\b(?:innerHeight|clientHeight|\d*vh)\b")
+
+
+def _fits_both_ways(html: str) -> bool:
+    return "scale(" in html and bool(_READS_WIDTH.search(html)) and bool(_READS_HEIGHT.search(html))
+
+
 def verify_frontend(
     html: str, *, is_fullstack: bool, api_paths: set[str] | None = None, live_app: bool = False,
-    geography: GeographyRequirement | None = None,
+    geography: GeographyRequirement | None = None, presentation: bool = False,
 ) -> VerifyResult:
     """Static checks of the page. `api_paths` (from `contract_paths`) is the
     set of normalised `openapi.json` paths a fullstack page may call; None
@@ -483,6 +495,13 @@ def verify_frontend(
     # 2. viewport meta (match the actual <meta> tag, not incidental JS strings).
     if not re.search(r"""<meta[^>]+name=['"]viewport['"]""", html, re.I):
         errors.append('Missing <meta name="viewport" content="width=device-width, initial-scale=1.0">.')
+
+    # 2b. A deck's slides fit the window both ways.
+    if presentation and not _fits_both_ways(html):
+        errors.append(
+            "A slide must fit the window's width and height: scale the stage by "
+            "min(innerWidth / 1920, innerHeight / 1080)."
+        )
 
     # 3. api-base meta (fullstack only).
     if is_fullstack and not re.search(r"""<meta[^>]+name=['"]api-base['"]""", html, re.I):
@@ -523,6 +542,15 @@ def verify_frontend(
             f"{hint}"
         )
         break
+
+    # 4b. No data service called from the browser (ENG-5126): a page that did
+    #     showed nothing in the preview and once published.
+    hit = data_service_in_page(html)
+    if hit:
+        errors.append(
+            f"A data service is called from the browser: {hit[:80]!r}. The preview and a "
+            "published page reach no host but jsDelivr: gather the data into the page."
+        )
 
     # 4a. No root-relative path in a `src`/`href` value or a literal `fetch()`
     #     / `new EventSource()` target. The page is served under a path prefix
@@ -1005,6 +1033,13 @@ def _browser_verdict(findings, *, served: bool) -> VerifyResult:
             errors.append(
                 "Loaded in a headless browser, the page requested a local file that "
                 f"does not exist: {f.detail}"
+            )
+        elif f.kind == "blocked_request":
+            # The local browser loads a page the way the preview does
+            # (ENG-5126): no host but jsDelivr.
+            errors.append(
+                "Loaded in a headless browser, the page broke the app preview's content "
+                f"security policy (it reaches no host but https://cdn.jsdelivr.net): {f.detail}"
             )
         elif f.kind == "empty_page":
             # A warning, not an error: the runner calls this a heuristic. A

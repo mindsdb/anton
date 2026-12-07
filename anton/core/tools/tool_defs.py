@@ -173,8 +173,9 @@ LEAN_TOOL_DESCRIPTIONS = {
     ),
     "edit_artifact": (
         "Change an existing artifact: restyle, relabel, add or change a filter, sort, column or chart, "
-        "or fix a reported bug or a failed browser check. Pass its slug (or exact name) and a task with "
-        "every concrete requirement. Use it instead of patching files in the scratchpad, and instead of "
+        "add a visible note stating a figure was verified against source data (even if unchanged), or fix a "
+        "reported bug or failed browser check. Pass its slug (or exact name) and a task with every "
+        "concrete requirement. Use it instead of patching files in the scratchpad, and instead of "
         "generate_artifact for any change short of a rebuild."
     ),
     "connect_new_datasource": (
@@ -323,8 +324,11 @@ CREATE_ARTIFACT_TOOL = ToolDef(
         "If building a generator-made artifact BY HAND, first call "
         "`recall_skill(\"build-html-dashboard\")` for an html-app or "
         "`recall_skill(\"build-fullstack-backend\")` for a fullstack app before writing.\n\n"
-        "Types: `html-app` (self-contained HTML), `document` (report to read; a user-named "
-        "project file is not an artifact — write it to the project folder), `dataset` "
+        "Types: `html-app` (self-contained HTML; slide decks and presentations: a presentation "
+        "is a web presentation unless the user asks for a file), `document` (report to read; "
+        "a presentation is a .pptx only when the user asks for PowerPoint or .pptx (a .pptx they "
+        "give you to edit is changed where it is); a user-named project file is not an artifact — "
+        "write it to the project folder), `dataset` "
         "(CSV/JSON/parquet), `image`, `mixed`, `fullstack-stateless-app` (default fullstack "
         "app using external data sources, no local state), `fullstack-stateful-app` (only "
         "for light app-owned STATE store data via `state_manifest.json`).\n\n"

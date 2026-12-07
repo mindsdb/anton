@@ -9282,14 +9282,45 @@ class ChatSession:
         if self._background_memory_active:
             self._maybe_consolidate_scratchpads()
 
-    def _load_consolidated_watermarks(self) -> dict[str, int]:
-        """Return `{pad_name: cell_count}` already consolidated by this session.
+    @staticmethod
+    def _cell_fingerprint(cell) -> str:
+        raw = "\x1f".join(
+            str(getattr(cell, attr, "") or "")[:400]
+            for attr in ("description", "code", "stdout", "stderr", "error")
+        )
+        return hashlib.sha1(raw.encode("utf-8", "replace")).hexdigest()[:12]
 
-        Kept in memory only. A host may build a fresh session, and with it fresh
-        scratchpads whose cell lists start empty, for every message of a
-        conversation; a count saved by an earlier session would then skip the
-        new session's first cells.
-        """
+    def _load_consolidated_hashes(self) -> dict[str, list[str]]:
+        cache = getattr(self, "_consolidated_cell_hashes", None)
+        if isinstance(cache, dict):
+            return cache
+        hashes: dict[str, list[str]] = {}
+        read_fn = getattr(self._scratchpads, "read_conversation_text", None)
+        if callable(read_fn):
+            try:
+                raw = read_fn("_consolidated_cell_hashes.json")
+                if isinstance(raw, str) and raw.strip():
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, dict):
+                        for k, v in parsed.items():
+                            if isinstance(k, str) and isinstance(v, list):
+                                hashes[k] = [str(x) for x in v[-200:]]
+            except Exception:
+                pass
+        self._consolidated_cell_hashes = hashes
+        return hashes
+
+    def _save_consolidated_hashes(self, hashes: dict[str, list[str]]) -> None:
+        self._consolidated_cell_hashes = hashes
+        write_fn = getattr(self._scratchpads, "write_conversation_text", None)
+        if callable(write_fn):
+            try:
+                write_fn("_consolidated_cell_hashes.json", json.dumps(hashes))
+            except Exception:
+                pass
+
+    def _load_consolidated_watermarks(self) -> dict[str, int]:
+        """Return `{pad_name: cell_count}` already consolidated by this session."""
         cache = getattr(self, "_consolidated_cell_counts", None)
         if not isinstance(cache, dict):
             cache = {}
@@ -9305,21 +9336,30 @@ class ChatSession:
 
         consolidator = Consolidator()
         watermarks = self._load_consolidated_watermarks()
+        persisted = self._load_consolidated_hashes()
         updated = False
+        hashes_updated = False
         for pad_name, pad in self._scratchpads.pads.items():
             cells = list(pad.cells)
             watermark = watermarks.get(pad_name, 0)
             if watermark > len(cells):
-                # Scratchpad was reset since last consolidation.
                 watermark = 0
                 watermarks[pad_name] = 0
                 updated = True
-            new_cells = cells[watermark:]
+            seen_hashes = set(persisted.get(pad_name, []))
+            candidate_cells = cells[watermark:]
+            new_cells = [c for c in candidate_cells if self._cell_fingerprint(c) not in seen_hashes]
             if not new_cells:
+                if watermark < len(cells):
+                    watermarks[pad_name] = len(cells)
+                    updated = True
                 continue
             if consolidator.should_replay(new_cells):
+                new_fps = [self._cell_fingerprint(c) for c in new_cells]
                 watermarks[pad_name] = len(cells)
+                persisted[pad_name] = (persisted.get(pad_name, []) + new_fps)[-200:]
                 updated = True
+                hashes_updated = True
                 # Keep the turn's trace context (session attribution), but disarm
                 # the active turn's ModelCallTracker so background consolidation
                 # can never keep a wait line alive or latch a turn deadline.
@@ -9327,23 +9367,38 @@ class ChatSession:
                 ctx.run(arm_turn_tracker, None)
                 asyncio.create_task(
                     self._consolidate(
-                        new_cells, pad_name=pad_name, advanced_to=len(cells), previous=watermark
+                        new_cells,
+                        pad_name=pad_name,
+                        advanced_to=len(cells),
+                        previous=watermark,
+                        cell_hashes=new_fps,
                     ),
                     context=ctx,
                 )
         if updated:
             self._save_consolidated_watermarks(watermarks)
+        if hashes_updated:
+            self._save_consolidated_hashes(persisted)
 
-    def _rewind_consolidated_watermark(self, pad_name: str, advanced_to: int, previous: int) -> None:
-        """Make a pad's cells eligible for consolidation again after a failed attempt.
-
-        Only rewinds the mark this attempt advanced: if another attempt or a
-        scratchpad reset has moved it since, it is left alone.
-        """
+    def _rewind_consolidated_watermark(
+        self,
+        pad_name: str,
+        advanced_to: int,
+        previous: int,
+        cell_hashes: list[str] | None = None,
+    ) -> None:
+        """Make a pad's cells eligible for consolidation again after a failed attempt."""
         watermarks = self._load_consolidated_watermarks()
         if watermarks.get(pad_name) == advanced_to:
             watermarks[pad_name] = previous
             self._save_consolidated_watermarks(watermarks)
+        if cell_hashes:
+            persisted = self._load_consolidated_hashes()
+            existing = persisted.get(pad_name)
+            if existing:
+                drop = set(cell_hashes)
+                persisted[pad_name] = [h for h in existing if h not in drop]
+                self._save_consolidated_hashes(persisted)
 
     async def _consolidate(
         self,
@@ -9352,6 +9407,7 @@ class ChatSession:
         pad_name: str | None = None,
         advanced_to: int = 0,
         previous: int = 0,
+        cell_hashes: list[str] | None = None,
     ) -> None:
         """Run offline consolidation on a completed scratchpad session.
 
@@ -9366,10 +9422,10 @@ class ChatSession:
             engrams = await consolidator.replay_and_extract(cells, self._llm)
         except BaseException:
             if pad_name is not None:
-                self._rewind_consolidated_watermark(pad_name, advanced_to, previous)
+                self._rewind_consolidated_watermark(pad_name, advanced_to, previous, cell_hashes=cell_hashes)
             raise
         if consolidator.last_replay_failed and pad_name is not None:
-            self._rewind_consolidated_watermark(pad_name, advanced_to, previous)
+            self._rewind_consolidated_watermark(pad_name, advanced_to, previous, cell_hashes=cell_hashes)
             return
         if not engrams or self._cortex is None:
             return

@@ -7,6 +7,7 @@ neither has to re-derive it — only the task-specific instructions differ.
 from __future__ import annotations
 
 from anton.core.artifacts.geography_guidance import GEOGRAPHY_GUIDANCE
+from anton.core.artifacts.live_data_guidance import LIVE_DATA_CHOICE, LIVE_DATA_GATHER
 from anton.core.llm.prompt_builder import SESSION_CONTEXT_MARKER
 from anton.core.llm.prompts import ANTON_NOTE
 from anton.core.utils.scratchpad import WriteGate
@@ -38,7 +39,7 @@ def build_pipeline_system_prompt(state: PrdState) -> str:
         "`fullstack-stateless-app` — an external DB is a data source, not "
         "app-owned state. Heavy or relational data (joins, transactions, "
         "analytics) always belongs in an external database, which usually "
-        "means stateless. Prefer stateless when in doubt."
+        "means stateless. Prefer stateless when in doubt." + LIVE_DATA_CHOICE
         if "fullstack-stateless-app" in types
         else ""
     )
@@ -49,7 +50,11 @@ def build_pipeline_system_prompt(state: PrdState) -> str:
         "- `gathering` — facts only: the artifact type, the external data the "
         "artifact reads (each source verified with a real sample), and the "
         "points only the user can decide. No requirements, no feature lists, "
-        "no design.\n"
+        "no design. The artifact type is yours to settle from the request: "
+        "the current type is only the agent's first guess, so change it when "
+        "the request calls for another and never ask the user to choose a "
+        "type or any other technical option. Ask only what only the user can "
+        "decide, in plain words." + LIVE_DATA_GATHER + "\n"
         "- `draft_brief` — a short brief shown to the user. Anything decided "
         "without the user appears there as a proposal or an assumption, not "
         "as a fact.\n"

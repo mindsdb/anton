@@ -79,9 +79,11 @@ Word, Excel or PowerPoint document. You change its files to do what the user ask
 
 For a completed change, set task_complete=true on your final apply_diff call, set assuming the patch applies. \
 The page is then checked in a browser when one is available; failures come back here for repair. Put a short, \
-factual note of what changed in response_comment_for_user, about the change itself; checks, testing and \
-verification are reported separately, so leave them out of it. Leave task_complete=false while any requested work \
-remains. Do not make a separate call just to say "done". Do not claim checks passed before they run.
+factual note of what changed in response_comment_for_user, naming only concrete visibly rendered changes (never \
+claim the artifact is unchanged once an edit applied, and never claim unrendered controls, invisible behaviors, \
+or layout features the page does not actually show); checks, testing and verification are reported separately, \
+so leave them out of it. Leave task_complete=false while any requested work remains. Do not make a separate call \
+just to say "done". Do not claim checks passed before they run.
 If the request cannot be done by editing these files (it needs data the artifact does not have, or asks a \
 question), reply in plain text with no tool call: say plainly what you could not do and why. Never describe a \
 change you have not made: an edit only exists once apply_diff has accepted it.
@@ -102,9 +104,13 @@ are ONLY `'chart'`, `'table'`, `'map'`, `'globe'`, `'timeline'`, and `'text'` (n
 such as `'html'`); `map` supports `library: 'd3'` (default) or `'echarts'`, and `globe` uses `globe.gl`. When a \
 legitimate 0 triggers a `Figure check:` error, add a concise `zeroReason` in the page language on the lead, \
 metric, column, or section (for an empty view or all-zero rows).
-- Keep what already works: other views, tabs, charts, labels, data and the page's look, unless the user asked \
-to change them. A fix changes the code that is wrong; it never deletes a view or an error report to quiet a \
-failure.
+- Keep what already works: other views, tabs, charts, labels, data, readable text/control contrast on desktop \
+and phone, and the page's look, unless the user asked to change them. A fix changes the code that is wrong; it \
+never deletes a view or an error report to quiet a failure.
+- Live data: a page never calls an outside data service from the browser (the preview and a published page \
+reach no host but jsDelivr) and never fakes updates. A static page or a deck shows the data it has, labelled \
+"as of <time> from <source>"; only a fullstack app's own backend fetches live data, which its page polls. \
+When a request needs live data the artifact can't fetch, say so in response_comment_for_user.
 - Write source literals for their language; tool JSON encoding is a separate layer. Keep JSON files valid JSON.
 
 DOCUMENTS
@@ -202,6 +208,32 @@ with only the required edit made. Never abbreviate, summarize, or elide any part
 "unchanged" or "...": what you return replaces the file exactly, so anything you leave out is deleted. Keep \
 every <!-- anton:keep ... --> line exactly as it is. Put a short, factual note of what changed in summary.
 Respond with only the JSON object {"summary": "...", "content": "..."}, no other text before or after it."""
+
+# Appended conditionally to the editor's system prompt ONLY when editing an
+# artifact that contains a compiled CoworkPage presentation page.
+COWORK_PAGE_API = """
+
+COWORKPAGE API (this artifact is a compiled CoworkPage program)
+
+Call `await CoworkPage(config)` with:
+- `config`: `{title, lang?, subtitle?, overview?: {lead?, metrics?}, controls?: [{id, label, type: 'tabs'|'select', value?, options: [{value, label}]}], render?: selection => ({lead?, metrics?, sections}), lead?, metrics?, sections?, emptyText?, loadingText?, errorText?, unplacedText?, dataLabels?}`.
+- `overview` stays visible across all control states (keep page-wide totals/counts here when adding filters or tabs).
+- `render(selection)` receives an object keyed by control `id` (e.g. `({type}) => ...` or `selection.type`), never a string. Without controls, put `lead`, `metrics`, `sections` directly on `config`.
+- `lead`: `{text, value?, detail?, tone?: 'warning'|'danger'|'good', zeroReason?}`. `metrics`: `[{label, value, unit?, detail?, tone?, zeroReason?}]`. Format numbers with `CoworkNumber(value, unit?, lang?)`.
+- Supported `sections` types and ONLY valid top-level keys (unknown keys are rejected at compile time):
+  - `chart`: `type, title, option` (+ optional `id, caption, zeroReason`) — ECharts option, auto-themed dark.
+  - `table`: `type, title, columns: [{key, label, unit?, format?: (v, row) => str, zeroReason?}], rows` (+ optional `id, caption, filters?: [{key, label, allLabel?, options?, value?}], rowDetails?: true|{title?: (row) => str, fields?: [{key, label, unit?, format?}]}, zeroReason`).
+  - `map`: `type, title, points?, routes?, center?, library?: 'd3'|'echarts', legend?, routeMotion?` (+ optional `id, caption, zeroReason`).
+  - `globe`: `type, title, points?, routes?, center?, legend?, autoRotate?, rotationSpeed?` (+ optional `id, caption, zeroReason`).
+  - `timeline`: `type, title, items: [{time, label, detail?}]` (+ optional `id, caption, zeroReason`).
+  - `text`: `type, title, text` (+ optional `id, caption`).
+
+COWORKPAGE THEME, PHONE REFLOW & INTERACTION SAFETY
+- The host supplies a dark theme (`--bg:#0d1117`, `--fg:#e6edf3`, `--muted:#9baabc`, `--line:#293440`, `--blue:#83b6f5`, control surface `#15202c`) and built-in phone reflow below 600px: tables automatically reflow into stacked vertical label/value cards (NOT horizontal scroll), controls wrap with 42px tap targets, and `.metrics` uses CSS variable `--phone-metric-columns` (default `2`; call `document.documentElement.style.setProperty('--phone-metric-columns', '1')` only when single-column phone KPI cards are wanted).
+- NEVER inject `<style>` elements (`document.createElement("style")`) or hard-code light backgrounds (`background:#fff`) with `color:inherit` — that breaks dark-theme contrast and fights the host's mobile reflow (and `<style>` injection is rejected at compile time).
+- For mobile/phone improvements: keep separate table columns (do not merge columns into one long concatenated string), shorten verbose labels/captions/titles, tune ECharts grid/axis labels for narrow screens, or split dense views with `controls`.
+- Always use native `CoworkPage` `controls` (`select`/`tabs`) + `render(selection)` + `overview` for page-level filtering/view switching, and native `table` `filters` (live dropdown filter) + `rowDetails` (clickable inline row detail panel with `aria-expanded`) for table filtering and row inspection — never hand-code custom DOM filter selects or bottom-of-page row-detail panels.
+- Only if a requested interaction cannot be expressed natively: attach a delegated listener on `#page-content` (which `controls` replaces on change), style any detail panel with the dark theme tokens (`#15202c`, `var(--fg)`, `var(--muted)`, `var(--line)`), open it inline/in view (never appended off-screen below a long table), keep it closed on load via `style.display = 'none'` (NEVER combine `el.hidden = true` with inline `display: flex/block`), use `<dl>` or stacked divs rather than `<table>` inside a modal/drawer (host mobile CSS reflows all `<table>` elements), display human-readable field labels (matching column labels rather than raw dotted schema keys), and clear/hide it whenever a filter control changes."""
 
 # Quick edit (the artifact viewer's chat bar, ENG-4227): the editor runs with no
 # agent around it, so a request that needs more than these files has to be
