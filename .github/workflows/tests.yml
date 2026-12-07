@@ -78,6 +78,36 @@ jobs:
           ANTON_REQUIRE_SANDBOX_PACKAGES: "1"
         run: uv run --locked --group dev --group scratchpad pytest tests/test_reading_files_skill.py tests/test_image_smoke.py tests/test_artifact_editor_ooxml.py -v -rs
 
+  native-browser:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.11.30"
+          python-version: "3.12"
+      - name: Install the pinned Electron binary
+        working-directory: ${{ runner.temp }}
+        run: |
+          case "$(uname -m)" in
+            arm64) arch=arm64; digest=4d7c429064087a47b855d9bd06c76ead4819b7f02b385de232d4a5c37ecef55f ;;
+            x86_64) arch=x64; digest=d87323533cc8750ef177e5b48058f7a8b381f677d4e103cc63360006c08829c2 ;;
+            *) exit 1 ;;
+          esac
+          curl --fail --location --retry 3 --output electron.zip "https://github.com/electron/electron/releases/download/v45.2.3/electron-v45.2.3-darwin-$arch.zip"
+          echo "$digest  electron.zip" | shasum -a 256 -c -
+          ditto -x -k electron.zip html-lint-electron
+          binary="$RUNNER_TEMP/html-lint-electron/Electron.app/Contents/MacOS/Electron"
+          test -x "$binary"
+          echo "ANTON_HTML_LINT_BROWSER=$binary" >> "$GITHUB_ENV"
+      - name: Exercise HTML checks and refusal on a host without Landlock
+        run: |
+          uv run --locked --group dev pytest -v tests/test_html_lint.py tests/test_tool_handlers_html_lint.py \
+            tests/test_landlock_launcher.py::test_the_launcher_refuses_where_landlock_is_unavailable \
+            --junitxml="$RUNNER_TEMP/native.xml"
+          python3 -c 'import sys, xml.etree.ElementTree as ET; sys.exit(bool(ET.parse(sys.argv[1]).findall(".//testcase/skipped")))' "$RUNNER_TEMP/native.xml"
+
   windows-installer:
     runs-on: windows-latest
     timeout-minutes: 30
@@ -96,7 +126,7 @@ jobs:
   # Preserve the required check name, and fail even if a dependency was skipped.
   run-tests:
     if: always()
-    needs: [unit-tests, stub-e2e, sandbox-packages, windows-installer]
+    needs: [unit-tests, stub-e2e, sandbox-packages, native-browser, windows-installer]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -105,9 +135,11 @@ jobs:
           UNIT_RESULT: ${{ needs.unit-tests.result }}
           E2E_RESULT: ${{ needs.stub-e2e.result }}
           SANDBOX_RESULT: ${{ needs.sandbox-packages.result }}
+          BROWSER_RESULT: ${{ needs.native-browser.result }}
           WINDOWS_RESULT: ${{ needs.windows-installer.result }}
         run: |
           test "$UNIT_RESULT" = success &&
           test "$E2E_RESULT" = success &&
           test "$SANDBOX_RESULT" = success &&
+          test "$BROWSER_RESULT" = success &&
           test "$WINDOWS_RESULT" = success
