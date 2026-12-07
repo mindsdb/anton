@@ -674,6 +674,30 @@ STATIC_GENERATE_ARTIFACT_TOOL = _single_call(STATIC_GENERATE_ARTIFACT_TOOL)
 CREATE_ARTIFACT_TOOL = _registration_only(CREATE_ARTIFACT_TOOL)
 STATIC_CREATE_ARTIFACT_TOOL = _registration_only(STATIC_CREATE_ARTIFACT_TOOL)
 
+_NO_LAUNCH_AFTER_GENERATE = "\nDo NOT call `launch_backend`"
+
+
+def published_apps_generate_tool(tool: ToolDef) -> ToolDef:
+    """A fullstack `generate_artifact` variant where the user cannot open a backend the session
+    starts (`ChatSessionConfig.app_backends_reachable` is False): `launch_backend` is not offered
+    there, so no text names it, and the app reaches the user through its published preview."""
+    prompt = tool.prompt
+    if prompt and _NO_LAUNCH_AFTER_GENERATE in prompt:
+        prompt = cut_spans(prompt, (_NO_LAUNCH_AFTER_GENERATE, None, ""))
+    return replace(
+        tool,
+        description=cut_spans(
+            tool.description,
+            (
+                " launches and health-checks `/api/health` (do NOT call `launch_backend` afterwards)",
+                ".",
+                " checks that the backend answers `/api/health`; the user opens the app in the "
+                "artifact card's preview once it is published after the turn",
+            ),
+        ),
+        prompt=prompt,
+    )
+
 
 def without_display(tool: ToolDef) -> ToolDef:
     """`tool` with `display` (inline artifacts and widgets) left out (ENG-4684).

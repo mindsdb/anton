@@ -160,6 +160,7 @@ from anton.core.tools.tool_defs import (
     UPDATE_ARTIFACT_METADATA_TOOL,
     lean_scratchpad_description,
     lean_tool_description,
+    published_apps_generate_tool,
     scratchpad_tool as _scratchpad_tool_def,
     ToolDef,
     without_display,
@@ -3906,6 +3907,8 @@ class ChatSession:
             if fullstack:
                 create = CREATE_ARTIFACT_TOOL if direct else CREATE_ARTIFACT_TOOL_NO_DIRECT_REPORTS
                 generate = GENERATE_ARTIFACT_TOOL if direct else GENERATE_ARTIFACT_TOOL_NO_DIRECT_REPORTS
+                if not self._app_backends_reachable:
+                    generate = published_apps_generate_tool(generate)
             else:
                 create = STATIC_CREATE_ARTIFACT_TOOL if direct else STATIC_CREATE_ARTIFACT_TOOL_NO_DIRECT_REPORTS
                 generate = (STATIC_GENERATE_ARTIFACT_TOOL if direct

@@ -18,6 +18,7 @@ from .prompts import (
     ARTIFACTS_PROMPT_PUBLISHED_APPS,
     BASE_VISUALIZATIONS_PROMPT,
     BACKEND_GENERATION_PROMPT,
+    BACKEND_GENERATION_PROMPT_PUBLISHED_APPS,
     CHAT_SYSTEM_PROMPT,
     CONVERSATION_DISCIPLINE_ACT_FIRST,
     CONVERSATION_DISCIPLINE_ASK_FIRST,
@@ -567,7 +568,8 @@ class ChatSystemPromptBuilder:
         # Short pointer only — the full backend/fullstack contract lives in the
         # built-in `build-fullstack-backend` skill (recalled on demand).
         if fullstack_offered:
-            prompt += "\n\n" + BACKEND_GENERATION_PROMPT
+            prompt += "\n\n" + (BACKEND_GENERATION_PROMPT if app_backends_reachable
+                                else BACKEND_GENERATION_PROMPT_PUBLISHED_APPS)
 
         tool_prompts = self._build_tool_prompts_section(tool_defs)
         if tool_prompts:
