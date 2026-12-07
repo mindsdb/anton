@@ -3,6 +3,8 @@ import sys
 import threading
 from pathlib import Path
 
+import pytest
+
 import anton_state
 from anton.core.artifacts import backend_launcher
 from anton.core.artifacts.backend_launcher import (
@@ -365,6 +367,7 @@ async def test_a_launched_backend_leaves_no_bytecode_in_the_artifact_folder(tmp_
     assert list(tmp_path.rglob("*.pyc")) == []
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no O_NOFOLLOW; the host follows links there (anton.utils.nofollow)")
 async def test_a_backend_log_link_planted_by_agent_code_is_not_written_through(tmp_path):
     """The host appends to backend.log; a link there must not send that write elsewhere."""
     folder = tmp_path / "artifacts" / "app"
@@ -382,6 +385,7 @@ async def test_a_backend_log_link_planted_by_agent_code_is_not_written_through(t
     assert outside.read_text() == "untouched"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no O_NOFOLLOW; the host follows links there (anton.utils.nofollow)")
 async def test_under_the_seatbelt_sandbox_a_linked_artifact_folder_is_not_written_through(tmp_path):
     """Without a sandbox the host follows a linked artifact folder, as it always
     has (test_host_writes_refuse_links); under one it refuses it."""
