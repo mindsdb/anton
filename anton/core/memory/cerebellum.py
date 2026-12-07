@@ -139,22 +139,13 @@ _DIFF_SYSTEM_PROMPT = (
 
 
 _DIFF_USER_TEMPLATE = """\
-The agent just executed the following scratchpad cells in a single turn. For each cell, you see:
-- The agent's stated intent (the `one_line_description` field on the tool call)
-- The actual result (stdout, stderr, error)
-
-Identify any *generalizable* lessons from these executions that a future code-writing agent should know to avoid the same trap. Be specific and actionable. Skip cells where everything went fine — only report lessons from genuine divergences.
+Review these scratchpad cells (intent vs actual outcome) and extract only generalizable, \
+actionable lessons (< 25 words each) from genuine failures or divergences. Return an empty \
+list if everything went fine or nothing generalizes across sessions.
 
 Cells:
 
 {cells_block}
-
-Rules:
-- Only report a lesson if the cell genuinely failed or diverged from its stated intent. If everything went fine, return an empty list.
-- Lessons should be generalizable, not session-specific. "Use low_memory=False with mixed-dtype CSVs" is good. "The file sales_q3.csv had a problem on line 12000" is bad.
-- Prefer fewer, more reusable lessons over many narrow ones.
-- Do NOT invent lessons that aren't supported by the cell evidence.
-- Each lesson should be one sentence, ideally under 25 words.
 """
 
 
