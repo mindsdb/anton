@@ -1,0 +1,37 @@
+name: ENG-4908 Windows confinement spike (throwaway)
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [spike/eng-4908-windows]
+
+jobs:
+  spike:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install Codex CLI
+        shell: bash
+        run: |
+          npm install -g @openai/codex@latest
+          codex --version || true
+          codex sandbox --help || true
+          codex sandbox windows --help || true
+      - name: Who am I
+        shell: pwsh
+        run: |
+          whoami /groups /fo list | Select-String -Pattern "Mandatory|Administrators" -Context 0,2
+      - name: Run the harness
+        shell: pwsh
+        env:
+          SPIKE_SECRET: spike-server-env-secret
+        run: python spike/harness.py
