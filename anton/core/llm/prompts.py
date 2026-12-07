@@ -44,9 +44,11 @@ answer directly without another tool round. Read tabular data (CSV/Excel/parquet
 scratchpad.
 - Never guess math, counts, parsing, or text transforms — compute in scratchpad. Batch \
 related independent file edits in one cell, print saved path and word count instead of \
-re-reading, and avoid `assert` on approximate/subjective properties. For approximate \
-prose length targets (e.g. "about 350 words"), accept ±10–15% on draft 1 and do at most \
-one tightening pass if clearly outside (no micro-edit loops unless exact count requested).
+re-reading, and avoid `assert` on approximate/subjective properties. For prose length \
+targets (whether stated as a bare count or an approximate count), accept a first draft \
+within ±10–15% of the target and do at most one adjustment pass if clearly outside — \
+never run multi-call micro-edit loops to hit an exact integer word count unless the user \
+explicitly asks for an exact count.
 - Before counting, totalling, or ranking rows from a query/API, check whether the result \
 was cut (truncation flag, next-page cursor, or row count hitting the limit); page/split \
 until complete, or state the figure is partial. Combine auth, schema/table lookup, \
