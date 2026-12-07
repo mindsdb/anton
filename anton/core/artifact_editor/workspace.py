@@ -650,6 +650,11 @@ class ArtifactWorkspace:
             pages = []
         return pages[0] if len(pages) == 1 else "index.html"
 
+    @staticmethod
+    def is_component_html(text: str) -> bool:
+        """True when ``text`` is an HTML page compiled from a CoworkPage presentation program."""
+        return _component_bounds(text) is not None
+
     def _check_read(self) -> None:
         if self.sandbox is not None and not self.sandbox.allows_read(self.folder):
             raise WorkspaceError("this artifact is outside the files this conversation may read")

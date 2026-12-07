@@ -32,6 +32,7 @@ from anton.core.utils.scratchpad import WriteGate
 from anton.utils.datasources import scrub_output
 from anton.utils.nofollow import read_text_nofollow, relative_parts, write_text_nofollow
 
+from anton.core.artifacts.presentation_guidance import is_presentation_request
 from . import attachments, engine, prompts, verifiers
 from .discovery import checkpoint as cp
 from .discovery.orchestrator import CANCELLED, run_discovery
@@ -1048,7 +1049,8 @@ def _read_frontend_html(state: GenState, written: list[str]) -> str | None:
 
 
 def _adopt_entry_as_primary(state: GenState, entry_file: Path) -> None:
-    """Point the html-app's primary at the page its build wrote and checked.
+    """Point the artifact's primary at the page its build wrote and checked
+    (an html-app's page, or a full-stack app's static/index.html).
 
     The model may have named the file differently — bring metadata in line
     with the fact, or the renderer opens the wrong file. Only for the page
@@ -1101,6 +1103,7 @@ async def _gen_verify_frontend(
             user_language=state.user_language,
             project_rules=state.project_rules,
             artifact_skills=state.artifact_skills,
+            presentation=is_presentation_request(state.user_request, state.agent_understanding),
         )
     verdict = None  # guards the terminal message when no attempt ever verified
     # The loop's failure reason (round budget, no tool calls) is kept separately:
@@ -1209,6 +1212,8 @@ async def _gen_verify_frontend(
                     verifiers.contract_operations(state.api_spec)
                 ) if state.is_fullstack else None,
                 live_app=state.is_fullstack and _runs_live_apps(state),
+                presentation=not state.is_fullstack
+                and is_presentation_request(state.user_request, state.agent_understanding),
                 geography=generated_requirement(state, entry_file),
             )
             if verdict.ok and not state.is_fullstack:
@@ -1254,8 +1259,9 @@ async def _gen_verify_frontend(
             errors=list(verdict.errors), warnings=list(verdict.warnings),
         )
         if verdict.ok:
-            if not state.is_fullstack:
-                _adopt_entry_as_primary(state, entry_file)
+            # A full-stack app's too: one registered as a page keeps the
+            # page's "index.html", which names nothing beside static/.
+            _adopt_entry_as_primary(state, entry_file)
             state.record("verify_frontend", "ok", "; ".join(verdict.warnings))
             state.verify_warnings.extend(f"frontend: {w}" for w in verdict.warnings)
             return None
@@ -1450,12 +1456,15 @@ async def _run_and_verify_app(state: GenState) -> "str | object | None":
             port = launch["port"]
             state.app_port = port
             state.app_url = launch.get("url") or f"http://127.0.0.1:{port}"
+            from anton.core.artifacts.backend_launcher import app_backends_reachable
             from anton.core.tools.tool_handlers import resolve_artifact_store
 
+            reachable = app_backends_reachable(state.session)
             store = resolve_artifact_store(state.session)
-            if store is not None:
+            # A pod-local port in metadata makes org-mode cowork-server refuse the preview.
+            if store is not None and reachable:
                 store.update(state.slug, port=port)
-            state.record("run_app", "done", f"port {port}")
+            state.record("run_app", "done", f"port {port}" if reachable else "started in the pod")
             state.step_started("verify_fullstack", attempt=attempt)
             probe_err = await _probe_app(state, port)
             if probe_err is None:
@@ -1466,7 +1475,7 @@ async def _run_and_verify_app(state: GenState) -> "str | object | None":
                 if live_err is not None:
                     state.error = live_err
                     return live_err
-                state.record("verify_fullstack", "ok", f"port {port}")
+                state.record("verify_fullstack", "ok", f"port {port}" if reachable else "in the pod")
                 return None
             state.record("verify_fullstack", "fail", probe_err)
             problem = probe_err
@@ -1841,6 +1850,8 @@ def _result_shell(state: GenState, *, built: bool = False) -> dict:
     """The fields a generated, not-launched or budget-stopped result
     carries. `built` is true only for a result that built a page
     (`_finish`)."""
+    from anton.core.artifacts.backend_launcher import app_backends_reachable
+
     shell = {
         "files_written": state.files_written,
         # Generation input, not output: it physically sits in the artifact folder
@@ -1874,7 +1885,7 @@ def _result_shell(state: GenState, *, built: bool = False) -> dict:
     # entry point of a fullstack app: the
     # port was in the trace, the URL nowhere, and the system prompt's "prefer
     # the url the launch step returned" had nothing to prefer.
-    if state.app_url:
+    if state.app_url and app_backends_reachable(state.session):
         shell["url"] = state.app_url
         if state.app_port is not None:
             shell["port"] = state.app_port

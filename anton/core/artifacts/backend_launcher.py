@@ -7,8 +7,8 @@ session that created them has ended.
 
 The helper owns: requirements.txt install into the scratchpad venv, free
 port discovery, subprocess spawn with PR_SET_PDEATHSIG on Linux, HTTP/TCP
-readiness probe, and idempotent reaping of any previously-tracked process
-for the same slug. It does NOT own: artifact metadata writes (caller
+readiness probe, and stopping the folder's previous backend (tracked by the
+caller or named in the folder's backend record, see backend_record.py). It does NOT own: artifact metadata writes (caller
 updates `metadata.json.port` if appropriate), `--port`-flag protocol on
 the backend script (assumed; callers wanting a different protocol should
 build their own launcher).
@@ -16,6 +16,7 @@ build their own launcher).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import re
@@ -26,9 +27,13 @@ import sys
 import tempfile
 import urllib.error
 import urllib.request
+import weakref
 from pathlib import Path
 from typing import Any, Protocol
 
+import psutil
+
+from anton.core.artifacts import backend_record
 from anton.core.artifacts.file_io import artifact_io_paths
 from anton.core.artifacts.store import BACKEND_LOG_FILENAME
 from anton.core.backends.seatbelt import seatbelt_of
@@ -46,6 +51,23 @@ from anton.utils.nofollow import open_append_nofollow, read_bytes_nofollow, rela
 
 
 _log = logging.getLogger(__name__)
+
+# Told to the agent about a full-stack app that declares saved connections,
+# where the app reaches the user only once published: the publisher sends a
+# connection's credentials only after a person approves them for that app.
+CONNECTIONS_NEED_APPROVAL = (
+    "This app uses saved connections. Their credentials are sent only with the user's approval, so the app "
+    "appears in the preview after the user publishes it from the artifact card and approves its connections, "
+    "unless they approved them for this app before. Tell the user that."
+)
+
+
+def app_backends_reachable(session) -> bool:
+    """Whether the user's browser can open a backend this session starts
+    (`ChatSessionConfig.app_backends_reachable`). A session object without
+    the attribute (a test double) counts as reachable."""
+    return getattr(session, "_app_backends_reachable", True) is not False
+
 
 # What this launcher answers on a sandboxed deployment with live apps on.
 SLOT_ONLY_MESSAGE = (
@@ -319,6 +341,16 @@ class ScratchpadPoolLike(Protocol):
     #     async install_packages(packages: list[str]) -> str
 
 
+# One lock per artifact folder and event loop. On the desktop the agent's turn
+# and the preview's auto-launch share one loop, and without the lock both could
+# stop nothing (no record yet) and start a backend each, or run two installs
+# into the same venv. asyncio.Lock binds to the loop that first waits on it,
+# hence one table per loop.
+_FOLDER_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
 #: How much of the backend log's end is read for its tail.
 LOG_TAIL_WINDOW = 256 * 1024
 
@@ -351,6 +383,82 @@ def _scrubbed_log_tail(log_fd: int) -> str:
     return scrub_output(data.decode("utf-8", errors="replace"))[-2000:]
 
 
+def _folder_lock(folder: Path) -> asyncio.Lock:
+    # A lock that was waited on keeps a reference to its loop, so the weak key
+    # alone never drops a closed loop's table.
+    for loop in [loop for loop in _FOLDER_LOCKS if loop.is_closed()]:
+        _FOLDER_LOCKS.pop(loop, None)
+    locks = _FOLDER_LOCKS.setdefault(asyncio.get_running_loop(), {})
+    return locks.setdefault(str(folder.resolve()), asyncio.Lock())
+
+
+async def _stop_previous(slug: str, folder: Path, tracked_backends: dict[str, dict]) -> None:
+    """Stop the folder's previous backend: the one this caller tracks, and the
+    one the folder's record names, which another session may have started."""
+    # The dict is the caller's, so its entry may not hold a real process.
+    prev = tracked_backends.pop(slug, None)
+    prev = prev if isinstance(prev, dict) else {}
+    prev_proc = prev.get("proc")
+    targets: list[tuple[psutil.Process, int | None]] = []
+    # asyncio has not reaped a process whose returncode is still None, so its
+    # pid cannot belong to anything else yet.
+    if prev_proc is not None and getattr(prev_proc, "returncode", 0) is None:
+        try:
+            targets.append((psutil.Process(prev_proc.pid), prev.get("port")))
+        except psutil.NoSuchProcess:
+            pass
+        except (psutil.Error, TypeError, ValueError) as exc:
+            _log.warning("cannot stop the tracked backend of %s: %s", slug, exc)
+    try:
+        recorded = await asyncio.to_thread(backend_record.find_recorded_process, folder)
+    except Exception as exc:
+        _log.warning("cannot look up the recorded backend of %s: %s", slug, exc)
+        recorded = None
+    if recorded is not None and all(recorded.process.pid != p.pid for p, _ in targets):
+        targets.append((recorded.process, recorded.port))
+    all_stopped = True
+    for process, port in targets:
+        try:
+            stopped = await asyncio.to_thread(backend_record.stop_process_tree, process)
+        except Exception as exc:
+            _log.warning("cannot stop the previous backend of %s (pid %s, port %s): %s", slug, process.pid, port, exc)
+            all_stopped = False
+            continue
+        if not stopped:
+            _log.warning(
+                "previous backend of %s is still running (pid %s, port %s)", slug, process.pid, port
+            )
+            all_stopped = False
+    if isinstance(prev_proc, asyncio.subprocess.Process):
+        with contextlib.suppress(TimeoutError, ProcessLookupError):
+            await asyncio.wait_for(prev_proc.wait(), timeout=1)
+    # Kept when a backend is still running, so the next launch tries again.
+    if all_stopped:
+        backend_record.remove_record(folder)
+
+
+async def _discard_failed(slug: str, folder: Path, proc: asyncio.subprocess.Process, port: int) -> None:
+    """Stop a backend that never got ready, with its children."""
+    stopped = True
+    if proc.returncode is None:
+        try:
+            target = psutil.Process(proc.pid)
+        except psutil.NoSuchProcess:
+            target = None
+        except psutil.Error as exc:
+            _log.warning("cannot stop the failed backend of %s: %s", slug, exc)
+            target, stopped = None, False
+        if target is not None:
+            stopped = await asyncio.to_thread(backend_record.stop_process_tree, target, timeout=2.0)
+    with contextlib.suppress(TimeoutError, ProcessLookupError):
+        await asyncio.wait_for(proc.wait(), timeout=1)
+    if stopped:
+        backend_record.remove_record(folder)
+    else:
+        # Kept so the next launch tries again.
+        _log.warning("failed backend of %s is still running (pid %s, port %s)", slug, proc.pid, port)
+
+
 async def launch_artifact_backend(
     *,
     slug: str,
@@ -364,19 +472,30 @@ async def launch_artifact_backend(
     ds_env: dict[str, str] | None = None,
     health_path: str = "/",
     health_timeout: float = 10.0,
+    reuse_running: bool = False,
 ) -> dict | str:
     """Launch the artifact's backend script in its scratchpad venv.
 
-    Returns a dict `{slug, port, pid, url, log_path, proc}` on success
+    Returns a dict `{slug, port, pid, url, log_path, proc, reused}` on success
     (caller is responsible for persisting `port` to artifact metadata if
     needed). Returns an error string on failure — the prefix tells the
     caller whether the failure is in script resolution, dependency
     install, or runtime readiness.
 
+    `reuse_running` is for a caller that only needs the folder's backend up,
+    such as a preview, rather than a fresh start after a code change: when
+    the folder's recorded backend is still its own and answers on its port,
+    that backend is returned (`reused` True, `proc` None) and nothing is
+    stopped, installed or spawned. Without it, a preview that waited on the
+    folder lock behind the agent's launch would stop the backend the agent
+    has just started.
+
     `tracked_backends` is a dict the caller owns; the launcher stores the
     spawned `asyncio.subprocess.Process` under `slug` and reaps any
     previously-tracked process for the same slug before spawning. The
-    caller is responsible for cleaning the dict on shutdown.
+    folder's backend record is checked as well, so a backend started by
+    another caller or session is stopped too. The caller is responsible for
+    cleaning the dict on shutdown.
 
     `extra_env` is merged over the inherited `os.environ` for the spawned
     process only (e.g. datasource `DS_*` secrets) — it never mutates the
@@ -426,50 +545,116 @@ async def launch_artifact_backend(
 
     # venv_python made the pad, so this only looks it up.
     pad = await scratchpad_pool.get_or_create(slug)
+    async with _folder_lock(folder):
+        if reuse_running:
+            running = await _running_recorded_backend(slug, folder)
+            if running is not None:
+                return running
+        install_error = await _install_requirements(slug, folder, scratchpad_pool)
+        if install_error is not None:
+            return install_error
+        return await _relaunch_locked(
+            slug=slug,
+            folder=folder,
+            script=script,
+            venv_python=venv_python,
+            extra_args=extra_args,
+            extra_env=extra_env,
+            ds_env=ds_env,
+            health_path=health_path,
+            health_timeout=health_timeout,
+            tracked_backends=tracked_backends,
+            scratchpad_pool=scratchpad_pool,
+            inherit_server_env=inherits_server_env(pad),
+            workspace_overlay=workspace_overlay,
+        )
+
+
+async def _running_recorded_backend(slug: str, folder: Path) -> dict | None:
+    """The folder's recorded backend as a launch result, if it is the folder's
+    own and accepts connections on its recorded port."""
+    try:
+        recorded = await asyncio.to_thread(backend_record.find_recorded_process, folder)
+    except Exception as exc:
+        _log.warning("could not look up the running backend of %s: %s", slug, exc)
+        return None
+    if recorded is None or not await asyncio.to_thread(_port_accepts, recorded.port):
+        return None
+    return {
+        "slug": slug,
+        "port": recorded.port,
+        "pid": recorded.process.pid,
+        "url": f"http://127.0.0.1:{recorded.port}",
+        "log_path": str(folder / BACKEND_LOG_FILENAME),
+        "proc": None,
+        "reused": True,
+    }
+
+
+def _port_accepts(port: int) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
+async def _install_requirements(
+    slug: str, folder: Path, scratchpad_pool: ScratchpadPoolLike
+) -> str | None:
+    """Install the folder's requirements.txt into the venv; the error to return, if any."""
     try:
         req_text = read_artifact_text(folder, "requirements.txt", scratchpad_pool)
     except OSError as exc:
         return f"Error: could not read `requirements.txt`: {exc}"
-    if req_text is not None:
-        packages = parse_requirements(req_text)
-        if packages:
-            from datetime import datetime, timezone
+    if req_text is None:
+        return None
+    packages = parse_requirements(req_text)
+    if not packages:
+        return None
+    from datetime import datetime, timezone
 
-            install_result = await pad.install_packages(packages)
-            banner = (
-                f"\n=== requirements.txt install "
-                f"({datetime.now(timezone.utc).isoformat(timespec='seconds')}) ===\n"
-            )
-            try:
-                with _open_backend_log(folder, trusted_root=_trusted_root(scratchpad_pool)) as install_log:
-                    install_log.write(banner.encode("utf-8"))
-                    install_log.write(install_result.encode("utf-8"))
-                    install_log.write(b"\n")
-            except OSError as exc:
-                return f"Error: could not open the backend log: {exc}"
-            if install_result.startswith(
-                ("Install failed", "Install timed out", "Install refused")
-            ):
-                return (
-                    "Error: dependency install failed for `requirements.txt`.\n"
-                    + install_result
-                )
+    pad = await scratchpad_pool.get_or_create(slug)
+    install_result = await pad.install_packages(packages)
+    banner = (
+        f"\n=== requirements.txt install "
+        f"({datetime.now(timezone.utc).isoformat(timespec='seconds')}) ===\n"
+    )
+    try:
+        with _open_backend_log(folder, trusted_root=_trusted_root(scratchpad_pool)) as install_log:
+            install_log.write(banner.encode("utf-8"))
+            install_log.write(install_result.encode("utf-8"))
+            install_log.write(b"\n")
+    except OSError as exc:
+        return f"Error: could not open the backend log: {exc}"
+    if install_result.startswith(("Install failed", "Install timed out", "Install refused")):
+        return "Error: dependency install failed for `requirements.txt`.\n" + install_result
+    return None
 
-    # Reap any previously-tracked backend for this slug before launching
-    # the new one — keeps the call idempotent across hot reloads.
-    prev = tracked_backends.pop(slug, None)
-    if prev is not None:
-        prev_proc = prev.get("proc")
-        if prev_proc is not None and prev_proc.returncode is None:
-            try:
-                prev_proc.terminate()
-                try:
-                    await asyncio.wait_for(prev_proc.wait(), timeout=3)
-                except asyncio.TimeoutError:
-                    prev_proc.kill()
-                    await prev_proc.wait()
-            except ProcessLookupError:
-                pass
+
+async def _relaunch_locked(
+    *,
+    slug: str,
+    folder: Path,
+    script: Path,
+    venv_python: str,
+    extra_args: list[str],
+    extra_env: dict[str, str] | None,
+    ds_env: dict[str, str] | None,
+    health_path: str,
+    health_timeout: float,
+    tracked_backends: dict[str, dict],
+    scratchpad_pool: ScratchpadPoolLike,
+    inherit_server_env: bool,
+    workspace_overlay: dict[str, str] | None,
+) -> dict | str:
+    """Stop the previous backend, spawn, record and health-check the new one.
+
+    Runs under the folder lock through the health check: a second launch of the
+    same folder waits, then stops this backend and starts its own, so exactly
+    one runs at the end even though two were started.
+    """
+    await _stop_previous(slug, folder, tracked_backends)
 
     # Bind-and-close to discover a free port. There is a TOCTOU window
     # before the backend picks it up — acceptable in single-user dev.
@@ -481,7 +666,7 @@ async def launch_artifact_backend(
     env = build_backend_env(
         extra_env,
         ds_env,
-        inherit_server_env=inherits_server_env(pad),
+        inherit_server_env=inherit_server_env,
         workspace_overlay=workspace_overlay,
     )
     seatbelt = seatbelt_of(scratchpad_pool)
@@ -533,6 +718,13 @@ async def launch_artifact_backend(
             except OSError:
                 pass
 
+        try:
+            await asyncio.to_thread(
+                backend_record.write_record, folder, pid=proc.pid, port=port, script=script
+            )
+        except (OSError, psutil.Error) as exc:
+            _log.warning("could not record backend of %s (pid %s): %s", slug, proc.pid, exc)
+
         # Readiness — try HTTP first, fall back to TCP-connect. HTTP 4xx
         # still counts as "process is alive and answering" → ready.
         loop = asyncio.get_running_loop()
@@ -541,6 +733,9 @@ async def launch_artifact_backend(
         last_err: str | None = None
         while loop.time() < deadline:
             if proc.returncode is not None:
+                # Children it started are no longer its children, so nothing here
+                # can find or stop them.
+                backend_record.remove_record(folder)
                 tail = ""
                 try:
                     tail = await asyncio.to_thread(_scrubbed_log_tail, tail_fd)
@@ -578,15 +773,7 @@ async def launch_artifact_backend(
                     await asyncio.sleep(0.2)
 
         if not ready:
-            try:
-                proc.terminate()
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=2)
-                except asyncio.TimeoutError:
-                    proc.kill()
-                    await proc.wait()
-            except ProcessLookupError:
-                pass
+            await _discard_failed(slug, folder, proc, port)
             tail = ""
             try:
                 tail = await asyncio.to_thread(_scrubbed_log_tail, tail_fd)
@@ -611,6 +798,7 @@ async def launch_artifact_backend(
             "url": f"http://127.0.0.1:{port}",
             "log_path": str(log_path),
             "proc": proc,
+            "reused": False,
         }
     finally:
         os.close(tail_fd)

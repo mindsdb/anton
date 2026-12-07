@@ -1,12 +1,8 @@
 ---
 name: public-data-sources
 description: 'Recall BEFORE fetching public news, market, economic, or world data
-  from the scratchpad. Catalog of free, open, no-API-key data endpoints and URL
-  patterns — news RSS (Google News, Reuters, AP, BBC, NPR), financial/market
-  (yfinance, FRED, CoinGecko), economic/global (World Bank, OECD, exchange rates),
-  and social/sentiment (Reddit, HackerNews) — plus how to layer them for "state of
-  affairs" and country dashboards. When in doubt about where to get free live data,
-  recall it.'
+  in the scratchpad: free no-API-key endpoints for news RSS, yfinance, FRED,
+  CoinGecko, World Bank, OECD, FX, Reddit, and HackerNews.'
 metadata:
   display_name: Public data & world-event sources
   provenance: builtin
@@ -24,7 +20,7 @@ News & current events (via RSS — parse with BeautifulSoup and lxml):
 - Parse a feed with `BeautifulSoup(response.content, "xml")` (needs `lxml`): each `item` has `title`, `link`, `pubDate` and `description`. Store them as a list of dicts for dashboard integration. Don't use feedparser; it is usually not installed.
 
 Financial & market data:
-- yfinance: stocks, ETFs, indices, crypto, forex — historical and real-time. Use tickers like ^GSPC (S&P 500), ^DJI (Dow), ^IXIC (Nasdaq), BTC-USD, etc. It is usually not installed: list `yfinance` in the cell's `packages` array, and it is installed before the cell runs.
+- yfinance: stocks, ETFs, indices, crypto, forex — historical, and quotes as of the moment you fetch them (a page built from them is a snapshot unless a backend refreshes it). Use tickers like ^GSPC (S&P 500), ^DJI (Dow), ^IXIC (Nasdaq), BTC-USD, etc. It is usually not installed: list `yfinance` in the cell's `packages` array, and it is installed before the cell runs.
 - FRED (Federal Reserve): `https://fred.stlouisfed.org/` — macro indicators (GDP, CPI, unemployment, interest rates, money supply). Fetch the CSV directly: `https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}` (no key needed).
 - CoinGecko: `https://api.coingecko.com/api/v3/` — crypto prices, market cap, volume, trending coins. Free, no key.
 

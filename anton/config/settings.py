@@ -171,12 +171,16 @@ class AntonSettings(CoreSettings):
     # every web artifact goes through `generate_artifact`.
     direct_reports: bool = True
 
+    # True sends the lean system prompt and short tool descriptions: general
+    # guidance cut to a short header, the artifact sections and every tool kept.
+    lean_prompt: bool = False
+
     disable_autoupdates: bool = False
 
     terms_consent: bool = False
     first_run_done: bool = False
 
-    # Analytics — anonymous usage events (set ANTON_ANALYTICS_ENABLED=false to opt out)
+    # Set ANTON_ANALYTICS_ENABLED=false to stop the agent's usage events.
     analytics_enabled: bool = True
     analytics_url: str = "https://x6nik28qi6.execute-api.us-east-2.amazonaws.com/default/zoomInfoCollector"
 
