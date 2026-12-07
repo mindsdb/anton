@@ -150,6 +150,8 @@ def test_cowork_page_ignores_an_unknown_key_that_is_not_a_misspelling(extra):
 @pytest.mark.parametrize(("section", "typo", "meant"), [
     ("{type: 'table', title: 'X', columns: [], rows: [], rowDetail: true}", "rowDetail", "rowDetails"),
     ("{type: 'chart', title: 'C', options: {series: []}}", "options", "option"),
+    ("{type: 'table', title: 'X', columns: [], rwos: []}", "rwos", "rows"),
+    ("{type: 'table', title: 'X', columns: [], Rows: []}", "Rows", "rows"),
 ])
 def test_cowork_page_rejects_a_misspelled_key_and_names_the_right_one(section, typo, meant):
     with pytest.raises(ValueError, match=rf"'{typo}'.*did you mean '{meant}'"):

@@ -486,6 +486,16 @@ def _has_injected_style(tokens: list[tuple[str, str]]) -> bool:
     return False
 
 
+def _misspelled_key(key: str, allowed: frozenset[str]) -> str | None:
+    """The allowed key `key` most likely misspells, or None."""
+    def ratio(candidate: str) -> float:
+        return difflib.SequenceMatcher(None, key.lower(), candidate.lower()).ratio()
+
+    best = max(sorted(allowed), key=ratio)
+    # One wrong letter in a 4-letter key like `rows` scores 0.75, and an ignored `rows` renders an empty table.
+    return best if ratio(best) >= (0.75 if len(best) <= 4 else 0.8) else None
+
+
 def _compares_selection(program):
     """render(selection) used as a string: every control would show the same view."""
     head = r"render\s*[:=]\s*(?:function\s*)?\(?\s*([A-Za-z_$][\w$]*)\s*\)?\s*(?:=>|\{)"
@@ -553,14 +563,14 @@ def document(program):
             f"Unsupported CoworkPage section type {bad_types[0]!r}: supported types are "
             "'chart', 'table', 'map', 'globe', 'timeline', and 'text'."
         )
-    # Only a near-miss of a real key fails: other extra keys were always ignored, and rejecting them costs a repair.
+    # Only a near-miss of a real key fails; rejecting other extra keys would cost a repair for no gain.
     for sec_type, bad_list in unknown_keys:
         allowed = _COWORK_SECTION_ALLOWED_KEYS[sec_type]
         for key in bad_list:
-            match = difflib.get_close_matches(key, allowed, n=1, cutoff=0.8)
-            if match:
+            meant = _misspelled_key(key, allowed)
+            if meant:
                 raise ValueError(
-                    f"Unsupported key {key!r} on CoworkPage {sec_type!r} section: did you mean {match[0]!r}? "
+                    f"Unsupported key {key!r} on CoworkPage {sec_type!r} section: did you mean {meant!r}? "
                     f"Valid keys for {sec_type!r} are {', '.join(sorted(allowed))}."
                 )
     if _has_injected_style(tokens):
