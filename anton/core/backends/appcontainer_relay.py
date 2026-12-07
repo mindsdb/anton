@@ -72,22 +72,25 @@ def serve(tag):
                 tcp.shutdown(socket.SHUT_WR)
             except OSError:
                 pass
+            down.close()
 
-    threading.Thread(target=pump_down, daemon=True).start()
+    # Each end closes only what its own thread uses: closing a handle another
+    # thread is blocked on makes Windows reset the connection.
+    downward = threading.Thread(target=pump_down, daemon=True)
+    downward.start()
     try:
         while True:
-            chunk = tcp.recv(65536)
+            chunk = memoryview(tcp.recv(65536))
             if not chunk:
                 break
-            up.write(chunk)
+            while chunk:
+                chunk = chunk[up.write(chunk):]
     except OSError:
         pass
     finally:
-        for end in (up, tcp, down):
-            try:
-                end.close()
-            except OSError:
-                pass
+        up.close()
+        downward.join(timeout=30)
+        tcp.close()
 
 
 control = open(control_name, "rb", buffering=0)
@@ -230,7 +233,8 @@ class Relay:
             finally:
                 pipes.close(down)
 
-        threading.Thread(target=pump_down, daemon=True).start()
+        downward = threading.Thread(target=pump_down, daemon=True)
+        downward.start()
         try:
             while chunk := pipes.read(up):
                 conn.sendall(chunk)
@@ -238,4 +242,11 @@ class Relay:
             pass
         finally:
             pipes.close(up)
+            # A half-close, so what was sent arrives before the end: closing the
+            # socket while pump_down waits on it would reset the connection.
+            try:
+                conn.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+            downward.join(timeout=30)
             conn.close()
