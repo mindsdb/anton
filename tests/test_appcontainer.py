@@ -91,6 +91,25 @@ def test_wrap_starts_the_launcher_in_isolated_mode(layout, monkeypatch):
     assert granted and all(rights == "RX" for _, rights in granted)
 
 
+def test_a_venv_program_gets_the_startup_hook(tmp_path):
+    venv = tmp_path / "venv"
+    site = venv / "Lib" / "site-packages"
+    site.mkdir(parents=True)
+    (venv / "pyvenv.cfg").write_text("home = C:\\Python312\n")
+    appcontainer._install_venv_hook(venv / "Scripts" / "python.exe")
+    assert (site / "_anton_appcontainer_hook.pth").read_text() == "import _anton_appcontainer_hook\n"
+    assert (site / "_anton_appcontainer_hook.py").read_text() == appcontainer.SITECUSTOMIZE
+
+
+def test_the_hook_does_nothing_outside_the_container(monkeypatch):
+    import os as real_os
+
+    monkeypatch.delenv("ANTON_APPCONTAINER_VOLUMES", raising=False)
+    before = real_os.mkdir
+    exec(compile(appcontainer.SITECUSTOMIZE, "hook", "exec"), {})
+    assert real_os.mkdir is before
+
+
 def test_a_venv_program_gets_its_base_python_granted(tmp_path):
     venv = tmp_path / "venv"
     (venv / "Scripts").mkdir(parents=True)

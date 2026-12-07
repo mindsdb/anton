@@ -81,7 +81,8 @@ SITECUSTOMIZE = """\
 import os as _os
 import sys as _sys
 
-if _sys.platform == "win32":
+if _sys.platform == "win32" and "ANTON_APPCONTAINER_VOLUMES" in _os.environ and not hasattr(_os, "_anton_container"):
+    _os._anton_container = True
     _mkdir = _os.mkdir
 
     def _inheriting_mkdir(path, mode=0o777, *, dir_fd=None):
@@ -131,6 +132,12 @@ VOLUMES_ENV = "ANTON_APPCONTAINER_VOLUMES"
 
 STARTUP_DIR = "python-startup"
 
+#: The same hook, installed into the program's venv. pip builds a package in a
+#: process whose PYTHONPATH it sets itself, so the hook on PYTHONPATH doesn't
+#: reach it; a venv's .pth files run in every process that uses the venv. The
+#: hook does nothing outside the container: only the launcher sets VOLUMES_ENV.
+VENV_HOOK = "_anton_appcontainer_hook"
+
 
 class AppContainerSandbox(SeatbeltSandbox):
     """The folders one session's agent code may reach on a Windows desktop."""
@@ -172,6 +179,7 @@ class AppContainerSandbox(SeatbeltSandbox):
             raise SeatbeltUnavailable("AppContainer confinement needs Windows, so agent code was not started")
         for folder in _program_dirs(Path(target[0])):
             _grant(folder, READ)
+        _install_venv_hook(Path(target[0]))
         # -I: the launcher runs outside the container, so nothing in the agent's
         # environment or working folder may change what Python it imports.
         return [sys.executable, "-I", "-m", __name__, "--", *target]
@@ -190,6 +198,18 @@ def _program_dirs(program: Path) -> list[Path]:
             # The base python.exe's folder, which holds its standard library too.
             dirs.append(Path(value.strip()))
     return dirs
+
+
+def _install_venv_hook(program: Path) -> None:
+    """Put the startup hook in ``program``'s venv, when it is one."""
+    venv = program.parent.parent
+    site = venv / "Lib" / "site-packages"
+    if not (venv / "pyvenv.cfg").is_file() or not site.is_dir():
+        return
+    module = site / f"{VENV_HOOK}.py"
+    if not module.is_file() or module.read_text(encoding="utf-8") != SITECUSTOMIZE:
+        module.write_text(SITECUSTOMIZE, encoding="utf-8")
+        (site / f"{VENV_HOOK}.pth").write_text(f"import {VENV_HOOK}\n", encoding="utf-8")
 
 
 def _grant(path: Path, rights: str) -> None:
