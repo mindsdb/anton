@@ -376,12 +376,12 @@ RULES: tuple[Rule, ...] = (
          _both(_FRONT_BOTH, "explicit `<body>`")),
     Rule("errors", 'Missing <meta name="viewport" content="width=device-width, initial-scale=1.0">.',
          _both(_FRONT_BOTH, 'name="viewport"')),
-    # Only fetch(). ABSOLUTE URLs in `href`/`src` were dropped from the contract
+    # Only fetch() and new EventSource(). ABSOLUTE URLs in `href`/`src` were dropped from the contract
     # deliberately (I-17): the rule failed two correct artifacts in a row over a
     # link back to a source article and its images, and the retry passed by
     # moving the same URLs into JS strings. Do not restore it without a check
     # that sees the rendered DOM rather than the HTML text.
-    Rule("errors", "Absolute URL is not allowed in fetch(): ...",
+    Rule("errors", "Absolute URL is not allowed in fetch() or new EventSource(): ",
          _both(_FRONT_BOTH, "absolute URL")),
     # ENG-5126: a data service called from the browser, which the preview and
     # a published page block.

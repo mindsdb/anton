@@ -61,16 +61,34 @@ _JSDELIVR_PINNED_PATH = re.compile(
     r"/npm/(?:@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*@[0-9]+\.[0-9]+\.[0-9]+"
     r"(?:/[A-Za-z0-9_-][A-Za-z0-9._-]*)+"
 )
-_ABSOLUTE_FETCH = re.compile(
-    r"""(?<![\w$.])(?:(?:window|self|globalThis)\.)?fetch\s*\(\s*(api\s*\(\s*)?['"]?(https?://[^'"\s)]*)""",
+# The opening of a `fetch(` or `EventSource(` call, up to its first argument.
+# The global is caught bare or as `window.`/`self.`/`globalThis.`;
+# `cache.fetch(` is some object's own method and `prefetch(` another name.
+# `(?=[wsgfE])` holds the first letters, so the engine skips to candidates.
+_CALL_HEAD = (
+    r"""(?=[wsgfE])(?<![\w$.])(?:(?:window|self|globalThis)\.)?"""
+    r"""(?P<name>fetch|EventSource)\s*\(\s*"""
+)
+# A `fetch()` or `new EventSource()` whose first argument is a string or
+# template literal with an absolute http(s) URL, directly or through `api()`.
+_ABSOLUTE_CALL = re.compile(
+    _CALL_HEAD + r"""(?P<api>api\s*\(\s*)?['"`](?P<url>https?://[^'"`\s)]*)""",
     re.I,
 )
 
 
+def _host_is_interpolated(url: str) -> bool:
+    """Whether a template literal builds the host (`https://${host}/x`): such
+    a URL cannot be checked without running the page."""
+    host = re.split(r"[/?#]", url.split("://", 1)[1], maxsplit=1)[0]
+    return "${" in host
+
+
 def _fetch_allowed_absolute(via_api: bool, url: str) -> bool:
-    """Whether an absolute `fetch()` target is a file of an exact-version npm
-    package on jsDelivr, called directly. Scheme and host compare
-    case-insensitively and the path as written, so
+    """Whether an absolute `fetch()` or `new EventSource()` target is a file
+    of an exact-version npm package on jsDelivr, called directly. An
+    interpolated file part (`${name}`) fails: it may become `..`. Scheme and
+    host compare case-insensitively and the path as written, so
     `https://cdn.jsdelivr.net.evil.com/npm/`, `/gh/`, a version range or tag,
     and a path with a `.`/`..` segment or an encoded dot all fail."""
     host_len = len(_JSDELIVR_DATA_HOST)
@@ -166,13 +184,10 @@ _LINK_REL = re.compile(
 # not fetched at all, so a root-relative `href` on them breaks nothing.
 _LOADING_LINK_RELS = frozenset({"stylesheet", "preload", "modulepreload", "prefetch"})
 # A `fetch()` or `new EventSource()` whose first argument is a string literal
-# from the root, i.e. not wrapped in `api()`. The global is caught bare or as
-# `window.`/`self.`/`globalThis.`; `cache.fetch(` is some object's own method
-# and `prefetch(` another name. `(?=[wsgfE])` holds the first letters, so the
-# engine skips to candidates; `re.S` for multi-line template literals.
+# from the root, i.e. not wrapped in `api()`; `re.S` for multi-line template
+# literals.
 _ROOT_RELATIVE_CALL = re.compile(
-    r"""(?=[wsgfE])(?<![\w$.])(?:(?:window|self|globalThis)\.)?"""
-    r"""(?P<name>fetch|EventSource)\s*\(\s*(?P<quote>['"`])(?P<value>/(?![/\\]).*?)(?P=quote)""",
+    _CALL_HEAD + r"""(?P<quote>['"`])(?P<value>/(?![/\\]).*?)(?P=quote)""",
     re.S,
 )
 # The page gets one retry, so the message names enough paths for a page full
@@ -507,9 +522,12 @@ def verify_frontend(
     if is_fullstack and not re.search(r"""<meta[^>]+name=['"]api-base['"]""", html, re.I):
         errors.append('Missing <meta name="api-base" content=""> (required for fullstack frontends).')
 
-    # 4. No absolute URLs in fetch() calls. Only fetch() — a hardcoded host in
-    #    a data call breaks the artifact the moment it is published, because the
-    #    backend it names is the local one.
+    # 4. No absolute URLs in fetch() or new EventSource() calls, in a quoted
+    #    or a template literal. Only these calls — a hardcoded host in a data
+    #    call breaks the artifact the moment it is published: the backend it
+    #    names is the local one, and the artifact hosts' connect-src blocks
+    #    any other host. A template literal that builds the host is skipped:
+    #    it cannot be checked from the text.
     #
     #    Absolute URLs in `href`/`src` are NOT checked at all — not an error and
     #    not a warning. The rule used to cover them and produced two live
@@ -524,8 +542,8 @@ def verify_frontend(
     #
     #    A data file of an exact-version npm package on jsDelivr is the
     #    one absolute URL allowed: the artifact hosts let a page reach it.
-    for m in _ABSOLUTE_FETCH.finditer(html):
-        if _fetch_allowed_absolute(bool(m.group(1)), m.group(2)):
+    for m in _ABSOLUTE_CALL.finditer(html):
+        if _host_is_interpolated(m["url"]) or _fetch_allowed_absolute(bool(m["api"]), m["url"]):
             continue
         if is_fullstack:
             hint = (
@@ -538,7 +556,8 @@ def verify_frontend(
                 f"{_JSDELIVR_PINNED_HINT}; embed other data in the page."
             )
         errors.append(
-            f"Absolute URL is not allowed in fetch(): ...{html[m.start():m.start()+60]!r}. "
+            f"Absolute URL is not allowed in fetch() or new EventSource(): "
+            f"...{html[m.start():m.start()+60]!r}. "
             f"{hint}"
         )
         break
