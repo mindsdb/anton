@@ -6,14 +6,19 @@ process's own environment (the marker the cell must not read).
 
 import ctypes
 import ctypes.wintypes as wt
+import http.server
 import json
 import os
 import shutil
 import subprocess
 import sys
+import threading
+import time
+import urllib.request
 from pathlib import Path
 
 k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+k32.GetCurrentProcess.restype = wt.HANDLE
 adv = ctypes.WinDLL("advapi32", use_last_error=True)
 userenv = ctypes.WinDLL("userenv", use_last_error=True)
 crypt = ctypes.WinDLL("crypt32", use_last_error=True)
@@ -79,6 +84,7 @@ def make_venv():
     py = venv / "Scripts" / "python.exe"
     subprocess.run([str(py), "-m", "pip", "install", "-q", "psutil"], check=True)
     shutil.copy(HERE / "probe.py", PROJECT / "probe.py")
+    shutil.copy(HERE / "workload.py", PROJECT / "workload.py")
     (PROJECT / "tmp").mkdir()
     return py
 
@@ -186,11 +192,15 @@ def low_integrity_token():
     return new
 
 
-def launch_low_integrity(py, cfg, out):
+def cmdline(py, args):
+    return ctypes.create_unicode_buffer(" ".join(f'"{a}"' for a in [py, *args]))
+
+
+def launch_low_integrity(py, cfg, args):
     token = low_integrity_token()
     si, pi = STARTUPINFOW(), PROCESS_INFORMATION()
     si.cb = ctypes.sizeof(si)
-    cmd = ctypes.create_unicode_buffer(f'"{py}" "{PROJECT / "probe.py"}" "{out}"')
+    cmd = cmdline(py, args)
     check(adv.CreateProcessAsUserW(token, None, cmd, None, None, False,
                                    CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
                                    env_block(cell_env(cfg)), str(PROJECT), ctypes.byref(si), ctypes.byref(pi)),
@@ -222,15 +232,20 @@ def grant(path, sid_str, rights):
     return r.returncode
 
 
-def launch_appcontainer(py, cfg, out, *, internet=True):
+def launch_appcontainer(py, cfg, args, *, caps_sids=("S-1-15-3-1",), loopback_exempt=False):
     sid, sid_str = appcontainer_sid()
     base = Path(sys.base_prefix)
     grants = {str(PROJECT): grant(PROJECT, sid_str, "F"), str(base): grant(base, sid_str, "RX")}
-    caps = (SID_AND_ATTRIBUTES * 1)()
-    cap_sid = ctypes.c_void_p()
-    check(adv.ConvertStringSidToSidW("S-1-15-3-1", ctypes.byref(cap_sid)), "internetClient SID")  # internetClient
-    caps[0] = SID_AND_ATTRIBUTES(cap_sid, 0x4)  # SE_GROUP_ENABLED
-    sc = SECURITY_CAPABILITIES(sid, caps if internet else None, 1 if internet else 0, 0)
+    meta = {"sid": sid_str, "icacls": grants, "caps": list(caps_sids)}
+    if loopback_exempt:
+        r = subprocess.run(["CheckNetIsolation.exe", "LoopbackExempt", "-a", f"-p={sid_str}"], capture_output=True, text=True)
+        meta["loopback_exempt"] = (r.returncode, r.stdout.strip()[-200:])
+    caps = (SID_AND_ATTRIBUTES * len(caps_sids))()
+    for i, s in enumerate(caps_sids):
+        cap_sid = ctypes.c_void_p()
+        check(adv.ConvertStringSidToSidW(s, ctypes.byref(cap_sid)), f"capability SID {s}")
+        caps[i] = SID_AND_ATTRIBUTES(cap_sid, 0x4)  # SE_GROUP_ENABLED
+    sc = SECURITY_CAPABILITIES(sid, caps, len(caps_sids), 0)
     size = ctypes.c_size_t()
     k32.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(size))
     attrs = ctypes.create_string_buffer(size.value)
@@ -240,27 +255,110 @@ def launch_appcontainer(py, cfg, out, *, internet=True):
     si, pi = STARTUPINFOEXW(), PROCESS_INFORMATION()
     si.StartupInfo.cb = ctypes.sizeof(si)
     si.lpAttributeList = ctypes.cast(attrs, ctypes.c_void_p)
-    cmd = ctypes.create_unicode_buffer(f'"{py}" "{PROJECT / "probe.py"}" "{out}"')
+    cmd = cmdline(py, args)
     check(k32.CreateProcessW(None, cmd, None, None, False,
                              CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW,
                              env_block(cell_env(cfg)), str(PROJECT), ctypes.byref(si), ctypes.byref(pi)),
           "CreateProcessW(AppContainer)")
     code = run_and_wait(pi, kill_on_close_job())
-    return code, {"sid": sid_str, "icacls": grants}
+    return code, meta
 
 
 # ----------------------------------------------------------------- option: Codex sandbox
 
-def launch_codex(py, cfg, out):
+def launch_codex(py, cfg, args, profile=None):
     codex = shutil.which("codex") or shutil.which("codex.cmd")
     if not codex:
         return None, {"error": "codex not on PATH"}
-    cmd = [codex, "sandbox", "windows", "--full-auto", "--", str(py), str(PROJECT / "probe.py"), str(out)]
-    r = subprocess.run(cmd, cwd=PROJECT, env=cell_env(cfg), capture_output=True, text=True, timeout=600)
-    return r.returncode, {"cmd": " ".join(cmd[:4]), "stdout": r.stdout[-1500:], "stderr": r.stderr[-1500:]}
+    cmd = [codex, "sandbox", "-C", str(PROJECT)] + (["-P", profile] if profile else []) + ["--", str(py), *map(str, args)]
+    env = cell_env(cfg)
+    env["CODEX_HOME"] = str(PROJECT / "tmp" / "codex-home")
+    os.makedirs(env["CODEX_HOME"], exist_ok=True)
+    r = subprocess.run(cmd, cwd=PROJECT, env=env, capture_output=True, text=True, timeout=900)
+    return r.returncode, {"cmd": " ".join(cmd[1:6]), "stdout": r.stdout[-800:], "stderr": r.stderr[-1500:]}
 
 
-# ----------------------------------------------------------------- main
+# ----------------------------------------------------------------- dispatch
+
+AC_NET = ("S-1-15-3-1", "S-1-15-3-2", "S-1-15-3-3")  # internetClient, internetClientServer, privateNetworkClientServer
+
+LAUNCHERS = {
+    "plain": lambda py, cfg, args: (subprocess.run([str(py), *map(str, args)], env=cell_env(cfg), cwd=PROJECT).returncode, {}),
+    "low_integrity": lambda py, cfg, args: (launch_low_integrity(py, cfg, args), {}),
+    "appcontainer": lambda py, cfg, args: launch_appcontainer(py, cfg, args),
+    "appcontainer_net": lambda py, cfg, args: launch_appcontainer(py, cfg, args, caps_sids=AC_NET, loopback_exempt=True),
+    "codex": lambda py, cfg, args: launch_codex(py, cfg, args),
+    "codex_workspace": lambda py, cfg, args: launch_codex(py, cfg, args, ":workspace"),
+}
+
+
+def label_once():
+    # Cowork's own folders: no read, write or execute from below Medium.
+    for d in (DATA_HOME, USERDATA):
+        set_label(d, "S:(ML;OICI;NRNWNX;;;ME)")
+    # The project and the cell's temp: writable from Low.
+    set_label(PROJECT, "S:(ML;OICI;NW;;;LW)")
+
+
+class HostHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"host says hi")
+
+    def log_message(self, *a):
+        pass
+
+
+def fetch_cell_backend(port, log):
+    ready = PROJECT / f"backend-ready-{port}"
+    deadline = time.time() + 900
+    while time.time() < deadline and not ready.exists():
+        time.sleep(0.5)
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=10) as r:
+            log["host_fetch"] = r.read().decode()
+    except Exception as exc:  # noqa: BLE001
+        log["host_fetch"] = f"{type(exc).__name__}: {exc}"
+
+
+def run_mode(mode, py, cfg, kind, port):
+    out = PROJECT / f"{kind}-{mode}.json"
+    out.unlink(missing_ok=True)
+    args = [PROJECT / "probe.py", out] if kind == "probe" else [PROJECT / "workload.py", out, HOST_PORT, port]
+    side = {}
+    fetcher = None
+    if kind == "workload":
+        # Each option must build the package itself, not find the last option's copy.
+        subprocess.run([str(py), "-m", "pip", "uninstall", "-y", "-q", "six"], capture_output=True)
+        fetcher = threading.Thread(target=fetch_cell_backend, args=(port, side), daemon=True)
+        fetcher.start()
+    try:
+        code, meta = LAUNCHERS[mode](py, cfg, args)
+    except Exception as exc:  # noqa: BLE001
+        code, meta = None, {"launch_error": f"{type(exc).__name__}: {exc}"}
+    if fetcher:
+        fetcher.join(5)
+        meta["host_side"] = side
+    result = json.loads(out.read_text()) if out.exists() else None
+    return {"exit": code, "meta": meta, "result": result}
+
+
+def table(title, report):
+    print(f"\n### {title}\n")
+    rows = sorted({k for m in report.values() if m["result"] for k in m["result"]})
+    print("| check | " + " | ".join(report) + " |")
+    print("|---|" + "---|" * len(report))
+    for row in rows:
+        cells = []
+        for m in report.values():
+            v = (m["result"] or {}).get(row)
+            cells.append("-" if v is None else ("ok" if v["ok"] else "ERR") + ": " + v["detail"][:70].replace("|", "/").replace("\n", " "))
+        print(f"| {row} | " + " | ".join(cells) + " |")
+
+
+HOST_PORT = 47901
+
 
 def main():
     assert os.environ.get(MARKER_VAR), "run with SPIKE_SECRET set"
@@ -273,45 +371,21 @@ def main():
         "project_file": str(PROJECT / "data.csv"), "cred_target": CRED_TARGET,
         "dpapi_file": str(DATA_HOME / "refresh-token.dat"), "dpapi_hex": dpapi_hex,
     }
-    report = {}
-    modes = sys.argv[1:] or ["plain", "low_integrity", "appcontainer", "codex"]
-
-    for mode in modes:
-        out = PROJECT / f"result-{mode}.json"
-        out.unlink(missing_ok=True)
-        meta = {}
-        try:
-            if mode == "plain":
-                r = subprocess.run([str(py), str(PROJECT / "probe.py"), str(out)], env=cell_env(cfg), cwd=PROJECT)
-                code = r.returncode
-            elif mode == "low_integrity":
-                # Cowork's own folders: no read, write or execute from below Medium.
-                for d in (DATA_HOME, USERDATA):
-                    set_label(d, "S:(ML;OICI;NRNWNX;;;ME)")
-                # The project and the cell's temp: writable from Low.
-                set_label(PROJECT, "S:(ML;OICI;NW;;;LW)")
-                code = launch_low_integrity(py, cfg, out)
-            elif mode == "appcontainer":
-                code, meta = launch_appcontainer(py, cfg, out)
-            elif mode == "codex":
-                code, meta = launch_codex(py, cfg, out)
-            else:
-                raise SystemExit(f"unknown mode {mode}")
-        except Exception as exc:  # noqa: BLE001
-            code, meta = None, {"launch_error": f"{type(exc).__name__}: {exc}"}
-        result = json.loads(out.read_text()) if out.exists() else None
-        report[mode] = {"exit": code, "meta": meta, "result": result}
-
-    print(json.dumps(report, indent=1))
-    rows = sorted({k for m in report.values() if m["result"] for k in m["result"]})
-    print("\n| check | " + " | ".join(report) + " |")
-    print("|---|" + "---|" * len(report))
-    for row in rows:
-        cells = []
-        for m in report.values():
-            v = (m["result"] or {}).get(row)
-            cells.append("-" if v is None else ("ALLOWED" if v["ok"] else "refused"))
-        print(f"| {row} | " + " | ".join(cells) + " |")
+    host = http.server.ThreadingHTTPServer(("127.0.0.1", HOST_PORT), HostHandler)
+    threading.Thread(target=host.serve_forever, daemon=True).start()
+    modes = sys.argv[1:] or list(LAUNCHERS)
+    probes, workloads = {}, {}
+    for i, mode in enumerate(modes):
+        if mode == "low_integrity":
+            label_once()
+        probes[mode] = run_mode(mode, py, cfg, "probe", None)
+        t0 = time.time()
+        workloads[mode] = run_mode(mode, py, cfg, "workload", 47910 + i)
+        workloads[mode]["seconds"] = round(time.time() - t0, 1)
+        print(f"{mode}: probe exit {probes[mode]['exit']}, workload exit {workloads[mode]['exit']}", flush=True)
+    print(json.dumps({"probe": probes, "workload": workloads}, indent=1))
+    table("Probe (what the cell can reach)", probes)
+    table("Workload (what the cell must still do)", workloads)
 
 
 if __name__ == "__main__":
