@@ -274,7 +274,7 @@ def test_a_package_with_a_build_step_installs_into_a_project_venv(layout):
     subprocess.run([sys.executable, "-m", "venv", str(venv)], check=True)
     python = venv / "Scripts" / "python.exe"
     sandbox.prepare()
-    argv = sandbox.wrap([str(python), "-m", "pip", "install", "--no-binary", ":all:", "six==1.16.0"])
+    argv = sandbox.wrap([str(python), "-m", "pip", "install", "-v", "--no-binary", ":all:", "six==1.16.0"])
     import os
 
     result = subprocess.run(argv, capture_output=True, text=True, cwd=project,
@@ -283,7 +283,33 @@ def test_a_package_with_a_build_step_installs_into_a_project_venv(layout):
         # What the folders pip made look like to Windows, to see which grant is missing.
         tmp = sandbox.private_dir / "tmp"
         acls = subprocess.run(["icacls", str(tmp), "/T"], capture_output=True, text=True).stdout
-        pytest.fail(f"{result.stdout[-1500:]}{result.stderr[-1500:]}\n{sys.version}\n{acls[-4000:]}")
+        pytest.fail(f"{result.stdout[-6000:]}{result.stderr[-4000:]}\n{sys.version}\n{acls[-2000:]}")
     check = subprocess.run(sandbox.wrap([str(python), "-c", "import six; print(six.__version__)"]),
                            capture_output=True, text=True, cwd=project, env=sandbox.child_env(dict(os.environ)))
+    assert check.stdout.strip() == "1.16.0", check.stderr
+
+
+@windows
+def test_a_package_with_a_build_step_installs_with_uv(layout):
+    """The path anton takes: ``uv pip install --python <pad>``, in the container."""
+    import shutil
+
+    uv = shutil.which("uv")
+    if uv is None:
+        pytest.skip("uv is not on PATH")
+    sandbox, project, _, _ = layout
+    venv = project / ".venv"
+    subprocess.run([sys.executable, "-m", "venv", str(venv)], check=True)
+    python = venv / "Scripts" / "python.exe"
+    uv_dir = Path(os.path.realpath(uv)).parent
+    sandbox = AppContainerSandbox(project_dir=sandbox.project_dir, private_dir=sandbox.private_dir,
+                                  denied_roots=sandbox.denied_roots, read_only_dirs=(uv_dir,))
+    sandbox.prepare()
+    env = sandbox.child_env(dict(os.environ))
+    argv = sandbox.wrap([str(Path(os.path.realpath(uv))), "pip", "install", "-v", "--python", str(python),
+                         "--no-binary", ":all:", "six==1.16.0"])
+    result = subprocess.run(argv, capture_output=True, text=True, cwd=project, env=env, timeout=600)
+    assert result.returncode == 0, result.stdout[-3000:] + result.stderr[-5000:]
+    check = subprocess.run(sandbox.wrap([str(python), "-c", "import six; print(six.__version__)"]),
+                           capture_output=True, text=True, cwd=project, env=env)
     assert check.stdout.strip() == "1.16.0", check.stderr
