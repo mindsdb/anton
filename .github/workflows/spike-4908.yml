@@ -29,8 +29,8 @@ jobs:
         shell: pwsh
         run: |
           whoami /groups /fo list | Select-String -Pattern "Mandatory|Administrators" -Context 0,2
-      - name: Run the harness
+      - name: Preview relay into an AppContainer
         shell: pwsh
         env:
           SPIKE_SECRET: spike-server-env-secret
-        run: python spike/harness.py
+        run: python spike/preview_relay.py
