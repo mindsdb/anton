@@ -136,3 +136,23 @@ async def test_persisted_content_hash_dedup_skips_reloaded_cells_but_not_fresh_c
         await scheduled[1]
     finally:
         sess_mod.asyncio.create_task = old_ct
+
+
+@pytest.mark.parametrize("extra", ["height: 300", "note: 'n'", "subtitle: 's'", "sort: {key: 'id'}"])
+def test_cowork_page_ignores_an_unknown_key_that_is_not_a_misspelling(extra):
+    src = (
+        "CoworkPage({title: 'T', sections: [{type: 'table', title: 'Items', "
+        f"columns: [{{key: 'id', label: 'ID'}}], rows: [{{id: 'A1'}}], {extra}}}]}});"
+    )
+    assert "CoworkPage" in document(src)
+
+
+@pytest.mark.parametrize(("section", "typo", "meant"), [
+    ("{type: 'table', title: 'X', columns: [], rows: [], rowDetail: true}", "rowDetail", "rowDetails"),
+    ("{type: 'chart', title: 'C', options: {series: []}}", "options", "option"),
+    ("{type: 'table', title: 'X', columns: [], rwos: []}", "rwos", "rows"),
+    ("{type: 'table', title: 'X', columns: [], Rows: []}", "Rows", "rows"),
+])
+def test_cowork_page_rejects_a_misspelled_key_and_names_the_right_one(section, typo, meant):
+    with pytest.raises(ValueError, match=rf"'{typo}'.*did you mean '{meant}'"):
+        document(f"CoworkPage({{title: 'T', sections: [{section}]}});")
