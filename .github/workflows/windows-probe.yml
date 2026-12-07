@@ -1,0 +1,31 @@
+name: Windows probe (ENG-4911, temporary)
+
+permissions:
+  contents: read
+
+on:
+  pull_request:
+    branches: [staging]
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        tree: [pr, staging]
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.tree == 'staging' && 'staging' || github.event.pull_request.head.sha }}
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.11.30"
+      - run: uv python install 3.12
+      - name: The test files ENG-4911 touches
+        shell: bash
+        run: |
+          files=""
+          for f in tests/test_artifact_attachments.py tests/test_artifact_contract_lock.py tests/test_artifact_editor_loop.py tests/test_artifact_editor_workspace.py tests/test_artifact_fsm_runloop.py tests/test_artifact_landlock_io.py tests/test_artifact_orchestrator.py tests/test_artifact_phase_boundary.py tests/test_artifact_prd_input.py tests/test_artifact_progress.py tests/test_artifact_spec_budget.py tests/test_artifact_write_protocol.py tests/test_artifacts.py tests/test_backend_launcher_env.py tests/test_builder_model_route.py tests/test_cerebellum_e2e.py tests/test_discovery_checkpoint.py tests/test_generate_artifact_artifact_skills.py tests/test_generate_artifact_project_rules.py tests/test_generate_artifact_usage_notes.py tests/test_generate_artifact_user_language.py tests/test_geography_prompts.py tests/test_host_writes_refuse_links.py tests/test_html_lint.py tests/test_image_generation.py tests/test_live_app_wiring.py tests/test_read_text_file_tool.py tests/test_sandbox_spawn_sites.py tests/test_sandbox_spawn_sites_static.py tests/test_scratchpad.py tests/test_scratchpad_observer_dispatch.py tests/test_scratchpad_utf8.py tests/test_seatbelt.py ; do [ -f "$f" ] && files="$files $f"; done
+          uv run --locked --group dev pytest $files -p no:cacheprovider -q -rfEs --tb=line || true
