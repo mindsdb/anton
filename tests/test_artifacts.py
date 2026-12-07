@@ -13,6 +13,8 @@ import json
 from pathlib import Path
 from uuid import UUID
 
+import sys
+
 import pytest
 
 from anton.core.artifacts import (
@@ -65,6 +67,7 @@ def test_create_writes_metadata_and_readme(store: ArtifactStore):
     assert (folder / "README.md").is_file()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="the Seatbelt store's no-follow writes are macOS and Linux only")
 def test_confined_store_creates_its_root_and_updates_housekeeping_files(tmp_path):
     from types import SimpleNamespace
 

@@ -412,6 +412,7 @@ async def test_the_backend_log_is_anchored_at_the_granted_project(layout, tmp_pa
     assert not (elsewhere / "backend.log").exists()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows refuses to rename a file that is open")
 def test_the_failure_tail_comes_from_the_validated_file_not_its_name(tmp_path):
     from anton.core.artifacts.backend_launcher import _scrubbed_log_tail
 
@@ -560,6 +561,7 @@ def test_an_artifact_folder_outside_the_project_is_an_oserror_not_a_valueerror(l
         _open_backend_log(layout.other, trusted_root=layout.sandbox.project_dir)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Seatbelt is never set on Windows")
 def test_a_sandbox_that_cannot_start_never_deletes_the_venv(layout, tmp_path, monkeypatch):
     """The health check raises instead of answering False, so a missing
     sandbox-exec keeps the person's venv and its packages."""
@@ -788,6 +790,7 @@ def test_a_seatbelt_pad_roots_the_hosts_venv_writes_at_the_workspace(tmp_path):
     assert runtime._host_write_root() == runtime._venvs_base
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Seatbelt is never set on Windows, and Windows has no O_NOFOLLOW")
 def test_a_seatbelt_pad_reads_venv_files_without_following_links(tmp_path):
     """A cell can relink `requirements.txt`; the host must not pull a denied file in through it."""
     from anton.core.backends import local

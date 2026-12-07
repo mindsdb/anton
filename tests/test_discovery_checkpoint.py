@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import sys
+
 import pytest
 
 from anton.core.artifacts.internal_files import DISCOVERY_FILENAME
@@ -88,6 +90,7 @@ def test_save_then_load_round_trips_every_field(tmp_path: Path):
     assert loaded == original
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="the Seatbelt checkpoint writer is macOS and Linux only; Windows refuses to replace an open file")
 def test_concurrent_confined_checkpoints_remain_complete(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
     from anton.core.backends.seatbelt import SeatbeltSandbox
