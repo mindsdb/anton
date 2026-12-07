@@ -190,13 +190,15 @@ def test_a_cell_cannot_read_the_credential_manager(layout):
 @windows
 def test_a_child_the_cell_starts_stays_in_the_container(layout):
     sandbox, _, _, denied = layout
+    # The path goes to the child as an argument: pasted into nested string
+    # literals, a Windows path's backslashes are unescaped twice.
     result = run_cell(sandbox, f"""
         import subprocess, sys
-        code = "open({str(denied / '.master_key')!r}).read()"
-        child = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
-        print("refused" if "PermissionError" in child.stderr else "read")
+        code = "import sys\\ntry:\\n    print(open(sys.argv[1]).read())\\nexcept Exception as exc:\\n    print(type(exc).__name__)"
+        child = subprocess.run([sys.executable, "-c", code, {str(denied / ".master_key")!r}], capture_output=True, text=True)
+        print(child.stdout.strip() or "no output: " + child.stderr.strip()[-300:])
     """)
-    assert result.stdout.strip() == "refused", result.stderr
+    assert result.stdout.strip() == "PermissionError", result.stdout + result.stderr
 
 
 @windows
@@ -258,7 +260,11 @@ def test_a_package_with_a_build_step_installs_into_a_project_venv(layout):
 
     result = subprocess.run(argv, capture_output=True, text=True, cwd=project,
                             env=sandbox.child_env(dict(os.environ)), timeout=600)
-    assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-2000:]
+    if result.returncode != 0:
+        # What the folders pip made look like to Windows, to see which grant is missing.
+        tmp = sandbox.private_dir / "tmp"
+        acls = subprocess.run(["icacls", str(tmp), "/T"], capture_output=True, text=True).stdout
+        pytest.fail(f"{result.stdout[-1500:]}{result.stderr[-1500:]}\n{sys.version}\n{acls[-4000:]}")
     check = subprocess.run(sandbox.wrap([str(python), "-c", "import six; print(six.__version__)"]),
                            capture_output=True, text=True, cwd=project, env=sandbox.child_env(dict(os.environ)))
     assert check.stdout.strip() == "1.16.0", check.stderr
