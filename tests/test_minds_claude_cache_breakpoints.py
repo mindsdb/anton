@@ -157,9 +157,14 @@ async def test_other_models_behind_another_proxy_get_no_marks():
     assert _marked(create.call_args.kwargs["messages"]) == []
 
 
-def _bad(cls, message, status=400):
+def _bad(cls, message, status=400, body=None):
     return cls(message, response=MagicMock(status_code=status, headers={}, request=MagicMock()),
-               body={"error": {"message": message}})
+               body=body if body is not None else {"error": {"message": message}})
+
+
+# What a FastAPI/Pydantic proxy sends with a 422.
+DETAIL_422 = {"detail": [{"loc": ["body", "messages", 0, "content", 0, "cache_control"],
+                          "msg": "Extra inputs are not permitted", "type": "extra_forbidden"}]}
 
 
 REFUSED = "messages.0.content.0.cache_control: Extra inputs are not permitted"
@@ -177,9 +182,10 @@ def no_refusals():
 @pytest.mark.parametrize("error", [oai_mod.BadRequestError, oai_mod.UnprocessableEntityError])
 async def test_a_proxy_that_refuses_cache_marks_is_retried_and_remembered(no_refusals, error):
     with patch("anton.core.llm.openai.openai.AsyncOpenAI") as ctor:
+        refusal = (_bad(error, REFUSED) if error is oai_mod.BadRequestError
+                   else _bad(error, "Unprocessable Entity", 422, body=DETAIL_422))
         create = ctor.return_value.chat.completions.create = AsyncMock(
-            side_effect=[_bad(error, REFUSED, 400 if error is oai_mod.BadRequestError else 422),
-                         _ok_response(), _ok_response()])
+            side_effect=[refusal, _ok_response(), _ok_response()])
         provider = OpenAIProvider(api_key="k", base_url=PROXY)
         first = await provider.complete(model="claude-opus-5-5", system=SYSTEM, messages=HISTORY)
         await provider.complete(model="claude-opus-5-5", system=SYSTEM, messages=HISTORY)
@@ -250,3 +256,14 @@ async def test_a_mindshub_url_on_the_generic_flavor_keeps_mindshub_marking():
         await provider.complete(model="claude-opus-5-5", system=SYSTEM, messages=HISTORY)
 
     assert "cache_control" not in str(create.call_args.kwargs["messages"][0])
+
+
+async def test_a_proxy_that_says_cache_control_is_not_supported_is_retried(no_refusals):
+    refusal = _bad(oai_mod.BadRequestError, "cache_control is not supported")
+    with patch("anton.core.llm.openai.openai.AsyncOpenAI") as ctor:
+        create = ctor.return_value.chat.completions.create = AsyncMock(side_effect=[refusal, _ok_response()])
+        provider = OpenAIProvider(api_key="k", base_url=PROXY)
+        result = await provider.complete(model="claude-opus-5-5", system=SYSTEM, messages=HISTORY)
+
+    assert result.content == "ok"
+    assert not _marked(create.call_args_list[1].kwargs["messages"])

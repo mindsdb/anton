@@ -123,6 +123,10 @@ _CACHE_CONTROL_REFUSED: set[tuple[str, str]] = set()
 def _rejects_cache_control(exc: "openai.APIStatusError") -> bool:
     """True when a 400/422 refuses the ``cache_control`` field itself, not a limit on its use."""
     body = _error_body(exc)
+    # A FastAPI/Pydantic 422 names the field in a ``detail`` loc of any depth,
+    # e.g. ["body", "messages", 0, "content", 0, "cache_control"].
+    if _detail_locs_name(body, "cache_control", any_depth=True):
+        return True
     err = body.get("error", body) if isinstance(body, dict) else {}
     if not isinstance(err, dict):
         return False
@@ -130,7 +134,7 @@ def _rejects_cache_control(exc: "openai.APIStatusError") -> bool:
         return True
     msg = str(err.get("message") or "").lower()
     refusals = ("extra inputs", "not permitted", "not allowed", "unknown", "unrecognized",
-                "unsupported", "unexpected", "additional properties")
+                "unsupported", "not supported", "unexpected", "additional properties")
     return "cache_control" in msg and any(phrase in msg for phrase in refusals)
 
 
@@ -145,14 +149,24 @@ _PROMPT_CACHE_KEY_REFUSED: set[tuple[str, str]] = set()
 _CHAT_USER_REFUSED: set[tuple[str, str]] = set()
 
 
-def _detail_locs_name(body: object, field: str) -> bool:
-    """True when a FastAPI/Pydantic ``detail`` list has an error located at ``field``."""
+def _detail_locs_name(body: object, field: str, *, any_depth: bool = False) -> bool:
+    """True when a FastAPI/Pydantic ``detail`` list has an error located at ``field``.
+
+    By default only a top-level field counts (a loc of length 1 or 2); with
+    ``any_depth`` the field may sit anywhere in the loc, for nested fields such
+    as a ``cache_control`` inside a message's content block.
+    """
     if not (isinstance(body, dict) and isinstance(body.get("detail"), list)):
         return False
     for item in body["detail"]:
         if isinstance(item, dict):
             loc = item.get("loc")
-            if isinstance(loc, (list, tuple)) and 1 <= len(loc) <= 2 and loc[-1] == field:
+            if not isinstance(loc, (list, tuple)):
+                continue
+            if any_depth:
+                if field in loc:
+                    return True
+            elif 1 <= len(loc) <= 2 and loc[-1] == field:
                 return True
     return False
 
