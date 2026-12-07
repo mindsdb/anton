@@ -9,6 +9,7 @@
   };
   const atlas = 'https://cdn.jsdelivr.net/npm/world-atlas@2.0.2/countries-110m.json';
   const allWords = {en: 'All', es: 'Todos', fr: 'Tous', de: 'Alle', pt: 'Todos', it: 'Tutti'};
+  const focusWords = {en: 'Focus', es: 'Enfocar', fr: 'Cibler', de: 'Fokus', pt: 'Focar', it: 'Evidenzia'};
   const resetWords = {en: 'Reset', es: 'Restablecer', fr: 'Réinitialiser', de: 'Zurücksetzen', pt: 'Redefinir', it: 'Ripristina'};
   function load(name) {
     if (!library.has(name)) {
@@ -307,7 +308,9 @@
     const enhanceSeries = s => {
       if (!s || typeof s !== 'object') return s;
       const out = {...s};
-      if (['bar', 'line', 'scatter', 'effectScatter', 'graph', 'sankey', 'custom', 'lines'].includes(s.type) && out.labelLayout === undefined) {
+      // Never auto-hide explicit node or edge labels on graph/sankey diagrams: ECharts hideOverlap
+      // silently drops node titles and edge flow quantities when paths cross.
+      if (['bar', 'line', 'scatter', 'effectScatter', 'custom', 'lines'].includes(s.type) && out.labelLayout === undefined) {
         out.labelLayout = {hideOverlap: true};
       }
       if (s.type === 'bar' && out.barMaxWidth === undefined) out.barMaxWidth = 44;
@@ -317,18 +320,88 @@
         else if (out.emphasis.focus === undefined) out.emphasis = {...out.emphasis, focus: 'adjacency'};
         if (!out.blur) out.blur = {itemStyle: {opacity: .2}, lineStyle: {opacity: .1}, label: {opacity: .25}, edgeLabel: {opacity: .1}};
         out.label = enhanceLabel(out.label, isSankey);
+        if (!isSankey) {
+          // Compute geometry-safe symbol bounds for fixed-layout multi-tier graphs so phone/narrow
+          // viewports never balloon node boxes into overlapping columns.
+          const rawNodes = Array.isArray(out.data) ? out.data : Array.isArray(out.nodes) ? out.nodes : [];
+          const xs = rawNodes.map(n => n && typeof n === 'object' ? Number(n.x) : NaN).filter(Number.isFinite);
+          const isFixedLayout = (out.layout === 'none' || out.layout === undefined) && xs.length >= 2;
+          if (isFixedLayout) {
+            const colCounts = new Map();
+            const minX = Math.min(...xs), maxX = Math.max(...xs), spanX = Math.max(1, maxX - minX);
+            for (const xVal of xs) {
+              const bucket = Math.round(((xVal - minX) / spanX) * 12);
+              colCounts.set(bucket, (colCounts.get(bucket) || 0) + 1);
+            }
+            const nCols = Math.max(1, colCounts.size);
+            const maxPerCol = Math.max(1, ...colCounts.values());
+            const availW = Math.max(240, (node.clientWidth || (compact ? 340 : 900)) * (compact ? 0.90 : 0.86));
+            const availH = Math.max(280, (node.clientHeight || curHeight) * 0.82);
+            const maxSymW = Math.max(46, Math.floor((availW / nCols) * (compact ? 0.72 : 0.62)));
+            const maxSymH = Math.max(20, Math.floor((availH / maxPerCol) * (compact ? 0.66 : 0.62)));
+            const clampSym = sz => {
+              if (typeof sz === 'function') {
+                return (...args) => clampSym(sz(...args));
+              }
+              if (Array.isArray(sz) && sz.length >= 2) {
+                return [Math.min(Number(sz[0]) || maxSymW, maxSymW), Math.min(Number(sz[1]) || maxSymH, maxSymH)];
+              }
+              if (typeof sz === 'number' && Number.isFinite(sz)) {
+                return Math.min(sz, maxSymW, maxSymH);
+              }
+              return compact ? [Math.min(72, maxSymW), Math.min(24, maxSymH)] : sz;
+            };
+            if (out.symbolSize !== undefined || compact) out.symbolSize = clampSym(out.symbolSize);
+            for (const key of ['data', 'nodes']) {
+              if (Array.isArray(out[key])) {
+                out[key] = out[key].map(item => {
+                  if (!item || typeof item !== 'object') return item;
+                  const nextItem = {...item};
+                  if (nextItem.symbolSize !== undefined) nextItem.symbolSize = clampSym(nextItem.symbolSize);
+                  if (nextItem.label && !nextItem.label.backgroundColor && nextItem.label.position !== 'inside' && isDarkColor(nextItem.label.color)) {
+                    nextItem.label = {...nextItem.label, color: '#e6edf3'};
+                  }
+                  return nextItem;
+                });
+              }
+            }
+            if (compact) {
+              out.label = {
+                ...out.label,
+                fontSize: Math.min(Number(out.label?.fontSize) || 10, 9),
+                width: Math.max(38, maxSymW - 6),
+                overflow: 'truncate',
+                ellipsis: '…',
+              };
+            }
+          } else {
+            for (const key of ['data', 'nodes']) {
+              if (Array.isArray(out[key])) {
+                out[key] = out[key].map(item => item && typeof item === 'object' && item.label && !item.label.backgroundColor && item.label.position !== 'inside' && isDarkColor(item.label.color)
+                  ? {...item, label: {...item.label, color: '#e6edf3'}} : item);
+              }
+            }
+          }
+          if (!out.lineStyle) out.lineStyle = {curveness: 0.08};
+          else if (out.lineStyle.curveness === undefined) out.lineStyle = {...out.lineStyle, curveness: 0.08};
+        } else {
+          for (const key of ['data', 'nodes']) {
+            if (Array.isArray(out[key])) {
+              out[key] = out[key].map(item => item && typeof item === 'object' && item.label && !item.label.backgroundColor && item.label.position !== 'inside' && isDarkColor(item.label.color)
+                ? {...item, label: {...item.label, color: '#e6edf3'}} : item);
+            }
+          }
+        }
         if (out.edgeLabel?.show) {
           const elbl = {...out.edgeLabel};
-          if (!elbl.backgroundColor && (!elbl.color || isDarkColor(elbl.color))) elbl.color = '#cbd5e1';
-          if (elbl.textBorderColor === undefined) elbl.textBorderColor = '#0d1117';
-          if (elbl.textBorderWidth === undefined) elbl.textBorderWidth = 2;
-          out.edgeLabel = elbl;
-        }
-        for (const key of ['data', 'nodes']) {
-          if (Array.isArray(out[key])) {
-            out[key] = out[key].map(item => item && typeof item === 'object' && item.label && !item.label.backgroundColor && item.label.position !== 'inside' && isDarkColor(item.label.color)
-              ? {...item, label: {...item.label, color: '#e6edf3'}} : item);
+          if (!elbl.backgroundColor) {
+            elbl.backgroundColor = 'rgba(13, 17, 23, 0.88)';
+            if (elbl.padding === undefined) elbl.padding = [2, 5];
+            if (elbl.borderRadius === undefined) elbl.borderRadius = 3;
           }
+          if (!elbl.color || isDarkColor(elbl.color)) elbl.color = '#e6edf3';
+          if (compact && (elbl.fontSize == null || elbl.fontSize > 9)) elbl.fontSize = 8;
+          out.edgeLabel = elbl;
         }
         if (isSankey) {
           if (out.left === undefined) out.left = compact ? 10 : 16;
@@ -337,10 +410,23 @@
           if (out.top === undefined) out.top = 18;
           if (out.bottom === undefined) out.bottom = legendAtBottom ? 44 : 20;
         } else {
-          if (out.left === undefined) out.left = compact ? '12%' : '10%';
-          if (out.right === undefined) out.right = compact ? '16%' : '14%';
-          if (out.top === undefined) out.top = '10%';
-          if (out.bottom === undefined) out.bottom = legendAtBottom ? '18%' : '10%';
+          const insideLbl = out.label?.position === 'inside';
+          if (out.left === undefined) out.left = insideLbl ? (compact ? '4%' : '6%') : (compact ? '20%' : '14%');
+          if (out.right === undefined) out.right = insideLbl ? (compact ? '4%' : '6%') : (compact ? '20%' : '14%');
+          if (out.top === undefined) out.top = '8%';
+          if (out.bottom === undefined) out.bottom = legendAtBottom ? '16%' : '10%';
+          // Gently separate crossing edge midpoints so adjacent edge labels do not stack.
+          // Compute curveness arithmetically rather than with a float-pair array literal.
+          const lk = Array.isArray(out.links) ? 'links' : Array.isArray(out.edges) ? 'edges' : null;
+          if (lk && out.edgeLabel?.show) {
+            out[lk] = out[lk].map((link, li) => {
+              if (!link || typeof link !== 'object') return link;
+              if (link.lineStyle?.curveness !== undefined) return link;
+              const mag = 0.06 + 0.07 * ((li >> 1) % 3);
+              const curve = li % 2 === 0 ? mag : -mag;
+              return {...link, lineStyle: {...link.lineStyle, curveness: curve}};
+            });
+          }
         }
       }
       return out;
@@ -397,9 +483,27 @@
       const origSeries = Array.isArray(option.series) ? option.series : option.series ? [option.series] : [];
       const langKey = (document.documentElement.lang || 'en').split('-')[0];
       const focusBar = el('div', null, 'graph-focus');
-      focusBar.hidden = true; focusBar.setAttribute('aria-live', 'polite');
+      focusBar.setAttribute('aria-live', 'polite');
+      const primaryIdx = origSeries.findIndex(s => s && (s.type === 'graph' || s.type === 'sankey'));
+      const primarySeries = primaryIdx >= 0 ? origSeries[primaryIdx] : null;
+      const primaryNodes = primarySeries ? (Array.isArray(primarySeries.data) ? primarySeries.data : primarySeries.nodes || []) : [];
+      const focusSelect = el('select');
+      focusSelect.setAttribute('aria-label', focusWords[langKey] || focusWords.en);
+      const allOpt = el('option', `${focusWords[langKey] || focusWords.en}: ${allWords[langKey] || allWords.en}`);
+      allOpt.value = '';
+      focusSelect.append(allOpt);
+      primaryNodes.forEach((item, ni) => {
+        const lbl = (item && typeof item === 'object' ? (item.name ?? item.id) : item);
+        if (lbl == null || String(lbl).trim() === '') return;
+        const opt = el('option', String(lbl));
+        opt.value = String(ni);
+        focusSelect.append(opt);
+      });
       const focusText = el('span', ''), resetBtn = el('button', resetWords[langKey] || resetWords.en);
-      resetBtn.type = 'button'; focusBar.append(focusText, resetBtn);
+      resetBtn.type = 'button'; resetBtn.hidden = true;
+      if (primaryNodes.length) focusBar.append(focusSelect);
+      else focusBar.hidden = true;
+      focusBar.append(focusText, resetBtn);
       node.after(focusBar); cleanup.push(() => focusBar.remove());
       let locked = null;
       const nodeIds = (item, idx) => {
@@ -411,29 +515,32 @@
         return ids;
       };
       const restoreSeries = prevIdx => {
-          const s = origSeries[prevIdx];
-          if (s && (s.type === 'graph' || s.type === 'sankey')) {
-            const nk = Array.isArray(s.data) ? 'data' : 'nodes';
-            const lk = Array.isArray(s.links) ? 'links' : 'edges';
-            const restoredNodes = (s[nk] || []).map(item => (item && typeof item === 'object') ? {
-              ...item,
-              itemStyle: {...item.itemStyle, opacity: item.itemStyle?.opacity ?? 1, borderColor: item.itemStyle?.borderColor, borderWidth: item.itemStyle?.borderWidth ?? 0},
-              label: item.label ? {...item.label, opacity: item.label.opacity ?? 1} : {opacity: 1},
-            } : item);
-            const restoredLinks = (s[lk] || []).map(link => (link && typeof link === 'object') ? {
-              ...link,
-              lineStyle: {...link.lineStyle, opacity: link.lineStyle?.opacity ?? (s.lineStyle?.opacity ?? (s.type === 'sankey' ? .35 : .65))},
-              label: link.label ? {...link.label, opacity: link.label.opacity ?? 1} : {opacity: 1},
-            } : link);
-            chart.setOption({series: origSeries.map((_, idx) => idx === prevIdx ? {[nk]: restoredNodes, [lk]: restoredLinks} : {})});
-          }
+        const s = origSeries[prevIdx];
+        if (s && (s.type === 'graph' || s.type === 'sankey')) {
+          const nk = Array.isArray(s.data) ? 'data' : 'nodes';
+          const lk = Array.isArray(s.links) ? 'links' : 'edges';
+          const restoredNodes = (s[nk] || []).map(item => (item && typeof item === 'object') ? {
+            ...item,
+            itemStyle: {...item.itemStyle, opacity: item.itemStyle?.opacity ?? 1, borderColor: item.itemStyle?.borderColor, borderWidth: item.itemStyle?.borderWidth ?? 0},
+            label: item.label ? {...item.label, opacity: item.label.opacity ?? 1} : {opacity: 1},
+          } : item);
+          const restoredLinks = (s[lk] || []).map(link => (link && typeof link === 'object') ? {
+            ...link,
+            lineStyle: {...link.lineStyle, opacity: link.lineStyle?.opacity ?? (s.lineStyle?.opacity ?? (s.type === 'sankey' ? .35 : .65))},
+            label: link.label ? {...link.label, opacity: link.label.opacity ?? 1} : {opacity: 1},
+          } : link);
+          chart.setOption({series: origSeries.map((_, idx) => idx === prevIdx ? {[nk]: restoredNodes, [lk]: restoredLinks} : {})});
+        }
       };
       const applyGraphFocus = sel => {
         if (!sel) {
+          focusSelect.value = '';
+          focusText.replaceChildren();
+          resetBtn.hidden = true;
           if (!locked) return;
           const prevIdx = locked.seriesIndex;
           locked = null;
-          focusBar.hidden = true;
+          if (!primaryNodes.length) focusBar.hidden = true;
           restoreSeries(prevIdx);
           return;
         }
@@ -479,8 +586,19 @@
         });
         chart.setOption({series: origSeries.map((_, idx) => idx === sel.seriesIndex ? {[nk]: patchedNodes, [lk]: patchedLinks} : {})});
         const label = (target && typeof target === 'object' ? (target.name ?? target.id) : target) ?? sel.name ?? '';
+        if (sel.seriesIndex === primaryIdx) focusSelect.value = String(sel.dataIndex);
         focusText.replaceChildren(el('strong', String(label)), document.createTextNode(` · ${incidentCount}`));
+        resetBtn.hidden = false;
         focusBar.hidden = false;
+      };
+      focusSelect.onchange = () => {
+        if (focusSelect.value === '') applyGraphFocus(null);
+        else {
+          const di = Number(focusSelect.value);
+          const item = primaryNodes[di];
+          const nm = item && typeof item === 'object' ? (item.name ?? item.id ?? '') : String(item ?? '');
+          applyGraphFocus({seriesIndex: primaryIdx, dataIndex: di, name: nm});
+        }
       };
       resetBtn.onclick = () => applyGraphFocus(null);
       const onChartClick = params => {
@@ -643,7 +761,7 @@
   function summary(parent, page, prefix) {
     if (page.lead) {
       const lead=el('section',null,'lead');lead.id=prefix+'-finding';tone(lead,page.lead.tone);lead.append(el('h2',page.lead.text));
-      if(page.lead.value!==undefined)lead.append(el('strong',page.lead.value,'lead-value'));
+      if(page.lead.value!==undefined)lead.append(el('strong',typeof page.lead.value==='number'?CoworkNumber(page.lead.value,page.lead.unit):page.lead.value,'lead-value'));
       if(page.lead.detail)lead.append(el('p',page.lead.detail));parent.append(lead);
     }
     if(page.metrics?.length){const strip=el('section',null,'metrics');strip.id=prefix+'-metrics';

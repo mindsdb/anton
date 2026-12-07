@@ -40,8 +40,9 @@ sections are any of:
   when custom units or extra fields are needed). Graph/sankey/scatter/line/bar/custom series work;
   graph and sankey automatically highlight a clicked node's connected links and neighbors (click
   again or blank space to reset), so never fall back to USE_HTML_WRITER for node-click network
-  highlighting (for layered flow diagrams use graph with layout:'none' and explicit x/y tiers plus
-  a companion table for detailed figures).
+  highlighting (for multi-tier flow networks prefer sankey or graph with layout:'none', ordered
+  tiers that minimize edge crossings, visible edgeLabel:{show:true} when showing link quantities,
+  short readable node labels, and a companion table for detailed figures).
 - {type:'table',title,caption?,columns:[{key,label,unit?,format?:(value,row)=>string}],rows:[objects],
   filters?:[{key,label,allLabel?}],rowDetails?:true|{title?:(row)=>string,fields?:[{key,label,unit?,format?}]}}.
   Keys are literal keys (including dotted field names). Numeric cells format automatically via
