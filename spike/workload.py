@@ -70,11 +70,11 @@ class Backend(http.server.BaseHTTPRequestHandler):
 
 
 def run_backend():
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", own_port), Backend)
+    srv = http.server.ThreadingHTTPServer(("0.0.0.0", own_port), Backend)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     with open(os.path.join(project, f"backend-ready-{own_port}"), "w") as fh:
         fh.write("ready")
-    ok = served.wait(30)
+    ok = served.wait(40)
     srv.shutdown()
     if not ok:
         raise TimeoutError("host never reached the backend in 30 s")

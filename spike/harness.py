@@ -286,7 +286,11 @@ def launch_codex(py, cfg, args, profile):
     # What the sandboxed identity can see of the project and the venv launcher's config.
     diag = subprocess.run(base + ["cmd", "/c", r"whoami & type .venv\pyvenv.cfg & dir /b"], cwd=PROJECT, env=env,
                           capture_output=True, text=True, timeout=300)
-    r = subprocess.run(base + [str(py), *map(str, args)], cwd=PROJECT, env=env, capture_output=True, text=True, timeout=900)
+    # The venv's python.exe redirector fails under Codex ("No pyvenv.cfg file"), so run the
+    # base interpreter with the venv's packages on the path, and send installs there too.
+    site = PROJECT / ".venv" / "Lib" / "site-packages"
+    env.update(PYTHONPATH=str(site), PIP_TARGET=str(site), PIP_UPGRADE="1")
+    r = subprocess.run(base + [sys.executable, *map(str, args)], cwd=PROJECT, env=env, capture_output=True, text=True, timeout=900)
     return r.returncode, {"profile": profile, "diag": (diag.returncode, diag.stdout[-600:], diag.stderr[-600:]),
                           "stdout": r.stdout[-800:], "stderr": r.stderr[-1500:]}
 
@@ -330,11 +334,14 @@ def fetch_cell_backend(port, log):
     deadline = time.time() + 900
     while time.time() < deadline and not ready.exists():
         time.sleep(0.5)
-    try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=10) as r:
-            log["host_fetch"] = r.read().decode()
-    except Exception as exc:  # noqa: BLE001
-        log["host_fetch"] = f"{type(exc).__name__}: {exc}"
+    import socket
+    lan = socket.gethostbyname(socket.gethostname())
+    for addr in ("127.0.0.1", lan):
+        try:
+            with urllib.request.urlopen(f"http://{addr}:{port}/", timeout=8) as r:
+                log[f"host_fetch {addr}"] = r.read().decode()
+        except Exception as exc:  # noqa: BLE001
+            log[f"host_fetch {addr}"] = f"{type(exc).__name__}: {exc}"
 
 
 def run_mode(mode, py, cfg, kind, port):
