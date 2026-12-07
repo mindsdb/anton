@@ -373,7 +373,7 @@ class _SandboxedPool:
         return SimpleNamespace()
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="no FIFOs on Windows")
+@darwin
 async def test_a_fifo_at_the_backend_log_does_not_stall_the_launch(layout):
     import asyncio
 
@@ -393,7 +393,7 @@ async def test_a_fifo_at_the_backend_log_does_not_stall_the_launch(layout):
     assert isinstance(result, str) and result.startswith("Error: could not open the backend log")
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="Windows follows links")
+@darwin
 async def test_the_backend_log_is_anchored_at_the_granted_project(layout, tmp_path):
     """The folder above the artifact sits inside the agent-writable project, so
     a link there must not carry the host's write outside it."""
