@@ -36,6 +36,7 @@ import psutil
 from anton.core.artifacts import backend_record
 from anton.core.artifacts.file_io import artifact_io_paths
 from anton.core.artifacts.store import BACKEND_LOG_FILENAME
+from anton.core.backends.appcontainer import AppContainerSandbox
 from anton.core.backends.seatbelt import seatbelt_of
 from anton.core.backends.sandbox import (
     BACKENDS_OFF_MESSAGE,
@@ -591,6 +592,14 @@ async def _running_recorded_backend(slug: str, folder: Path) -> dict | None:
     }
 
 
+def _free_port() -> int:
+    # Bind-and-close to discover a free port. There is a TOCTOU window
+    # before the backend picks it up — acceptable in single-user dev.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
 def _port_accepts(port: int) -> bool:
     try:
         with socket.create_connection(("127.0.0.1", port), timeout=0.5):
@@ -656,24 +665,28 @@ async def _relaunch_locked(
     """
     await _stop_previous(slug, folder, tracked_backends)
 
-    # Bind-and-close to discover a free port. There is a TOCTOU window
-    # before the backend picks it up — acceptable in single-user dev.
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+    port = _free_port()
+    seatbelt = seatbelt_of(scratchpad_pool)
+    # The host can't connect into an AppContainer, so there the backend listens
+    # on a port of its own and the launcher relays `port` to it.
+    relayed = isinstance(seatbelt, AppContainerSandbox)
+    backend_port = _free_port() if relayed else port
 
-    cmd = [venv_python, str(script), "--port", str(port), *extra_args]
+    cmd = [venv_python, str(script), "--port", str(backend_port), *extra_args]
     env = build_backend_env(
         extra_env,
         ds_env,
         inherit_server_env=inherit_server_env,
         workspace_overlay=workspace_overlay,
     )
-    seatbelt = seatbelt_of(scratchpad_pool)
     if seatbelt is not None:
-        # On a Mac desktop the backend runs under the session's Seatbelt sandbox.
+        # On a desktop the backend runs under the session's sandbox.
         seatbelt.prepare()
-        cmd, env = seatbelt.wrap(cmd), seatbelt.child_env(env)
+        if relayed:
+            cmd = seatbelt.wrap_server(cmd, public_port=port, inner_port=backend_port)
+        else:
+            cmd = seatbelt.wrap(cmd)
+        env = seatbelt.child_env(env)
     log_path = folder / BACKEND_LOG_FILENAME
     try:
         log_fd = _open_backend_log(folder, trusted_root=_trusted_root(scratchpad_pool))
