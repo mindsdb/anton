@@ -564,15 +564,20 @@ def document(program):
             "'chart', 'table', 'map', 'globe', 'timeline', and 'text'."
         )
     # Only a near-miss of a real key fails; rejecting other extra keys would cost a repair for no gain.
+    problems = []
     for sec_type, bad_list in unknown_keys:
         allowed = _COWORK_SECTION_ALLOWED_KEYS[sec_type]
-        for key in bad_list:
-            meant = _misspelled_key(key, allowed)
-            if meant:
-                raise ValueError(
-                    f"Unsupported key {key!r} on CoworkPage {sec_type!r} section: did you mean {meant!r}? "
-                    f"Valid keys for {sec_type!r} are {', '.join(sorted(allowed))}."
-                )
+        misspelled = [(key, _misspelled_key(key, allowed)) for key in bad_list]
+        misspelled = [(key, meant) for key, meant in misspelled if meant]
+        if misspelled:
+            hints = ", ".join(f"{key!r} (did you mean {meant!r}?)" for key, meant in misspelled)
+            problems.append(
+                f"Unsupported key {hints} on CoworkPage {sec_type!r} section. "
+                f"Valid keys for {sec_type!r} are {', '.join(sorted(allowed))}."
+            )
+    if problems:
+        # Report every misspelled key at once so one repair round fixes them all.
+        raise ValueError(" ".join(problems))
     if _has_injected_style(tokens):
         raise ValueError(
             "Do not inject <style> elements inside a CoworkPage program: the host runtime already supplies "
