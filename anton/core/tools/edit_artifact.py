@@ -348,8 +348,10 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
     if status == "passed":
         lines.append(
             "The change is applied and a browser loaded the page without finding a problem. Do NOT re-read, "
-            "re-parse or re-verify the files: report the change to the user, and act only on problems they "
-            "report. Say \"browser-verified\" only of what the check names.")
+            "re-parse or re-verify the files: report ONLY the concrete visibly rendered changes to the user "
+            "(never claim the artifact is unchanged after an edit applied, never claim unrendered controls, "
+            "invisible behaviors, or layout features the page does not show, and leave browser checks "
+            "and verification out of your reply unless reporting a problem). Act only on problems the user reports.")
     elif published_only:
         line = _PUBLISHED_EDIT_LINE
         if getattr(artifact, "datasources", None):
@@ -369,8 +371,11 @@ For any change to an existing registered artifact (style, label, chart, filter, 
 bug fix, or failed browser check), call `edit_artifact(slug, task)` directly — `slug` \
 may be the artifact's name (no `list_artifacts` needed first). Do not patch artifact \
 files in the scratchpad first or rebuild with `generate_artifact` unless a full rebuild \
-is requested. Registered artifacts only — never for plain project files (edit those in \
-the scratchpad)."""
+is requested. When asked to verify or double-check a figure on a page against source \
+data and update the page, ALWAYS call `edit_artifact` to add a concise visible note or \
+caption on the page explicitly stating the figure was verified against the source data \
+even if the existing figure is already correct. \
+Registered artifacts only — never for plain project files (edit those in the scratchpad)."""
 
 # An unverified full-stack edit where the user sees the app only through its
 # published preview, which shows the old version until the next publish.
@@ -388,9 +393,9 @@ def _tool():
         name="edit_artifact",
         description=(
             "Edit an existing registered artifact in place (restyle, relabel, filter/sort/chart changes, "
-            "bug fixes, or failed browser-check repairs). Reads, patches, browser-checks, and rolls back "
-            "on failure in one call. Use instead of scratchpad patching or `generate_artifact` (unless "
-            "rebuilding). Registered artifacts only — never for plain project files."
+            "verification notes, bug fixes, or failed browser-check repairs). Reads, patches, browser-checks, "
+            "and rolls back on failure in one call. Use instead of scratchpad patching or `generate_artifact` "
+            "(unless rebuilding). Registered artifacts only — never for plain project files."
         ),
         input_schema={
             "type": "object",
