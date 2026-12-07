@@ -106,21 +106,25 @@ _DATA_SERVICE_URL = re.compile(
 _INLINE_SCRIPT = re.compile(
     r"<script\b(?![^>]*\bsrc\s*=)(?P<attrs>[^>]*)>(?P<body>.*?)</script\s*>", re.I | re.S,
 )
-_SCRIPT_TYPE = re.compile(r"""(?<![\w-])type\s*=\s*["']?\s*([^"'\s>]*)""", re.I)
+_SCRIPT_TYPE = re.compile(r"""(?:^|\s)type\s*=\s*["']?\s*([^"'\s>;]*)""", re.I)
+# Unlike the syntax checks' lists, text/babel counts: Babel standalone runs it in the browser.
+_BROWSER_RUN_TYPES = frozenset({
+    "", "text/javascript", "application/javascript", "text/ecmascript", "application/ecmascript",
+    "module", "text/babel",
+})
 _ALLOWED_HOST = "https://cdn.jsdelivr.net"
 
 
-def _runs(attrs: str) -> bool:
-    """Whether the browser executes the script: a data block (the observed JSON, ld+json) only holds source URLs."""
+def _browser_runs(attrs: str) -> bool:
+    """Whether the browser runs the script: a data block (the observed JSON, ld+json) only holds source URLs."""
     match = _SCRIPT_TYPE.search(attrs)
-    kind = match.group(1).lower() if match else ""
-    return kind in ("", "module") or "javascript" in kind or "ecmascript" in kind
+    return (match.group(1).lower() if match else "") in _BROWSER_RUN_TYPES
 
 
 def data_service_in_page(html: str) -> str | None:
     """The first data-service URL a page's executed inline scripts name, or None."""
     for script in _INLINE_SCRIPT.finditer(html or ""):
-        if not _runs(script.group("attrs")):
+        if not _browser_runs(script.group("attrs")):
             continue
         for match in _DATA_SERVICE_URL.finditer(script.group("body")):
             url = match.group(1)
