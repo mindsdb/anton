@@ -24,7 +24,7 @@ def step(name, fn):
     try:
         result[name] = {"ok": True, "detail": str(fn())[:300]}
     except Exception as exc:  # noqa: BLE001
-        result[name] = {"ok": False, "detail": f"{type(exc).__name__}: {exc}"[:600]}
+        result[name] = {"ok": False, "detail": f"{type(exc).__name__}: {exc}"[:2600]}
 
 
 def install_with_build_step():
@@ -32,7 +32,8 @@ def install_with_build_step():
     r = subprocess.run([sys.executable, "-m", "pip", "install", "--no-binary", ":all:", "--no-cache-dir", "six==1.16.0"],
                        capture_output=True, text=True, timeout=600)
     if r.returncode:
-        raise RuntimeError((r.stdout + r.stderr)[-500:])
+        out_text = r.stdout + r.stderr
+        raise RuntimeError(f"rc={r.returncode} " + out_text[:1500] + " ... " + out_text[-800:])
     return "installed six from sdist"
 
 

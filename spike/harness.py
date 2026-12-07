@@ -94,7 +94,7 @@ def cell_env(cfg):
             "APPDATA", "LOCALAPPDATA", "USERNAME", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS")
     env = {k: os.environ[k] for k in keep if k in os.environ}
     tmp = str(PROJECT / "tmp")
-    env.update(TEMP=tmp, TMP=tmp, PIP_CACHE_DIR=str(PROJECT / "tmp" / "pip-cache"),
+    env.update(TEMP=tmp, TMP=tmp, TMPDIR=tmp, PIP_CACHE_DIR=str(PROJECT / "tmp" / "pip-cache"),
                SPIKE_PROBE_CFG=json.dumps(cfg), PYTHONUTF8="1")
     return env
 
@@ -183,7 +183,7 @@ class SID_AND_ATTRIBUTES(ctypes.Structure):
 
 def low_integrity_token():
     tok, new = wt.HANDLE(), wt.HANDLE()
-    check(adv.OpenProcessToken(k32.GetCurrentProcess(), 0x0002 | 0x0008 | 0x0001 | 0x0080, ctypes.byref(tok)), "OpenProcessToken")
+    check(adv.OpenProcessToken(wt.HANDLE(k32.GetCurrentProcess()), 0x0002 | 0x0008 | 0x0001 | 0x0080, ctypes.byref(tok)), "OpenProcessToken")
     check(adv.DuplicateTokenEx(tok, 0xF01FF, None, 2, 1, ctypes.byref(new)), "DuplicateTokenEx")
     sid = ctypes.c_void_p()
     check(adv.ConvertStringSidToSidW("S-1-16-4096", ctypes.byref(sid)), "low SID")
@@ -232,7 +232,7 @@ def grant(path, sid_str, rights):
     return r.returncode
 
 
-def launch_appcontainer(py, cfg, args, *, caps_sids=("S-1-15-3-1",), loopback_exempt=False):
+def launch_appcontainer(py, cfg, args, *, caps_sids=("S-1-15-3-1",), loopback_exempt=False, inbound_debug=False):
     sid, sid_str = appcontainer_sid()
     base = Path(sys.base_prefix)
     grants = {str(PROJECT): grant(PROJECT, sid_str, "F"), str(base): grant(base, sid_str, "RX")}
@@ -240,6 +240,12 @@ def launch_appcontainer(py, cfg, args, *, caps_sids=("S-1-15-3-1",), loopback_ex
     if loopback_exempt:
         r = subprocess.run(["CheckNetIsolation.exe", "LoopbackExempt", "-a", f"-p={sid_str}"], capture_output=True, text=True)
         meta["loopback_exempt"] = (r.returncode, r.stdout.strip()[-200:])
+    listener = None
+    if inbound_debug:
+        # The only documented switch for inbound loopback into an AppContainer: a debug-mode listener.
+        listener = subprocess.Popen(["CheckNetIsolation.exe", "LoopbackExempt", "-is", f"-p={sid_str}"],
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        time.sleep(2)
     caps = (SID_AND_ATTRIBUTES * len(caps_sids))()
     for i, s in enumerate(caps_sids):
         cap_sid = ctypes.c_void_p()
@@ -261,21 +267,28 @@ def launch_appcontainer(py, cfg, args, *, caps_sids=("S-1-15-3-1",), loopback_ex
                              env_block(cell_env(cfg)), str(PROJECT), ctypes.byref(si), ctypes.byref(pi)),
           "CreateProcessW(AppContainer)")
     code = run_and_wait(pi, kill_on_close_job())
+    if listener:
+        listener.kill()
+        meta["inbound_debug"] = listener.communicate()[0].decode(errors="replace")[-300:]
     return code, meta
 
 
 # ----------------------------------------------------------------- option: Codex sandbox
 
-def launch_codex(py, cfg, args, profile=None):
+def launch_codex(py, cfg, args, profile):
     codex = shutil.which("codex") or shutil.which("codex.cmd")
     if not codex:
         return None, {"error": "codex not on PATH"}
-    cmd = [codex, "sandbox", "-C", str(PROJECT)] + (["-P", profile] if profile else []) + ["--", str(py), *map(str, args)]
     env = cell_env(cfg)
-    env["CODEX_HOME"] = str(PROJECT / "tmp" / "codex-home")
+    env["CODEX_HOME"] = str(ROOT / "codex-home")
     os.makedirs(env["CODEX_HOME"], exist_ok=True)
-    r = subprocess.run(cmd, cwd=PROJECT, env=env, capture_output=True, text=True, timeout=900)
-    return r.returncode, {"cmd": " ".join(cmd[1:6]), "stdout": r.stdout[-800:], "stderr": r.stderr[-1500:]}
+    base = [codex, "sandbox", "-P", profile, "-C", str(PROJECT), "--"]
+    # What the sandboxed identity can see of the project and the venv launcher's config.
+    diag = subprocess.run(base + ["cmd", "/c", r"whoami & type .venv\pyvenv.cfg & dir /b"], cwd=PROJECT, env=env,
+                          capture_output=True, text=True, timeout=300)
+    r = subprocess.run(base + [str(py), *map(str, args)], cwd=PROJECT, env=env, capture_output=True, text=True, timeout=900)
+    return r.returncode, {"profile": profile, "diag": (diag.returncode, diag.stdout[-600:], diag.stderr[-600:]),
+                          "stdout": r.stdout[-800:], "stderr": r.stderr[-1500:]}
 
 
 # ----------------------------------------------------------------- dispatch
@@ -287,8 +300,10 @@ LAUNCHERS = {
     "low_integrity": lambda py, cfg, args: (launch_low_integrity(py, cfg, args), {}),
     "appcontainer": lambda py, cfg, args: launch_appcontainer(py, cfg, args),
     "appcontainer_net": lambda py, cfg, args: launch_appcontainer(py, cfg, args, caps_sids=AC_NET, loopback_exempt=True),
-    "codex": lambda py, cfg, args: launch_codex(py, cfg, args),
+    "appcontainer_inbound": lambda py, cfg, args: launch_appcontainer(py, cfg, args, caps_sids=AC_NET, loopback_exempt=True,
+                                                                     inbound_debug=True),
     "codex_workspace": lambda py, cfg, args: launch_codex(py, cfg, args, ":workspace"),
+    "codex_read_only": lambda py, cfg, args: launch_codex(py, cfg, args, ":read-only"),
 }
 
 
