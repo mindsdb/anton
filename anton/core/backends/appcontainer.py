@@ -70,6 +70,13 @@ _sid: str | None = None
 #: it: pip's sdist builds and any ``TemporaryDirectory`` failed. In the
 #: container the folder inherits instead. Every temp folder sits in the
 #: private folder, which only the person and the container can reach.
+#:
+#: It also stands in for ``nt._getfinalpathname`` when Windows refuses it.
+#: Naming a file by its drive letter asks the mount manager, which no
+#: AppContainer may ask, so ``os.path.realpath`` (tarfile runs it on every
+#: archive member, pip on every sdist) failed with "access is denied" on any
+#: path. The device form of the name is allowed, and the launcher passes the
+#: map from devices to drive letters in VOLUMES_ENV.
 SITECUSTOMIZE = """\
 import os as _os
 import sys as _sys
@@ -81,7 +88,46 @@ if _sys.platform == "win32":
         return _mkdir(path, 0o777 if mode == 0o700 else mode, dir_fd=dir_fd)
 
     _os.mkdir = _inheriting_mkdir
+
+    import nt as _nt
+    import ntpath as _ntpath
+
+    _final = _nt._getfinalpathname
+    _volumes = [pair.split("=", 1) for pair in _os.environ.get("ANTON_APPCONTAINER_VOLUMES", "").split(";") if "=" in pair]
+
+    def _device_name(path):
+        import ctypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateFileW.restype = ctypes.c_void_p
+        handle = k32.CreateFileW(str(path), 0, 7, None, 3, 0x02000000, None)
+        if handle in (None, ctypes.c_void_p(-1).value):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            buf = ctypes.create_unicode_buffer(32768)
+            if not k32.GetFinalPathNameByHandleW(ctypes.c_void_p(handle), buf, 32768, 2):  # VOLUME_NAME_NT
+                raise ctypes.WinError(ctypes.get_last_error())
+            return buf.value
+        finally:
+            k32.CloseHandle(ctypes.c_void_p(handle))
+
+    def _getfinalpathname(path):
+        try:
+            return _final(path)
+        except PermissionError as error:
+            try:
+                name = _device_name(path)
+            except OSError:
+                raise error from None
+            for drive, device in _volumes:
+                if name.lower().startswith(device.lower() + "\\\\"):
+                    return "\\\\\\\\?\\\\" + drive + name[len(device):]
+            raise
+
+    _nt._getfinalpathname = _ntpath._getfinalpathname = _getfinalpathname
 """
+
+#: The environment variable that carries "C:=\\Device\\HarddiskVolume3;..." into the container.
+VOLUMES_ENV = "ANTON_APPCONTAINER_VOLUMES"
 
 STARTUP_DIR = "python-startup"
 
@@ -156,16 +202,9 @@ def _grant(path: Path, rights: str) -> None:
     folders = [Path(path)] if os.path.normcase(str(real)) == os.path.normcase(str(path)) else [Path(path), real]
     for folder in folders:
         _grant_one(folder, f"(OI)(CI){rights}")
-        # Resolving a path to its full name (Python's realpath, which tarfile
-        # calls on every archive; uv on every interpreter) looks up each folder
-        # above it. This folder only, and no listing or reading: the folders
-        # above stay as closed as before. A folder a person can't change, such
-        # as C:\Users, is left as it is.
-        for parent in folder.parents:
-            _grant_one(parent, "(RA,X,S)", required=False)
 
 
-def _grant_one(path: Path, ace: str, *, required: bool = True) -> None:
+def _grant_one(path: Path, ace: str) -> None:
     """Add the ACE ``ace`` for the container to ``path``, once per server.
 
     An inheritable ACE (``(OI)(CI)``) is handed down by Windows to what is in
@@ -183,8 +222,6 @@ def _grant_one(path: Path, ace: str, *, required: bool = True) -> None:
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if result.returncode != 0:
-            if not required:
-                return
             raise SeatbeltUnavailable(
                 f"could not let agent code reach {path}: {(result.stdout + result.stderr).strip()}"
             )
@@ -320,7 +357,9 @@ def _launch(argv: list[str]) -> int:
     # An AppContainer won't inherit its creator's environment (ERROR_ENVVAR_NOT_FOUND),
     # so the launcher's own, which is the agent's, is handed over as a block,
     # sorted case-insensitively as Windows requires.
-    pairs = sorted(os.environ.items(), key=lambda kv: kv[0].upper())
+    environ = dict(os.environ)
+    environ[VOLUMES_ENV] = _volume_map(k32)
+    pairs = sorted(environ.items(), key=lambda kv: kv[0].upper())
     text = "".join(f"{key}={value}\0" for key, value in pairs) + "\0"
     environment = ctypes.create_unicode_buffer(text, len(text))
     flags = 0x4 | 0x400 | 0x80000  # CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT
@@ -342,6 +381,18 @@ def _launch(argv: list[str]) -> int:
         k32.DeleteProcThreadAttributeList(attributes)
         # The job's handle closes when the launcher exits, killing whatever the
         # program left running.
+
+
+def _volume_map(k32) -> str:
+    """Each drive letter and the device it names, read outside the container."""
+    import ctypes
+
+    pairs = []
+    for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+        buf = ctypes.create_unicode_buffer(1024)
+        if k32.QueryDosDeviceW(f"{letter}:", buf, 1024):
+            pairs.append(f"{letter}:={buf.value}")
+    return ";".join(pairs)
 
 
 def main(args: Sequence[str]) -> int:

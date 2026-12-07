@@ -757,9 +757,13 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         """The uv binary to build and install with, or None for stdlib venv and pip.
 
         Never uv under a sandbox policy: _find_uv searches the server's home,
-        which unlocked agent code can write, and uv would run unlocked.
+        which unlocked agent code can write, and uv would run unlocked. Nor in
+        a Windows AppContainer: uv names the interpreter by its drive letter,
+        which a container may not look up, so it can't install there.
         """
         if self._cell_sandbox is not None:
+            return None
+        if type(self._seatbelt_sandbox).__name__ == "AppContainerSandbox":
             return None
         return self._find_uv()
 
