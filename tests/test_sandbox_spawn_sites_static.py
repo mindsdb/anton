@@ -68,6 +68,8 @@ ALLOWLIST = (
      "the venv health check under a policy"),
     ("core/backends/local.py", "LocalScratchpadRuntime._add_windows_firewall_rule", "subprocess.run", HOST,
      "netsh on Windows, which has no sandbox"),
+    ("core/backends/appcontainer.py", "_grant", "subprocess.run", HOST,
+     "icacls granting the AppContainer a folder; runs no agent code"),
     ("core/backends/local.py", "LocalScratchpadRuntime._start_process.spawn", "asyncio.create_subprocess_exec", LAUNCHER,
      "the cell, with no policy"),
     ("core/backends/local.py", "LocalScratchpadRuntime._start_process.spawn", "asyncio.create_subprocess_exec", LAUNCHER,

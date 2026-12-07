@@ -267,8 +267,14 @@ def _launch(argv: list[str]) -> int:
     info.lpAttributeList = ctypes.cast(attributes, ctypes.c_void_p)
     process = ProcessInformation()
     command = ctypes.create_unicode_buffer(subprocess.list2cmdline(argv))
+    # An AppContainer won't inherit its creator's environment (ERROR_ENVVAR_NOT_FOUND),
+    # so the launcher's own, which is the agent's, is handed over as a block,
+    # sorted case-insensitively as Windows requires.
+    pairs = sorted(os.environ.items(), key=lambda kv: kv[0].upper())
+    text = "".join(f"{key}={value}\0" for key, value in pairs) + "\0"
+    environment = ctypes.create_unicode_buffer(text, len(text))
     flags = 0x4 | 0x400 | 0x80000  # CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT
-    check(k32.CreateProcessW(None, command, None, None, bool(unique), flags, None, None,
+    check(k32.CreateProcessW(None, command, None, None, bool(unique), flags, environment, None,
                              ctypes.byref(info), ctypes.byref(process)), "CreateProcessW")
     try:
         if not k32.AssignProcessToJobObject(wt.HANDLE(job), process.hProcess):
