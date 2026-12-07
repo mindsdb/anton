@@ -799,6 +799,11 @@ def test_a_jsdelivr_fetch_is_not_compared_with_the_api_contract():
     "new EventSource(`https://example.com/stream`)",
     "fetch(`https://example.com/items/${id}.json`)",
     "fetch(`https://cdn.jsdelivr.net/npm/us-atlas@3.0.1/${name}.json`)",
+    "fetch(`https://raw.githubusercontent.com${path}`)",
+    "fetch(`https://example.com:${port}/x`)",
+    "fetch(`https://user:${pw}@example.com/x`)",
+    "fetch(`https://cdn.jsdelivr.net${p}`)",
+    "fetch('HTTPS://example.com/x')",
 ])
 def test_an_absolute_event_source_or_template_target_is_an_error(call):
     html = GOOD.replace("fetch(api('/api/items'))", call)
@@ -813,6 +818,7 @@ def test_an_absolute_event_source_or_template_target_is_an_error(call):
     "new EventSource(`https://${cfg.host}:8080/stream`)",
     "myEventSource('https://example.com/stream')",
     "source.EventSource('https://example.com/stream')",
+    "eventSource('https://example.com/stream')",
 ])
 def test_rule_4_passes_jsdelivr_files_unknown_hosts_and_other_functions(call):
     html = GOOD.replace("fetch(api('/api/items'))", call)
@@ -823,3 +829,31 @@ def test_the_rule_4_error_quotes_the_event_source_call():
     html = _page("new EventSource('https://example.com/stream');")
     [err] = _absolute_fetch_errors(html)
     assert "EventSource('https://example.com/stream" in err
+
+
+def test_rule_4_lists_every_disallowed_call_once():
+    html = _page(
+        "fetch('https://example.com/a.json');\n"
+        "new EventSource(`https://example.com/stream`);\n"
+        "fetch('https://example.com/a.json');\n"
+        f"fetch('{_JSDELIVR_FILE}');"
+    )
+    [err] = _absolute_fetch_errors(html)
+    assert "fetch('https://example.com/a.json'), EventSource('https://example.com/stream')." in err
+    assert err.count("a.json") == 1
+    assert _JSDELIVR_FILE not in err
+
+
+def test_rule_4_caps_the_list():
+    calls = "".join(f"fetch('https://example.com/{i}.json');\n" for i in range(25))
+    [err] = _absolute_fetch_errors(_page(calls))
+    assert "/19.json'" in err and "/20.json'" not in err
+    assert "and 5 more" in err
+
+
+def test_fullstack_event_source_error_asks_for_a_path_in_api():
+    html = _page("new EventSource(api('https://localhost:8000/api/stream'));")
+    [err] = _absolute_fetch_errors(html, is_fullstack=True)
+    assert "EventSource(api('https://localhost:8000/api/stream'))" in err
+    assert "api('/api/items')" in err
+    assert "not a full URL" in err

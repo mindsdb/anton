@@ -71,17 +71,19 @@ _CALL_HEAD = (
 )
 # A `fetch()` or `new EventSource()` whose first argument is a string or
 # template literal with an absolute http(s) URL, directly or through `api()`.
+# Names are case-sensitive, as in JS; only the scheme is not. Not seen: a
+# scheme built in JS (`${proto}://host`).
 _ABSOLUTE_CALL = re.compile(
-    _CALL_HEAD + r"""(?P<api>api\s*\(\s*)?['"`](?P<url>https?://[^'"`\s)]*)""",
-    re.I,
+    _CALL_HEAD + r"""(?P<api>api\s*\(\s*)?['"`](?P<url>(?i:https?)://[^'"`\s)]*)"""
 )
 
 
 def _host_is_interpolated(url: str) -> bool:
-    """Whether a template literal builds the host (`https://${host}/x`): such
-    a URL cannot be checked without running the page."""
-    host = re.split(r"[/?#]", url.split("://", 1)[1], maxsplit=1)[0]
-    return "${" in host
+    """Whether a template literal starts the host with an interpolation
+    (`https://${host}/x`): such a URL cannot be checked without running the
+    page. A literal host followed by one (`https://example.com${path}`,
+    `…:${port}`) is checked: the request goes to that host whatever follows."""
+    return url.split("://", 1)[1].startswith("${")
 
 
 def _fetch_allowed_absolute(via_api: bool, url: str) -> bool:
@@ -292,6 +294,34 @@ def _shown_value(value: str) -> str:
     if len(value) > _ROOT_RELATIVE_VALUE_MAX:
         value = value[: _ROOT_RELATIVE_VALUE_MAX - 1] + "…"
     return f"'{value}'"
+
+
+def _absolute_call_detail(html: str, *, is_fullstack: bool) -> str | None:
+    """The rest of rule 4's message after its fixed head, or None when no
+    call has a disallowed absolute URL: every such call in page order without
+    repeats, so the one retry can fix them all, then the hint."""
+    found = list(dict.fromkeys(
+        (m["name"], bool(m["api"]), m["url"])
+        for m in _ABSOLUTE_CALL.finditer(html)
+        if not _host_is_interpolated(m["url"])
+        and not _fetch_allowed_absolute(bool(m["api"]), m["url"])
+    ))
+    if not found:
+        return None
+    listed = ", ".join(
+        f"{name}(api({_shown_value(url)}))" if via_api else f"{name}({_shown_value(url)})"
+        for name, via_api, url in found[:_ROOT_RELATIVE_SHOWN]
+    )
+    if len(found) > _ROOT_RELATIVE_SHOWN:
+        listed += f" and {len(found) - _ROOT_RELATIVE_SHOWN} more"
+    if is_fullstack:
+        hint = (
+            "Call the backend with a path through api(), e.g. api('/api/items'), "
+            f"not a full URL; a data file may come only from {_JSDELIVR_PINNED_HINT}."
+        )
+    else:
+        hint = f"A data file may come only from {_JSDELIVR_PINNED_HINT}; embed other data in the page."
+    return f"{listed}. {hint}"
 
 
 def _loads_nothing(tag: str) -> bool:
@@ -542,25 +572,9 @@ def verify_frontend(
     #
     #    A data file of an exact-version npm package on jsDelivr is the
     #    one absolute URL allowed: the artifact hosts let a page reach it.
-    for m in _ABSOLUTE_CALL.finditer(html):
-        if _host_is_interpolated(m["url"]) or _fetch_allowed_absolute(bool(m["api"]), m["url"]):
-            continue
-        if is_fullstack:
-            hint = (
-                f"Call the backend through api(); a data file may come only from "
-                f"{_JSDELIVR_PINNED_HINT}."
-            )
-        else:
-            hint = (
-                f"A data file may come only from "
-                f"{_JSDELIVR_PINNED_HINT}; embed other data in the page."
-            )
-        errors.append(
-            f"Absolute URL is not allowed in fetch() or new EventSource(): "
-            f"...{html[m.start():m.start()+60]!r}. "
-            f"{hint}"
-        )
-        break
+    absolute = _absolute_call_detail(html, is_fullstack=is_fullstack)
+    if absolute:
+        errors.append(f"Absolute URL is not allowed in fetch() or new EventSource(): {absolute}")
 
     # 4b. No data service called from the browser (ENG-5126): a page that did
     #     showed nothing in the preview and once published.
