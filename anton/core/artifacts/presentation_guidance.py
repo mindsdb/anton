@@ -36,7 +36,9 @@ CRAFT_GUIDANCE = """\
   purple-blue gradients, gradient text, glass panels (`backdrop-filter`),
   glows, a pill label over every heading, rows of identical icon cards,
   side-stripe cards, a small all-caps label (eyebrow) above headings, emoji
-  icons, filler words ("seamless", "unlock"). Sentence case.
+  icons, filler words ("seamless", "unlock"). Sentence case. Cite sources by
+  publisher and readable date ("Yahoo Finance, Dec 6"), never by library,
+  API or field name.
 """
 
 PRESENTATION_GUIDANCE = """\
@@ -46,10 +48,16 @@ PRESENTATION_GUIDANCE = """\
   rest of CRAFT and SCOPE still hold. Charts: `echarts.init(dom)` without the
   'dark' theme on a light deck, with a transparent background.
   MECHANICS: one slide per view, 16:9, scaled to fit any window without
-  scrolling or clipping. Next and previous with the arrow keys, Page Up and
+  scrolling or clipping: the whole slide is always on screen, so nobody
+  scrolls up or down to read one. Build each slide on a fixed 1920x1080
+  stage, scale that stage with `transform: scale(min(innerWidth / 1920,
+  innerHeight / 1080))` on load and resize, and centre it; `html` and `body`
+  take the full window with `overflow: hidden`. Never let a slide's height
+  follow its content: what doesn't fit at 1920x1080 goes on another slide. Next and previous with the arrow keys, Page Up and
   Page Down, space, a click on the right or left half, and small on-screen
   buttons; a quiet counter ("3 / 12"); a full-screen button; the slide in the
-  URL hash so a reload or link lands on it. Print and Save as PDF give exactly
+  URL hash so a reload or link lands on it. Controls sit in a corner clear
+  of slide content and fade when idle. Print and Save as PDF give exactly
   one slide per page at 16:9 (`@page { size: 1920px 1080px; margin: 0 }`),
   with every slide visible and no controls. Speaker notes, when the request
   has them, stay hidden until the presenter presses N, and never print.
@@ -88,8 +96,10 @@ PRESENTATION_GUIDANCE = """\
   A deck's numbers are a snapshot: it never polls or calls a data service,
   and never says it is live or "always on"; label them "as of <time> from
   <source>".
-  BEFORE YOU FINISH, check every slide: one idea and a claim title; nothing
-  overflows or overlaps at 16:9, in a narrow window or in print; one palette,
+  BEFORE YOU FINISH, check every slide: one idea and a claim title; the
+  whole slide shows without scrolling in a short wide window and a tall
+  narrow one; nothing overflows or overlaps at 16:9, in a narrow window or
+  in print; one palette,
   one pairing, one accent; navigation, counter, full screen, hash and print
   all work.
 """

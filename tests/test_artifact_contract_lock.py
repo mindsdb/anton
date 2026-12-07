@@ -338,6 +338,7 @@ def _prompts() -> dict[str, str]:
     """The prompts exactly as the generator receives them."""
     return {
         "html": prompts.build_subagent_system_prompt(_ARTIFACT_PATH),
+        "deck": prompts.build_subagent_system_prompt(_ARTIFACT_PATH, presentation=True),
         "frontend": prompts.build_frontend_system_prompt(_ARTIFACT_PATH),
         "backend_stateless": prompts.build_backend_system_prompt(
             _ARTIFACT_PATH, stateless=True
@@ -386,6 +387,9 @@ RULES: tuple[Rule, ...] = (
     # a published page block.
     Rule("errors", "A data service is called from the browser: ",
          _both(_FRONT_BOTH, "a data service is called from the")),
+    # ENG-5126: a deck's slide scaled by one axis ran past the window's edge.
+    Rule("errors", "A slide must fit the window's width and height: scale the stage by ",
+         (("deck", "scale(min(innerWidth / 1920"),)),
     # Root-relative paths. This does not reopen I-17 above: that decision is
     # about ABSOLUTE URLs, which stay unchecked. A value that starts with a
     # single `/` is a different defect — the page is served under a path

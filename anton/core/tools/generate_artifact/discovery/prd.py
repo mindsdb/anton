@@ -10,6 +10,8 @@ not its reach: connection code and source material travel through
 from __future__ import annotations
 
 from anton.core.artifacts.internal_files import PRD_FILENAME
+from anton.core.artifacts.page_copies import FULLSTACK_TYPES
+from anton.core.tools.generate_artifact.prompts import FULLSTACK_FRONTEND_TARGET
 
 from . import sub_tools
 from .state import PrdState
@@ -116,7 +118,13 @@ async def write_prd(state: PrdState) -> str:
 
         store = resolve_artifact_store(state.session)
         if store is not None:
-            store.update(state.slug, type=final_type)
+            # A full-stack app's page is static/index.html: a primary left
+            # at the page's "index.html" names nothing, and the host's source
+            # routes and quick edits then answer "Artifact source not found".
+            fields = {"type": final_type}
+            if final_type in FULLSTACK_TYPES:
+                fields["primary"] = FULLSTACK_FRONTEND_TARGET
+            store.update(state.slug, **fields)
 
     state.trace_log.node("write_prd", "done", detail=str(state.artifact_path / PRD_FILENAME))
     return full_prd

@@ -451,6 +451,7 @@ async def run(state):
         verdict = await asyncio.to_thread(
             verifiers.verify_frontend, html, is_fullstack=False,
             geography=generated_requirement(state, state.artifact_path / primary),
+            presentation=is_presentation_request(state.user_request, state.agent_understanding),
         )
         if verdict.ok:
             js_errors = await asyncio.to_thread(

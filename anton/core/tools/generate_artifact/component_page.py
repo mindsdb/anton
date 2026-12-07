@@ -29,8 +29,10 @@ sections are any of:
   ECharts and resizes it. Supply real series and axis names/units; never mix money, counts and
   percentages on one axis. Prefer horizontal bars for long labels. Tooltips must show exact values.
   Graph/sankey/scatter/line/bar/custom series work. Use proper category/value axes and stable series.
-- {type:'table',title,caption?,columns:[{key,label,unit?,format?:(value,row)=>string}],rows:[objects]}.
+- {type:'table',title,caption?,columns:[{key,label,unit?,format?:(value,row)=>string}],rows:[objects],
+  filters?:[{key,label,allLabel?}],rowDetails?:true|{title?:(row)=>string,fields?:[{key,label,unit?,format?}]}}.
   Keys are literal keys (including dotted field names). All columns remain visible on phones.
+  Use filters for live dropdown filtering and rowDetails for clickable inline row detail panels.
   Put shared unit or currency caveats in column headers or captions rather than repeating boilerplate in every cell.
 - {type:'map'|'globe',title,caption?,points:[{name,lat,lon,label?,color?} or {name,place,label?,color?}],
   routes?:[{from:[lon,lat] or place,to:[lon,lat] or place,label?,color?}],center?:[lon,lat],library?:'d3'|'echarts'}.
@@ -40,7 +42,7 @@ sections are any of:
   country polygons and routes; it has no external textures. ECharts is an alternative for maps.
   Use only observed coordinates or listed places; never type coordinates. Unresolved places are listed
   under the map by the runtime, not given fake positions.
-  A point's label is short VISIBLE text.
+  Point and route labels are short VISIBLE text.
 - {type:'timeline',title,caption?,items:[{time,label,detail?}]} for actual event milestones.
 - {type:'text',title,text} for concise narrative or an explicit source limitation.
 
@@ -69,11 +71,21 @@ source identifiers.
 """
 
 _COWORK_SECTION_TYPES = frozenset({"chart", "table", "map", "globe", "timeline", "text"})
+_COWORK_SECTION_ALLOWED_KEYS: dict[str, frozenset[str]] = {
+    "chart": frozenset({"type", "title", "id", "caption", "option", "zeroReason"}),
+    "table": frozenset({"type", "title", "id", "caption", "columns", "rows", "filters", "rowDetails", "zeroReason"}),
+    "map": frozenset({"type", "title", "id", "caption", "points", "routes", "center", "library", "legend", "routeMotion", "zeroReason"}),
+    "globe": frozenset({"type", "title", "id", "caption", "points", "routes", "center", "legend", "autoRotate", "rotationSpeed", "zeroReason"}),
+    "timeline": frozenset({"type", "title", "id", "caption", "items", "zeroReason"}),
+    "text": frozenset({"type", "title", "id", "caption", "text", "zeroReason"}),
+}
 _COWORK_SECTION_SIBLING_KEYS = frozenset({
     "title", "caption", "option", "columns", "rows", "points", "routes",
     "items", "text", "html", "content", "body", "markup", "data",
     "value", "metrics", "lead", "library", "center", "legend",
+    "filters", "rowDetails",
 })
+_LANG_TAG_RE = re.compile(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$")
 _REGEX_PREV_KEYWORDS = frozenset({
     "return", "case", "throw", "in", "of", "typeof", "void", "delete",
     "new", "yield", "await", "else", "do",
@@ -158,19 +170,24 @@ def _scan_js_range(code: str, start: int, stop_on_rbrace: bool) -> tuple[list[tu
             continue
         if ch == "`":
             j = i + 1
+            tpl_buf: list[str] = []
+            has_expr = False
             while j < n:
                 c = code[j]
                 if c == "\\" and j + 1 < n:
+                    tpl_buf.append(code[j + 1])
                     j += 2
                     continue
                 if c == "$" and j + 1 < n and code[j + 1] == "{":
+                    has_expr = True
                     _, j = _scan_js_range(code, j + 2, stop_on_rbrace=True)
                     continue
                 if c == "`":
                     j += 1
                     break
+                tpl_buf.append(c)
                 j += 1
-            tokens.append(("tpl", ""))
+            tokens.append(("tpl", "" if has_expr else "".join(tpl_buf)))
             i = j
             continue
         if ch.isalpha() or ch in ("_", "$"):
@@ -216,12 +233,19 @@ def _scan_js_range(code: str, start: int, stop_on_rbrace: bool) -> tuple[list[tu
     return tokens, i
 
 
-def _check_section_obj(tokens: list[tuple[str, str]], start_brace: int, invalid: list[str]) -> int:
-    """Inspect only the direct (depth-1) `type: '<literal>'` property of one `{...}` CoworkPage section object."""
+def _check_section_obj(
+    tokens: list[tuple[str, str]],
+    start_brace: int,
+    invalid: list[str],
+    unknown_keys: list[tuple[str, list[str]]] | None = None,
+) -> int:
+    """Inspect direct (depth-1) `type: '<literal>'` and top-level keys of one `{...}` CoworkPage section object."""
     n = len(tokens)
     depth = 1
     i = start_brace + 1
     bad_types: list[str] = []
+    valid_type: str | None = None
+    keys: list[str] = []
     has_cowork_key = False
     while i < n and depth > 0:
         kind, val = tokens[i]
@@ -233,11 +257,34 @@ def _check_section_obj(tokens: list[tuple[str, str]], start_brace: int, invalid:
                 if depth == 0:
                     if has_cowork_key:
                         invalid.extend(bad_types)
+                        if unknown_keys is not None and valid_type is not None:
+                            allowed = _COWORK_SECTION_ALLOWED_KEYS[valid_type]
+                            bad = list(dict.fromkeys(k for k in keys if k not in allowed))
+                            if bad:
+                                unknown_keys.append((valid_type, bad))
                     return i + 1
         elif depth == 1 and kind in ("id", "str"):
             prev = tokens[i - 1] if i > start_brace else ("", "")
             if prev in (("punc", "{"), ("punc", ",")) and i + 1 < n:
                 nxt = tokens[i + 1]
+                # Handle ES6 method modifiers: `get foo()`, `set foo(v)`, `async foo()`
+                if (
+                    kind == "id"
+                    and val in ("get", "set", "async")
+                    and nxt[0] in ("id", "str")
+                    and i + 2 < n
+                    and tokens[i + 2] == ("punc", "(")
+                ):
+                    keys.append(nxt[1])
+                    i += 2
+                    continue
+                is_prop = (
+                    nxt == ("punc", ":")
+                    or (kind == "id" and nxt in (("punc", ","), ("punc", "}")))
+                    or nxt == ("punc", "(")
+                )
+                if is_prop:
+                    keys.append(val)
                 if val == "type" and nxt == ("punc", ":") and i + 2 < n and tokens[i + 2][0] == "str":
                     # A string is the section type only when it is the entire property value;
                     # in `type: 'a' === view ? 'chart' : 'table'` it is part of an expression.
@@ -246,6 +293,8 @@ def _check_section_obj(tokens: list[tuple[str, str]], start_brace: int, invalid:
                         sec_type = tokens[i + 2][1]
                         if sec_type not in _COWORK_SECTION_TYPES:
                             bad_types.append(sec_type)
+                        else:
+                            valid_type = sec_type
                     i += 3
                     continue
                 if val in _COWORK_SECTION_SIBLING_KEYS and (
@@ -255,6 +304,11 @@ def _check_section_obj(tokens: list[tuple[str, str]], start_brace: int, invalid:
         i += 1
     if has_cowork_key:
         invalid.extend(bad_types)
+        if unknown_keys is not None and valid_type is not None:
+            allowed = _COWORK_SECTION_ALLOWED_KEYS[valid_type]
+            bad = list(dict.fromkeys(k for k in keys if k not in allowed))
+            if bad:
+                unknown_keys.append((valid_type, bad))
     return i
 
 
@@ -298,12 +352,14 @@ def _sections_passed_by_name(tokens: list[tuple[str, str]]) -> bool:
     return False
 
 
-def _invalid_cowork_section_types(program: str) -> list[str]:
-    """Find unsupported literal `type` values on direct CoworkPage section objects in
-    `sections: [...]`, `sections = [...]`, or `sections.push({...})`."""
-    tokens, _ = _scan_js_range(program, 0, stop_on_rbrace=False)
+def _inspect_cowork_sections(
+    tokens: list[tuple[str, str]],
+) -> tuple[list[str], list[tuple[str, list[str]]]]:
+    """Find unsupported literal `type` values and unknown top-level section keys on direct
+    CoworkPage section objects in `sections: [...]`, `sections = [...]`, or `sections.push({...})`."""
     n = len(tokens)
     invalid: list[str] = []
+    unknown_keys: list[tuple[str, list[str]]] = []
     passed_by_name = _sections_passed_by_name(tokens)
     i = 0
     while i < n:
@@ -334,7 +390,7 @@ def _invalid_cowork_section_types(program: str) -> list[str]:
                 elif tokens[j] == ("punc", ")") and paren_depth > 0:
                     paren_depth -= 1
                 elif arr_depth == 1 and paren_depth == 0 and tokens[j] == ("punc", "{"):
-                    j = _check_section_obj(tokens, j, invalid)
+                    j = _check_section_obj(tokens, j, invalid, unknown_keys)
                     continue
                 j += 1
             i = j
@@ -362,13 +418,71 @@ def _invalid_cowork_section_types(program: str) -> list[str]:
                 elif tokens[j] == ("punc", "]") and arr_depth > 0:
                     arr_depth -= 1
                 elif paren_depth == 1 and arr_depth == 0 and tokens[j] == ("punc", "{"):
-                    j = _check_section_obj(tokens, j, invalid)
+                    j = _check_section_obj(tokens, j, invalid, unknown_keys)
                     continue
                 j += 1
             i = j
             continue
         i += 1
-    return list(dict.fromkeys(invalid))
+    return list(dict.fromkeys(invalid)), unknown_keys
+
+
+def _invalid_cowork_section_types(program: str) -> list[str]:
+    """Find unsupported literal `type` values on direct CoworkPage section objects."""
+    tokens, _ = _scan_js_range(program, 0, stop_on_rbrace=False)
+    invalid, _ = _inspect_cowork_sections(tokens)
+    return invalid
+
+
+def _has_injected_style(tokens: list[tuple[str, str]]) -> bool:
+    """True when a CoworkPage program dynamically injects a `<style>` element via DOM APIs."""
+    n = len(tokens)
+    for i, (kind, val) in enumerate(tokens):
+        if kind != "id":
+            continue
+        if val == "createElement" and i + 2 < n and tokens[i + 1] == ("punc", "("):
+            arg_kind, arg_val = tokens[i + 2]
+            if arg_kind in ("str", "tpl") and arg_val.strip().lower() == "style":
+                return True
+        elif val == "createElementNS" and i + 2 < n and tokens[i + 1] == ("punc", "("):
+            depth = 1
+            j = i + 2
+            seen_comma = False
+            while j < n and depth > 0:
+                tk, tv = tokens[j]
+                if tk == "punc" and tv == "(":
+                    depth += 1
+                elif tk == "punc" and tv == ")":
+                    depth -= 1
+                elif depth == 1 and tk == "punc" and tv == ",":
+                    seen_comma = True
+                elif depth == 1 and seen_comma and tk in ("str", "tpl") and tv.strip().lower() == "style":
+                    return True
+                j += 1
+        elif val == "insertAdjacentHTML" and i + 2 < n and tokens[i + 1] == ("punc", "("):
+            depth = 1
+            j = i + 2
+            while j < n and depth > 0:
+                tk, tv = tokens[j]
+                if tk == "punc" and tv == "(":
+                    depth += 1
+                elif tk == "punc" and tv == ")":
+                    depth -= 1
+                elif tk in ("str", "tpl") and "<style" in tv.lower():
+                    return True
+                j += 1
+        elif val == "innerHTML" and i + 2 < n:
+            if tokens[i + 1] == ("op", "=") and tokens[i + 2][0] in ("str", "tpl") and "<style" in tokens[i + 2][1].lower():
+                return True
+            if (
+                i + 3 < n
+                and tokens[i + 1] == ("op", "+")
+                and tokens[i + 2] == ("op", "=")
+                and tokens[i + 3][0] in ("str", "tpl")
+                and "<style" in tokens[i + 3][1].lower()
+            ):
+                return True
+    return False
 
 
 def _compares_selection(program):
@@ -383,6 +497,34 @@ def _compares_selection(program):
                 rf"(?<!typeof )\b{arg}\s*[!=]==?\s*['\"`]|['\"`]\s*[!=]==?\s*{arg}\b|switch\s*\(\s*{arg}\s*\)", program):
             return True
     return False
+
+
+def _extract_page_lang(program: str) -> str:
+    """Extract a static BCP-47 `lang` value from CoworkPage config for `<html lang=...>` parity."""
+    tokens, _ = _scan_js_range(program, 0, stop_on_rbrace=False)
+    n = len(tokens)
+    fallback: str | None = None
+    for i in range(n - 2):
+        kind, val = tokens[i]
+        if kind not in ("id", "str") or val != "lang":
+            continue
+        prev = tokens[i - 1] if i > 0 else ("", "")
+        if prev not in (("punc", "{"), ("punc", ",")):
+            continue
+        if tokens[i + 1] != ("punc", ":") or tokens[i + 2][0] != "str":
+            continue
+        after = tokens[i + 3] if i + 3 < n else ("punc", "}")
+        if after not in (("punc", ","), ("punc", "}")):
+            continue
+        tag = tokens[i + 2][1].strip()
+        if not _LANG_TAG_RE.fullmatch(tag):
+            continue
+        brace = _enclosing_brace(tokens, i)
+        if brace is not None and _is_cowork_config_object(tokens, brace):
+            return tag
+        if fallback is None:
+            fallback = tag
+    return fallback or "en"
 
 
 def existing_program(html):
@@ -403,15 +545,34 @@ def document(program):
             "render receives an object keyed by control ids, never a string. Read the control's value by "
             "its id, for example render: ({view}) => view === 'orders' ? ... or selection.view === 'orders'."
         )
-    bad_types = _invalid_cowork_section_types(program)
+    tokens, _ = _scan_js_range(program, 0, stop_on_rbrace=False)
+    bad_types, unknown_keys = _inspect_cowork_sections(tokens)
     if bad_types:
         raise ValueError(
             f"Unsupported CoworkPage section type {bad_types[0]!r}: supported types are "
             "'chart', 'table', 'map', 'globe', 'timeline', and 'text'."
         )
+    if unknown_keys:
+        sec_type, bad_list = unknown_keys[0]
+        valid = ", ".join(sorted(_COWORK_SECTION_ALLOWED_KEYS[sec_type]))
+        shown = ", ".join(repr(k) for k in bad_list)
+        label = "key" if len(bad_list) == 1 else "keys"
+        raise ValueError(
+            f"Unsupported {label} {shown} on CoworkPage {sec_type!r} section: "
+            f"valid keys for {sec_type!r} are {valid}."
+        )
+    if _has_injected_style(tokens):
+        raise ValueError(
+            "Do not inject <style> elements inside a CoworkPage program: the host runtime already supplies "
+            "the dark theme and responsive phone layout (tables stack into vertical label/value cards below "
+            "600px, controls wrap, and --phone-metric-columns controls phone KPI columns). Use CoworkPage "
+            "config options (controls, overview, concise labels, separate table columns, and ECharts options) "
+            "instead of injecting CSS."
+        )
+    lang = _extract_page_lang(program)
     runtime = "\n".join((HERE / name).read_text() for name in ("presentation_contract.js", "presentation.js", "presentation_data.js", "presentation_geography.js",
                                                      "presentation_reconcile.js"))
-    return ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+    return (f'<!doctype html><html lang="{lang}"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width, initial-scale=1.0">'
             "<title>Artifact</title><style>" + css + "</style></head><body>"
             '<main id="cowork-page"></main><script>' + runtime + "</script><script>"
