@@ -69,6 +69,12 @@ METADATA_FILENAME = "metadata.json"
 README_FILENAME = "README.md"
 PUBLISHED_FILENAME = ".published.json"
 BACKEND_LOG_FILENAME = "backend.log"
+# The launcher's record of the backend it last started for this folder, so a
+# later launch from any session can stop it (backend_record.py).
+BACKEND_RECORD_FILENAME = ".anton_backend.json"
+# replace_text_nofollow writes here first and renames; a crash in between
+# would otherwise leave it in the folder as content.
+BACKEND_RECORD_TMP_FILENAME = f"{BACKEND_RECORD_FILENAME}.tmp"
 # The local STATE driver's SQLite database; -wal/-shm carry the freshest writes.
 STATE_DB_FILENAME = ".anton_state.db"
 STATE_SNAPSHOT_FILENAME = ".state_manifest.published.json"
@@ -82,6 +88,8 @@ HOUSEKEEPING_FILES = frozenset({
     README_FILENAME,
     PUBLISHED_FILENAME,
     BACKEND_LOG_FILENAME,
+    BACKEND_RECORD_FILENAME,
+    BACKEND_RECORD_TMP_FILENAME,
     STATE_DB_FILENAME,
     f"{STATE_DB_FILENAME}-wal",
     f"{STATE_DB_FILENAME}-shm",

@@ -628,6 +628,20 @@ async def test_static_checker_passes_a_good_page(app):
     assert (await StaticChecker().check(ws, ["index.html"])).status == "passed"
 
 
+async def test_static_checker_fails_an_edit_that_calls_a_data_service(app):
+    """ENG-5126: an edit added a 10-second CoinGecko poll to a deck; the preview and a
+    published page block it, so the page showed nothing."""
+    page = app / "index.html"
+    page.write_text(page.read_text().replace(
+        "</body>",
+        "<script>setInterval(() => fetch('https://api.coingecko.com/api/v3/simple/price?ids=bitcoin'), 10000);</script></body>",
+    ))
+    ws = ArtifactWorkspace(app, kind="html-app")
+    result = await StaticChecker().check(ws, ["index.html"])
+    assert result.status == "failed"
+    assert any(f.kind == "data_service" and "api.coingecko.com" in f.line() for f in result.findings)
+
+
 async def test_static_failures_do_not_spend_the_browser_check_budget(app):
     class StaticThenPass:
         def __init__(self):

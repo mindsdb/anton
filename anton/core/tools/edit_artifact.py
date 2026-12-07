@@ -95,7 +95,7 @@ async def _run_with_progress(work: asyncio.Task, queue: asyncio.Queue):
         yield ToolProgress(queue.get_nowait())
 
 
-def _check_lines(outcome: "Outcome", label: str) -> list[str]:
+def _check_lines(outcome: "Outcome", label: str, *, published: bool = False) -> list[str]:
     check = outcome.check
     if check is None:
         return []
@@ -104,8 +104,12 @@ def _check_lines(outcome: "Outcome", label: str) -> list[str]:
     elif check.status == "unverified":
         # Internal: why nothing could load the page here. Not something to relay.
         why = f" ({check.note})" if check.note else ""
-        lines = [f"{label} — the page could not be checked in a browser from here{why}; the user's open viewer "
-                 "reloads with the change and shows any errors itself."]
+        if published:
+            # The preview shows the published version, which this edit has not reached yet.
+            lines = [f"{label} — the page could not be checked in a browser here{why}."]
+        else:
+            lines = [f"{label} — the page could not be checked in a browser from here{why}; the user's open "
+                     "viewer reloads with the change and shows any errors itself."]
     else:
         lines = [f"{label} — the {check.channel} check failed:"]
         lines += [f"  {finding.line()}" for finding in check.findings[:8]]
@@ -163,6 +167,7 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
     from anton.core.artifact_editor.editor import ArtifactEditor
     from anton.core.artifact_editor.workspace import ArtifactWorkspace
     from anton.core.artifacts import live_app_slots
+    from anton.core.artifacts.backend_launcher import CONNECTIONS_NEED_APPROVAL, app_backends_reachable
     from anton.core.artifacts.page_copies import turn_pages_of
     from anton.core.backends.sandbox import cell_sandbox_of
     from anton.core.tools.tool_handlers import (
@@ -233,6 +238,8 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
     key = PageKey(slug=slug, page=ws.primary or "index.html")
     previous_html = turn_pages.previous(key) if turn_pages is not None else None
     fullstack = kind in ("fullstack-stateless-app", "fullstack-stateful-app")
+    # The published preview answers for the pre-edit version, never for this edit.
+    published_only = fullstack and not app_backends_reachable(session)
 
     live_address = None
     if fullstack and live_app_slots.live_apps_enabled() and sandbox is not None:
@@ -244,7 +251,8 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
     screenshots = not render_screenshots_refused(session)
     checker = select_checker(
         kind, slug=slug, cell_sandbox=sandbox, previous_html=previous_html, screenshot=screenshots,
-        preview_checker=getattr(session, "_preview_checker", None), live_app_address=live_address,
+        preview_checker=None if published_only else getattr(session, "_preview_checker", None),
+        live_app_address=live_address,
     )
     settings = getattr(session, "_settings", None)
     queue: asyncio.Queue = asyncio.Queue()
@@ -285,7 +293,7 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
             )
         lines = [f"Error: the edit of “{name}” (`{slug}`) could not be made safely, so every file is back as it "
                  f"was before this call. Why: {outcome.error}."]
-        lines += _check_lines(outcome, label)
+        lines += _check_lines(outcome, label, published=published_only)
         if failed_check:
             lines.append(
                 "The change failed its browser check twice. Do not call edit_artifact for this page again this "
@@ -335,13 +343,18 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
     ]
     if outcome.reply:
         lines.append(f"What changed: {outcome.reply}")
-    lines += _check_lines(outcome, label)
+    lines += _check_lines(outcome, label, published=published_only)
     lines += live_lines
     if status == "passed":
         lines.append(
             "The change is applied and a browser loaded the page without finding a problem. Do NOT re-read, "
             "re-parse or re-verify the files: report the change to the user, and act only on problems they "
             "report. Say \"browser-verified\" only of what the check names.")
+    elif published_only:
+        line = _PUBLISHED_EDIT_LINE
+        if getattr(artifact, "datasources", None):
+            line = f"{line} {CONNECTIONS_NEED_APPROVAL}"
+        lines.append(line)
     else:
         lines.append(
             "The change is applied. It could not be checked in a browser from here; the user's open viewer "
@@ -352,17 +365,20 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
 
 
 EDIT_ARTIFACT_PROMPT = """EDITING AN EXISTING ARTIFACT:
-For any change to an artifact that already exists — a color, a label, a chart \
-type, a new filter or sort, a bug the user reports, a repair after a failed \
-browser check — call edit_artifact(slug, task) with the user's request in your \
-own clear words. `slug` may be the artifact's name as the user calls it, so \
-no list_artifacts call is needed first. It reads the artifact, edits only what the request needs, \
-checks the page in a browser and repairs it, all in one call. Do NOT read the \
-files with read_text_file or patch them in a scratchpad cell first, and do not \
-rebuild the artifact with generate_artifact for a change like that. Use \
-generate_artifact(slug) only when the user asks for a different artifact \
-(a new page structure, new data sources, a rebuild). If edit_artifact says it \
-could not make the change, follow its instruction."""
+For any change to an existing registered artifact (style, label, chart, filter, sort, \
+bug fix, or failed browser check), call `edit_artifact(slug, task)` directly — `slug` \
+may be the artifact's name (no `list_artifacts` needed first). Do not patch artifact \
+files in the scratchpad first or rebuild with `generate_artifact` unless a full rebuild \
+is requested. Registered artifacts only — never for plain project files (edit those in \
+the scratchpad)."""
+
+# An unverified full-stack edit where the user sees the app only through its
+# published preview, which shows the old version until the next publish.
+_PUBLISHED_EDIT_LINE = (
+    "The change is applied. The app's preview shows its published version, which updates a few minutes after "
+    "this turn ends. Tell the user what changed and when they will see it; never say the change was tested or "
+    "verified. Do not open the files looking for problems."
+)
 
 
 def _tool():
@@ -371,23 +387,16 @@ def _tool():
     return ToolDef(
         name="edit_artifact",
         description=(
-            "Change an existing artifact: restyle it, rename or rewrite labels and text, add or change a filter, "
-            "sort, toggle, column or chart, or fix a bug the user reports or a failed browser check. It reads the "
-            "artifact's files, edits only what the task needs (usually in one model call), checks the page in a "
-            "browser when one is available and repairs it, and puts every file back if it cannot make the change "
-            "safely. Use it instead of reading the files and patching them in a scratchpad cell, and instead of "
-            "generate_artifact for any change short of a rebuild.\n\n"
-            "Inputs:\n"
-            "- `slug`: the artifact to change: its slug, or its exact name when you do not know the slug "
-            "(no need to call list_artifacts first).\n"
-            "- `task`: what to change, in plain words, with every concrete requirement from the user (exact "
-            "labels, colors, names, behaviour). One task may ask for several changes."
+            "Edit an existing registered artifact in place (restyle, relabel, filter/sort/chart changes, "
+            "bug fixes, or failed browser-check repairs). Reads, patches, browser-checks, and rolls back "
+            "on failure in one call. Use instead of scratchpad patching or `generate_artifact` (unless "
+            "rebuilding). Registered artifacts only — never for plain project files."
         ),
         input_schema={
             "type": "object",
             "properties": {
-                "slug": {"type": "string", "description": "The artifact's slug, or its exact name."},
-                "task": {"type": "string", "description": "What to change, in plain words."},
+                "slug": {"type": "string", "description": "Artifact slug or exact name."},
+                "task": {"type": "string", "description": "Concrete changes requested (exact labels, colors, behavior)."},
             },
             "required": ["slug", "task"],
         },

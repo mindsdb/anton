@@ -97,13 +97,14 @@ def test_default_product_lines_are_byte_identical(surface, line):
 
 
 @pytest.mark.parametrize(("surface", "digest"), [
-    (None, "d95259a497e07ceab81f1910683aaf2240e4eb67057c9205189d8e3c6494c7d0"),
-    ("desktop", "0c88180480aabde07844ca7a8f0fcda0b351629a6cb413e1038e48dd49a6aaba"),
-    ("web", "5322d8daf178bb077d7822cd4f297daf15bd0a39d9535e84c9f1a1526e42ccba"),
-    ("cli", "73fd42bb79f14fd975cabb05e354a694a1b73a3d1dfc9dcebf1ccf53536ac577"),
+    (None, "23a8ea42a1577fc6707ae7eb90b5b4db29d165423d4413f88e9917fe809d96c5"),
+    ("desktop", "9e11015575f9b24509ffa0b02e25c558cc19dc07fc584abb9f6a3bc4241c8056"),
+    ("web", "07ac234cf0498e954317e988bed132f352d10206a4703d9e73e6c89dc3633328"),
+    ("cli", "bf74d93eba6eee4e161ad24b2f796f8697b63746fe1921ed41b296960cee94dc"),
 ])
 def test_complete_default_builder_output_is_byte_identical(surface, digest):
-    # Snapshot the current complete default prompt for each surface, including
+    # Snapshot the current complete default prompt for each surface (no host
+    # flags: ENG-4684 inline visuals are off, so these match pre-ENG-4684), including
     # shared geography guidance and session context. Update only after reviewing
     # the full assembled-prompt diff for intentional changes.
     prompt = ChatSystemPromptBuilder().build(
@@ -299,4 +300,4 @@ def test_draw_with_code_sentence_does_not_contradict_the_image_tool():
     for word in ("icon", "logo", "illustration"):
         assert word not in drawn
     # The image prompt still draws charts and diagrams with code, as this line does.
-    assert "Charts, plots and diagrams of data are still drawn with code" in _IMAGES_PROMPT_HEAD
+    assert "charts/data diagrams still use code" in _IMAGES_PROMPT_HEAD

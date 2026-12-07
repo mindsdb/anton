@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import functools
 import json
 import os
 import re
@@ -25,6 +26,8 @@ from anton.core.artifacts.report_tools import shown_markup
 from anton.core.backends.sandbox import CellSandbox, SandboxedSpawn, cell_sandbox_of
 from anton.core.utils.scratchpad import install_call_failed
 from anton.utils.datasources import scrub_output
+
+from anton.core.artifacts.live_data_guidance import data_service_in_page
 
 from .state import BrowserCheck, VerifyResult
 
@@ -43,6 +46,38 @@ _FETCH_TARGET = re.compile(
 )
 _API_METHODS = ("get", "post", "put", "patch", "delete")
 _HEALTH_PATH = "/api/health"
+
+
+# Rule 4's one exception: a data file of an npm package on jsDelivr, pinned to
+# an exact version, such as a map atlas. The artifact hosts allow this host in
+# connect-src. A URL passed through api() is not one: api() prefixes the
+# backend's base and breaks it.
+_JSDELIVR_DATA_HOST = "https://cdn.jsdelivr.net"
+_JSDELIVR_DATA_PATH = "/npm/"
+_JSDELIVR_PINNED_HINT = f"{_JSDELIVR_DATA_HOST}{_JSDELIVR_DATA_PATH}<package>@<exact version>/..."
+# Each segment after the version must not start with `.`: that rejects `.` and
+# `..`, which a CDN would resolve out of the pinned package.
+_JSDELIVR_PINNED_PATH = re.compile(
+    r"/npm/(?:@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*@[0-9]+\.[0-9]+\.[0-9]+"
+    r"(?:/[A-Za-z0-9_-][A-Za-z0-9._-]*)+"
+)
+_ABSOLUTE_FETCH = re.compile(
+    r"""(?<![\w$.])(?:(?:window|self|globalThis)\.)?fetch\s*\(\s*(api\s*\(\s*)?['"]?(https?://[^'"\s)]*)""",
+    re.I,
+)
+
+
+def _fetch_allowed_absolute(via_api: bool, url: str) -> bool:
+    """Whether an absolute `fetch()` target is a file of an exact-version npm
+    package on jsDelivr, called directly. Scheme and host compare
+    case-insensitively and the path as written, so
+    `https://cdn.jsdelivr.net.evil.com/npm/`, `/gh/`, a version range or tag,
+    and a path with a `.`/`..` segment or an encoded dot all fail."""
+    host_len = len(_JSDELIVR_DATA_HOST)
+    if via_api or url[:host_len].lower() != _JSDELIVR_DATA_HOST:
+        return False
+    path = re.split(r"[?#]", url[host_len:], maxsplit=1)[0]
+    return "%2e" not in path.lower() and _JSDELIVR_PINNED_PATH.fullmatch(path) is not None
 
 
 def normalise_api_path(path: str) -> str:
@@ -186,6 +221,32 @@ _UNIVERSAL_IMPORTANT = re.compile(r"\*\s*\{[^}]*!important")
 _EXEMPT_MEDIA_HEADER = re.compile(
     r"@media[^{]*(?:prefers-reduced-motion|\bprint\b)[^{]*\{", re.I
 )
+# Since Tailwind v4, `cdn.jsdelivr.net/npm/tailwindcss` has no browser bundle
+# (returns non-JS / ORB-blocked); the browser build is `@tailwindcss/browser`.
+_TAILWIND_V4_CDN = re.compile(
+    r"^(?:https?:)?//cdn\.jsdelivr\.net/npm/tailwindcss(?:@(?:latest|[\^~]?4(?:[.-][^/?#]*)?))?(?:/[^?#]*)?(?:[?#].*)?$",
+    re.I,
+)
+
+
+def _strip_html_comments_linear(html: str) -> str:
+    """Linear-time HTML comment removal (avoids O(N^2) backtracking on unclosed `<!--`)."""
+    if "<!--" not in html:
+        return html
+    out: list[str] = []
+    pos = 0
+    n = len(html)
+    while pos < n:
+        start = html.find("<!--", pos)
+        if start < 0:
+            out.append(html[pos:])
+            break
+        out.append(html[pos:start])
+        end = html.find("-->", start + 4)
+        if end < 0:
+            break
+        pos = end + 3
+    return "".join(out)
 
 
 def _exempt_media_spans(html: str) -> list[tuple[int, int]]:
@@ -401,9 +462,19 @@ def _root_relative_detail(html: str, *, is_fullstack: bool) -> str | None:
     )
 
 
+# A deck's stage scaled by the window's width and height (ENG-5126): one
+# scaled by a single axis ran past the right edge.
+_READS_WIDTH = re.compile(r"\b(?:innerWidth|clientWidth|\d*vw)\b")
+_READS_HEIGHT = re.compile(r"\b(?:innerHeight|clientHeight|\d*vh)\b")
+
+
+def _fits_both_ways(html: str) -> bool:
+    return "scale(" in html and bool(_READS_WIDTH.search(html)) and bool(_READS_HEIGHT.search(html))
+
+
 def verify_frontend(
     html: str, *, is_fullstack: bool, api_paths: set[str] | None = None, live_app: bool = False,
-    geography: GeographyRequirement | None = None,
+    geography: GeographyRequirement | None = None, presentation: bool = False,
 ) -> VerifyResult:
     """Static checks of the page. `api_paths` (from `contract_paths`) is the
     set of normalised `openapi.json` paths a fullstack page may call; None
@@ -425,6 +496,13 @@ def verify_frontend(
     if not re.search(r"""<meta[^>]+name=['"]viewport['"]""", html, re.I):
         errors.append('Missing <meta name="viewport" content="width=device-width, initial-scale=1.0">.')
 
+    # 2b. A deck's slides fit the window both ways.
+    if presentation and not _fits_both_ways(html):
+        errors.append(
+            "A slide must fit the window's width and height: scale the stage by "
+            "min(innerWidth / 1920, innerHeight / 1080)."
+        )
+
     # 3. api-base meta (fullstack only).
     if is_fullstack and not re.search(r"""<meta[^>]+name=['"]api-base['"]""", html, re.I):
         errors.append('Missing <meta name="api-base" content=""> (required for fullstack frontends).')
@@ -443,9 +521,36 @@ def verify_frontend(
     #    a full regeneration burned, and the model now knows the workaround.
     #    A check that a correct artifact fails and an incorrect one passes is
     #    worse than no check.
-    for m in re.finditer(r"""fetch\s*\(\s*(?:api\s*\(\s*)?['"]?https?://""", html, re.I):
-        errors.append(f"Absolute URL is not allowed in fetch(): ...{html[m.start():m.start()+60]!r}")
+    #
+    #    A data file of an exact-version npm package on jsDelivr is the
+    #    one absolute URL allowed: the artifact hosts let a page reach it.
+    for m in _ABSOLUTE_FETCH.finditer(html):
+        if _fetch_allowed_absolute(bool(m.group(1)), m.group(2)):
+            continue
+        if is_fullstack:
+            hint = (
+                f"Call the backend through api(); a data file may come only from "
+                f"{_JSDELIVR_PINNED_HINT}."
+            )
+        else:
+            hint = (
+                f"A data file may come only from "
+                f"{_JSDELIVR_PINNED_HINT}; embed other data in the page."
+            )
+        errors.append(
+            f"Absolute URL is not allowed in fetch(): ...{html[m.start():m.start()+60]!r}. "
+            f"{hint}"
+        )
         break
+
+    # 4b. No data service called from the browser (ENG-5126): a page that did
+    #     showed nothing in the preview and once published.
+    hit = data_service_in_page(html)
+    if hit:
+        errors.append(
+            f"A data service is called from the browser: {hit[:80]!r}. The preview and a "
+            "published page reach no host but jsDelivr: gather the data into the page."
+        )
 
     # 4a. No root-relative path in a `src`/`href` value or a literal `fetch()`
     #     / `new EventSource()` target. The page is served under a path prefix
@@ -464,7 +569,7 @@ def verify_frontend(
         for call in _FETCH_CALL.findall(html):
             path = call.strip()
             if path.startswith("http"):
-                continue  # already flagged above
+                continue  # absolute: rule 4 decides
             if path.startswith("/") and not path.startswith("/api/"):
                 errors.append(f"Backend call must use the /api/* prefix, got: {path!r}")
                 break
@@ -500,6 +605,19 @@ def verify_frontend(
             f"The page shows HTML tags as text, so that markup does not render or run: {shown}. "
             "Escape only text values, never the page's own markup."
         )
+
+    # 5d. Tailwind v4 browserless CDN script: `cdn.jsdelivr.net/npm/tailwindcss@4...`
+    #     (or bare/latest) serves no browser build and fails with ORB/404 in previews.
+    if "tailwindcss" in low:
+        html_no_comments = _strip_html_comments_linear(html)
+        for tag in _SCRIPT_TAG.finditer(html_no_comments):
+            src = _attr_value(_SRC_ATTR, tag.group())
+            if src and _TAILWIND_V4_CDN.match(src.strip()):
+                errors.append(
+                    f"Tailwind v4 script {_shown_value(src)} has no browser build; "
+                    "load https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4 instead (or use inline CSS)."
+                )
+                break
 
     # 6. Forbidden globals / CSS.
     if "__antonCommentsLayer" in html:
@@ -566,6 +684,169 @@ def verify_frontend(
         )
 
     return VerifyResult(errors=errors, warnings=warnings)
+
+
+_EXEC_JS_SCRIPT_TYPES = frozenset({
+    "",
+    "text/javascript",
+    "application/javascript",
+    "application/ecmascript",
+    "text/ecmascript",
+    "module",
+})
+
+
+def _extract_inline_scripts(html: str) -> list[tuple[str, str]]:
+    """Return ``(mime_type, body)`` for executable inline ``<script>`` tags.
+
+    Uses stdlib ``HTMLParser`` so HTML comments, quoted ``>`` inside attributes,
+    and ``<textarea>``/``<title>`` text cannot create false matches. Host-injected
+    ``data-cowork-observed`` tags and external ``src=`` tags are skipped.
+    """
+    from html.parser import HTMLParser
+
+    found: list[tuple[str, str]] = []
+
+    class _ScriptCollector(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__(convert_charrefs=False)
+            self._script_type: str | None = None
+            self._chunks: list[str] = []
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            if tag.lower() != "script":
+                return
+            attr_map = {k.lower(): (v or "") for k, v in attrs}
+            if "src" in attr_map or "data-cowork-observed" in attr_map:
+                self._script_type = None
+                return
+            raw_type = attr_map.get("type", "")
+            mime = raw_type.split(";", 1)[0].strip().lower()
+            if mime in _EXEC_JS_SCRIPT_TYPES:
+                self._script_type = mime
+                self._chunks = []
+            else:
+                self._script_type = None
+
+        def handle_data(self, data: str) -> None:
+            if self._script_type is not None:
+                self._chunks.append(data)
+
+        def handle_endtag(self, tag: str) -> None:
+            if tag.lower() == "script" and self._script_type is not None:
+                body = "".join(self._chunks)
+                if body.strip():
+                    found.append((self._script_type, body))
+                self._script_type = None
+                self._chunks = []
+
+    parser = _ScriptCollector()
+    parser.feed(html)
+    parser.close()
+    return found
+
+
+def _format_node_syntax_error(stderr: str, tmp_path: str) -> str:
+    """Keep location, offending source snippet, and SyntaxError line; drop Node internal frames."""
+    kept: list[str] = []
+    for raw in stderr.splitlines():
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("Node.js v") or stripped.startswith("at "):
+            continue
+        kept.append(stripped.replace(tmp_path, "<script>"))
+    if not kept:
+        return "JavaScript syntax error"
+    # Keep the opening location/code lines and always include the SyntaxError line if present.
+    err_lines = [line for line in kept if "SyntaxError:" in line]
+    head = kept[:3]
+    for line in err_lines[:1]:
+        if line not in head:
+            head.append(line)
+    return " | ".join(head)[:300]
+
+
+@functools.lru_cache(maxsize=4)
+def _node_parses_modern_js(node: str) -> bool:
+    """Whether ``node`` compiles optional chaining and ``??``.
+
+    The page's own runtime script uses both, so an older node (12 on Ubuntu
+    22.04) would call valid code a syntax error the model cannot repair. A node
+    that cannot be probed counts as unsupported, and the check is skipped.
+    """
+    import subprocess
+
+    try:
+        proc = subprocess.run(
+            [node, "-e", "new (require('vm').Script)('let a={};a?.b??1')"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0
+
+
+def check_inline_js_syntax(html: str, *, timeout_s: float = 3.0, cell_sandbox: CellSandbox | None = None) -> list[str]:
+    """Syntax-check executable inline ``<script>`` blocks using Node.js.
+
+    Classic ``<script>`` blocks are compiled with ``vm.Script`` (exact ECMAScript
+    Script goal — no CommonJS wrapper globals like ``exports``/``module``/``require``
+    and no silent acceptance of top-level ``return``). ``type="module"`` blocks
+    use ``node --check`` on a ``.mjs`` file. Runs outside ``verify_frontend`` so
+    ``verify_frontend`` remains pure and I/O-free. Under a sandbox policy no
+    host process is started on the page, so the check is skipped.
+    """
+    import shutil
+    import subprocess
+    import tempfile
+
+    if cell_sandbox is not None:
+        return []
+    node = shutil.which("node")
+    if not node or "<script" not in html.lower() or not _node_parses_modern_js(node):
+        return []
+    errors: list[str] = []
+    for idx, (script_type, body) in enumerate(_extract_inline_scripts(html), start=1):
+        is_module = script_type == "module"
+        suffix = ".mjs" if is_module else ".js"
+        tmp_path: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                "w", suffix=suffix, encoding="utf-8", delete=False
+            ) as tf:
+                tf.write(body)
+                tmp_path = tf.name
+            if is_module:
+                cmd = [node, "--check", tmp_path]
+            else:
+                cmd = [
+                    node,
+                    "-e",
+                    "const fs=require('fs'),vm=require('vm');"
+                    "new vm.Script(fs.readFileSync(process.argv[1],'utf8'),{filename:'<script>'});",
+                    tmp_path,
+                ]
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+            )
+            if proc.returncode != 0:
+                detail = _format_node_syntax_error(proc.stderr or proc.stdout or "", tmp_path)
+                errors.append(f"Inline <script> #{idx} has a JavaScript syntax error: {detail}")
+                break
+        except (OSError, subprocess.TimeoutExpired):
+            return []
+        finally:
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+    return errors
 
 
 def verify_frontend_live(
@@ -752,6 +1033,13 @@ def _browser_verdict(findings, *, served: bool) -> VerifyResult:
             errors.append(
                 "Loaded in a headless browser, the page requested a local file that "
                 f"does not exist: {f.detail}"
+            )
+        elif f.kind == "blocked_request":
+            # The local browser loads a page the way the preview does
+            # (ENG-5126): no host but jsDelivr.
+            errors.append(
+                "Loaded in a headless browser, the page broke the app preview's content "
+                f"security policy (it reaches no host but https://cdn.jsdelivr.net): {f.detail}"
             )
         elif f.kind == "empty_page":
             # A warning, not an error: the runner calls this a heuristic. A

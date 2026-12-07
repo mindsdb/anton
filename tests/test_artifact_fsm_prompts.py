@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from anton.core.datasources.data_vault import LocalDataVault
-from anton.core.tools.generate_artifact import prompts
+from anton.core.tools.generate_artifact import engine, prompts, sub_tools
 from anton.core.tools.generate_artifact.state import GenState
 from anton.utils.datasources import DATASOURCES_HEADER, collect_datasource_catalog
 
@@ -603,7 +603,7 @@ def test_backend_kickoff_does_not_open_with_a_scratchpad_invitation():
     kickoff = prompts.build_backend_kickoff("## Product requirements\nx", "{}")
     assert "confirm the schema/sample" not in kickoff
     assert "follow the workflow from your instructions" in kickoff
-    assert 'write_file(path="backend.py")' in kickoff
+    assert 'write_file(path="backend.py", content=...)' in kickoff
     assert kickoff.index("## API Specification") < kickoff.index("follow the workflow")
 
 
@@ -679,11 +679,11 @@ def test_generator_prompts_no_longer_forbid_splitting_a_file():
         assert "exactly once per file" not in system, name
 
 
-def test_generator_prompts_document_the_mode_argument():
-    """`content` is gone from the signature — the body travels as text now."""
+def test_generator_prompts_document_the_content_argument():
+    """The file travels in `content`; the tools line names it before `mode`."""
     for name, system in _generator_prompts().items():
-        assert "write_file(path, mode" in system, name
-        assert "write_file(path, content" not in system, name
+        assert "write_file(path, content, mode" in system, name
+        assert "write_file(path, mode" not in system, name
 
 
 def test_generator_prompts_no_longer_demand_one_shot_embedding():
@@ -863,11 +863,11 @@ def test_role_forbids_new_scratchpad_names():
 
 def test_the_size_rules_no_longer_state_a_character_limit():
     """The limit was derived from how long a silent connection survives, and
-    with the body in the text there is no silence to survive.
+    tool arguments stream now, so there is no silence to survive.
 
-    Keeping the number would make the model split files that fit — and under
-    one-body-per-reply every needless split costs a whole round. The ceiling
-    that remains is the reply's own output budget, which needs no number here.
+    Keeping the number would make the model split files that fit — and every
+    needless split costs a whole round. The ceiling that remains is the reply's
+    own output budget, which needs no number here.
     """
     d = prompts._GEN_SIZE_RULES
     assert "characters of `content`" not in d
@@ -876,7 +876,7 @@ def test_the_size_rules_no_longer_state_a_character_limit():
     # as "where oversized calls fail" had the model keep exactly those small
     # and then send 19 819 characters in the one right after.
     assert "oversized calls fail" not in d
-    assert "single body" in d
+    assert "single `write_file`" in d
 
 
 def test_the_size_guidance_is_a_number_the_model_can_check():
@@ -909,32 +909,26 @@ def test_splitting_is_described_as_the_exception_not_the_recipe():
         assert gone not in d, gone
 
     # The whole-file case is stated before the split case.
-    assert d.index("single body") < d.index("Split ONLY")
+    assert d.index("single `write_file`") < d.index("Split ONLY")
 
 
-def test_the_markers_are_quoted_identically_on_every_surface():
-    """One pair of constants, several surfaces the model reads.
+_OLD_PROTOCOL = ("ANTON_FILE", "between the markers", "closing marker", "marker lines",
+                 "body of THIS reply", "plus one `write_file`", "one more body")
 
-    This replaces the chunk-limit lock for the same reason it existed: the
-    protocol breaks silently if any surface drifts. A body written against a
-    marker the parser does not recognise is a file that never lands.
-    """
-    from anton.core.tools.generate_artifact import engine, sub_tools
 
-    begin, end = sub_tools.FILE_BEGIN_MARKER, sub_tools.FILE_END_MARKER
-    for surface in (
-        sub_tools.WRITE_FILE_SCHEMA["description"],
-        *_generator_prompts().values(),
-        engine._CONTENT_ARG_MSG,
-    ):
-        assert begin in surface and end in surface
-
-    # And the kickoffs, which are the last thing the model reads before writing.
-    for kickoff in (
-        prompts.build_user_kickoff("## Brief\nx"),
-        prompts.build_frontend_kickoff("ctx", "{}"),
-    ):
-        assert begin in kickoff and end in kickoff
+def test_no_prompt_or_kickoff_describes_the_marker_protocol(tmp_path: Path):
+    surfaces = {
+        **_generator_prompts(),
+        "html kickoff": prompts.build_user_kickoff("## Brief\nx"),
+        "frontend kickoff": prompts.build_frontend_kickoff("ctx", "{}"),
+        "backend kickoff": prompts.build_backend_kickoff("ctx", "{}"),
+        "write_file schema": sub_tools.WRITE_FILE_SCHEMA["description"],
+        "wind-down": engine._WIND_DOWN_MSG,
+        "write result": sub_tools.write_file(tmp_path, "a.html", "x")["message"],
+    }
+    for name, text in surfaces.items():
+        for phrase in _OLD_PROTOCOL:
+            assert phrase not in text, (name, phrase)
 
 
 # ── The read surfaces must agree ────────────────────────────────────────────
@@ -1040,8 +1034,10 @@ def test_html_prompt_carries_no_leftovers_from_other_builders():
     assert "/tmp/artifact-prompt-probe" not in s
     assert "fullstack" not in s.lower()
     assert "main agent" not in s
+    assert "api()" not in s
+    assert "backend" not in s.lower()
     # The old DATA INTO FILES block told the model to append the data as its
-    # own part — contradicting the whole-file-in-one-body default.
+    # own part — contradicting the whole-file-in-one-call default.
     assert "DATA INTO FILES" not in s
     assert "as its own\n  part" not in s
 
@@ -1061,14 +1057,23 @@ def test_html_prompt_names_the_ui_language():
     assert "language of the PRD" not in s
 
 
-def test_html_prompt_quotes_the_markers_and_the_size_from_the_constants():
-    from anton.core.tools.generate_artifact import sub_tools
+def test_html_prompt_states_the_content_argument_and_the_size_from_the_constant():
     from anton.core.tools.generate_artifact.state import REPLY_BODY_CHARS
 
     s = _html_prompt()
-    assert sub_tools.FILE_BEGIN_MARKER in s and sub_tools.FILE_END_MARKER in s
+    assert 'write_file(path="index.html", content=' in s
     assert f"{REPLY_BODY_CHARS:,} characters" in s
-    assert s.index("single body") < s.index("Split ONLY")
+    assert s.index("single `write_file`") < s.index("Split ONLY")
+
+
+def test_reply_body_chars_fits_the_least_dense_measured_model():
+    """Measured through the gateway with the body in `content`: Claude wrote
+    1.35-1.70 characters per output token, luna 2.93-3.10. The worst case times
+    the write budget, with margin, is the ceiling."""
+    from anton.core.tools.generate_artifact.state import GEN_WRITE_MAX_TOKENS, REPLY_BODY_CHARS
+
+    assert REPLY_BODY_CHARS == 24_000
+    assert REPLY_BODY_CHARS < GEN_WRITE_MAX_TOKENS * 1.35
 
 
 def test_design_rules_do_not_restate_the_contract():

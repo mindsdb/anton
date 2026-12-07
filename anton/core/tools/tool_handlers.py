@@ -1439,7 +1439,7 @@ async def handle_create_artifact(session: "ChatSession", tc_input: dict) -> Tool
             f"Write output files under: {folder}"
             + (f" (primary: {artifact.primary})" if artifact.primary else "")
             + (f" Shown in the chat reply as {'a widget' if artifact.display == 'widget' else 'inline'}: "
-               "follow the Inline section of `recall_skill(\"build-html-dashboard\")`."
+               "follow `recall_skill(\"inline-pages\")` and `recall_skill(\"build-html-dashboard\")`."
                if artifact.display else "")
         ),
         resource_id=artifact.slug,
@@ -1456,12 +1456,15 @@ async def handle_create_artifact(session: "ChatSession", tc_input: dict) -> Tool
     ).to_outcome()
 
 
-def _artifact_display(tc_input: dict, artifact_type: str) -> tuple[str | None, str | None]:
+def _artifact_display(
+    tc_input: dict, artifact_type: str, *, accepts_card: bool = False
+) -> tuple[str | None, str | None]:
     """`display` from a create/update call as (value, error).
 
-    Absent, None or "" is the usual card (None). "inline" and "widget" are
-    the other values, and only an html-app can be shown live inside the chat
-    reply.
+    Absent, None or "" is the usual card (None), and so is "card" when
+    `accepts_card` (update, whose schema offers it). "inline" and "widget"
+    are the other values, and only an html-app can be shown live inside the
+    chat reply.
     """
     from anton.core.artifacts.models import ARTIFACT_DISPLAYS
 
@@ -1469,9 +1472,12 @@ def _artifact_display(tc_input: dict, artifact_type: str) -> tuple[str | None, s
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return None, None
     value = raw.strip().lower() if isinstance(raw, str) else raw
+    if accepts_card and value == "card":
+        return None, None
     if value not in ARTIFACT_DISPLAYS:
+        usual = '"card"' if accepts_card else "omitted"
         return None, (
-            f"Error: `display` must be one of {ARTIFACT_DISPLAYS}, or omitted for the usual card. "
+            f"Error: `display` must be one of {ARTIFACT_DISPLAYS}, or {usual} for the usual card. "
             f"Got: {raw!r}."
         )
     if artifact_type != "html-app":
@@ -1486,12 +1492,12 @@ async def handle_update_artifact_metadata(session: "ChatSession", tc_input: dict
     """Update mutable metadata fields on an existing artifact.
 
     Only fields present in the input are modified. Supports:
-    - `primary`: entry-point file path (empty string to clear)
+    - `primary`: entry-point file path (empty string to clear; not an enum)
     - `port`: backend port number (fullstack apps only)
     - `datasources`: list of vault-connection slugs the backend reads from.
       `engine`, `name`, and `env_prefix` are derived from the vault.
     - `display`: "inline" or "widget" to show an html-app live in the chat
-      reply, empty string to go back to the usual card.
+      reply, "card" to go back to the usual card.
     """
     store = resolve_artifact_store(session)
     if store is None:
@@ -1507,6 +1513,13 @@ async def handle_update_artifact_metadata(session: "ChatSession", tc_input: dict
     kwargs: dict = {}
     if "primary" in tc_input:
         kwargs["primary"] = tc_input["primary"]
+    from anton.core.artifacts.backend_launcher import app_backends_reachable
+
+    if tc_input.get("port") is not None and not app_backends_reachable(session):
+        return SideEffectResult.failed(
+            "Error: `port` cannot be set in this deployment: the user opens apps through their published preview.",
+            reason="port_not_allowed",
+        )
     if "port" in tc_input:
         try:
             kwargs["port"] = int(tc_input["port"]) if tc_input["port"] is not None else None
@@ -1559,7 +1572,8 @@ async def handle_update_artifact_metadata(session: "ChatSession", tc_input: dict
             return SideEffectResult.failed(
                 f"Error: no artifact found for slug `{slug}`.", reason="artifact_not_found"
             )
-        display, display_error = _artifact_display(tc_input, current.type)
+        # Gemini rejects an empty enum value, so update offers "card" (ENG-4916).
+        display, display_error = _artifact_display(tc_input, current.type, accepts_card=True)
         if display_error:
             return SideEffectResult.failed(display_error, reason="invalid_display")
         kwargs["display"] = display
@@ -2031,14 +2045,25 @@ async def _generate_with_progress_close(coro, queue) -> "dict | str | BrowserChe
         queue.put_nowait(None)
 
 
-# What every `generated` instruction says after its opening, verified in a
-# browser or not.
-_GENERATED_REPORTING = (
+# Where the entry point is: a running backend's URL, or the primary file.
+_URL_REPORTING = (
     "When the result carries `url`, the backend is running there and that URL "
     "is the app's entry point: give the user the URL, not the path of "
     "`static/index.html` — opened from disk the page cannot reach its "
     "`/api/*`. Without `url` (html-app), the entry point is "
-    "`<path>/<primary>`. `checks_skipped` lists verifier checks that "
+    "`<path>/<primary>`. "
+)
+# The same, where the user cannot open a backend this session starts.
+_PUBLISHED_APP_REPORTING = (
+    "A full-stack app cannot be opened at any address from this turn: it appears in the artifact card's "
+    "preview a few minutes after the turn ends, once it is published. Tell the user that, and give no URL "
+    "or file path. "
+)
+
+# What every `generated` instruction says after its opening, verified in a
+# browser or not.
+_GENERATED_REPORTING = _URL_REPORTING + (
+    "`checks_skipped` lists verifier checks that "
     "could not run (for example, no headless browser to load the page) "
     "and `warnings` what the verifier flagged without failing the step: "
     "when either is non-empty, tell the user in one sentence what was "
@@ -2176,6 +2201,31 @@ _STATUS_INSTRUCTIONS = {
         "`agent_understanding`, with `user_request` left as it was."
     ),
 }
+
+
+def _published_apps_variant(text: str) -> str:
+    if _URL_REPORTING not in text:
+        raise ValueError("a generated instruction lost the entry-point sentence the published variant replaces")
+    return text.replace(_URL_REPORTING, _PUBLISHED_APP_REPORTING)
+
+
+_STATUS_INSTRUCTIONS_PUBLISHED_APPS = {
+    key: _published_apps_variant(_STATUS_INSTRUCTIONS[key])
+    for key in ("generated", "generated_unverified")
+}
+
+
+def _published_app_facts(store, slug: str) -> tuple[bool, bool]:
+    """(is full-stack, declares connections), read from the metadata as the
+    run left it: gathering may have changed the type."""
+    try:
+        artifact = store.open(slug)
+    except Exception:  # noqa: BLE001 - a metadata read must not fail the result
+        return False, False
+    if artifact is None:
+        return False, False
+    fullstack = str(getattr(artifact, "type", "")) in ("fullstack-stateless-app", "fullstack-stateful-app")
+    return fullstack, fullstack and bool(getattr(artifact, "datasources", None))
 
 
 async def handle_generate_artifact(session: "ChatSession", tc_input: dict):
@@ -2502,7 +2552,16 @@ async def handle_generate_artifact(session: "ChatSession", tc_input: dict):
     instruction_key = status
     if status == "generated" and not result.get("verified_in_browser"):
         instruction_key = "generated_live_app" if result.get("live_app") else "generated_unverified"
-    instruction = _STATUS_INSTRUCTIONS.get(instruction_key, _STATUS_INSTRUCTIONS["generated_unverified"])
+    from anton.core.artifacts.backend_launcher import CONNECTIONS_NEED_APPROVAL, app_backends_reachable
+
+    # Only a full-stack app waits for its publish; an html-app's preview shows the file on disk.
+    published_app, connections = (False, False)
+    if not app_backends_reachable(session):
+        published_app, connections = _published_app_facts(store, slug)
+    instructions = {**_STATUS_INSTRUCTIONS, **_STATUS_INSTRUCTIONS_PUBLISHED_APPS} if published_app else _STATUS_INSTRUCTIONS
+    instruction = instructions.get(instruction_key, instructions["generated_unverified"])
+    if connections and instruction_key.startswith("generated"):
+        instruction = f"{instruction} {CONNECTIONS_NEED_APPROVAL}"
     if result.get("changes_from_previous"):
         instruction = f"{instruction} {_CHANGES_INSTRUCTION}"
     if restored is not None:
@@ -2885,7 +2944,7 @@ async def handle_scratchpad(
         # prepare_scratchpad_exec — the SHARED entry point that the streaming
         # path (ChatSession.turn_stream) also calls — so they fire on both
         # paths. A str return is a message the call should not run past
-        # (empty code, single-scratchpad challenge, or install failure).
+        # (missing or empty code, single-scratchpad challenge, or install failure).
         result = await prepare_scratchpad_exec(session, tc_input, origin=origin)
         if isinstance(result, ToolOutcome):
             return result

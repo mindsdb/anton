@@ -14,9 +14,12 @@ agent-authored) — see that file for details.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
+import signal
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -25,6 +28,8 @@ from anton.utils.datasources import scrub_output
 
 if TYPE_CHECKING:
     from anton.core.backends.sandbox import CellSandbox
+
+_log = logging.getLogger(__name__)
 
 _RUNNER_SCRIPT = Path(__file__).with_name("_html_lint_runner.js")
 # Public: callers that treat `None` from `lint_html` as "could not check"
@@ -40,7 +45,7 @@ _RESULT_END = "RESULT_JSON_END"
 class HtmlFinding:
     """A console error, failed local-asset request, crash, or empty-body render."""
 
-    kind: str  # "console_error" | "failed_request" | "crashed" | "empty_page"
+    kind: str  # "console_error" | "failed_request" | "blocked_request" | "crashed" | "empty_page"
     detail: str
 
     def message(self) -> str:
@@ -109,21 +114,82 @@ def _lint_target(target: str) -> list[HtmlFinding] | None:
         "ANTON_HTML_LINT_TARGET": target,
         "ANTON_HTML_LINT_RUNNER": str(_RUNNER_SCRIPT),
     }
+    started = time.monotonic()
     try:
         proc = subprocess.run(
-            [browser, str(_RUNNER_SCRIPT), "--headless=new", "--disable-gpu"],
+            [
+                browser,
+                str(_RUNNER_SCRIPT),
+                "--headless=new",
+                "--disable-gpu",
+                # Keeps Electron off X11, whose cursor code segfaults on a
+                # long HOME; Chromium outside Linux ignores the switch.
+                "--ozone-platform=headless",
+            ],
             env=env,
             capture_output=True,
             timeout=TIMEOUT_SECONDS,
             text=True,
+            # A stray non-UTF-8 byte in browser output must not discard a result.
+            errors="replace",
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except OSError as exc:
+        _warn_no_result("spawn_failed", started, error_class=type(exc).__name__)
+        return None
+    except subprocess.TimeoutExpired:
+        _warn_no_result("timeout", started)
         return None
 
     result = _extract_result(proc.stdout)
     if result is None:
+        _warn_no_result("no_result", started, returncode=proc.returncode)
         return None
-    return _findings_from_result(result)
+    try:
+        return _findings_from_result(result)
+    except Exception as exc:
+        # A result block with the wrong shape (say a string where an entry
+        # should be an object): log it instead of returning None silently.
+        _warn_no_result("malformed_result", started, error_class=type(exc).__name__)
+        return None
+
+
+def _warn_no_result(
+    reason: str,
+    started: float,
+    *,
+    returncode: int | None = None,
+    error_class: str | None = None,
+) -> None:
+    """Say why lint returned no result. Never the browser's output or env:
+    stderr can hold user paths and page text, the env holds keys."""
+    extra: dict[str, object] = {
+        "event": "html_lint_failed",
+        "reason": reason,
+        "duration_ms": round((time.monotonic() - started) * 1000),
+    }
+    if error_class is not None:
+        extra["error_class"] = error_class
+    if returncode is None:
+        _log.warning("HTML lint returned no result", extra=extra, stacklevel=2)
+        return
+    # The only argument is the exit code, so the formatter may keep it.
+    extra["_diagnostic_safe_template"] = True
+    _log.warning(
+        "HTML lint returned no result: browser exit %s",
+        _describe_exit(returncode),
+        extra=extra,
+        stacklevel=2,
+    )
+
+
+def _describe_exit(returncode: int) -> str:
+    """The exit code, with the signal name when a negative code names one."""
+    if returncode >= 0:
+        return str(returncode)
+    try:
+        return f"{returncode} ({signal.Signals(-returncode).name})"
+    except ValueError:
+        return str(returncode)
 
 
 def discover_browser() -> str | None:
@@ -160,6 +226,8 @@ def _findings_from_result(result: dict) -> list[HtmlFinding]:
     for req in result.get("failedRequests") or []:
         detail = f"{req.get('url', '?')} — {req.get('error', 'unknown error')}"
         findings.append(HtmlFinding(kind="failed_request", detail=scrub_output(detail)))
+    for req in result.get("blockedRequests") or []:
+        findings.append(HtmlFinding(kind="blocked_request", detail=scrub_output(req.get("url", "?"))))
     if result.get("crashed"):
         findings.append(
             HtmlFinding(kind="crashed", detail="renderer process crashed while loading the page")
