@@ -62,6 +62,30 @@ _grant_lock = threading.Lock()
 _sid: str | None = None
 
 
+#: Loaded by every Python in the container (``child_env`` puts its folder on
+#: PYTHONPATH). Since 3.12.4, ``os.mkdir(path, 0o700)`` on Windows, which
+#: ``tempfile.mkdtemp`` uses, gives the folder its own ACL for SYSTEM,
+#: Administrators and the owner, and nothing else. A container's process also
+#: needs a grant to the container, so it could make a temp folder but not use
+#: it: pip's sdist builds and any ``TemporaryDirectory`` failed. In the
+#: container the folder inherits instead. Every temp folder sits in the
+#: private folder, which only the person and the container can reach.
+SITECUSTOMIZE = """\
+import os as _os
+import sys as _sys
+
+if _sys.platform == "win32":
+    _mkdir = _os.mkdir
+
+    def _inheriting_mkdir(path, mode=0o777, *, dir_fd=None):
+        return _mkdir(path, 0o777 if mode == 0o700 else mode, dir_fd=dir_fd)
+
+    _os.mkdir = _inheriting_mkdir
+"""
+
+STARTUP_DIR = "python-startup"
+
+
 class AppContainerSandbox(SeatbeltSandbox):
     """The folders one session's agent code may reach on a Windows desktop."""
 
@@ -74,10 +98,15 @@ class AppContainerSandbox(SeatbeltSandbox):
         # nothing outside the container cleans up. Python reads TMPDIR first;
         # the others are for everything else.
         child["TEMP"] = child["TMP"] = child["TMPDIR"]
+        startup = str(self.private_dir / STARTUP_DIR)
+        child["PYTHONPATH"] = os.pathsep.join(p for p in (startup, child.get("PYTHONPATH", "")) if p)
         return child
 
     def prepare(self) -> None:
         super().prepare()
+        startup = self.private_dir / STARTUP_DIR
+        startup.mkdir(exist_ok=True)
+        (startup / "sitecustomize.py").write_text(SITECUSTOMIZE, encoding="utf-8")
         if sys.platform != "win32":
             raise SeatbeltUnavailable("AppContainer confinement needs Windows, so agent code was not started")
         grants = [(self.project_dir, FULL), (self.private_dir, FULL)]

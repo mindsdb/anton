@@ -8,6 +8,7 @@ platform.
 from __future__ import annotations
 
 import ctypes
+import os
 import subprocess
 import sys
 import textwrap
@@ -51,6 +52,24 @@ def test_temp_points_at_the_private_folder(layout):
     env = sandbox.child_env({"PATH": "x"})
     assert env["TMPDIR"] == env["TEMP"] == env["TMP"] == str(private / "tmp")
     assert env["PIP_CACHE_DIR"] == str(private / "pip-cache")
+
+
+def test_every_python_in_the_container_loads_the_temp_folder_hook(layout):
+    sandbox, _, private, _ = layout
+    env = sandbox.child_env({"PYTHONPATH": "mine"})
+    assert env["PYTHONPATH"].split(os.pathsep) == [str(private / "python-startup"), "mine"]
+
+
+@windows
+def test_a_temporary_directory_works_in_the_container(layout):
+    sandbox, *_ = layout
+    result = run_cell(sandbox, """
+        import tempfile, pathlib
+        with tempfile.TemporaryDirectory() as folder:
+            (pathlib.Path(folder) / "f.txt").write_text("x")
+            print((pathlib.Path(folder) / "f.txt").read_text())
+    """)
+    assert result.stdout.strip() == "x", result.stderr
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="checks the refusal off Windows")
