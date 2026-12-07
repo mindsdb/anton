@@ -167,6 +167,13 @@ def test_a_source_url_in_the_host_bound_data_is_not_a_browser_call():
     ('<script type="text/babel">', True),
     ('<script data-type="application/json">', True),
     ('<script class="type=application/json">', True),
+    ('<script data-note="x type=application/json">', True),
+    ('<script type="importmap">', False),
+    ('<script type="text/jsx">', True),
+    ('<script type="text/jscript">', True),
+    ('<script type="application/x-javascript">', True),
+    ('<script data-cowork-observed type="application/json">', False),
+    ('<script data-cowork-observed>', False),
 ])
 def test_only_scripts_the_browser_runs_are_read(open_tag, flagged):
     html = f'{open_tag}const u = "https://api.coingecko.com/api/v3/simple/price";</script>'

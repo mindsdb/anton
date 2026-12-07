@@ -103,30 +103,65 @@ _DATA_SERVICE_URL = re.compile(
     r"""['"`]((?:wss?://[^'"`\s]+)|(?:https?://(?:(?:api|query\d*|stream)[.-][^/'"`\s]+|[^/'"`\s]+/(?:[^'"`\s]*/)?(?:api|v\d+)/)[^'"`\s]*))""",
     re.I,
 )
-_INLINE_SCRIPT = re.compile(
-    r"<script\b(?![^>]*\bsrc\s*=)(?P<attrs>[^>]*)>(?P<body>.*?)</script\s*>", re.I | re.S,
-)
-_SCRIPT_TYPE = re.compile(r"""(?:^|\s)type\s*=\s*["']?\s*([^"'\s>;]*)""", re.I)
-# Unlike the syntax checks' lists, text/babel counts: Babel standalone runs it in the browser.
-_BROWSER_RUN_TYPES = frozenset({
-    "", "text/javascript", "application/javascript", "text/ecmascript", "application/ecmascript",
-    "module", "text/babel",
-})
+# Script types that only hold data, which no browser or Babel runs. Anything else
+# stays checked, so an old or unexpected JavaScript type can't hide a call.
+_DATA_SCRIPT_TYPES = frozenset({"application/json", "application/ld+json", "text/plain", "importmap"})
+# The block the host inserts from the gathered data; the writer can't remove it.
+_OBSERVED_MARKER = "data-cowork-observed"
 _ALLOWED_HOST = "https://cdn.jsdelivr.net"
 
 
-def _browser_runs(attrs: str) -> bool:
-    """Whether the browser runs the script: a data block (the observed JSON, ld+json) only holds source URLs."""
-    match = _SCRIPT_TYPE.search(attrs)
-    return (match.group(1).lower() if match else "") in _BROWSER_RUN_TYPES
+def _inline_script_bodies(html: str) -> list[str]:
+    """Bodies of the inline scripts that aren't the host's data block or a data type.
+
+    Reads attributes with `HTMLParser`, so text inside another attribute's value
+    (`data-note="x type=application/json"`) is never taken for a `type`.
+    """
+    from html.parser import HTMLParser
+
+    bodies: list[str] = []
+
+    class _Collector(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__(convert_charrefs=False)
+            self.chunks: list[str] | None = None
+
+        def handle_starttag(self, tag, attrs):
+            if tag.lower() != "script":
+                return
+            attr_map = {k.lower(): (v or "") for k, v in attrs}
+            mime = attr_map.get("type", "").split(";", 1)[0].strip().lower()
+            skip = "src" in attr_map or _OBSERVED_MARKER in attr_map or mime in _DATA_SCRIPT_TYPES
+            self.chunks = None if skip else []
+
+        def handle_data(self, data):
+            if self.chunks is not None:
+                self.chunks.append(data)
+
+        def handle_endtag(self, tag):
+            if tag.lower() == "script":
+                self._finish()
+
+        def _finish(self):
+            if self.chunks is not None:
+                bodies.append("".join(self.chunks))
+            self.chunks = None
+
+    collector = _Collector()
+    collector.feed(html or "")
+    collector.close()
+    collector._finish()
+    return bodies
 
 
 def data_service_in_page(html: str) -> str | None:
-    """The first data-service URL a page's executed inline scripts name, or None."""
-    for script in _INLINE_SCRIPT.finditer(html or ""):
-        if not _browser_runs(script.group("attrs")):
-            continue
-        for match in _DATA_SERVICE_URL.finditer(script.group("body")):
+    """The first data-service URL a page's inline scripts name, or None.
+
+    Scripts the host inserts from the gathered data and data blocks (JSON, ld+json)
+    are skipped: they hold source URLs, not browser calls.
+    """
+    for body in _inline_script_bodies(html):
+        for match in _DATA_SERVICE_URL.finditer(body):
             url = match.group(1)
             if not url.lower().startswith(_ALLOWED_HOST):
                 return url
