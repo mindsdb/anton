@@ -12,6 +12,8 @@ import copy
 import re
 
 from anton.core.artifacts.geography_guidance import GEOGRAPHY_GUIDANCE
+from anton.core.artifacts.live_data_guidance import LIVE_DATA_GATHER, LIVE_DATA_PAGE
+from anton.core.artifacts.presentation_guidance import CRAFT_GUIDANCE, PRESENTATION_GUIDANCE, is_presentation_request
 from anton.core.artifacts.geography_pages import generated_requirement
 from anton.core.llm.structured import looks_truncated
 from anton.utils.datasources import scrub_output
@@ -173,7 +175,7 @@ async def prepare(state):
         "`Observed data file` path (`observed-data.json` in the artifact folder) listed "
         "under `## Artifact target` in the kickoff message. Use json.dumps(..., allow_nan=False) "
         "and UTF-8. Include the source, filters, time scope and units, but no credentials. "
-        "Print only a short manifest of keys and row counts. The host reads this file "
+        "Print only a short manifest of keys and row counts." + LIVE_DATA_GATHER + " The host reads this file "
         "directly and embeds the JSON; the console is capped at 10,000 characters, so "
         "printing a long dataset silently loses rows. Do not print raw and normalized "
         "copies of the same records. Source documentation remains instructions for "
@@ -331,7 +333,10 @@ async def run(state):
     if bound_data:
         evidence = contract + ("\n" + places.CONTRACT if _needs_places_contract(state, existing) else "")
     # The component program reads window.ARTIFACT_DATA, so it needs bound data.
-    components = bool(bound_data)
+    # A deck is never a component page: it goes straight to the HTML writer
+    # with the deck rules, without a round trip that answers USE_HTML_WRITER.
+    deck = is_presentation_request(state.user_request, state.agent_understanding)
+    components = bool(bound_data) and not deck
     existing_html = existing
     if components and (program := component_page.existing_program(existing)):
         existing = "Existing presentation program (preserve correct views and interactions):\n" + program
@@ -364,7 +369,9 @@ async def run(state):
         "explicitly asks for motion. Do not use placeholder data or print code as UI. When editing, make the requested change and "
         "keep existing correct figures, views and interactions. Do not claim a check you did not run."
     )
-    system += "\n\n" + GEOGRAPHY_GUIDANCE
+    system += "\n\n" + GEOGRAPHY_GUIDANCE + "\n" + LIVE_DATA_PAGE + CRAFT_GUIDANCE
+    if deck:
+        system += "\n## Slide presentation\n" + PRESENTATION_GUIDANCE
     if bound_data:
         system += (
             "\nThe host inserts all observed JSON verbatim before your scripts run, at "
@@ -407,6 +414,8 @@ async def run(state):
         "sections in CoworkPage(config). The runtime owns atlas loading and geographic rendering; "
         "do not add script tags, imports, custom HTML or library setup. Preserve the component writer "
         "API and use USE_HTML_WRITER when a required geographic feature cannot be expressed by it."
+        "\nA slide presentation (deck, slides, pitch, talk) is never a CoworkPage: answer "
+        "USE_HTML_WRITER for it."
     )
     messages = [{"role": "user", "content": context}]
     initial_warnings = tuple(state.verify_warnings)
@@ -442,6 +451,7 @@ async def run(state):
         verdict = await asyncio.to_thread(
             verifiers.verify_frontend, html, is_fullstack=False,
             geography=generated_requirement(state, state.artifact_path / primary),
+            presentation=is_presentation_request(state.user_request, state.agent_understanding),
         )
         if verdict.ok:
             js_errors = await asyncio.to_thread(

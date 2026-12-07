@@ -386,7 +386,9 @@ async def test_write_prd_settles_the_type_the_gathering_chose(tmp_path: Path, mo
 
     assert prd_state.artifact_type == "fullstack-stateful-app"
     assert prd_state.is_fullstack is True
-    store.update.assert_called_once_with("s", type="fullstack-stateful-app")
+    # The page moves to static/index.html: a primary left at the page's
+    # "index.html" names nothing, and the host's edits answer "source not found".
+    store.update.assert_called_once_with("s", type="fullstack-stateful-app", primary="static/index.html")
 
 
 async def test_a_restored_run_does_not_re_enter_the_data_loop(tmp_path: Path):
