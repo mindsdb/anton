@@ -90,8 +90,8 @@ jobs:
         run: uv python install 3.12
       - name: Check PowerShell release installation
         run: uv run --locked --group dev pytest tests/test_release_installers.py -k powershell -v
-      - name: Check a cell's environment on Windows
-        run: uv run --locked --group dev pytest tests/test_agent_env.py tests/test_cell_env.py tests/test_agent_code_spawn_env.py tests/test_sandbox_off_capture.py -v -rs
+      - name: Check a cell's environment and confinement on Windows
+        run: uv run --locked --group dev pytest tests/test_agent_env.py tests/test_cell_env.py tests/test_agent_code_spawn_env.py tests/test_sandbox_off_capture.py tests/test_appcontainer.py -v -rs
 
   # Preserve the required check name, and fail even if a dependency was skipped.
   run-tests:
