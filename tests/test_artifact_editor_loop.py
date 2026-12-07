@@ -642,6 +642,16 @@ async def test_static_checker_fails_an_edit_that_calls_a_data_service(app):
     assert any(f.kind == "data_service" and "api.coingecko.com" in f.line() for f in result.findings)
 
 
+async def test_static_checker_passes_a_page_whose_bound_data_names_an_api_source(app):
+    """The editor reads the file with the host's data block in it; a source URL there is no browser call."""
+    from anton.core.tools.generate_artifact import observed_data
+
+    page = app / "index.html"
+    page.write_text(observed_data.bind(page.read_text(), {"source": "https://api.coingecko.com/api/v3/simple/price"}))
+    ws = ArtifactWorkspace(app, kind="html-app")
+    assert (await StaticChecker().check(ws, ["index.html"])).status == "passed"
+
+
 async def test_static_failures_do_not_spend_the_browser_check_budget(app):
     class StaticThenPass:
         def __init__(self):
