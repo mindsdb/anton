@@ -123,6 +123,9 @@ def _grant(path: Path, rights: str) -> None:
     One inheritable ACE on the folder: Windows hands it down to what is in the
     folder now and what is made there later.
     """
+    # A grant on a link or junction stays on the link, and uv names each managed
+    # Python by a junction to the real install, so the real folder is granted.
+    path = Path(os.path.realpath(path))
     key = (os.path.normcase(str(path)), rights)
     with _grant_lock:
         if key in _granted:

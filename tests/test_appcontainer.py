@@ -87,11 +87,17 @@ def test_the_launcher_refuses_an_empty_command(capsys):
 # ----------------------------------------------------------------- in the container
 
 
+#: The Windows basics anton's agent environment keeps (sandbox.py). Windows
+#: needs the profile ones to set up the container's own folders.
+AGENT_BASICS = {"SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "PATH", "PATHEXT", "COMSPEC", "USERPROFILE",
+                "USERNAME", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "HOMEDRIVE", "HOMEPATH"}
+
+
 def run_cell(sandbox: AppContainerSandbox, code: str, *, stdin: str | None = None, timeout: float = 60):
     sandbox.prepare()
     argv = sandbox.wrap([str(Path(sys.executable).resolve()), "-c", textwrap.dedent(code)])
     env = sandbox.child_env({k: v for k, v in __import__("os").environ.items()
-                             if k.upper() in {"SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "PATH", "PATHEXT", "COMSPEC"}})
+                             if k.upper() in AGENT_BASICS})
     return subprocess.run(argv, input=stdin, capture_output=True, text=True, env=env,
                           cwd=sandbox.project_dir, timeout=timeout)
 
