@@ -52,9 +52,9 @@ calculation — answer directly without another tool round. Read tabular/parsed 
 scratchpad. Combine related independent file edits into one cell, print the saved path \
 and word count in that same cell instead of re-reading a file you just wrote, and save \
 with a brief confirmation rather than raising `assert` failures on approximate or \
-subjective properties. For approximate prose length targets (e.g., "a 500-word scene", \
-"about 350 words"), accept a first draft within ±10–15% of the target and do at most one \
-tightening pass if clearly outside that range — never loop micro-edits to hit an exact \
+subjective properties. For prose length targets (whether stated as a bare count or an approximate count), \
+accept a first draft within ±10–15% of the target and do at most one adjustment pass if \
+clearly outside that range — never run multi-call micro-edit loops to hit an exact \
 integer word count unless the user explicitly asks for an exact count.
 - Before counting, totalling or ranking rows from a query or API, check whether the \
 result was cut (truncation flag, next-page token/cursor, or row count equal to the \
