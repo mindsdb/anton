@@ -470,7 +470,9 @@ Every push to `staging` publishes a **release candidate** through [`.github/work
 
 ### Running the test suite
 
-CI runs four unit-test shards on separate runners while stub E2E runs alongside them. Each shard collects the full unit suite, then selects whole files using a stable hash of their repository-relative paths. Separate checkouts keep the shared scratchpad workspaces isolated. The `run-tests` check requires every shard, stub E2E and the Windows installer tests to succeed; failed or skipped jobs cannot pass the gate. Test durations are printed for the slowest 20 cases.
+CI runs four unit-test shards on separate runners while stub E2E runs alongside them. Each shard collects the full unit suite, then selects whole files using a stable hash of their repository-relative paths. Separate checkouts keep the shared scratchpad workspaces isolated. The `run-tests` check requires every shard, stub E2E, the sandbox package checks and the Windows installer tests to pass. Test durations are printed for the slowest 20 cases.
+
+The [PR workflow](.github/workflows/pr-tests.yml) starts a fresh suite when a PR opens, reopens or receives a commit. A new revision cancels older PR tests. Dependency labels and scratchpad image builds use their own workflows. On a same-repository `staging` to `main` promotion, the check can link to the complete passing [staging suite](.github/workflows/publish-staging.yml) for the same Git tree and runner classes. CI waits up to six minutes for a matching staging test group already in progress. An incomplete source, a changed merge tree, or a fork runs the suite against the PR merge commit.
 
 Without shard options, pytest still runs the full selected suite. To reproduce one CI shard:
 
