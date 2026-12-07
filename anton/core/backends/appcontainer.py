@@ -118,14 +118,23 @@ def _program_dirs(program: Path) -> list[Path]:
 
 
 def _grant(path: Path, rights: str) -> None:
+    """Give the container ``rights`` on ``path`` and on the folder a link there leads to.
+
+    A grant on a link or junction stays on the link, and uv names each managed
+    Python by a junction to the real install, so both are granted.
+    """
+    real = Path(os.path.realpath(path))
+    _grant_one(Path(path), rights)
+    if os.path.normcase(str(real)) != os.path.normcase(str(path)):
+        _grant_one(real, rights)
+
+
+def _grant_one(path: Path, rights: str) -> None:
     """Give the container ``rights`` on ``path`` and everything below it, once per server.
 
     One inheritable ACE on the folder: Windows hands it down to what is in the
     folder now and what is made there later.
     """
-    # A grant on a link or junction stays on the link, and uv names each managed
-    # Python by a junction to the real install, so the real folder is granted.
-    path = Path(os.path.realpath(path))
     key = (os.path.normcase(str(path)), rights)
     with _grant_lock:
         if key in _granted:
