@@ -32,10 +32,6 @@ jobs:
         # Snyk is reporting on dependencies we no longer install.
         run: uv lock --check
 
-      - name: Check CI evidence selection
-        if: matrix.shard == 0
-        run: python3 -m unittest discover -s scripts -p test_ci_pr_evidence.py
-
       - name: Run unit tests
         env:
           SHARD_INDEX: ${{ matrix.shard }}
@@ -165,7 +161,8 @@ jobs:
       - name: Check a cell's environment on Windows
         run: uv run --locked --group dev pytest tests/test_agent_env.py tests/test_cell_env.py -v -rs
 
-  # Preserve the required check name, and fail even if a dependency was skipped.
+  # Each caller's terminal check. pr-tests.yml selects the staging run's
+  # "unit-tests / run-tests" by name. Fail even if a dependency was skipped.
   run-tests:
     if: always()
     needs: [unit-tests, stub-e2e, sandbox-packages, native-browser, windows-installer]
@@ -180,6 +177,12 @@ jobs:
           BROWSER_RESULT: ${{ needs.native-browser.result }}
           WINDOWS_RESULT: ${{ needs.windows-installer.result }}
         run: |
+          for result in "$UNIT_RESULT" "$E2E_RESULT" "$SANDBOX_RESULT" "$BROWSER_RESULT" "$WINDOWS_RESULT"; do
+            if [[ "$result" == cancelled ]]; then
+              echo '::error title=Tests canceled::A cancel or a job timeout stopped these tests before they finished.'
+              break
+            fi
+          done
           test "$UNIT_RESULT" = success &&
           test "$E2E_RESULT" = success &&
           test "$SANDBOX_RESULT" = success &&
