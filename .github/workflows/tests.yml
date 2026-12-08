@@ -3,15 +3,8 @@ name: CI
 permissions:
   contents: read
 
-# Unit + stub-e2e validation. Runs directly on pull requests, and is CALLED as a
-# reusable (workflow_call) by the release publishers — release.yml on main and
-# publish-staging.yml on staging — so a branch push validates exactly once,
-# inside the release run tree, instead of as a second disconnected push run.
-# Failure notification lives in the calling publisher, not here (mirrors the
-# cowork-server tests-unit.yml reusable pattern).
+# PRs and both release publishers call the same suite and terminal check.
 on:
-  pull_request:
-    branches: [main, staging]
   workflow_call:
 
 jobs:
@@ -168,7 +161,8 @@ jobs:
       - name: Check a cell's environment on Windows
         run: uv run --locked --group dev pytest tests/test_agent_env.py tests/test_cell_env.py -v -rs
 
-  # Preserve the required check name, and fail even if a dependency was skipped.
+  # Each caller's terminal check. pr-tests.yml selects the staging run's
+  # "unit-tests / run-tests" by name. Fail even if a dependency was skipped.
   run-tests:
     if: always()
     needs: [unit-tests, stub-e2e, sandbox-packages, native-browser, windows-installer]
@@ -183,6 +177,12 @@ jobs:
           BROWSER_RESULT: ${{ needs.native-browser.result }}
           WINDOWS_RESULT: ${{ needs.windows-installer.result }}
         run: |
+          for result in "$UNIT_RESULT" "$E2E_RESULT" "$SANDBOX_RESULT" "$BROWSER_RESULT" "$WINDOWS_RESULT"; do
+            if [[ "$result" == cancelled ]]; then
+              echo '::error title=Tests canceled::A cancel or a job timeout stopped these tests before they finished.'
+              break
+            fi
+          done
           test "$UNIT_RESULT" = success &&
           test "$E2E_RESULT" = success &&
           test "$SANDBOX_RESULT" = success &&

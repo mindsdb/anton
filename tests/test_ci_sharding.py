@@ -157,12 +157,14 @@ def test_workflow_runs_four_isolated_shards_and_concurrent_e2e(workflow: dict) -
 
 
 @pytest.mark.parametrize(("changed", "outcome"), [
-    (None, "success"),
-    *((name, outcome) for name in ("UNIT_RESULT", "E2E_RESULT", "SANDBOX_RESULT", "BROWSER_RESULT", "WINDOWS_RESULT")
+    ((), "success"),
+    *(((name,), outcome) for name in ("UNIT_RESULT", "E2E_RESULT", "SANDBOX_RESULT", "BROWSER_RESULT", "WINDOWS_RESULT")
       for outcome in ("failure", "cancelled", "skipped")),
+    # A superseded run cancels several jobs at once and still gets one notice.
+    (("UNIT_RESULT", "E2E_RESULT"), "cancelled"),
 ])
 def test_aggregate_executes_actual_gate_for_each_job_outcome(
-    workflow: dict, changed: str | None, outcome: str,
+    workflow: dict, changed: tuple[str, ...], outcome: str,
 ) -> None:
     steps = [step for step in workflow["jobs"]["run-tests"]["steps"] if "run" in step]
     assert len(steps) == 1
@@ -178,13 +180,15 @@ def test_aggregate_executes_actual_gate_for_each_job_outcome(
     needs = workflow["jobs"]["run-tests"]["needs"]
     assert set(gate["env"].values()) == {f"${{{{ needs.{job}.result }}}}" for job in needs}
     environment = {name: "success" for name in gate["env"]}
-    if changed:
-        environment[changed] = outcome
+    for name in changed:
+        environment[name] = outcome
     result = subprocess.run(
         ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", gate["run"]],
         env=environment, capture_output=True, text=True, timeout=5,
     )
-    assert (result.returncode == 0) is (changed is None), result.stdout + result.stderr
+    assert (result.returncode == 0) is (changed == ()), result.stdout + result.stderr
+    notices = result.stdout.count("::error title=Tests canceled::")
+    assert notices == int(outcome == "cancelled"), result.stdout
 
 
 _SKIP_GATE = _ROOT / ".github/scripts/require_no_skips.py"
