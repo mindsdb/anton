@@ -1,13 +1,8 @@
 ---
 name: build-fullstack-backend
-description: 'ONLY for writing backend or fullstack code BY HAND. NOT needed on the
-  normal path — create_artifact(fullstack-stateless-app or fullstack-stateful-app)
-  followed by generate_artifact writes the backend, verifies it by importing it and
-  launches it. Recall this when editing an existing fullstack artifact, or when
-  generate_artifact failed and the user asked you to continue manually: it is the hard
-  contract — canonical FastAPI+Mangum backend.py template, SECRETS handling, /api/*
-  route prefix rules, static/ frontend layout, requirements.txt, launch and preview.
-  Covers backend, API and server code.'
+description: 'ONLY for writing backend/fullstack code BY HAND. NOT needed with
+  generate_artifact. FastAPI+Mangum template, SECRETS, /api/*, static/,
+  requirements.txt, launch contract.'
 metadata:
   display_name: Backend & fullstack app generation
   provenance: builtin
@@ -159,7 +154,7 @@ These are the same checks `generate_artifact` runs on its own output (see the `#
   - The backend MUST accept `--port` via argparse and bind to that port. NEVER hardcode the port — `launch_backend` picks a free one and passes it in.
   - Prefer `async def` for I/O-bound routes (DB queries, external HTTP calls via `httpx.AsyncClient`). Sync `def` is fine for trivial CPU work, but sync blocking I/O inside an async app stalls the event loop.
   - LOCAL STATE (the ONE rule that differs between the two fullstack types):
-    * `fullstack-stateless-app`: no local state of any kind survives a request. No module-level mutable caches that matter across requests (`USERS = {}`, `SESSIONS = []`) — in Lambda these globals may or may not survive between invocations, never rely on them. Treat the filesystem as read-only and non-persistent: anything written is lost between requests and may fail outright depending on the host (Linux, Windows, or a read-only cloud sandbox). NEVER write to `<artifact_path>` at runtime, and never rely on a file surviving to a later request. If a request genuinely needs scratch space, use the OS temp dir via `tempfile` and treat it as ephemeral (gone the moment the request ends). ALL persistence goes through external data sources: connecting to an EXTERNAL database or API to read/write data IS allowed — open a fresh connection per request and do not cache results in memory across requests. Do NOT import `anton_state` — the platform STATE store belongs to `fullstack-stateful-app` backends only.
+    * `fullstack-stateless-app`: no local state of any kind survives a request. No module-level mutable caches that matter across requests (`USERS = {}`, `SESSIONS = []`) — in Lambda these globals may or may not survive between invocations, never rely on them. Treat the filesystem as read-only and non-persistent: anything written is lost between requests and may fail outright depending on the host (Linux, Windows, or a read-only cloud sandbox). NEVER write to `<artifact_path>` at runtime, and never rely on a file surviving to a later request. If a request genuinely needs scratch space, use the OS temp dir via `tempfile` and treat it as ephemeral (gone the moment the request ends). ALL persistence goes through external data sources: connecting to an EXTERNAL database or API to read/write data IS allowed — open a fresh connection per request and do not cache results in memory across requests, except a short-lived copy (10-30 seconds) of an outside source's answer that a polling page asks for again and again, to stay within its rate limits. Do NOT import `anton_state` — the platform STATE store belongs to `fullstack-stateful-app` backends only.
     * `fullstack-stateful-app`: durable state goes through the platform `STATE` store (module-level `STATE`, built via `get_store()`), which is a document/key-value model — suitable for LIGHT state (counters, settings, sessions, simple documents keyed by id). Declare the state KEY schema in `state_manifest.json` next to `backend.py` (see STATE MANIFEST below for the exact format — do NOT hand-invent it). For HEAVY/relational needs (joins, transactions, analytics, large data) use an EXTERNAL database via a connected data source instead — do not force it into `STATE`. The `anton_state` SDK is injected at runtime (do NOT add it to `requirements.txt` — see REQUIREMENTS below) and needs pydantic v2, which the mandatory `fastapi` dependency provides — always keep `fastapi` in `requirements.txt`. Every other rule in this list still applies.
   - LOGGING: `print()` and `logging.getLogger(__name__).info(...)` both go to CloudWatch in Lambda and to `backend.log` locally — no extra setup needed.
   - REQUIREMENTS: always save a `<artifact_path>/requirements.txt` with at minimum:

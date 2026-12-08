@@ -26,15 +26,19 @@ from __future__ import annotations
 
 import os
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 from anton.core.llm.provider import TokenLimitExceeded
 
+import tests.test_finish_authorization_live as finish
 import tests.test_verifier_verdict_live as ev
 
-_WORKFLOW = Path(__file__).resolve().parent.parent / ".github/workflows/verifier-eval.yml"
+_ROOT = Path(__file__).resolve().parent.parent
+_WORKFLOW = _ROOT / ".github/workflows/verifier-eval.yml"
 
 
 class _FakeResponse:
@@ -665,6 +669,8 @@ def test_every_scope_marker_resolves_to_a_span_in_the_code():
         "_VERIFIER_JUDGMENT_RUBRIC", "_build_verify_request", "_render_verify_transcript",
         "_render_tool_result_content", "_clip_keep_cause", "_IMAGE_PLACEHOLDER",
         "_render_verify_tool_call", "_VERIFY_TOOL_TARGET_KEYS",
+        # The finish-authorization check, which the full scope also evaluates.
+        "_FinishAuthorization", "_finish_authorized", "_build_finish_authorization_request",
     }
     # The forced-tool-call body, not only the delegators that call it: a
     # tool_choice mutation inside _generate_object_with read "guard" before.
@@ -673,8 +679,8 @@ def test_every_scope_marker_resolves_to_a_span_in_the_code():
         "generate_object", "generate_object_code",
     }
     assert set(scope.ALWAYS_FULL) == {
-        "tests/test_verifier_verdict_live.py", "anton/core/llm/structured.py",
-        ".github/scripts/verifier_eval_scope.py",
+        "tests/test_verifier_verdict_live.py", "tests/test_finish_authorization_live.py",
+        "anton/core/llm/structured.py", ".github/scripts/verifier_eval_scope.py",
     }
 
 
@@ -808,6 +814,32 @@ def test_the_workflow_fails_closed_and_lists_the_scope_script_as_a_trigger():
     paths = workflow.split("paths:")[1].split("concurrency:")[0]
     assert '- ".github/scripts/verifier_eval_scope.py"' in paths
     assert '- "tests/test_verifier_verdict_live.py"' in paths
+    assert '- "tests/test_finish_authorization_live.py"' in paths
+
+
+def test_the_workflow_runs_the_finish_authorization_eval_on_a_full_scope():
+    """The run step names both eval modules, so a full scope, which passes no
+    `-k`, runs both."""
+    workflow = _WORKFLOW.read_text()
+    run_step = workflow.split("Run verdict-quality eval")[1].split("Assert the eval actually executed")[0]
+    command = run_step.split("run:")[1]
+    assert "tests/test_verifier_verdict_live.py" in command
+    assert "tests/test_finish_authorization_live.py" in command
+
+
+def test_a_guard_run_selects_no_finish_authorization_case():
+    """`-k` matches the whole node ID, parametrize IDs included, so pytest
+    itself collects the eval with a guard run's `-k`: it deselects every case."""
+    environment = {**os.environ}
+    environment.pop("PYTEST_ADDOPTS", None)
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider",
+         "-k", scope.GUARD_K, "tests/test_finish_authorization_live.py"],
+        cwd=_ROOT, env=environment, capture_output=True, text=True, timeout=120,
+    )
+    every_case = len(finish.CASES) * len(finish.MODELS) * finish.RUNS
+    assert result.returncode == pytest.ExitCode.NO_TESTS_COLLECTED, result.stdout + result.stderr
+    assert f"({every_case} deselected)" in result.stdout, result.stdout + result.stderr
 
 
 def test_a_decorated_marker_span_starts_at_its_first_decorator():

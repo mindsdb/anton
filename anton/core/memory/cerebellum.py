@@ -133,27 +133,19 @@ _DIFF_SYSTEM_PROMPT = (
     "scratchpad cells the agent just ran in one turn — for each cell, the "
     "agent's stated intent and what actually happened. Your job is to "
     "extract any *generalizable* lessons that future code-writing agents "
-    "should know to avoid the same trap."
+    "should know to avoid the same trap. Never store ephemeral query results, "
+    "specific numeric values, or one-off entity lookups."
 )
 
 
 _DIFF_USER_TEMPLATE = """\
-The agent just executed the following scratchpad cells in a single turn. For each cell, you see:
-- The agent's stated intent (the `one_line_description` field on the tool call)
-- The actual result (stdout, stderr, error)
-
-Identify any *generalizable* lessons from these executions that a future code-writing agent should know to avoid the same trap. Be specific and actionable. Skip cells where everything went fine — only report lessons from genuine divergences.
+Review these scratchpad cells (intent vs actual outcome) and extract only generalizable, \
+actionable lessons (< 25 words each) from genuine failures or divergences. Return an empty \
+list if everything went fine or nothing generalizes across sessions.
 
 Cells:
 
 {cells_block}
-
-Rules:
-- Only report a lesson if the cell genuinely failed or diverged from its stated intent. If everything went fine, return an empty list.
-- Lessons should be generalizable, not session-specific. "Use low_memory=False with mixed-dtype CSVs" is good. "The file sales_q3.csv had a problem on line 12000" is bad.
-- Prefer fewer, more reusable lessons over many narrow ones.
-- Do NOT invent lessons that aren't supported by the cell evidence.
-- Each lesson should be one sentence, ideally under 25 words.
 """
 
 
@@ -368,8 +360,13 @@ class Cerebellum:
         # 600 sat inside the measured narration range (245–1,654+ tokens of
         # prose before the forced call on narrating models), so the diff pass
         # truncated routinely and flush() logged it away (ENG-1084).
+        gen_fn = (
+            self._llm.generate_object_router
+            if callable(getattr(type(self._llm), "generate_object_router", None))
+            else self._llm.generate_object_code
+        )
         result: _DiffPassResult = await generate_with_truncation_retry(
-            self._llm.generate_object_code,
+            gen_fn,
             _DiffPassResult,
             system=_DIFF_SYSTEM_PROMPT + no_preamble_instruction(_DiffPassResult),
             messages=[{"role": "user", "content": prompt}],

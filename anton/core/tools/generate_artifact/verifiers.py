@@ -23,9 +23,17 @@ from anton.core.artifacts.geography import GeographyRequirement, check_geography
 from anton.core.artifacts.html_lint import lint_html, lint_url
 from anton.core.artifacts.render_check import RenderFinding
 from anton.core.artifacts.report_tools import shown_markup
-from anton.core.backends.sandbox import CellSandbox, SandboxedSpawn, cell_sandbox_of
+from anton.core.backends.sandbox import (
+    CellSandbox,
+    SandboxedSpawn,
+    agent_env,
+    cell_sandbox_of,
+    inherits_server_env,
+)
 from anton.core.utils.scratchpad import install_call_failed
 from anton.utils.datasources import scrub_output
+
+from anton.core.artifacts.live_data_guidance import data_service_in_page
 
 from .state import BrowserCheck, VerifyResult
 
@@ -59,16 +67,36 @@ _JSDELIVR_PINNED_PATH = re.compile(
     r"/npm/(?:@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*@[0-9]+\.[0-9]+\.[0-9]+"
     r"(?:/[A-Za-z0-9_-][A-Za-z0-9._-]*)+"
 )
-_ABSOLUTE_FETCH = re.compile(
-    r"""(?<![\w$.])(?:(?:window|self|globalThis)\.)?fetch\s*\(\s*(api\s*\(\s*)?['"]?(https?://[^'"\s)]*)""",
-    re.I,
+# The opening of a `fetch(` or `EventSource(` call, up to its first argument.
+# The global is caught bare or as `window.`/`self.`/`globalThis.`;
+# `cache.fetch(` is some object's own method and `prefetch(` another name.
+# `(?=[wsgfE])` holds the first letters, so the engine skips to candidates.
+_CALL_HEAD = (
+    r"""(?=[wsgfE])(?<![\w$.])(?:(?:window|self|globalThis)\.)?"""
+    r"""(?P<name>fetch|EventSource)\s*\(\s*"""
+)
+# A `fetch()` or `new EventSource()` whose first argument is a string or
+# template literal with an absolute http(s) URL, directly or through `api()`.
+# Names are case-sensitive, as in JS; only the scheme is not. Not seen: a
+# scheme built in JS (`${proto}://host`).
+_ABSOLUTE_CALL = re.compile(
+    _CALL_HEAD + r"""(?P<api>api\s*\(\s*)?['"`](?P<url>(?i:https?)://[^'"`\s)]*)"""
 )
 
 
+def _host_is_interpolated(url: str) -> bool:
+    """Whether a template literal starts the host with an interpolation
+    (`https://${host}/x`): such a URL cannot be checked without running the
+    page. A literal host followed by one (`https://example.com${path}`,
+    `…:${port}`) is checked: the request goes to that host whatever follows."""
+    return url.split("://", 1)[1].startswith("${")
+
+
 def _fetch_allowed_absolute(via_api: bool, url: str) -> bool:
-    """Whether an absolute `fetch()` target is a file of an exact-version npm
-    package on jsDelivr, called directly. Scheme and host compare
-    case-insensitively and the path as written, so
+    """Whether an absolute `fetch()` or `new EventSource()` target is a file
+    of an exact-version npm package on jsDelivr, called directly. An
+    interpolated file part (`${name}`) fails: it may become `..`. Scheme and
+    host compare case-insensitively and the path as written, so
     `https://cdn.jsdelivr.net.evil.com/npm/`, `/gh/`, a version range or tag,
     and a path with a `.`/`..` segment or an encoded dot all fail."""
     host_len = len(_JSDELIVR_DATA_HOST)
@@ -164,13 +192,10 @@ _LINK_REL = re.compile(
 # not fetched at all, so a root-relative `href` on them breaks nothing.
 _LOADING_LINK_RELS = frozenset({"stylesheet", "preload", "modulepreload", "prefetch"})
 # A `fetch()` or `new EventSource()` whose first argument is a string literal
-# from the root, i.e. not wrapped in `api()`. The global is caught bare or as
-# `window.`/`self.`/`globalThis.`; `cache.fetch(` is some object's own method
-# and `prefetch(` another name. `(?=[wsgfE])` holds the first letters, so the
-# engine skips to candidates; `re.S` for multi-line template literals.
+# from the root, i.e. not wrapped in `api()`; `re.S` for multi-line template
+# literals.
 _ROOT_RELATIVE_CALL = re.compile(
-    r"""(?=[wsgfE])(?<![\w$.])(?:(?:window|self|globalThis)\.)?"""
-    r"""(?P<name>fetch|EventSource)\s*\(\s*(?P<quote>['"`])(?P<value>/(?![/\\]).*?)(?P=quote)""",
+    _CALL_HEAD + r"""(?P<quote>['"`])(?P<value>/(?![/\\]).*?)(?P=quote)""",
     re.S,
 )
 # The page gets one retry, so the message names enough paths for a page full
@@ -275,6 +300,34 @@ def _shown_value(value: str) -> str:
     if len(value) > _ROOT_RELATIVE_VALUE_MAX:
         value = value[: _ROOT_RELATIVE_VALUE_MAX - 1] + "…"
     return f"'{value}'"
+
+
+def _absolute_call_detail(html: str, *, is_fullstack: bool) -> str | None:
+    """The rest of rule 4's message after its fixed head, or None when no
+    call has a disallowed absolute URL: every such call in page order without
+    repeats, so the one retry can fix them all, then the hint."""
+    found = list(dict.fromkeys(
+        (m["name"], bool(m["api"]), m["url"])
+        for m in _ABSOLUTE_CALL.finditer(html)
+        if not _host_is_interpolated(m["url"])
+        and not _fetch_allowed_absolute(bool(m["api"]), m["url"])
+    ))
+    if not found:
+        return None
+    listed = ", ".join(
+        f"{name}(api({_shown_value(url)}))" if via_api else f"{name}({_shown_value(url)})"
+        for name, via_api, url in found[:_ROOT_RELATIVE_SHOWN]
+    )
+    if len(found) > _ROOT_RELATIVE_SHOWN:
+        listed += f" and {len(found) - _ROOT_RELATIVE_SHOWN} more"
+    if is_fullstack:
+        hint = (
+            "Call the backend with a path through api(), e.g. api('/api/items'), "
+            f"not a full URL; a data file may come only from {_JSDELIVR_PINNED_HINT}."
+        )
+    else:
+        hint = f"A data file may come only from {_JSDELIVR_PINNED_HINT}; embed other data in the page."
+    return f"{listed}. {hint}"
 
 
 def _loads_nothing(tag: str) -> bool:
@@ -460,9 +513,19 @@ def _root_relative_detail(html: str, *, is_fullstack: bool) -> str | None:
     )
 
 
+# A deck's stage scaled by the window's width and height (ENG-5126): one
+# scaled by a single axis ran past the right edge.
+_READS_WIDTH = re.compile(r"\b(?:innerWidth|clientWidth|\d*vw)\b")
+_READS_HEIGHT = re.compile(r"\b(?:innerHeight|clientHeight|\d*vh)\b")
+
+
+def _fits_both_ways(html: str) -> bool:
+    return "scale(" in html and bool(_READS_WIDTH.search(html)) and bool(_READS_HEIGHT.search(html))
+
+
 def verify_frontend(
     html: str, *, is_fullstack: bool, api_paths: set[str] | None = None, live_app: bool = False,
-    geography: GeographyRequirement | None = None,
+    geography: GeographyRequirement | None = None, presentation: bool = False,
 ) -> VerifyResult:
     """Static checks of the page. `api_paths` (from `contract_paths`) is the
     set of normalised `openapi.json` paths a fullstack page may call; None
@@ -484,13 +547,23 @@ def verify_frontend(
     if not re.search(r"""<meta[^>]+name=['"]viewport['"]""", html, re.I):
         errors.append('Missing <meta name="viewport" content="width=device-width, initial-scale=1.0">.')
 
+    # 2b. A deck's slides fit the window both ways.
+    if presentation and not _fits_both_ways(html):
+        errors.append(
+            "A slide must fit the window's width and height: scale the stage by "
+            "min(innerWidth / 1920, innerHeight / 1080)."
+        )
+
     # 3. api-base meta (fullstack only).
     if is_fullstack and not re.search(r"""<meta[^>]+name=['"]api-base['"]""", html, re.I):
         errors.append('Missing <meta name="api-base" content=""> (required for fullstack frontends).')
 
-    # 4. No absolute URLs in fetch() calls. Only fetch() — a hardcoded host in
-    #    a data call breaks the artifact the moment it is published, because the
-    #    backend it names is the local one.
+    # 4. No absolute URLs in fetch() or new EventSource() calls, in a quoted
+    #    or a template literal. Only these calls — a hardcoded host in a data
+    #    call breaks the artifact the moment it is published: the backend it
+    #    names is the local one, and the artifact hosts' connect-src blocks
+    #    any other host. A template literal that builds the host is skipped:
+    #    it cannot be checked from the text.
     #
     #    Absolute URLs in `href`/`src` are NOT checked at all — not an error and
     #    not a warning. The rule used to cover them and produced two live
@@ -505,24 +578,18 @@ def verify_frontend(
     #
     #    A data file of an exact-version npm package on jsDelivr is the
     #    one absolute URL allowed: the artifact hosts let a page reach it.
-    for m in _ABSOLUTE_FETCH.finditer(html):
-        if _fetch_allowed_absolute(bool(m.group(1)), m.group(2)):
-            continue
-        if is_fullstack:
-            hint = (
-                f"Call the backend through api(); a data file may come only from "
-                f"{_JSDELIVR_PINNED_HINT}."
-            )
-        else:
-            hint = (
-                f"A data file may come only from "
-                f"{_JSDELIVR_PINNED_HINT}; embed other data in the page."
-            )
+    absolute = _absolute_call_detail(html, is_fullstack=is_fullstack)
+    if absolute:
+        errors.append(f"Absolute URL is not allowed in fetch() or new EventSource(): {absolute}")
+
+    # 4b. No data service called from the browser (ENG-5126): a page that did
+    #     showed nothing in the preview and once published.
+    hit = data_service_in_page(html)
+    if hit:
         errors.append(
-            f"Absolute URL is not allowed in fetch(): ...{html[m.start():m.start()+60]!r}. "
-            f"{hint}"
+            f"A data service is called from the browser: {hit[:80]!r}. The preview and a "
+            "published page reach no host but jsDelivr: gather the data into the page."
         )
-        break
 
     # 4a. No root-relative path in a `src`/`href` value or a literal `fetch()`
     #     / `new EventSource()` target. The page is served under a path prefix
@@ -1006,6 +1073,13 @@ def _browser_verdict(findings, *, served: bool) -> VerifyResult:
                 "Loaded in a headless browser, the page requested a local file that "
                 f"does not exist: {f.detail}"
             )
+        elif f.kind == "blocked_request":
+            # The local browser loads a page the way the preview does
+            # (ENG-5126): no host but jsDelivr.
+            errors.append(
+                "Loaded in a headless browser, the page broke the app preview's content "
+                f"security policy (it reaches no host but https://cdn.jsdelivr.net): {f.detail}"
+            )
         elif f.kind == "empty_page":
             # A warning, not an error: the runner calls this a heuristic. A
             # canvas-only page or one that fills in from a timer renders no
@@ -1419,15 +1493,14 @@ async def _spawn_check(
 ) -> _Check:
     """Start one verifier check, through the sandbox launcher when the pool has a policy.
 
-    With no policy the call is the verifier's original one: no `env` keyword
-    when `env` is None, so the child inherits the server's environment.
+    With no policy the child gets `env` as given; None means the server's own.
     """
     if policy is None:
         return _Check(await asyncio.create_subprocess_exec(
             *argv,
             cwd=str(cwd),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            **({} if env is None else {"env": env}),
+            env=env,
         ))
     launch = policy.launch(argv, env=policy.child_env(env or {}))
     try:
@@ -1479,7 +1552,11 @@ def _sandboxed_check_env(ds_env: dict[str, str] | None) -> dict[str, str]:
 
 
 async def _check_backend_syntax(
-    venv_python: str, artifact_path: Path, *, policy: CellSandbox | None = None
+    venv_python: str,
+    artifact_path: Path,
+    *,
+    policy: CellSandbox | None = None,
+    inherit_server_env: bool = False,
 ) -> str | None:
     """Compile `backend.py` with the backend's own interpreter.
 
@@ -1489,12 +1566,20 @@ async def _check_backend_syntax(
     the stdlib module; `-B` disables bytecode writes regardless of env. `-I`
     also drops an inherited `PYTHONUTF8`, so `-X utf8` keeps stderr in UTF-8,
     which is how it is decoded here.
+
+    The venv's Python still reads its site-packages' `.pth` files, which
+    agent code can write, so with no policy the check gets the allowlist,
+    unless the host keeps the server's environment (`inherit_server_env`).
     """
+    if policy is not None or inherit_server_env:
+        env = None
+    else:
+        env = agent_env(dict(os.environ), ds_env={}, host_basics=True)
     check = await _spawn_check(
         policy=policy,
         argv=[venv_python, "-I", "-B", "-X", "utf8", "-c", _SYNTAX_CHECK_SCRIPT],
         cwd=artifact_path,
-        env=None,
+        env=env,
     )
     finished = await _finish_check(check, timeout=_COMPILE_TIMEOUT if policy is not None else None)
     if finished is None:
@@ -1591,7 +1676,9 @@ async def verify_backend(
     policy = cell_sandbox_of(scratchpad_pool)
 
     try:
-        compile_error = await _check_backend_syntax(venv_python, artifact_path, policy=policy)
+        compile_error = await _check_backend_syntax(
+            venv_python, artifact_path, policy=policy, inherit_server_env=inherits_server_env(pad)
+        )
     except asyncio.TimeoutError:
         return VerifyResult(errors=[f"backend.py compile timed out after {_COMPILE_TIMEOUT:.0f}s."]), \
             _ds_keys(source)
@@ -1609,7 +1696,11 @@ async def verify_backend(
         policy=policy,
         argv=[venv_python, "-B", "-c", _INTROSPECT_SCRIPT],
         cwd=artifact_path,
-        env=build_backend_env(None, ds_env) if policy is None else _sandboxed_check_env(ds_env),
+        env=(
+            build_backend_env(None, ds_env, inherit_server_env=inherits_server_env(pad))
+            if policy is None
+            else _sandboxed_check_env(ds_env)
+        ),
     )
     finished = await _finish_check(check, timeout=import_timeout)
     if finished is None:

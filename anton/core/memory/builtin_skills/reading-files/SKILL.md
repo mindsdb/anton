@@ -1,16 +1,15 @@
 ---
 name: reading-files
-description: 'Recall BEFORE reading a web page, PDF, Word file, image, photo or
-  scanned document in the scratchpad. Which libraries to use, how to read a
-  scanned page or a photo of text with the model, and how to handle large
-  files without losing the work done so far.'
+description: 'Recall BEFORE reading web pages, PDFs, Word files, images, or
+  scans in scratchpad: preferred libraries, vision OCR for scans, and large-file
+  handling.'
 metadata:
   display_name: Reading web pages, documents and scans
   provenance: builtin
 ---
 READING WEB PAGES, DOCUMENTS AND SCANS
 
-Libraries: `requests`, `beautifulsoup4` with `lxml`, `pypdf`, `pdfplumber` (with `pypdfium2`), `python-docx` and `pillow`. Cowork on the web has all of them; on a person's own computer some may be missing. Put every one of these libraries that a cell imports in that cell's `packages` array: one already installed is skipped, and a missing one is installed before the cell runs. An import alone never installs anything.
+Libraries: `requests`, `beautifulsoup4` with `lxml`, `pypdfium2` (fast C++ PDF text and rendering — prefer for PDF text & search), `pdfplumber` (tables), `pypdf`, `python-docx` and `pillow`. Cowork on the web has all of them; on a person's own computer some may be missing. Put every one of these libraries that a cell imports in that cell's `packages` array: one already installed is skipped, and a missing one is installed before the cell runs. An import alone never installs anything.
 
 Use these Python libraries, not command-line tools such as pdftotext, pdftoppm, qpdf, tesseract or LibreOffice. The web sandbox has none of them and a person's computer usually doesn't either, so trying them costs a step.
 
@@ -30,16 +29,22 @@ text = soup.get_text("\n", strip=True)
 A page that comes back nearly empty is usually built by JavaScript. Say so and try another source rather than parsing it again.
 
 PDF
+Prefer C++-backed `pypdfium2` (`page.get_textpage().get_text_range()`) for text extraction and keyword search across PDFs — it is 50–100x faster than pure-Python `pdfplumber`/`pypdf`, which can time out on large multi-hundred-page manuals. When searching several workspace PDFs, scan all candidate PDFs with `pypdfium2` in a single scratchpad cell and print matching page numbers and compact excerpts. Only open `pdfplumber` on short PDFs (<= 50 pages) or specific target page indices where you need structured `page.extract_tables()`.
 ```python
+import pypdfium2 as pdfium
 import pdfplumber
-with pdfplumber.open(path) as pdf:
-    pages = [(p.extract_text() or "") for p in pdf.pages]
-    # Pages to read with the model: almost no text, or an image covering most of the page (a scan).
-    scanned = [i for i, p in enumerate(pdf.pages)
-               if len(pages[i].strip()) < 20
-               or any((im["x1"] - im["x0"]) * (im["bottom"] - im["top"]) >= 0.7 * p.width * p.height for im in p.images)]
+doc = pdfium.PdfDocument(path)
+pages = [(p.get_textpage().get_text_range() or "") for p in doc]
+# Pages to read with the model: almost no text, or (for short PDFs) an image covering most of the page.
+if len(doc) <= 50:
+    with pdfplumber.open(path) as pdf:
+        scanned = [i for i, p in enumerate(pdf.pages)
+                   if len(pages[i].strip()) < 20
+                   or any((im["x1"] - im["x0"]) * (im["bottom"] - im["top"]) >= 0.7 * p.width * p.height for im in p.images)]
+else:
+    scanned = [i for i, t in enumerate(pages) if len(t.strip()) < 20]
 ```
-Tables: `page.extract_tables()`. Pages in `scanned` are scans: their text, if any, may be only a stamp or a poor OCR layer. Read them as images (below).
+Tables: open `pdfplumber.open(path)` and call `pdf.pages[i].extract_tables()` only on the specific pages you need. Pages in `scanned` are scans: their text, if any, may be only a stamp or a poor OCR layer. Read them as images (below).
 
 WORD
 ```python

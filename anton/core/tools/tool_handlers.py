@@ -1689,6 +1689,7 @@ async def handle_launch_backend(session: "ChatSession", tc_input: dict) -> ToolO
         path=rel_path,
         extra_args=extra_args,
         extra_env=extra_env,
+        workspace_overlay={k: v for k, v in overlay.items() if not k.startswith("ANTON_CLOUD_")},
         ds_env=ds_env,
         health_path=health_path,
         health_timeout=health_timeout,
@@ -2559,21 +2560,72 @@ async def handle_generate_artifact(session: "ChatSession", tc_input: dict):
     if not app_backends_reachable(session):
         published_app, connections = _published_app_facts(store, slug)
     instructions = {**_STATUS_INSTRUCTIONS, **_STATUS_INSTRUCTIONS_PUBLISHED_APPS} if published_app else _STATUS_INSTRUCTIONS
-    instruction = instructions.get(instruction_key, instructions["generated_unverified"])
+    if instruction_key == "generated" and not published_app:
+        parts = [
+            "Every file listed was statically verified by the generation pipeline, and "
+            "a browser loaded the page without finding a problem in the views "
+            "`browser_checked` names: the page as it opens, and the view behind each "
+            "tab or toggle it names. Do NOT re-read, re-parse or re-verify them, and "
+            "do not open them looking for problems — report the result to the user and "
+            "act only on problems the user actually reports. Say \"browser-verified\", "
+            "\"tested\" or \"works\" only of the views `browser_checked` names; a view "
+            "it does not name was not checked."
+        ]
+        if result.get("browser_unchecked"):
+            parts.append(
+                "`browser_unchecked` lists the tabs and toggles the check found but "
+                "did not press: when it is non-empty, tell the user in one sentence "
+                "that the views behind them were not checked, and never call those "
+                "views verified, tested or working."
+            )
+        if result.get("url"):
+            parts.append(_URL_REPORTING.strip())
+        else:
+            parts.append("Entry point: `<path>/<primary>`.")
+        if result.get("checks_skipped") or result.get("warnings"):
+            parts.append(
+                "`checks_skipped` / `warnings` are non-empty: tell the user in one "
+                "sentence what was not checked or flagged — never present a skipped "
+                "check as passed."
+            )
+        else:
+            parts.append("If any check was skipped, never present a skipped check as passed.")
+        if result.get("brief_shown"):
+            parts.append("The user already saw the brief (`brief_shown`): do not repeat it.")
+        elif result.get("brief_summary"):
+            parts.append("Sum up `brief_summary`'s assumptions in a sentence or two.")
+        instruction = " ".join(parts)
+    else:
+        instruction = instructions.get(instruction_key, instructions["generated_unverified"])
     if connections and instruction_key.startswith("generated"):
         instruction = f"{instruction} {CONNECTIONS_NEED_APPROVAL}"
     if result.get("changes_from_previous"):
         instruction = f"{instruction} {_CHANGES_INSTRUCTION}"
     if restored is not None:
         instruction = f"{instruction} {_RESTORED_INSTRUCTION}"
+    payload_result = dict(result)
+    raw_trace = payload_result.get("trace")
+    if isinstance(raw_trace, list):
+        kept_trace = [
+            s
+            for s in raw_trace
+            if isinstance(s, dict)
+            and (s.get("detail") or s.get("outcome") not in ("done", "ok", "skipped"))
+        ]
+        if kept_trace:
+            payload_result["trace"] = kept_trace
+        else:
+            payload_result.pop("trace", None)
+    if payload_result.get("internal_files") == []:
+        payload_result.pop("internal_files", None)
     text = json.dumps(
         {
             "slug": slug,
             "path": str(folder),
-            **result,
+            **payload_result,
             "instruction": instruction,
         },
-        indent=2,
+        ensure_ascii=False,
     )
     # I-03: an explicit verdict rather than the dispatcher substring-matching
     # the text. A successful run's `trace` legitimately contains the word
