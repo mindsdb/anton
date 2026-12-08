@@ -25,6 +25,8 @@ What a process in the container reaches, measured on windows-latest (ENG-4908):
 - the internet and the private network. Not loopback, in either direction.
   Windows exempts a container from loopback isolation only with an admin's
   ``CheckNetIsolation``, and even exempted, a host can't connect into one.
+  So an app backend is started with ``wrap_server``, and its port is carried
+  over named pipes (``appcontainer_relay``).
 
 So ``denied_roots`` deny nothing here, because nothing is allowed that is not
 granted, and ``allows_read``, which judges a server-side read for a cell,
@@ -46,6 +48,7 @@ import threading
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
+from anton.core.backends.appcontainer_relay import INNER_RELAY, INNER_RELAY_NAME
 from anton.core.backends.seatbelt import SeatbeltSandbox, SeatbeltUnavailable, _inside
 
 #: The prefix of each Cowork account's container name. A profile is keyed by
@@ -314,6 +317,7 @@ class AppContainerSandbox(SeatbeltSandbox):
         startup = self.startup_dir
         startup.mkdir(exist_ok=True)
         (startup / "sitecustomize.py").write_text(SITECUSTOMIZE, encoding="utf-8")
+        (startup / INNER_RELAY_NAME).write_text(INNER_RELAY, encoding="utf-8")
         if sys.platform != "win32":
             raise SeatbeltUnavailable("AppContainer confinement needs Windows, so agent code was not started")
         grants = [(self.project_dir, FULL), (self.private_dir, FULL), (startup, READ)]
@@ -341,6 +345,16 @@ class AppContainerSandbox(SeatbeltSandbox):
         # -I: the launcher runs outside the container, so nothing in the agent's
         # environment or working folder may change what Python it imports.
         return [sys.executable, "-I", "-m", __name__, "--container", self.container_name, "--", *target]
+
+    def wrap_server(self, argv: Sequence[str], *, public_port: int, inner_port: int) -> list[str]:
+        """``wrap`` for a server listening on ``inner_port`` in the container,
+        reachable from the host at ``public_port`` once it accepts connections.
+
+        ``argv[0]`` must be a Python: it also runs the relay's inner end.
+        """
+        wrapped = self.wrap(argv)
+        relay = str(self.startup_dir / INNER_RELAY_NAME)
+        return [*wrapped[:4], "--serve", str(public_port), str(inner_port), relay, *wrapped[4:]]
 
 
 def _program_dirs(program: Path, writable: Sequence[Path]) -> list[Path]:
@@ -447,8 +461,12 @@ def container_sid(name: str) -> str:
     return _sids[name]
 
 
-def _launch(argv: list[str], name: str) -> int:
-    """Run ``argv`` in the container inside a kill-on-close job; its exit code."""
+def _launch(argv: list[str], name: str, serve: tuple[int, int, str] | None = None) -> int:
+    """Run ``argv`` in the container ``name`` inside a kill-on-close job; its exit code.
+
+    With ``serve`` (public port, inner port, inner relay script), also start the
+    relay's inner end in the same job and carry the public port to the inner one.
+    """
     ctypes, wt, k32, adv, _ = _api()
 
     def check(ok: object, what: str) -> None:
@@ -531,8 +549,6 @@ def _launch(argv: list[str], name: str) -> int:
     info.StartupInfo.dwFlags = 0x100  # STARTF_USESTDHANDLES
     info.StartupInfo.hStdInput, info.StartupInfo.hStdOutput, info.StartupInfo.hStdError = std
     info.lpAttributeList = ctypes.cast(attributes, ctypes.c_void_p)
-    process = ProcessInformation()
-    command = ctypes.create_unicode_buffer(subprocess.list2cmdline(argv))
     # An AppContainer won't inherit its creator's environment (ERROR_ENVVAR_NOT_FOUND),
     # so the launcher's own, which is the agent's, is handed over as a block,
     # sorted case-insensitively as Windows requires.
@@ -542,24 +558,42 @@ def _launch(argv: list[str], name: str) -> int:
     text = "".join(f"{key}={value}\0" for key, value in pairs) + "\0"
     environment = ctypes.create_unicode_buffer(text, len(text))
     flags = 0x4 | 0x400 | 0x80000  # CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT
-    check(k32.CreateProcessW(None, command, None, None, bool(unique), flags, environment, None,
-                             ctypes.byref(info), ctypes.byref(process)), "CreateProcessW")
-    try:
+    started: list[ProcessInformation] = []
+
+    def start(program: list[str]) -> ProcessInformation:
+        process = ProcessInformation()
+        command = ctypes.create_unicode_buffer(subprocess.list2cmdline(program))
+        check(k32.CreateProcessW(None, command, None, None, bool(unique), flags, environment, None,
+                                 ctypes.byref(info), ctypes.byref(process)), "CreateProcessW")
+        started.append(process)
         if not k32.AssignProcessToJobObject(wt.HANDLE(job), process.hProcess):
             error = ctypes.get_last_error()
             k32.TerminateProcess(process.hProcess, 1)
             raise ctypes.WinError(error, "AssignProcessToJobObject")
         k32.ResumeThread(process.hThread)
+        return process
+
+    try:
+        if serve is not None:
+            from anton.core.backends.appcontainer_relay import Relay
+
+            public_port, inner_port, script = serve
+            # The pipes exist before the inner end starts, so it can open them.
+            relay = Relay(container_sid(name), public_port, inner_port)
+            start(relay.inner_argv(argv[0], script))
+            relay.start()
+        process = start(argv)
         k32.WaitForSingleObject(process.hProcess, 0xFFFFFFFF)
         code = wt.DWORD()
         k32.GetExitCodeProcess(process.hProcess, ctypes.byref(code))
         return code.value
     finally:
-        k32.CloseHandle(process.hThread)
-        k32.CloseHandle(process.hProcess)
+        for process in started:
+            k32.CloseHandle(process.hThread)
+            k32.CloseHandle(process.hProcess)
         k32.DeleteProcThreadAttributeList(attributes)
         # The job's handle closes when the launcher exits, killing whatever the
-        # program left running.
+        # program left running, the relay's inner end included.
 
 
 def _volume_map(k32) -> str:
@@ -574,17 +608,21 @@ def _volume_map(k32) -> str:
     return ";".join(pairs)
 
 
-USAGE = "usage: python -I -m anton.core.backends.appcontainer --container NAME -- PROGRAM [ARGS...]"
+USAGE = ("usage: python -I -m anton.core.backends.appcontainer --container NAME "
+         "[--serve PUBLIC_PORT INNER_PORT RELAY_SCRIPT] -- PROGRAM [ARGS...]")
 
 
-def _parse(args: Sequence[str]) -> tuple[dict[str, str], list[str]] | None:
+def _parse(args: Sequence[str]) -> tuple[dict, list[str]] | None:
     """The launcher's options and the program's argv, or None when malformed."""
-    options: dict[str, str] = {}
+    options: dict = {}
     args = list(args)
     while args and args[0] != "--":
         if args[0] == "--container" and len(args) >= 2:
             options["container"] = args[1]
             args = args[2:]
+        elif args[0] == "--serve" and len(args) >= 4 and args[1].isdigit() and args[2].isdigit():
+            options["serve"] = (int(args[1]), int(args[2]), args[3])
+            args = args[4:]
         else:
             return None
     if len(args) < 2 or "container" not in options:
@@ -599,7 +637,7 @@ def main(args: Sequence[str]) -> int:
         return 2
     options, program = parsed
     try:
-        return _launch(program, options["container"])
+        return _launch(program, options["container"], options.get("serve"))
     except (OSError, SeatbeltUnavailable) as exc:
         print(f"appcontainer: agent code was not started: {exc}", file=sys.stderr)
         return 126
