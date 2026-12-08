@@ -9,10 +9,12 @@ real program in an AppContainer inside a job object and relays its exit code.
 What a process in the container reaches, measured on windows-latest (ENG-4908):
 
 - read, write and execute in ``project_dir`` and ``private_dir``, and read and
-  execute in ``read_only_dirs``, ``attachment_dirs`` and the program's own
+  execute in ``read_only_dirs``, ``attachment_dirs`` and the server's own
   Python. Each is granted to the container's SID once per server
   (``prepare``/``wrap``). The grant is an inheritable ACE on the folder, and
-  it stays there after the server exits;
+  it stays there after the server exits. Each Cowork account has a container
+  of its own, keyed by its private folder, so one account's grants never
+  reach another account's code;
 - what Windows grants every AppContainer: the system folders, Program Files,
   the registry's machine keys. Nothing in the person's profile: not Cowork's
   data homes or Electron's user data, not Documents, and not the Credential
@@ -25,8 +27,8 @@ What a process in the container reaches, measured on windows-latest (ENG-4908):
   ``CheckNetIsolation``, and even exempted, a host can't connect into one.
 
 So ``denied_roots`` deny nothing here, because nothing is allowed that is not
-granted. They stay for ``allows_read``, which judges a server-side read for a
-cell the way the Mac's profile does.
+granted, and ``allows_read``, which judges a server-side read for a cell,
+allows only the grants.
 
 The job object kills the whole tree when the launcher ends, so ending a cell
 ends what the cell started. Killing the launcher is enough.
@@ -37,17 +39,18 @@ Standard library only, like the Seatbelt module.
 from __future__ import annotations
 
 import os
+import hashlib
 import subprocess
 import sys
 import threading
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from anton.core.backends.seatbelt import SeatbeltSandbox, SeatbeltUnavailable
+from anton.core.backends.seatbelt import SeatbeltSandbox, SeatbeltUnavailable, _inside
 
-#: One container for all agent code of this Windows account. A profile is keyed
-#: by name, so every server of the account derives the same SID and the grants
-#: one server made stay valid for the next.
+#: The prefix of each Cowork account's container name. A profile is keyed by
+#: name, so every server of one account derives the same SID and the grants one
+#: server made stay valid for the next, and no other account's code holds them.
 CONTAINER_NAME = "MindsHub.Cowork.AgentCode"
 
 #: internetClient and privateNetworkClientServer: PyPI and the person's own
@@ -57,9 +60,9 @@ CAPABILITIES = ("S-1-15-3-1", "S-1-15-3-3")
 
 FULL, READ = "F", "RX"
 
-_granted: set[tuple[str, str]] = set()
+_granted: set[tuple[str, str, str]] = set()
 _grant_lock = threading.Lock()
-_sid: str | None = None
+_sids: dict[str, str] = {}
 
 
 #: Loaded by every Python in the container (``child_env`` puts its folder on
@@ -145,6 +148,18 @@ class AppContainerSandbox(SeatbeltSandbox):
     def profile(self) -> str:
         raise NotImplementedError("an AppContainer has no profile text; its grants are ACLs")
 
+    @property
+    def container_name(self) -> str:
+        """This account's container: one per private folder, which is one per Cowork account."""
+        key = os.path.normcase(os.path.abspath(self.private_dir))
+        return f"{CONTAINER_NAME}.{hashlib.sha256(key.encode('utf-8')).hexdigest()[:16]}"
+
+    def allows_read(self, path: Path | str) -> bool:
+        """Only what the container itself can read: a host tool reading for a
+        cell must not reach a file the cell can't, such as the person's pictures."""
+        real = Path(os.path.realpath(path))
+        return any(_inside(real, Path(os.path.realpath(grant))) for grant in self._read_grants())
+
     def child_env(self, env: Mapping[str, str]) -> dict[str, str]:
         child = super().child_env(env)
         # Windows points an AppContainer's TEMP at its own AC\Temp, which
@@ -165,7 +180,7 @@ class AppContainerSandbox(SeatbeltSandbox):
         grants = [(self.project_dir, FULL), (self.private_dir, FULL)]
         grants += [(path, READ) for path in (*self.read_only_dirs, *self.attachment_dirs)]
         for path, rights in grants:
-            _grant(path, rights)
+            _grant(path, rights, self.container_name)
 
     def wrap(self, argv: Sequence[str]) -> list[str]:
         """``argv`` started in the container, through this module's launcher.
@@ -177,21 +192,34 @@ class AppContainerSandbox(SeatbeltSandbox):
             raise ValueError("the sandboxed program must be an absolute path")
         if sys.platform != "win32":
             raise SeatbeltUnavailable("AppContainer confinement needs Windows, so agent code was not started")
-        for folder in _program_dirs(Path(target[0])):
-            _grant(folder, READ)
+        writable = (self.project_dir, self.private_dir)
+        for folder in _program_dirs(Path(target[0]), writable):
+            _grant(folder, READ, self.container_name)
         _install_venv_hook(Path(target[0]))
         # -I: the launcher runs outside the container, so nothing in the agent's
         # environment or working folder may change what Python it imports.
-        return [sys.executable, "-I", "-m", __name__, "--", *target]
+        return [sys.executable, "-I", "-m", __name__, "--container", self.container_name, "--", *target]
 
 
-def _program_dirs(program: Path) -> list[Path]:
-    """The folders ``program`` needs to read to start: a venv's own and its base Python's."""
+def _program_dirs(program: Path, writable: Sequence[Path]) -> list[Path]:
+    """The folders ``program`` needs to read to start.
+
+    The server's own Python, venv and base install, which also hold the cell's
+    boot script: the server decides those, so the grant does too. A venv agent
+    code can write (any under ``writable``) is reachable already, and its
+    ``pyvenv.cfg`` and its links are never read to decide a grant: a cell could
+    point them at Cowork's files. Another venv, the server's own, is trusted.
+    """
+    dirs = [Path(sys.base_prefix), Path(sys.prefix), Path(sys.executable).parent]
     venv = program.parent.parent
+    real = Path(os.path.realpath(program))
+    if any(_inside(real, Path(os.path.realpath(root))) or _inside(Path(os.path.abspath(program)), Path(root))
+           for root in writable):
+        return dirs
     cfg = venv / "pyvenv.cfg"
     if not cfg.is_file():
-        return [program.parent]
-    dirs = [venv]
+        return [*dirs, program.parent]
+    dirs.append(venv)
     for line in cfg.read_text(encoding="utf-8", errors="replace").splitlines():
         key, _, value = line.partition("=")
         if key.strip() == "home" and value.strip():
@@ -212,7 +240,7 @@ def _install_venv_hook(program: Path) -> None:
         (site / f"{VENV_HOOK}.pth").write_text(f"import {VENV_HOOK}\n", encoding="utf-8")
 
 
-def _grant(path: Path, rights: str) -> None:
+def _grant(path: Path, rights: str, name: str) -> None:
     """Give the container ``rights`` on ``path`` and on the folder a link there leads to.
 
     A grant on a link or junction stays on the link, and uv names each managed
@@ -221,20 +249,20 @@ def _grant(path: Path, rights: str) -> None:
     real = Path(os.path.realpath(path))
     folders = [Path(path)] if os.path.normcase(str(real)) == os.path.normcase(str(path)) else [Path(path), real]
     for folder in folders:
-        _grant_one(folder, f"(OI)(CI){rights}")
+        _grant_one(folder, f"(OI)(CI){rights}", name)
 
 
-def _grant_one(path: Path, ace: str) -> None:
+def _grant_one(path: Path, ace: str, name: str) -> None:
     """Add the ACE ``ace`` for the container to ``path``, once per server.
 
     An inheritable ACE (``(OI)(CI)``) is handed down by Windows to what is in
     the folder now and what is made there later.
     """
-    key = (os.path.normcase(str(path)), ace)
+    key = (os.path.normcase(str(path)), ace, name)
     with _grant_lock:
         if key in _granted:
             return
-        sid = container_sid()
+        sid = container_sid(name)
         result = subprocess.run(
             ["icacls", str(path), "/grant", f"*{sid}:{ace}", "/Q"],
             capture_output=True,
@@ -265,7 +293,7 @@ def _api():
     return ctypes, wt, k32, adv, userenv
 
 
-def _sid_pointer(name: str = CONTAINER_NAME):
+def _sid_pointer(name: str):
     ctypes, _, _, _, userenv = _api()
     sid = ctypes.c_void_p()
     hr = userenv.CreateAppContainerProfile(name, name, "Code the Cowork agent runs", None, 0, ctypes.byref(sid))
@@ -276,19 +304,18 @@ def _sid_pointer(name: str = CONTAINER_NAME):
     return sid
 
 
-def container_sid() -> str:
-    """The container's SID as a string, creating its profile the first time."""
-    global _sid
-    if _sid is None:
+def container_sid(name: str) -> str:
+    """The SID of the container ``name`` as a string, creating its profile the first time."""
+    if name not in _sids:
         ctypes, wt, _, adv, _ = _api()
         text = wt.LPWSTR()
-        if not adv.ConvertSidToStringSidW(_sid_pointer(), ctypes.byref(text)):
+        if not adv.ConvertSidToStringSidW(_sid_pointer(name), ctypes.byref(text)):
             raise SeatbeltUnavailable("could not read the agent code's AppContainer SID")
-        _sid = text.value
-    return _sid
+        _sids[name] = text.value
+    return _sids[name]
 
 
-def _launch(argv: list[str]) -> int:
+def _launch(argv: list[str], name: str) -> int:
     """Run ``argv`` in the container inside a kill-on-close job; its exit code."""
     ctypes, wt, k32, adv, _ = _api()
 
@@ -342,7 +369,7 @@ def _launch(argv: list[str]) -> int:
         cap = ctypes.c_void_p()
         check(adv.ConvertStringSidToSidW(text, ctypes.byref(cap)), "ConvertStringSidToSidW")
         caps[i] = SidAndAttributes(cap, 0x4)  # SE_GROUP_ENABLED
-    security = SecurityCapabilities(_sid_pointer(), caps, len(CAPABILITIES), 0)
+    security = SecurityCapabilities(_sid_pointer(name), caps, len(CAPABILITIES), 0)
 
     # Only the three standard handles cross into the container, never another
     # handle the launcher happens to hold.
@@ -415,12 +442,32 @@ def _volume_map(k32) -> str:
     return ";".join(pairs)
 
 
+USAGE = "usage: python -I -m anton.core.backends.appcontainer --container NAME -- PROGRAM [ARGS...]"
+
+
+def _parse(args: Sequence[str]) -> tuple[dict[str, str], list[str]] | None:
+    """The launcher's options and the program's argv, or None when malformed."""
+    options: dict[str, str] = {}
+    args = list(args)
+    while args and args[0] != "--":
+        if args[0] == "--container" and len(args) >= 2:
+            options["container"] = args[1]
+            args = args[2:]
+        else:
+            return None
+    if len(args) < 2 or "container" not in options:
+        return None
+    return options, args[1:]
+
+
 def main(args: Sequence[str]) -> int:
-    if not args or args[0] != "--" or len(args) < 2:
-        print("usage: python -I -m anton.core.backends.appcontainer -- PROGRAM [ARGS...]", file=sys.stderr)
+    parsed = _parse(args)
+    if parsed is None:
+        print(USAGE, file=sys.stderr)
         return 2
+    options, program = parsed
     try:
-        return _launch(list(args[1:]))
+        return _launch(program, options["container"])
     except (OSError, SeatbeltUnavailable) as exc:
         print(f"appcontainer: agent code was not started: {exc}", file=sys.stderr)
         return 126
