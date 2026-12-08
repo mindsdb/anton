@@ -454,3 +454,34 @@ async def test_a_skill_then_a_page_is_not_a_single_action_turn(workspace, monkey
 
     classify.assert_awaited_once()
     assert event["verification_skipped"] == "false"
+
+
+async def test_a_page_turn_stays_off_the_fast_path_after_a_message_added_mid_turn(workspace, monkeypatch):
+    """The page flag carries past the round taken for text the user adds, so the check still runs."""
+    from anton.core.tools.registry import ToolOutcome
+
+    monkeypatch.delenv("ANTON_VERIFY_MIN_TOOL_ROUNDS")
+    session, llm = _session(workspace)
+    page = json.dumps({"status": "generated", "verified_in_browser": True})
+    session.tool_registry.dispatch_tool = AsyncMock(return_value=ToolOutcome(content=page, ok=True))
+
+    def _answer_while_the_user_adds():
+        assert session.add_user_input("a1", "also make the title bigger")
+        return LLMResponse(content="The page is built and opened in the browser without a problem.", tool_calls=[],
+                           usage=Usage(input_tokens=10, output_tokens=5), stop_reason="end_turn")
+
+    calls = iter([
+        lambda: LLMResponse(content="Recalling.", tool_calls=[ToolCall(id="t0", name="recall_skill", input={"label": "build-html-dashboard"})],
+                            usage=Usage(input_tokens=10, output_tokens=5), stop_reason="tool_use"),
+        lambda: LLMResponse(content="Building.", tool_calls=[ToolCall(id="t1", name="generate_artifact", input={"task": "page"})],
+                            usage=Usage(input_tokens=10, output_tokens=5), stop_reason="tool_use"),
+        _answer_while_the_user_adds,
+        lambda: LLMResponse(content="The page is built, the title is bigger, and it opened in the browser without a problem.",
+                            tool_calls=[], usage=Usage(input_tokens=10, output_tokens=5), stop_reason="end_turn"),
+    ])
+    llm.plan_stream = lambda **kwargs: _Stream([StreamComplete(response=next(calls)())])
+
+    event, classify = await _run(session, _jev("COMPLETE", 0.97))
+
+    classify.assert_awaited_once()
+    assert event["verification_skipped"] == "false"

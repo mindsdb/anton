@@ -2714,7 +2714,7 @@ def test_a_failed_step_keeps_its_whole_detail_in_the_result(tmp_path: Path):
     """A failed step's detail is often the agent's only clue for the repair."""
     st = _state(tmp_path, artifact_type="html-app")
     reason = "verify_frontend: " + "missing element #chart; " * 40
-    st.record("verify_frontend", "failed", reason)
+    st.record("verify_frontend", "fail", reason)
     st.record("build", "done", "wrote index.html")
     st.record("is_possible_to_fetch", "yes", "the source has every column the page needs")
 
@@ -2748,3 +2748,38 @@ async def test_a_failed_fetch_keeps_its_whole_notes_in_the_trace(tmp_path: Path,
 
     fails = [s for s in orchestrator._result_shell(st)["trace"] if s["node"] == "fetch_data_sample"]
     assert fails and all(s["detail"] == notes for s in fails)
+
+
+async def test_a_refused_fetch_keeps_its_whole_notes_in_the_trace(tmp_path: Path, monkeypatch):
+    """The notes of a refused fetch say which cells were refused, so the trace keeps all of them."""
+    st = _state(tmp_path)
+    st.gathering_complete = False
+
+    def gen_obj(schema_class, **kw):
+        if schema_class is RequiredData:
+            return RequiredData(items=[RequiredDataItem(name="x", where="db", why="y")], reasoning="r")
+        return FetchVerdict(possible=True, reasoning="yes")
+
+    st.session._llm.generate_object = AsyncMock(
+        side_effect=lambda schema_class, **kw: gen_obj(schema_class, **kw)
+    )
+    notes = "refused: needs approval to write to orders; " * 20
+
+    async def fake_fetch(state, required_text=""):
+        return FetchOutcome(notes, False, all_refused=True)
+    monkeypatch.setattr(orchestrator, "_fetch_data_sample", fake_fetch)
+
+    await orchestrator._data_phase(st)
+
+    refused = [s for s in orchestrator._result_shell(st)["trace"] if s["node"] == "fetch_data_sample"]
+    assert refused and all(s["detail"] == notes for s in refused)
+
+
+@pytest.mark.parametrize("outcome", sorted(orchestrator._STEP_FAILURES))
+def test_every_failed_outcome_keeps_its_detail_in_the_result(tmp_path: Path, outcome):
+    st = _state(tmp_path, artifact_type="html-app")
+    st.record("some_step", outcome, "what went wrong " * 30)
+
+    trace = {row["node"]: row for row in orchestrator._result_shell(st)["trace"]}
+
+    assert trace["some_step"]["detail"] == "what went wrong " * 30
