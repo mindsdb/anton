@@ -153,7 +153,10 @@ async def test_a_large_file_is_refused(session, project, monkeypatch):
     assert (await _read(session, path="big.txt")).reason == "file_too_large"
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+@pytest.mark.skipif(
+    os.name != "posix" or os.geteuid() == 0,
+    reason="requires POSIX directory permissions and a non-root user",
+)
 async def test_an_unreadable_directory_gives_a_verdict_not_an_exception(session, project):
     locked = project / "locked"
     locked.mkdir()
