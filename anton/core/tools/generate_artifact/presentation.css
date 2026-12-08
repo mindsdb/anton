@@ -25,4 +25,5 @@ select,option{background:#15202c;color:var(--fg)}
 .row-detail-title{font-size:14px;font-weight:600;color:var(--fg);margin-bottom:10px}
 .row-detail-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:10px 20px;margin:0}
 .row-detail-item{min-width:0}.row-detail-item dt{font-size:12px;color:var(--muted);margin:0}.row-detail-item dd{margin:2px 0 0;font-size:13px;color:var(--fg);overflow-wrap:anywhere}
+.graph-focus{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:8px;font-size:13px;color:var(--muted)}.graph-focus[hidden]{display:none}.graph-focus strong{color:var(--fg);font-weight:600}.graph-focus button,.graph-focus select{min-height:32px;padding:4px 10px;font-size:12px;max-width:100%}.graph-focus button[hidden]{display:none}
 @media(max-width:599px){.table-filters{gap:8px}.table-filter{flex:1 1 100%;min-width:0}.table-count{margin-left:0}tr.row-detail-row{padding:0;border-bottom:1px solid #3d4b5a}td.row-detail-cell{display:block;padding:0;max-width:none}td.row-detail-cell:before{display:none;content:none}.row-detail-panel{padding:12px 14px}.row-detail-grid{grid-template-columns:1fr;gap:8px}}
