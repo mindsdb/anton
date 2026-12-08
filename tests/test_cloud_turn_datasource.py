@@ -398,6 +398,7 @@ LEVELS = {
         ],
         [["id", "integer", "NO"], ["note", "text", "YES"]],
     ),
+    (" Sales ", "Order Lines "): ([{"name": "column_name", "type_name": "name"}], []),
 }
 
 class Connection:
@@ -433,12 +434,15 @@ assert list_minds_schema(7) == listed(())
 assert list_minds_schema(7, "sales") == listed(("sales",))
 assert list_minds_schema(7, "sales", "order_lines") == listed(("sales", "order_lines"))
 assert list_minds_schema(9, schema="sales", table="order_lines") == listed(("sales", "order_lines"))
+# Names go out exactly as given: a trimmed or folded name could list another schema.
+assert list_minds_schema(7, " Sales ", "Order Lines ") == listed((" Sales ", "Order Lines "))
 
 assert [call["body"]["operation"] for call in sent] == [
     {"kind": "schema"},
     {"kind": "schema", "schema": "sales"},
     {"kind": "schema", "schema": "sales", "table": "order_lines"},
     {"kind": "schema", "schema": "sales", "table": "order_lines"},
+    {"kind": "schema", "schema": " Sales ", "table": "Order Lines "},
 ]
 for call in sent:
     assert call["host"] == "inference.internal" and call["port"] == 443 and call["verifies"]
@@ -447,7 +451,7 @@ for call in sent:
     assert set(call["body"]) == {"protocol_version", "connection_id", "credential_version", "correlation_id", "operation"}
     assert call["body"]["protocol_version"] == 1 and call["body"]["correlation_id"] == "corr-1"
 assert [(call["body"]["connection_id"], call["body"]["credential_version"]) for call in sent] == [
-    (7, 3), (7, 3), (7, 3), (9, 5),
+    (7, 3), (7, 3), (7, 3), (9, 5), (7, 3),
 ]
 print("ok")
 """

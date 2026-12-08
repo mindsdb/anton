@@ -64,8 +64,8 @@ except ValueError:
 _SESSION_EXCLUDE_ALWAYS = frozenset({"__builtins__", EXPLAINABILITY_QUERIES_NAME})
 
 # Helpers this module injects. They are excluded because they are rebuilt fresh each
-# boot and some (`get_llm`, `web_search`, `query_minds_data`, `call_minds_api`) close over live network
-# clients that must not be pickled or carried between processes.
+# boot and some (`get_llm`, `web_search`, `query_minds_data`, `list_minds_schema`, `call_minds_api`)
+# close over live network clients that must not be pickled or carried between processes.
 #
 # Excluded BY IDENTITY, not by name (`_INJECTED_HELPERS` below). Excluding by name
 # silently destroyed agent data: `sample` and `progress` are perfectly ordinary
