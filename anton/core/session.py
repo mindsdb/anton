@@ -2096,6 +2096,7 @@ class ChatSessionConfig:
     # assumptions inline instead of stopping to ask ("do first, ask later").
     # When False, it falls back to the cautious ask-first discipline.
     act_first: bool = True
+    scheduled_run: bool = field(default=False, kw_only=True)
     tools: list[ToolDef] = field(default_factory=list)
     output_dir: str = ".anton/output"
     # Web tools — on by default. Each is independently resolved at session
@@ -2203,6 +2204,7 @@ class ChatSession:
         self._foreign_artifacts = frozenset(config.foreign_artifacts)
         self._max_tool_rounds = s.max_tool_rounds
         self._max_continuations = s.max_continuations
+        self._scheduled_run = config.scheduled_run
         self._verify_min_tool_rounds = s.verify_min_tool_rounds
         # getattr: hosts may pass settings objects that predate these fields.
         self._jev_enabled = getattr(s, "verifier_jev", "on") == "on"
@@ -8775,8 +8777,14 @@ class ChatSession:
             # Skip when too few tool rounds were used (pure Q&A and, at the
             # default of 2, single-round turns), when we hit the max-rounds
             # hard stop, or after an unanswered question.
+            # An unattended task may ask for confirmation before using any
+            # tools. Check that reply for WAITING without starting more work.
+            short_reply = attempt_rounds < self._verify_min_tool_rounds
             if (
-                attempt_rounds < self._verify_min_tool_rounds
+                (short_reply and (
+                    not self._scheduled_run or self._verifier_latch.latched
+                    or self._turn_continuations >= self._max_continuations
+                ))
                 or _max_rounds_hit
                 or _spend_ceiling_hit
                 or _time_limit_hit
@@ -9073,6 +9081,9 @@ class ChatSession:
                 llm_status = verdict.status if verdict is not None and not jev_decided else None
                 self._record_jev(jev_result, jev_decided, llm_status)
 
+            if short_reply and (verdict is None or verdict.status != "WAITING"):
+                break
+
             if verdict is not None:
                 # A working LLM verdict clears the latch: whatever was failing
                 # (transient provider error, a model the user has since changed)
@@ -9257,6 +9268,8 @@ class ChatSession:
             )
 
             if status in ("COMPLETE", "WAITING"):
+                if self._scheduled_run and status == "WAITING" and self._turn_cost is not None:
+                    self._turn_cost.ended_by = "question_unanswered"
                 # COMPLETE = the request is done. WAITING = the assistant asked the
                 # user something it genuinely needs, or gave a reasoned refusal —
                 # a valid stop, NOT unfinished work. In both cases the turn's final
