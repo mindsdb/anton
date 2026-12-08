@@ -70,7 +70,6 @@ dependencies = [
     # Finds and stops an artifact backend a previous session launched, with its
     # child processes, on Linux, macOS and Windows (core/artifacts/backend_record.py).
     "psutil>=7.0",
-    "selectolax>=1.0.2,<2",
 ]
 
 [project.optional-dependencies]
