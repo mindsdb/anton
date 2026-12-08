@@ -22,8 +22,6 @@ from anton.core.backends import appcontainer
 from anton.core.backends.appcontainer import AppContainerSandbox
 from anton.core.backends.seatbelt import SeatbeltSandbox, SeatbeltUnavailable, seatbelt_of
 
-pytestmark = pytest.mark.windows_ci
-
 windows = pytest.mark.skipif(sys.platform != "win32", reason="AppContainer is Windows only")
 
 
