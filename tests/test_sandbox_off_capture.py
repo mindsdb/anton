@@ -25,6 +25,8 @@ from anton.core.backends.local import LocalScratchpadRuntime
 from anton.core.settings import CoreSettings
 from anton.core.tools.generate_artifact import verifiers
 
+pytestmark = pytest.mark.windows_ci
+
 # The parent's environment for every test here: server secrets, a package
 # mirror's password, an inherited DS_* and a loader variable, all of which
 # reach every child but a non-CLI cell.

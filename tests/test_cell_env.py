@@ -28,6 +28,8 @@ from anton.core.backends.local import (
 )
 from anton.core.backends.sandbox import agent_env, overlay_for_agent_code
 
+pytestmark = pytest.mark.windows_ci
+
 _WINDOWS = sys.platform == "win32"
 
 _PLANTED_SECRETS = {
