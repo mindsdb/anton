@@ -31,6 +31,7 @@ from anton.core.utils.scratchpad import WriteGate
 from anton.utils.datasources import scrub_output
 from anton.utils.nofollow import read_text_nofollow, write_text_nofollow
 
+from anton.core.artifacts.presentation_guidance import is_presentation_request
 from . import attachments, engine, prompts, verifiers
 from .discovery import checkpoint as cp
 from .discovery.orchestrator import CANCELLED, run_discovery
@@ -1036,7 +1037,8 @@ def _read_frontend_html(state: GenState, written: list[str]) -> str | None:
 
 
 def _adopt_entry_as_primary(state: GenState, entry_file: Path) -> None:
-    """Point the html-app's primary at the page its build wrote and checked.
+    """Point the artifact's primary at the page its build wrote and checked
+    (an html-app's page, or a full-stack app's static/index.html).
 
     The model may have named the file differently — bring metadata in line
     with the fact, or the renderer opens the wrong file. Only for the page
@@ -1089,6 +1091,7 @@ async def _gen_verify_frontend(
             user_language=state.user_language,
             project_rules=state.project_rules,
             artifact_skills=state.artifact_skills,
+            presentation=is_presentation_request(state.user_request, state.agent_understanding),
         )
     verdict = None  # guards the terminal message when no attempt ever verified
     # The loop's failure reason (round budget, no tool calls) is kept separately:
@@ -1197,6 +1200,8 @@ async def _gen_verify_frontend(
                     verifiers.contract_operations(state.api_spec)
                 ) if state.is_fullstack else None,
                 live_app=state.is_fullstack and _runs_live_apps(state),
+                presentation=not state.is_fullstack
+                and is_presentation_request(state.user_request, state.agent_understanding),
                 geography=generated_requirement(state, entry_file),
             )
             if verdict.ok and not state.is_fullstack:
@@ -1241,8 +1246,9 @@ async def _gen_verify_frontend(
             errors=list(verdict.errors), warnings=list(verdict.warnings),
         )
         if verdict.ok:
-            if not state.is_fullstack:
-                _adopt_entry_as_primary(state, entry_file)
+            # A full-stack app's too: one registered as a page keeps the
+            # page's "index.html", which names nothing beside static/.
+            _adopt_entry_as_primary(state, entry_file)
             state.record("verify_frontend", "ok", "; ".join(verdict.warnings))
             state.verify_warnings.extend(f"frontend: {w}" for w in verdict.warnings)
             return None
@@ -1825,7 +1831,18 @@ def _result_shell(state: GenState, *, built: bool = False) -> dict:
         # The handler picks the agent's instruction by it.
         "verified_in_browser": state.browser_status == "passed",
         "summary": "; ".join(f"{s.node}:{s.outcome}" for s in state.trace),
-        "trace": [{"node": s.node, "outcome": s.outcome, "detail": s.detail} for s in state.trace],
+        "trace": [
+            {
+                "node": s.node,
+                "outcome": s.outcome,
+                **(
+                    {"detail": s.detail[:200]}
+                    if s.detail and s.outcome not in ("done", "ok", "skipped")
+                    else {}
+                ),
+            }
+            for s in state.trace
+        ],
     }
     # Beside a pass: the views the check measured and the tabs and toggles it
     # did not press. The agent's instruction lets it call only the views

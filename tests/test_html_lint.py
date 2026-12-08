@@ -298,3 +298,23 @@ def test_browser_findings_redact_tokens_in_messages_and_urls():
     assert details[0].startswith("auth failed: Bearer ") and details[0].endswith("(line 3)")
     assert "https://api.example.com/v1/items?access_token=" in details[1]
     assert not any(token in d for d in details)
+
+
+@requires_browser
+def test_a_static_page_reaching_another_host_is_blocked_like_the_preview(tmp_path: Path):
+    """ENG-5126: the app preview and a published page reach no host but
+    jsDelivr. A page that fetched a market API passed here and showed nothing
+    there; now it fails here too. data: URLs stay allowed."""
+    page = tmp_path / "index.html"
+    page.write_text(
+        "<!doctype html><html><body><p>NVDA</p><script>"
+        "fetch('data:application/json,{}').catch(()=>{});"
+        "fetch('https://query1.finance.yahoo.com/v8/finance/chart/NVDA').catch(()=>{});"
+        "try { new WebSocket('wss://stream.example.com/quotes'); } catch (e) {}"
+        "</script></body></html>"
+    )
+    findings = lint_html(page, cell_sandbox=None)
+    blocked = [f.detail for f in findings if f.kind == "blocked_request"]
+    assert any("query1.finance.yahoo.com" in d for d in blocked)
+    assert any("stream.example.com" in d for d in blocked)
+    assert not any(d.startswith("data:") for d in blocked)
