@@ -1051,6 +1051,7 @@ class TurnRequestV1:
     artifact_commit: bool = False
     #: Engine and display name pairs excluded from this scheduled run.
     scheduled_excluded_connectors: tuple[tuple[str, str], ...] = ()
+    scheduled: bool = False
 
     @staticmethod
     def from_json(raw: str) -> "TurnRequestV1":
@@ -1104,6 +1105,7 @@ class TurnRequestV1:
             foreign_artifacts=_parse_foreign_artifacts(d.get("foreign_artifacts")),
             artifact_staging=d.get("artifact_staging") is True,
             artifact_commit=d.get("artifact_staging") is True and d.get("artifact_commit") is True,
+            scheduled=d.get("scheduled") is True,
             scheduled_excluded_connectors=_parse_scheduled_exclusions(d.get("scheduled_excluded_connectors")),
         )
 

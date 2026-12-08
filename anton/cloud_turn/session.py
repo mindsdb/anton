@@ -1252,6 +1252,7 @@ def build_cloud_chat_session(
     )
 
     config = ChatSessionConfig(
+        scheduled_run=request.scheduled and not request.interactive,
         llm_client=llm_client,
         settings=settings,
         workspace=workspace,
