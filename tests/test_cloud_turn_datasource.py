@@ -294,3 +294,67 @@ assert query_minds_data(7, "SELECT 1") == {"type": "error", "error_code": "gatew
 print("ok")
 """
     _assert_cell_printed_ok(_run_cell(cell, tmp_path, env))
+
+
+_ECHO = {"protocol_version": 1, "connection_id": 7, "credential_version": 3}
+_COLUMN = {"name": "value", "type_name": "text"}
+_LIMIT_CASES = {
+    # case: (result fields over the echo, the code the helper must return)
+    "rows": ({"columns": [_COLUMN], "rows": [["v"]] * 10_001, "truncated": False}, "result_too_large"),
+    "columns": ({"columns": [_COLUMN] * 257, "rows": [], "truncated": False}, "result_too_large"),
+    "row_not_a_list": ({"columns": [_COLUMN], "rows": [["v"], "v"], "truncated": False}, "invalid_datasource_response"),
+    "row_width": ({"columns": [_COLUMN], "rows": [["v"] * 257], "truncated": False}, "result_too_large"),
+    "cell_size": ({"columns": [_COLUMN], "rows": [["x" * 262_144]], "truncated": False}, "result_too_large"),
+    "rows_not_a_list": ({"columns": [_COLUMN], "rows": {}, "truncated": False}, "invalid_datasource_response"),
+    "columns_not_a_list": ({"columns": {}, "rows": [], "truncated": False}, "invalid_datasource_response"),
+    "truncated_not_a_bool": ({"columns": [_COLUMN], "rows": [], "truncated": "no"}, "invalid_datasource_response"),
+    "reason_too_long": (
+        {"columns": [_COLUMN], "rows": [], "truncated": True, "truncation_reason": "x" * 257},
+        "invalid_datasource_response",
+    ),
+    "body_not_an_object": (None, "invalid_datasource_response"),
+    "body_size": ({"columns": [_COLUMN], "rows": [["x" * 8_388_608]], "truncated": False}, "result_too_large"),
+}
+_READ_CALL = ("query", 'query_minds_data(7, "SELECT 1")')
+
+
+@pytest.mark.parametrize("case", sorted(_LIMIT_CASES))
+@pytest.mark.parametrize("helper", [_READ_CALL], ids=["read"])
+def test_read_helper_refuses_a_result_over_each_limit(tmp_path, helper, case):
+    """Each bound on what the gateway sends back holds: an answer past one is
+    an error code, never rows. The fake reads at most what the helper asks
+    for, as http.client does, so the body-size case meets the real cut."""
+    operation, call = helper
+    fields, code = _LIMIT_CASES[case]
+    body = json.dumps([1] if fields is None else {**_ECHO, "operation": operation, **fields})
+    cell = f"""
+import http.client
+
+BODY = {body!r}.encode()
+
+class Response:
+    status = 200
+    def read(self, size=-1):
+        return BODY if size < 0 else BODY[:size]
+
+class Connection:
+    def __init__(self, *args, **kwargs):
+        pass
+    def request(self, method, url, body=None, headers=None):
+        pass
+    def getresponse(self):
+        return Response()
+    def close(self):
+        pass
+
+http.client.HTTPSConnection = Connection
+result = {call}
+assert result == {{"type": "error", "error_code": {code!r}}}, result
+print("ok")
+"""
+    completed = _run_cell(cell, tmp_path)
+    assert completed.returncode == 0, completed.stderr
+    result = json.loads(completed.stdout.split("__ANTON_RESULT__\n", 1)[1].splitlines()[0])
+    assert result["error"] is None, result
+    # A body that says it is truncated gets the pad's cut-result note ahead of "ok".
+    assert result["stdout"].endswith("ok\n"), result["stdout"]

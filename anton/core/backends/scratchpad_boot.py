@@ -1349,6 +1349,20 @@ if _cloud_turn and os.environ.get("ANTON_CLOUD_DATASOURCE_CONNECTIONS"):
             code = error.get("code") if isinstance(error, dict) else None
             return code if code in _cloud_gateway_codes else "datasource_unavailable"
 
+        def _gateway_base_is_safe():
+            """Whether the turn key may go to the configured inference base: https,
+            a host, no user info, exactly the /v1 path, no query or fragment."""
+            parsed_url = _cloud_parse.urlsplit(_cloud_gateway_url)
+            return not (
+                parsed_url.scheme != "https"
+                or not parsed_url.hostname
+                or parsed_url.username is not None
+                or parsed_url.password is not None
+                or parsed_url.path != "/v1"
+                or parsed_url.query
+                or parsed_url.fragment
+            )
+
         def _post_execute(payload):
             """One POST over a verified TLS connection. http.client never follows
             a redirect, so the bearer cannot be replayed to wherever a response
@@ -1384,6 +1398,58 @@ if _cloud_turn and os.environ.get("ANTON_CLOUD_DATASOURCE_CONNECTIONS"):
                 type(result.get(key)) is type(value) and result.get(key) == value for key, value in expected.items()
             )
 
+        def _checked_result(status, body, connection_id):
+            """The agent's answer for one gateway reply to a read on connection_id.
+
+            Input: the HTTP status and the body read, cut at one byte past the
+            limit. Output: the rows as {'type': 'query', ...} only when the body
+            echoes this binding and stays inside every bound; otherwise
+            {'type': 'error', 'error_code'} with no text from the body. Raises
+            ValueError on a body that is not JSON, which the caller maps.
+            """
+            if status != 200:
+                return {"type": "error", "error_code": _gateway_error_code(body)}
+            if len(body) > 8_388_608:
+                return {"type": "error", "error_code": "result_too_large"}
+            result = json.loads(body.decode("utf-8"))
+            if not isinstance(result, dict):
+                return {"type": "error", "error_code": "invalid_datasource_response"}
+            # A result that does not echo this exact binding is not this query's answer.
+            if not _echoes_the_request(result, connection_id):
+                return {"type": "error", "error_code": "datasource_unavailable"}
+            rows = result.get("rows")
+            columns = result.get("columns")
+            truncated = result.get("truncated", False)
+            truncation_reason = result.get("truncation_reason")
+            if not isinstance(rows, list) or not isinstance(columns, list) or not isinstance(truncated, bool):
+                return {"type": "error", "error_code": "invalid_datasource_response"}
+            if truncation_reason is not None and not (
+                isinstance(truncation_reason, str) and len(truncation_reason) <= 256
+            ):
+                return {"type": "error", "error_code": "invalid_datasource_response"}
+            if len(rows) > 10_000:
+                return {"type": "error", "error_code": "result_too_large"}
+            if len(columns) > 256:
+                return {"type": "error", "error_code": "result_too_large"}
+            for column in columns:
+                if len(json.dumps(column).encode("utf-8")) > 262_144:
+                    return {"type": "error", "error_code": "result_too_large"}
+            for row in rows:
+                if not isinstance(row, list):
+                    return {"type": "error", "error_code": "invalid_datasource_response"}
+                if len(row) > 256:
+                    return {"type": "error", "error_code": "result_too_large"}
+                for value in row:
+                    if len(json.dumps(value).encode("utf-8")) > 262_144:
+                        return {"type": "error", "error_code": "result_too_large"}
+            return {
+                "type": "query",
+                "columns": columns,
+                "data": rows,
+                "truncated": truncated,
+                "truncation_reason": truncation_reason,
+            }
+
         def query_minds_data(connection_id, sql, parameters=None):
             """Execute one typed, read-only datasource operation for this turn."""
             try:
@@ -1407,16 +1473,7 @@ if _cloud_turn and os.environ.get("ANTON_CLOUD_DATASOURCE_CONNECTIONS"):
                     return {"type": "error", "error_code": "invalid_datasource_request"}
                 if parameters_size > 262_144:
                     return {"type": "error", "error_code": "parameters_too_large"}
-                parsed_url = _cloud_parse.urlsplit(_cloud_gateway_url)
-                if (
-                    parsed_url.scheme != "https"
-                    or not parsed_url.hostname
-                    or parsed_url.username is not None
-                    or parsed_url.password is not None
-                    or parsed_url.path != "/v1"
-                    or parsed_url.query
-                    or parsed_url.fragment
-                ):
+                if not _gateway_base_is_safe():
                     return {"type": "error", "error_code": "gateway_unavailable"}
                 payload = json.dumps(
                     {
@@ -1429,48 +1486,7 @@ if _cloud_turn and os.environ.get("ANTON_CLOUD_DATASOURCE_CONNECTIONS"):
                     separators=(",", ":"),
                 ).encode("utf-8")
                 status, body = _post_execute(payload)
-                if status != 200:
-                    return {"type": "error", "error_code": _gateway_error_code(body)}
-                if len(body) > 8_388_608:
-                    return {"type": "error", "error_code": "result_too_large"}
-                result = json.loads(body.decode("utf-8"))
-                if not isinstance(result, dict):
-                    return {"type": "error", "error_code": "invalid_datasource_response"}
-                # A result that does not echo this exact binding is not this query's answer.
-                if not _echoes_the_request(result, connection_id):
-                    return {"type": "error", "error_code": "datasource_unavailable"}
-                rows = result.get("rows")
-                columns = result.get("columns")
-                truncated = result.get("truncated", False)
-                truncation_reason = result.get("truncation_reason")
-                if not isinstance(rows, list) or not isinstance(columns, list) or not isinstance(truncated, bool):
-                    return {"type": "error", "error_code": "invalid_datasource_response"}
-                if truncation_reason is not None and not (
-                    isinstance(truncation_reason, str) and len(truncation_reason) <= 256
-                ):
-                    return {"type": "error", "error_code": "invalid_datasource_response"}
-                if len(rows) > 10_000:
-                    return {"type": "error", "error_code": "result_too_large"}
-                if len(columns) > 256:
-                    return {"type": "error", "error_code": "result_too_large"}
-                for column in columns:
-                    if len(json.dumps(column).encode("utf-8")) > 262_144:
-                        return {"type": "error", "error_code": "result_too_large"}
-                for row in rows:
-                    if not isinstance(row, list):
-                        return {"type": "error", "error_code": "invalid_datasource_response"}
-                    if len(row) > 256:
-                        return {"type": "error", "error_code": "result_too_large"}
-                    for value in row:
-                        if len(json.dumps(value).encode("utf-8")) > 262_144:
-                            return {"type": "error", "error_code": "result_too_large"}
-                return {
-                    "type": "query",
-                    "columns": columns,
-                    "data": rows,
-                    "truncated": truncated,
-                    "truncation_reason": truncation_reason,
-                }
+                return _checked_result(status, body, connection_id)
             except (_cloud_http.HTTPException, TimeoutError, ValueError, OSError):
                 return {"type": "error", "error_code": "datasource_unavailable"}
 
