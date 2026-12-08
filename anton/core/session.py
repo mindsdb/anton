@@ -1788,6 +1788,68 @@ def _role_calls(tc: TurnCost, role: str) -> str:
     return str(slice_.calls if slice_ else 0)
 
 
+_FAST_COMPLETE_UNCERTAIN_RE = re.compile(
+    r"\b(?:"
+    r"could not|couldn['’]t|can\s*not|can['’]t|unable to|"
+    r"failed|failing|failure|error|exception|timed?\s*out|"
+    r"unavailable|not available|no access|permission denied|"
+    r"not found|missing|unverified|not verified|unchanged|"
+    r"incomplete|partial|placeholder|todo|tbd|"
+    r"next i(?:'ll|’ll| will)|i will now|let me try"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_FAST_COMPLETE_JEV_MIN_P = 0.65
+
+
+def _extract_tool_result_text(result_text: str | list[dict]) -> str:
+    if isinstance(result_text, str):
+        return result_text
+    if isinstance(result_text, list):
+        return "\n".join(
+            b.get("text", "")
+            for b in result_text
+            if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
+        )
+    return ""
+
+
+def _is_verified_artifact_result(
+    tool_name: str, result_text: str | list[dict], tool_ok: bool | None
+) -> bool:
+    """True when `generate_artifact` or `edit_artifact` finished cleanly and passed browser verification."""
+    if tool_ok is False:
+        return False
+    text = _extract_tool_result_text(result_text).strip()
+    if not text:
+        return False
+    if tool_name == "generate_artifact":
+        try:
+            data = json.loads(text)
+        except Exception:
+            return False
+        return (
+            isinstance(data, dict)
+            and data.get("status") == "generated"
+            and data.get("verified_in_browser") is True
+            and not data.get("restored")
+            and not data.get("warnings")
+        )
+    if tool_name == "edit_artifact":
+        return (
+            tool_ok is True
+            and "The change is applied and a browser loaded the page without finding a problem." in text
+        )
+    return False
+
+
+def _is_clean_reply_for_fast_complete(reply: str) -> bool:
+    """True when `reply` is a substantive, grounded answer with no error/refusal/incomplete cues."""
+    text = (reply or "").strip()
+    return len(text) >= 40 and _FAST_COMPLETE_UNCERTAIN_RE.search(text) is None
+
+
 @functools.cache
 def _jev_questions() -> dict:
     """The verifier's rubric as a Jev question, built from the same text."""
@@ -3484,6 +3546,7 @@ class ChatSession:
             ui_locale_context=ui_locale_line(getattr(self, "_ui_locale", None)),
             # ENG-4684. Declared by the host and fixed for the session.
             chart_blocks=renders_chart_blocks(self),
+            volatile_marker=True,
         )
 
         return prompt
@@ -3635,18 +3698,25 @@ class ChatSession:
                     and block.get("type") == "tool_use"
                     and block.get("name") == "recall_skill"
                 ):
-                    raw = (block.get("input") or {}).get("label")
-                    if not isinstance(raw, str):
-                        continue
-                    raw = raw.strip()
+                    inp = block.get("input") or {}
+                    raw_labels: list[str] = []
+                    primary = inp.get("label")
+                    if isinstance(primary, str) and primary.strip():
+                        raw_labels.append(primary.strip())
+                    extra = inp.get("labels")
+                    if isinstance(extra, list):
+                        for item in extra:
+                            if isinstance(item, str) and item.strip():
+                                raw_labels.append(item.strip())
                     # Resolve to the canonical label through the store, exactly
                     # as the live recall paths do: history keeps the raw
                     # as-typed label (e.g. `connect_datasource`), but bundle
                     # keys are canonical skill labels (`connect-datasource`).
                     # Fall back to the raw label so a missing store never
                     # regresses an already-matching key.
-                    skill = store.load(raw) if store is not None else None
-                    self._register_tool_bundle(skill.label if skill else raw)
+                    for raw in raw_labels:
+                        skill = store.load(raw) if store is not None else None
+                        self._register_tool_bundle(skill.label if skill else raw)
 
     def _build_core_tools(self) -> None:
         # Copy — SCRATCHPAD_TOOL is a module-level singleton; mutating its
@@ -7642,6 +7712,7 @@ class ChatSession:
         # Rounds carried into the next verification-loop pass by a round taken
         # for added user text, so the verifier gate still sees them.
         _carried_rounds = 0
+        _carried_substantive_rounds = 0
 
         while True:  # Completion verification loop
             # Per-iteration, NOT per-turn: the flag means "the reply currently in
@@ -7656,6 +7727,11 @@ class ChatSession:
             # taken for added user text continues the same attempt.
             attempt_rounds = _carried_rounds
             _carried_rounds = 0
+            attempt_substantive_rounds = _carried_substantive_rounds
+            _carried_substantive_rounds = 0
+            attempt_had_error = False
+            attempt_artifact_calls = 0
+            attempt_verified_artifacts = 0
             error_streak: dict[str, int] = {}
             resilience_nudged: set[str] = set()
             idle_scratchpad_rounds = 0
@@ -7666,6 +7742,8 @@ class ChatSession:
                 _time_limit_refused_calls = False
                 self._turn_tool_rounds += 1
                 attempt_rounds += 1
+                if any(tc.name != "recall_skill" for tc in llm_response.tool_calls):
+                    attempt_substantive_rounds += 1
                 # The configured cap plus whatever "Keep going" answers have
                 # added this turn. There is no silent extension: the user's
                 # step limit is the step limit.
@@ -8334,6 +8412,21 @@ class ChatSession:
                         not_run=tool_reason in CELL_NOT_RUN_REASONS,
                     ))
 
+                    if tc.name in ("generate_artifact", "edit_artifact"):
+                        attempt_artifact_calls += 1
+                        if _is_verified_artifact_result(tc.name, result_text, tool_ok):
+                            attempt_verified_artifacts += 1
+                        else:
+                            attempt_had_error = True
+                    elif tool_ok is False or bool(_tool_error_type):
+                        attempt_had_error = True
+                    elif tool_ok is None and isinstance(result_text, str) and (
+                        f"Tool '{tc.name}' failed:" in result_text
+                        or result_text.startswith("Error:")
+                        or "ERROR:" in result_text[:200].upper()
+                    ):
+                        attempt_had_error = True
+
                     if isinstance(result_text, list):
                         # Multimodal tool result — scrub credentials from text
                         # blocks (image payloads carry no secrets). A list
@@ -8664,6 +8757,7 @@ class ChatSession:
                         return
                     llm_response = response.response
                     _carried_rounds = attempt_rounds
+                    _carried_substantive_rounds = attempt_substantive_rounds
                     continue
 
             # --- Completion verification ---
@@ -8796,6 +8890,33 @@ class ChatSession:
                 )
                 self._verifier_latch.skips = 0
 
+            # Deterministic fast-path for unambiguous completed turns (never runs
+            # on latch re-probes, continuation attempts, or any turn with tool
+            # errors or error/refusal/uncertainty wording in the reply).
+            _clean_reply = _is_clean_reply_for_fast_complete(reply)
+            if not self._verifier_latch.latched and self._turn_continuations == 0 and not attempt_had_error and _clean_reply:
+                if attempt_artifact_calls > 0 and attempt_verified_artifacts == attempt_artifact_calls:
+                    logger.info(
+                        "completion-verifier fast-path=COMPLETE reason=verified_artifact "
+                        "continuation=%d/%d tool_rounds=%d",
+                        self._turn_continuations,
+                        self._max_continuations,
+                        self._turn_tool_rounds,
+                    )
+                    break
+                if (
+                    self._verify_min_tool_rounds >= 2
+                    and attempt_substantive_rounds < self._verify_min_tool_rounds
+                ):
+                    logger.info(
+                        "completion-verifier fast-path=COMPLETE reason=single_action_round "
+                        "continuation=%d/%d tool_rounds=%d",
+                        self._turn_continuations,
+                        self._max_continuations,
+                        self._turn_tool_rounds,
+                    )
+                    break
+
             # Ask the cheap coding model to self-assess completion over a compact,
             # text-rendered view of the recent conversation (ENG-716). The
             # assistant's latest reply is already in history (appended above).
@@ -8807,6 +8928,19 @@ class ChatSession:
             # Still latched here means this is the LLM re-probe: only an LLM verdict can clear it.
             jev_result = None if self._verifier_latch.latched else await self._jev_verdict(_verify_request)
             jev_decided = self._jev_decides(jev_result)
+            if (
+                not jev_decided
+                and not self._verifier_latch.latched
+                and self._turn_continuations == 0
+                and not attempt_had_error
+                and _clean_reply
+                and jev_result is not None
+                and not jev_result.error
+                and jev_result.status == "COMPLETE"
+                and jev_result.p_status is not None
+                and jev_result.p_status >= _FAST_COMPLETE_JEV_MIN_P
+            ):
+                jev_decided = True
             verdict = (
                 _VerifierVerdict(status=jev_result.status, reason=f"Decided by Jev (p={jev_result.p_status:.2f}).")
                 if jev_decided
@@ -9287,22 +9421,156 @@ class ChatSession:
         if self._background_memory_active:
             self._maybe_consolidate_scratchpads()
 
+    @staticmethod
+    def _cell_fingerprint(cell) -> str:
+        raw = "\x1f".join(
+            str(getattr(cell, attr, "") or "")[:400]
+            for attr in ("description", "code", "stdout", "stderr", "error")
+        )
+        return hashlib.sha1(raw.encode("utf-8", "replace")).hexdigest()[:12]
+
+    def _load_consolidated_hashes(self) -> dict[str, list[str]]:
+        cache = getattr(self, "_consolidated_cell_hashes", None)
+        if isinstance(cache, dict):
+            return cache
+        hashes: dict[str, list[str]] = {}
+        read_fn = getattr(self._scratchpads, "read_conversation_text", None)
+        if callable(read_fn):
+            try:
+                raw = read_fn("_consolidated_cell_hashes.json")
+                if isinstance(raw, str) and raw.strip():
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, dict):
+                        for k, v in parsed.items():
+                            if isinstance(k, str) and isinstance(v, list):
+                                hashes[k] = [str(x) for x in v[-200:]]
+            except Exception:
+                pass
+        self._consolidated_cell_hashes = hashes
+        return hashes
+
+    def _save_consolidated_hashes(self, hashes: dict[str, list[str]]) -> None:
+        self._consolidated_cell_hashes = hashes
+        write_fn = getattr(self._scratchpads, "write_conversation_text", None)
+        if callable(write_fn):
+            try:
+                write_fn("_consolidated_cell_hashes.json", json.dumps(hashes))
+            except Exception:
+                pass
+
+    def _load_consolidated_watermarks(self) -> dict[str, int]:
+        """Return `{pad_name: cell_count}` already consolidated by this session."""
+        cache = getattr(self, "_consolidated_cell_counts", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            self._consolidated_cell_counts = cache
+        return cache
+
+    def _save_consolidated_watermarks(self, watermarks: dict[str, int]) -> None:
+        self._consolidated_cell_counts = watermarks
+
     def _maybe_consolidate_scratchpads(self) -> None:
-        """Check if any scratchpad sessions warrant consolidation and fire it off."""
+        """Check if any scratchpad sessions have NEW unconsolidated cells worth replaying."""
         from anton.core.memory.consolidator import Consolidator
 
         consolidator = Consolidator()
-        for pad in self._scratchpads.pads.values():
+        watermarks = self._load_consolidated_watermarks()
+        persisted = self._load_consolidated_hashes()
+        updated = False
+        hashes_updated = False
+        for pad_name, pad in self._scratchpads.pads.items():
             cells = list(pad.cells)
-            if consolidator.should_replay(cells):
-                asyncio.create_task(self._consolidate(cells))
+            watermark = watermarks.get(pad_name, 0)
+            if watermark > len(cells):
+                watermark = 0
+                watermarks[pad_name] = 0
+                updated = True
+            seen_hashes = set(persisted.get(pad_name, []))
+            candidate_cells = cells[watermark:]
+            new_cells = [c for c in candidate_cells if self._cell_fingerprint(c) not in seen_hashes]
+            if not new_cells:
+                if watermark < len(cells):
+                    watermarks[pad_name] = len(cells)
+                    updated = True
+                continue
+            if consolidator.should_replay(new_cells):
+                new_fps = [self._cell_fingerprint(c) for c in new_cells]
+                watermarks[pad_name] = len(cells)
+                persisted[pad_name] = (persisted.get(pad_name, []) + new_fps)[-200:]
+                updated = True
+                hashes_updated = True
+                # Consolidator already replays these exact cells (including errors
+                # and code), so drop duplicates from the cerebellum's per-turn
+                # buffer to avoid firing two overlapping router calls on the same
+                # errored cells. Single-cell errors still flow through cerebellum.
+                cb = getattr(self, "_cerebellum", None)
+                if isinstance(cb, Cerebellum) and cb.buffered_count:
+                    fps_set = set(new_fps)
+                    cb._buffered = [
+                        c for c in cb._buffered
+                        if self._cell_fingerprint(c) not in fps_set
+                    ]
+                asyncio.create_task(
+                    self._consolidate(
+                        new_cells,
+                        pad_name=pad_name,
+                        advanced_to=len(cells),
+                        previous=watermark,
+                        cell_hashes=new_fps,
+                    )
+                )
+        if updated:
+            self._save_consolidated_watermarks(watermarks)
+        if hashes_updated:
+            self._save_consolidated_hashes(persisted)
 
-    async def _consolidate(self, cells: list) -> None:
-        """Run offline consolidation on a completed scratchpad session."""
+    def _rewind_consolidated_watermark(
+        self,
+        pad_name: str,
+        advanced_to: int,
+        previous: int,
+        cell_hashes: list[str] | None = None,
+    ) -> None:
+        """Make a pad's cells eligible for consolidation again after a failed attempt."""
+        watermarks = self._load_consolidated_watermarks()
+        if watermarks.get(pad_name) == advanced_to:
+            watermarks[pad_name] = previous
+            self._save_consolidated_watermarks(watermarks)
+        if cell_hashes:
+            persisted = self._load_consolidated_hashes()
+            existing = persisted.get(pad_name)
+            if existing:
+                drop = set(cell_hashes)
+                persisted[pad_name] = [h for h in existing if h not in drop]
+                self._save_consolidated_hashes(persisted)
+
+    async def _consolidate(
+        self,
+        cells: list,
+        *,
+        pad_name: str | None = None,
+        advanced_to: int = 0,
+        previous: int = 0,
+        cell_hashes: list[str] | None = None,
+    ) -> None:
+        """Run offline consolidation on a completed scratchpad session.
+
+        `pad_name`, `advanced_to` and `previous` describe the watermark move
+        made when this was scheduled; a failed or cancelled attempt puts it
+        back so the cells are retried on a later turn.
+        """
         from anton.core.memory.consolidator import Consolidator
 
         consolidator = Consolidator()
-        engrams = await consolidator.replay_and_extract(cells, self._llm)
+        try:
+            engrams = await consolidator.replay_and_extract(cells, self._llm)
+        except BaseException:
+            if pad_name is not None:
+                self._rewind_consolidated_watermark(pad_name, advanced_to, previous, cell_hashes=cell_hashes)
+            raise
+        if consolidator.last_replay_failed and pad_name is not None:
+            self._rewind_consolidated_watermark(pad_name, advanced_to, previous, cell_hashes=cell_hashes)
+            return
         if not engrams or self._cortex is None:
             return
 

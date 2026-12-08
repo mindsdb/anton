@@ -45,6 +45,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol
 
+from anton.core.artifacts.live_data_guidance import data_service_in_page
+
 if TYPE_CHECKING:
     from anton.core.artifact_editor.workspace import ArtifactWorkspace
 
@@ -252,6 +254,17 @@ class StaticChecker:
         if opened != closed:
             findings.append(Finding(
                 "broken_page", f"{path} has {opened} <script> tags but {closed} </script>: a script is not closed",
+                source=path,
+            ))
+        # A page never calls a data service from the browser (ENG-5126): the
+        # preview and a published page block it, and the page shows nothing.
+        service = data_service_in_page(text)
+        if service:
+            findings.append(Finding(
+                "data_service",
+                f"{path} calls a data service from the browser ({service[:80]}): the preview and a "
+                "published page reach no host but jsDelivr. Show the data the page already has, "
+                "labelled with its time and source; only a fullstack app's own backend can fetch it live.",
                 source=path,
             ))
         for kind, body, line in _inline_scripts(text):

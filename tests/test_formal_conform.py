@@ -1586,7 +1586,7 @@ async def test_conform_turn_liveness_clean(tmp_path: Path) -> None:
     observed: dict = {}
     done = asyncio.Event()
 
-    async def fake_consolidate(self, cells):
+    async def fake_consolidate(self, cells, **_kwargs):
         observed["tracker"] = current_turn_tracker()
         done.set()
 
@@ -1619,7 +1619,7 @@ async def _record_turn_liveness_consolidate_leak_trace() -> list[dict]:
     observed: dict = {}
     done = asyncio.Event()
 
-    async def fake_consolidate(self, cells):
+    async def fake_consolidate(self, cells, **_kwargs):
         observed["tracker"] = current_turn_tracker()
         done.set()
 
