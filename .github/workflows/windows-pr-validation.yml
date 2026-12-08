@@ -1,0 +1,30 @@
+name: Windows PR validation
+on:
+  push:
+    branches: [ci/windows-931-932-8ea61794-15627afd]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pr: 931
+            revision: 8ea6179412f4df56ffedb33578eb9ed009e2c57c
+          - pr: 932
+            revision: 15627afd2408d65634088c8839c9b6dd86d58c8a
+    name: Windows tests for PR ${{ matrix.pr }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.revision }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.11.30"
+      - run: uv python install 3.12
+      - run: git rev-parse HEAD
+      - run: uv run --locked --group dev pytest tests/windows/ tests/test_agent_env.py tests/test_cell_env.py -v -rs
