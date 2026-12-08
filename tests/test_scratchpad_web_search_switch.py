@@ -34,8 +34,8 @@ async def test_web_search_is_offered_only_when_on(tmp_path, monkeypatch, setting
     tools = {tool["name"]: tool for tool in kwargs["tools"]}
 
     assert session._scratchpad_web_search_enabled is offered
-    assert ("web_search(query) answers" in kwargs["system"]) is offered
-    assert ("web_search(query) routes" in tools["scratchpad"]["description"]) is offered
+    assert ("`web_search(query)`:" in kwargs["system"]) is offered
+    assert ("web_search(query), " in tools["scratchpad"]["description"]) is offered
     assert session._scratchpads._scratchpad_web_search_enabled is offered
     # Only the helper goes: the internet guidance stays.
     assert "INTERNET & LIVE INFORMATION:" in kwargs["system"]
@@ -51,10 +51,10 @@ def test_the_prompt_without_web_search_cuts_only_its_item(classify):
         )
 
     on, off = build(True), build(False)
-    assert "web_search(query) answers" in on
-    assert "web_search(query) answers" not in off
+    assert "`web_search(query)`:" in on
+    assert "`web_search(query)`:" not in off
     lines = on.splitlines()
-    start = next(i for i, line in enumerate(lines) if line.startswith("  - web_search("))
+    start = next(i for i, line in enumerate(lines) if line.startswith("  - `web_search(query)`"))
     end = next(i for i in range(start + 1, len(lines)) if lines[i].lstrip().startswith("- "))
     assert lines[:start] + lines[end:] == off.splitlines()
 
@@ -95,7 +95,7 @@ def test_zero_data_retention_has_its_own_scratchpad_description():
     cut = NO_WEB_SEARCH_SCRATCHPAD_TOOL.description
     assert len(cut) < len(full)
     assert "web_search" not in cut
-    assert cut.startswith(full[:full.index("web_search(query) routes")])
+    assert cut.startswith(full[:full.index("web_search(query), ")])
 
 
 @pytest.mark.parametrize(("session", "offered"), [({}, True), ({"_scratchpad_web_search_enabled": False}, False)],
@@ -104,7 +104,7 @@ def test_the_gathering_loop_follows_the_session(tmp_path, session, offered):
     state = GenState(session=SimpleNamespace(**session), artifact_type="html-app",
                      artifact_path=tmp_path, slug="demo", brief="b")
     tools = {tool["name"]: tool for tool in state.pipeline_tools}
-    assert ("web_search(query) routes" in tools["scratchpad"]["description"]) is offered
+    assert ("web_search(query), " in tools["scratchpad"]["description"]) is offered
 
 
 def test_the_manager_passes_the_switch_and_refuses_a_factory_without_it(monkeypatch):
