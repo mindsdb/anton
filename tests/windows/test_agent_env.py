@@ -10,8 +10,6 @@ import pytest
 
 from anton.core.backends.sandbox import agent_env
 
-pytestmark = pytest.mark.windows_ci
-
 _SERVER_ENV = {
     "PATH": "/usr/bin:/bin",
     "HOME": "/Users/person",
