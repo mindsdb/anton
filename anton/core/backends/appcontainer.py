@@ -1,0 +1,609 @@
+"""The Windows AppContainer confinement for agent code on a desktop.
+
+The Windows counterpart of ``seatbelt.SeatbeltSandbox``, and a drop-in for it:
+a host passes one as ``ChatSessionConfig.seatbelt_sandbox``, and every spawn
+site that wraps agent code in Seatbelt on a Mac wraps it here instead. ``wrap``
+returns a command that starts this module as a small launcher, which starts the
+real program in an AppContainer inside a job object and relays its exit code.
+
+What a process in the container reaches, measured on windows-latest (ENG-4908):
+
+- read, write and execute in ``project_dir`` and ``private_dir``, and read and
+  execute in ``read_only_dirs``, ``attachment_dirs`` and the server's own
+  Python. Each is granted to the container's SID once per server
+  (``prepare``/``wrap``). The grant is an inheritable ACE on the folder, and
+  it stays there after the server exits. Each project has a container of its
+  own, and a private folder of its own below the account's, so the grants one
+  project's code holds never reach another project's or another account's;
+- what Windows grants every AppContainer: the system folders, Program Files,
+  the registry's machine keys. Nothing in the person's profile: not Cowork's
+  data homes or Electron's user data, not Documents, and not the Credential
+  Manager, where Cowork keeps OAuth refresh tokens. That list is why this is an
+  AppContainer and not a low-integrity token: low integrity blocks only the
+  folders it is labelled against, and reads the Credential Manager;
+- no other process: it can't open the server to read its environment;
+- the internet and the private network. Not loopback, in either direction.
+  Windows exempts a container from loopback isolation only with an admin's
+  ``CheckNetIsolation``, and even exempted, a host can't connect into one.
+
+So ``denied_roots`` deny nothing here, because nothing is allowed that is not
+granted, and ``allows_read``, which judges a server-side read for a cell,
+allows only the grants.
+
+The job object kills the whole tree when the launcher ends, so ending a cell
+ends what the cell started. Killing the launcher is enough.
+
+Standard library only, like the Seatbelt module.
+"""
+
+from __future__ import annotations
+
+import os
+import hashlib
+import subprocess
+import sys
+import threading
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+
+from anton.core.backends.seatbelt import SeatbeltSandbox, SeatbeltUnavailable, _inside
+
+#: The prefix of each Cowork account's container name. A profile is keyed by
+#: name, so every server of one account derives the same SID and the grants one
+#: server made stay valid for the next, and no other account's code holds them.
+CONTAINER_NAME = "MindsHub.Cowork.AgentCode"
+
+#: internetClient and privateNetworkClientServer: PyPI and the person's own
+#: databases on their network. Not internetClientServer: nothing should accept
+#: connections from the internet.
+CAPABILITIES = ("S-1-15-3-1", "S-1-15-3-3")
+
+FULL, READ = "F", "RX"
+
+#: anton's package folder, which holds the cell's boot script.
+ANTON_PACKAGE = Path(__file__).resolve().parents[2]
+_granted: set[tuple[str, str, str]] = set()
+_grant_lock = threading.Lock()
+_sids: dict[str, str] = {}
+
+
+#: Loaded by every Python in the container (``child_env`` puts its folder on
+#: PYTHONPATH). Since 3.12.4, ``os.mkdir(path, 0o700)`` on Windows, which
+#: ``tempfile.mkdtemp`` uses, gives the folder its own ACL for SYSTEM,
+#: Administrators and the owner, and nothing else. A container's process also
+#: needs a grant to the container, so it could make a temp folder but not use
+#: it: pip's sdist builds and any ``TemporaryDirectory`` failed. In the
+#: container the folder inherits instead. Every temp folder sits in the
+#: private folder, which only the person and the container can reach.
+#:
+#: It also stands in for ``nt._getfinalpathname`` when Windows refuses it.
+#: Naming a file by its drive letter asks the mount manager, which no
+#: AppContainer may ask, so ``os.path.realpath`` (tarfile runs it on every
+#: archive member, pip on every sdist) failed with "access is denied" on any
+#: path. The device form of the name is allowed, and the launcher passes the
+#: map from devices to drive letters in VOLUMES_ENV.
+SITECUSTOMIZE = """\
+import os as _os
+import sys as _sys
+
+if _sys.platform == "win32" and "ANTON_APPCONTAINER_VOLUMES" in _os.environ and not hasattr(_os, "_anton_container"):
+    _os._anton_container = True
+    _mkdir = _os.mkdir
+
+    def _inheriting_mkdir(path, mode=0o777, *, dir_fd=None):
+        return _mkdir(path, 0o777 if mode == 0o700 else mode, dir_fd=dir_fd)
+
+    _os.mkdir = _inheriting_mkdir
+
+    # An AppContainer token cannot open the null device at all, so os.devnull and
+    # subprocess.DEVNULL fail. Stand in for it with pipes: a read end whose writer
+    # is already closed reads as end-of-file, and a drained pipe discards writes.
+    _os_open = _os.open
+    try:
+        _os.close(_os_open(_os.devnull, _os.O_RDWR))
+    except PermissionError:
+        import builtins as _builtins
+        import io as _io
+
+        _sep = _os.sep
+        _nulls = ("nul", "nul:", _sep * 2 + "." + _sep + "nul")
+        _sink = []
+
+        def _is_null(path):
+            if isinstance(path, int):
+                return False
+            try:
+                path = _os.fsdecode(_os.fspath(path))
+            except TypeError:
+                return False
+            return path.lower().replace("/", _sep) in _nulls
+
+        def _null_read():
+            r, w = _os.pipe()
+            _os.close(w)
+            return r
+
+        def _null_write():
+            if not _sink:
+                import threading
+
+                r, w = _os.pipe()
+
+                def _drain():
+                    while _os.read(r, 65536):
+                        pass
+
+                threading.Thread(target=_drain, name="anton-null-sink", daemon=True).start()
+                _sink.append(w)
+            return _os.dup(_sink[0])
+
+        def _null_fd(reading):
+            return _null_read() if reading else _null_write()
+
+        def _open_fd(path, flags, *args, **kwargs):
+            if _is_null(path):
+                return _null_fd(flags & 3 == _os.O_RDONLY)
+            return _os_open(path, flags, *args, **kwargs)
+
+        _os.open = _open_fd
+        _open = _builtins.open
+
+        def _open_file(file, mode="r", *args, **kwargs):
+            if _is_null(file):
+                fd = _null_fd("r" in mode and "+" not in mode)
+                return _open(fd, mode.replace("a", "w").replace("x", "w"), *args, **kwargs)
+            return _open(file, mode, *args, **kwargs)
+
+        _builtins.open = _io.open = _open_file
+
+        import subprocess as _subprocess
+
+        _get_handles = _subprocess.Popen._get_handles
+
+        def _handles(self, stdin, stdout, stderr):
+            devnull = _subprocess.DEVNULL
+            fds = []
+            if stdin == devnull:
+                stdin = _null_read()
+                fds.append(stdin)
+            if stdout == devnull:
+                stdout = _null_write()
+                fds.append(stdout)
+            if stderr == devnull:
+                stderr = _null_write()
+                fds.append(stderr)
+            try:
+                return _get_handles(self, stdin, stdout, stderr)
+            finally:
+                for fd in fds:
+                    _os.close(fd)
+
+        _subprocess.Popen._get_handles = _handles
+
+    import nt as _nt
+    import ntpath as _ntpath
+
+    _final = _nt._getfinalpathname
+    _volumes = [pair.split("=", 1) for pair in _os.environ.get("ANTON_APPCONTAINER_VOLUMES", "").split(";") if "=" in pair]
+
+    def _device_name(path):
+        import ctypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateFileW.restype = ctypes.c_void_p
+        handle = k32.CreateFileW(str(path), 0, 7, None, 3, 0x02000000, None)
+        if handle in (None, ctypes.c_void_p(-1).value):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            buf = ctypes.create_unicode_buffer(32768)
+            if not k32.GetFinalPathNameByHandleW(ctypes.c_void_p(handle), buf, 32768, 2):  # VOLUME_NAME_NT
+                raise ctypes.WinError(ctypes.get_last_error())
+            return buf.value
+        finally:
+            k32.CloseHandle(ctypes.c_void_p(handle))
+
+    def _getfinalpathname(path):
+        try:
+            return _final(path)
+        except PermissionError as error:
+            try:
+                name = _device_name(path)
+            except OSError:
+                raise error from None
+            for drive, device in _volumes:
+                if name.lower().startswith(device.lower() + "\\\\"):
+                    return "\\\\\\\\?\\\\" + drive + name[len(device):]
+            raise
+
+    _nt._getfinalpathname = _ntpath._getfinalpathname = _getfinalpathname
+
+    # pip builds a package in a process whose PYTHONPATH it sets itself, so
+    # this hook misses it there; a .pth in the venv reaches it. Written here,
+    # in the container, so a link planted in the venv leads only where agent
+    # code could write anyway. A venv the container can't write is left alone.
+    if _sys.prefix != _sys.base_prefix:
+        _site = _os.path.join(_sys.prefix, "Lib", "site-packages")
+
+        def _put(path, text):
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    if fh.read() == text:
+                        return
+            except OSError:
+                pass
+            part = "%s.%d" % (path, _os.getpid())
+            with open(part, "w", encoding="utf-8") as fh:
+                fh.write(text)
+            _os.replace(part, path)
+
+        try:
+            with open(__file__, encoding="utf-8") as _fh:
+                _put(_os.path.join(_site, "_anton_appcontainer_hook.py"), _fh.read())
+            _put(_os.path.join(_site, "_anton_appcontainer_hook.pth"), "import _anton_appcontainer_hook\\n")
+        except OSError:
+            pass
+"""
+
+#: The environment variable that carries "C:=\\Device\\HarddiskVolume3;..." into the container.
+VOLUMES_ENV = "ANTON_APPCONTAINER_VOLUMES"
+
+#: In the account's private folder, beside the projects' own: the container
+#: reads it and can't write it, so the server's writes there can't be redirected.
+STARTUP_DIR = "python-startup"
+
+#: Each project's private folder, below the account's.
+PROJECTS_DIR = "projects"
+
+#: The hook's name in a venv, where the hook puts a copy of itself.
+VENV_HOOK = "_anton_appcontainer_hook"
+
+
+def _project_key(project_dir: Path) -> str:
+    return hashlib.sha256(os.path.normcase(str(project_dir)).encode("utf-8")).hexdigest()[:16]
+
+
+class AppContainerSandbox(SeatbeltSandbox):
+    """The folders one session's agent code may reach on a Windows desktop."""
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        # Grants stay on a container's SID for good, so one shared by two
+        # projects would let each reach the other's folders and attachments.
+        # The container and its writable private folder are the project's own.
+        key = _project_key(self.project_dir)
+        if (self.private_dir.name, self.private_dir.parent.name) != (key, PROJECTS_DIR):
+            private = self.private_dir / PROJECTS_DIR / key
+            object.__setattr__(self, "private_dir", private)
+            object.__setattr__(self, "_writable", (self.project_dir, private))
+
+    def profile(self) -> str:
+        raise NotImplementedError("an AppContainer has no profile text; its grants are ACLs")
+
+    @property
+    def account_dir(self) -> Path:
+        """The private folder the host passed, which holds every project's."""
+        return self.private_dir.parents[1]
+
+    @property
+    def startup_dir(self) -> Path:
+        return self.account_dir / STARTUP_DIR
+
+    @property
+    def container_name(self) -> str:
+        """This project's container, in this account: one per project private folder."""
+        key = os.path.normcase(os.path.abspath(self.private_dir))
+        return f"{CONTAINER_NAME}.{hashlib.sha256(key.encode('utf-8')).hexdigest()[:16]}"
+
+    def allows_read(self, path: Path | str) -> bool:
+        """Only what the container itself can read: a host tool reading for a
+        cell must not reach a file the cell can't, such as the person's pictures."""
+        real = Path(os.path.realpath(path))
+        return any(_inside(real, Path(os.path.realpath(grant))) for grant in self._read_grants())
+
+    def child_env(self, env: Mapping[str, str]) -> dict[str, str]:
+        child = super().child_env(env)
+        # Windows points an AppContainer's TEMP at its own AC\Temp, which
+        # nothing outside the container cleans up. Python reads TMPDIR first;
+        # the others are for everything else.
+        child["TEMP"] = child["TMP"] = child["TMPDIR"]
+        startup = str(self.startup_dir)
+        child["PYTHONPATH"] = os.pathsep.join(p for p in (startup, child.get("PYTHONPATH", "")) if p)
+        return child
+
+    def prepare(self) -> None:
+        super().prepare()
+        startup = self.startup_dir
+        startup.mkdir(exist_ok=True)
+        (startup / "sitecustomize.py").write_text(SITECUSTOMIZE, encoding="utf-8")
+        if sys.platform != "win32":
+            raise SeatbeltUnavailable("AppContainer confinement needs Windows, so agent code was not started")
+        grants = [(self.project_dir, FULL), (self.private_dir, FULL), (startup, READ)]
+        grants += [(path, READ) for path in (*self.read_only_dirs, *self.attachment_dirs)]
+        for path, rights in grants:
+            _grant(path, rights, self.container_name)
+
+    def wrap(self, argv: Sequence[str]) -> list[str]:
+        """``argv`` started in the container, through this module's launcher.
+
+        Raises SeatbeltUnavailable rather than return an unconfined command.
+        """
+        target = [str(arg) for arg in argv]
+        if not target or not os.path.isabs(target[0]):
+            raise ValueError("the sandboxed program must be an absolute path")
+        if sys.platform != "win32":
+            raise SeatbeltUnavailable("AppContainer confinement needs Windows, so agent code was not started")
+        writable = (self.project_dir, self.private_dir)
+        for folder in _program_dirs(Path(target[0]), writable):
+            _grant(folder, READ, self.container_name)
+        # Importing anton lists the folder that holds the package. In a source
+        # install that is the checkout, so the container may list it, this
+        # folder only, and read nothing in it beyond the package.
+        _grant_one(ANTON_PACKAGE.parent, f"({READ})", self.container_name)
+        # -I: the launcher runs outside the container, so nothing in the agent's
+        # environment or working folder may change what Python it imports.
+        return [sys.executable, "-I", "-m", __name__, "--container", self.container_name, "--", *target]
+
+
+def _program_dirs(program: Path, writable: Sequence[Path]) -> list[Path]:
+    """The folders ``program`` needs to read to start.
+
+    The server's own Python, venv and base install, which also hold the cell's
+    boot script: the server decides those, so the grant does too. A venv agent
+    code can write (any under ``writable``) is reachable already, and its
+    ``pyvenv.cfg`` and its links are never read to decide a grant: a cell could
+    point them at Cowork's files. Another venv, the server's own, is trusted.
+    """
+    # anton's own package too: the cell's boot script lives in it and imports
+    # it, and an editable or source install keeps it outside the venv.
+    dirs = [Path(sys.base_prefix), Path(sys.prefix), Path(sys.executable).parent, ANTON_PACKAGE]
+    venv = program.parent.parent
+    real = Path(os.path.realpath(program))
+    if any(_inside(real, Path(os.path.realpath(root))) or _inside(Path(os.path.abspath(program)), Path(root))
+           for root in writable):
+        return dirs
+    cfg = venv / "pyvenv.cfg"
+    if not cfg.is_file():
+        return [*dirs, program.parent]
+    dirs.append(venv)
+    for line in cfg.read_text(encoding="utf-8", errors="replace").splitlines():
+        key, _, value = line.partition("=")
+        if key.strip() == "home" and value.strip():
+            # The base python.exe's folder, which holds its standard library too.
+            dirs.append(Path(value.strip()))
+    return dirs
+
+
+def _grant(path: Path, rights: str, name: str) -> None:
+    """Give the container ``rights`` on ``path`` and on the folder a link there leads to.
+
+    A grant on a link or junction stays on the link, and uv names each managed
+    Python by a junction to the real install, so both are granted.
+    """
+    real = Path(os.path.realpath(path))
+    folders = [Path(path)] if os.path.normcase(str(real)) == os.path.normcase(str(path)) else [Path(path), real]
+    for folder in folders:
+        _grant_one(folder, f"(OI)(CI){rights}", name)
+
+
+def _grant_one(path: Path, ace: str, name: str) -> None:
+    """Add the ACE ``ace`` for the container to ``path``, once per server.
+
+    An inheritable ACE (``(OI)(CI)``) is handed down by Windows to what is in
+    the folder now and what is made there later.
+    """
+    key = (os.path.normcase(str(path)), ace, name)
+    with _grant_lock:
+        if key in _granted:
+            return
+        sid = container_sid(name)
+        result = subprocess.run(
+            ["icacls", str(path), "/grant", f"*{sid}:{ace}", "/Q"],
+            capture_output=True,
+            text=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if result.returncode != 0:
+            raise SeatbeltUnavailable(
+                f"could not let agent code reach {path}: {(result.stdout + result.stderr).strip()}"
+            )
+        _granted.add(key)
+
+
+# ----------------------------------------------------------------- Windows API
+
+def _api():
+    import ctypes
+    import ctypes.wintypes as wt
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    userenv = ctypes.WinDLL("userenv", use_last_error=True)
+    k32.CreateJobObjectW.restype = wt.HANDLE
+    k32.GetStdHandle.restype = wt.HANDLE
+    k32.GetCurrentProcess.restype = wt.HANDLE
+    userenv.CreateAppContainerProfile.restype = ctypes.c_long
+    userenv.DeriveAppContainerSidFromAppContainerName.restype = ctypes.c_long
+    return ctypes, wt, k32, adv, userenv
+
+
+def _sid_pointer(name: str):
+    ctypes, _, _, _, userenv = _api()
+    sid = ctypes.c_void_p()
+    hr = userenv.CreateAppContainerProfile(name, name, "Code the Cowork agent runs", None, 0, ctypes.byref(sid))
+    if hr == -2147024713:  # HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)
+        hr = userenv.DeriveAppContainerSidFromAppContainerName(name, ctypes.byref(sid))
+    if hr != 0:
+        raise SeatbeltUnavailable(f"could not make the agent code's AppContainer (0x{hr & 0xFFFFFFFF:08x})")
+    return sid
+
+
+def container_sid(name: str) -> str:
+    """The SID of the container ``name`` as a string, creating its profile the first time."""
+    if name not in _sids:
+        ctypes, wt, _, adv, _ = _api()
+        text = wt.LPWSTR()
+        if not adv.ConvertSidToStringSidW(_sid_pointer(name), ctypes.byref(text)):
+            raise SeatbeltUnavailable("could not read the agent code's AppContainer SID")
+        _sids[name] = text.value
+    return _sids[name]
+
+
+def _launch(argv: list[str], name: str) -> int:
+    """Run ``argv`` in the container inside a kill-on-close job; its exit code."""
+    ctypes, wt, k32, adv, _ = _api()
+
+    def check(ok: object, what: str) -> None:
+        if not ok:
+            raise ctypes.WinError(ctypes.get_last_error(), what)
+
+    class SidAndAttributes(ctypes.Structure):
+        _fields_ = [("Sid", ctypes.c_void_p), ("Attributes", wt.DWORD)]
+
+    class SecurityCapabilities(ctypes.Structure):
+        _fields_ = [("AppContainerSid", ctypes.c_void_p), ("Capabilities", ctypes.POINTER(SidAndAttributes)),
+                    ("CapabilityCount", wt.DWORD), ("Reserved", wt.DWORD)]
+
+    class StartupInfo(ctypes.Structure):
+        _fields_ = [("cb", wt.DWORD), ("lpReserved", wt.LPWSTR), ("lpDesktop", wt.LPWSTR), ("lpTitle", wt.LPWSTR),
+                    ("dwX", wt.DWORD), ("dwY", wt.DWORD), ("dwXSize", wt.DWORD), ("dwYSize", wt.DWORD),
+                    ("dwXCountChars", wt.DWORD), ("dwYCountChars", wt.DWORD), ("dwFillAttribute", wt.DWORD),
+                    ("dwFlags", wt.DWORD), ("wShowWindow", wt.WORD), ("cbReserved2", wt.WORD),
+                    ("lpReserved2", ctypes.c_void_p), ("hStdInput", wt.HANDLE), ("hStdOutput", wt.HANDLE),
+                    ("hStdError", wt.HANDLE)]
+
+    class StartupInfoEx(ctypes.Structure):
+        _fields_ = [("StartupInfo", StartupInfo), ("lpAttributeList", ctypes.c_void_p)]
+
+    class ProcessInformation(ctypes.Structure):
+        _fields_ = [("hProcess", wt.HANDLE), ("hThread", wt.HANDLE), ("dwProcessId", wt.DWORD),
+                    ("dwThreadId", wt.DWORD)]
+
+    class BasicLimit(ctypes.Structure):
+        _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", wt.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wt.DWORD),
+                    ("Affinity", ctypes.c_size_t), ("PriorityClass", wt.DWORD), ("SchedulingClass", wt.DWORD)]
+
+    class ExtendedLimit(ctypes.Structure):
+        _fields_ = [("Basic", BasicLimit), ("Io", ctypes.c_uint64 * 6), ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t), ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+    # The job first: once the program runs, nothing it starts may get out of it.
+    job = k32.CreateJobObjectW(None, None)
+    check(job, "CreateJobObjectW")
+    limit = ExtendedLimit()
+    limit.Basic.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    check(k32.SetInformationJobObject(wt.HANDLE(job), 9, ctypes.byref(limit), ctypes.sizeof(limit)),
+          "SetInformationJobObject")
+
+    caps = (SidAndAttributes * len(CAPABILITIES))()
+    for i, text in enumerate(CAPABILITIES):
+        cap = ctypes.c_void_p()
+        check(adv.ConvertStringSidToSidW(text, ctypes.byref(cap)), "ConvertStringSidToSidW")
+        caps[i] = SidAndAttributes(cap, 0x4)  # SE_GROUP_ENABLED
+    security = SecurityCapabilities(_sid_pointer(name), caps, len(CAPABILITIES), 0)
+
+    # Only the three standard handles cross into the container, never another
+    # handle the launcher happens to hold.
+    std = []
+    for which in (-10, -11, -12):
+        handle = k32.GetStdHandle(wt.DWORD(which & 0xFFFFFFFF))
+        if handle and handle != wt.HANDLE(-1).value:
+            k32.SetHandleInformation(wt.HANDLE(handle), 1, 1)  # HANDLE_FLAG_INHERIT
+        std.append(handle)
+    unique = [h for i, h in enumerate(std) if h and h not in std[:i]]
+    handles = (wt.HANDLE * max(len(unique), 1))(*unique)
+
+    size = ctypes.c_size_t()
+    k32.InitializeProcThreadAttributeList(None, 2, 0, ctypes.byref(size))
+    attributes = ctypes.create_string_buffer(size.value)
+    check(k32.InitializeProcThreadAttributeList(attributes, 2, 0, ctypes.byref(size)),
+          "InitializeProcThreadAttributeList")
+    check(k32.UpdateProcThreadAttribute(attributes, 0, 0x20009, ctypes.byref(security),  # SECURITY_CAPABILITIES
+                                        ctypes.sizeof(security), None, None), "UpdateProcThreadAttribute")
+    if unique:
+        check(k32.UpdateProcThreadAttribute(attributes, 0, 0x20002, handles,  # HANDLE_LIST
+                                            ctypes.sizeof(wt.HANDLE) * len(unique), None, None),
+              "UpdateProcThreadAttribute")
+
+    info = StartupInfoEx()
+    info.StartupInfo.cb = ctypes.sizeof(info)
+    info.StartupInfo.dwFlags = 0x100  # STARTF_USESTDHANDLES
+    info.StartupInfo.hStdInput, info.StartupInfo.hStdOutput, info.StartupInfo.hStdError = std
+    info.lpAttributeList = ctypes.cast(attributes, ctypes.c_void_p)
+    process = ProcessInformation()
+    command = ctypes.create_unicode_buffer(subprocess.list2cmdline(argv))
+    # An AppContainer won't inherit its creator's environment (ERROR_ENVVAR_NOT_FOUND),
+    # so the launcher's own, which is the agent's, is handed over as a block,
+    # sorted case-insensitively as Windows requires.
+    environ = dict(os.environ)
+    environ[VOLUMES_ENV] = _volume_map(k32)
+    pairs = sorted(environ.items(), key=lambda kv: kv[0].upper())
+    text = "".join(f"{key}={value}\0" for key, value in pairs) + "\0"
+    environment = ctypes.create_unicode_buffer(text, len(text))
+    flags = 0x4 | 0x400 | 0x80000  # CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT
+    check(k32.CreateProcessW(None, command, None, None, bool(unique), flags, environment, None,
+                             ctypes.byref(info), ctypes.byref(process)), "CreateProcessW")
+    try:
+        if not k32.AssignProcessToJobObject(wt.HANDLE(job), process.hProcess):
+            error = ctypes.get_last_error()
+            k32.TerminateProcess(process.hProcess, 1)
+            raise ctypes.WinError(error, "AssignProcessToJobObject")
+        k32.ResumeThread(process.hThread)
+        k32.WaitForSingleObject(process.hProcess, 0xFFFFFFFF)
+        code = wt.DWORD()
+        k32.GetExitCodeProcess(process.hProcess, ctypes.byref(code))
+        return code.value
+    finally:
+        k32.CloseHandle(process.hThread)
+        k32.CloseHandle(process.hProcess)
+        k32.DeleteProcThreadAttributeList(attributes)
+        # The job's handle closes when the launcher exits, killing whatever the
+        # program left running.
+
+
+def _volume_map(k32) -> str:
+    """Each drive letter and the device it names, read outside the container."""
+    import ctypes
+
+    pairs = []
+    for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+        buf = ctypes.create_unicode_buffer(1024)
+        if k32.QueryDosDeviceW(f"{letter}:", buf, 1024):
+            pairs.append(f"{letter}:={buf.value}")
+    return ";".join(pairs)
+
+
+USAGE = "usage: python -I -m anton.core.backends.appcontainer --container NAME -- PROGRAM [ARGS...]"
+
+
+def _parse(args: Sequence[str]) -> tuple[dict[str, str], list[str]] | None:
+    """The launcher's options and the program's argv, or None when malformed."""
+    options: dict[str, str] = {}
+    args = list(args)
+    while args and args[0] != "--":
+        if args[0] == "--container" and len(args) >= 2:
+            options["container"] = args[1]
+            args = args[2:]
+        else:
+            return None
+    if len(args) < 2 or "container" not in options:
+        return None
+    return options, args[1:]
+
+
+def main(args: Sequence[str]) -> int:
+    parsed = _parse(args)
+    if parsed is None:
+        print(USAGE, file=sys.stderr)
+        return 2
+    options, program = parsed
+    try:
+        return _launch(program, options["container"])
+    except (OSError, SeatbeltUnavailable) as exc:
+        print(f"appcontainer: agent code was not started: {exc}", file=sys.stderr)
+        return 126
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
