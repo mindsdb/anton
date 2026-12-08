@@ -1811,6 +1811,13 @@ def with_skipped_steps(
     return result
 
 
+# Outcomes where a step went wrong; only their detail goes back to the agent, for the repair.
+_STEP_FAILURES = frozenset({
+    "fail", "failed", "error", "no", "nothing_missing_rejected", "refused_read_only",
+    "stopped_over_budget", "truncated", "unconfirmed",
+})
+
+
 def _result_shell(state: GenState, *, built: bool = False) -> dict:
     """The fields a generated, not-launched or budget-stopped result
     carries. `built` is true only for a result that built a page
@@ -1837,7 +1844,7 @@ def _result_shell(state: GenState, *, built: bool = False) -> dict:
                 "outcome": s.outcome,
                 **(
                     {"detail": s.detail}
-                    if s.detail and s.outcome not in ("done", "ok", "skipped")
+                    if s.detail and s.outcome in _STEP_FAILURES
                     else {}
                 ),
             }

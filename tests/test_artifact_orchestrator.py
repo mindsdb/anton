@@ -2716,8 +2716,10 @@ def test_a_failed_step_keeps_its_whole_detail_in_the_result(tmp_path: Path):
     reason = "verify_frontend: " + "missing element #chart; " * 40
     st.record("verify_frontend", "failed", reason)
     st.record("build", "done", "wrote index.html")
+    st.record("is_possible_to_fetch", "yes", "the source has every column the page needs")
 
     trace = {row["node"]: row for row in orchestrator._result_shell(st)["trace"]}
 
     assert trace["verify_frontend"]["detail"] == reason
     assert "detail" not in trace["build"]
+    assert "detail" not in trace["is_possible_to_fetch"]
