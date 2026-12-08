@@ -1,8 +1,7 @@
 ---
 name: browser
-description: 'Recall BEFORE the first browser tool call or when a site needs
-  sign-in, CAPTCHA, 2FA, or payment: shared-browser etiquette, run vs act, user
-  handover, login recording, and approvals.'
+description: 'Recall BEFORE first browser call or sign-in/CAPTCHA/2FA/payment:
+  shared-browser rules, run vs act, handover, login, approvals.'
 metadata:
   display_name: Working in the shared browser
   provenance: builtin
