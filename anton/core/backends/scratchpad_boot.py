@@ -1387,10 +1387,13 @@ if _cloud_turn and os.environ.get("ANTON_CLOUD_DATASOURCE_CONNECTIONS"):
             finally:
                 connection.close()
 
-        def _echoes_the_request(result, connection_id):
+        def _echoes_the_request(result, connection_id, operation):
+            """Whether a gateway result names this exact request: protocol 1, the
+            operation sent ('query' or 'schema'), the connection and its credential
+            version, each with the exact type, so True never passes for 1."""
             expected = {
                 "protocol_version": 1,
-                "operation": "query",
+                "operation": operation,
                 "connection_id": connection_id,
                 "credential_version": _cloud_versions[connection_id],
             }
@@ -1398,11 +1401,12 @@ if _cloud_turn and os.environ.get("ANTON_CLOUD_DATASOURCE_CONNECTIONS"):
                 type(result.get(key)) is type(value) and result.get(key) == value for key, value in expected.items()
             )
 
-        def _checked_result(status, body, connection_id):
-            """The agent's answer for one gateway reply to a read on connection_id.
+        def _checked_result(status, body, connection_id, operation):
+            """The agent's answer for one gateway reply to an operation on connection_id.
 
-            Input: the HTTP status and the body read, cut at one byte past the
-            limit. Output: the rows as {'type': 'query', ...} only when the body
+            Input: the HTTP status, the body read, cut at one byte past the limit,
+            and the operation sent ('query' or 'schema'). Output: the rows as
+            {'type': operation, ...} only when the body
             echoes this binding and stays inside every bound; otherwise
             {'type': 'error', 'error_code'} with no text from the body. Raises
             ValueError on a body that is not JSON, which the caller maps.
@@ -1414,8 +1418,8 @@ if _cloud_turn and os.environ.get("ANTON_CLOUD_DATASOURCE_CONNECTIONS"):
             result = json.loads(body.decode("utf-8"))
             if not isinstance(result, dict):
                 return {"type": "error", "error_code": "invalid_datasource_response"}
-            # A result that does not echo this exact binding is not this query's answer.
-            if not _echoes_the_request(result, connection_id):
+            # A result that does not echo this exact binding is not this request's answer.
+            if not _echoes_the_request(result, connection_id, operation):
                 return {"type": "error", "error_code": "datasource_unavailable"}
             rows = result.get("rows")
             columns = result.get("columns")
@@ -1443,7 +1447,7 @@ if _cloud_turn and os.environ.get("ANTON_CLOUD_DATASOURCE_CONNECTIONS"):
                     if len(json.dumps(value).encode("utf-8")) > 262_144:
                         return {"type": "error", "error_code": "result_too_large"}
             return {
-                "type": "query",
+                "type": operation,
                 "columns": columns,
                 "data": rows,
                 "truncated": truncated,
@@ -1486,14 +1490,58 @@ if _cloud_turn and os.environ.get("ANTON_CLOUD_DATASOURCE_CONNECTIONS"):
                     separators=(",", ":"),
                 ).encode("utf-8")
                 status, body = _post_execute(payload)
-                return _checked_result(status, body, connection_id)
+                return _checked_result(status, body, connection_id, "query")
+            except (_cloud_http.HTTPException, TimeoutError, ValueError, OSError):
+                return {"type": "error", "error_code": "datasource_unavailable"}
+
+        def _is_listing_target(name):
+            """Whether a schema or table name may be sent: None, or a string of 1 to
+            255 characters that is not only whitespace. Never stripped: the gateway
+            matches names exactly."""
+            return name is None or (isinstance(name, str) and 0 < len(name) <= 255 and bool(name.strip()))
+
+        def list_minds_schema(connection_id, schema=None, table=None):
+            """List what a turn connection holds: its schemas; with schema, that
+            schema's tables and views; with schema and table, that table's columns.
+            Returns {'type': 'schema', 'columns', 'data', 'truncated',
+            'truncation_reason'} or {'type': 'error', 'error_code'}."""
+            try:
+                if (
+                    isinstance(connection_id, bool)
+                    or not isinstance(connection_id, int)
+                    or connection_id not in _cloud_versions
+                    or not _is_listing_target(schema)
+                    or not _is_listing_target(table)
+                    or (table is not None and schema is None)
+                ):
+                    return {"type": "error", "error_code": "invalid_datasource_request"}
+                if not _gateway_base_is_safe():
+                    return {"type": "error", "error_code": "gateway_unavailable"}
+                operation = {"kind": "schema"}
+                if schema is not None:
+                    operation["schema"] = schema
+                if table is not None:
+                    operation["table"] = table
+                payload = json.dumps(
+                    {
+                        "protocol_version": 1,
+                        "connection_id": connection_id,
+                        "credential_version": _cloud_versions[connection_id],
+                        "correlation_id": _cloud_correlation_id,
+                        "operation": operation,
+                    },
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                status, body = _post_execute(payload)
+                return _checked_result(status, body, connection_id, "schema")
             except (_cloud_http.HTTPException, TimeoutError, ValueError, OSError):
                 return {"type": "error", "error_code": "datasource_unavailable"}
 
         _inject_helper("query_minds_data", query_minds_data)
+        _inject_helper("list_minds_schema", list_minds_schema)
     except (KeyError, TypeError, ValueError) as exc:
-        # The prompt still advertises the helper, so say on the controller's
-        # stderr why the agent will meet a NameError instead of it.
+        # The prompt still advertises the helpers, so say on the controller's
+        # stderr why the agent will meet a NameError instead of them.
         print(f"cloud datasource helper not injected: malformed connection references ({type(exc).__name__})",
               file=sys.stderr)
 
