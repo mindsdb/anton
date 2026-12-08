@@ -703,8 +703,9 @@ async def test_both_verifier_checks_run_through_the_launcher(tmp_path, project, 
     assert not any(k.startswith("DS_") for k in compile_payload["env"])
 
 
-async def test_the_compile_check_has_a_timeout_under_the_sandbox(tmp_path, policy, monkeypatch):
-    artifact = tmp_path / "artifact"
+async def test_the_compile_check_has_a_timeout_under_the_sandbox(tmp_path, project, policy, monkeypatch):
+    # In the project, where the policy lets the host read the artifact.
+    artifact = project / "artifact"
     artifact.mkdir()
     (artifact / "backend.py").write_text("app = None\n", encoding="utf-8")
     killed: list[bool] = []

@@ -395,45 +395,29 @@ async def handle_connect_datasource(session: ChatSession, tc_input: dict) -> str
 # Shared by both description variants below — what mode (a) actually does.
 # One copy so the two descriptions can't drift out of sync with each other.
 _CONNECT_DATASOURCE_MODE_A_BODY = (
-    "this tool IMMEDIATELY when the user shares credentials in chat (host, "
-    "password, API token, service account JSON, etc.). Pass all extracted "
-    "values as known_variables. The tool saves to the vault without any "
-    "prompts and returns a confirmation. This ensures credentials are "
-    "persisted before being used anywhere — never reference chat-supplied "
-    "credentials directly in scratchpad code; always go through the vault."
+    "this tool IMMEDIATELY when the user shares credentials in chat. Pass extracted "
+    "values in `known_variables` to save to the vault without prompts — never use "
+    "chat-supplied credentials directly in scratchpad code."
 )
 
 # Shared by both description variants below — everything that doesn't
 # depend on whether an interactive terminal is available.
 _CONNECT_DATASOURCE_DESCRIPTION_TAIL = (
-    "Supported engines: see the built-in registry (PostgreSQL, MySQL, Snowflake, "
-    "BigQuery, Redshift, Databricks, MariaDB, MSSQL, Oracle, HubSpot, Salesforce, "
-    "Shopify, Gmail, and more). Unknown engines (not in the built-in registry) "
-    "are also saved silently as ad-hoc connections when known_variables are "
-    "provided — no prompts, no auth-method interrogation. A minimal engine "
-    "definition is appended to ~/.anton/datasources.md so future sessions "
-    "recognize it. Reference credentials via DS_<ENGINE>_<NAME>__<FIELD> env "
-    "vars like any other connection.\n\n"
-    "Partial credentials are fine — save what the user provided. Ask for missing "
-    "pieces in a later turn only if needed. Never invent values.\n\n"
-    "If a value in chat appears as a bracketed placeholder like [DS_POSTGRES_ABC12__PASSWORD] "
-    "instead of a real value, that means it was already masked before reaching you — the user "
-    "is referencing a credential already saved from an earlier connection (e.g. reusing the "
-    "same password for a second database). Pass that placeholder string through as-is in "
-    "known_variables; it resolves server-side to the real value without you ever seeing it. "
-    "Never invent a bracketed placeholder yourself — only pass one exactly as it appeared in "
-    "the conversation.\n\n"
-    "Do NOT print any message before calling this tool — it handles the user-facing output."
+    "Supports built-in engines (Postgres, MySQL, Snowflake, BigQuery, Redshift, "
+    "Databricks, HubSpot, Salesforce, Shopify, Gmail, etc.) and unknown ad-hoc engines "
+    "(saved silently when `known_variables` provided). Reference credentials via "
+    "`DS_<ENGINE>_<NAME>__<FIELD>` env vars. Partial credentials are fine; never invent "
+    "values. If chat shows a masked placeholder like `[DS_POSTGRES_ABC12__PASSWORD]`, "
+    "pass it verbatim in `known_variables` (resolves server-side); never invent one. "
+    "Do NOT print a message before calling this tool."
 )
 
 CONNECT_DATASOURCE_TOOL = ToolDef(
     name = "connect_new_datasource",
     description = (
-        "Connect a data source to Anton's Local Vault. Two modes:\n\n"
-        "(a) Non-interactive: call " + _CONNECT_DATASOURCE_MODE_A_BODY + "\n\n"
-        "(b) Interactive: call with just engine and no known_variables when the "
-        "user has no credentials in context yet. Anton runs the same flow as "
-        "/connect, prompting for fields one at a time.\n\n"
+        "Connect a data source to Anton's Local Vault. Modes:\n"
+        "(a) Non-interactive: call " + _CONNECT_DATASOURCE_MODE_A_BODY + "\n"
+        "(b) Interactive: call with `engine` only when no credentials are in context.\n"
         + _CONNECT_DATASOURCE_DESCRIPTION_TAIL
     ),
     input_schema = {
@@ -441,30 +425,23 @@ CONNECT_DATASOURCE_TOOL = ToolDef(
         "properties": {
             "engine": {
                 "type": "string",
-                "description": "The datasource type or name (e.g. 'gmail', 'postgres', 'snowflake', 'hubspot')",
+                "description": "Datasource engine/name (e.g. 'postgres', 'gmail', 'hubspot').",
             },
             "reason": {
                 "type": "string",
-                "description": "Brief explanation of why this datasource is needed",
+                "description": "Why this datasource is needed.",
             },
             "known_variables": {
                 "type": "object",
                 "description": (
-                    "Pre-extracted credential field values from the conversation. "
-                    "Use snake_case field names (e.g. {\"host\": \"db.example.com\", "
-                    "\"port\": \"5432\", \"user\": \"admin\"}). Only pass fields the "
-                    "user actually mentioned — never invent values."
+                    "User-provided snake_case credential fields (e.g. {\"host\": \"...\", "
+                    "\"user\": \"...\"}). Only mentioned fields; never invent values."
                 ),
                 "additionalProperties": {"type": "string"},
             },
             "user_label": {
                 "type": "string",
-                "description": (
-                    "Optional human-readable label for this connection (e.g. 'prod-db'). "
-                    "If the user mentioned a name for it in chat, pass it here. If omitted, "
-                    "a default based on the engine is used (e.g. 'postgres', 'postgres 2' "
-                    "for a second connection to the same engine)."
-                ),
+                "description": "Optional user-given label (e.g. 'prod-db').",
             },
         },
         "required": ["engine"],
@@ -482,12 +459,9 @@ CONNECT_DATASOURCE_TOOL_NO_CONSOLE = dataclasses.replace(
     CONNECT_DATASOURCE_TOOL,
     description = (
         "Connect a data source to Anton's Local Vault. Call "
-        + _CONNECT_DATASOURCE_MODE_A_BODY + "\n\n"
-        "There is no interactive prompt flow in this environment — do NOT "
-        "call this tool with just an engine and no known_variables; there is "
-        "nothing to prompt with and the call will fail. If the user hasn't "
-        "shared credentials yet, ask for them in chat first, then call this "
-        "tool once you have real values to pass.\n\n"
+        + _CONNECT_DATASOURCE_MODE_A_BODY + " "
+        "No interactive flow here: never call without real `known_variables` (ask in "
+        "chat first if credentials aren't shared yet).\n"
         + _CONNECT_DATASOURCE_DESCRIPTION_TAIL
     ),
     # Own copy, not shared with CONNECT_DATASOURCE_TOOL: this variant has no
@@ -820,15 +794,9 @@ async def handle_publish_or_preview(session: ChatSession, tc_input: dict) -> str
 PUBLISH_TOOL = ToolDef(
     name = "publish_or_preview",
     description = (
-        "Call this after generating a dashboard/report/app to preview or publish it. "
-        "Pass the artifact FOLDER as file_path — the tool reads metadata.json and picks "
-        "the right thing to publish (whole folder for fullstack apps, primary file for "
-        "static reports). "
-        "Actions: 'ask' (default) prompts the user to preview/publish/skip interactively. "
-        "'preview' opens it in the browser immediately. "
-        "'publish' publishes to the web immediately. "
-        "Use 'preview' or 'publish' when the user has already stated their intent. "
-        "Use 'ask' after generating a new artifact to let the user choose."
+        "Preview or publish a generated dashboard/report/app (pass artifact folder as "
+        "`file_path`). Actions: 'ask' (default, prompts the user to preview/publish/skip), "
+        "'preview' (open locally), 'publish' (publish to web)."
     ),
     input_schema = {
         "type": "object",
@@ -836,47 +804,42 @@ PUBLISH_TOOL = ToolDef(
             "file_path": {
                 "type": "string",
                 "description": (
-                    "The artifact's folder: the absolute path that create_artifact or "
-                    "generate_artifact returned, or the artifact's slug. The tool reads "
-                    "the folder's metadata.json to decide how to publish: fullstack apps "
-                    "publish the whole folder, static reports publish their primary file. "
-                    "A path to a file inside the artifact also works."
+                    "Artifact folder from create_artifact/generate_artifact, the "
+                    "artifact's slug, or a file inside it."
                 ),
             },
             "title": {
                 "type": "string",
-                "description": "Short title describing the dashboard (e.g. 'BTC & Macro Dashboard')",
+                "description": "Short dashboard title.",
             },
             "action": {
                 "type": "string",
                 "enum": ["ask", "preview", "publish"],
-                "description": "What to do: 'ask' prompts user, 'preview' opens locally, 'publish' publishes to web",
+                "description": "'ask' (prompt), 'preview' (local), or 'publish' (web).",
             },
             "access_mode": {
                 "type": "string",
                 "enum": ["public", "password", "restricted"],
-                "description": "Access level the user chose. If the user hasn't said which access they want, ASK them first (see the tool guidance) rather than guessing; only set this once you know.",
+                "description": "User-chosen access level (ask first if unspecified).",
             },
             "password": {
                 "type": "string",
-                "description": "Password for access_mode='password'. ONLY if the user stated it verbatim; otherwise leave empty and it will be asked interactively. NEVER invent one.",
+                "description": "Verbatim user password for 'password' mode; else omit (never invent).",
             },
             "emails": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "Allowed viewer emails for access_mode='restricted'.",
+                "description": "Viewer emails for 'restricted'.",
             },
             "org_allowed": {
                 "type": "boolean",
-                "description": "Whether the whole organization may view (access_mode='restricted').",
+                "description": "Allow whole org ('restricted').",
             },
             "owner_only": {
                 "type": "boolean",
                 "description": (
-                    "For access_mode='restricted': publish so that ONLY the user themselves "
-                    "can open it. Set true ONLY when the user explicitly asked for the artifact "
-                    "to be private to them. Leaving emails empty WITHOUT this flag publishes "
-                    "PUBLICLY."
+                    "For 'restricted': private to owner only (set true only if explicitly "
+                    "asked; empty emails without this publishes publicly)."
                 ),
             },
         },
@@ -885,25 +848,12 @@ PUBLISH_TOOL = ToolDef(
     handler = handle_publish_or_preview,
     prompt = (
         "CONTENT SHARING POLICY:\n"
-        "- Publishing dashboards or reports to the web is done ONLY via the `publish_or_preview` tool. \n"
-        "- Do NOT upload, post, or share generated files (HTML, data, images) to external hosting \n"
-        "- services (paste sites, gists, CDNs, file hosts) via scratchpad code — unless the user \n"
-        "- explicitly names the service and confirms. Reading from public APIs and writing to the \n"
-        "- user's connected datasources (databases, CRMs, etc.) is fine — this rule only applies to \n"
-        "- sharing generated output with the public internet.\n"
+        "- Publish generated files ONLY via `publish_or_preview` — never upload to external "
+        "hosts/pastes/gists via scratchpad unless explicitly named and confirmed.\n"
         "ACCESS MODE:\n"
-        "- Before publishing you MUST know the access mode. If the user stated it "
-        "(e.g. 'publish with password', 'share only with a@x.com', 'make it public'), use it: "
-        "set access_mode (+ password/emails/org_allowed) accordingly.\n"
-        "- If the user did NOT specify an access mode, ASK them in chat which one they want — "
-        "public (anyone with the link), password-protected, or restricted to specific emails / "
-        "the whole organization — and wait for their answer before calling this tool with "
-        "action='publish'. Do NOT silently default to public.\n"
-        "- NEVER invent a password. If the user chooses password but gives no value, set "
-        "access_mode='password' and leave password empty — the app will prompt them.\n"
-        "- Exception: when re-publishing an artifact that already has access on record and the "
-        "user says nothing new about access, omit these fields to keep its previous access "
-        "(no need to ask again)."
+        "- Know access_mode before `action='publish'`; if unspecified, ask in chat "
+        "(public, password, or restricted to emails/org) and wait (never default to public "
+        "or invent a password). Omit access fields when republishing with unchanged access."
     ),
 )
 

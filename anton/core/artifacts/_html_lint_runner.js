@@ -49,7 +49,7 @@ const EMPTY_PAGE_CHECK = `(() => {
 
 app.whenReady().then(() => {
   const targetPath = process.env.ANTON_HTML_LINT_TARGET;
-  const result = { consoleErrors: [], failedRequests: [], crashed: false, crashDetails: null, emptyPage: false };
+  const result = { consoleErrors: [], failedRequests: [], blockedRequests: [], crashed: false, crashDetails: null, emptyPage: false };
 
   if (!targetPath) {
     emitAndExit(result);
@@ -59,9 +59,14 @@ app.whenReady().then(() => {
   // "Own" scope for console errors and failed requests: the page's directory
   // for a file, the origin for a URL (the backend serves both the page and
   // its /api/*, so a failing route counts as the page's own problem).
+  const httpOnly = process.env.ANTON_HTML_LINT_HTTP_ONLY === '1';
   const isUrl = /^https?:\/\//i.test(targetPath);
+  if (httpOnly && !isUrl) {
+    app.exit(2);
+    return;
+  }
   let targetDirUrl = isUrl
-    ? new URL(targetPath).origin
+    ? (process.env.ANTON_HTML_LINT_SCOPE || new URL(targetPath).origin)
     : pathToFileURL(path.dirname(path.resolve(targetPath))).href;
   if (!targetDirUrl.endsWith('/')) targetDirUrl += '/';
 
@@ -75,6 +80,20 @@ app.whenReady().then(() => {
       webSecurity: true,
     },
   });
+
+  if (httpOnly) {
+    // Artifact files are available only through the host's checked HTTP origin.
+    // Keep every frame there or on the web, including server redirects.
+    const restrictNavigation = (event, url) => {
+      if (!/^https?:\/\//i.test(typeof url === 'string' ? url : event.url)) event.preventDefault();
+    };
+    win.webContents.on('will-navigate', restrictNavigation);
+    win.webContents.on('will-frame-navigate', restrictNavigation);
+    win.webContents.on('will-redirect', restrictNavigation);
+    win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    win.webContents.session.on('will-download', event => event.preventDefault());
+    win.webContents.session.setPermissionRequestHandler((_, __, callback) => callback(false));
+  }
 
   const hardTimeout = setTimeout(() => emitAndExit(result), HARD_TIMEOUT_MS);
 
@@ -115,16 +134,30 @@ app.whenReady().then(() => {
     try {
       url = new URL(details.url);
     } catch {
-      callback({});
+      callback({ cancel: httpOnly });
+      return;
+    }
+    if (httpOnly && !['http:', 'https:', 'ws:', 'wss:', 'data:', 'blob:', 'about:'].includes(url.protocol)) {
+      callback({ cancel: true });
       return;
     }
     const isLocal = url.protocol === 'file:';
     const isLoopback = url.hostname === 'localhost' || url.hostname === '127.0.0.1' || url.hostname === '::1';
+    // A static page (a file) is loaded the way the app preview and a published
+    // page load it: they reach no host but jsDelivr (ENG-5126). Without this a
+    // page that fetched a market API passed here and showed nothing there.
+    const isWeb = ['http:', 'https:', 'ws:', 'wss:'].includes(url.protocol);
+    if (!isUrl && isWeb && !isLoopback && url.hostname !== 'cdn.jsdelivr.net') {
+      result.blockedRequests.push({ url: details.url });
+      callback({ cancel: true });
+      return;
+    }
     if (isLocal || isLoopback || details.method === 'GET') {
       callback({});
       return;
     }
-    // External, state-changing request: neutralize as an empty SUCCESS
+    // External, state-changing request from a page its backend serves:
+    // neutralize as an empty SUCCESS
     // rather than a cancel, so a correctly-written artifact's own
     // `.catch(...)` doesn't fire and log a spurious console error that
     // would be an artifact of our interception, not a real bug.

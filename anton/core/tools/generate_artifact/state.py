@@ -481,6 +481,10 @@ class GenState:
     known_data_verified: list[str] = field(default_factory=list)
     # Raw material for the deterministic renderers in discovery/notes.py.
     scratchpad_execs: list[dict] = field(default_factory=list)
+    # True while the latest scratchpad exec of this gathering failed. A later
+    # successful exec clears it. Automatic recovery from a fresh
+    # `observed-data.json` is refused while it is set.
+    last_exec_failed: bool = False
     web_calls: list[dict] = field(default_factory=list)
     web_notes: str = ""
     # True when a repeat call arrived with changed soft fields, i.e. the user
@@ -520,6 +524,7 @@ class GenState:
     _pipeline_system: str = ""
     _pipeline_tools: "list[dict] | None" = None
     _pipeline_kickoff_evidence: str = ""
+    _pipeline_cached_skill_tool_ids: frozenset[str] = field(default_factory=frozenset)
 
     @property
     def datasource_context(self) -> str:

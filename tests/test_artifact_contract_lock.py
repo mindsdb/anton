@@ -338,6 +338,7 @@ def _prompts() -> dict[str, str]:
     """The prompts exactly as the generator receives them."""
     return {
         "html": prompts.build_subagent_system_prompt(_ARTIFACT_PATH),
+        "deck": prompts.build_subagent_system_prompt(_ARTIFACT_PATH, presentation=True),
         "frontend": prompts.build_frontend_system_prompt(_ARTIFACT_PATH),
         "backend_stateless": prompts.build_backend_system_prompt(
             _ARTIFACT_PATH, stateless=True
@@ -375,13 +376,20 @@ RULES: tuple[Rule, ...] = (
          _both(_FRONT_BOTH, "explicit `<body>`")),
     Rule("errors", 'Missing <meta name="viewport" content="width=device-width, initial-scale=1.0">.',
          _both(_FRONT_BOTH, 'name="viewport"')),
-    # Only fetch(). ABSOLUTE URLs in `href`/`src` were dropped from the contract
+    # Only fetch() and new EventSource(). ABSOLUTE URLs in `href`/`src` were dropped from the contract
     # deliberately (I-17): the rule failed two correct artifacts in a row over a
     # link back to a source article and its images, and the retry passed by
     # moving the same URLs into JS strings. Do not restore it without a check
     # that sees the rendered DOM rather than the HTML text.
-    Rule("errors", "Absolute URL is not allowed in fetch(): ...",
+    Rule("errors", "Absolute URL is not allowed in fetch() or new EventSource(): ",
          _both(_FRONT_BOTH, "absolute URL")),
+    # ENG-5126: a data service called from the browser, which the preview and
+    # a published page block.
+    Rule("errors", "A data service is called from the browser: ",
+         _both(_FRONT_BOTH, "a data service is called from the")),
+    # ENG-5126: a deck's slide scaled by one axis ran past the window's edge.
+    Rule("errors", "A slide must fit the window's width and height: scale the stage by ",
+         (("deck", "scale(min(innerWidth / 1920"),)),
     # Root-relative paths. This does not reopen I-17 above: that decision is
     # about ABSOLUTE URLs, which stay unchecked. A value that starts with a
     # single `/` is a different defect — the page is served under a path
@@ -491,11 +499,12 @@ RULES: tuple[Rule, ...] = (
 )
 
 # Infrastructure failures: the generator cannot comply with them, so they have no
-# prompt marker. Seven of the eight are emitted by the VerifyResult constructor
+# prompt marker. Most of them are emitted by the VerifyResult constructor
 # rather than .append — which is why the walk must cover both forms.
 ALLOWLIST: tuple[str, ...] = (
     "backend.py failed to import in the venv: ",
     "backend.py was not written.",
+    "A backend file could not be read: ",
     "Dependency install failed:\n",
     "Scratchpad venv Python is unavailable (remote runtime?).",
     "backend.py failed to compile:\n",

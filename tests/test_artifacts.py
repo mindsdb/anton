@@ -13,6 +13,8 @@ import json
 from pathlib import Path
 from uuid import UUID
 
+import sys
+
 import pytest
 
 from anton.core.artifacts import (
@@ -63,6 +65,30 @@ def test_create_writes_metadata_and_readme(store: ArtifactStore):
     assert folder.is_dir()
     assert (folder / "metadata.json").is_file()
     assert (folder / "README.md").is_file()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the Seatbelt store's no-follow writes are macOS and Linux only")
+def test_confined_store_creates_its_root_and_updates_housekeeping_files(tmp_path):
+    from types import SimpleNamespace
+
+    from anton.core.backends.seatbelt import SeatbeltSandbox
+    from anton.core.tools.tool_handlers import resolve_artifact_store
+
+    project = tmp_path / "project"
+    project.mkdir()
+    policy = SeatbeltSandbox(project_dir=project, private_dir=tmp_path / "private", denied_roots=(tmp_path / "denied",))
+    workspace = SimpleNamespace(artifacts_dir=project / ".anton" / "artifacts")
+    session = SimpleNamespace(_workspace=workspace, _scratchpads=SimpleNamespace(seatbelt_sandbox=policy))
+    store = resolve_artifact_store(session)
+    artifact = store.create(name="Notes", description="first", type="document")
+    store.update(artifact.slug, primary="index.md")
+    folder = store.folder_for(artifact.slug)
+    assert json.loads((folder / "metadata.json").read_text())["primary"] == "index.md"
+    assert store.render_readme(artifact.slug) == (folder / "README.md").read_text()
+    workspace.artifacts_dir = tmp_path / "outside"
+    with pytest.raises(PermissionError):
+        resolve_artifact_store(session).create(name="Notes", description="first", type="document")
+    assert not workspace.artifacts_dir.exists()
 
 
 def test_create_validates_type(store: ArtifactStore):
@@ -449,6 +475,17 @@ def test_reconcile_excludes_the_backend_log(store: ArtifactStore):
     assert {f.path for f in opened.files} == {"backend.py"}
 
 
+def test_reconcile_excludes_the_backend_record(store: ArtifactStore):
+    """The launcher's record of the running backend is housekeeping, not content."""
+    artifact = store.create(name="App", description="x", type="fullstack-stateless-app")
+    folder = store.folder_for(artifact.slug)
+    (folder / "backend.py").write_text("print('hi')\n")
+    (folder / ".anton_backend.json").write_text('{"pid": 1}')
+    (folder / ".anton_backend.json.tmp").write_text('{"pid": 1}')
+    opened = store.open(artifact.slug)
+    assert [f.path for f in opened.files] == ["backend.py"]
+
+
 def test_reconcile_excludes_generation_inputs(store: ArtifactStore):
     """prd.md / spec.md / openapi.json are what the generator built FROM, not
     what it built. Listed among `files[]` they inflate file_count, show up in
@@ -548,7 +585,7 @@ def test_housekeeping_files_contract():
     assert HOUSEKEEPING_FILES == frozenset({
         "metadata.json", "README.md", "backend.log", ".published.json",
         ".anton_state.db", ".anton_state.db-wal", ".anton_state.db-shm",
-        ".state_manifest.published.json",
+        ".state_manifest.published.json", ".anton_backend.json", ".anton_backend.json.tmp",
     })
 
 

@@ -3,6 +3,8 @@ import sys
 import threading
 from pathlib import Path
 
+import pytest
+
 import anton_state
 from anton.core.artifacts import backend_launcher
 from anton.core.artifacts.backend_launcher import (
@@ -21,11 +23,22 @@ def test_pythonpath_dir_contains_only_anton_state():
     ).resolve()
 
 
-def test_build_env_prepends_isolated_dir_to_pythonpath():
-    env = build_backend_env({"PYTHONPATH": "/existing"})
+def test_build_env_prepends_isolated_dir_to_pythonpath(monkeypatch):
+    monkeypatch.setenv("PYTHONPATH", "/existing")
+    env = build_backend_env(None)
     parts = env["PYTHONPATH"].split(os.pathsep)
     assert parts[0] == _anton_state_pythonpath_dir()
     assert "/existing" in parts
+
+
+def test_a_project_dotenv_cannot_set_the_backends_pythonpath(monkeypatch):
+    """The rule a cell follows: a .env must not repoint the interpreter. A
+    host that keeps the server's environment (the CLI) keeps the old merge."""
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+
+    assert build_backend_env({"PYTHONPATH": "/planted"})["PYTHONPATH"] == _anton_state_pythonpath_dir()
+    cli = build_backend_env({"PYTHONPATH": "/planted"}, inherit_server_env=True)
+    assert "/planted" in cli["PYTHONPATH"].split(os.pathsep)
 
 
 def test_build_env_without_existing_pythonpath():
@@ -57,13 +70,15 @@ def test_ds_env_replaces_inherited_ds_vars(monkeypatch):
     assert env["PATH"] == os.environ["PATH"]  # non-DS_ vars still inherited
 
 
-def test_ds_env_none_keeps_inherited_ds_vars(monkeypatch):
-    """Callers that route DS_* through extra_env keep the old behaviour."""
+def test_ds_env_none_keeps_inherited_ds_vars_only_for_the_cli(monkeypatch):
+    """Callers that route DS_* through extra_env keep the old merge, but only
+    a CLI backend gets the server's own DS_*, as only a CLI cell does."""
     monkeypatch.setenv("DS_LEFTOVER__PASSWORD", "inherited")
 
-    env = build_backend_env(None)
-
-    assert env["DS_LEFTOVER__PASSWORD"] == "inherited"
+    assert build_backend_env(None, inherit_server_env=True)["DS_LEFTOVER__PASSWORD"] == "inherited"
+    env = build_backend_env({"DS_ROUTED__HOST": "routed"})
+    assert "DS_LEFTOVER__PASSWORD" not in env
+    assert env["DS_ROUTED__HOST"] == "routed"
 
 
 def test_empty_ds_env_still_strips(monkeypatch):
@@ -232,8 +247,14 @@ def test_both_launch_paths_build_ds_env_through_the_shared_helper():
 
 
 class _PoolWithHostPython:
+    def __init__(self, pad: object | None = None) -> None:
+        self.pad = pad if pad is not None else SimpleNamespace()
+
     async def venv_python(self, slug):
         return sys.executable
+
+    async def get_or_create(self, slug):
+        return self.pad
 
 
 _LOGGED_TOKEN = "FAKE0tok3nZr1xK2mN4pL7vT9wY3sB6dF"
@@ -344,3 +365,73 @@ async def test_a_launched_backend_leaves_no_bytecode_in_the_artifact_folder(tmp_
     assert isinstance(result, str) and "exited early" in result
     assert list(tmp_path.rglob("__pycache__")) == []
     assert list(tmp_path.rglob("*.pyc")) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no O_NOFOLLOW; the host follows links there (anton.utils.nofollow)")
+async def test_a_backend_log_link_planted_by_agent_code_is_not_written_through(tmp_path):
+    """The host appends to backend.log; a link there must not send that write elsewhere."""
+    folder = tmp_path / "artifacts" / "app"
+    folder.mkdir(parents=True)
+    (folder / "backend.py").write_text("raise SystemExit(1)\n")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("untouched")
+    (folder / "backend.log").symlink_to(outside)
+
+    result = await launch_artifact_backend(
+        slug="app", artifact_folder=folder, scratchpad_pool=_PoolWithHostPython(), tracked_backends={},
+    )
+
+    assert isinstance(result, str) and result.startswith("Error: could not open the backend log")
+    assert outside.read_text() == "untouched"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no O_NOFOLLOW; the host follows links there (anton.utils.nofollow)")
+async def test_under_the_seatbelt_sandbox_a_linked_artifact_folder_is_not_written_through(tmp_path):
+    """Without a sandbox the host follows a linked artifact folder, as it always
+    has (test_host_writes_refuse_links); under one it refuses it."""
+    from anton.core.backends.seatbelt import SeatbeltSandbox
+
+    real = tmp_path / "elsewhere"
+    real.mkdir()
+    (real / "backend.py").write_text("raise SystemExit(1)\n")
+    (real / "requirements.txt").write_text("somepkg\n")
+    (tmp_path / "artifacts").mkdir()
+    folder = tmp_path / "artifacts" / "app"
+    folder.symlink_to(real)
+
+    class Pad:
+        async def install_packages(self, packages):
+            return "Installed somepkg"
+
+    pool = _PoolWithHostPython(Pad())
+    pool.seatbelt_sandbox = SeatbeltSandbox(
+        project_dir=tmp_path / "artifacts", private_dir=tmp_path / "private", denied_roots=(tmp_path / "home",),
+    )
+    result = await launch_artifact_backend(
+        slug="app", artifact_folder=folder, scratchpad_pool=pool, tracked_backends={},
+    )
+
+    assert isinstance(result, str) and result.startswith("Error: could not read `requirements.txt`")
+    assert "refused to follow a symlink" in result
+    assert not (real / "backend.log").exists()
+
+
+def test_a_project_dotenv_key_the_server_also_holds_reaches_a_backend(monkeypatch):
+    """A cell sees the project's value for a key the server holds and the
+    allowlist drops; a backend gets it too, not nothing."""
+    monkeypatch.setenv("SERVER_ONLY_SETTING", "from-the-server")
+    env = build_backend_env(
+        None, {}, inherit_server_env=False,
+        workspace_overlay={"SERVER_ONLY_SETTING": "from-the-project", "ONLY_IN_DOTENV": "x"},
+    )
+    assert env["SERVER_ONLY_SETTING"] == "from-the-project"
+    assert "ONLY_IN_DOTENV" not in env
+
+
+def test_explicit_backend_setting_wins_over_project_and_server(monkeypatch):
+    monkeypatch.setenv("REPORTING_URL", "server")
+    env = build_backend_env(
+        {"REPORTING_URL": "launch"},
+        workspace_overlay={"REPORTING_URL": "project"},
+    )
+    assert env["REPORTING_URL"] == "launch"

@@ -122,4 +122,3 @@ def test_the_fields_description_does_not_offer_slug_as_a_field():
     fields = LIST_ARTIFACTS_TOOL.input_schema["properties"]["fields"]
     assert "slug" not in fields["items"]["enum"]
     assert "always included" not in fields["description"]
-    assert "the slug needs no field" in fields["description"]

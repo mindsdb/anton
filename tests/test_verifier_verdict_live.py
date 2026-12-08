@@ -82,8 +82,10 @@ import asyncio
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypeVar
 
 import pytest
+from pydantic import BaseModel
 
 # Load .env once so plain os.environ reads pick up keys the developer put in
 # the repo-root .env (same pattern as tests/test_web_tools_live.py).
@@ -476,6 +478,9 @@ def _report_served_models(request):
         pass
 
 
+_Answer = TypeVar("_Answer", bound=BaseModel)
+
+
 async def _verdict(llm: LLMClient, case: Case) -> _VerifierVerdict:
     """One verdict call, replicating session.py's budget-escalation loop:
     first budget, retry once on truncation with the bigger one (ENG-1081).
@@ -486,16 +491,33 @@ async def _verdict(llm: LLMClient, case: Case) -> _VerifierVerdict:
     ``_GATEWAY_UNAVAILABLE`` below.
     """
     system, messages = _build_verify_request(case.history, case.user_message)
+    return await _structured_call(
+        llm=llm,
+        schema=_VerifierVerdict,
+        system=system,
+        messages=messages,
+        budgets=_VERIFIER_TOKEN_BUDGETS,
+    )
+
+
+async def _structured_call(
+    *, llm: LLMClient, schema: type[_Answer], system: str, messages: list[dict], budgets: tuple[int, ...],
+) -> _Answer:
+    """One forced-tool call with this eval's handling of truncation and of a
+    gateway denial. A truncated answer is retried with the next of `budgets`.
+    The finish-authorization eval calls this too, with one budget, so that a
+    starved key or a throttle reads the same in both evals' JUnit reports.
+    """
     retried_after_throttle = False
     attempt = 0
-    while attempt < len(_VERIFIER_TOKEN_BUDGETS):
-        budget = _VERIFIER_TOKEN_BUDGETS[attempt]
+    while attempt < len(budgets):
+        budget = budgets[attempt]
         try:
             return await llm.generate_object_code(
-                _VerifierVerdict, system=system, messages=messages, max_tokens=budget
+                schema, system=system, messages=messages, max_tokens=budget
             )
         except StructuredOutputError as exc:
-            if exc.truncated and attempt + 1 < len(_VERIFIER_TOKEN_BUDGETS):
+            if exc.truncated and attempt + 1 < len(budgets):
                 attempt += 1
                 continue
             raise
