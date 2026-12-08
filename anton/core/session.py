@@ -7711,6 +7711,7 @@ class ChatSession:
         # for added user text, so the verifier gate still sees them.
         _carried_rounds = 0
         _carried_substantive_rounds = 0
+        _carried_made_page = False
 
         while True:  # Completion verification loop
             # Per-iteration, NOT per-turn: the flag means "the reply currently in
@@ -7727,6 +7728,8 @@ class ChatSession:
             _carried_rounds = 0
             attempt_substantive_rounds = _carried_substantive_rounds
             _carried_substantive_rounds = 0
+            attempt_made_page = _carried_made_page
+            _carried_made_page = False
             attempt_had_error = False
             error_streak: dict[str, int] = {}
             resilience_nudged: set[str] = set()
@@ -8409,6 +8412,7 @@ class ChatSession:
                     ))
 
                     if tc.name in ("generate_artifact", "edit_artifact"):
+                        attempt_made_page = True
                         if not _is_verified_artifact_result(tc.name, result_text, tool_ok):
                             attempt_had_error = True
                     elif tool_ok is False or bool(_tool_error_type):
@@ -8751,6 +8755,7 @@ class ChatSession:
                     llm_response = response.response
                     _carried_rounds = attempt_rounds
                     _carried_substantive_rounds = attempt_substantive_rounds
+                    _carried_made_page = attempt_made_page
                     continue
 
             # --- Completion verification ---
@@ -8888,9 +8893,11 @@ class ChatSession:
             # errors or error/refusal/uncertainty wording in the reply).
             _clean_reply = _is_clean_reply_for_fast_complete(reply)
             if not self._verifier_latch.latched and self._turn_continuations == 0 and not attempt_had_error and _clean_reply:
+                # A page passing its browser check says nothing about the rest of the request.
                 if (
                     self._verify_min_tool_rounds >= 2
                     and attempt_substantive_rounds < self._verify_min_tool_rounds
+                    and not attempt_made_page
                 ):
                     logger.info(
                         "completion-verifier fast-path=COMPLETE reason=single_action_round "

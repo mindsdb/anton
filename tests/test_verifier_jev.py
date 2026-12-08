@@ -430,3 +430,27 @@ async def test_a_turn_whose_page_verified_still_gets_its_completion_check(worksp
 
     classify.assert_awaited_once()
     assert event["verification_skipped"] == "false"
+
+
+async def test_a_skill_then_a_page_is_not_a_single_action_turn(workspace, monkeypatch):
+    """Recalling a skill and building a page still gets its completion check at the default threshold."""
+    from anton.core.tools.registry import ToolOutcome
+
+    monkeypatch.delenv("ANTON_VERIFY_MIN_TOOL_ROUNDS")
+    session, llm = _session(workspace)
+    page = json.dumps({"status": "generated", "verified_in_browser": True})
+    session.tool_registry.dispatch_tool = AsyncMock(return_value=ToolOutcome(content=page, ok=True))
+    calls = iter([
+        LLMResponse(content="Recalling.", tool_calls=[ToolCall(id="t0", name="recall_skill", input={"label": "build-html-dashboard"})],
+                    usage=Usage(input_tokens=10, output_tokens=5), stop_reason="tool_use"),
+        LLMResponse(content="Building.", tool_calls=[ToolCall(id="t1", name="generate_artifact", input={"task": "page"})],
+                    usage=Usage(input_tokens=10, output_tokens=5), stop_reason="tool_use"),
+        LLMResponse(content="The page is built and opened in the browser without a problem.", tool_calls=[],
+                    usage=Usage(input_tokens=10, output_tokens=5), stop_reason="end_turn"),
+    ])
+    llm.plan_stream = lambda **kwargs: _Stream([StreamComplete(response=next(calls))])
+
+    event, classify = await _run(session, _jev("COMPLETE", 0.97))
+
+    classify.assert_awaited_once()
+    assert event["verification_skipped"] == "false"
