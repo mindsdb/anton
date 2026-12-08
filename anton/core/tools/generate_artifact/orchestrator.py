@@ -419,13 +419,13 @@ async def _data_phase(state: GenState) -> str | None:
             # Every cell the fetch tried would have needed the user's
             # approval, and the page builder only reads: the next fetch
             # would be refused the same way.
-            state.record("fetch_data_sample", "refused_read_only", fetched.notes[:200])
+            state.record("fetch_data_sample", "refused_read_only", fetched.notes)
             state.error = _read_only_stop(state=state, reasoning=last_reasoning, required=last_required)
             return state.error
         if not fetched.ok:
             # The sources stay unverified; the next iteration reads the
             # failure in the notes.
-            state.record("fetch_data_sample", "fail", fetched.notes[:200])
+            state.record("fetch_data_sample", "fail", fetched.notes)
             continue
         state.record("fetch_data_sample", "done", fetched.notes[:200])
         fetched_ok = True

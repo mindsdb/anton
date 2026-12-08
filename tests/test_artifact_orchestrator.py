@@ -2723,3 +2723,28 @@ def test_a_failed_step_keeps_its_whole_detail_in_the_result(tmp_path: Path):
     assert trace["verify_frontend"]["detail"] == reason
     assert "detail" not in trace["build"]
     assert "detail" not in trace["is_possible_to_fetch"]
+
+
+async def test_a_failed_fetch_keeps_its_whole_notes_in_the_trace(tmp_path: Path, monkeypatch):
+    """The notes of a failed fetch are the repair clue, so the trace keeps all of them."""
+    st = _state(tmp_path)
+    st.gathering_complete = False
+
+    def gen_obj(schema_class, **kw):
+        if schema_class is RequiredData:
+            return RequiredData(items=[RequiredDataItem(name="x", where="db", why="y")], reasoning="r")
+        return FetchVerdict(possible=True, reasoning="yes")
+
+    st.session._llm.generate_object = AsyncMock(
+        side_effect=lambda schema_class, **kw: gen_obj(schema_class, **kw)
+    )
+    notes = "query failed: " + "column orders.region does not exist; " * 20
+
+    async def fake_fetch(state, required_text=""):
+        return FetchOutcome(notes, False)
+    monkeypatch.setattr(orchestrator, "_fetch_data_sample", fake_fetch)
+
+    await orchestrator._data_phase(st)
+
+    fails = [s for s in orchestrator._result_shell(st)["trace"] if s["node"] == "fetch_data_sample"]
+    assert fails and all(s["detail"] == notes for s in fails)
