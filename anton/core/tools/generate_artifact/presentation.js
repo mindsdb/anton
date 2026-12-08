@@ -9,6 +9,8 @@
   };
   const atlas = 'https://cdn.jsdelivr.net/npm/world-atlas@2.0.2/countries-110m.json';
   const allWords = {en: 'All', es: 'Todos', fr: 'Tous', de: 'Alle', pt: 'Todos', it: 'Tutti'};
+  const focusWords = {en: 'Focus', es: 'Enfocar', fr: 'Cibler', de: 'Fokus', pt: 'Focar', it: 'Evidenzia'};
+  const resetWords = {en: 'Reset', es: 'Restablecer', fr: 'Réinitialiser', de: 'Zurücksetzen', pt: 'Redefinir', it: 'Ripristina'};
   function load(name) {
     if (!library.has(name)) {
       const pending = new Promise((resolve, reject) => {
@@ -177,7 +179,7 @@
       group.selectAll('path.land').data(land.features).join('path').attr('class','land').attr('d',path).attr('fill','#233b50').attr('stroke','#647f93').attr('stroke-width',.55);
       group.selectAll('path.route').data(d3Routes).join('path').attr('class','route').attr('d',r=>r._curve
         ?`M${r._curve.p1[0]},${r._curve.p1[1]}Q${r._curve.ctrl[0]},${r._curve.ctrl[1]} ${r._curve.p2[0]},${r._curve.p2[1]}`
-        :path({type:'LineString',coordinates:[r.from,r.to]})).attr('fill','none').attr('stroke',r=>r.color||'#83b6f5').attr('stroke-width',2).append('title').text(r=>r.label||'');
+        :path({type:'LineString',coordinates:[r.from,r.to]})).attr('fill','none').attr('stroke',r=>r.color||'#83b6f5').attr('stroke-width',r=>typeof r.width==='number'&&Number.isFinite(r.width)?Math.max(1,Math.min(8,r.width)):2).append('title').text(r=>r.label||'');
       group.selectAll('circle').data(points).join('circle').attr('cx',p=>projection([p.lon,p.lat])[0]).attr('cy',p=>projection([p.lon,p.lat])[1]).attr('r',4).attr('fill',p=>p.color||'#f0bc62').append('title').text(p=>p.label||p.name||'');
       CoworkMapLabels(group,points,projection,w,h,d3Routes);
       svg.call(d3.zoom().filter(event=>event.type!=='wheel'||event.ctrlKey).scaleExtent([1,8]).on('zoom',event=>group.attr('transform',event.transform)));
@@ -222,16 +224,36 @@
     const chart = echarts.init(node, 'dark');
     const observer = new ResizeObserver(() => chart.resize()); observer.observe(node);
     cleanup.push(() => {observer.disconnect(); chart.dispose();});
-    const base = {backgroundColor: 'transparent', color: ['#83b6f5', '#efbd67', '#86cdb5', '#cf9ada', '#ed8b8b'],
-      animationDuration: 250, textStyle: {fontFamily: 'system-ui', color: '#d4dfe9'},
-      grid: {left: 14, right: 26, top: 48, bottom: 58, containLabel: true},
-      tooltip: {trigger: 'axis', confine: true}, legend: {type: 'scroll', bottom: 0, textStyle: {color: '#b5c4d2'}}};
+    const base = {
+      backgroundColor: 'transparent',
+      color: ['#83b6f5', '#efbd67', '#86cdb5', '#cf9ada', '#ed8b8b', '#7ad1e6', '#f29f6d', '#a8d582'],
+      animationDuration: 250,
+      textStyle: {fontFamily: 'system-ui', color: '#d4dfe9'},
+      legend: {type: 'scroll', bottom: 0, itemWidth: 12, itemHeight: 10, textStyle: {color: '#c9d6e3', fontSize: 12}, pageTextStyle: {color: '#9fb0c0'}},
+    };
+    const hasCartesian = xAxes.length > 0 || yAxes.length > 0;
+    const hasCatX = xAxes.some(a => axisType(a) === 'category');
+    const hasBarSeries = seriesList.some(s => s?.type === 'bar');
+    const defaultTrigger = hasCatX && !hasGraphOrSankey && !seriesList.some(s => ['custom', 'scatter', 'effectScatter', 'pie', 'heatmap'].includes(s?.type))
+      ? 'axis' : 'item';
+    const baseTooltip = {
+      trigger: defaultTrigger,
+      confine: true,
+      backgroundColor: 'rgba(16, 25, 35, 0.96)',
+      borderColor: '#3d4b5a',
+      borderWidth: 1,
+      textStyle: {color: '#e6edf3', fontSize: 12},
+      ...(defaultTrigger === 'axis' ? {axisPointer: {type: hasBarSeries ? 'shadow' : 'line'}} : {}),
+    };
     const givenLegend = given.legend;
-    const legendExplicitOff = givenLegend && !Array.isArray(givenLegend) && givenLegend.show === false;
+    const namedSeriesCount = seriesList.filter(s => s?.name && !String(s.name).startsWith('series\u0000')).length;
+    const hasPieOrFunnel = seriesList.some(s => ['pie', 'funnel'].includes(s?.type));
+    const legendExplicitOff = givenLegend === false || (givenLegend && !Array.isArray(givenLegend) && givenLegend.show === false);
+    const autoLegend = givenLegend == null && (namedSeriesCount > 1 || hasPieOrFunnel);
     const legendItems = (!Array.isArray(givenLegend) && Array.isArray(givenLegend?.data))
       ? givenLegend.data.length
-      : seriesList.filter(s => s?.name && !String(s.name).startsWith('series\u0000')).length;
-    const hasLegend = !legendExplicitOff && (legendItems > 0 || (givenLegend && !Array.isArray(givenLegend) && givenLegend.show === true));
+      : namedSeriesCount;
+    const hasLegend = !legendExplicitOff && (autoLegend || (givenLegend != null && (legendItems > 0 || Array.isArray(givenLegend) || givenLegend.show === true)));
     const legendAtBottom = hasLegend && (compact || (!Array.isArray(givenLegend) && givenLegend?.top == null));
     const hasXName = xAxes.some(a => typeof a?.name === 'string' && a.name.trim());
     const hasYName = yAxes.some(a => typeof a?.name === 'string' && a.name.trim());
@@ -257,9 +279,18 @@
         ...a,
         nameLocation: vertical ? (a.inverse ? 'start' : 'end') : 'middle',
         nameGap: vertical ? Math.max(a.nameGap ?? 0, 12) : Math.max(a.nameGap ?? 0, xNameGap),
-        ...(vertical ? {nameRotate: 0, nameTextStyle: {...a.nameTextStyle, align: 'left', width: Math.max(120, node.clientWidth * .8), overflow: 'break', lineHeight: 14}} : {}),
+        ...(vertical ? {nameRotate: 0} : {}),
+        nameTextStyle: {
+          color: '#c9d6e3',
+          fontSize: 11,
+          ...a.nameTextStyle,
+          ...(vertical ? {align: 'left', width: Math.max(120, node.clientWidth * .8), overflow: 'break', lineHeight: 14} : {}),
+        },
         ...(compact && axisType(a) === 'value' ? {splitNumber: 3} : {}),
-        axisLabel: {hideOverlap: true, ...a.axisLabel, ...verticalTrunc},
+        axisLabel: {color: '#b8c7d6', fontSize: 11, hideOverlap: true, ...a.axisLabel, ...verticalTrunc},
+        axisLine: {show: isCat || !vertical, ...a.axisLine, lineStyle: {color: '#3d4b5a', ...(a.axisLine?.lineStyle || {})}},
+        axisTick: {...a.axisTick, lineStyle: {color: '#3d4b5a', ...(a.axisTick?.lineStyle || {})}},
+        ...(!isCat ? {splitLine: {show: true, ...a.splitLine, lineStyle: {color: 'rgba(148,163,184,0.16)', type: 'dashed', ...(a.splitLine?.lineStyle || {})}}} : {}),
       };
     };
     const enhanceLabel = (lbl, isSankey = false) => {
@@ -277,24 +308,100 @@
     const enhanceSeries = s => {
       if (!s || typeof s !== 'object') return s;
       const out = {...s};
-      if (['bar', 'line', 'scatter', 'effectScatter', 'graph', 'sankey', 'custom', 'lines'].includes(s.type) && out.labelLayout === undefined) {
+      // Never auto-hide explicit node or edge labels on graph/sankey diagrams: ECharts hideOverlap
+      // silently drops node titles and edge flow quantities when paths cross.
+      if (['bar', 'line', 'scatter', 'effectScatter', 'custom', 'lines'].includes(s.type) && out.labelLayout === undefined) {
         out.labelLayout = {hideOverlap: true};
       }
+      if (s.type === 'bar' && out.barMaxWidth === undefined) out.barMaxWidth = 44;
       if (s.type === 'graph' || s.type === 'sankey') {
         const isSankey = s.type === 'sankey';
+        if (!out.emphasis) out.emphasis = {focus: 'adjacency'};
+        else if (out.emphasis.focus === undefined) out.emphasis = {...out.emphasis, focus: 'adjacency'};
+        if (!out.blur) out.blur = {itemStyle: {opacity: .2}, lineStyle: {opacity: .1}, label: {opacity: .25}, edgeLabel: {opacity: .1}};
         out.label = enhanceLabel(out.label, isSankey);
+        if (!isSankey) {
+          // Compute geometry-safe symbol bounds for fixed-layout multi-tier graphs so phone/narrow
+          // viewports never balloon node boxes into overlapping columns.
+          const rawNodes = Array.isArray(out.data) ? out.data : Array.isArray(out.nodes) ? out.nodes : [];
+          const xs = rawNodes.map(n => n && typeof n === 'object' ? Number(n.x) : NaN).filter(Number.isFinite);
+          const isFixedLayout = (out.layout === 'none' || out.layout === undefined) && xs.length >= 2;
+          if (isFixedLayout) {
+            const colCounts = new Map();
+            const minX = Math.min(...xs), maxX = Math.max(...xs), spanX = Math.max(1, maxX - minX);
+            for (const xVal of xs) {
+              const bucket = Math.round(((xVal - minX) / spanX) * 12);
+              colCounts.set(bucket, (colCounts.get(bucket) || 0) + 1);
+            }
+            const nCols = Math.max(1, colCounts.size);
+            const maxPerCol = Math.max(1, ...colCounts.values());
+            const availW = Math.max(240, (node.clientWidth || (compact ? 340 : 900)) * (compact ? 0.90 : 0.86));
+            const availH = Math.max(280, (node.clientHeight || curHeight) * 0.82);
+            const maxSymW = Math.max(46, Math.floor((availW / nCols) * (compact ? 0.72 : 0.62)));
+            const maxSymH = Math.max(20, Math.floor((availH / maxPerCol) * (compact ? 0.66 : 0.62)));
+            const clampSym = sz => {
+              if (typeof sz === 'function') {
+                return (...args) => clampSym(sz(...args));
+              }
+              if (Array.isArray(sz) && sz.length >= 2) {
+                return [Math.min(Number(sz[0]) || maxSymW, maxSymW), Math.min(Number(sz[1]) || maxSymH, maxSymH)];
+              }
+              if (typeof sz === 'number' && Number.isFinite(sz)) {
+                return Math.min(sz, maxSymW, maxSymH);
+              }
+              return compact ? [Math.min(72, maxSymW), Math.min(24, maxSymH)] : sz;
+            };
+            if (out.symbolSize !== undefined || compact) out.symbolSize = clampSym(out.symbolSize);
+            for (const key of ['data', 'nodes']) {
+              if (Array.isArray(out[key])) {
+                out[key] = out[key].map(item => {
+                  if (!item || typeof item !== 'object') return item;
+                  const nextItem = {...item};
+                  if (nextItem.symbolSize !== undefined) nextItem.symbolSize = clampSym(nextItem.symbolSize);
+                  if (nextItem.label && !nextItem.label.backgroundColor && nextItem.label.position !== 'inside' && isDarkColor(nextItem.label.color)) {
+                    nextItem.label = {...nextItem.label, color: '#e6edf3'};
+                  }
+                  return nextItem;
+                });
+              }
+            }
+            if (compact) {
+              out.label = {
+                ...out.label,
+                fontSize: Math.min(Number(out.label?.fontSize) || 10, 9),
+                width: Math.max(38, maxSymW - 6),
+                overflow: 'truncate',
+                ellipsis: '…',
+              };
+            }
+          } else {
+            for (const key of ['data', 'nodes']) {
+              if (Array.isArray(out[key])) {
+                out[key] = out[key].map(item => item && typeof item === 'object' && item.label && !item.label.backgroundColor && item.label.position !== 'inside' && isDarkColor(item.label.color)
+                  ? {...item, label: {...item.label, color: '#e6edf3'}} : item);
+              }
+            }
+          }
+          if (!out.lineStyle) out.lineStyle = {curveness: 0.08};
+          else if (out.lineStyle.curveness === undefined) out.lineStyle = {...out.lineStyle, curveness: 0.08};
+        } else {
+          for (const key of ['data', 'nodes']) {
+            if (Array.isArray(out[key])) {
+              out[key] = out[key].map(item => item && typeof item === 'object' && item.label && !item.label.backgroundColor && item.label.position !== 'inside' && isDarkColor(item.label.color)
+                ? {...item, label: {...item.label, color: '#e6edf3'}} : item);
+            }
+          }
+        }
         if (out.edgeLabel?.show) {
           const elbl = {...out.edgeLabel};
-          if (!elbl.backgroundColor && (!elbl.color || isDarkColor(elbl.color))) elbl.color = '#cbd5e1';
-          if (elbl.textBorderColor === undefined) elbl.textBorderColor = '#0d1117';
-          if (elbl.textBorderWidth === undefined) elbl.textBorderWidth = 2;
-          out.edgeLabel = elbl;
-        }
-        for (const key of ['data', 'nodes']) {
-          if (Array.isArray(out[key])) {
-            out[key] = out[key].map(item => item && typeof item === 'object' && item.label && !item.label.backgroundColor && item.label.position !== 'inside' && isDarkColor(item.label.color)
-              ? {...item, label: {...item.label, color: '#e6edf3'}} : item);
+          if (!elbl.backgroundColor) {
+            elbl.backgroundColor = 'rgba(13, 17, 23, 0.88)';
+            if (elbl.padding === undefined) elbl.padding = [2, 5];
+            if (elbl.borderRadius === undefined) elbl.borderRadius = 3;
           }
+          if (!elbl.color || isDarkColor(elbl.color)) elbl.color = '#e6edf3';
+          if (compact && (elbl.fontSize == null || elbl.fontSize > 9)) elbl.fontSize = 8;
+          out.edgeLabel = elbl;
         }
         if (isSankey) {
           if (out.left === undefined) out.left = compact ? 10 : 16;
@@ -303,34 +410,211 @@
           if (out.top === undefined) out.top = 18;
           if (out.bottom === undefined) out.bottom = legendAtBottom ? 44 : 20;
         } else {
-          if (out.left === undefined) out.left = compact ? '12%' : '10%';
-          if (out.right === undefined) out.right = compact ? '16%' : '14%';
-          if (out.top === undefined) out.top = '10%';
-          if (out.bottom === undefined) out.bottom = legendAtBottom ? '18%' : '10%';
+          const insideLbl = out.label?.position === 'inside';
+          if (out.left === undefined) out.left = insideLbl ? (compact ? '4%' : '6%') : (compact ? '20%' : '14%');
+          if (out.right === undefined) out.right = insideLbl ? (compact ? '4%' : '6%') : (compact ? '20%' : '14%');
+          if (out.top === undefined) out.top = '8%';
+          if (out.bottom === undefined) out.bottom = legendAtBottom ? '16%' : '10%';
+          // Gently separate crossing edge midpoints so adjacent edge labels do not stack.
+          // Compute curveness arithmetically rather than with a float-pair array literal.
+          const lk = Array.isArray(out.links) ? 'links' : Array.isArray(out.edges) ? 'edges' : null;
+          if (lk && out.edgeLabel?.show) {
+            out[lk] = out[lk].map((link, li) => {
+              if (!link || typeof link !== 'object') return link;
+              if (link.lineStyle?.curveness !== undefined) return link;
+              const mag = 0.06 + 0.07 * ((li >> 1) % 3);
+              const curve = li % 2 === 0 ? mag : -mag;
+              return {...link, lineStyle: {...link.lineStyle, curveness: curve}};
+            });
+          }
         }
       }
       return out;
     };
     const givenGrid = given.grid && !Array.isArray(given.grid) ? given.grid : {};
     const mergedGrid = {
-      ...base.grid, ...givenGrid,
+      left: 14, right: 26, top: 48, bottom: 58,
+      ...givenGrid,
       containLabel: givenGrid.containLabel ?? true,
       top: typeof givenGrid.top === 'number' ? Math.max(givenGrid.top, minTop) : (givenGrid.top ?? minTop),
       bottom: typeof givenGrid.bottom === 'number' ? Math.max(givenGrid.bottom, minBottom) : (givenGrid.bottom ?? minBottom),
       right: typeof givenGrid.right === 'number' ? Math.max(givenGrid.right, minRight) : (givenGrid.right ?? minRight),
       ...(compact ? {left: typeof givenGrid.left === 'number' ? Math.min(givenGrid.left, 12) : 8} : {}),
     };
-    const option = {...base, ...given, grid: Array.isArray(given.grid) ? given.grid : mergedGrid};
+    const option = {
+      ...base,
+      ...given,
+      textStyle: {...base.textStyle, ...(given.textStyle && typeof given.textStyle === 'object' ? given.textStyle : {})},
+    };
+    if (hasCartesian || given.grid != null) {
+      option.grid = Array.isArray(given.grid) ? given.grid : mergedGrid;
+    }
+    const givenTooltip = given.tooltip;
+    if (givenTooltip === false) {
+      option.tooltip = {show: false};
+    } else if (givenTooltip == null) {
+      option.tooltip = baseTooltip;
+    } else if (typeof givenTooltip === 'object' && !Array.isArray(givenTooltip)) {
+      const trig = givenTooltip.trigger ?? defaultTrigger;
+      option.tooltip = {
+        ...baseTooltip,
+        ...givenTooltip,
+        trigger: trig,
+        ...(trig === 'item' && givenTooltip.axisPointer == null ? {axisPointer: undefined} : {}),
+        textStyle: {...baseTooltip.textStyle, ...(givenTooltip.textStyle || {})},
+      };
+    }
     if (!Array.isArray(givenLegend)) {
-      const legendType = (compact && legendItems > 0 && legendItems <= 4) ? 'plain' : (givenLegend?.type || 'scroll');
-      option.legend = compact
-        ? {...base.legend, ...givenLegend, type: legendType, top: null, bottom: 0, orient: 'horizontal'}
-        : {...base.legend, ...givenLegend};
+      if (!hasLegend) {
+        option.legend = {show: false};
+      } else {
+        const legendObj = givenLegend && typeof givenLegend === 'object' ? givenLegend : {};
+        const legendType = (compact && legendItems > 0 && legendItems <= 4) ? 'plain' : (legendObj.type || 'scroll');
+        option.legend = compact
+          ? {...base.legend, ...legendObj, textStyle: {...base.legend.textStyle, ...(legendObj.textStyle || {})}, type: legendType, top: null, bottom: 0, orient: 'horizontal'}
+          : {...base.legend, ...legendObj, textStyle: {...base.legend.textStyle, ...(legendObj.textStyle || {})}};
+      }
     }
     if (given.xAxis) option.xAxis = Array.isArray(given.xAxis) ? given.xAxis.map(a => axis(a, false)) : axis(given.xAxis, false);
     if (given.yAxis) option.yAxis = Array.isArray(given.yAxis) ? given.yAxis.map(a => axis(a, true)) : axis(given.yAxis, true);
     if (given.series) option.series = Array.isArray(given.series) ? seriesList.map(enhanceSeries) : enhanceSeries(given.series);
     chart.setOption(option);
+    if (hasGraphOrSankey && typeof chart.on === 'function') {
+      const origSeries = Array.isArray(option.series) ? option.series : option.series ? [option.series] : [];
+      const langKey = (document.documentElement.lang || 'en').split('-')[0];
+      const focusBar = el('div', null, 'graph-focus');
+      focusBar.setAttribute('aria-live', 'polite');
+      const primaryIdx = origSeries.findIndex(s => s && (s.type === 'graph' || s.type === 'sankey'));
+      const primarySeries = primaryIdx >= 0 ? origSeries[primaryIdx] : null;
+      const primaryNodes = primarySeries ? (Array.isArray(primarySeries.data) ? primarySeries.data : primarySeries.nodes || []) : [];
+      const focusSelect = el('select');
+      focusSelect.setAttribute('aria-label', focusWords[langKey] || focusWords.en);
+      const allOpt = el('option', `${focusWords[langKey] || focusWords.en}: ${allWords[langKey] || allWords.en}`);
+      allOpt.value = '';
+      focusSelect.append(allOpt);
+      primaryNodes.forEach((item, ni) => {
+        const lbl = (item && typeof item === 'object' ? (item.name ?? item.id) : item);
+        if (lbl == null || String(lbl).trim() === '') return;
+        const opt = el('option', String(lbl));
+        opt.value = String(ni);
+        focusSelect.append(opt);
+      });
+      const focusText = el('span', ''), resetBtn = el('button', resetWords[langKey] || resetWords.en);
+      resetBtn.type = 'button'; resetBtn.hidden = true;
+      if (primaryNodes.length) focusBar.append(focusSelect);
+      else focusBar.hidden = true;
+      focusBar.append(focusText, resetBtn);
+      node.after(focusBar); cleanup.push(() => focusBar.remove());
+      let locked = null;
+      const nodeIds = (item, idx) => {
+        const ids = [String(idx)];
+        if (item && typeof item === 'object') {
+          if (item.id != null) ids.push(String(item.id));
+          if (item.name != null) ids.push(String(item.name));
+        } else if (item != null) ids.push(String(item));
+        return ids;
+      };
+      const restoreSeries = prevIdx => {
+        const s = origSeries[prevIdx];
+        if (s && (s.type === 'graph' || s.type === 'sankey')) {
+          const nk = Array.isArray(s.data) ? 'data' : 'nodes';
+          const lk = Array.isArray(s.links) ? 'links' : 'edges';
+          const restoredNodes = (s[nk] || []).map(item => (item && typeof item === 'object') ? {
+            ...item,
+            itemStyle: {...item.itemStyle, opacity: item.itemStyle?.opacity ?? 1, borderColor: item.itemStyle?.borderColor, borderWidth: item.itemStyle?.borderWidth ?? 0},
+            label: item.label ? {...item.label, opacity: item.label.opacity ?? 1} : {opacity: 1},
+          } : item);
+          const restoredLinks = (s[lk] || []).map(link => (link && typeof link === 'object') ? {
+            ...link,
+            lineStyle: {...link.lineStyle, opacity: link.lineStyle?.opacity ?? (s.lineStyle?.opacity ?? (s.type === 'sankey' ? .35 : .65))},
+            label: link.label ? {...link.label, opacity: link.label.opacity ?? 1} : {opacity: 1},
+          } : link);
+          chart.setOption({series: origSeries.map((_, idx) => idx === prevIdx ? {[nk]: restoredNodes, [lk]: restoredLinks} : {})});
+        }
+      };
+      const applyGraphFocus = sel => {
+        if (!sel) {
+          focusSelect.value = '';
+          focusText.replaceChildren();
+          resetBtn.hidden = true;
+          if (!locked) return;
+          const prevIdx = locked.seriesIndex;
+          locked = null;
+          if (!primaryNodes.length) focusBar.hidden = true;
+          restoreSeries(prevIdx);
+          return;
+        }
+        const s = origSeries[sel.seriesIndex];
+        if (!s || (s.type !== 'graph' && s.type !== 'sankey')) return;
+        const nk = Array.isArray(s.data) ? 'data' : 'nodes';
+        const lk = Array.isArray(s.links) ? 'links' : 'edges';
+        const nodes = s[nk] || [], links = s[lk] || [];
+        const target = nodes[sel.dataIndex];
+        if (target === undefined) return;
+        if (locked && locked.seriesIndex !== sel.seriesIndex) restoreSeries(locked.seriesIndex);
+        locked = sel;
+        const targetSet = new Set(nodeIds(target, sel.dataIndex));
+        const activeKeys = new Set(targetSet);
+        let incidentCount = 0;
+        const incidentIdx = new Set();
+        links.forEach((link, li) => {
+          if (!link || typeof link !== 'object') return;
+          const src = String(link.source ?? ''), dst = String(link.target ?? '');
+          if (targetSet.has(src) || targetSet.has(dst)) {
+            incidentIdx.add(li); incidentCount++;
+            activeKeys.add(src); activeKeys.add(dst);
+          }
+        });
+        const patchedNodes = nodes.map((item, ni) => {
+          const isTarget = ni === sel.dataIndex;
+          const isActive = isTarget || nodeIds(item, ni).some(id => activeKeys.has(id));
+          const obj = item && typeof item === 'object' ? item : {name: String(item)};
+          return {
+            ...obj,
+            itemStyle: {...obj.itemStyle, opacity: isActive ? (obj.itemStyle?.opacity ?? 1) : .16, ...(isTarget ? {borderColor: '#ffffff', borderWidth: 2} : {borderColor: obj.itemStyle?.borderColor, borderWidth: obj.itemStyle?.borderWidth ?? 0})},
+            label: {...obj.label, opacity: isActive ? 1 : .22},
+          };
+        });
+        const patchedLinks = links.map((link, li) => {
+          if (!link || typeof link !== 'object') return link;
+          const isActive = incidentIdx.has(li);
+          return {
+            ...link,
+            lineStyle: {...link.lineStyle, opacity: isActive ? .95 : .08},
+            label: {...link.label, opacity: isActive ? 1 : .08},
+          };
+        });
+        chart.setOption({series: origSeries.map((_, idx) => idx === sel.seriesIndex ? {[nk]: patchedNodes, [lk]: patchedLinks} : {})});
+        const label = (target && typeof target === 'object' ? (target.name ?? target.id) : target) ?? sel.name ?? '';
+        if (sel.seriesIndex === primaryIdx) focusSelect.value = String(sel.dataIndex);
+        focusText.replaceChildren(el('strong', String(label)), document.createTextNode(` · ${incidentCount}`));
+        resetBtn.hidden = false;
+        focusBar.hidden = false;
+      };
+      focusSelect.onchange = () => {
+        if (focusSelect.value === '') applyGraphFocus(null);
+        else {
+          const di = Number(focusSelect.value);
+          const item = primaryNodes[di];
+          const nm = item && typeof item === 'object' ? (item.name ?? item.id ?? '') : String(item ?? '');
+          applyGraphFocus({seriesIndex: primaryIdx, dataIndex: di, name: nm});
+        }
+      };
+      resetBtn.onclick = () => applyGraphFocus(null);
+      const onChartClick = params => {
+        if (!params || (params.seriesType !== 'graph' && params.seriesType !== 'sankey') || params.dataType !== 'node') return;
+        if (locked && locked.seriesIndex === params.seriesIndex && locked.dataIndex === params.dataIndex) applyGraphFocus(null);
+        else applyGraphFocus({seriesIndex: params.seriesIndex, dataIndex: params.dataIndex, name: params.name});
+      };
+      chart.on('click', onChartClick);
+      cleanup.push(() => chart.off?.('click', onChartClick));
+      const zr = chart.getZr?.();
+      if (zr && typeof zr.on === 'function') {
+        const onBlank = ev => {if (!ev?.target && locked) applyGraphFocus(null);};
+        zr.on('click', onBlank);
+        cleanup.push(() => zr.off?.('click', onBlank));
+      }
+    }
     if (geographicMaps.length) {
       for (const series of seriesList) if (series.coordinateSystem === 'geo') for (const item of series.data || []) {
         const pairs = series.type === 'lines' ? item.coords : [Array.isArray(item) ? item : item.value];
@@ -477,7 +761,7 @@
   function summary(parent, page, prefix) {
     if (page.lead) {
       const lead=el('section',null,'lead');lead.id=prefix+'-finding';tone(lead,page.lead.tone);lead.append(el('h2',page.lead.text));
-      if(page.lead.value!==undefined)lead.append(el('strong',page.lead.value,'lead-value'));
+      if(page.lead.value!==undefined)lead.append(el('strong',typeof page.lead.value==='number'?CoworkNumber(page.lead.value,page.lead.unit):page.lead.value,'lead-value'));
       if(page.lead.detail)lead.append(el('p',page.lead.detail));parent.append(lead);
     }
     if(page.metrics?.length){const strip=el('section',null,'metrics');strip.id=prefix+'-metrics';

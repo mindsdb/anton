@@ -4,7 +4,9 @@
 The `verdict-eval` workflow triggers on `anton/core/session.py` (~6k lines,
 touched by most PRs) plus two LLM plumbing files. Only edits to the parts of
 those files that the verifier's *judgment* depends on need the ~100-call live
-matrix; everything else needs only the one-call truncation guard.
+matrix; everything else needs only the one-call truncation guard. The full
+scope also runs the ~150-call finish-authorization eval, so an edit to that
+check's prompt, schema or reader counts as well.
 
 "Depends on" is decided by LINE SPANS, not by grepping changed text: each
 version of each file is parsed with `ast`, the spans of the named classes,
@@ -44,6 +46,10 @@ SPAN_MARKERS: dict[str, tuple[str, ...]] = {
         "_clip_keep_cause",
         # Inlined into the transcript the verifier judges (review of #486).
         "_IMAGE_PLACEHOLDER",
+        # The finish-authorization check, which the full scope also evaluates.
+        "_FinishAuthorization",
+        "_finish_authorized",
+        "_build_finish_authorization_request",
     ),
     "anton/core/llm/client.py": (
         # The public entry points are 5-line delegators; the forced-tool-call
@@ -59,6 +65,7 @@ SPAN_MARKERS: dict[str, tuple[str, ...]] = {
 # Any change at all in these files runs the full matrix.
 ALWAYS_FULL: tuple[str, ...] = (
     "tests/test_verifier_verdict_live.py",
+    "tests/test_finish_authorization_live.py",
     "anton/core/llm/structured.py",
     ".github/scripts/verifier_eval_scope.py",
 )
