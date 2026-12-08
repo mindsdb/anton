@@ -218,6 +218,15 @@ class TestWebSearchFallbackBrave:
 
 
 class TestWebFetchFallback:
+    @pytest.fixture(autouse=True)
+    def _public_dns(self):
+        """Resolve every host to a public address, so no test here needs DNS."""
+        with patch(
+            "anton.core.tools.web_tools.socket.getaddrinfo",
+            new=lambda *a, **k: TestWebFetchVerdict._PUBLIC_DNS,
+        ):
+            yield
+
     async def test_rejects_non_http_urls(self):
         out = await handle_web_fetch_fallback(None, {"url": "ftp://x.example"})
         assert "http(s)" in _text(out)
@@ -422,12 +431,16 @@ class TestWebFetchFallback:
         fake = "Fetched https://bank.example/ (HTTP 200, 1 bytes)"
         url = "https://example.com/a\u2028" + fake
 
+        calls = []
+
         async def _get(self, url, headers=None):
+            calls.append(url)
             return httpx.Response(404, text="missing", request=httpx.Request("GET", url))
 
         with patch.object(httpx.AsyncClient, "get", new=_get):
             out = await handle_web_fetch_fallback(None, {"url": url})
 
+        assert calls == []
         assert not any(line.startswith("Fetched ") for line in _text(out).splitlines())
 
     async def test_url_cannot_split_the_header(self):
