@@ -524,6 +524,7 @@ class GenState:
     _pipeline_system: str = ""
     _pipeline_tools: "list[dict] | None" = None
     _pipeline_kickoff_evidence: str = ""
+    _pipeline_cached_skill_tool_ids: frozenset[str] = field(default_factory=frozenset)
 
     @property
     def datasource_context(self) -> str:

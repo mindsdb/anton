@@ -470,7 +470,18 @@ Every push to `staging` publishes a **release candidate** through [`.github/work
 
 ### Running the test suite
 
-CI runs four unit-test shards on separate runners while stub E2E runs alongside them. Each shard collects the full unit suite, then selects whole files using a stable hash of their repository-relative paths. Separate checkouts keep the shared scratchpad workspaces isolated. The `run-tests` check requires every shard, stub E2E and the Windows installer tests to succeed; failed or skipped jobs cannot pass the gate. Test durations are printed for the slowest 20 cases.
+Two jobs run the cases that the Linux shards skip, and a skipped case fails either job. The `native-browser` job runs on macOS: it runs the HTML lint tests with a pinned Electron binary, the launcher's refusal on a host without Landlock, and the cases that need a file system that ignores letter case. The `sandbox-packages` job installs the `scratchpad` and `app-backend` dependency groups and LibreOffice, then runs the tests that need them.
+
+Three test files call live providers, and each skips its cases when its key is missing:
+
+- `tests/test_verifier_verdict_live.py` and `tests/test_finish_authorization_live.py` run in the [verifier eval workflow](.github/workflows/verifier-eval.yml) with the repository's `MINDSHUB_API_KEY`. They run on pull requests that change the verifier, the finish-authorization check, or either eval.
+- `tests/test_web_tools_live.py` runs by hand. CI holds no Anthropic, Exa, or Brave key. Its one OpenAI key, `ANTON_OPENAI_API_KEY`, goes only to the release workflow's live E2E run. That run gates publishing, so a web-search outage there would block a release, and a pull-request workflow would hand the key to code from pull requests. Run the file with `uv run --locked --group dev pytest tests/test_web_tools_live.py -v -rs` before you change a provider's web-tool wire format. Each class runs when its key is set in the environment or the repository-root `.env`: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `EXA_API_KEY`, or `BRAVE_API_KEY`. `TestMindsPassthroughLive` stays skipped until the mdb.ai passthrough agent translates web tools, as its skip mark says. `TestWebFetchLive` needs no key and runs in the unit shards.
+
+CI runs four unit-test shards on separate runners while stub E2E runs alongside them. Each shard collects the full unit suite, then selects whole files using a stable hash of their repository-relative paths. Separate checkouts keep the shared scratchpad workspaces isolated. The `run-tests` check requires every shard, stub E2E, the `sandbox-packages` job, the `native-browser` job, and the Windows installer tests to succeed; failed or skipped jobs cannot pass the gate. Test durations are printed for the slowest 20 cases.
+
+The [PR workflow](.github/workflows/pr-tests.yml) starts a fresh suite when a PR into `staging` or `main` opens, reopens, or receives a commit. A new revision cancels older PR tests. The older commit then shows failed `run-tests` checks whose errors name the cancellation. Dependency labels and scratchpad image builds use their own workflows.
+
+On a same-repository `staging` to `main` promotion, the check can link to the complete passing [staging suite](.github/workflows/publish-staging.yml) for the same Git tree and runner classes. CI waits up to six minutes while a matching staging test group is queued or running. A group that is still incomplete after six minutes falls back to a fresh run against the PR merge commit. The fresh run starts at once if no staging run matches, if a selected staging test job failed or was canceled, if the merge tree changed, or if the PR comes from a fork. It also starts two minutes into the wait if the matching staging run has created no jobs yet, because an earlier staging run still holds the queue. The PR also runs fresh tests when the staging tests started more than seven days ago. A release, publish, or image job that fails or is canceled after the selected staging tests passed does not void them. Each selected test job must still pass.
 
 Without shard options, pytest still runs the full selected suite. To reproduce one CI shard:
 
@@ -482,11 +493,11 @@ Run indices 0 through 3 in separate checkouts to reproduce all shards concurrent
 
 ### Editing CI / workflows
 
-Anything under [`.github/`](.github/) is owned by `@mindsdb/devops` via [CODEOWNERS](.github/CODEOWNERS). PRs touching workflows, actions, or release configuration require their review before merge.
+Anything under [`.github/`](.github/) is owned by `@mindsdb/infrastructure` through an organization ruleset. PRs touching workflows, actions, or release configuration require their review before merge.
 
 ### Hotfixes / out-of-band releases
 
-If you genuinely need to release outside the normal flow (e.g. an admin hotfix), coordinate with `@mindsdb/devops` to bypass the tag ruleset. The e2e workflow's version-match guard will still verify the release tag matches `anton.__version__` and fail loudly on mismatch.
+If you genuinely need to release outside the normal flow (e.g. an admin hotfix), coordinate with `@mindsdb/infrastructure` to bypass the tag ruleset. The e2e workflow's version-match guard will still verify the release tag matches `anton.__version__` and fail loudly on mismatch.
 
 ## Diagnostics
 
