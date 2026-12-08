@@ -8903,6 +8903,10 @@ class ChatSession:
                         self._max_continuations,
                         self._turn_tool_rounds,
                     )
+                    if self._turn_cost is not None:
+                        # Not verified: without the flag this turn books like a verified pass.
+                        self._turn_cost.verification_skipped = True
+                        self._turn_cost.verifier_failure = "fast_path_verified_artifact"
                     break
                 if (
                     self._verify_min_tool_rounds >= 2
@@ -8915,6 +8919,10 @@ class ChatSession:
                         self._max_continuations,
                         self._turn_tool_rounds,
                     )
+                    if self._turn_cost is not None:
+                        # Not verified: without the flag this turn books like a verified pass.
+                        self._turn_cost.verification_skipped = True
+                        self._turn_cost.verifier_failure = "fast_path_single_action_round"
                     break
 
             # Ask the cheap coding model to self-assess completion over a compact,
