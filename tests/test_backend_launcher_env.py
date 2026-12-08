@@ -375,3 +375,12 @@ def test_a_project_dotenv_key_the_server_also_holds_reaches_a_backend(monkeypatc
     )
     assert env["SERVER_ONLY_SETTING"] == "from-the-project"
     assert "ONLY_IN_DOTENV" not in env
+
+
+def test_explicit_backend_setting_wins_over_project_and_server(monkeypatch):
+    monkeypatch.setenv("REPORTING_URL", "server")
+    env = build_backend_env(
+        {"REPORTING_URL": "launch"},
+        workspace_overlay={"REPORTING_URL": "project"},
+    )
+    assert env["REPORTING_URL"] == "launch"

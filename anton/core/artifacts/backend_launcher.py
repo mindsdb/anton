@@ -163,6 +163,25 @@ def _anton_state_pythonpath_dir() -> str:
     return str(root)
 
 
+def _resolve_backend_project_overlay(
+    parent_env: dict[str, str],
+    launch_settings: dict[str, str],
+    workspace_overlay: dict[str, str] | None,
+) -> dict[str, str]:
+    windows = sys.platform == "win32"
+    overlay = overlay_for_agent_code(launch_settings, windows=windows)
+    project_settings = overlay_for_agent_code(workspace_overlay or {}, windows=windows)
+    for key, value in project_settings.items():
+        if (
+            key not in overlay
+            and key in parent_env
+            and not key.startswith("DS_")
+            and not parent_value_passes(key, host_basics=True)
+        ):
+            overlay[key] = value
+    return overlay
+
+
 def build_backend_env(
     extra_env: dict[str, str] | None,
     ds_env: dict[str, str] | None = None,
@@ -197,14 +216,7 @@ def build_backend_env(
     overlay = dict(extra_env or {})
     if not inherit_server_env:
         env = {key: value for key, value in env.items() if not key.startswith("DS_")}
-        overlay = overlay_for_agent_code(overlay, windows=sys.platform == "win32")
-        for key, value in overlay_for_agent_code(
-            workspace_overlay or {}, windows=sys.platform == "win32"
-        ).items():
-            if key not in overlay and key in env and not key.startswith("DS_") and not parent_value_passes(
-                key, host_basics=True
-            ):
-                overlay[key] = value
+        overlay = _resolve_backend_project_overlay(env, overlay, workspace_overlay)
     # Before the strip, so a caller's DS_* survive only when ds_env is None;
     # a project .env cannot add one to a backend that declared its own.
     env.update(overlay)
