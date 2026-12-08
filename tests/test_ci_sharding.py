@@ -1,9 +1,11 @@
-"""CI shards must keep every collected test and fail the stable check on any failed job."""
+"""CI shards must keep every collected test, the jobs that run what the shards skip must fail
+on a skip, and the stable check must fail on any failed job."""
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -148,7 +150,8 @@ def test_workflow_runs_four_isolated_shards_and_concurrent_e2e(workflow: dict) -
     assert e2e["runs-on"] == "ubuntu-latest"
     assert not e2e.get("needs")
     assert any("pytest tests/e2e/" in step.get("run", "") for step in e2e["steps"])
-    assert set(jobs["run-tests"]["needs"]) == {"unit-tests", "stub-e2e", "sandbox-packages", "native-browser", "windows-installer"}
+    # Derived, not copied: a test job left out of `needs` would never block the check.
+    assert set(jobs["run-tests"]["needs"]) == set(jobs) - {"run-tests"}
     condition = str(jobs["run-tests"]["if"]).replace("${{", "").replace("}}", "").strip()
     assert condition == "always()"
 
@@ -171,6 +174,9 @@ def test_aggregate_executes_actual_gate_for_each_job_outcome(
         "BROWSER_RESULT": "${{ needs.native-browser.result }}",
         "WINDOWS_RESULT": "${{ needs.windows-installer.result }}",
     }
+    # The gate reads the result of every job it needs, and of no other job.
+    needs = workflow["jobs"]["run-tests"]["needs"]
+    assert set(gate["env"].values()) == {f"${{{{ needs.{job}.result }}}}" for job in needs}
     environment = {name: "success" for name in gate["env"]}
     if changed:
         environment[changed] = outcome
@@ -179,3 +185,116 @@ def test_aggregate_executes_actual_gate_for_each_job_outcome(
         env=environment, capture_output=True, text=True, timeout=5,
     )
     assert (result.returncode == 0) is (changed is None), result.stdout + result.stderr
+
+
+_SKIP_GATE = _ROOT / ".github/scripts/require_no_skips.py"
+
+# The cases each job exists to run. The Linux unit shards skip every one of them.
+_JOB_CASES = {
+    "native-browser": (
+        "tests/test_html_lint.py",
+        "tests/test_tool_handlers_html_lint.py",
+        "tests/test_landlock_launcher.py::test_the_launcher_refuses_where_landlock_is_unavailable",
+        "tests/test_local_venv_provisioning.py::test_case_variant_pad_names_share_one_venv_lock",
+        "tests/test_write_check.py::test_a_swapped_run_stops_when_the_step_changes_the_file_after_the_write_the_check_read"
+        "[written-again-in-another-case]",
+        "tests/test_write_check.py::test_a_project_root_given_in_another_letter_case_runs_its_scripts",
+        "tests/test_write_check.py::test_a_saved_script_run_in_a_folder_spelled_in_another_case_stays_unread",
+        "tests/test_write_check.py::test_a_saved_script_whose_own_folder_or_file_is_another_spelling_stays_unread"
+        "[in-a-folder-spelled-in-another-case]",
+    ),
+    "sandbox-packages": (
+        "tests/test_reading_files_skill.py",
+        "tests/test_image_smoke.py",
+        "tests/test_artifact_editor_ooxml.py",
+        "tests/test_artifact_verify_backend.py",
+        "tests/test_xlsx_office_check.py",
+        "tests/test_office_open_check.py",
+        "tests/test_cloud_turn_attachments.py::test_bmp_bytes_named_png_are_converted_not_shipped_as_raw",
+        "tests/test_tool_reads_under_sandbox.py::test_the_size_comes_from_the_bytes_read",
+    ),
+}
+
+
+@pytest.mark.parametrize("job", sorted(_JOB_CASES))
+def test_a_job_that_runs_what_the_shards_skip_fails_on_a_skip(workflow: dict, job: str) -> None:
+    (step,) = [step for step in workflow["jobs"][job]["steps"] if "pytest" in step.get("run", "")]
+    command = step["run"]
+    for case in _JOB_CASES[job]:
+        assert f"{case} " in command or f'"{case}"' in command, f"{job} no longer runs {case}"
+    assert " -rs " in command
+    report = re.search(r'--junitxml="([^"]+)"', command)
+    assert report, f"{job} writes no JUnit report for the skip gate to read"
+    gate = f'python3 .github/scripts/require_no_skips.py "{report.group(1)}"'
+    # The step runs under `bash -e`, so the gate runs only after pytest passes, on its report.
+    assert command.rstrip().endswith(gate)
+
+
+def test_the_native_browser_job_hands_pytest_the_pinned_electron(workflow: dict) -> None:
+    steps = [step.get("run", "") for step in workflow["jobs"]["native-browser"]["steps"]]
+    (install,) = [index for index, run in enumerate(steps) if "electron.zip" in run]
+    assert "shasum -a 256 -c -" in steps[install]
+    assert 'echo "ANTON_HTML_LINT_BROWSER=$binary" >> "$GITHUB_ENV"' in steps[install]
+    # The fresh binary's slow first page load happens in a step of its own,
+    # through the call the tests make, before any timed case.
+    (warm_up,) = [index for index, run in enumerate(steps) if "lint_html(page, cell_sandbox=None)" in run]
+    (cases,) = [index for index, run in enumerate(steps) if "pytest" in run]
+    assert install < warm_up < cases
+
+
+_GATE_CASES = """
+import pytest
+
+def test_ran():
+    pass
+
+def test_skipped():
+    pytest.skip("no browser on this host")
+
+@pytest.mark.xfail(reason="a known gap")
+def test_xfailed():
+    raise AssertionError
+"""
+
+
+@pytest.mark.parametrize(("selected", "skipped", "reason"), [
+    ("test_ran", None, None),
+    ("test_ran or test_skipped", "test_skipped", "no browser on this host"),
+    ("test_ran or test_xfailed", "test_xfailed", "a known gap"),
+], ids=["every-case-ran", "a-case-skipped", "a-case-xfailed"])
+def test_the_skip_gate_passes_only_a_report_where_every_case_ran(
+    tmp_path: Path, selected: str, skipped: str | None, reason: str | None,
+) -> None:
+    result = _skip_gate(tmp_path=tmp_path, selected=selected)
+    errors = [line for line in result.stdout.splitlines() if line.startswith("::error::")]
+    if skipped is None:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert errors == []
+    else:
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert errors == [
+            f"::error::test_gate_cases::{skipped} skipped, and this job requires every case to run: {reason}"
+        ]
+
+
+def test_the_skip_gate_fails_a_report_with_no_case(tmp_path: Path) -> None:
+    result = _skip_gate(tmp_path=tmp_path, selected="no_such_case")
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "holds no test case, so this job ran nothing" in result.stdout
+
+
+def _skip_gate(*, tmp_path: Path, selected: str) -> subprocess.CompletedProcess[str]:
+    """Run pytest on a fixture module, then the skip gate on the report pytest wrote."""
+    (tmp_path / "test_gate_cases.py").write_text(_GATE_CASES)
+    report = tmp_path / "report.xml"
+    environment = {**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
+    environment.pop("PYTEST_ADDOPTS", None)
+    subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--rootdir", str(tmp_path),
+         "--confcutdir", str(tmp_path), "-k", selected, f"--junitxml={report}", "test_gate_cases.py"],
+        cwd=tmp_path, env=environment, capture_output=True, text=True, timeout=60,
+    )
+    assert report.is_file()
+    return subprocess.run(
+        [sys.executable, str(_SKIP_GATE), str(report)], capture_output=True, text=True, timeout=10,
+    )
