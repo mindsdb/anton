@@ -91,7 +91,7 @@ jobs:
       - name: Check PowerShell release installation
         run: uv run --locked --group dev pytest tests/test_release_installers.py -k powershell -v
       - name: Check a cell's environment and confinement on Windows
-        run: uv run --locked --group dev python -X utf8 -m pytest tests/windows/ -v -rs
+        run: uv run --locked --group dev pytest tests/windows/ -v -rs
 
   # Preserve the required check name, and fail even if a dependency was skipped.
   run-tests:
