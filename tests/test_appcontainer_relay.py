@@ -66,13 +66,13 @@ def sandbox(tmp_path):
 
 def test_wrap_server_starts_the_launcher_with_both_ports(sandbox, monkeypatch):
     monkeypatch.setattr(appcontainer.sys, "platform", "win32")
-    monkeypatch.setattr(appcontainer, "_grant", lambda path, rights: None)
+    monkeypatch.setattr(appcontainer, "_grant", lambda path, rights, name: None)
     program = str(Path(sys.executable).resolve())
     argv = sandbox.wrap_server([program, "backend.py", "--port", "2"], public_port=1, inner_port=2)
     relay = str(sandbox.private_dir / "python-startup" / "_anton_relay.py")
-    assert argv[:9] == [sys.executable, "-I", "-m", "anton.core.backends.appcontainer",
-                        "--serve", "1", "2", relay, "--"]
-    assert argv[9:] == [program, "backend.py", "--port", "2"]
+    assert argv[:11] == [sys.executable, "-I", "-m", "anton.core.backends.appcontainer",
+                         "--serve", "1", "2", relay, "--container", sandbox.container_name, "--"]
+    assert argv[11:] == [program, "backend.py", "--port", "2"]
 
 
 def test_prepare_writes_the_relay_s_inner_end(sandbox):
@@ -86,8 +86,9 @@ def test_prepare_writes_the_relay_s_inner_end(sandbox):
 
 
 def test_the_launcher_refuses_a_malformed_serve(capsys):
-    assert appcontainer.main(["--serve", "x", "2", "relay.py", "--", "p"]) == 2
-    assert appcontainer.main(["--serve", "1", "2", "relay.py"]) == 2
+    assert appcontainer.main(["--serve", "x", "2", "relay.py", "--container", "c", "--", "p"]) == 2
+    assert appcontainer.main(["--serve", "1", "2", "relay.py", "--container", "c"]) == 2
+    assert appcontainer.main(["--serve", "1", "2", "relay.py", "--", "p"]) == 2
 
 
 # ----------------------------------------------------------------- in the container
@@ -193,3 +194,35 @@ def test_killing_the_launcher_ends_the_backend_and_closes_the_port(sandbox):
             return
         time.sleep(0.2)
     pytest.fail("the backend outlived the launcher")
+
+
+@windows
+async def test_anton_s_backend_launcher_serves_a_backend_from_the_container(sandbox):
+    """The path Cowork takes: launch_artifact_backend picks the ports, wraps, health-checks and records."""
+    from types import SimpleNamespace
+
+    from anton.core.artifacts.backend_launcher import launch_artifact_backend
+
+    folder = sandbox.project_dir / "artifacts" / "app"
+    folder.mkdir(parents=True)
+    (folder / "backend.py").write_text(BACKEND.replace("float(sys.argv[1])", "0.0"))
+
+    class Pool:
+        seatbelt_sandbox = sandbox
+
+        async def venv_python(self, slug):
+            return str(Path(sys.executable).resolve())
+
+        async def get_or_create(self, slug):
+            return SimpleNamespace()
+
+    tracked: dict = {}
+    result = await launch_artifact_backend(
+        slug="app", artifact_folder=folder, scratchpad_pool=Pool(), tracked_backends=tracked, ds_env={},
+    )
+    assert isinstance(result, dict), result
+    try:
+        assert get(result["port"]).isdigit()
+    finally:
+        result["proc"].kill()
+        await result["proc"].wait()

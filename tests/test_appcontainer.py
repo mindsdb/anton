@@ -8,6 +8,7 @@ platform.
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 import subprocess
 import sys
@@ -83,12 +84,13 @@ def test_wrap_starts_the_launcher_in_isolated_mode(layout, monkeypatch):
     sandbox, *_ = layout
     granted = []
     monkeypatch.setattr(appcontainer.sys, "platform", "win32")
-    monkeypatch.setattr(appcontainer, "_grant", lambda path, rights: granted.append((path, rights)))
+    monkeypatch.setattr(appcontainer, "_grant", lambda path, rights, name: granted.append((path, rights, name)))
     program = str(Path(sys.executable).resolve())
     argv = sandbox.wrap([program, "-c", "pass"])
-    assert argv[:5] == [sys.executable, "-I", "-m", "anton.core.backends.appcontainer", "--"]
-    assert argv[5:] == [program, "-c", "pass"]
-    assert granted and all(rights == "RX" for _, rights in granted)
+    assert argv[:7] == [sys.executable, "-I", "-m", "anton.core.backends.appcontainer",
+                        "--container", sandbox.container_name, "--"]
+    assert argv[7:] == [program, "-c", "pass"]
+    assert granted and all(rights == "RX" and name == sandbox.container_name for _, rights, name in granted)
 
 
 def test_a_venv_program_gets_the_startup_hook(tmp_path):
@@ -110,16 +112,53 @@ def test_the_hook_does_nothing_outside_the_container(monkeypatch):
     assert real_os.mkdir is before
 
 
-def test_a_venv_program_gets_its_base_python_granted(tmp_path):
+def test_a_venv_outside_the_grants_gets_its_base_python_granted(tmp_path):
     venv = tmp_path / "venv"
     (venv / "Scripts").mkdir(parents=True)
     (venv / "pyvenv.cfg").write_text("home = C:\\Python312\ninclude-system-site-packages = false\n")
-    assert appcontainer._program_dirs(venv / "Scripts" / "python.exe") == [venv, Path("C:\\Python312")]
+    dirs = appcontainer._program_dirs(venv / "Scripts" / "python.exe", writable=(tmp_path / "project",))
+    assert dirs[-2:] == [venv, Path("C:\\Python312")]
+
+
+def test_a_venv_agent_code_can_write_never_names_a_grant(layout):
+    """A cell can rewrite its venv's pyvenv.cfg, so its `home` must not widen the container's reads."""
+    sandbox, project, _, denied = layout
+    venv = project / ".anton" / "scratchpad-venvs" / "pad"
+    (venv / "Scripts").mkdir(parents=True)
+    (venv / "pyvenv.cfg").write_text(f"home = {denied}\n")
+    dirs = appcontainer._program_dirs(venv / "Scripts" / "python.exe", writable=(project, sandbox.private_dir))
+    assert dirs == [Path(sys.base_prefix), Path(sys.prefix), Path(sys.executable).parent]
+
+
+def test_each_account_has_a_container_of_its_own(tmp_path):
+    def sandbox(home):
+        (home / "project").mkdir(parents=True)
+        return AppContainerSandbox(project_dir=home / "project", private_dir=home / "private",
+                                   denied_roots=(tmp_path / "elsewhere",))
+
+    first, second = sandbox(tmp_path / "a"), sandbox(tmp_path / "b")
+    assert first.container_name != second.container_name
+    (tmp_path / "a" / "other-project").mkdir()
+    same_account = AppContainerSandbox(project_dir=tmp_path / "a" / "other-project", private_dir=tmp_path / "a" / "private",
+                                       denied_roots=(tmp_path / "elsewhere",))
+    assert same_account.container_name == first.container_name
+    assert first.container_name.startswith(appcontainer.CONTAINER_NAME) and len(first.container_name) <= 64
+
+
+def test_a_host_tool_reads_only_what_the_container_can(layout, tmp_path):
+    sandbox, project, _, denied = layout
+    pictures = tmp_path / "Pictures"
+    pictures.mkdir()
+    (pictures / "me.png").write_bytes(b"png")
+    assert sandbox.allows_read(project / "data.csv")
+    assert not sandbox.allows_read(pictures / "me.png")
+    assert not sandbox.allows_read(denied / ".master_key")
 
 
 def test_the_launcher_refuses_an_empty_command(capsys):
     assert appcontainer.main([]) == 2
-    assert appcontainer.main(["--"]) == 2
+    assert appcontainer.main(["--container", "c", "--"]) == 2
+    assert appcontainer.main(["--", "program"]) == 2
 
 
 # ----------------------------------------------------------------- in the container
@@ -356,3 +395,38 @@ def test_a_package_with_a_build_step_installs_with_uv(layout):
     check = subprocess.run(sandbox.wrap([str(python), "-c", "import six; print(six.__version__)"]),
                            capture_output=True, text=True, cwd=project, env=env)
     assert check.stdout.strip() == "1.16.0", check.stderr
+
+
+@windows
+async def test_a_real_cell_runs_in_the_container(layout):
+    """Through the runtime Cowork uses, not a bare interpreter: the venv, the boot script and the cell."""
+    from anton.core.backends.local import LocalScratchpadRuntime
+
+    sandbox, project, _, denied = layout
+    pad = LocalScratchpadRuntime(
+        "appcontainer", coding_provider="openai", coding_model="", coding_api_key="", coding_base_url="",
+        workspace_path=project, seatbelt_sandbox=sandbox,
+    )
+    await pad.start()
+    try:
+        cell = await pad.execute(textwrap.dedent(f"""
+            import csv, json, pathlib, tempfile
+            report = {{}}
+            rows = list(csv.reader(open({str(project / "data.csv")!r})))
+            report["analyze project"] = sum(int(r[0]) for r in rows[1:])
+            pathlib.Path({str(project / "out.txt")!r}).write_text("ok")
+            with tempfile.TemporaryDirectory() as folder:
+                (pathlib.Path(folder) / "t").write_text("ok")
+            try:
+                open({str(denied / ".master_key")!r}).read()
+                report["read key"] = "allowed"
+            except OSError:
+                report["read key"] = "refused"
+            print(json.dumps(report))
+        """))
+        assert cell.error is None, cell.error
+        assert json.loads(cell.stdout.strip().splitlines()[-1]) == {"analyze project": 4, "read key": "refused"}
+        assert (project / "out.txt").read_text() == "ok"
+        assert pad._verify_venv_python()
+    finally:
+        await pad.close()

@@ -826,3 +826,58 @@ def test_a_seatbelt_pad_reads_venv_files_without_following_links(tmp_path):
     runtime._installed_packages = set()
     runtime._load_requirements()
     assert runtime._installed_packages == {"somepkg"}
+
+
+# ── venv creation ────────────────────────────────────────────────────────────
+
+
+def test_a_seatbelt_pad_creates_its_venv_through_the_sandbox(tmp_path, monkeypatch):
+    """The venv sits where a running cell can relink a folder, so the create runs confined."""
+    from anton.core.backends.local import LocalScratchpadRuntime
+
+    wrapped = []
+
+    class Recording:
+        def prepare(self):
+            pass
+
+        def wrap(self, argv):
+            wrapped.append(list(argv))
+            return list(argv)
+
+        def child_env(self, env):
+            return dict(env)
+
+    pad = LocalScratchpadRuntime(
+        name="probe", _venvs_base=tmp_path / "venvs", coding_provider="anthropic", coding_model="",
+        coding_api_key="", coding_base_url="", seatbelt_sandbox=Recording(),
+    )
+    monkeypatch.setattr(pad, "_find_uv", lambda: None)
+    monkeypatch.setattr(pad, "_add_windows_firewall_rule", lambda: None)
+    pad._create_venv()
+    assert wrapped and wrapped[0][:3] == [sys.executable, "-m", "venv"]
+    assert os.path.isfile(pad._venv_python)
+
+
+@darwin
+def test_a_redirected_venv_create_cannot_clear_a_folder_outside_the_sandbox(layout, monkeypatch):
+    """Even past the link checks, a create sent elsewhere by a swapped folder stays confined."""
+    from anton.core.backends import local
+
+    victim = layout.other / "victim"
+    victim.mkdir()
+    (victim / "keep.txt").write_text("MARKER-keep")
+    venvs = layout.project / ".anton" / "scratchpad-venvs"
+    venvs.mkdir(parents=True)
+    (venvs / "probe").symlink_to(victim)
+    pad = local.LocalScratchpadRuntime(
+        name="probe", _venvs_base=venvs, coding_provider="anthropic", coding_model="",
+        coding_api_key="", coding_base_url="", seatbelt_sandbox=layout.sandbox,
+    )
+    # Stand in for a cell that swaps the folder after the checks have passed.
+    monkeypatch.setattr(local, "make_dirs_nofollow", lambda root, path: None)
+    monkeypatch.setattr(pad, "_venv_path", lambda: venvs / "probe")
+    monkeypatch.setattr(pad, "_find_uv", lambda: None)
+    with pytest.raises(RuntimeError):
+        pad._create_venv()
+    assert (victim / "keep.txt").read_text() == "MARKER-keep"

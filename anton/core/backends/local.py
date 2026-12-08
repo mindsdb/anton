@@ -946,27 +946,27 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
 
         uv = self._uv()
         if uv:
+            argv = [uv, "venv", self._venv_dir, "--python", sys.executable, "--system-site-packages", "--quiet"]
+        elif self._seatbelt_sandbox is not None:
+            argv = [sys.executable, "-m", "venv", "--system-site-packages", "--without-pip", "--clear",
+                    "--copies" if sys.platform == "win32" else "--symlinks", self._venv_dir]
+        else:
+            argv = []
+        if argv:
+            # Under the desktop sandbox the create runs confined too: the venv
+            # sits in the workspace, where a running cell could swap a folder
+            # for a link between the checks above and the write, and only a
+            # confined create keeps a redirected write inside the sandbox.
+            argv, env = self._confined(argv, self._unsandboxed_check_env() if self._seatbelt_sandbox else None)
             try:
-                _sp.run(
-                    [
-                        uv,
-                        "venv",
-                        self._venv_dir,
-                        "--python",
-                        sys.executable,
-                        "--system-site-packages",
-                        "--quiet",
-                    ],
-                    check=True,
-                    capture_output=True,
-                    timeout=30,
-                )
+                _sp.run(argv, check=True, capture_output=True, timeout=60, env=env)
             except (_sp.CalledProcessError, _sp.TimeoutExpired) as exc:
                 # CalledProcessError/TimeoutExpired.__str__ omits the captured
-                # stderr, so uv's actual reason (bad --python, disk full) was
+                # stderr, so the actual reason (bad --python, disk full) was
                 # never seen — only "returned non-zero exit status N".
                 stderr = (exc.stderr or b"").decode("utf-8", errors="replace").strip()
-                raise RuntimeError(f"uv venv failed: {stderr}" if stderr else str(exc)) from exc
+                tool = "uv venv" if uv else "venv"
+                raise RuntimeError(f"{tool} failed: {stderr}" if stderr else str(exc)) from exc
         else:
             # symlinks=False is venv.create()'s own default on every platform
             # (only the `python -m venv` CLI defaults it per-OS); a copied
@@ -1326,7 +1326,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         await self._run_venv_work(self._ensure_venv)
 
         policy = self._cell_sandbox
-        if policy is None:
+        if policy is None and self._seatbelt_sandbox is None:
             boot_code = _read_boot_script()
             fd, path = tempfile.mkstemp(suffix=".py", prefix="anton_scratchpad_")
             os.write(fd, boot_code.encode("utf-8"))
@@ -1336,7 +1336,8 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         else:
             # The installed copy, with -P: a temp copy would put the shared
             # temp folder first on the cell's sys.path, and the script's own
-            # folder would shadow top-level names.
+            # folder would shadow top-level names. A desktop sandbox also may
+            # not reach the server's temp folder (Windows' AppContainer can't).
             argv = [self._venv_python, "-P", str(_BOOT_SCRIPT_PATH)]
 
         # Force UTF-8 in the child (ENG-824).
