@@ -1836,7 +1836,7 @@ def _result_shell(state: GenState, *, built: bool = False) -> dict:
                 "node": s.node,
                 "outcome": s.outcome,
                 **(
-                    {"detail": s.detail[:200]}
+                    {"detail": s.detail}
                     if s.detail and s.outcome not in ("done", "ok", "skipped")
                     else {}
                 ),

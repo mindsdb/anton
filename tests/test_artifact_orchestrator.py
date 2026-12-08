@@ -2708,3 +2708,16 @@ async def test_a_reachable_backend_keeps_its_port_and_url(tmp_path: Path, monkey
     assert [r.detail for r in st.trace if r.node == "verify_fullstack"] == ["port 5000"]
     shell = orchestrator._result_shell(st)
     assert shell["url"] == "http://127.0.0.1:5000" and shell["port"] == 5000
+
+
+def test_a_failed_step_keeps_its_whole_detail_in_the_result(tmp_path: Path):
+    """A failed step's detail is often the agent's only clue for the repair."""
+    st = _state(tmp_path, artifact_type="html-app")
+    reason = "verify_frontend: " + "missing element #chart; " * 40
+    st.record("verify_frontend", "failed", reason)
+    st.record("build", "done", "wrote index.html")
+
+    trace = {row["node"]: row for row in orchestrator._result_shell(st)["trace"]}
+
+    assert trace["verify_frontend"]["detail"] == reason
+    assert "detail" not in trace["build"]
