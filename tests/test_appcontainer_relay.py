@@ -67,6 +67,7 @@ def sandbox(tmp_path):
 def test_wrap_server_starts_the_launcher_with_both_ports(sandbox, monkeypatch):
     monkeypatch.setattr(appcontainer.sys, "platform", "win32")
     monkeypatch.setattr(appcontainer, "_grant", lambda path, rights, name: None)
+    monkeypatch.setattr(appcontainer, "_grant_one", lambda path, ace, name: None)
     program = str(Path(sys.executable).resolve())
     argv = sandbox.wrap_server([program, "backend.py", "--port", "2"], public_port=1, inner_port=2)
     relay = str(sandbox.private_dir / "python-startup" / "_anton_relay.py")
