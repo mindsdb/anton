@@ -758,6 +758,8 @@ def test_the_error_body_is_split_into_its_two_levels():
     # The plan stops' fields sit at the top level of the wire body, beside `error`.
     plan = ProviderErrorBody.parse({"window": "5h", "required_tier": "pro", "error": {"window": "7d"}})
     assert (plan.top.window, plan.top.required_tier, plan.envelope.window) == ("5h", "pro", "7d")
+    balance = ProviderErrorBody.parse({"balance_use": "off", "error": {"balance_use": "on"}})
+    assert (balance.top.balance_use, balance.envelope.balance_use) == ("off", "on")
     # Anything but a dict parses as empty, and so does a non-object `error`.
     for junk in (None, "<html>402</html>", [{"code": "wallet_empty"}], {"error": "denied"}):
         parsed = ProviderErrorBody.parse(junk)
@@ -1475,6 +1477,92 @@ def test_a_required_tier_that_is_not_an_identifier_is_dropped(raw):
     with pytest.raises(ModelNotInTierError) as err:
         _raise_for_status_error(exc, "sonnet")
     assert err.value.required_tier is None
+
+
+_WINDOW_BALANCE_USE_CTA = (
+    "Turn on balance use in Billing at https://console.mindshub.ai/settings/organization/billing "
+    "to keep going at API rates, or wait for it to reset."
+)
+_TIER_BALANCE_USE_CTA = (
+    "Upgrade your plan, or turn on balance use in Billing at "
+    "https://console.mindshub.ai/settings/organization/billing to keep going at API rates."
+)
+
+
+# With balance use off, the plan stops carry `balance_use` and point at the setting.
+
+def test_a_plan_window_stop_with_balance_use_off_points_at_the_setting():
+    exc = _sdk_error(
+        429,
+        json_body={"error": {"code": "window_allowance_exhausted"},
+                   "window": "5h", "balance_use": "off"},
+    )
+    assert "balance_use" not in exc.body  # the premise: the SDK dropped the top level
+    with pytest.raises(WindowAllowanceExhaustedError) as err:
+        _raise_for_status_error(exc, "sonnet")
+    assert err.value.balance_use == "off"
+    assert str(err.value) == (
+        f"Server returned 429: your MindsHub plan's 5-hour allowance is used up. "
+        f"{_WINDOW_BALANCE_USE_CTA}"
+    )
+
+
+def test_a_model_tier_stop_with_balance_use_off_points_at_the_setting():
+    exc = _sdk_error(
+        403,
+        json_body={"error": {"code": "model_not_in_tier"},
+                   "required_tier": "pro", "balance_use": "off"},
+    )
+    with pytest.raises(ModelNotInTierError) as err:
+        _raise_for_status_error(exc, "sonnet")
+    assert err.value.balance_use == "off"
+    assert str(err.value) == (
+        f"Server returned 403: your MindsHub plan does not cover this model; "
+        f"it needs Pro. {_TIER_BALANCE_USE_CTA}"
+    )
+
+
+def test_balance_use_is_read_inside_the_error_envelope():
+    exc = _sdk_error(429, json_body={"error": {"code": "window_allowance_exhausted",
+                                               "balance_use": "off"}})
+    assert exc.body.get("balance_use") == "off"  # the envelope survives the SDK
+    with pytest.raises(WindowAllowanceExhaustedError) as err:
+        _raise_for_status_error(exc, "sonnet")
+    assert err.value.balance_use == "off"
+
+
+def test_the_anthropic_twin_reads_balance_use_too():
+    exc = _anthropic_sdk_error(
+        403,
+        json_body={"type": "error",
+                   "error": {"type": "permission_error", "message": "denied",
+                             "balance_use": "off"}},
+        headers={"X-MindsHub-Reason": "model_not_in_tier"},
+    )
+    with pytest.raises(ModelNotInTierError) as err:
+        _raise_anthropic(exc, model="claude-sonnet")
+    assert err.value.balance_use == "off"
+    assert _TIER_BALANCE_USE_CTA in str(err.value)
+
+
+@pytest.mark.parametrize("raw", ["on", "OFF", "", False, ["off"], None])
+def test_a_balance_use_other_than_off_is_ignored(raw):
+    body = {"error": {"code": "window_allowance_exhausted"}}
+    if raw is not None:
+        body["balance_use"] = raw
+    exc = _sdk_error(429, json_body=body)
+    with pytest.raises(WindowAllowanceExhaustedError) as err:
+        _raise_for_status_error(exc, "sonnet")
+    assert err.value.balance_use is None
+    assert str(err.value).endswith(_WINDOW_CTA)
+
+
+def test_balance_use_off_on_another_billing_stop_is_not_carried():
+    exc = _sdk_error(402, json_body={"error": {"code": "wallet_empty"}, "balance_use": "off"})
+    with pytest.raises(WalletEmptyError) as err:
+        _raise_for_status_error(exc, "sonnet")
+    assert not hasattr(err.value, "balance_use")
+    assert str(err.value).endswith(_BILLING_CTA)
 
 
 @pytest.mark.parametrize("code,status", [
