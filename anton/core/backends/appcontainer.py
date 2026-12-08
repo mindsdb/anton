@@ -12,9 +12,9 @@ What a process in the container reaches, measured on windows-latest (ENG-4908):
   execute in ``read_only_dirs``, ``attachment_dirs`` and the server's own
   Python. Each is granted to the container's SID once per server
   (``prepare``/``wrap``). The grant is an inheritable ACE on the folder, and
-  it stays there after the server exits. Each Cowork account has a container
-  of its own, keyed by its private folder, so one account's grants never
-  reach another account's code;
+  it stays there after the server exits. Each project has a container of its
+  own, and a private folder of its own below the account's, so the grants one
+  project's code holds never reach another project's or another account's;
 - what Windows grants every AppContainer: the system folders, Program Files,
   the registry's machine keys. Nothing in the person's profile: not Cowork's
   data homes or Electron's user data, not Documents, and not the Credential
@@ -218,29 +218,81 @@ if _sys.platform == "win32" and "ANTON_APPCONTAINER_VOLUMES" in _os.environ and 
             raise
 
     _nt._getfinalpathname = _ntpath._getfinalpathname = _getfinalpathname
+
+    # pip builds a package in a process whose PYTHONPATH it sets itself, so
+    # this hook misses it there; a .pth in the venv reaches it. Written here,
+    # in the container, so a link planted in the venv leads only where agent
+    # code could write anyway. A venv the container can't write is left alone.
+    if _sys.prefix != _sys.base_prefix:
+        _site = _os.path.join(_sys.prefix, "Lib", "site-packages")
+
+        def _put(path, text):
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    if fh.read() == text:
+                        return
+            except OSError:
+                pass
+            part = "%s.%d" % (path, _os.getpid())
+            with open(part, "w", encoding="utf-8") as fh:
+                fh.write(text)
+            _os.replace(part, path)
+
+        try:
+            with open(__file__, encoding="utf-8") as _fh:
+                _put(_os.path.join(_site, "_anton_appcontainer_hook.py"), _fh.read())
+            _put(_os.path.join(_site, "_anton_appcontainer_hook.pth"), "import _anton_appcontainer_hook\\n")
+        except OSError:
+            pass
 """
 
 #: The environment variable that carries "C:=\\Device\\HarddiskVolume3;..." into the container.
 VOLUMES_ENV = "ANTON_APPCONTAINER_VOLUMES"
 
+#: In the account's private folder, beside the projects' own: the container
+#: reads it and can't write it, so the server's writes there can't be redirected.
 STARTUP_DIR = "python-startup"
 
-#: The same hook, installed into the program's venv. pip builds a package in a
-#: process whose PYTHONPATH it sets itself, so the hook on PYTHONPATH doesn't
-#: reach it; a venv's .pth files run in every process that uses the venv. The
-#: hook does nothing outside the container: only the launcher sets VOLUMES_ENV.
+#: Each project's private folder, below the account's.
+PROJECTS_DIR = "projects"
+
+#: The hook's name in a venv, where the hook puts a copy of itself.
 VENV_HOOK = "_anton_appcontainer_hook"
+
+
+def _project_key(project_dir: Path) -> str:
+    return hashlib.sha256(os.path.normcase(str(project_dir)).encode("utf-8")).hexdigest()[:16]
 
 
 class AppContainerSandbox(SeatbeltSandbox):
     """The folders one session's agent code may reach on a Windows desktop."""
 
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        # Grants stay on a container's SID for good, so one shared by two
+        # projects would let each reach the other's folders and attachments.
+        # The container and its writable private folder are the project's own.
+        key = _project_key(self.project_dir)
+        if (self.private_dir.name, self.private_dir.parent.name) != (key, PROJECTS_DIR):
+            private = self.private_dir / PROJECTS_DIR / key
+            object.__setattr__(self, "private_dir", private)
+            object.__setattr__(self, "_writable", (self.project_dir, private))
+
     def profile(self) -> str:
         raise NotImplementedError("an AppContainer has no profile text; its grants are ACLs")
 
     @property
+    def account_dir(self) -> Path:
+        """The private folder the host passed, which holds every project's."""
+        return self.private_dir.parents[1]
+
+    @property
+    def startup_dir(self) -> Path:
+        return self.account_dir / STARTUP_DIR
+
+    @property
     def container_name(self) -> str:
-        """This account's container: one per private folder, which is one per Cowork account."""
+        """This project's container, in this account: one per project private folder."""
         key = os.path.normcase(os.path.abspath(self.private_dir))
         return f"{CONTAINER_NAME}.{hashlib.sha256(key.encode('utf-8')).hexdigest()[:16]}"
 
@@ -256,19 +308,19 @@ class AppContainerSandbox(SeatbeltSandbox):
         # nothing outside the container cleans up. Python reads TMPDIR first;
         # the others are for everything else.
         child["TEMP"] = child["TMP"] = child["TMPDIR"]
-        startup = str(self.private_dir / STARTUP_DIR)
+        startup = str(self.startup_dir)
         child["PYTHONPATH"] = os.pathsep.join(p for p in (startup, child.get("PYTHONPATH", "")) if p)
         return child
 
     def prepare(self) -> None:
         super().prepare()
-        startup = self.private_dir / STARTUP_DIR
+        startup = self.startup_dir
         startup.mkdir(exist_ok=True)
         (startup / "sitecustomize.py").write_text(SITECUSTOMIZE, encoding="utf-8")
         (startup / INNER_RELAY_NAME).write_text(INNER_RELAY, encoding="utf-8")
         if sys.platform != "win32":
             raise SeatbeltUnavailable("AppContainer confinement needs Windows, so agent code was not started")
-        grants = [(self.project_dir, FULL), (self.private_dir, FULL)]
+        grants = [(self.project_dir, FULL), (self.private_dir, FULL), (startup, READ)]
         grants += [(path, READ) for path in (*self.read_only_dirs, *self.attachment_dirs)]
         for path, rights in grants:
             _grant(path, rights, self.container_name)
@@ -290,7 +342,6 @@ class AppContainerSandbox(SeatbeltSandbox):
         # install that is the checkout, so the container may list it, this
         # folder only, and read nothing in it beyond the package.
         _grant_one(ANTON_PACKAGE.parent, f"({READ})", self.container_name)
-        _install_venv_hook(Path(target[0]))
         # -I: the launcher runs outside the container, so nothing in the agent's
         # environment or working folder may change what Python it imports.
         return [sys.executable, "-I", "-m", __name__, "--container", self.container_name, "--", *target]
@@ -333,18 +384,6 @@ def _program_dirs(program: Path, writable: Sequence[Path]) -> list[Path]:
             # The base python.exe's folder, which holds its standard library too.
             dirs.append(Path(value.strip()))
     return dirs
-
-
-def _install_venv_hook(program: Path) -> None:
-    """Put the startup hook in ``program``'s venv, when it is one."""
-    venv = program.parent.parent
-    site = venv / "Lib" / "site-packages"
-    if not (venv / "pyvenv.cfg").is_file() or not site.is_dir():
-        return
-    module = site / f"{VENV_HOOK}.py"
-    if not module.is_file() or module.read_text(encoding="utf-8") != SITECUSTOMIZE:
-        module.write_text(SITECUSTOMIZE, encoding="utf-8")
-        (site / f"{VENV_HOOK}.pth").write_text(f"import {VENV_HOOK}\n", encoding="utf-8")
 
 
 def _grant(path: Path, rights: str, name: str) -> None:

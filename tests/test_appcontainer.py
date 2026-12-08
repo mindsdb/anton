@@ -51,8 +51,8 @@ def test_a_pool_carrying_one_is_read_as_the_desktop_sandbox(layout):
 def test_temp_points_at_the_private_folder(layout):
     sandbox, _, private, _ = layout
     env = sandbox.child_env({"PATH": "x"})
-    assert env["TMPDIR"] == env["TEMP"] == env["TMP"] == str(private / "tmp")
-    assert env["PIP_CACHE_DIR"] == str(private / "pip-cache")
+    assert env["TMPDIR"] == env["TEMP"] == env["TMP"] == str(sandbox.private_dir / "tmp")
+    assert env["PIP_CACHE_DIR"] == str(sandbox.private_dir / "pip-cache")
 
 
 def test_every_python_in_the_container_loads_the_temp_folder_hook(layout):
@@ -97,14 +97,25 @@ def test_wrap_starts_the_launcher_in_isolated_mode(layout, monkeypatch):
     assert listed == [(appcontainer.ANTON_PACKAGE.parent, "(RX)", sandbox.container_name)]
 
 
-def test_a_venv_program_gets_the_startup_hook(tmp_path):
-    venv = tmp_path / "venv"
+def test_wrap_writes_nothing_into_the_program_s_venv(layout, monkeypatch):
+    """A venv agent code can write may hold a planted link: the server never writes there."""
+    sandbox, project, _, _ = layout
+    monkeypatch.setattr(appcontainer.sys, "platform", "win32")
+    monkeypatch.setattr(appcontainer, "_grant", lambda path, rights, name: None)
+    monkeypatch.setattr(appcontainer, "_grant_one", lambda path, ace, name: None)
+    venv = project / ".venv"
     site = venv / "Lib" / "site-packages"
     site.mkdir(parents=True)
     (venv / "pyvenv.cfg").write_text("home = C:\\Python312\n")
-    appcontainer._install_venv_hook(venv / "Scripts" / "python.exe")
-    assert (site / "_anton_appcontainer_hook.pth").read_text() == "import _anton_appcontainer_hook\n"
-    assert (site / "_anton_appcontainer_hook.py").read_text() == appcontainer.SITECUSTOMIZE
+    sandbox.wrap([str(venv / "Scripts" / "python.exe"), "-c", "pass"])
+    assert list(site.iterdir()) == []
+
+
+def test_the_startup_hook_lives_where_the_container_cannot_write(layout):
+    sandbox, _, private, _ = layout
+    assert sandbox.startup_dir == private / appcontainer.STARTUP_DIR
+    assert not any(appcontainer._inside(sandbox.startup_dir, grant) for grant in sandbox._writable)
+    assert sandbox.child_env({})["PYTHONPATH"] == str(sandbox.startup_dir)
 
 
 def test_the_hook_does_nothing_outside_the_container(monkeypatch):
@@ -135,18 +146,23 @@ def test_a_venv_agent_code_can_write_never_names_a_grant(layout):
                     Path(appcontainer.__file__).resolve().parents[2]]
 
 
-def test_each_account_has_a_container_of_its_own(tmp_path):
-    def sandbox(home):
-        (home / "project").mkdir(parents=True)
-        return AppContainerSandbox(project_dir=home / "project", private_dir=home / "private",
+def test_each_project_has_a_container_of_its_own(tmp_path):
+    """A container's grants stay on its SID, so a shared one would let projects reach each other."""
+    def sandbox(account, project):
+        (tmp_path / account / project).mkdir(parents=True, exist_ok=True)
+        return AppContainerSandbox(project_dir=tmp_path / account / project, private_dir=tmp_path / account / "private",
                                    denied_roots=(tmp_path / "elsewhere",))
 
-    first, second = sandbox(tmp_path / "a"), sandbox(tmp_path / "b")
-    assert first.container_name != second.container_name
-    (tmp_path / "a" / "other-project").mkdir()
-    same_account = AppContainerSandbox(project_dir=tmp_path / "a" / "other-project", private_dir=tmp_path / "a" / "private",
-                                       denied_roots=(tmp_path / "elsewhere",))
-    assert same_account.container_name == first.container_name
+    first, other_project, other_account = sandbox("a", "p"), sandbox("a", "q"), sandbox("b", "p")
+    names = {s.container_name for s in (first, other_project, other_account)}
+    privates = {s.private_dir for s in (first, other_project, other_account)}
+    assert len(names) == len(privates) == 3
+    assert other_project.private_dir.parent == first.private_dir.parent == tmp_path / "a" / "private" / "projects"
+    assert sandbox("a", "p").container_name == first.container_name
+    # Built again from its own fields, it is the same sandbox.
+    again = AppContainerSandbox(project_dir=first.project_dir, private_dir=first.private_dir,
+                                denied_roots=first.denied_roots)
+    assert (again.private_dir, again.container_name) == (first.private_dir, first.container_name)
     assert first.container_name.startswith(appcontainer.CONTAINER_NAME) and len(first.container_name) <= 64
 
 
@@ -325,6 +341,58 @@ def test_the_null_device_works_in_the_container(layout):
         print("ok")
     """)
     assert result.stdout.split() == ["0", "''", "ok"], result.stdout + result.stderr
+
+
+@windows
+def test_a_second_project_cannot_reach_the_first(tmp_path):
+    """Project A's grants stay on its container; project B's cell must not hold them."""
+    private, denied = tmp_path / "private", tmp_path / "cowork-home"
+    first, second, attached = tmp_path / "first", tmp_path / "second", tmp_path / "attached"
+    for folder in (private, denied, first, second, attached):
+        folder.mkdir()
+    (first / "notes.txt").write_text("first project")
+    (attached / "invoice.pdf").write_text("attachment")
+    sandbox_a = AppContainerSandbox(project_dir=first, private_dir=private, denied_roots=(denied,),
+                                    attachment_dirs=(attached,))
+    sandbox_b = AppContainerSandbox(project_dir=second, private_dir=private, denied_roots=(denied,))
+    assert run_cell(sandbox_a, "print(open('notes.txt').read())").stdout.strip() == "first project"
+    result = run_cell(sandbox_b, f"""
+        def attempt(step):
+            try:
+                step()
+                return "allowed"
+            except PermissionError:
+                return "refused"
+        print(attempt(lambda: open({str(first / "notes.txt")!r}).read()),
+              attempt(lambda: open({str(first / "planted.txt")!r}, "w").write("x")),
+              attempt(lambda: open({str(attached / "invoice.pdf")!r}).read()),
+              attempt(lambda: open({str(sandbox_a.private_dir / "tmp" / "x")!r}, "w").write("x")),
+              attempt(lambda: open({str(sandbox_b.startup_dir / "sitecustomize.py")!r}, "a").write("x")))
+    """)
+    assert result.stdout.split() == ["refused"] * 5, result.stdout + result.stderr
+    assert not (first / "planted.txt").exists()
+
+
+@windows
+def test_a_link_planted_in_the_venv_leads_nowhere_new(layout, tmp_path):
+    """The hook installs itself from inside the container, so a junction there writes only where a cell could."""
+    sandbox, project, _, _ = layout
+    venv = project / ".venv"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    site = venv / "Lib" / "site-packages"
+    import shutil
+
+    shutil.rmtree(site)
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(site), str(outside)], check=True, capture_output=True)
+    sandbox.prepare()
+    import os
+
+    result = subprocess.run(sandbox.wrap([str(venv / "Scripts" / "python.exe"), "-c", "print('ran')"]),
+                            capture_output=True, text=True, cwd=project, env=sandbox.child_env(dict(os.environ)))
+    assert result.stdout.strip() == "ran", result.stderr
+    assert list(outside.iterdir()) == []
 
 
 @windows
