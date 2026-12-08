@@ -11,8 +11,11 @@ SYSTEM = """Build the user's complete static artifact using the provided present
 Return only JavaScript, without HTML, markdown or commentary. The host supplies all CSS, library
 loading, sizing, phone reflow and the exact source JSON at window.ARTIFACT_DATA. Do not reproduce
 source arrays or invent figures. The source contract below shows actual paths and runtime values.
-If the request needs an interface, library or feature this API cannot express faithfully, return
-exactly USE_HTML_WRITER. The ordinary HTML writer will handle it. Never omit a requirement to fit.
+Prefer CoworkPage for all dashboards, charts, Gantt/timeline views, network/flow diagrams (ECharts
+graph/sankey with built-in click-a-node link highlighting), route/point maps, globes, and
+filterable/expandable tables. Return USE_HTML_WRITER only if the request genuinely requires custom
+interactive widgets this API cannot express (such as editable form calculators or non-globe 3D
+scenes). Never omit a requirement to fit.
 
 Use `await CoworkPage(config)`. API:
 config = {title, lang:'en' (the user's language code), subtitle?, overview?:{lead?,metrics?}, emptyText?, loadingText?, errorText?, controls?:[
@@ -22,25 +25,40 @@ Without controls, omit render and put lead, metrics, sections directly on config
 overview stays visible while controls change the sections. Use it for measures that remain true in every control state, including headline totals across requested areas when tabs split the detail views.
 lead = {text: exact scoped finding, value?:formatted value, detail?:context, tone?:'warning'|'danger'|'good'}.
 metrics = [{label,value,unit?,detail?,tone?}]. Use up to four supporting metrics; put additional
-requested measures in readable details. All source values and units must remain correct.
+requested measures in readable details. Numeric values format automatically via CoworkNumber(value,unit);
+pass raw numbers with unit rather than pre-formatted strings where practical.
 CoworkNumber(value,unit?,languageCode?) formats exact numeric values; currency units are ISO
 codes only when supplied by the source; '%' expects a percentage value such as 23.5. Null is unknown.
 sections are any of:
 - {type:'chart',title,caption?,option: standard Apache ECharts option object}. The host initializes
-  ECharts and resizes it. Supply real series and axis names/units; never mix money, counts and
-  percentages on one axis. Prefer horizontal bars for long labels. Tooltips must show exact values.
-  Graph/sankey/scatter/line/bar/custom series work. Use proper category/value axes and stable series.
+  and resizes ECharts and automatically supplies dark-theme tooltip (axis for category xAxis, else
+  item), responsive grid (containLabel:true), legend (when multiple named series exist), crisp
+  axisLabel/axisLine/splitLine styling, and theme colors — omit boilerplate ECharts theme, grid,
+  tooltip, legend, axisLine, splitLine, and color options unless overriding. Factor repeated series,
+  chart, or column builders into short helpers instead of copying objects. Supply real series and
+  axis names/units; never mix money, counts and percentages on one axis. Prefer horizontal bars for
+  long labels. Tooltips must show exact values (use tooltip:{valueFormatter:...} or formatter only
+  when custom units or extra fields are needed). Graph/sankey/scatter/line/bar/custom series work;
+  graph and sankey automatically highlight a clicked node's connected links and neighbors (click
+  again or blank space to reset), so never fall back to USE_HTML_WRITER for node-click network
+  highlighting (for multi-tier flow networks prefer sankey or graph with layout:'none', ordered
+  tiers that minimize edge crossings, visible edgeLabel:{show:true} when showing link quantities,
+  short readable node labels, and a companion table for detailed figures).
 - {type:'table',title,caption?,columns:[{key,label,unit?,format?:(value,row)=>string}],rows:[objects],
   filters?:[{key,label,allLabel?}],rowDetails?:true|{title?:(row)=>string,fields?:[{key,label,unit?,format?}]}}.
-  Keys are literal keys (including dotted field names). All columns remain visible on phones.
+  Keys are literal keys (including dotted field names). Numeric cells format automatically via
+  CoworkNumber(raw, col.unit), so omit redundant format callbacks and pass source arrays directly to
+  rows when column keys already match. All columns remain visible on phones.
   Use filters for live dropdown filtering and rowDetails for clickable inline row detail panels.
   Put shared unit or currency caveats in column headers or captions rather than repeating boilerplate in every cell.
 - {type:'map'|'globe',title,caption?,points:[{name,lat,lon,label?,color?} or {name,place,label?,color?}],
-  routes?:[{from:[lon,lat] or place,to:[lon,lat] or place,label?,color?}],center?:[lon,lat],library?:'d3'|'echarts'}.
+  routes?:[{from:[lon,lat] or place,to:[lon,lat] or place,label?,color?,width?}],center?:[lon,lat],library?:'d3'|'echarts'}.
   A place is a place name exactly as in the data ("Hong Kong", or a record's town and region joined
   as "Stratford, Ontario"); the runtime places names with one known match.
   Map defaults to real D3 world geography with zoom/pan. Globe is actual rotatable globe.gl with
   country polygons and routes; it has no external textures. ECharts is an alternative for maps.
+  Pair map/globe with controls (tabs/select) to filter routes or scenarios dynamically, and with a
+  table (filters/rowDetails) for per-route details.
   Use only observed coordinates or listed places; never type coordinates. Unresolved places are listed
   under the map by the runtime, not given fake positions.
   Point and route labels are short VISIBLE text.
@@ -58,9 +76,10 @@ columns are all 0.
 
 Use normal JavaScript to select, join, group, sort and transform the complete bound data into
 these views. Keep the JavaScript concise and factored: extract small shared helpers for repeated
-chart options, KPI cards, table columns, and formatters; omit dead code and verbose comments; and
-use exact field names from the source contract instead of redundant fallback wrappers, while
-preserving every requested metric, label, tooltip, and interaction. A filter's render callback must update the requested views consistently. For edits,
+chart options, series, KPI cards, table columns, and formatters; omit dead code, verbose comments,
+and redundant 1:1 row remapping; and use exact field names from the source contract instead of
+redundant fallback wrappers, while preserving every requested metric, label, tooltip, and
+interaction. A filter's render callback must update the requested views consistently. For edits,
 preserve existing correct content and interactions. No DOM manipulation, CSS, HTML, imports,
 script tags, fetch, storage, backend, eval, new Function or extra library setup.
 
