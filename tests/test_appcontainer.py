@@ -302,6 +302,28 @@ def test_a_child_the_cell_starts_stays_in_the_container(layout):
 
 
 @windows
+def test_the_null_device_works_in_the_container(layout):
+    """The container can't open NUL; the startup hook stands in for it."""
+    sandbox, *_ = layout
+    result = run_cell(sandbox, """
+        import os, subprocess, sys
+        with open(os.devnull, "rb") as fh:
+            assert fh.read() == b""
+        with open(os.devnull, "w") as fh:
+            fh.write("x" * 200000)
+        with open(os.devnull, "a") as fh:
+            fh.write("x")
+        os.close(os.open(os.devnull, os.O_RDWR))
+        child = subprocess.run([sys.executable, "-c", "import sys; print(repr(sys.stdin.read())); print('e', file=sys.stderr)"],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        print(child.returncode, child.stdout.strip())
+        import dill
+        print("ok")
+    """)
+    assert result.stdout.split() == ["0", "''", "ok"], result.stdout + result.stderr
+
+
+@windows
 def test_stdin_stdout_and_the_exit_code_pass_through(layout):
     sandbox, *_ = layout
     result = run_cell(sandbox, """

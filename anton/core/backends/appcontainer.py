@@ -93,6 +93,91 @@ if _sys.platform == "win32" and "ANTON_APPCONTAINER_VOLUMES" in _os.environ and 
 
     _os.mkdir = _inheriting_mkdir
 
+    # An AppContainer token cannot open the null device at all, so os.devnull and
+    # subprocess.DEVNULL fail. Stand in for it with pipes: a read end whose writer
+    # is already closed reads as end-of-file, and a drained pipe discards writes.
+    _os_open = _os.open
+    try:
+        _os.close(_os_open(_os.devnull, _os.O_RDWR))
+    except PermissionError:
+        import builtins as _builtins
+        import io as _io
+
+        _sep = _os.sep
+        _nulls = ("nul", "nul:", _sep * 2 + "." + _sep + "nul")
+        _sink = []
+
+        def _is_null(path):
+            if isinstance(path, int):
+                return False
+            try:
+                path = _os.fsdecode(_os.fspath(path))
+            except TypeError:
+                return False
+            return path.lower().replace("/", _sep) in _nulls
+
+        def _null_read():
+            r, w = _os.pipe()
+            _os.close(w)
+            return r
+
+        def _null_write():
+            if not _sink:
+                import threading
+
+                r, w = _os.pipe()
+
+                def _drain():
+                    while _os.read(r, 65536):
+                        pass
+
+                threading.Thread(target=_drain, name="anton-null-sink", daemon=True).start()
+                _sink.append(w)
+            return _os.dup(_sink[0])
+
+        def _null_fd(reading):
+            return _null_read() if reading else _null_write()
+
+        def _open_fd(path, flags, *args, **kwargs):
+            if _is_null(path):
+                return _null_fd(flags & 3 == _os.O_RDONLY)
+            return _os_open(path, flags, *args, **kwargs)
+
+        _os.open = _open_fd
+        _open = _builtins.open
+
+        def _open_file(file, mode="r", *args, **kwargs):
+            if _is_null(file):
+                fd = _null_fd("r" in mode and "+" not in mode)
+                return _open(fd, mode.replace("a", "w").replace("x", "w"), *args, **kwargs)
+            return _open(file, mode, *args, **kwargs)
+
+        _builtins.open = _io.open = _open_file
+
+        import subprocess as _subprocess
+
+        _get_handles = _subprocess.Popen._get_handles
+
+        def _handles(self, stdin, stdout, stderr):
+            devnull = _subprocess.DEVNULL
+            fds = []
+            if stdin == devnull:
+                stdin = _null_read()
+                fds.append(stdin)
+            if stdout == devnull:
+                stdout = _null_write()
+                fds.append(stdout)
+            if stderr == devnull:
+                stderr = _null_write()
+                fds.append(stderr)
+            try:
+                return _get_handles(self, stdin, stdout, stderr)
+            finally:
+                for fd in fds:
+                    _os.close(fd)
+
+        _subprocess.Popen._get_handles = _handles
+
     import nt as _nt
     import ntpath as _ntpath
 
