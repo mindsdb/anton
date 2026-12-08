@@ -35,7 +35,14 @@ import psutil
 
 from anton.core.artifacts import backend_record
 from anton.core.artifacts.store import BACKEND_LOG_FILENAME
-from anton.core.backends.sandbox import BACKENDS_OFF_MESSAGE, cell_sandbox_of
+from anton.core.backends.sandbox import (
+    BACKENDS_OFF_MESSAGE,
+    agent_env,
+    cell_sandbox_of,
+    inherits_server_env,
+    overlay_for_agent_code,
+    parent_value_passes,
+)
 from anton.utils.datasources import scrub_output
 
 
@@ -156,11 +163,43 @@ def _anton_state_pythonpath_dir() -> str:
     return str(root)
 
 
+def _resolve_backend_project_overlay(
+    parent_env: dict[str, str],
+    launch_settings: dict[str, str],
+    workspace_overlay: dict[str, str] | None,
+) -> dict[str, str]:
+    windows = sys.platform == "win32"
+    overlay = overlay_for_agent_code(launch_settings, windows=windows)
+    project_settings = overlay_for_agent_code(workspace_overlay or {}, windows=windows)
+    for key, value in project_settings.items():
+        if (
+            key not in overlay
+            and key in parent_env
+            and not key.startswith("DS_")
+            and not parent_value_passes(key, host_basics=True)
+        ):
+            overlay[key] = value
+    return overlay
+
+
 def build_backend_env(
     extra_env: dict[str, str] | None,
     ds_env: dict[str, str] | None = None,
+    *,
+    inherit_server_env: bool = False,
+    workspace_overlay: dict[str, str] | None = None,
 ) -> dict[str, str]:
-    """Subprocess env: inherited environ + extra_env, with anton_state on PYTHONPATH.
+    """Subprocess env: the server's environment + extra_env, with anton_state on PYTHONPATH.
+
+    The backend is agent code, so the result is the allowlist a cell gets
+    (``sandbox.agent_env``), with ``extra_env`` judged as a workspace .env,
+    and none of the server's own ``DS_*``. Only a host that keeps the
+    server's environment for its agent code (the CLI,
+    ``inherit_server_env=True``) passes all of it on.
+
+    ``workspace_overlay`` is the whole project .env. On a filtered host, a key
+    the server also holds that the allowlist would drop gets the .env's value
+    (as a cell does), instead of reaching the backend with no value at all.
 
     Public: `generate_artifact.verifiers.verify_backend` imports the artifact
     backend in the same venv (introspection subprocess) and must see the same
@@ -174,13 +213,19 @@ def build_backend_env(
     artifact.
     """
     env = {**os.environ}
+    overlay = dict(extra_env or {})
+    if not inherit_server_env:
+        env = {key: value for key, value in env.items() if not key.startswith("DS_")}
+        overlay = _resolve_backend_project_overlay(env, overlay, workspace_overlay)
     # Before the strip, so a caller's DS_* survive only when ds_env is None;
     # a project .env cannot add one to a backend that declared its own.
-    env.update(extra_env or {})
+    env.update(overlay)
     if ds_env is not None:
         for key in [k for k in env if k.startswith("DS_")]:
             del env[key]
         env.update(ds_env)
+    if not inherit_server_env:
+        env = agent_env(env, overlay_keys=overlay, host_basics=True)
     isolated = _anton_state_pythonpath_dir()
     existing = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = isolated + (os.pathsep + existing if existing else "")
@@ -334,6 +379,7 @@ async def launch_artifact_backend(
     path: str = "backend.py",
     extra_args: list[str] | None = None,
     extra_env: dict[str, str] | None = None,
+    workspace_overlay: dict[str, str] | None = None,
     ds_env: dict[str, str] | None = None,
     health_path: str = "/",
     health_timeout: float = 10.0,
@@ -365,6 +411,9 @@ async def launch_artifact_backend(
     `extra_env` is merged over the inherited `os.environ` for the spawned
     process only (e.g. datasource `DS_*` secrets) — it never mutates the
     parent's environment, keeping secrets scoped to the backend subprocess.
+
+    `workspace_overlay` is the project .env as a whole, for the keys a filtered
+    host's allowlist drops from the server's own environment (`build_backend_env`).
 
     `ds_env`, when given, is the backend's complete `DS_*` set: the inherited
     ones are dropped first, so a connection the artifact did not declare (or
@@ -405,6 +454,8 @@ async def launch_artifact_backend(
             "has run yet to provision the venv."
         )
 
+    # venv_python made the pad, so this only looks it up.
+    pad = await scratchpad_pool.get_or_create(slug)
     async with _folder_lock(folder):
         if reuse_running:
             running = await _running_recorded_backend(slug, folder)
@@ -424,6 +475,8 @@ async def launch_artifact_backend(
             health_path=health_path,
             health_timeout=health_timeout,
             tracked_backends=tracked_backends,
+            inherit_server_env=inherits_server_env(pad),
+            workspace_overlay=workspace_overlay,
         )
 
 
@@ -495,6 +548,8 @@ async def _relaunch_locked(
     health_path: str,
     health_timeout: float,
     tracked_backends: dict[str, dict],
+    inherit_server_env: bool,
+    workspace_overlay: dict[str, str] | None,
 ) -> dict | str:
     """Stop the previous backend, spawn, record and health-check the new one.
 
@@ -538,7 +593,12 @@ async def _relaunch_locked(
             stderr=log_fd,
             stdin=asyncio.subprocess.DEVNULL,
             preexec_fn=preexec_fn,
-            env=build_backend_env(extra_env, ds_env),
+            env=build_backend_env(
+                extra_env,
+                ds_env,
+                inherit_server_env=inherit_server_env,
+                workspace_overlay=workspace_overlay,
+            ),
         )
     except OSError as exc:
         log_fd.close()
