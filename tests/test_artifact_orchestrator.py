@@ -2775,7 +2775,10 @@ async def test_a_refused_fetch_keeps_its_whole_notes_in_the_trace(tmp_path: Path
     assert refused and all(s["detail"] == notes for s in refused)
 
 
-@pytest.mark.parametrize("outcome", sorted(orchestrator._STEP_FAILURES))
+@pytest.mark.parametrize("outcome", [
+    "fail", "failed", "error", "no", "nothing_missing_rejected", "refused_read_only",
+    "stopped_over_budget", "truncated", "unconfirmed",
+])
 def test_every_failed_outcome_keeps_its_detail_in_the_result(tmp_path: Path, outcome):
     st = _state(tmp_path, artifact_type="html-app")
     st.record("some_step", outcome, "what went wrong " * 30)
