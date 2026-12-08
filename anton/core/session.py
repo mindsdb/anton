@@ -7728,8 +7728,6 @@ class ChatSession:
             attempt_substantive_rounds = _carried_substantive_rounds
             _carried_substantive_rounds = 0
             attempt_had_error = False
-            attempt_artifact_calls = 0
-            attempt_verified_artifacts = 0
             error_streak: dict[str, int] = {}
             resilience_nudged: set[str] = set()
             idle_scratchpad_rounds = 0
@@ -8411,10 +8409,7 @@ class ChatSession:
                     ))
 
                     if tc.name in ("generate_artifact", "edit_artifact"):
-                        attempt_artifact_calls += 1
-                        if _is_verified_artifact_result(tc.name, result_text, tool_ok):
-                            attempt_verified_artifacts += 1
-                        else:
+                        if not _is_verified_artifact_result(tc.name, result_text, tool_ok):
                             attempt_had_error = True
                     elif tool_ok is False or bool(_tool_error_type):
                         attempt_had_error = True
@@ -8893,19 +8888,6 @@ class ChatSession:
             # errors or error/refusal/uncertainty wording in the reply).
             _clean_reply = _is_clean_reply_for_fast_complete(reply)
             if not self._verifier_latch.latched and self._turn_continuations == 0 and not attempt_had_error and _clean_reply:
-                if attempt_artifact_calls > 0 and attempt_verified_artifacts == attempt_artifact_calls:
-                    logger.info(
-                        "completion-verifier fast-path=COMPLETE reason=verified_artifact "
-                        "continuation=%d/%d tool_rounds=%d",
-                        self._turn_continuations,
-                        self._max_continuations,
-                        self._turn_tool_rounds,
-                    )
-                    if self._turn_cost is not None:
-                        # Not verified: without the flag this turn books like a verified pass.
-                        self._turn_cost.verification_skipped = True
-                        self._turn_cost.verifier_failure = "fast_path_verified_artifact"
-                    break
                 if (
                     self._verify_min_tool_rounds >= 2
                     and attempt_substantive_rounds < self._verify_min_tool_rounds

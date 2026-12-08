@@ -136,7 +136,7 @@ class TurnCost:
     # their ended_by already distinguishes them. Also stamped when a page ran
     # out of repair cells and the check was skipped (`ChatSession._out_of_repairs`),
     # with `verifier_failure="out_of_repairs"`; an earlier round may have had a verdict.
-    # Also stamped when a clean turn takes the verifier fast path (`verifier_failure="fast_path_<reason>"`).
+    # Also stamped on the single-action fast path (`verifier_failure="fast_path_single_action_round"`).
     verification_skipped: bool = False
     # A model call this turn ended with the provider's content filter. The
     # turn books ended_by="content_filter" unless it was cancelled or failed.

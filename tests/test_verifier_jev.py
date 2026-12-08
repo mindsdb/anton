@@ -409,3 +409,24 @@ async def test_a_clean_reply_still_needs_jev_to_clear_the_configured_threshold(w
 
     llm.generate_object_code.assert_called_once()
     assert (event["jev_checks"], event["jev_decided"]) == ("1", "0")
+
+
+async def test_a_turn_whose_page_verified_still_gets_its_completion_check(workspace):
+    """A verified page does not prove the rest of the request was done, so the check still runs."""
+    from anton.core.tools.registry import ToolOutcome
+
+    session, llm = _session(workspace)
+    page = json.dumps({"status": "generated", "verified_in_browser": True})
+    session.tool_registry.dispatch_tool = AsyncMock(return_value=ToolOutcome(content=page, ok=True))
+    calls = iter([
+        LLMResponse(content="Building.", tool_calls=[ToolCall(id="t1", name="generate_artifact", input={"task": "page"})],
+                    usage=Usage(input_tokens=10, output_tokens=5), stop_reason="tool_use"),
+        LLMResponse(content="The page is built and opened in the browser without a problem.", tool_calls=[],
+                    usage=Usage(input_tokens=10, output_tokens=5), stop_reason="end_turn"),
+    ])
+    llm.plan_stream = lambda **kwargs: _Stream([StreamComplete(response=next(calls))])
+
+    event, classify = await _run(session, _jev("COMPLETE", 0.97))
+
+    classify.assert_awaited_once()
+    assert event["verification_skipped"] == "false"
