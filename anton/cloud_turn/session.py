@@ -1073,6 +1073,71 @@ def build_cloud_chat_session(
     # the defaults whatever the tenant set.
     for name, limit in request.limits.items():
         setattr(settings, name, limit)
+
+    # Strictly gated headless SWE mini-bash mode (ANTON_SWE_MODE=1). Check the
+    # env var before importing `swe_bash` so default Cowork / Core Four turns
+    # never import or activate any SWE module.
+    if (os.environ.get("ANTON_SWE_MODE") or "").strip().lower() in ("1", "true", "yes", "on"):
+        from anton.core.tools.swe_bash import SWE_TOOL_ALLOWLIST
+        from anton.utils.datasources import clear_ds_env
+
+        clear_ds_env()
+        settings.skill_drafts_root = None
+        workspace = Workspace(base, settings=settings)
+        llm_client = LLMClient.from_settings(settings)
+        started_at = None
+        if request.started_at:
+            try:
+                started_at = datetime.fromisoformat(request.started_at)
+            except ValueError:
+                logger.warning(
+                    "cloud session ignoring unparsable started_at=%r conversation=%s",
+                    request.started_at, request.conversation_id,
+                )
+        config = ChatSessionConfig(
+            llm_client=llm_client,
+            settings=settings,
+            workspace=workspace,
+            session_id=request.conversation_id,
+            started_at=started_at,
+            harness=HARNESS_ANTON,
+            surface=(request.trace or {}).get("surface"),
+            user_id=(request.trace or {}).get("user_id"),
+            organization_id=(request.trace or {}).get("organization_id"),
+            initial_history=list(request.history) if request.history else None,
+            console=None,
+            elicitor=None,
+            preview_checker=None,
+            tool_messages=False,
+            inline_visuals=False,
+            ui_locale=request.ui_locale,
+            cortex=None,
+            episodic=None,
+            self_awareness=None,
+            data_vault=None,
+            connector_usage_notes={},
+            history_store=None,
+            tools=[],
+            tool_allowlist=SWE_TOOL_ALLOWLIST,
+            mcp_sessions=[],
+            background_memory=False,
+            runtime_factory=local_scratchpad_runtime_factory,
+            workspace_env_overlay={_CLOUD_TURN_ENV: "1"},
+            web_search_enabled=False,
+            web_fetch_enabled=False,
+            app_backends_reachable=False,
+            browser=None,
+            swe_mode=True,
+        )
+        session = ChatSession(config)
+        session._skill_drafts_before = {}
+        session._connector_drafts = None
+        logger.info(
+            "cloud SWE session built conversation=%s workspace=%s tools=%s",
+            request.conversation_id, base, sorted(SWE_TOOL_ALLOWLIST),
+        )
+        return session
+
     # The request's skills block is the complete set this turn may recall or
     # list, read once here and staged outside the workspace (that PVC outlives
     # the turn and cells could read anything left under it). Only a request

@@ -1184,6 +1184,19 @@ _CHECK_NOTE = "[Automatic completion check, not written by the user]"
 # How anton's notes open. "SYSTEM:" stays for histories saved before the notes were labelled.
 _NOTE_PREFIXES = ("SYSTEM:", _CHECK_NOTE, ANTON_NOTE)
 
+_SWE_ORIG_PROMPT_HEADER = "## Original Task Prompt (verbatim)"
+_SWE_ORIG_PROMPT_START = "<original_task_prompt>"
+_SWE_ORIG_PROMPT_END = "</original_task_prompt>"
+_SWE_ORIG_PROMPT_RE = re.compile(
+    r"(?:## Original Task Prompt \(verbatim\)\s*)?<original_task_prompt>.*?</original_task_prompt>\s*",
+    re.DOTALL,
+)
+
+
+def _strip_swe_original_prompt_block(text: str) -> str:
+    """Remove an embedded verbatim original-prompt block before re-summarization."""
+    return _SWE_ORIG_PROMPT_RE.sub("", text).strip()
+
 # Appended to the work-limit pauses: a turn stopped mid-search filled the gap with a guess.
 _NO_GUESS_AT_LIMIT = (
     "Report only what your tool results actually showed. If you have not found the "
@@ -2156,6 +2169,10 @@ class ChatSessionConfig:
     # after its own checks; None or "unavailable" counts as unverified, never
     # as passed. None (the default) asks no preview.
     preview_checker: "Callable[[str, float], Awaitable[dict | None]] | None" = None
+    # Strictly gated headless SWE mini-bash mode (ANTON_SWE_MODE=1): replaces
+    # the Cowork prompt, scratchpad/artifact tools, and completion verifier with
+    # native bash + read_image and a concise SWE prompt. Off by default.
+    swe_mode: bool = False
 
 
 class ChatSession:
@@ -2324,6 +2341,16 @@ class ChatSession:
         self._mcp_sessions = list(config.mcp_sessions)
         self._extra_tools = config.tools
         self._tool_allowlist = config.tool_allowlist
+        self._swe_mode = bool(config.swe_mode)
+        if self._swe_mode:
+            from anton.core.tools.swe_bash import SweBashState
+
+            self._swe_bash_state = SweBashState.create(
+                config.workspace.base if config.workspace else None
+            )
+        else:
+            self._swe_bash_state = None
+        self._swe_original_task_prompt: str = ""
         # Deferred tool bundles: tools tagged with `unlock_skill`
         # are held here, keyed by skill label, and registered only when that
         # skill is recalled. Populated in `_build_tools`.
@@ -3028,6 +3055,10 @@ class ChatSession:
         the error text; a generic scratchpad error (e.g. a SyntaxError) and
         every non-scratchpad tool keep the generic nudge.
         """
+        if tool_name == "bash":
+            from anton.core.tools.swe_bash import SWE_BASH_TIMEOUT_NUDGE
+
+            return SWE_BASH_TIMEOUT_NUDGE if reason == "timeout" else ""
         if tool_name != "scratchpad":
             return RESILIENCE_NUDGE
         low = result_text.lower()
@@ -3239,6 +3270,84 @@ class ChatSession:
             return [content]
         return []
 
+    @staticmethod
+    def _assistant_text_history_entry(
+        text: str, reasoning_content: str | None = None
+    ) -> dict:
+        """Build an assistant text history entry, keeping reasoning within the active turn."""
+        if text and reasoning_content:
+            return {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": reasoning_content},
+                    {"type": "text", "text": text},
+                ],
+            }
+        return {"role": "assistant", "content": text}
+
+    def _drop_prior_thinking(self) -> None:
+        """Strip unsigned ``thinking`` blocks and ``reasoning_content`` from prior turns in ``_history``."""
+        for i, msg in enumerate(self._history):
+            if not isinstance(msg, dict) or msg.get("role") != "assistant":
+                continue
+            updated = msg
+            if "reasoning_content" in updated:
+                updated = {k: v for k, v in updated.items() if k != "reasoning_content"}
+            content = updated.get("content")
+            if isinstance(content, list) and any(
+                isinstance(b, dict)
+                and b.get("type") == "thinking"
+                and not b.get("signature")
+                for b in content
+            ):
+                kept = [
+                    b
+                    for b in content
+                    if not (
+                        isinstance(b, dict)
+                        and b.get("type") == "thinking"
+                        and not b.get("signature")
+                    )
+                ]
+                if kept:
+                    updated = {**updated, "content": kept}
+            if updated is not msg:
+                self._history[i] = updated
+
+    def _extract_swe_original_task_prompt(self, turns: list[dict]) -> str:
+        """Capture and cache the full original user task prompt verbatim in SWE mode."""
+        if self._swe_original_task_prompt:
+            return self._swe_original_task_prompt
+        for msg in turns:
+            if msg.get("role") != "user":
+                continue
+            content = msg.get("content", "")
+            if isinstance(content, str):
+                if content.lstrip().startswith(_COMPACTED_MARKER):
+                    m = re.search(
+                        rf"{re.escape(_SWE_ORIG_PROMPT_START)}\n(.*?)\n{re.escape(_SWE_ORIG_PROMPT_END)}",
+                        content,
+                        re.DOTALL,
+                    )
+                    if m:
+                        self._swe_original_task_prompt = m.group(1)
+                        return self._swe_original_task_prompt
+                    continue
+                if content.strip():
+                    self._swe_original_task_prompt = content
+                    return self._swe_original_task_prompt
+            elif isinstance(content, list):
+                text_parts = [
+                    str(b.get("text", ""))
+                    for b in content
+                    if isinstance(b, dict) and b.get("type") == "text" and b.get("text")
+                ]
+                joined = "\n".join(text_parts).strip()
+                if joined and not joined.startswith(_COMPACTED_MARKER):
+                    self._swe_original_task_prompt = joined
+                    return self._swe_original_task_prompt
+        return ""
+
     def _append_history(self, msg: dict) -> None:
         """Append `msg` to history, preserving role alternation.
 
@@ -3426,6 +3535,19 @@ class ChatSession:
         return bool(getattr(settings, "direct_reports", True))
 
     async def _build_system_prompt(self, user_message: str = "") -> str:
+        if getattr(self, "_swe_mode", False):
+            from anton.core.tools.swe_bash import build_swe_system_prompt
+
+            await self._settle_image_offer()
+            self._build_tools()
+            state = getattr(self, "_swe_bash_state", None)
+            base = (
+                state.initial_cwd
+                if state is not None
+                else (self._workspace.base if self._workspace is not None else os.getcwd())
+            )
+            return build_swe_system_prompt(base)
+
         import datetime as _dt
 
         # conversation_started — the task's creation time (self._started_at), a
@@ -3719,6 +3841,13 @@ class ChatSession:
                         self._register_tool_bundle(skill.label if skill else raw)
 
     def _build_core_tools(self) -> None:
+        if getattr(self, "_swe_mode", False):
+            from anton.core.tools.swe_bash import SWE_BASH_TOOL
+
+            self.tool_registry.register_tool(SWE_BASH_TOOL)
+            self.tool_registry.register_tool(READ_IMAGE_TOOL)
+            return
+
         # Copy — SCRATCHPAD_TOOL is a module-level singleton; mutating its
         # .description in place would leak across every session/user sharing
         # this process instead of resetting per session.
@@ -3922,6 +4051,10 @@ class ChatSession:
         Re-checked at each turn's start (the catalogue read is cached), and the
         registry follows: the tool is added, swapped or withdrawn.
         """
+        if getattr(self, "_swe_mode", False):
+            self._image_offer = False
+            self._pad_image_offer = False
+            return
         if getattr(self, "_image_offer", None) is not None:
             return
         offered = pad_offered = False
@@ -4154,6 +4287,13 @@ class ChatSession:
         if new_old_len < 0.10 * (new_old_len + recent_len):
             return None
 
+        swe_mode = bool(getattr(self, "_swe_mode", False))
+        swe_original_prompt = (
+            self._extract_swe_original_task_prompt(old_turns)
+            if swe_mode
+            else ""
+        )
+
         # Serialize old turns. Pull out any prior compacted summary so we
         # UPDATE it in place rather than summarize a summary (which compounds
         # loss every compaction).
@@ -4164,7 +4304,11 @@ class ChatSession:
             content = msg.get("content", "")
             if isinstance(content, str):
                 if content.lstrip().startswith(_COMPACTED_MARKER):
-                    prior_summary = content
+                    prior_summary = (
+                        _strip_swe_original_prompt_block(content)
+                        if swe_mode
+                        else content
+                    )
                     continue
                 lines.append(f"[{role}]: {_clip_keep_cause(content, 2000)}")
             elif isinstance(content, list):
@@ -4365,15 +4509,28 @@ class ChatSession:
         # history, not a fresh instruction, and never resumes superseded/cancelled
         # work after a compaction (which Anton's auto-continue verifier would
         # otherwise be nudged to do).
-        summary_body = (
-            f"{_COMPACTED_MARKER}\n"
-            "Compacted record of earlier conversation, for REFERENCE ONLY — not a new "
-            "request. The most recent user message takes priority; if the user changed "
-            "direction, narrowed scope, or cancelled something, follow that and do NOT "
-            "resume superseded work described below. Do not repeat approaches already "
-            "recorded under Completed, Blocked, or Failed / Ruled Out; work on what is under Remaining.\n\n"
-            f"{summary}"
-        )
+        if swe_mode and swe_original_prompt:
+            summary_body = (
+                f"{_COMPACTED_MARKER}\n"
+                "Compacted record of earlier conversation, for REFERENCE ONLY — not a new "
+                "request. The most recent user message takes priority; if the user changed "
+                "direction, narrowed scope, or cancelled something, follow that and do NOT "
+                "resume superseded work described below. Do not repeat approaches already "
+                "recorded under Completed, Blocked, or Failed / Ruled Out; work on what is under Remaining.\n\n"
+                f"{_SWE_ORIG_PROMPT_HEADER}\n"
+                f"{_SWE_ORIG_PROMPT_START}\n{swe_original_prompt}\n{_SWE_ORIG_PROMPT_END}\n\n"
+                f"{summary}"
+            )
+        else:
+            summary_body = (
+                f"{_COMPACTED_MARKER}\n"
+                "Compacted record of earlier conversation, for REFERENCE ONLY — not a new "
+                "request. The most recent user message takes priority; if the user changed "
+                "direction, narrowed scope, or cancelled something, follow that and do NOT "
+                "resume superseded work described below. Do not repeat approaches already "
+                "recorded under Completed, Blocked, or Failed / Ruled Out; work on what is under Remaining.\n\n"
+                f"{summary}"
+            )
         summary_msg = {"role": "user", "content": summary_body}
 
         # `compacted_count` indexes the CURRENT history, which an earlier
@@ -4710,6 +4867,11 @@ class ChatSession:
         """
         if len(self._history) <= keep:
             return
+        swe_original_prompt = (
+            self._extract_swe_original_task_prompt(self._history)
+            if getattr(self, "_swe_mode", False)
+            else ""
+        )
         tail = list(self._history[-keep:])
 
         # Strip a leading user message's tool_result blocks: their tool_use
@@ -4745,9 +4907,16 @@ class ChatSession:
         unstubbed_last = tail[-1] if tail else None
         tail = _stub_largest_results(messages=tail, model=self._llm.planning_model)
 
+        placeholder_content = "[Earlier conversation was truncated due to persistent context overflow.]"
+        if swe_original_prompt:
+            placeholder_content = (
+                f"{placeholder_content}\n\n"
+                f"{_SWE_ORIG_PROMPT_HEADER}\n"
+                f"{_SWE_ORIG_PROMPT_START}\n{swe_original_prompt}\n{_SWE_ORIG_PROMPT_END}"
+            )
         placeholder = {
             "role": "user",
-            "content": "[Earlier conversation was truncated due to persistent context overflow.]",
+            "content": placeholder_content,
         }
         separator = {"role": "assistant", "content": "Understood."}
         # If the tail starts with assistant, the separator above would
@@ -6681,6 +6850,10 @@ class ChatSession:
             user_input if isinstance(user_input, str)
             else "\n".join(block.get("text", "") for block in user_input if block.get("type") == "text")
         )
+        # Clear ephemeral reasoning blocks from earlier completed user turns
+        # before opening a new turn (interleaved thinking stays intact across
+        # all tool rounds of the active turn, preserving prefix caching).
+        self._drop_prior_thinking()
         # Stamp the inbound user turn here, not in _append_history: tool_result
         # and synthetic user-role messages also flow through append and must
         # NOT be stamped.
@@ -6739,6 +6912,8 @@ class ChatSession:
         self._time_limit_continued_s = 0
         self._time_limit_resumed = False
         self._turn_started_monotonic = time.monotonic()
+        if getattr(self, "_swe_mode", False) and user_msg_str and not self._swe_original_task_prompt:
+            self._swe_original_task_prompt = user_msg_str
         self._turn_steps = []
         self._finish_authorized = None
         self._limits_passed_by_message = set()
@@ -7658,6 +7833,8 @@ class ChatSession:
         self, user_message: str = ""
     ) -> AsyncIterator[StreamEvent]:
         """Stream one LLM call, handle tool loops, yield all events."""
+        if getattr(self, "_swe_mode", False) and user_message and not self._swe_original_task_prompt:
+            self._swe_original_task_prompt = user_message
         await self._settle_image_offer()
         tools = self._build_tools()
         system = await self._build_system_prompt(user_message)
@@ -7905,6 +8082,10 @@ class ChatSession:
                     if tc.name == "scratchpad" and isinstance(tc.input, dict):
                         fill_in_scratchpad_action(tc.input)
                 assistant_content: list[dict] = []
+                if llm_response.reasoning_content:
+                    assistant_content.append(
+                        {"type": "thinking", "thinking": llm_response.reasoning_content}
+                    )
                 if llm_response.content:
                     assistant_content.append(
                         {"type": "text", "text": llm_response.content}
@@ -8761,11 +8942,13 @@ class ChatSession:
                     continue
 
             # --- Completion verification ---
-            # Skip when too few tool rounds were used (pure Q&A and, at the
+            # Skip in headless SWE mode (no Cowork coding-role verifier calls),
+            # when too few tool rounds were used (pure Q&A and, at the
             # default of 2, single-round turns), when we hit the max-rounds
             # hard stop, or after an unanswered question.
             if (
-                attempt_rounds < self._verify_min_tool_rounds
+                getattr(self, "_swe_mode", False)
+                or attempt_rounds < self._verify_min_tool_rounds
                 or _max_rounds_hit
                 or _spend_ceiling_hit
                 or _time_limit_hit
@@ -8778,7 +8961,9 @@ class ChatSession:
             # again — doing so is what put the rejected reply in history twice
             # on every hand-back turn (ENG-1155).
             reply = llm_response.content or ""
-            self._append_history({"role": "assistant", "content": reply})
+            self._append_history(
+                self._assistant_text_history_entry(reply, llm_response.reasoning_content)
+            )
             _reply_persisted = True
 
             if self._turn_continuations >= self._max_continuations:
