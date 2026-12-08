@@ -61,7 +61,8 @@ _GETATTR_MODULES = {"os", "subprocess", "asyncio"}
 #: occurrence.
 ALLOWLIST = (
     ("core/backends/local.py", "LocalScratchpadRuntime._create_venv", "subprocess.run", HOST,
-     "uv venv on the server's own interpreter; never reached under a policy, where _uv() is None"),
+     "uv venv or python -m venv on the server's own interpreter, through _confined under Seatbelt; "
+     "never reached under Landlock, where _uv() is None"),
     ("core/backends/local.py", "LocalScratchpadRuntime._verify_venv_python", "subprocess.run", HOST,
      "the health check with no policy; a policy returns earlier through the sandboxed check"),
     ("core/backends/local.py", "LocalScratchpadRuntime._verify_venv_python_sandboxed", "subprocess.run", LAUNCHER,
