@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from anton.core.artifacts import ArtifactStore
 from anton.core.datasources.data_vault import LocalDataVault
 from anton.core.llm.provider import StreamComplete
 from anton.core.tools.generate_artifact import engine, orchestrator, prompts
@@ -19,7 +20,7 @@ from anton.core.tools.generate_artifact.state import (
 from anton.utils.datasources import DATASOURCES_HEADER
 
 
-def _no_browser(entry, *, cell_sandbox, screenshot=True, previous_html=None):
+def _no_browser(entry, *, cell_sandbox, screenshot=True, previous_html=None, read_policy=None):
     """`verify_frontend_live` where no browser can load the page."""
     return BrowserCheck(
         status="unverified",
@@ -46,6 +47,7 @@ def _session() -> AsyncMock:
     """A mock chat session whose scratchpad pool carries no sandbox policy."""
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     return session
 
 
@@ -474,6 +476,7 @@ async def test_public_generate_delegates_to_run(tmp_path: Path, monkeypatch, dec
 
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     captured = {}
     async def fake_run(state, *, entry):
         captured["type"] = state.artifact_type
@@ -562,6 +565,7 @@ def test_known_connection_hints_give_ready_env_prefixes():
 
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     session._data_vault = _Vault()
     assert orchestrator._known_connection_hints(session) == [
         "hubspot-main → DS_HUBSPOT_MAIN__<FIELD>",
@@ -917,6 +921,7 @@ def test_public_data_sources_skill_is_loaded_from_the_store():
 
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     store = _Store()
     session._skill_store = store
 
@@ -946,6 +951,7 @@ def test_public_data_sources_skill_is_defensive():
 
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     session._skill_store = _MissingStore()
     assert orchestrator._public_data_sources_skill(session) == ""
 
@@ -1029,7 +1035,7 @@ _BROWSER_ERROR = (
 _SHOT = "iVBORw0KGgo="
 
 
-def _failed_in_a_browser(entry, *, cell_sandbox, screenshot=True, previous_html=None):
+def _failed_in_a_browser(entry, *, cell_sandbox, screenshot=True, previous_html=None, read_policy=None):
     """`verify_frontend_live` where a browser loaded the page, measured it as
     it opens and behind "Routes", and failed it."""
     from anton.core.artifacts.render_check import CheckedView, RenderScreenshot
@@ -1170,7 +1176,7 @@ async def test_frontend_browser_findings_trigger_a_regeneration_with_the_message
     ])
     monkeypatch.setattr(orchestrator.engine, "_run_loop", fake_loop)
     monkeypatch.setattr(
-        orchestrator.verifiers, "verify_frontend_live", lambda entry, *, cell_sandbox, screenshot=True, previous_html=None: _loaded(next(live_verdicts))
+        orchestrator.verifiers, "verify_frontend_live", lambda entry, *, cell_sandbox, screenshot=True, previous_html=None, read_policy=None: _loaded(next(live_verdicts))
     )
 
     err = await orchestrator._gen_verify_frontend(st)
@@ -1221,7 +1227,7 @@ async def test_frontend_browser_check_is_not_run_for_fullstack(tmp_path: Path, m
         )
         return {"files_written": ["static/index.html"], "rounds_used": 1, "summary": "s"}
 
-    def must_not_run(entry, *, cell_sandbox, screenshot=True, previous_html=None):
+    def must_not_run(entry, *, cell_sandbox, screenshot=True, previous_html=None, read_policy=None):
         raise AssertionError("the browser check must not run for a fullstack frontend")
 
     monkeypatch.setattr(orchestrator.engine, "_run_loop", fake_loop)
@@ -1244,7 +1250,7 @@ async def test_frontend_browser_check_waits_for_the_static_checks_to_pass(
         (tmp_path / "index.html").write_text(html)
         return {"files_written": ["index.html"], "rounds_used": 1, "summary": "s"}
 
-    def fake_live(entry, *, cell_sandbox, screenshot=True, previous_html=None):
+    def fake_live(entry, *, cell_sandbox, screenshot=True, previous_html=None, read_policy=None):
         calls["live"] += 1
         return _loaded(VerifyResult())
 
@@ -1269,7 +1275,7 @@ async def test_the_browser_check_asks_for_no_screenshot_once_the_model_refused_o
         (tmp_path / "index.html").write_text(_VALID_HTML)
         return {"files_written": ["index.html"], "rounds_used": 1, "summary": "s"}
 
-    def fake_live(entry, *, cell_sandbox, screenshot=True, previous_html=None):
+    def fake_live(entry, *, cell_sandbox, screenshot=True, previous_html=None, read_policy=None):
         asked.append(screenshot)
         return _loaded(VerifyResult())
 
@@ -1385,7 +1391,7 @@ async def test_gen_verify_frontend_hands_the_contract_paths_to_the_verifier(tmp_
         (tmp_path / "static" / "index.html").write_text(_VALID_PAGE)
         return {"files_written": ["static/index.html"], "rounds_used": 1, "summary": "s"}
 
-    def fake_verify(html, *, is_fullstack, api_paths=None, live_app=False, geography=None):
+    def fake_verify(html, *, is_fullstack, api_paths=None, live_app=False, geography=None, presentation=False):
         seen["api_paths"] = api_paths
         seen["live_app"] = live_app
         return VerifyResult(errors=[])
@@ -1444,12 +1450,12 @@ async def test_warnings_of_the_accepted_frontend_attempt_reach_the_result(tmp_pa
         (tmp_path / "index.html").write_text(_VALID_HTML)
         return {"files_written": ["index.html"], "rounds_used": 1, "summary": "s"}
 
-    def fake_verify(html, *, is_fullstack, api_paths=None, live_app=False, geography=None):
+    def fake_verify(html, *, is_fullstack, api_paths=None, live_app=False, geography=None, presentation=False):
         return VerifyResult(errors=[], warnings=["Significant blocks have no stable `id` attributes."])
 
     monkeypatch.setattr(orchestrator.engine, "_run_loop", fake_loop)
     monkeypatch.setattr(orchestrator.verifiers, "verify_frontend", fake_verify)
-    monkeypatch.setattr(orchestrator.verifiers, "verify_frontend_live", lambda entry, *, cell_sandbox, screenshot=True, previous_html=None: _loaded(VerifyResult()))
+    monkeypatch.setattr(orchestrator.verifiers, "verify_frontend_live", lambda entry, *, cell_sandbox, screenshot=True, previous_html=None, read_policy=None: _loaded(VerifyResult()))
 
     assert await orchestrator._gen_verify_frontend(st) is None
     assert st.verify_warnings == ["frontend: Significant blocks have no stable `id` attributes."]
@@ -2405,7 +2411,6 @@ def _writer_model(*, session, writes: str | None) -> None:
     """Each attempt's round 0 runs a cell the gate refuses; round 1 writes
     `writes` and finishes, or, with `writes` None, finishes with no file."""
     from anton.core.llm.provider import LLMResponse, ToolCall, Usage
-    from anton.core.tools.generate_artifact.sub_tools import FILE_BEGIN_MARKER, FILE_END_MARKER
 
     def reply(*, tool_calls, body=""):
         return LLMResponse(content=body, tool_calls=tool_calls, usage=Usage(input_tokens=1, output_tokens=1),
@@ -2418,8 +2423,9 @@ def _writer_model(*, session, writes: str | None) -> None:
     if writes is None:
         last = reply(tool_calls=[finish])
     else:
-        last = reply(tool_calls=[ToolCall(id="write", name="write_file", input={"path": writes}), finish],
-                     body=f"{FILE_BEGIN_MARKER}\n<html><body>sites</body></html>\n{FILE_END_MARKER}")
+        last = reply(tool_calls=[ToolCall(id="write", name="write_file",
+                                          input={"path": writes, "content": "<html><body>sites</body></html>"}),
+                                 finish])
     session._llm.plan_stream = _stream_mock(load)
     session._llm.code_stream = _stream_mock(last)
 
@@ -2660,3 +2666,50 @@ async def test_a_call_that_resumes_before_the_spec_stops_on_the_skipped_gatherin
     err = await orchestrator.run(second, entry=entry)
     assert err == ("steps skipped read-only: no source has them.\nSkipped steps:\n"
                    "- Update the sites (it would change data in a connected source)\n" + _HTML_APP_KNOWN_DATA)
+
+
+def _launchable_state(tmp_path: Path, monkeypatch, *, reachable: bool):
+    store = ArtifactStore(tmp_path / "artifacts")
+    slug = store.create(name="Orders", description="d", type="fullstack-stateless-app").slug
+    st = _state(tmp_path, artifact_type="fullstack-stateless-app", is_fullstack=True, slug=slug)
+    st.session._workspace = SimpleNamespace(artifacts_dir=tmp_path / "artifacts")
+    st.session._app_backends_reachable = reachable
+    st.api_spec = "{}"
+
+    async def fake_launch(**kw):
+        return {"port": 5000, "url": "http://127.0.0.1:5000"}
+
+    async def fake_probe(state, port):
+        return None
+
+    monkeypatch.setattr(orchestrator, "_launch_backend", fake_launch)
+    monkeypatch.setattr(orchestrator, "_probe_app", fake_probe)
+    monkeypatch.setattr(orchestrator.verifiers, "verify_app_live", lambda url, *, cell_sandbox: VerifyResult(errors=[]))
+    return store, slug, st
+
+
+async def test_an_unreachable_backend_stays_out_of_metadata_the_trace_and_the_result(tmp_path: Path, monkeypatch):
+    """In org mode cowork-server refuses the preview of an artifact whose
+    metadata has a port, and a pod-local address is dead in the user's browser."""
+    store, slug, st = _launchable_state(tmp_path, monkeypatch, reachable=False)
+
+    assert await orchestrator._run_and_verify_app(st) is None
+
+    assert store.open(slug).port is None
+    assert [r.detail for r in st.trace if r.node == "run_app"] == ["started in the pod"]
+    assert [r.detail for r in st.trace if r.node == "verify_fullstack"] == ["in the pod"]
+    assert not any("5000" in r.detail for r in st.trace)
+    shell = orchestrator._result_shell(st)
+    assert "url" not in shell and "port" not in shell
+
+
+async def test_a_reachable_backend_keeps_its_port_and_url(tmp_path: Path, monkeypatch):
+    store, slug, st = _launchable_state(tmp_path, monkeypatch, reachable=True)
+
+    assert await orchestrator._run_and_verify_app(st) is None
+
+    assert store.open(slug).port == 5000
+    assert [r.detail for r in st.trace if r.node == "run_app"] == ["port 5000"]
+    assert [r.detail for r in st.trace if r.node == "verify_fullstack"] == ["port 5000"]
+    shell = orchestrator._result_shell(st)
+    assert shell["url"] == "http://127.0.0.1:5000" and shell["port"] == 5000

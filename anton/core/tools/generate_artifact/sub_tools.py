@@ -2,8 +2,8 @@
 
 The write loop offers four:
 
-  - ``write_file(path, mode)`` — produce one file inside the artifact folder;
-    the body travels as plain text in the reply (see the file-body protocol).
+  - ``write_file(path, content, mode)`` — produce one file inside the artifact
+    folder (or append a part to it).
   - ``read_text_file``         — the main agent's tool; the engine reads paths
     relative to the artifact folder and never returns line numbers.
   - ``finish(summary)``        — terminal tool; signals the loop to stop.
@@ -17,8 +17,13 @@ block. The path sandbox lives here so the engine doesn't have to repeat the
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+from anton.core.artifacts.file_io import artifact_io_paths
+from anton.core.backends.sandbox import ReadPolicy
+from anton.utils import nofollow
 
 from anton.core.tools.text_file import (
     DEFAULT_LINE_COUNT,
@@ -127,145 +132,17 @@ def result_text(content) -> str:
     return content if isinstance(content, str) else str(content)
 
 
-# ── The file-body protocol ──────────────────────────────────────────────────
-#
-# The body of a generated file travels as PLAIN TEXT in the assistant's reply,
-# between these two markers, and `write_file` carries only `path` and `mode`.
-#
-# Why, in one line: the Anthropic API buffers and validates a tool parameter in
-# full before streaming it, so a body sent as a tool argument means a silent
-# connection for the whole generation (measured 2026-08-28: 112s of dead air
-# for a 59 000-character argument, reproduced against api.anthropic.com). Plain
-# text streams evenly through the same channel. The API's
-# `eager_input_streaming` flag would lift this, but the gateway does not
-# forward it yet.
-#
-# Both values are quoted to the model in several places; every one of them
-# reads these constants, because a literal on any surface drifts silently.
-FILE_BEGIN_MARKER = "<<<ANTON_FILE_BEGIN>>>"
-FILE_END_MARKER = "<<<ANTON_FILE_END>>>"
-
-#: Prose around the body. NOT a failure, and deliberately not named as one: the
-#: body was complete, the file was written, nothing was retried. A preamble
-#: before the body is the model's ordinary habit, and the interleaving of text
-#: and tool_use blocks is lost by the time a response reaches us
-#: (`LLMResponse.content` is one joined string), so a plain "Done." after the
-#: tool call is indistinguishable from prose after the end marker.
-#:
-#: Recorded anyway, and only for this: it is how a CHANGE in the model's
-#: formatting becomes visible. It must NOT count toward the protocol's
-#: acceptance thresholds — those are about rounds lost, and this costs none.
-NOTE_TEXT_BEFORE = "text before the begin marker"
-NOTE_TEXT_AFTER = "text after the end marker"
-
-
-def extract_file_body(
-    text: str, *, looks_truncated: bool = False
-) -> tuple[str | None, str | None, list[str]]:
-    """Pull one file body out of the assistant's text.
-
-    Returns ``(body, error, notes)``: exactly one of ``body``/``error`` is not
-    None. ``notes`` carries the formatting remarks above and is only ever
-    non-empty alongside a body — observations, not failures.
-
-    Strictness is deliberately asymmetric. A duplicated marker or an empty body
-    could make us write the WRONG bytes, so those refuse; stray prose cannot,
-    so it is recorded and the body is used. Silently writing a truncated file
-    is the failure this whole protocol exists to make impossible.
-    """
-    text = text or ""
-    begins = text.count(FILE_BEGIN_MARKER)
-    ends = text.count(FILE_END_MARKER)
-
-    if begins > 1 or ends > 1:
-        # Never "take the first pair": if the content itself contains a marker,
-        # every guess about which pair is real is a guess about where the file
-        # ends, and guessing wrong truncates it without a sign.
-        return None, (
-            f"Error: the body markers must appear exactly once each, but this "
-            f"reply has {begins} `{FILE_BEGIN_MARKER}` and {ends} "
-            f"`{FILE_END_MARKER}`. Nothing was written. Re-send the body with "
-            f"exactly one of each."
-        ), []
-
-    if begins == 0:
-        return None, (
-            f"Error: no file body found in your reply. Put the complete file "
-            f"content between a line `{FILE_BEGIN_MARKER}` and a line "
-            f"`{FILE_END_MARKER}`, then call `write_file` with the path. "
-            f"Nothing was written."
-        ), []
-
-    if ends == 0:
-        if looks_truncated:
-            return None, (
-                "Error: your reply was cut off before the end marker, so the "
-                "body is incomplete and nothing was written.\n\n"
-                "In your NEXT REPLY send a SHORTER first part: the content "
-                f"itself between `{FILE_BEGIN_MARKER}` and `{FILE_END_MARKER}`, "
-                "plus the `write_file` call for it. Both in that one reply. "
-                "Append the remainder with `mode=\"a\"` in the reply after "
-                "that.\n\n"
-                "Do NOT announce the part instead of sending it: a reply whose "
-                "text has no body between the markers writes nothing, however "
-                "it is introduced."
-            ), []
-        return None, (
-            f"Error: the body has no `{FILE_END_MARKER}` line, so nothing was "
-            f"written. Your reply was not cut off, so re-send the body with "
-            f"the closing marker in place."
-        ), []
-
-    start_at = text.index(FILE_BEGIN_MARKER)
-    end_at = text.index(FILE_END_MARKER)
-    if end_at < start_at:
-        return None, (
-            f"Error: `{FILE_END_MARKER}` appears before `{FILE_BEGIN_MARKER}`. "
-            f"Nothing was written."
-        ), []
-
-    body = text[start_at + len(FILE_BEGIN_MARKER):end_at]
-    # Exactly one newline on each side — the markers sit on their own lines, so
-    # those two newlines belong to the protocol, not to the file. Everything
-    # else is kept byte for byte: trailing blank lines can be significant.
-    for nl in ("\r\n", "\n"):
-        if body.startswith(nl):
-            body = body[len(nl):]
-            break
-    for nl in ("\r\n", "\n"):
-        if body.endswith(nl):
-            body = body[: -len(nl)]
-            break
-
-    if not body.strip():
-        return None, (
-            "Error: the body markers are empty. Put the file content between "
-            "them. Nothing was written."
-        ), []
-
-    notes: list[str] = []
-    if text[:start_at].strip():
-        notes.append(NOTE_TEXT_BEFORE)
-    if text[end_at + len(FILE_END_MARKER):].strip():
-        notes.append(NOTE_TEXT_AFTER)
-    return body, None, notes
-
-
 WRITE_FILE_SCHEMA: dict = {
     "name": "write_file",
     "description": (
         "Write a UTF-8 text file inside the artifact folder.\n\n"
-        "The file's CONTENT is NOT an argument of this call. Put it in your "
-        "reply as plain text, between a line "
-        f"`{FILE_BEGIN_MARKER}` and a line `{FILE_END_MARKER}`, and then make "
-        "this call with just the path. Everything between those two lines is "
-        "written verbatim.\n\n"
+        "`content` is the file text, written verbatim: the whole file, or "
+        "with `mode=\"a\"` the part to append.\n\n"
         "Path is relative to the artifact root (e.g. \"index.html\", "
         "\"static/index.html\", \"backend.py\"). Parent directories are "
         "created automatically.\n\n"
         "`mode=\"w\"` (default) creates or overwrites the file; `mode=\"a\"` "
-        "appends to it, creating it first if needed. ONE call per reply: a "
-        "reply carries one body, so one file (or one appended part) at a time."
+        "appends to it, creating it first if needed."
     ),
     "input_schema": {
         "type": "object",
@@ -274,13 +151,17 @@ WRITE_FILE_SCHEMA: dict = {
                 "type": "string",
                 "description": "Relative path inside the artifact folder.",
             },
+            "content": {
+                "type": "string",
+                "description": "The file text to write.",
+            },
             "mode": {
                 "type": "string",
                 "enum": ["w", "a"],
                 "description": "\"w\" overwrite (default), \"a\" append.",
             },
         },
-        "required": ["path"],
+        "required": ["path", "content"],
     },
 }
 
@@ -396,12 +277,57 @@ def _sandboxed_path(root: Path, rel: str) -> Path | None:
     return candidate
 
 
-def write_file(root: Path, rel_path: str, content: str, *, mode: str = "w") -> dict:
+class _Target:
+    """Where one `write_file` call reads and writes.
+
+    With no policy, plain paths. Under a policy (`read_policy_of`), agent code
+    can write the artifact folder, so it could swap the folder or a file in it
+    for a link between this call's path check and its write. Every open then
+    starts at the policy's own root and refuses a link at any level.
+    """
+
+    def __init__(self, root: Path, target: Path, policy: ReadPolicy | None) -> None:
+        self.policy = policy
+        if policy is None:
+            self.path = target
+            return
+        self.io_root, folder = artifact_io_paths(root, policy)
+        # `target` was resolved, so a link moved it; the name below the folder
+        # is what is opened, with no link followed.
+        self.path = folder / target.relative_to(root.resolve())
+        self._made = len(nofollow.relative_parts(self.io_root, folder)) - 1
+
+    def read(self) -> str:
+        if self.policy is None:
+            return self.path.read_text(encoding="utf-8")
+        return nofollow.read_text_nofollow(self.io_root, self.path)
+
+    def write(self, content: str, mode: str) -> None:
+        if self.policy is None:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with open(self.path, mode, encoding="utf-8") as f:
+                f.write(content)
+            return
+        parents = nofollow.relative_parts(self.io_root, self.path)[:-1]
+        with nofollow.opened_dir_nofollow(self.io_root, parents, create=True, create_after=self._made):
+            pass
+        if mode == "w":
+            nofollow.write_text_nofollow(self.io_root, self.path, content)
+            return
+        with os.fdopen(nofollow.open_append_nofollow(self.io_root, self.path), "a", encoding="utf-8") as f:
+            f.write(content)
+
+
+def write_file(
+    root: Path, rel_path: str, content: str, *, mode: str = "w", policy: ReadPolicy | None = None
+) -> dict:
     """Write ``content`` into ``<root>/<rel_path>``.
 
-    ``mode="a"`` appends (creating the file when absent) so the sub-generator can
-    build a large file in several small calls — a single call carrying a whole
-    dashboard gets truncated by the output-token limit (see the design spec, 3.1).
+    ``policy`` is the session's read policy (``sandbox.read_policy_of``); under
+    one the write never follows a link out of the artifact folder (`_Target`).
+
+    ``mode="a"`` appends (creating the file when absent), so the generator can
+    build a file larger than one reply in several calls.
 
     Returns ``{"ok", "message", "written"?}`` where ``written`` is the
     relative path (string) when the write succeeded.
@@ -420,15 +346,23 @@ def write_file(root: Path, rel_path: str, content: str, *, mode: str = "w") -> d
         }
     if not isinstance(content, str):
         return {"ok": False, "message": "Error: `content` must be a string."}
-    target.parent.mkdir(parents=True, exist_ok=True)
+    refused = {"ok": False, "message": f"Error: `{rel_path}` could not be written inside the artifact folder."}
+    try:
+        file = _Target(root, target, policy)
+    except (OSError, ValueError):
+        return refused
     before = ""
     if mode == "a":
         try:
-            before = target.read_text(encoding="utf-8")
+            before = file.read()
         except (OSError, UnicodeDecodeError):
             before = ""
-    with open(target, mode, encoding="utf-8") as f:
-        f.write(content)
+    try:
+        file.write(content, mode)
+    except OSError:
+        if policy is None:
+            raise
+        return refused
     rel_written = str(target.relative_to(root.resolve()))
     verb = "Appended to" if mode == "a" else "Wrote"
     # The model's next question after a part lands is "where did it land, and
@@ -440,7 +374,7 @@ def write_file(root: Path, rel_path: str, content: str, *, mode: str = "w") -> d
     # byte count from stat() once disagreed with the character delta by the
     # UTF-8 overhead alone, implying text had been there before.
     try:
-        whole = target.read_text(encoding="utf-8")
+        whole = file.read()
     except (OSError, UnicodeDecodeError):
         # The write succeeded; only the read-back is unavailable. Reporting the
         # write as failed here would be a lie about what is on disk.
@@ -451,23 +385,6 @@ def write_file(root: Path, rel_path: str, content: str, *, mode: str = "w") -> d
         span = f"; this part is lines {first}-{total}" if content and first <= total else ""
         tail = f"{span}; file now {len(whole)} characters / {total} lines"
     message = f"{verb} {rel_written} (+{len(content)} characters{tail})."
-    # A reminder about the NEXT part, delivered at the only moment it is needed.
-    #
-    # Measured twice, 2026-09-15: after a successful first part the model
-    # replied "Now I'll append the JavaScript logic:" and called `write_file`
-    # with no body — costing a round each time. It is not a misread rule. In
-    # the tool-use format the normal shape of a reply is a short preamble
-    # followed by the call, with the payload inside the call; this protocol
-    # puts the payload outside it, and at the start of a continuation round the
-    # model is answering a tool result, which is exactly when a preamble feels
-    # natural. The system prompt is thousands of tokens behind by then. This
-    # line is not.
-    message += (
-        f" If this file needs another part, put that part's content between "
-        f"`{FILE_BEGIN_MARKER}` and `{FILE_END_MARKER}` in the SAME reply as "
-        f"its `write_file` call — a reply that only announces the next part "
-        f"writes nothing."
-    )
     return {
         "ok": True,
         "written": rel_written,

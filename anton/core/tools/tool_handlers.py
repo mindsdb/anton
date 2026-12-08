@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import logging
 import os
@@ -15,9 +16,10 @@ from anton.core.artifacts import geography_pages
 from anton.core.artifacts.page_copies import FULLSTACK_TYPES as _FULLSTACK_TYPES
 from anton.core.artifacts.page_copies import display_name as _display_name
 from anton.core.backends.base import Cell
-from anton.core.backends.sandbox import CellSandbox, cell_sandbox_of
+from anton.core.backends.sandbox import CellSandbox, ReadPolicy, cell_sandbox_of, read_policy_of
 from anton.core.tools.registry import ToolOutcome
 from anton.core.tools.side_effect import SideEffectResult, now_iso
+from anton.utils.nofollow import read_bytes_nofollow
 from anton.core.utils.scratchpad import (
     SCRATCHPAD_ACTIONS,
     WRITE_REFUSED_READ_ONLY,
@@ -128,7 +130,7 @@ def resolve_artifact_store(session: "ChatSession"):
     if workspace is None:
         return None
     from anton.core.artifacts import ArtifactStore
-    return ArtifactStore(workspace.artifacts_dir)
+    return ArtifactStore(workspace.artifacts_dir, policy=read_policy_of(getattr(session, "_scratchpads", None)))
 
 
 def _track_artifact(session: "ChatSession", store, slug: str, *, summary: str = "") -> None:
@@ -567,6 +569,7 @@ def _check_pages(
     *,
     cell_sandbox: CellSandbox | None,
     screenshot: bool,
+    read_policy: "ReadPolicy | None" = None,
     findings_listed_earlier: frozenset[PageKey] = frozenset(),
     failing: frozenset[PageKey] = frozenset(),
     repairs_used: "dict[PageKey, int] | None" = None,
@@ -668,7 +671,9 @@ def _check_pages(
     put_back: set[PageKey] = set()
     out_of_repairs: set[PageKey] = set()
     edited = frozenset(page.key(store) for page in pages if page.edited)
-    static_findings = _markup_shown_as_text(store, pages)
+    static_findings = _markup_shown_as_text(
+        store, pages, read_policy=read_policy if read_policy is not None else cell_sandbox
+    )
 
     def _repairs_left_after(page: _ChangedPage) -> int:
         """The repair cells PAGE has left this turn once this check is done.
@@ -761,7 +766,7 @@ def _check_pages(
                 )
                 page_checks[page.key(store)] = "unverified"
                 continue
-            findings = lint_html(page.path, cell_sandbox=None)
+            findings = lint_html(page.path, cell_sandbox=read_policy)
             if findings is None:
                 reason = (
                     "no browser on this deployment" if discover_browser() is None
@@ -818,8 +823,11 @@ def _check_pages(
                 # would cost the page its own verdict, not just the comparison.
                 _log.debug("comparison skipped: %.0f s left", remaining)
                 previous_html = None
+            # Read in this process, so held to the session's read policy;
+            # `cell_sandbox` alone switches the local browser.
             outcome = render_check.check_file(
-                page.path, cell_sandbox=cell_sandbox, screenshot=screenshot and not shot_failed,
+                page.path, cell_sandbox=read_policy if read_policy is not None else cell_sandbox,
+                screenshot=screenshot and not shot_failed,
                 timeout=min(render_check.TIMEOUT_SECONDS, remaining), previous_html=previous_html,
             )
         left = _repairs_left_after(page)
@@ -924,6 +932,7 @@ def lint_changed_artifact_files(
     before: dict[str, ArtifactFiles],
     *,
     cell_sandbox: CellSandbox | None = None,
+    read_policy: "ReadPolicy | None" = None,
     screenshot: bool = True,
     findings_listed_earlier: frozenset[PageKey] = frozenset(),
     failing: frozenset[PageKey] = frozenset(),
@@ -984,7 +993,7 @@ def lint_changed_artifact_files(
                 messages.append(f"{slug}/{path.name} — {message}")
 
     checked = _check_pages(
-        store, pages, cell_sandbox=cell_sandbox, screenshot=screenshot,
+        store, pages, cell_sandbox=cell_sandbox, read_policy=read_policy, screenshot=screenshot,
         findings_listed_earlier=findings_listed_earlier,
         failing=failing, repairs_used=repairs_used, failed_views=failed_views, turn_pages=turn_pages,
         geography_request=geography_request, geography_requirements=geography_requirements, held_back=held_back,
@@ -993,17 +1002,22 @@ def lint_changed_artifact_files(
     return replace(checked, messages=messages + checked.messages)
 
 
-def _markup_shown_as_text(store, pages: list[_ChangedPage]) -> dict[PageKey, str]:
+def _markup_shown_as_text(
+    store, pages: list[_ChangedPage], *, read_policy: "ReadPolicy | None" = None
+) -> dict[PageKey, str]:
     """A finding for each page this cell wrote that shows HTML tags as text.
     Escaped markup loads without an error, so no browser check fails such a page."""
-    from anton.core.artifacts import report_tools
+    from anton.core.artifacts import render_check, report_tools
 
     found: dict[PageKey, str] = {}
     for page in pages:
         if not page.edited or page.size > _ARTIFACT_LINT_SIZE_CEILING:
             continue
         try:
-            shown = report_tools.shown_markup(page.path.read_text(encoding="utf-8", errors="replace"))
+            # Read as the render check reads it: held to the read policy, no
+            # link at the page or above it, bounded.
+            raw = render_check.read_page_bytes(page.path, cell_sandbox=read_policy)
+            shown = report_tools.shown_markup(raw.decode("utf-8", errors="replace"))
         except OSError:
             continue
         if shown:
@@ -1186,7 +1200,7 @@ async def capture_turn_pages(session: "ChatSession", store) -> None:
         return
     try:
         await asyncio.to_thread(
-            turn_pages.capture, store, cell_sandbox=cell_sandbox_of(getattr(session, "_scratchpads", None))
+            turn_pages.capture, store, cell_sandbox=read_policy_of(getattr(session, "_scratchpads", None))
         )
     except Exception:
         _log.warning("keeping the turn's copies of the artifacts' pages failed", exc_info=True)
@@ -1258,7 +1272,8 @@ async def check_cell_artifacts(
         # The checkers take seconds; run them off the event loop.
         lint = await asyncio.to_thread(
             lint_changed_artifact_files, store, before,
-            cell_sandbox=cell_sandbox_of(getattr(session, "_scratchpads", None)), screenshot=not refused,
+            cell_sandbox=cell_sandbox_of(getattr(session, "_scratchpads", None)),
+            read_policy=read_policy_of(getattr(session, "_scratchpads", None)), screenshot=not refused,
             findings_listed_earlier=findings_listed_earlier,
             failing=failing, repairs_used=repairs_used, failed_views=failed_views, turn_pages=turn_pages,
             geography_request=getattr(session, "_artifact_geography_request", ""),
@@ -1513,6 +1528,13 @@ async def handle_update_artifact_metadata(session: "ChatSession", tc_input: dict
     kwargs: dict = {}
     if "primary" in tc_input:
         kwargs["primary"] = tc_input["primary"]
+    from anton.core.artifacts.backend_launcher import app_backends_reachable
+
+    if tc_input.get("port") is not None and not app_backends_reachable(session):
+        return SideEffectResult.failed(
+            "Error: `port` cannot be set in this deployment: the user opens apps through their published preview.",
+            reason="port_not_allowed",
+        )
     if "port" in tc_input:
         try:
             kwargs["port"] = int(tc_input["port"]) if tc_input["port"] is not None else None
@@ -1682,6 +1704,7 @@ async def handle_launch_backend(session: "ChatSession", tc_input: dict) -> ToolO
         path=rel_path,
         extra_args=extra_args,
         extra_env=extra_env,
+        workspace_overlay={k: v for k, v in overlay.items() if not k.startswith("ANTON_CLOUD_")},
         ds_env=ds_env,
         health_path=health_path,
         health_timeout=health_timeout,
@@ -2038,14 +2061,25 @@ async def _generate_with_progress_close(coro, queue) -> "dict | str | BrowserChe
         queue.put_nowait(None)
 
 
-# What every `generated` instruction says after its opening, verified in a
-# browser or not.
-_GENERATED_REPORTING = (
+# Where the entry point is: a running backend's URL, or the primary file.
+_URL_REPORTING = (
     "When the result carries `url`, the backend is running there and that URL "
     "is the app's entry point: give the user the URL, not the path of "
     "`static/index.html` — opened from disk the page cannot reach its "
     "`/api/*`. Without `url` (html-app), the entry point is "
-    "`<path>/<primary>`. `checks_skipped` lists verifier checks that "
+    "`<path>/<primary>`. "
+)
+# The same, where the user cannot open a backend this session starts.
+_PUBLISHED_APP_REPORTING = (
+    "A full-stack app cannot be opened at any address from this turn: it appears in the artifact card's "
+    "preview a few minutes after the turn ends, once it is published. Tell the user that, and give no URL "
+    "or file path. "
+)
+
+# What every `generated` instruction says after its opening, verified in a
+# browser or not.
+_GENERATED_REPORTING = _URL_REPORTING + (
+    "`checks_skipped` lists verifier checks that "
     "could not run (for example, no headless browser to load the page) "
     "and `warnings` what the verifier flagged without failing the step: "
     "when either is non-empty, tell the user in one sentence what was "
@@ -2183,6 +2217,31 @@ _STATUS_INSTRUCTIONS = {
         "`agent_understanding`, with `user_request` left as it was."
     ),
 }
+
+
+def _published_apps_variant(text: str) -> str:
+    if _URL_REPORTING not in text:
+        raise ValueError("a generated instruction lost the entry-point sentence the published variant replaces")
+    return text.replace(_URL_REPORTING, _PUBLISHED_APP_REPORTING)
+
+
+_STATUS_INSTRUCTIONS_PUBLISHED_APPS = {
+    key: _published_apps_variant(_STATUS_INSTRUCTIONS[key])
+    for key in ("generated", "generated_unverified")
+}
+
+
+def _published_app_facts(store, slug: str) -> tuple[bool, bool]:
+    """(is full-stack, declares connections), read from the metadata as the
+    run left it: gathering may have changed the type."""
+    try:
+        artifact = store.open(slug)
+    except Exception:  # noqa: BLE001 - a metadata read must not fail the result
+        return False, False
+    if artifact is None:
+        return False, False
+    fullstack = str(getattr(artifact, "type", "")) in ("fullstack-stateless-app", "fullstack-stateful-app")
+    return fullstack, fullstack and bool(getattr(artifact, "datasources", None))
 
 
 async def handle_generate_artifact(session: "ChatSession", tc_input: dict):
@@ -2509,7 +2568,16 @@ async def handle_generate_artifact(session: "ChatSession", tc_input: dict):
     instruction_key = status
     if status == "generated" and not result.get("verified_in_browser"):
         instruction_key = "generated_live_app" if result.get("live_app") else "generated_unverified"
-    instruction = _STATUS_INSTRUCTIONS.get(instruction_key, _STATUS_INSTRUCTIONS["generated_unverified"])
+    from anton.core.artifacts.backend_launcher import CONNECTIONS_NEED_APPROVAL, app_backends_reachable
+
+    # Only a full-stack app waits for its publish; an html-app's preview shows the file on disk.
+    published_app, connections = (False, False)
+    if not app_backends_reachable(session):
+        published_app, connections = _published_app_facts(store, slug)
+    instructions = {**_STATUS_INSTRUCTIONS, **_STATUS_INSTRUCTIONS_PUBLISHED_APPS} if published_app else _STATUS_INSTRUCTIONS
+    instruction = instructions.get(instruction_key, instructions["generated_unverified"])
+    if connections and instruction_key.startswith("generated"):
+        instruction = f"{instruction} {CONNECTIONS_NEED_APPROVAL}"
     if result.get("changes_from_previous"):
         instruction = f"{instruction} {_CHANGES_INSTRUCTION}"
     if restored is not None:
@@ -2892,7 +2960,7 @@ async def handle_scratchpad(
         # prepare_scratchpad_exec — the SHARED entry point that the streaming
         # path (ChatSession.turn_stream) also calls — so they fire on both
         # paths. A str return is a message the call should not run past
-        # (empty code, single-scratchpad challenge, or install failure).
+        # (missing or empty code, single-scratchpad challenge, or install failure).
         result = await prepare_scratchpad_exec(session, tc_input, origin=origin)
         if isinstance(result, ToolOutcome):
             return result
@@ -3103,7 +3171,8 @@ async def handle_read_image(
             ok=False, reason="invalid_type",
         )
 
-    if policy is not None and not policy.allows_read(path):
+    reader = read_policy_of(getattr(session, "_scratchpads", None))
+    if reader is not None and not reader.allows_read(path):
         # This process runs outside the sandbox, so it admits only what the
         # person's own cells may read. Checked before the file is looked at,
         # and worded without the resolved path, so the reply is the same
@@ -3158,9 +3227,23 @@ async def handle_read_image(
 
     try:
         # Bounded, so a huge file is refused without being loaded into memory.
-        with path.open("rb") as f:
-            too_big = os.fstat(f.fileno()).st_size > _READ_IMAGE_MAX_FILE_BYTES
-            raw = b"" if too_big else f.read(_READ_IMAGE_MAX_FILE_BYTES + 1)
+        if reader is not None:
+            # The cells can swap the file for a link after the check above, and
+            # this process reads outside the sandbox: open it without following one.
+            real = Path(os.path.realpath(path))
+            if not reader.allows_read(real):
+                raise PermissionError(errno.EACCES, "outside the files this conversation may read")
+            try:
+                raw = read_bytes_nofollow(real.anchor, real, limit=_READ_IMAGE_MAX_FILE_BYTES)
+                too_big = False
+            except OSError as exc:
+                if exc.errno != errno.EFBIG:
+                    raise
+                raw, too_big = b"", True
+        else:
+            with path.open("rb") as f:
+                too_big = os.fstat(f.fileno()).st_size > _READ_IMAGE_MAX_FILE_BYTES
+                raw = b"" if too_big else f.read(_READ_IMAGE_MAX_FILE_BYTES + 1)
     except OSError as exc:
         # Tier 2: the read itself failed. `ok=False` is certain — the model got
         # no image. The CAUSE is not: this wraps a bare `except Exception`, so
@@ -3429,13 +3512,14 @@ def _image_references(session: "ChatSession", raw: object) -> "tuple[list, str |
             path = _image_path(session, text, policy).resolve()
         except (OSError, RuntimeError, ValueError) as exc:
             return [], f"invalid path '{text}': {exc}"
-        if policy is not None and not policy.allows_read(path):
+        reader = read_policy_of(getattr(session, "_scratchpads", None))
+        if reader is not None and not reader.allows_read(path):
             return [], (
                 f"access denied: {text} is outside the files this conversation may read. "
                 "If the user wants it edited, ask them to attach it to the conversation."
             )
         try:
-            refs.append(load_reference_image(path))
+            refs.append(load_reference_image(path, nofollow=reader is not None))
         except ValueError as exc:
             return [], f"reference image {text}: {exc}."
     return refs, None
@@ -3722,6 +3806,7 @@ def _read_text_file(
 
     base, owned_roots = _read_roots(session)
     policy = cell_sandbox_of(getattr(session, "_scratchpads", None))
+    reader = read_policy_of(getattr(session, "_scratchpads", None))
     try:
         path = _expand_home(raw, policy)
         if not path.is_absolute():
@@ -3735,7 +3820,7 @@ def _read_text_file(
 
     refusal = file_access.under_policy(
         file_access.read_refusal(resolved, workspace=base, owned_roots=owned_roots),
-        resolved, policy, outside=file_access.REFUSED_OUTSIDE,
+        resolved, reader, outside=file_access.REFUSED_OUTSIDE,
     )
     if refusal is not None:
         _log.debug("read_text_file refused %s: %s", resolved, refusal)
@@ -3771,9 +3856,20 @@ def _read_text_file(
         )
 
     try:
+        # Under a read policy the approved path is read once, without following
+        # a link at it or above it and only as a lone regular file, so a name
+        # swapped after the check can't put another file in its place.
+        data = None
+        if reader is not None:
+            try:
+                data = read_bytes_nofollow(resolved.anchor, resolved, limit=text_file.MAX_FILE_BYTES)
+            except OSError as exc:
+                if exc.errno == errno.EFBIG:
+                    raise text_file.FileTooLargeError from exc
+                raise
         result = text_file.read_text_range(
             resolved, shown, start_line, end_line,
-            line_numbers=_flag(tc_input.get("line_numbers")),
+            line_numbers=_flag(tc_input.get("line_numbers")), data=data,
         )
     except text_file.FileTooLargeError:
         limit_mb = text_file.MAX_FILE_BYTES // (1024 * 1024)

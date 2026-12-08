@@ -623,7 +623,44 @@ async def test_static_checker_finds_json_python_and_script_errors(tmp_path):
         assert any("inline script" in f.message for f in result.findings)
 
 
+async def test_static_checker_honors_file_read_policy(app):
+    class Policy:
+        def allows_read(self, path):
+            return path.name != "backend.py"
+
+    (app / "backend.py").write_text("invalid syntax here!")
+    ws = ArtifactWorkspace(app, kind="html-app")
+    result = await StaticChecker(node=None, read_policy=Policy()).check(ws, ["backend.py"])
+    assert result.status == "failed"
+    assert [finding.kind for finding in result.findings] == ["unreadable_file"]
+    assert "invalid syntax" not in result.describe()
+
+
 async def test_static_checker_passes_a_good_page(app):
+    ws = ArtifactWorkspace(app, kind="html-app")
+    assert (await StaticChecker().check(ws, ["index.html"])).status == "passed"
+
+
+async def test_static_checker_fails_an_edit_that_calls_a_data_service(app):
+    """ENG-5126: an edit added a 10-second CoinGecko poll to a deck; the preview and a
+    published page block it, so the page showed nothing."""
+    page = app / "index.html"
+    page.write_text(page.read_text().replace(
+        "</body>",
+        "<script>setInterval(() => fetch('https://api.coingecko.com/api/v3/simple/price?ids=bitcoin'), 10000);</script></body>",
+    ))
+    ws = ArtifactWorkspace(app, kind="html-app")
+    result = await StaticChecker().check(ws, ["index.html"])
+    assert result.status == "failed"
+    assert any(f.kind == "data_service" and "api.coingecko.com" in f.line() for f in result.findings)
+
+
+async def test_static_checker_passes_a_page_whose_bound_data_names_an_api_source(app):
+    """The editor reads the file with the host's data block in it; a source URL there is no browser call."""
+    from anton.core.tools.generate_artifact import observed_data
+
+    page = app / "index.html"
+    page.write_text(observed_data.bind(page.read_text(), {"source": "https://api.coingecko.com/api/v3/simple/price"}))
     ws = ArtifactWorkspace(app, kind="html-app")
     assert (await StaticChecker().check(ws, ["index.html"])).status == "passed"
 

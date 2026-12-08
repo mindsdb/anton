@@ -7,23 +7,24 @@ neither has to re-derive it — only the task-specific instructions differ.
 from __future__ import annotations
 
 from anton.core.artifacts.geography_guidance import GEOGRAPHY_GUIDANCE
+from anton.core.artifacts.live_data_guidance import LIVE_DATA_CHOICE, LIVE_DATA_GATHER
+from anton.core.llm.prompt_builder import SESSION_CONTEXT_MARKER
 from anton.core.llm.prompts import ANTON_NOTE
 from anton.core.utils.scratchpad import WriteGate
 
 from ..attachments import render_for_gathering
-from ..prompts import KNOWN_DATA_HEADER, READ_ONLY_CELLS, datasources_or_none, with_project_rules
+from ..prompts import KNOWN_DATA_HEADER, READ_ONLY_CELLS, datasources_or_none
 from .state import PrdState
 
 
 def build_pipeline_system_prompt(state: PrdState) -> str:
     """The ONE system prompt for phases A-D.
 
-    Immutable content only. Everything that changes during the run — the
-    current artifact type, the remaining question budget, the instruction for
-    the step being executed — arrives as a user message instead, because
-    rewriting this string at a phase switch would discard the prefix cache
-    for the whole shared history. The project's rules qualify: they are read
-    once per run, before this is first built.
+    Immutable content only. Everything that changes per artifact or during
+    the run — the artifact slug/folder, current artifact type, remaining
+    question budget, and step instructions — arrives in user messages instead,
+    so both cross-artifact and multi-round prefix caches hold. Project rules
+    sit behind ``SESSION_CONTEXT_MARKER`` when present.
     """
     types = state.buildable_types
     types_list = ", ".join(f"`{t}`" for t in types)
@@ -38,26 +39,28 @@ def build_pipeline_system_prompt(state: PrdState) -> str:
         "`fullstack-stateless-app` — an external DB is a data source, not "
         "app-owned state. Heavy or relational data (joins, transactions, "
         "analytics) always belongs in an external database, which usually "
-        "means stateless. Prefer stateless when in doubt."
+        "means stateless. Prefer stateless when in doubt." + LIVE_DATA_CHOICE
         if "fullstack-stateless-app" in types
         else ""
     )
-    return with_project_rules(
+    static_prompt = (
         "You are producing a web artifact end to end, in one pipeline of "
         "steps. Each step has its own output — do not do the next step's "
         "work early:\n"
         "- `gathering` — facts only: the artifact type, the external data the "
         "artifact reads (each source verified with a real sample), and the "
         "points only the user can decide. No requirements, no feature lists, "
-        "no design.\n"
+        "no design. The artifact type is yours to settle from the request: "
+        "the current type is only the agent's first guess, so change it when "
+        "the request calls for another and never ask the user to choose a "
+        "type or any other technical option. Ask only what only the user can "
+        "decide, in plain words." + LIVE_DATA_GATHER + "\n"
         "- `draft_brief` — a short brief shown to the user. Anything decided "
         "without the user appears there as a proposal or an assumption, not "
         "as a fact.\n"
         "- `write_prd` — the requirements from the latest brief.\n"
         "- `tech_spec` — what the build needs beyond the PRD: implementation "
         "notes and the exact values to reproduce, not a retelling.\n\n"
-        f"Artifact slug: {state.slug}\n"
-        f"Artifact folder: {state.artifact_path}\n"
         f"Valid artifact types: {types_list}\n\n"
         "HOW THIS CONVERSATION WORKS. Each step's instruction arrives as a "
         "user message. Do exactly what the CURRENT instruction says and "
@@ -72,11 +75,24 @@ def build_pipeline_system_prompt(state: PrdState) -> str:
         "strict `<`. Example: weeks starting 2026-10-05 ... 2026-10-26 -> "
         "end = 2026-11-02, filter `col < '2026-11-02'`. This works the same "
         "for weekly, daily and timestamp columns. Never use the last period's "
-        "start as an inclusive end."
+        "start as an inclusive end; if a date-only API parameter is inclusive "
+        "(such as `to` or `end_date`), pass the day before that next period's "
+        "start (e.g., `2026-11-01`) or omit the upper API filter and apply "
+        "strict `<` in code. Always inspect actual date ranges and pagination "
+        "metadata first: retrieve every page of paginated endpoints, and do not "
+        "impose an unrequested date cut on a table already scoped to the "
+        "requested subject.\n\n"
+        "PLACE NAMES. When source records already provide recognizable place "
+        "names (towns, cities, ports, or a town with its region/country), "
+        "preserve those source place names directly rather than calling "
+        "external web geocoders during gathering; the page builder resolves "
+        "unambiguous place names offline."
         + fullstack_choice
-        + "\n\n" + GEOGRAPHY_GUIDANCE,
-        state.project_rules,
+        + "\n\n" + GEOGRAPHY_GUIDANCE
     )
+    if state.project_rules:
+        return static_prompt + SESSION_CONTEXT_MARKER + state.project_rules.lstrip("\n")
+    return static_prompt
 
 
 SCRATCHPADS_HEADER = "## Scratchpads already in this session"
@@ -127,6 +143,10 @@ def build_call_kickoff(state: PrdState) -> str:
     pads = (state.scratchpads_context or "").strip()
     attached = render_for_gathering(state.attachments)
     return (
+        f"## Artifact target\n"
+        f"Artifact slug: {state.slug}\n"
+        f"Artifact folder: {state.artifact_path}\n"
+        f"Observed data file: {state.artifact_path / 'observed-data.json'}\n\n"
         f"## User request\n{state.user_request}\n\n"
         f"## Agent's understanding\n{state.agent_understanding}\n\n"
         f"{KNOWN_DATA_HEADER}\n{state.known_data or '(none provided)'}\n\n"
@@ -235,6 +255,12 @@ _GATHERING_TEMPLATE = (
     "description of the page."
 )
 
+_WEB_FETCH_FOR_PAGES = "; web_fetch for pages)"
+if _WEB_FETCH_FOR_PAGES not in _GATHERING_TEMPLATE:
+    raise ValueError("the gathering template no longer names web_fetch where its variant expects it")
+# For a session that offers no web_fetch: pages are read in the scratchpad.
+_GATHERING_TEMPLATE_NO_WEB_FETCH = _GATHERING_TEMPLATE.replace(_WEB_FETCH_FOR_PAGES, "; pages too, read with code)")
+
 _WHEN_TO_ASK = (
     "- When the request leaves something open, either ask the user or write "
     "your choice as ONE line under `assumptions`. Ask only when the answer "
@@ -244,7 +270,9 @@ _WHEN_TO_ASK = (
 )
 
 
-def _gathering_instruction(act_first: bool, *, static_completion: bool = False, read_only: bool = False) -> str:
+def _gathering_instruction(
+    act_first: bool, *, static_completion: bool = False, read_only: bool = False, web_fetch: bool = True,
+) -> str:
     """The gathering step's instruction. `read_only` is true when write
     approval is on, so the write gate refuses a builder cell that would need
     the user's approval (`hold_unapproved_write`): the act-first text then
@@ -275,7 +303,8 @@ def _gathering_instruction(act_first: bool, *, static_completion: bool = False, 
             "requirements or ask for preferences the request does not need. For a backend that "
             "must query data at runtime, verify its access with a real sample and finish."
         )
-    return _GATHERING_TEMPLATE.format(
+    template = _GATHERING_TEMPLATE if web_fetch else _GATHERING_TEMPLATE_NO_WEB_FETCH
+    return template.format(
         when_to_ask=_WHEN_TO_ASK,
     )
 
@@ -317,6 +346,7 @@ def _redraw_suffix(act_first: bool) -> str:
 
 def _step_instructions(
     act_first: bool = False, *, static_completion: bool = False, read_only: bool = False,
+    web_fetch: bool = True,
 ) -> dict[str, str]:
     """Built lazily so the instruction texts stay in the modules that own
     them — brief.py and prd.py — rather than being copied here. `act_first`
@@ -329,7 +359,7 @@ def _step_instructions(
 
     return {
         sub_tools.STEP_GATHERING: _gathering_instruction(
-            act_first, static_completion=static_completion, read_only=read_only,
+            act_first, static_completion=static_completion, read_only=read_only, web_fetch=web_fetch,
         ),
         sub_tools.STEP_DRAFT_BRIEF: draft_brief_instruction(act_first),
         sub_tools.STEP_REDRAW_BRIEF: draft_brief_instruction(act_first) + _redraw_suffix(act_first),
@@ -365,6 +395,7 @@ def step_message(step: str, state: PrdState, *, extra: str = "") -> str:
         state.act_first, static_completion=static_gathering.enabled(state),
         # Write approval on: the write gate refuses a builder cell that would need a card.
         read_only=isinstance(getattr(state.session, "_write_gate", None), WriteGate),
+        web_fetch="web_fetch" in state.web_tools,
     )[step]
     # No history to continue → the step is handed the restored material
     # instead. The redraw suffix in particular refers to a correction that is

@@ -61,7 +61,8 @@ _GETATTR_MODULES = {"os", "subprocess", "asyncio"}
 #: occurrence.
 ALLOWLIST = (
     ("core/backends/local.py", "LocalScratchpadRuntime._create_venv", "subprocess.run", HOST,
-     "uv venv on the server's own interpreter; never reached under a policy, where _uv() is None"),
+     "uv venv or python -m venv on the server's own interpreter, through _confined under Seatbelt; "
+     "never reached under Landlock, where _uv() is None"),
     ("core/backends/local.py", "LocalScratchpadRuntime._verify_venv_python", "subprocess.run", HOST,
      "the health check with no policy; a policy returns earlier through the sandboxed check"),
     ("core/backends/local.py", "LocalScratchpadRuntime._verify_venv_python_sandboxed", "subprocess.run", LAUNCHER,
@@ -84,8 +85,12 @@ ALLOWLIST = (
      "the verifier's compile and import checks, with no policy"),
     ("core/tools/generate_artifact/verifiers.py", "_spawn_check", "asyncio.create_subprocess_exec", LAUNCHER,
      "the verifier's compile and import checks, through the launcher"),
-    ("core/artifacts/backend_launcher.py", "launch_artifact_backend", "asyncio.create_subprocess_exec", REFUSED,
-     "app backends; launch_artifact_backend returns BACKENDS_OFF_MESSAGE under a policy first"),
+    ("core/tools/generate_artifact/verifiers.py", "check_inline_js_syntax", "subprocess.run", REFUSED,
+     "node's syntax-only compile of an inline script, which runs nothing; fast_static passes the policy and it returns first"),
+    ("core/tools/generate_artifact/verifiers.py", "_node_parses_modern_js", "subprocess.run", REFUSED,
+     "node compiling a fixed one-line sample, no page text; only check_inline_js_syntax calls it, after its policy return"),
+    ("core/artifacts/backend_launcher.py", "_relaunch_locked", "asyncio.create_subprocess_exec", REFUSED,
+     "app backends; launch_artifact_backend returns BACKENDS_OFF_MESSAGE under a policy before it calls _relaunch_locked"),
     ("core/artifact_editor/checkers.py", "_node_check", "asyncio.create_subprocess_exec", REFUSED,
      "`node --check` on an edited script, which parses and runs nothing; StaticChecker uses no node under a policy"),
     ("core/artifacts/html_lint.py", "_lint_target", "subprocess.run", REFUSED,
@@ -288,6 +293,126 @@ def test_every_site_that_runs_agent_code_calls_the_launcher():
         {(rel, fn) for rel, fn, _label, kind, _reason in ALLOWLIST if kind == LAUNCHER} - launching
     )
     assert not skipped, f"These sites run agent code without calling CellSandbox.launch(): {skipped}"
+
+
+#: Sites that start agent code when no policy is set. The child must get an
+#: environment built for agent code, passed as `env=`: no keyword, or one read
+#: straight from `os.environ`, hands it every secret the server holds.
+AGENT_CODE_ENV_SITES = frozenset(
+    {(rel, fn) for rel, fn, _label, kind, _reason in ALLOWLIST if kind == LAUNCHER}
+    | {
+        ("core/backends/local.py", "LocalScratchpadRuntime._verify_venv_python"),
+        ("core/artifacts/backend_launcher.py", "_relaunch_locked"),
+    }
+)
+
+
+class _CallVisitor(_Visitor):
+    """The spawn calls, with the function each sits in."""
+
+    def __init__(self, *args) -> None:
+        super().__init__(*args)
+        self.calls: list[tuple[str, str, ast.Call]] = []
+
+    def visit_Call(self, node: ast.Call) -> None:
+        if _spawn_label(node.func, self._modules, self._callables) is not None:
+            self.calls.append((self.rel, self._enclosing(), node))
+        super().visit_Call(node)
+
+
+def _spawn_calls(source: str, rel: str) -> list[tuple[str, str, ast.Call]]:
+    tree = ast.parse(source)
+    visitor = _CallVisitor(rel, *_aliases(tree))
+    visitor.visit(tree)
+    return visitor.calls
+
+
+def _env_problem(call: ast.Call) -> str | None:
+    """Why ``call``'s environment could be the server's, or None."""
+    env = next((kw.value for kw in call.keywords if kw.arg == "env"), None)
+    if env is None:
+        return "passes no env=, so the child inherits the server's environment"
+    for node in ast.walk(env):
+        if isinstance(node, ast.Attribute) and node.attr == "environ":
+            return "builds env= straight from os.environ"
+    return None
+
+
+def test_agent_code_started_with_no_policy_gets_an_environment_built_for_it():
+    problems: list[str] = []
+    covered: set[tuple[str, str]] = set()
+    for rel, fn in sorted(AGENT_CODE_ENV_SITES):
+        source = (ANTON_ROOT / rel).read_text(encoding="utf-8")
+        for _rel, enclosing, call in _spawn_calls(source, rel):
+            if enclosing != fn:
+                continue
+            covered.add((rel, fn))
+            problem = _env_problem(call)
+            if problem is not None:
+                problems.append(f"  {rel}:{call.lineno}: {fn} {problem}")
+    assert not problems, (
+        "Agent code must start with the allowlisted environment (sandbox.agent_env), "
+        "or the server's only where the host keeps it (inherits_server_env):\n" + "\n".join(problems)
+    )
+    assert covered == AGENT_CODE_ENV_SITES, f"No spawn call found at {sorted(AGENT_CODE_ENV_SITES - covered)}"
+
+
+#: The agent-code sites a Landlock policy never reaches. With no policy each
+#: one starts its command through the desktop's Seatbelt sandbox when the
+#: session has one, so it must call `_confined(` or a sandbox's `.wrap(`.
+SEATBELT_SITES = AGENT_CODE_ENV_SITES - {
+    ("core/backends/local.py", "LocalScratchpadRuntime._verify_venv_python_sandboxed"),
+    ("core/backends/sandbox.py", "self_test"),
+}
+
+
+def _calls_named(source: str, rel: str, fn: str, names: set[str]) -> bool:
+    tree = ast.parse(source)
+    found = False
+
+    class Finder(ast.NodeVisitor):
+        def __init__(self) -> None:
+            self.stack: list[str] = []
+
+        def _scope(self, node) -> None:
+            nonlocal found
+            self.stack.append(node.name)
+            if ".".join(self.stack) == fn:
+                found = found or any(
+                    isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in names
+                    for n in ast.walk(node)
+                )
+            self.generic_visit(node)
+            self.stack.pop()
+
+        visit_FunctionDef = visit_AsyncFunctionDef = visit_ClassDef = _scope
+
+    Finder().visit(tree)
+    return found
+
+
+def test_agent_code_with_no_policy_starts_through_the_seatbelt_sandbox():
+    missing = sorted(
+        (rel, fn)
+        for rel, fn in SEATBELT_SITES
+        if not _calls_named((ANTON_ROOT / rel).read_text(encoding="utf-8"), rel, fn, {"_confined", "wrap"})
+    )
+    assert not missing, f"These sites start agent code without the desktop's Seatbelt sandbox: {missing}"
+
+
+@pytest.mark.parametrize(
+    ("body", "flagged"),
+    [
+        ("subprocess.run([v])", True),
+        ("subprocess.run([v], env=os.environ)", True),
+        ("subprocess.run([v], env=dict(os.environ))", True),
+        ("subprocess.run([v], env={**os.environ, 'A': '1'})", True),
+        ("subprocess.run([v], env=build(v))", False),
+    ],
+)
+def test_the_env_check_flags_the_servers_environment(body, flagged):
+    (call,) = [c for _r, _f, c in _spawn_calls(f"import os, subprocess\ndef f(v):\n    {body}\n", "x.py")]
+    assert (_env_problem(call) is not None) is flagged
 
 
 def _found(source: str) -> list[tuple[str, str, str]]:
