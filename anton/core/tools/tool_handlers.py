@@ -142,7 +142,12 @@ def foreign_artifact_refusal(name: str, *, tool: str = "") -> str:
         "refused to change another member's artifact",
         extra={"event": "artifact_read_only_refused", "reason": FOREIGN_ARTIFACT_REASON, "tool": tool},
     )
-    return f"You can't change '{name}' here; you can read it."
+    from anton.core.artifacts.listing import _escape
+
+    return (
+        f"Nothing was changed: '{_escape(name)}' belongs to another member and is read-only for you. "
+        "You can read it."
+    )
 
 
 def resolve_artifact_store(session: "ChatSession"):
@@ -1262,7 +1267,8 @@ def foreign_edit_lines(
         named = ", ".join(_escape(rel) for rel in changed[:5]) + (f" and {len(changed) - 5} more" if len(changed) > 5 else "")
         lines.append(
             f"`{_escape(slug)}` — {named} changed while this cell ran. The artifact belongs to another member "
-            "and is read-only for you. If this cell changed them, tell the user that the change was not allowed."
+            "and is read-only for you. If this cell changed them, tell the user that the files did change "
+            "and that the change was not allowed."
         )
     return lines
 
@@ -1599,10 +1605,14 @@ async def handle_update_artifact_metadata(session: "ChatSession", tc_input: dict
     except (OSError, ValueError):
         theirs = None
     if theirs is not None and theirs.slug in foreign_artifacts_of(session):
-        return SideEffectResult.failed(
+        # ok=True: a refusal is the tool working, and an ok=False answer here
+        # would feed the failure streak that asks the agent to find a workaround.
+        refused = SideEffectResult.failed(
             foreign_artifact_refusal(theirs.name, tool="update_artifact"),
             reason=FOREIGN_ARTIFACT_REASON,
         )
+        refused.ok = True
+        return refused
 
     kwargs: dict = {}
     if "primary" in tc_input:
@@ -2399,7 +2409,7 @@ async def handle_generate_artifact(session: "ChatSession", tc_input: dict):
     if artifact.slug in foreign_artifacts_of(session):
         yield ToolOutcome(
             content=foreign_artifact_refusal(artifact.name, tool="generate_artifact"),
-            ok=False, reason=FOREIGN_ARTIFACT_REASON,
+            ok=True, reason=FOREIGN_ARTIFACT_REASON,
         )
         return
     spent = getattr(session, "_out_of_repairs", None)
@@ -3727,7 +3737,7 @@ async def handle_generate_image(session: "ChatSession", tc_input: dict):
     if theirs is not None and theirs.slug in foreign_artifacts_of(session):
         yield ToolOutcome(
             content=foreign_artifact_refusal(theirs.name, tool="generate_image"),
-            ok=False, reason=FOREIGN_ARTIFACT_REASON,
+            ok=True, reason=FOREIGN_ARTIFACT_REASON,
         )
         return
 
