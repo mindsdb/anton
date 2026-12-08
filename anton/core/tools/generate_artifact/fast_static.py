@@ -15,6 +15,7 @@ from anton.core.artifacts.geography_guidance import GEOGRAPHY_GUIDANCE
 from anton.core.artifacts.live_data_guidance import LIVE_DATA_GATHER, LIVE_DATA_PAGE
 from anton.core.artifacts.presentation_guidance import CRAFT_GUIDANCE, PRESENTATION_GUIDANCE, is_presentation_request
 from anton.core.artifacts.geography_pages import generated_requirement
+from anton.core.backends.sandbox import read_policy_of
 from anton.core.llm.structured import looks_truncated
 from anton.utils.datasources import scrub_output
 from anton.utils.nofollow import read_bytes_nofollow
@@ -652,13 +653,16 @@ async def run(state):
                          {"role": "user", "content": "Repair these existing static checks: " + "; ".join(verdict.errors)}]
             attempt += 1
             continue
-        written = sub_tools.write_file(state.artifact_path, primary, html)
+        policy = read_policy_of(getattr(state.session, "_scratchpads", None))
+        written = sub_tools.write_file(state.artifact_path, primary, html, policy=policy)
         if not written.get("ok"):
             return written["message"]
         state.verify_warnings = [*initial_warnings, *verdict.warnings]
         state.files_written = [written["written"]]
         if components:
-            recovery = sub_tools.write_file(state.artifact_path, "presentation-program.js", response.content)
+            recovery = sub_tools.write_file(
+                state.artifact_path, "presentation-program.js", response.content, policy=policy,
+            )
             if recovery.get("ok"):
                 if "presentation-program.js" not in state.internal_files:
                     state.internal_files.append("presentation-program.js")
@@ -669,6 +673,7 @@ async def run(state):
             state.step_started("browser_check", attempt=attempt)
         live = await asyncio.to_thread(
             verifiers.verify_frontend_live, previous, cell_sandbox=policy,
+            read_policy=read_policy_of(getattr(session, "_scratchpads", None)),
             screenshot=not render_screenshots_refused(session),
             previous_html=state.previous_page[1] if state.previous_page is not None else None,
         )
