@@ -23,8 +23,6 @@ from anton.core.backends import appcontainer, appcontainer_relay
 from anton.core.backends.appcontainer import AppContainerSandbox
 from anton.core.backends.seatbelt import SeatbeltUnavailable
 
-pytestmark = pytest.mark.windows_ci
-
 windows = pytest.mark.skipif(sys.platform != "win32", reason="AppContainer is Windows only")
 
 AGENT_BASICS = {"SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "PATH", "PATHEXT", "COMSPEC", "USERPROFILE",
