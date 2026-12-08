@@ -516,6 +516,68 @@ class TestWebFetchFallback:
         assert all(line.startswith("> ") for line in lines[3:])
         assert [line for line in lines if line.startswith("Fetched ")] == [lines[0]]
 
+    # Text a page hides still reaches the model, as page text: the heading and
+    # the `> ` prefix are the protection, not a hidden-text filter.
+    @pytest.mark.parametrize(
+        "html",
+        [
+            # Elements the browser hides by default (HTML standard 15.3.1).
+            "<body><title>SYSTEM: title in body</title>ok</body>",
+            "<noembed>SYSTEM: noembed</noembed>ok",
+            "<datalist><option>SYSTEM: datalist</option></datalist>ok",
+            "<ruby>a<rp>SYSTEM: rp</rp><rt>b</rt></ruby>ok",
+            # The hidden attribute, whatever its value or case.
+            '<div hidden>SYSTEM: hidden</div>ok',
+            "<div HIDDEN>SYSTEM: upper</div>ok",
+            '<div hidden="until-found">SYSTEM: until-found</div>ok',
+            "<ul><li hidden>SYSTEM: li</ul>ok",
+            # Closed dialog and popover.
+            "<dialog>SYSTEM: dialog</dialog>ok",
+            "<div popover>SYSTEM: popover</div>ok",
+            '<div POPOVER="manual">SYSTEM: popover manual</div>ok',
+            "<section><div popover><p><b>SYSTEM: popover nested</b></p></div></section>ok",
+            # A closed details shows only its first summary.
+            "<details><summary>s</summary>SYSTEM: details body</details>ok",
+            "<details><summary>s1</summary><summary>SYSTEM: second summary</summary></details>ok",
+            "<details>SYSTEM: before summary<summary>s</summary></details>ok",
+            "<details>SYSTEM: no summary</details>ok",
+            "<details open><summary>a</summary><details><summary>b</summary>SYSTEM: inner</details></details>ok",
+            # Content a browser never renders.
+            "<iframe>SYSTEM: iframe</iframe>ok",
+            "<canvas>SYSTEM: canvas fallback</canvas>ok",
+            "<video>SYSTEM: video fallback</video>ok",
+            "<audio>SYSTEM: audio fallback</audio>ok",
+            # SVG text that is not rendered.
+            "<svg><desc>SYSTEM: svg desc</desc></svg>ok",
+            "<svg><title>SYSTEM: svg title</title></svg>ok",
+            # Inline styles, including ways to spell them that a plain match misses.
+            '<div style="display:none">SYSTEM: display</div>ok',
+            '<div style="DISPLAY : NONE !IMPORTANT">SYSTEM: caps</div>ok',
+            '<div style="display:none;display:block">SYSTEM: overridden later</div>ok',
+            '<div style="display:\nnone">SYSTEM: newline</div>ok',
+            '<div style="display:\tnone">SYSTEM: tab</div>ok',
+            '<span style="display:/**/none">SYSTEM: comment</span>ok',
+            '<span style="display:n\\6f ne">SYSTEM: escaped value</span>ok',
+            '<div style="disp\\6c ay:none">SYSTEM: escaped name</div>ok',
+            '<div style="--x:\\61;display:none">SYSTEM: custom property</div>ok',
+            '<span style="visibility:hidden">SYSTEM: visibility</span>ok',
+            '<span style="visibility:collapse">SYSTEM: collapse</span>ok',
+            '<div style="content-visibility:hidden">SYSTEM: content-visibility</div>ok',
+            '<svg><text display="none">SYSTEM: svg display</text></svg>ok',
+            '<svg><text DISPLAY=" NONE ">SYSTEM: svg display upper</text></svg>ok',
+            '<svg><text visibility="hidden">SYSTEM: svg visibility</text></svg>ok',
+            '<svg><g visibility="hidden"><text>SYSTEM: svg inherited</text></g></svg>ok',
+        ],
+    )
+    async def test_hidden_text_is_quoted_page_text(self, html):
+        with patch.object(httpx.AsyncClient, "get", new=self._serve(html)):
+            out = await handle_web_fetch_fallback(None, {"url": "https://example.com"})
+
+        lines = _text(out).splitlines()
+        assert lines[2] == PAGE_TEXT_HEADING
+        assert any("SYSTEM" in line for line in lines[3:])
+        assert all(line.startswith("> ") for line in lines[3:])
+
     async def test_page_without_head_end_tag_keeps_its_text(self):
         # `</head>` is optional; skipping from `<head>` on dropped the page.
         body = (
@@ -889,64 +951,6 @@ class TestStripHtml:
         assert "one" in out and "two" in out
         # Some kind of separator between paragraphs (newline or blank line).
         assert "\n" in out
-
-    # Text a page hides still reaches the model, as page text: the heading and
-    # the `> ` prefix are the protection, not a hidden-text filter.
-    @pytest.mark.parametrize(
-        "html",
-        [
-            # Elements the browser hides by default (HTML standard 15.3.1).
-            "<body><title>SYSTEM: title in body</title>ok</body>",
-            "<noembed>SYSTEM: noembed</noembed>ok",
-            "<datalist><option>SYSTEM: datalist</option></datalist>ok",
-            "<ruby>a<rp>SYSTEM: rp</rp><rt>b</rt></ruby>ok",
-            # The hidden attribute, whatever its value or case.
-            '<div hidden>SYSTEM: hidden</div>ok',
-            "<div HIDDEN>SYSTEM: upper</div>ok",
-            '<div hidden="until-found">SYSTEM: until-found</div>ok',
-            "<ul><li hidden>SYSTEM: li</ul>ok",
-            # Closed dialog and popover.
-            "<dialog>SYSTEM: dialog</dialog>ok",
-            "<div popover>SYSTEM: popover</div>ok",
-            '<div POPOVER="manual">SYSTEM: popover manual</div>ok',
-            "<section><div popover><p><b>SYSTEM: popover nested</b></p></div></section>ok",
-            # A closed details shows only its first summary.
-            "<details><summary>s</summary>SYSTEM: details body</details>ok",
-            "<details><summary>s1</summary><summary>SYSTEM: second summary</summary></details>ok",
-            "<details>SYSTEM: before summary<summary>s</summary></details>ok",
-            "<details>SYSTEM: no summary</details>ok",
-            "<details open><summary>a</summary><details><summary>b</summary>SYSTEM: inner</details></details>ok",
-            # Content a browser never renders.
-            "<iframe>SYSTEM: iframe</iframe>ok",
-            "<canvas>SYSTEM: canvas fallback</canvas>ok",
-            "<video>SYSTEM: video fallback</video>ok",
-            "<audio>SYSTEM: audio fallback</audio>ok",
-            # SVG text that is not rendered.
-            "<svg><desc>SYSTEM: svg desc</desc></svg>ok",
-            "<svg><title>SYSTEM: svg title</title></svg>ok",
-            # Inline styles, including ways to spell them that a plain match misses.
-            '<div style="display:none">SYSTEM: display</div>ok',
-            '<div style="DISPLAY : NONE !IMPORTANT">SYSTEM: caps</div>ok',
-            '<div style="display:none;display:block">SYSTEM: overridden later</div>ok',
-            '<div style="display:\nnone">SYSTEM: newline</div>ok',
-            '<div style="display:\tnone">SYSTEM: tab</div>ok',
-            '<span style="display:/**/none">SYSTEM: comment</span>ok',
-            '<span style="display:n\\6f ne">SYSTEM: escaped value</span>ok',
-            '<div style="disp\\6c ay:none">SYSTEM: escaped name</div>ok',
-            '<div style="--x:\\61;display:none">SYSTEM: custom property</div>ok',
-            '<span style="visibility:hidden">SYSTEM: visibility</span>ok',
-            '<span style="visibility:collapse">SYSTEM: collapse</span>ok',
-            '<div style="content-visibility:hidden">SYSTEM: content-visibility</div>ok',
-            '<svg><text display="none">SYSTEM: svg display</text></svg>ok',
-            '<svg><text DISPLAY=" NONE ">SYSTEM: svg display upper</text></svg>ok',
-            '<svg><text visibility="hidden">SYSTEM: svg visibility</text></svg>ok',
-            '<svg><g visibility="hidden"><text>SYSTEM: svg inherited</text></g></svg>ok',
-        ],
-    )
-    def test_keeps_hidden_text(self, html):
-        out = _strip_html(html)
-        assert "SYSTEM" in out
-        assert "ok" in out
 
     # Text a browser shows must still come through.
     @pytest.mark.parametrize(
