@@ -3200,6 +3200,7 @@ async def handle_read_image(
     # Set only by a multi-person host (Cowork with the Landlock sandbox).
     # The desktop, the CLI and the cloud pod carry none and read as before.
     policy = cell_sandbox_of(getattr(session, "_scratchpads", None))
+    swe_mode = bool(getattr(session, "_swe_mode", False))
     try:
         path = _expand_home(file_path, policy)
         if not path.is_absolute():
@@ -3209,10 +3210,18 @@ async def handle_read_image(
             # image path would otherwise land in the wrong directory and
             # come back "file not found". Mirrors publish_or_preview. Falls
             # back to cwd for the CLI, where cwd already is the project.
-            base = getattr(getattr(session, "_workspace", None), "base", None)
-            root = Path(base) if base else Path.cwd()
+            swe_state = getattr(session, "_swe_bash_state", None) if swe_mode else None
+            if swe_state is not None:
+                root = swe_state.current_cwd()
+            else:
+                base = getattr(getattr(session, "_workspace", None), "base", None)
+                root = Path(base) if base else Path.cwd()
             path = (root / path).resolve()
-        restricted = policy is None and getattr(session, "_tool_allowlist", None) is not None
+        restricted = (
+            policy is None
+            and getattr(session, "_tool_allowlist", None) is not None
+            and not swe_mode
+        )
         if policy is not None or restricted:
             path = path.resolve()
     except (OSError, RuntimeError, ValueError) as exc:

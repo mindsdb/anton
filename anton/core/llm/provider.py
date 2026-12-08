@@ -247,6 +247,11 @@ class LLMResponse:
     #: resolved id here; local servers echo their own name. None when the
     #: provider omitted it. Feeds the RUNTIME IDENTITY prompt block (ENG-1638).
     model: str | None = None
+    #: Interleaved reasoning text emitted by OpenAI-compatible reasoning models
+    #: (`delta.reasoning_content` / `message.reasoning_content`, or `reasoning`
+    #: fallback) so same-turn tool-call loops can replay it without
+    #: chain-of-thought amnesia.
+    reasoning_content: str | None = None
 
 
 @dataclass
@@ -744,6 +749,12 @@ _CONTEXT_WINDOWS: list[tuple[str, int]] = [
     ("gpt-4", 128_000),
     ("o3", 200_000),
     ("o1", 200_000),
+    # Kimi / Moonshot, GLM-5.x, DeepSeek-V4.x, and Muse Spark families
+    ("kimi-k3", 1_000_000),
+    ("kimi-k2", 262_144),
+    ("glm-5", 1_000_000),
+    ("deepseek-v4", 1_000_000),
+    ("muse-spark", 1_000_000),
 ]
 _DEFAULT_CONTEXT_WINDOW = 128_000
 
@@ -751,12 +762,17 @@ _DEFAULT_CONTEXT_WINDOW = 128_000
 def context_window(model: str) -> int:
     """Return ``model``'s context window in tokens.
 
-    First match wins — the table is ordered specific-first. An unknown model
-    gets the conservative default rather than an error: a low guess only
-    understates pressure, raising would break every turn on a newer model id.
+    First match wins — the table is ordered specific-first. Namespaced model
+    IDs (e.g. ``accounts/fireworks/models/kimi-k3`` or ``moonshotai/Kimi-K2.5``)
+    are matched on their final slash-separated segment as well as the full
+    lowercased ID. An unknown model gets the conservative default rather than
+    an error: a low guess only understates pressure, raising would break every
+    turn on a newer model id.
     """
+    normalized = (model or "").strip().lower()
+    tail = normalized.rsplit("/", 1)[-1]
     for prefix, size in _CONTEXT_WINDOWS:
-        if model.startswith(prefix):
+        if normalized.startswith(prefix) or tail.startswith(prefix):
             return size
     return _DEFAULT_CONTEXT_WINDOW
 

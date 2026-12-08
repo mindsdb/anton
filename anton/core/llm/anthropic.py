@@ -274,6 +274,47 @@ def _cached_system(system: str) -> str | list[dict]:
     return blocks
 
 
+def _strip_unsigned_thinking(messages: list[dict]) -> list[dict]:
+    """Drop unsigned ``thinking`` blocks and ``reasoning_content`` before calling direct Anthropic API.
+
+    Anthropic requires a valid cryptographic ``signature`` on replayed thinking
+    blocks and rejects unknown top-level message fields like ``reasoning_content``.
+    OpenAI-compatible reasoning models store unsigned thinking text in history
+    for same-turn replay. No-op fast path when nothing needs stripping.
+    """
+    changed = False
+    out: list[dict] = []
+    for msg in messages:
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            out.append(msg)
+            continue
+        updated = msg
+        if "reasoning_content" in updated:
+            updated = {k: v for k, v in updated.items() if k != "reasoning_content"}
+            changed = True
+        content = updated.get("content")
+        if isinstance(content, list) and any(
+            isinstance(b, dict)
+            and b.get("type") == "thinking"
+            and not b.get("signature")
+            for b in content
+        ):
+            kept = [
+                b
+                for b in content
+                if not (
+                    isinstance(b, dict)
+                    and b.get("type") == "thinking"
+                    and not b.get("signature")
+                )
+            ]
+            if kept:
+                updated = {**updated, "content": kept}
+                changed = True
+        out.append(updated)
+    return out if changed else messages
+
+
 def _cached_messages(messages: list[dict]) -> list[dict]:
     """A copy of ``messages`` with a cache mark on the last message.
 
@@ -375,7 +416,7 @@ class AnthropicProvider(LLMProvider):
             # No mark on the messages: one-off calls (structured output,
             # compaction) never send the same history again. The planning
             # loop goes through stream(), which marks them.
-            "messages": messages,
+            "messages": _strip_unsigned_thinking(messages),
         }
         if merged_tools:
             kwargs["tools"] = merged_tools
@@ -484,11 +525,12 @@ class AnthropicProvider(LLMProvider):
         # One-off compaction calls (`router` role) never resend the same
         # transcript, so skip message-level cache breakpoints (matching `complete`).
         is_router_call = (get_call_role() or self.trace_role) == "router"
+        clean_messages = _strip_unsigned_thinking(messages)
         kwargs: dict = {
             "model": model,
             "max_tokens": max_tokens,
             "system": _cached_system(system),
-            "messages": messages if is_router_call else _cached_messages(messages),
+            "messages": clean_messages if is_router_call else _cached_messages(clean_messages),
         }
         if merged_tools:
             kwargs["tools"] = merged_tools
