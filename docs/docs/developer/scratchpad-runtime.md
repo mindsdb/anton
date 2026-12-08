@@ -395,7 +395,7 @@ to start a runtime whose `cell_sandbox` property reports another policy, so
 a policy is never dropped. A pool whose `cell_sandbox` holds anything other
 than a `CellSandbox` or None raises `TypeError` where anton reads it
 (`cell_sandbox_of`). With no policy (the desktop, the CLI and the cloud
-pod), every spawn runs unlocked, and `tests/test_sandbox_off_capture.py` pins
+pod), every spawn runs unlocked, and `tests/windows/test_sandbox_off_capture.py` pins
 each call's argv, environment, cwd and keyword arguments.
 
 Unlocked agent code still gets the allowlisted environment
