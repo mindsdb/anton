@@ -1,6 +1,5 @@
 import os
 import sys
-import threading
 from pathlib import Path
 
 import pytest
@@ -255,9 +254,6 @@ class _PoolWithHostPython:
 
     async def get_or_create(self, slug):
         return self.pad
-
-
-_LOGGED_TOKEN = "FAKE0tok3nZr1xK2mN4pL7vT9wY3sB6dF"
 
 
 async def test_a_launched_backend_leaves_no_bytecode_in_the_artifact_folder(tmp_path, monkeypatch):
