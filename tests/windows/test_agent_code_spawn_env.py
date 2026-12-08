@@ -25,8 +25,6 @@ from anton.core.backends.local import LocalScratchpadRuntime
 from anton.core.backends.sandbox import inherits_server_env
 from anton.core.tools.generate_artifact.verifiers import _check_backend_syntax
 
-pytestmark = pytest.mark.windows_ci
-
 _PLANTED_SECRETS = {
     "COWORK_AUTH_TOKEN": "planted-cowork-token",
     "DATABASE_URI": "postgresql://cowork:planted-pw@db/cowork",

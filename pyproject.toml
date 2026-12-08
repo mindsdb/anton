@@ -119,7 +119,6 @@ exclude-newer = "2026-11-05T00:00:00Z"
 asyncio_mode = "auto"
 pythonpath = ["."]
 markers = [
-    "windows_ci: run in the Windows sandbox CI job",
     "stub_only: test requires stub server (skipped when --live is passed)",
     "slow: test spawns a real scratchpad venv/subprocess (seconds)",
 ]
