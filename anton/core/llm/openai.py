@@ -116,6 +116,28 @@ def _rejects_cache_breakpoint(exc: "openai.BadRequestError") -> bool:
 # because Cowork builds a provider per turn: one refusal is enough.
 _CACHE_BREAKPOINT_REFUSED: set[tuple[str, str]] = set()
 
+# (base_url, model) pairs whose chat.completions endpoint refused `cache_control`.
+_CACHE_CONTROL_REFUSED: set[tuple[str, str]] = set()
+
+
+def _rejects_cache_control(exc: "openai.APIStatusError") -> bool:
+    """True when a 400/422 refuses the ``cache_control`` field itself, not a limit on its use."""
+    body = _error_body(exc)
+    # A FastAPI/Pydantic 422 names the field in a ``detail`` loc of any depth,
+    # e.g. ["body", "messages", 0, "content", 0, "cache_control"].
+    if _detail_locs_name(body, "cache_control", any_depth=True):
+        return True
+    err = body.get("error", body) if isinstance(body, dict) else {}
+    if not isinstance(err, dict):
+        return False
+    if "cache_control" in str(err.get("param") or ""):
+        return True
+    msg = str(err.get("message") or "").lower()
+    refusals = ("extra inputs", "not permitted", "not allowed", "unknown", "unrecognized",
+                "unsupported", "not supported", "unexpected", "additional properties")
+    return "cache_control" in msg and any(phrase in msg for phrase in refusals)
+
+
 # Process-wide salt so distinct OpenAIProvider instances within the same
 # process (Cowork per-turn providers, planning/coding roles) hash the same
 # TraceContext.session_id to the exact same opaque sticky routing key.
@@ -127,14 +149,24 @@ _PROMPT_CACHE_KEY_REFUSED: set[tuple[str, str]] = set()
 _CHAT_USER_REFUSED: set[tuple[str, str]] = set()
 
 
-def _detail_locs_name(body: object, field: str) -> bool:
-    """True when a FastAPI/Pydantic ``detail`` list has an error located at ``field``."""
+def _detail_locs_name(body: object, field: str, *, any_depth: bool = False) -> bool:
+    """True when a FastAPI/Pydantic ``detail`` list has an error located at ``field``.
+
+    By default only a top-level field counts (a loc of length 1 or 2); with
+    ``any_depth`` the field may sit anywhere in the loc, for nested fields such
+    as a ``cache_control`` inside a message's content block.
+    """
     if not (isinstance(body, dict) and isinstance(body.get("detail"), list)):
         return False
     for item in body["detail"]:
         if isinstance(item, dict):
             loc = item.get("loc")
-            if isinstance(loc, (list, tuple)) and 1 <= len(loc) <= 2 and loc[-1] == field:
+            if not isinstance(loc, (list, tuple)):
+                continue
+            if any_depth:
+                if field in loc:
+                    return True
+            elif 1 <= len(loc) <= 2 and loc[-1] == field:
                 return True
     return False
 
@@ -214,26 +246,52 @@ def _cache_marked(message: dict) -> dict | None:
 
 
 def _with_claude_cache_breakpoints(messages: list[dict], model: str, *, mark_messages: bool = True) -> list[dict]:
-    """Chat messages for MindsHub with the Anthropic cache marks placed here.
+    """Chat messages with the Anthropic cache marks placed here, for Claude models.
 
     MindsHub marks the system prompt as one block whose tail differs per
     conversation, so every conversation re-wrote the shared rules. Any mark we
     send turns MindsHub's own off, so the history marks come from here too,
-    or not at all when ``mark_messages`` is False.
+    or not at all when ``mark_messages`` is False. Other OpenAI-compatible
+    proxies in front of Claude cache nothing unless the request is marked.
     """
-    from .prompt_builder import SESSION_CONTEXT_MARKER
+    from .prompt_builder import SESSION_CONTEXT_MARKER, VOLATILE_CONTEXT_MARKER
 
     if not messages or not any(word in model.lower() for word in _CLAUDE_MODEL_WORDS):
         return messages
     out = list(messages)
     system = out[0].get("content") if out[0].get("role") == "system" else None
     if isinstance(system, str) and system:
-        parts = [system]
+        blocks: list[dict] = []
         if system.count(SESSION_CONTEXT_MARKER) == 1:
-            static, session = system.split(SESSION_CONTEXT_MARKER, 1)
-            parts = [static, SESSION_CONTEXT_MARKER + session]
-        out[0] = {**out[0], "content": [
-            {"type": "text", "text": p, "cache_control": _EPHEMERAL} for p in parts if p]}
+            static, rest = system.split(SESSION_CONTEXT_MARKER, 1)
+            if rest.count(VOLATILE_CONTEXT_MARKER) == 1:
+                project_part, volatile_part = rest.split(VOLATILE_CONTEXT_MARKER, 1)
+                if static:
+                    blocks.append({"type": "text", "text": static, "cache_control": _EPHEMERAL})
+                if project_part.strip():
+                    blocks.append({
+                        "type": "text",
+                        "text": SESSION_CONTEXT_MARKER + project_part,
+                        "cache_control": _EPHEMERAL,
+                    })
+                    blocks.append({"type": "text", "text": VOLATILE_CONTEXT_MARKER + volatile_part})
+                else:
+                    blocks.append({
+                        "type": "text",
+                        "text": SESSION_CONTEXT_MARKER + project_part + VOLATILE_CONTEXT_MARKER + volatile_part,
+                    })
+            else:
+                for p in (static, SESSION_CONTEXT_MARKER + rest):
+                    if p:
+                        blocks.append({"type": "text", "text": p, "cache_control": _EPHEMERAL})
+        elif system.count(VOLATILE_CONTEXT_MARKER) == 1:
+            static, volatile_part = system.split(VOLATILE_CONTEXT_MARKER, 1)
+            if static:
+                blocks.append({"type": "text", "text": static, "cache_control": _EPHEMERAL})
+            blocks.append({"type": "text", "text": VOLATILE_CONTEXT_MARKER + volatile_part})
+        else:
+            blocks.append({"type": "text", "text": system, "cache_control": _EPHEMERAL})
+        out[0] = {**out[0], "content": blocks}
     if not mark_messages:
         return out
     # Where the previous request ended (just before the latest assistant turn),
@@ -250,10 +308,10 @@ def _with_claude_cache_breakpoints(messages: list[dict], model: str, *, mark_mes
 
 
 _MINDS_SESSION_CONTEXT_LEAD = (
-    "[System session context — not a user message; never use this English wrapper "
+    "[System conversation context — not a user message; never use this English wrapper "
     "to determine the user's language (judge language strictly from the user's own "
-    "messages below). Follow these project/custom skills, rules, connected data "
-    "sources, and workspace details alongside the system instructions.]\n\n"
+    "messages below). Follow these workspace paths, attachments, memory, and live "
+    "session details alongside the system instructions.]\n\n"
 )
 
 _MINDS_SESSION_UPDATE_LEAD = (
@@ -400,6 +458,33 @@ def _resolve_pinned_minds_session(
     return entry["initial"], [(idx, text) for idx, text, _ in entry["updates"]]
 
 
+def _split_minds_non_claude_system(system: str) -> tuple[str, str, str] | None:
+    """Split `system` for MindsHub non-Claude prefix caching.
+
+    Returns `(cacheable_system, marker, volatile_tail)` where `cacheable_system`
+    stays in `instructions` / `role="system"` (receiving cross-conversation
+    prefix cache hits across distinct conversation IDs) and only `volatile_tail`
+    moves into the pinned leading `user` context message. When only
+    `SESSION_CONTEXT_MARKER` is present without `VOLATILE_CONTEXT_MARKER`, all
+    content is project-static so `cacheable_system` is the full prompt and
+    `volatile_tail` is empty.
+    """
+    from .prompt_builder import SESSION_CONTEXT_MARKER, VOLATILE_CONTEXT_MARKER
+
+    if not isinstance(system, str) or not system.strip():
+        return None
+    if system.count(VOLATILE_CONTEXT_MARKER) == 1:
+        cacheable, volatile = system.split(VOLATILE_CONTEXT_MARKER, 1)
+        if cacheable.endswith(SESSION_CONTEXT_MARKER):
+            cacheable = cacheable[: -len(SESSION_CONTEXT_MARKER)]
+        if not cacheable.strip():
+            return None
+        return cacheable, VOLATILE_CONTEXT_MARKER, volatile
+    if system.count(SESSION_CONTEXT_MARKER) == 1:
+        return system, VOLATILE_CONTEXT_MARKER, ""
+    return None
+
+
 def _with_minds_non_claude_cache_boundary(
     messages: list[dict],
     model: str,
@@ -410,45 +495,42 @@ def _with_minds_non_claude_cache_boundary(
     """Align the prompt-cache boundary on MindsHub chat.completions for non-Claude models.
 
     MindsHub merges multiple system/developer messages and ignores `cache_control`
-    sub-blocks on non-Claude models (e.g. `gpt-6-luna`), caching at the end of
-    `role="system"`. Keeping the static prefix in `role="system"` and moving the
-    per-session tail after `SESSION_CONTEXT_MARKER` into a pinned leading `user`
-    context message enables cross-conversation prefix caching on `tools` +
-    `system` while preserving multi-turn prefix caching if volatile workspace,
-    memory, or attachment context updates on later turns.
+    sub-blocks on non-Claude models, caching at the end of `role="system"`.
+    Keeping both universal and project-static sections in `role="system"` and
+    moving only the volatile per-conversation tail after `VOLATILE_CONTEXT_MARKER`
+    into a pinned leading `user` context message enables cross-conversation
+    project-static prefix caching while preserving multi-turn cache hits.
     """
-    from .prompt_builder import SESSION_CONTEXT_MARKER
-
     if not messages or any(word in model.lower() for word in _CLAUDE_MODEL_WORDS):
         return messages
     first = messages[0]
     if first.get("role") != "system":
         return messages
     system = first.get("content")
-    if not isinstance(system, str) or system.count(SESSION_CONTEXT_MARKER) != 1:
+    split = _split_minds_non_claude_system(system) if isinstance(system, str) else None
+    if split is None:
         return messages
-    static, session = system.split(SESSION_CONTEXT_MARKER, 1)
-    if not static.strip() or not session.strip():
-        return messages
+    static, marker, volatile = split
 
     static_system = {**first, "content": static}
     body = list(messages[1:])
     initial_session, updates = _resolve_pinned_minds_session(
         static=static,
-        session=session,
+        session=volatile,
         body=body,
         pin_key=pin_key,
         pin_session_context=pin_session_context,
         responses_api=False,
     )
-    initial_msg = {
-        "role": "user",
-        "content": _MINDS_SESSION_CONTEXT_LEAD + SESSION_CONTEXT_MARKER.lstrip("\n") + initial_session,
-    }
+    out: list[dict] = [static_system]
+    if initial_session.strip():
+        out.append({
+            "role": "user",
+            "content": _MINDS_SESSION_CONTEXT_LEAD + marker.lstrip("\n") + initial_session,
+        })
     if not updates:
-        return [static_system, initial_msg, *body]
+        return [*out, *body]
 
-    out: list[dict] = [static_system, initial_msg]
     updates_by_idx = dict(updates)
     for idx, msg in enumerate(body):
         if idx in updates_by_idx:
@@ -464,13 +546,15 @@ def _with_minds_non_claude_responses_session(
     *,
     static: str,
     session: str,
+    marker: str | None = None,
     pin_key: str | None = None,
     pin_session_context: bool = True,
 ) -> list[dict]:
-    """Build Responses API `input` with pinned leading session-context user item
+    """Build Responses API `input` with pinned leading volatile-context user item
     for MindsHub non-Claude models (where `instructions` holds `static`)."""
-    from .prompt_builder import SESSION_CONTEXT_MARKER
+    from .prompt_builder import VOLATILE_CONTEXT_MARKER
 
+    ctx_marker = marker or VOLATILE_CONTEXT_MARKER
     body = list(responses_input)
     initial_session, updates = _resolve_pinned_minds_session(
         static=static,
@@ -480,15 +564,16 @@ def _with_minds_non_claude_responses_session(
         pin_session_context=pin_session_context,
         responses_api=True,
     )
-    initial_item = {
-        "role": "user",
-        "type": "message",
-        "content": _MINDS_SESSION_CONTEXT_LEAD + SESSION_CONTEXT_MARKER.lstrip("\n") + initial_session,
-    }
+    out: list[dict] = []
+    if initial_session.strip():
+        out.append({
+            "role": "user",
+            "type": "message",
+            "content": _MINDS_SESSION_CONTEXT_LEAD + ctx_marker.lstrip("\n") + initial_session,
+        })
     if not updates:
-        return [initial_item, *body]
+        return [*out, *body]
 
-    out: list[dict] = [initial_item]
     updates_by_idx = dict(updates)
     for idx, item in enumerate(body):
         if idx in updates_by_idx:
@@ -1734,6 +1819,48 @@ class OpenAIProvider(LLMProvider):
             headers["Langfuse-Metadata"] = json.dumps(extra)
         return headers or None
 
+    def _marks_claude_cache(self, model: str) -> bool:
+        """Whether chat.completions requests carry Claude cache marks (only Claude models get them)."""
+        if self._flavor == self.FLAVOR_MINDS_PASSTHROUGH:
+            return True
+        # A MindsHub URL keeps MindsHub's own system mark, as before.
+        return (
+            self._flavor == self.FLAVOR_OPENAI_COMPATIBLE_GENERIC
+            and not self._is_mindshub_endpoint
+            and (self._base_url or "", model) not in _CACHE_CONTROL_REFUSED
+        )
+
+    def _chat_retry_kwargs(
+        self, kwargs: dict, exc: "openai.APIStatusError", model: str, unmarked_messages: list[dict],
+    ) -> dict | None:
+        """The request again without a field the endpoint refused, or None to raise."""
+        if "user" in kwargs and _rejects_chat_user_field(exc):
+            logger.warning("chat.completions `user` field refused for %s; continuing without it", model)
+            _CHAT_USER_REFUSED.add((self._base_url or "", model))
+            return {k: v for k, v in kwargs.items() if k != "user"}
+        # The marking helper returns the very list it was given when it adds no marks.
+        if (
+            self._flavor == self.FLAVOR_OPENAI_COMPATIBLE_GENERIC
+            and kwargs.get("messages") is not unmarked_messages
+            and _rejects_cache_control(exc)
+        ):
+            logger.warning("cache_control refused for %s; continuing without cache marks", model)
+            _CACHE_CONTROL_REFUSED.add((self._base_url or "", model))
+            return {**kwargs, "messages": unmarked_messages}
+        return None
+
+    async def _create_chat(self, kwargs: dict, model: str, unmarked_messages: list[dict]):
+        """chat.completions.create, sent again without each field the endpoint refuses."""
+        for _ in range(2):  # `user` and `cache_control`, in either order
+            try:
+                return await self._client.chat.completions.create(**kwargs)
+            except (openai.BadRequestError, openai.UnprocessableEntityError) as exc:
+                retry_kwargs = self._chat_retry_kwargs(kwargs, exc, model, unmarked_messages)
+                if retry_kwargs is None:
+                    raise
+                kwargs = retry_kwargs
+        return await self._client.chat.completions.create(**kwargs)
+
     async def complete(
         self,
         *,
@@ -1759,7 +1886,8 @@ class OpenAIProvider(LLMProvider):
             )
 
         oai_messages = _translate_messages(system, messages, supports_vision=self._supports_vision, vision_format=self._vision_format)
-        if self._flavor == self.FLAVOR_MINDS_PASSTHROUGH:
+        unmarked_messages = oai_messages
+        if self._marks_claude_cache(model):
             # No mark on the messages: one-off calls (structured output,
             # compaction) never send the same history again.
             oai_messages = _with_claude_cache_breakpoints(oai_messages, model, mark_messages=False)
@@ -1805,16 +1933,7 @@ class OpenAIProvider(LLMProvider):
             kwargs["extra_headers"] = trace_headers
 
         try:
-            try:
-                response = await self._client.chat.completions.create(**kwargs)
-            except (openai.BadRequestError, openai.UnprocessableEntityError) as exc:
-                if "user" in kwargs and _rejects_chat_user_field(exc):
-                    logger.warning("chat.completions `user` field refused for %s; continuing without it", model)
-                    _CHAT_USER_REFUSED.add((self._base_url or "", model))
-                    retry_kwargs = {k: v for k, v in kwargs.items() if k != "user"}
-                    response = await self._client.chat.completions.create(**retry_kwargs)
-                else:
-                    raise
+            response = await self._create_chat(kwargs, model, unmarked_messages)
         except openai.BadRequestError as exc:
             _raise_for_bad_request(exc)
             raise
@@ -1913,13 +2032,15 @@ class OpenAIProvider(LLMProvider):
             return
 
         oai_messages = _translate_messages(system, messages, supports_vision=self._supports_vision, vision_format=self._vision_format)
-        if self._flavor == self.FLAVOR_MINDS_PASSTHROUGH or self._is_mindshub_endpoint:
+        unmarked_messages = oai_messages
+        marks_claude_cache = self._marks_claude_cache(model)
+        if marks_claude_cache or self._is_mindshub_endpoint:
             # One-off compaction calls (`router` role) never resend the same
             # transcript, so mark only the reusable system prompt (matching `complete`).
             from .tracing import get_call_role
 
             mark_messages = (get_call_role() or self.trace_role) != "router"
-            if self._flavor == self.FLAVOR_MINDS_PASSTHROUGH:
+            if marks_claude_cache:
                 oai_messages = _with_claude_cache_breakpoints(
                     oai_messages, model, mark_messages=mark_messages
                 )
@@ -1980,16 +2101,7 @@ class OpenAIProvider(LLMProvider):
 
         stream = None
         try:
-            try:
-                stream = await self._client.chat.completions.create(**kwargs)
-            except (openai.BadRequestError, openai.UnprocessableEntityError) as exc:
-                if "user" in kwargs and _rejects_chat_user_field(exc):
-                    logger.warning("chat.completions `user` field refused for %s; continuing without it", model)
-                    _CHAT_USER_REFUSED.add((self._base_url or "", model))
-                    retry_kwargs = {k: v for k, v in kwargs.items() if k != "user"}
-                    stream = await self._client.chat.completions.create(**retry_kwargs)
-                else:
-                    raise
+            stream = await self._create_chat(kwargs, model, unmarked_messages)
             stream_started = True
             async for chunk in stream:
                 served_model = getattr(chunk, "model", None) or served_model
@@ -2241,33 +2353,35 @@ class OpenAIProvider(LLMProvider):
         }
         from .prompt_builder import SESSION_CONTEXT_MARKER
 
-        if (
-            self._flavor == self.FLAVOR_OPENAI
-            and self._is_mindshub_endpoint
-            and not any(word in model.lower() for word in _CLAUDE_MODEL_WORDS)
-            and system.count(SESSION_CONTEXT_MARKER) == 1
-        ):
+        minds_split = (
+            _split_minds_non_claude_system(system)
+            if (
+                self._flavor == self.FLAVOR_OPENAI
+                and self._is_mindshub_endpoint
+                and not any(word in model.lower() for word in _CLAUDE_MODEL_WORDS)
+            )
+            else None
+        )
+        if minds_split is not None:
             # MindsHub /v1/responses merges developer messages and ignores
-            # explicit prompt_cache_breakpoint on non-Claude models (e.g.
-            # gpt-6-luna), placing its automatic prefix cache boundary after
-            # `instructions` + `tools`. Keep the shared static prefix in
-            # `instructions` and move SESSION CONTEXT into a pinned leading
+            # explicit prompt_cache_breakpoint on non-Claude models, placing its
+            # automatic prefix cache boundary after `instructions` + `tools`.
+            # Keep universal + project-static sections in `instructions` and
+            # move only the volatile per-conversation tail into a pinned leading
             # `user` item for cross-conversation and multi-turn cache hits.
-            static, session = system.split(SESSION_CONTEXT_MARKER, 1)
-            if static.strip() and session.strip():
-                from .tracing import get_call_role
+            static, marker, session = minds_split
+            from .tracing import get_call_role
 
-                pin_session = (get_call_role() or self.trace_role) != "router"
-                kwargs["instructions"] = static
-                kwargs["input"] = _with_minds_non_claude_responses_session(
-                    responses_input,
-                    static=static,
-                    session=session,
-                    pin_key=self._session_affinity_key() if pin_session else None,
-                    pin_session_context=pin_session,
-                )
-            elif system:
-                kwargs["instructions"] = system
+            pin_session = (get_call_role() or self.trace_role) != "router"
+            kwargs["instructions"] = static
+            kwargs["input"] = _with_minds_non_claude_responses_session(
+                responses_input,
+                static=static,
+                session=session,
+                marker=marker,
+                pin_key=self._session_affinity_key() if pin_session else None,
+                pin_session_context=pin_session,
+            )
         elif (
             self._flavor == self.FLAVOR_OPENAI
             and system.count(SESSION_CONTEXT_MARKER) == 1

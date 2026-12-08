@@ -27,6 +27,22 @@ if TYPE_CHECKING:
 # spends rounds on scratchpad/web_search/web_fetch calls, not just on
 # ask_user, so a much smaller cap would cut off legitimate data-gathering.
 MAX_ROUNDS = 20
+_MAX_DISCOVERY_SCRATCHPAD_CHARS = 4500
+
+
+def _compact_discovery_scratchpad_content(content):
+    """Keep discovery message history lean when a successful cell prints huge raw dumps."""
+    if not isinstance(content, str) or len(content) <= _MAX_DISCOVERY_SCRATCHPAD_CHARS:
+        return content
+    head = 2800
+    tail = 1200
+    omitted = len(content) - head - tail
+    return (
+        f"{content[:head]}\n"
+        f"... [{omitted} chars of stdout omitted in discovery history; full data stays in "
+        f"scratchpad variables — save complete datasets to observed-data.json and print only a short manifest] ...\n"
+        f"{content[-tail:]}"
+    )
 
 
 def _web_tools() -> dict[str, tuple]:
@@ -273,6 +289,11 @@ async def _run_gathering_rounds(
                         "code": inp.get("code"),
                         "output": protocol.result_text(content),
                     })
+                model_content = (
+                    _compact_discovery_scratchpad_content(content)
+                    if scratchpad_action(inp) == "exec" and _exec_ran(outcome)
+                    else content
+                )
                 if atomic:
                     try:
                         if (not isinstance(completion, dict) or not isinstance(completion.get("summary"), str)
@@ -287,12 +308,12 @@ async def _run_gathering_rounds(
                         static_gathering.validate_handoff(state.artifact_path, before)
                         _complete_gathering(state, {**completion, "artifact_type": "html-app"})
                         state.record("atomic_gather", "done", "successful exec and fresh validated canonical data")
-                        content = protocol.result_text(content) + "\nStatic evidence collection completed from the validated data handoff."
+                        model_content = protocol.result_text(model_content) + "\nStatic evidence collection completed from the validated data handoff."
                         finished = True
                     except (OSError, ValueError, RecursionError) as error:
-                        content = protocol.result_text(content) + "\nCollection remains open: " + str(error)
+                        model_content = protocol.result_text(model_content) + "\nCollection remains open: " + str(error)
                         state.trace_log.tool_rejected(node=step, tool="complete_static_artifact", reason=str(error))
-                result_blocks.append(protocol.tool_result(tc.id, content))
+                result_blocks.append(protocol.tool_result(tc.id, model_content))
             elif name in ("web_search", "web_fetch"):
                 handler, field = _web_tools()[name]
                 # Both fallbacks answer with a `ToolOutcome`;
@@ -354,9 +375,16 @@ async def run_gathering_loop(state: "PrdState") -> None:
     from .. import fast_static, static_gathering
 
     step = sub_tools.STEP_GATHERING
+    # Touch `pipeline_system` first so verified full recalled skills are placed
+    # in the cached project-static prefix before assembling kickoff evidence.
+    _ = state.pipeline_system
     kickoff_evidence = state._pipeline_kickoff_evidence
     if not state.messages and not kickoff_evidence:
-        recalled = fast_static.source_evidence(state.session, tools={"recall_skill"})
+        recalled = fast_static.source_evidence(
+            state.session,
+            tools={"recall_skill"},
+            exclude_tool_use_ids=state._pipeline_cached_skill_tool_ids,
+        )
         if recalled:
             kickoff_evidence = (
                 "Earlier recalled skill documentation from this conversation follows. "
@@ -367,7 +395,7 @@ async def run_gathering_loop(state: "PrdState") -> None:
     if not state.messages:
         state.messages.append({
             "role": "user",
-            "content": prompts.build_call_kickoff(state)
+            "content": prompts.build_call_kickoff(state, include_connections=False)
             + ("\n\n" + kickoff_evidence if kickoff_evidence else "")
             + "\n\n"
             + prompts.step_message(step, state),
