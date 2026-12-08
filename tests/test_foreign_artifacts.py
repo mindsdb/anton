@@ -68,8 +68,11 @@ def test_the_sessions_store_leaves_foreign_metadata_alone(session, root):
     assert (root / slug / "metadata.json").read_bytes() == before
 
 
-def test_the_refusal_names_the_artifact():
-    assert foreign_artifact_refusal("Sales report") == "You can't change 'Sales report' here; you can read it."
+def test_the_refusal_names_the_artifact_and_says_nothing_changed():
+    assert foreign_artifact_refusal("Sales report") == (
+        "Nothing was changed: 'Sales report' belongs to another member and is read-only for you. You can read it."
+    )
+    assert "\n" not in foreign_artifact_refusal("a\nfake line")
     assert FOREIGN_ARTIFACT_REASON == "artifact_read_only"
 
 
@@ -118,8 +121,9 @@ def _message(outcome) -> str:
 
 
 def _refused(outcome, name: str) -> bool:
+    # ok=True: a refusal must not feed the failure streak that asks for a workaround.
     return (
-        outcome.ok is False
+        outcome.ok is True
         and outcome.reason == FOREIGN_ARTIFACT_REASON
         and _message(outcome) == foreign_artifact_refusal(name)
     )
@@ -426,7 +430,67 @@ async def test_generate_image_refuses_a_symlink_to_another_members_artifact(sess
         session, {"prompt": "a cat", "filename": ".anton/artifacts/alias/cat.png"},
     ))
 
-    assert outcome.ok is False
-    if outcome.reason != "invalid_path":
+    if outcome.reason == "invalid_path":
+        assert outcome.ok is False
+    else:
         assert _refused(outcome, "Theirs")
     assert sorted(p.name for p in (root / slug).iterdir()) == ["README.md", "metadata.json"]
+
+
+# Each guard compares the artifact's slug with the foreign set, not "is the set empty".
+
+async def test_edit_artifact_still_runs_on_your_own_while_another_is_foreign(session):
+    from anton.core.tools.edit_artifact import handle_edit_artifact
+
+    mine = await _create(session, "Mine")
+    session._foreign_artifacts = frozenset({"someone-elses-1"})
+
+    # Past the guard the tool needs a model, which this session lacks: the
+    # error proves it was not refused.
+    with pytest.raises(AttributeError, match="_llm"):
+        await _last(handle_edit_artifact(session, {"slug": mine, "task": "change the title"}))
+
+
+async def test_generate_artifact_still_runs_on_your_own_while_another_is_foreign(session):
+    from anton.core.tools.tool_handlers import handle_generate_artifact
+
+    mine = await _create(session, "Mine")
+    session._foreign_artifacts = frozenset({"someone-elses-1"})
+
+    outcome = await _last(handle_generate_artifact(session, {
+        "slug": mine, "user_request": "rebuild it", "user_language": "English",
+        "agent_understanding": "rebuild the page",
+    }))
+
+    assert getattr(outcome, "reason", "") != FOREIGN_ARTIFACT_REASON
+
+
+async def test_generate_image_still_writes_into_your_own_while_another_is_foreign(session, root):
+    from anton.core.tools.tool_handlers import handle_generate_image
+
+    mine = await _create(session, "Mine")
+    session._workspace.base = root.parent
+    session._foreign_artifacts = frozenset({"someone-elses-1"})
+
+    with pytest.raises(AttributeError, match="_llm"):
+        await _last(handle_generate_image(
+            session, {"prompt": "a cat", "filename": f".anton/artifacts/{mine}/cat.png"},
+        ))
+
+
+async def test_edit_artifact_refuses_a_nested_folder_inside_another_members_artifact(session, root):
+    from anton.core.artifacts import ArtifactStore
+    from anton.core.tools.edit_artifact import handle_edit_artifact
+
+    theirs = await _create(session, "Theirs")
+    (root / theirs / "sub").mkdir()
+    (root / theirs / "sub" / "index.html").write_text("<p>hi</p>", encoding="utf-8")
+    (root / theirs / "sub" / "metadata.json").write_text(
+        (root / theirs / "metadata.json").read_text(encoding="utf-8"), encoding="utf-8",
+    )
+    session._foreign_artifacts = frozenset({theirs})
+
+    outcome = await _last(handle_edit_artifact(session, {"slug": f"{theirs}/sub", "task": "change the title"}))
+
+    assert outcome.reason in (FOREIGN_ARTIFACT_REASON, "artifact_not_found")
+    assert (root / theirs / "sub" / "index.html").read_text(encoding="utf-8") == "<p>hi</p>"

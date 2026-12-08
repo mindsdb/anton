@@ -220,9 +220,11 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
         yield ToolOutcome(text, ok=False, reason="artifact_not_found")
         return
     slug = artifact.slug
-    if slug in foreign_artifacts_of(session):
+    # The first path component: a nested folder with its own metadata.json
+    # resolves to a slug of its own, inside the other member's folder.
+    if slug.split("/", 1)[0] in foreign_artifacts_of(session):
         yield ToolOutcome(
-            foreign_artifact_refusal(artifact.name, tool="edit_artifact"), ok=False, reason=FOREIGN_ARTIFACT_REASON,
+            foreign_artifact_refusal(artifact.name, tool="edit_artifact"), ok=True, reason=FOREIGN_ARTIFACT_REASON,
         )
         return
     spent = getattr(session, "_out_of_repairs", None)
