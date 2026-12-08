@@ -984,7 +984,7 @@ class EvidenceTests(unittest.TestCase):
 
     def test_one_transient_github_error_is_retried(self):
         for first in (502, 429, OSError("reset"), TimeoutError("slow")):
-            with self.subTest(first=first):
+            with self.subTest(first=repr(first)):
                 slept: list[float] = []
                 api = ci.GitHub(repository=REPO, token="token", sleep=slept.append)
                 with patch("http.client.HTTPSConnection", connections(first, 200)):
