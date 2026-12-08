@@ -20,9 +20,10 @@ from anton.core.artifacts.live_data_guidance import (
     LIVE_DATA_CHOICE,
     LIVE_DATA_PAGE,
     LIVE_DATA_POLLING,
+    data_service_in_page,
 )
 from anton.core.llm.prompt_builder import ChatSystemPromptBuilder, SystemPromptContext
-from anton.core.tools.generate_artifact import prompts, verifiers
+from anton.core.tools.generate_artifact import observed_data, prompts, verifiers
 from anton.core.tools.generate_artifact.state import GenState
 
 
@@ -145,6 +146,38 @@ def test_a_page_that_calls_a_data_service_from_the_browser_fails(script, flagged
             f'initial-scale=1.0"></head><body><p>BTC</p><script>{script}</script></body></html>')
     errors = verifiers.verify_frontend(html, is_fullstack=False).errors
     assert any("A data service is called from the browser" in e for e in errors) is flagged
+
+
+def test_a_source_url_in_the_host_bound_data_is_not_a_browser_call():
+    """The host embeds the gathered data with its source; the writer can't remove it, so flagging it failed every build."""
+    page = ('<!doctype html><html><head><meta name="viewport" content="width=device-width, '
+            'initial-scale=1.0"></head><body><p>BTC</p>'
+            '<script>document.title = window.ARTIFACT_DATA.source;</script></body></html>')
+    source = "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin"
+    html = observed_data.bind(page, {"source": source, "fetched_at": "2026-12-07T10:00:00+00:00"})
+    assert not any("A data service" in e for e in verifiers.verify_frontend(html, is_fullstack=False).errors)
+
+
+@pytest.mark.parametrize(("open_tag", "flagged"), [
+    ('<script type="application/json">', False),
+    ('<script type="application/ld+json">', False),
+    ("<script type='text/plain'>", False),
+    ('<script type="module">', True),
+    ('<script type="text/javascript; charset=utf-8">', True),
+    ('<script type="text/babel">', True),
+    ('<script data-type="application/json">', True),
+    ('<script class="type=application/json">', True),
+    ('<script data-note="x type=application/json">', True),
+    ('<script type="importmap">', False),
+    ('<script type="text/jsx">', True),
+    ('<script type="text/jscript">', True),
+    ('<script type="application/x-javascript">', True),
+    ('<script data-cowork-observed type="application/json">', False),
+    ('<script data-cowork-observed>', False),
+])
+def test_only_scripts_the_browser_runs_are_read(open_tag, flagged):
+    html = f'{open_tag}const u = "https://api.coingecko.com/api/v3/simple/price";</script>'
+    assert (data_service_in_page(html) is not None) is flagged
 
 
 @pytest.mark.parametrize("fullstack_offered", [True, False])

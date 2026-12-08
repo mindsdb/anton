@@ -220,7 +220,7 @@ Call `await CoworkPage(config)` with:
 - `overview` stays visible across all control states (keep page-wide totals/counts here when adding filters or tabs).
 - `render(selection)` receives an object keyed by control `id` (e.g. `({type}) => ...` or `selection.type`), never a string. Without controls, put `lead`, `metrics`, `sections` directly on `config`.
 - `lead`: `{text, value?, detail?, tone?: 'warning'|'danger'|'good', zeroReason?}`. `metrics`: `[{label, value, unit?, detail?, tone?, zeroReason?}]`. Format numbers with `CoworkNumber(value, unit?, lang?)`.
-- Supported `sections` types and ONLY valid top-level keys (unknown keys are rejected at compile time):
+- Supported `sections` types and ONLY valid top-level keys (a misspelled key is rejected at compile time; other keys do nothing):
   - `chart`: `type, title, option` (+ optional `id, caption, zeroReason`) — ECharts option, auto-themed dark.
   - `table`: `type, title, columns: [{key, label, unit?, format?: (v, row) => str, zeroReason?}], rows` (+ optional `id, caption, filters?: [{key, label, allLabel?, options?, value?}], rowDetails?: true|{title?: (row) => str, fields?: [{key, label, unit?, format?}]}, zeroReason`).
   - `map`: `type, title, points?, routes?, center?, library?: 'd3'|'echarts', legend?, routeMotion?` (+ optional `id, caption, zeroReason`).

@@ -385,15 +385,12 @@ DATA_REFRESH_RULE = (
 )
 
 EDIT_ARTIFACT_PROMPT = f"""EDITING AN EXISTING ARTIFACT:
-For any change to how an existing registered artifact looks or works (style, label, chart, \
-filter, sort, bug fix, or failed browser check), call `edit_artifact(slug, task)` directly — \
-`slug` may be the artifact's name (no `list_artifacts` needed first). Do not patch artifact \
-files in the scratchpad first or rebuild with `generate_artifact` unless a full rebuild \
-is requested. When asked to verify or double-check a figure on a page against source \
-data and update the page, ALWAYS call `edit_artifact` to add a concise visible note or \
-caption on the page explicitly stating the figure was verified against the source data \
-even if the existing figure is already correct. \
-Registered artifacts only — never for plain project files (edit those in the scratchpad).
+For changes to a registered artifact (style, label, chart, filter, sort, bug fix, or \
+failed browser check), call `edit_artifact(slug, task)` directly (`slug` may be its \
+name — no `list_artifacts` needed first); do not patch in scratchpad or rebuild with \
+`generate_artifact` unless asked. For figure-verification updates, ALWAYS call \
+`edit_artifact` to add a visible verification note on the page even if unchanged. \
+Registered artifacts only — never for plain project files (edit those in scratchpad).
 {DATA_REFRESH_RULE}"""
 
 # An unverified full-stack edit where the user sees the app only through its
@@ -411,17 +408,16 @@ def _tool():
     return ToolDef(
         name="edit_artifact",
         description=(
-            "Edit an existing registered artifact in place (restyle, relabel, filter/sort/chart changes, "
-            "verification notes, bug fixes, or failed browser-check repairs). Reads, patches, browser-checks, "
-            "and rolls back on failure in one call. Use instead of scratchpad patching or `generate_artifact` "
-            "(unless rebuilding). Registered artifacts only — never for plain project files. Cannot fetch or "
-            "change the artifact's data: refresh data with `generate_artifact` on its slug."
+            "Edit an existing registered artifact in place (restyle, relabel, filter/sort/chart, "
+            "verification notes, bug/browser-check fixes). Reads, patches, browser-checks, and "
+            "rolls back on failure. Registered artifacts only — never plain project files. Cannot "
+            "fetch or change its data: refresh data with `generate_artifact` on its slug."
         ),
         input_schema={
             "type": "object",
             "properties": {
-                "slug": {"type": "string", "description": "Artifact slug or exact name."},
-                "task": {"type": "string", "description": "Concrete changes requested (exact labels, colors, behavior)."},
+                "slug": {"type": "string", "description": "Artifact slug or name."},
+                "task": {"type": "string", "description": "Concrete requested changes."},
             },
             "required": ["slug", "task"],
         },
@@ -439,8 +435,7 @@ _GENERATE_EDIT_SENTENCE = (
     "For an EDIT, pass the existing slug instead of name so the existing artifact is updated."
 )
 _GENERATE_EDIT_WITH_EDITOR = (
-    "To CHANGE an existing artifact (a style, a label, a filter, a chart, a bug fix, a failed browser check), "
-    "call edit_artifact instead; pass an existing slug here only to rebuild it."
+    "To CHANGE an existing artifact, call edit_artifact instead; pass an existing slug here only to rebuild."
 )
 
 # (old, new) pairs applied to the system prompt's ARTIFACTS section when
@@ -451,37 +446,31 @@ SECTION_ROUTES: tuple[tuple[str, str], ...] = (
     # Finding the artifact: edit_artifact takes its name, so no list_artifacts round first.
     (
         "Find the existing artifact with list_artifacts, using match when its slug or\nid is known.",
-        "To change an artifact the user names, call edit_artifact with that name as\n`slug` directly; "
-        "otherwise find it with list_artifacts, using match when its\nslug or id is known.",
+        "If named, call `edit_artifact` with that name as `slug`; else find with `list_artifacts`.",
     ),
     (
         "4. EDITING an existing artifact: call `list_artifacts` to find it; if you have its id, pass the id in "
         "`match`.",
-        "4. EDITING an existing artifact: when the user names it, call `edit_artifact` with that name as `slug` "
-        "directly; otherwise call `list_artifacts` to find it (pass its id in `match` when you have it).",
+        "4. EDITING an existing artifact: if named, call `edit_artifact` with that name as `slug`; "
+        "else find with `list_artifacts` (pass id in `match` if known).",
     ),
     # static_artifact_prompt.ARTIFACTS (the single-call generator's section)
     (
         "For a small edit, read and patch only the relevant content in place;\n"
         "report_tools.update/insert can update an existing report. For a substantial\n"
         "rebuild, use generate_artifact with the existing slug and requested change.",
-        "For any change to the page short of a rebuild (a style, label, text, filter,\n"
-        "sort, chart or bug fix, or a repair after a failed browser check), call\n"
-        "edit_artifact(slug, task): it edits, checks and repairs the page in one call;\n"
-        "do not read and patch the files in the scratchpad first, and pass the\n"
-        "artifact's name as `slug` when you do not know the slug. Refreshing or\n"
-        "adding data to a page that embeds it is not an edit: rebuild it with\n"
-        "generate_artifact on the existing slug, as EDITING AN EXISTING ARTIFACT says\n"
-        "(a fullstack app reads its data from its backend, so that is an edit). For a substantial\n"
-        "rebuild, use generate_artifact with the existing slug and requested change.",
+        "For edits/repairs short of a rebuild, call `edit_artifact(slug, task)` (do not "
+        "patch in scratchpad). Refreshing or adding data to a page that embeds it is not an "
+        "edit: rebuild it with `generate_artifact` on the existing slug (a fullstack app reads "
+        "its data from its backend, so that is an edit). For a rebuild, call `generate_artifact` "
+        "with the existing slug.",
     ),
     # prompts.ARTIFACTS_PROMPT step 4 and its browser_check_failed exception
     (
         "Read the files you will change with `read_text_file`, then edit them in the scratchpad.",
-        "Change it with `edit_artifact(slug, task)`, which edits, checks and repairs it in one call; do not "
-        "read and patch its files in the scratchpad first. Refreshing or adding data to a page that embeds "
-        "it is not an edit: rebuild it with `generate_artifact` on the existing slug, as EDITING AN EXISTING "
-        "ARTIFACT says (a fullstack app reads its data from its backend, so that is an edit).",
+        "Change it with `edit_artifact(slug, task)` (do not patch in scratchpad). Refreshing or "
+        "adding data to a page that embeds it is not an edit: rebuild it with `generate_artifact` "
+        "on the existing slug (a fullstack app reads its data from its backend, so that is an edit).",
     ),
     (
         "you repair it in a scratchpad cell as its `instruction` says.",
