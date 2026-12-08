@@ -1,10 +1,8 @@
 ---
 name: inline-pages
-description: 'Recall to write an inline chart (create_artifact with display="inline") or a
-  widget the user picks, confirms or fills in (display="widget"): a small page shown live
-  inside the chat reply. Says how that page differs from a full dashboard and documents the
-  window.anton state and submit API. Recall build-html-dashboard as well: its output
-  contract still applies.'
+description: 'Recall to write an inline chart (display="inline") or widget
+  (display="widget") in chat: layout rules and window.anton state/submit API.
+  Recall build-html-dashboard as well.'
 metadata:
   display_name: Inline charts and widgets in the chat reply
   provenance: builtin
