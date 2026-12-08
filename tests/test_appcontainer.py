@@ -127,7 +127,8 @@ def test_a_venv_agent_code_can_write_never_names_a_grant(layout):
     (venv / "Scripts").mkdir(parents=True)
     (venv / "pyvenv.cfg").write_text(f"home = {denied}\n")
     dirs = appcontainer._program_dirs(venv / "Scripts" / "python.exe", writable=(project, sandbox.private_dir))
-    assert dirs == [Path(sys.base_prefix), Path(sys.prefix), Path(sys.executable).parent]
+    assert dirs == [Path(sys.base_prefix), Path(sys.prefix), Path(sys.executable).parent,
+                    Path(appcontainer.__file__).resolve().parents[2]]
 
 
 def test_each_account_has_a_container_of_its_own(tmp_path):
@@ -424,6 +425,9 @@ async def test_a_real_cell_runs_in_the_container(layout):
                 report["read key"] = "refused"
             print(json.dumps(report))
         """))
+        if cell.error is not None and pad._proc is not None and pad._proc.stderr is not None:
+            stderr = (await pad._proc.stderr.read()).decode("utf-8", errors="replace")
+            pytest.fail(f"{cell.error}\n{stderr[-4000:]}")
         assert cell.error is None, cell.error
         assert json.loads(cell.stdout.strip().splitlines()[-1]) == {"analyze project": 4, "read key": "refused"}
         assert (project / "out.txt").read_text() == "ok"

@@ -224,7 +224,10 @@ def _program_dirs(program: Path, writable: Sequence[Path]) -> list[Path]:
     ``pyvenv.cfg`` and its links are never read to decide a grant: a cell could
     point them at Cowork's files. Another venv, the server's own, is trusted.
     """
-    dirs = [Path(sys.base_prefix), Path(sys.prefix), Path(sys.executable).parent]
+    # anton's own package too: the cell's boot script lives in it and imports
+    # it, and an editable or source install keeps it outside the venv.
+    anton_package = Path(__file__).resolve().parents[2]
+    dirs = [Path(sys.base_prefix), Path(sys.prefix), Path(sys.executable).parent, anton_package]
     venv = program.parent.parent
     real = Path(os.path.realpath(program))
     if any(_inside(real, Path(os.path.realpath(root))) or _inside(Path(os.path.abspath(program)), Path(root))
