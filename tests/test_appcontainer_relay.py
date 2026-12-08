@@ -70,7 +70,7 @@ def test_wrap_server_starts_the_launcher_with_both_ports(sandbox, monkeypatch):
     monkeypatch.setattr(appcontainer, "_grant_one", lambda path, ace, name: None)
     program = str(Path(sys.executable).resolve())
     argv = sandbox.wrap_server([program, "backend.py", "--port", "2"], public_port=1, inner_port=2)
-    relay = str(sandbox.private_dir / "python-startup" / "_anton_relay.py")
+    relay = str(sandbox.startup_dir / "_anton_relay.py")
     assert argv[:11] == [sys.executable, "-I", "-m", "anton.core.backends.appcontainer",
                          "--serve", "1", "2", relay, "--container", sandbox.container_name, "--"]
     assert argv[11:] == [program, "backend.py", "--port", "2"]
@@ -81,7 +81,7 @@ def test_prepare_writes_the_relay_s_inner_end(sandbox):
         sandbox.prepare()
     except SeatbeltUnavailable:
         pass  # Off Windows, after writing its files.
-    script = sandbox.private_dir / "python-startup" / "_anton_relay.py"
+    script = sandbox.startup_dir / "_anton_relay.py"
     assert script.read_text() == appcontainer_relay.INNER_RELAY
     compile(script.read_text(), str(script), "exec")
 

@@ -353,7 +353,7 @@ class AppContainerSandbox(SeatbeltSandbox):
         ``argv[0]`` must be a Python: it also runs the relay's inner end.
         """
         wrapped = self.wrap(argv)
-        relay = str(self.private_dir / STARTUP_DIR / INNER_RELAY_NAME)
+        relay = str(self.startup_dir / INNER_RELAY_NAME)
         return [*wrapped[:4], "--serve", str(public_port), str(inner_port), relay, *wrapped[4:]]
 
 
