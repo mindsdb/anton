@@ -958,6 +958,10 @@ async def _gen_verify_backend(state: GenState, extra_context: str = "") -> str |
             loop_failures += 1
             if loop_failures > GEN_LOOP_MAX_RETRIES:
                 break
+            if state.winding_down():
+                state.record("generate_backend", "stopped_over_budget",
+                             "stopped before retrying backend after reaching spend ceiling")
+                return OVER_BUDGET
             extra = f"\n\n## Previous attempt failed\n{result}\nFix it and try again."
             continue
         _absorb_files_written(state, result)
@@ -996,6 +1000,10 @@ async def _gen_verify_backend(state: GenState, extra_context: str = "") -> str |
                 verify_failures += 1
                 if verify_failures > GEN_VERIFY_MAX_RETRIES:
                     break
+                if state.winding_down():
+                    state.record("generate_backend", "stopped_over_budget",
+                                 "stopped before retrying backend after reaching spend ceiling")
+                    return OVER_BUDGET
                 extra = _verification_feedback(verdict)
                 continue
             state.record("verify_backend", "ok", "; ".join(verdict.warnings))
@@ -1006,6 +1014,10 @@ async def _gen_verify_backend(state: GenState, extra_context: str = "") -> str |
         verify_failures += 1
         if verify_failures > GEN_VERIFY_MAX_RETRIES:
             break
+        if state.winding_down():
+            state.record("generate_backend", "stopped_over_budget",
+                         "stopped before retrying backend after reaching spend ceiling")
+            return OVER_BUDGET
         extra = _verification_feedback(verdict)
     state.error = _terminal_error(
         "backend", verify_failures=verify_failures, verdict=verdict,
@@ -1179,6 +1191,10 @@ async def _gen_verify_frontend(
             loop_failures += 1
             if loop_failures > GEN_LOOP_MAX_RETRIES:
                 break
+            if state.winding_down():
+                state.record("generate_frontend", "stopped_over_budget",
+                             "stopped before retrying frontend after reaching spend ceiling")
+                return OVER_BUDGET
             extra = f"\n\n## Previous attempt failed\n{result}\nFix it and try again."
             continue
         _absorb_files_written(state, result)
@@ -1269,6 +1285,19 @@ async def _gen_verify_frontend(
         verify_failures += 1
         if verify_failures > GEN_VERIFY_MAX_RETRIES:
             break
+        if state.winding_down():
+            if (
+                not state.is_fullstack
+                and last_check is not None
+                and last_check.entry == entry_file
+                and last_check.check.status == "failed"
+            ):
+                # The retry won't run, so this page stays on disk: record it
+                # as the primary, as the terminal path below does.
+                _adopt_entry_as_primary(state, last_check.entry)
+            state.record("generate_frontend", "stopped_over_budget",
+                         "stopped before retrying frontend after reaching spend ceiling")
+            return OVER_BUDGET
         extra = _verification_feedback(verdict)
     state.error = _terminal_error(
         "frontend", verify_failures=verify_failures, verdict=verdict,
@@ -1482,6 +1511,10 @@ async def _run_and_verify_app(state: GenState) -> "str | object | None":
 
         if attempt >= RUNAPP_MAX_RETRIES:
             break
+        if state.winding_down():
+            state.record("run_app", "stopped_over_budget",
+                         "stopped before rebuilding backend after reaching spend ceiling")
+            return OVER_BUDGET
         stop = await _regenerate_backend_after(state, problem)
         if stop is not None:
             return stop
@@ -1607,6 +1640,12 @@ async def _run_and_verify_app_in_slot(state: GenState) -> "str | object | None":
 
         if attempt >= RUNAPP_MAX_RETRIES:
             break
+        if state.winding_down():
+            state.record("run_app", "stopped_over_budget",
+                         "stopped before rebuilding backend after reaching spend ceiling")
+            if launched:
+                await _stop_launched_app(state)
+            return OVER_BUDGET
         stop = await _regenerate_backend_after(state, problem, tail=tail)
         if stop is not None:
             if launched:
@@ -1710,6 +1749,10 @@ async def _verify_app_in_browser(state: GenState) -> "str | None | object":
         state.record("verify_fullstack", "fail", "; ".join(live.errors))
         if attempt >= RUNAPP_MAX_RETRIES:
             break
+        if state.winding_down():
+            state.record("verify_fullstack", "stopped_over_budget",
+                         "stopped before rebuilding frontend after reaching spend ceiling")
+            return OVER_BUDGET
         regen_err = await _gen_verify_frontend(
             state,
             extra_context=(
