@@ -101,5 +101,3 @@ async def test_the_log_tail_is_scrubbed_off_the_event_loop(tmp_path, monkeypatch
     )
 
     assert scrub_threads and loop_thread not in scrub_threads
-
-
