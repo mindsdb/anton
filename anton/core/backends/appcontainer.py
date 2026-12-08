@@ -60,6 +60,8 @@ CAPABILITIES = ("S-1-15-3-1", "S-1-15-3-3")
 
 FULL, READ = "F", "RX"
 
+#: anton's package folder, which holds the cell's boot script.
+ANTON_PACKAGE = Path(__file__).resolve().parents[2]
 _granted: set[tuple[str, str, str]] = set()
 _grant_lock = threading.Lock()
 _sids: dict[str, str] = {}
@@ -280,6 +282,10 @@ class AppContainerSandbox(SeatbeltSandbox):
         writable = (self.project_dir, self.private_dir)
         for folder in _program_dirs(Path(target[0]), writable):
             _grant(folder, READ, self.container_name)
+        # Importing anton lists the folder that holds the package. In a source
+        # install that is the checkout, so the container may list it, this
+        # folder only, and read nothing in it beyond the package.
+        _grant_one(ANTON_PACKAGE.parent, f"({READ})", self.container_name)
         _install_venv_hook(Path(target[0]))
         # -I: the launcher runs outside the container, so nothing in the agent's
         # environment or working folder may change what Python it imports.
@@ -297,8 +303,7 @@ def _program_dirs(program: Path, writable: Sequence[Path]) -> list[Path]:
     """
     # anton's own package too: the cell's boot script lives in it and imports
     # it, and an editable or source install keeps it outside the venv.
-    anton_package = Path(__file__).resolve().parents[2]
-    dirs = [Path(sys.base_prefix), Path(sys.prefix), Path(sys.executable).parent, anton_package]
+    dirs = [Path(sys.base_prefix), Path(sys.prefix), Path(sys.executable).parent, ANTON_PACKAGE]
     venv = program.parent.parent
     real = Path(os.path.realpath(program))
     if any(_inside(real, Path(os.path.realpath(root))) or _inside(Path(os.path.abspath(program)), Path(root))

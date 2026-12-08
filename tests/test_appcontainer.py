@@ -84,13 +84,17 @@ def test_wrap_starts_the_launcher_in_isolated_mode(layout, monkeypatch):
     sandbox, *_ = layout
     granted = []
     monkeypatch.setattr(appcontainer.sys, "platform", "win32")
+    listed = []
     monkeypatch.setattr(appcontainer, "_grant", lambda path, rights, name: granted.append((path, rights, name)))
+    monkeypatch.setattr(appcontainer, "_grant_one", lambda path, ace, name: listed.append((path, ace, name)))
     program = str(Path(sys.executable).resolve())
     argv = sandbox.wrap([program, "-c", "pass"])
     assert argv[:7] == [sys.executable, "-I", "-m", "anton.core.backends.appcontainer",
                         "--container", sandbox.container_name, "--"]
     assert argv[7:] == [program, "-c", "pass"]
     assert granted and all(rights == "RX" and name == sandbox.container_name for _, rights, name in granted)
+    # The folder holding anton's package: listed, this folder only, never inherited.
+    assert listed == [(appcontainer.ANTON_PACKAGE.parent, "(RX)", sandbox.container_name)]
 
 
 def test_a_venv_program_gets_the_startup_hook(tmp_path):
