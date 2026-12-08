@@ -192,7 +192,7 @@ async def test_early_refusal_with_staging_copies_nothing(session, root, staging,
 
     items = await _collect(calls[tool]())
 
-    assert any("You can't change 'Theirs' here" in str(getattr(i, "content", i)) for i in items)
+    assert any("Nothing was changed: 'Theirs' belongs to another member" in str(getattr(i, "content", i)) for i in items)
     assert not staging.is_marked(slug) and not (staging.root / slug).exists()
 
 
@@ -259,7 +259,7 @@ async def test_checkout_artifact_refuses_another_members_artifact_before_copying
     outcome = await handle_checkout_artifact(session, {"slug": f"./{slug}"})
 
     assert not outcome.ok and outcome.reason == "artifact_read_only"
-    assert outcome.content == "You can't change 'Theirs' here; you can read it."
+    assert outcome.content == "Nothing was changed: 'Theirs' belongs to another member and is read-only for you. You can read it."
     assert not staging.is_marked(slug)
 
 
