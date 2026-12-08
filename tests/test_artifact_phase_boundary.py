@@ -30,6 +30,7 @@ ARTICLE_URL = "https://example.com/the-article"
 def _state(tmp_path: Path, **kw) -> GenState:
     session = AsyncMock()
     session.question_count = 0
+    session._scratchpads = None  # no sandbox: the host reads the spec files plainly
     base = dict(
         session=session, artifact_type="html-app", artifact_path=tmp_path,
         slug="a", user_request="turn that article into a dashboard",

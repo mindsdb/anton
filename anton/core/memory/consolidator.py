@@ -104,6 +104,11 @@ class Consolidator:
     long-term storage.
     """
 
+    # True when the last `replay_and_extract` returned nothing because the
+    # model call failed, not because the session held no lessons. Callers use
+    # it to keep those cells eligible for a later retry.
+    last_replay_failed: bool = False
+
     def should_replay(self, cells: list[Cell]) -> bool:
         """Heuristic gate — determines if this session warrants consolidation.
 
@@ -172,14 +177,21 @@ class Consolidator:
 
         session_summary = "\n".join(summary_lines)
 
+        self.last_replay_failed = False
         try:
             # Consolidation feeds in a whole scratchpad session, and narration
             # scales with input — observed filling 2,048 exactly in prod in
             # 2026-07, on `mindshub_air` while it still served Kimi K2.6
             # (ENG-1084; that alias is a GPT model now, ENG-1687). The ladder's
             # 4,096 retry covers it, and still has to for BYOK models.
+            # Prefer the lightweight router role when available on the client type.
+            gen_fn = (
+                llm_client.generate_object_router
+                if callable(getattr(type(llm_client), "generate_object_router", None))
+                else llm_client.generate_object_code
+            )
             result: _ConsolidatedLessons = await generate_with_truncation_retry(
-                llm_client.generate_object_code,
+                gen_fn,
                 _ConsolidatedLessons,
                 system=CONSOLIDATION_PROMPT
                 + no_preamble_instruction(_ConsolidatedLessons),
@@ -188,6 +200,7 @@ class Consolidator:
                 subsystem="consolidation",
             )
         except Exception as exc:
+            self.last_replay_failed = True
             logger.warning(
                 "consolidation failed (%s) — no lessons extracted from this "
                 "session",

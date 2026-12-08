@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING
 
 from anton.core.artifacts.internal_files import API_SPEC_FILENAME, PRD_FILENAME
 from anton.core.artifacts.models import GENERATOR_ARTIFACT_TYPES
-from anton.core.backends.sandbox import cell_sandbox_of
+from anton.core.backends.sandbox import read_policy_of
 from anton.utils.datasources import scrub_credentials
 from anton.core.llm.client import asked_model, routed_model
 from anton.core.llm.effort import WRITE_BUDGET_BY_EFFORT, client_stream_budget
@@ -346,12 +346,14 @@ def _load_prd(state) -> None:
     modes ran is recorded, so a wrong-looking artifact can be traced back to
     the requirements it was actually built from.
     """
-    path = state.artifact_path / PRD_FILENAME
+    from anton.core.artifacts.backend_launcher import read_artifact_text
+
     try:
-        if not path.is_file():
+        text = read_artifact_text(state.artifact_path, PRD_FILENAME, getattr(state.session, "_scratchpads", None))
+        if text is None:
             state.record("read_prd", "skipped", f"no {PRD_FILENAME} in the artifact folder")
             return
-        body = path.read_text(encoding="utf-8").strip()
+        body = text.strip()
     except OSError as exc:
         state.record("read_prd", "error", f"{PRD_FILENAME} could not be read: {exc}")
         return
@@ -373,12 +375,14 @@ def _load_api_spec(state) -> None:
     recorded and the run goes on with what it has — the file's absence at
     this entry is itself the thing worth seeing in the trace.
     """
-    path = state.artifact_path / API_SPEC_FILENAME
+    from anton.core.artifacts.backend_launcher import read_artifact_text
+
     try:
-        if not path.is_file():
+        text = read_artifact_text(state.artifact_path, API_SPEC_FILENAME, getattr(state.session, "_scratchpads", None))
+        if text is None:
             state.record("read_api_spec", "skipped", f"no {API_SPEC_FILENAME} in the artifact folder")
             return
-        body = path.read_text(encoding="utf-8").strip()
+        body = text.strip()
     except OSError as exc:
         state.record("read_api_spec", "error", f"{API_SPEC_FILENAME} could not be read: {exc}")
         return
@@ -501,7 +505,7 @@ async def generate(
     kept, dropped = resolve_attachments(
         attachments,
         workspace=ws_base if isinstance(ws_base, Path) else None,
-        policy=cell_sandbox_of(getattr(session, "_scratchpads", None)),
+        policy=read_policy_of(getattr(session, "_scratchpads", None)),
         owned_roots=owned,
     )
     state.attachments = kept
@@ -511,7 +515,7 @@ async def generate(
             "; ".join([*(f"{a.name} ({a.kind})" for a in kept), *dropped]),
         )
 
-    stored = cp.load(artifact_path)
+    stored = cp.load(artifact_path, policy=read_policy_of(getattr(session, "_scratchpads", None)))
     entry = cp.decide_entry(
         stored, request_fp=cp.request_fingerprint(user_request)
     )
@@ -1152,6 +1156,7 @@ async def _run_loop(
                     inp.get("path", ""),
                     inp["content"],
                     mode=inp.get("mode", "w"),
+                    policy=read_policy_of(getattr(session, "_scratchpads", None)),
                 )
                 msg = res["message"]
                 if not res.get("ok"):

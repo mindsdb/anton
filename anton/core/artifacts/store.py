@@ -25,6 +25,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from anton.core.artifacts.file_io import artifact_io_paths
+from anton.core.backends.sandbox import ReadPolicy
+from anton.utils.nofollow import make_dirs_nofollow, read_text_nofollow, replace_text_nofollow
+
 from anton.core.artifacts.models import (
     ARTIFACT_DISPLAYS,
     ARTIFACT_ID_SLUG_PREFIX_LEN,
@@ -180,9 +184,15 @@ class ArtifactStore:
     """
 
     def __init__(
-        self, root: Path | str, *, read_only_slugs: Iterable[str] = (), staging: "StagingArea | None" = None,
+        self,
+        root: Path | str,
+        *,
+        policy: ReadPolicy | None = None,
+        read_only_slugs: Iterable[str] = (),
+        staging: "StagingArea | None" = None,
     ) -> None:
         self._root = Path(root)
+        self._policy = policy
         # Artifacts whose metadata.json and README.md a read must leave as
         # they are: they belong to someone else.
         self._read_only_slugs = frozenset(read_only_slugs)
@@ -271,7 +281,11 @@ class ArtifactStore:
         return self._root
 
     def ensure_root(self) -> Path:
-        self._root.mkdir(parents=True, exist_ok=True)
+        if self._policy is None:
+            self._root.mkdir(parents=True, exist_ok=True)
+        else:
+            anchor, root = artifact_io_paths(self._root, self._policy)
+            make_dirs_nofollow(anchor, root)
         return self._root
 
     def folder_for(self, slug: str) -> Path:
@@ -286,6 +300,24 @@ class ArtifactStore:
         if candidate != root and root not in candidate.parents:
             raise ValueError(f"artifact slug escapes the workspace: {slug!r}")
         return self._root / slug
+
+    def _io_folder(self, slug: str) -> tuple[Path, Path]:
+        base, folder = self.root_for(slug)
+        return self._io_paths(base, folder)
+
+    def _io_paths(self, base: Path, folder: Path) -> tuple[Path, Path]:
+        """(the root a nofollow helper stays inside, `folder`) where `base` is
+        the shared root, or the staging root for a staged copy."""
+        folder = folder.absolute()
+        if self._policy is not None:
+            anchor, folder = artifact_io_paths(folder, self._policy)
+            _, store_root = artifact_io_paths(base, self._policy)
+            folder.relative_to(store_root)
+            return anchor, folder
+        # A caller can configure the store itself through an alias, or name
+        # the same artifact by an absolute path under the canonical root.
+        root = base.absolute()
+        return (root if folder.is_relative_to(root) else root.resolve()), folder
 
     def metadata_path(self, slug: str) -> Path:
         return self.folder_for(slug) / METADATA_FILENAME
@@ -395,13 +427,13 @@ class ArtifactStore:
         )
         if self._staging is not None:
             folder = self._staging.root / slug
-            folder.mkdir(parents=True, exist_ok=False)
+            self._staging.root.mkdir(parents=True, exist_ok=True)
+            folder.mkdir(exist_ok=False)
             self._save(artifact, folder=folder)
-            metadata = json.loads((folder / METADATA_FILENAME).read_text(encoding="utf-8"))
+            root, folder = self._io_paths(self._staging.root, folder)
+            metadata = json.loads(read_text_nofollow(root, folder / METADATA_FILENAME))
             self._staging.begin_create(slug, metadata)
             return artifact
-        folder = self.folder_for(slug)
-        folder.mkdir(parents=True, exist_ok=True)
         self._save(artifact)
         return artifact
 
@@ -675,7 +707,9 @@ class ArtifactStore:
         if artifact is None:
             return None
         text = self._render_readme_text(artifact)
-        (self._writable_folder(slug) / README_FILENAME).write_text(text, encoding="utf-8")
+        self._writable_folder(slug)  # with staging: check the artifact out first
+        root, folder = self._io_folder(artifact.slug)
+        replace_text_nofollow(root, folder / README_FILENAME, text)
         return text
 
     # ── Internals ───────────────────────────────────────────────
@@ -683,17 +717,15 @@ class ArtifactStore:
     def _save(self, artifact: Artifact, *, folder: Path | None = None) -> None:
         """Atomic write of metadata.json + re-render of README.md. With staging
         a write goes into the staged copy, checked out first when needed."""
-        folder = folder or self._writable_folder(artifact.slug)
-        folder.mkdir(parents=True, exist_ok=True)
-        metadata_path = folder / METADATA_FILENAME
-        # Pydantic v2: model_dump_json renders the JSON; round-trip
-        # through json.loads → dump for indented output (writeable).
-        payload = json.loads(artifact.model_dump_json())
-        tmp = metadata_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(metadata_path)
-        readme = self._render_readme_text(artifact)
-        (folder / README_FILENAME).write_text(readme, encoding="utf-8")
+        if folder is None:
+            self._writable_folder(artifact.slug)
+            root, folder = self._io_folder(artifact.slug)
+        else:
+            root, folder = self._io_paths(self._staging.root, folder)
+        replace_text_nofollow(
+            root, folder / METADATA_FILENAME, artifact.model_dump_json(indent=2), create_parents=True,
+        )
+        replace_text_nofollow(root, folder / README_FILENAME, self._render_readme_text(artifact))
 
     def read_metadata(self, slug: str) -> Artifact | None:
         """The artifact's metadata as stored, without reconciling its file
@@ -709,23 +741,26 @@ class ArtifactStore:
         (an absolute path, or the real path of a root reached by a link)
         names it too."""
         try:
-            path = self.metadata_path(slug)
-        except ValueError:
+            root, folder = self._io_folder(slug)
+            path = folder / METADATA_FILENAME
+        except (ValueError, OSError):
             # Escaping slug → treat as "no such artifact" so open/update stay graceful.
             logger.warning("Rejected out-of-workspace artifact slug %r", slug)
             return None
-        if not path.is_file():
-            return None
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            data = json.loads(read_text_nofollow(root, path))
             artifact = Artifact.model_validate(data)
+        except FileNotFoundError:
+            return None
         except Exception:
             logger.warning("Could not load artifact metadata at %s", path, exc_info=True)
             return None
         staged = self._staged_key(slug)
-        artifact.slug = staged if staged is not None else (
-            path.parent.resolve().relative_to(self._root.resolve()).as_posix()
-        )
+        if staged is not None:
+            artifact.slug = staged
+        else:
+            store_root = artifact_io_paths(self._root, self._policy)[1] if self._policy is not None else root
+            artifact.slug = Path(os.path.normpath(folder)).relative_to(store_root).as_posix()
         return artifact
 
     @staticmethod

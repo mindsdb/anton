@@ -79,6 +79,7 @@ def test_parent_venv_pth_is_written_as_utf8(tmp_path, monkeypatch):
     runtime._venvs_base = tmp_path
     runtime._explicit_workspace_path = None
     runtime._cell_sandbox = None
+    runtime._seatbelt_sandbox = None
 
     # The write opens a descriptor without following links, then wraps it
     # with os.fdopen, which is where the encoding is chosen.
