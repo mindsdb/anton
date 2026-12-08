@@ -1800,8 +1800,6 @@ _FAST_COMPLETE_UNCERTAIN_RE = re.compile(
     re.IGNORECASE,
 )
 
-_FAST_COMPLETE_JEV_MIN_P = 0.65
-
 
 def _extract_tool_result_text(result_text: str | list[dict]) -> str:
     if isinstance(result_text, str):
@@ -8936,19 +8934,6 @@ class ChatSession:
             # Still latched here means this is the LLM re-probe: only an LLM verdict can clear it.
             jev_result = None if self._verifier_latch.latched else await self._jev_verdict(_verify_request)
             jev_decided = self._jev_decides(jev_result)
-            if (
-                not jev_decided
-                and not self._verifier_latch.latched
-                and self._turn_continuations == 0
-                and not attempt_had_error
-                and _clean_reply
-                and jev_result is not None
-                and not jev_result.error
-                and jev_result.status == "COMPLETE"
-                and jev_result.p_status is not None
-                and jev_result.p_status >= _FAST_COMPLETE_JEV_MIN_P
-            ):
-                jev_decided = True
             verdict = (
                 _VerifierVerdict(status=jev_result.status, reason=f"Decided by Jev (p={jev_result.p_status:.2f}).")
                 if jev_decided

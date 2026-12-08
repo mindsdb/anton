@@ -392,3 +392,20 @@ async def test_the_check_is_traced_like_the_llm_verifier_it_replaces(workspace):
     assert seen["langfuse-tags"] == "anton,surface:desktop"
     # Its answer decides the turn, so it is not a background probe hidden from the user.
     assert "x-minds-request-kind" not in seen
+
+
+async def test_a_clean_reply_still_needs_jev_to_clear_the_configured_threshold(workspace):
+    """A clean reply does not lower the Jev threshold: below it, the LLM verifier decides."""
+    session, llm = _session(workspace)
+    calls = iter([
+        LLMResponse(content="Running.", tool_calls=[ToolCall(id="t1", name="scratchpad", input={"action": "exec", "name": "m", "code": "print(1)"})],
+                    usage=Usage(input_tokens=10, output_tokens=5), stop_reason="tool_use"),
+        LLMResponse(content="The script ran and printed 1, which is the value you asked for.", tool_calls=[],
+                    usage=Usage(input_tokens=10, output_tokens=5), stop_reason="end_turn"),
+    ])
+    llm.plan_stream = lambda **kwargs: _Stream([StreamComplete(response=next(calls))])
+
+    event, _ = await _run(session, _jev("COMPLETE", 0.7))
+
+    llm.generate_object_code.assert_called_once()
+    assert (event["jev_checks"], event["jev_decided"]) == ("1", "0")
