@@ -40,7 +40,7 @@ from anton.utils.nofollow import read_bytes_nofollow, replace_bytes_nofollow
 
 if TYPE_CHECKING:
     from anton.core.artifacts.render_check import RenderStatus
-    from anton.core.backends.sandbox import CellSandbox
+    from anton.core.backends.sandbox import ReadPolicy
     from anton.core.tools.tool_handlers import PageKey
 
 _log = logging.getLogger(__name__)
@@ -112,7 +112,7 @@ def _is_content_page(folder: Path, name: str) -> bool:
     return True
 
 
-def _read_page(path: Path, *, cell_sandbox: CellSandbox | None) -> bytes | None:
+def _read_page(path: Path, *, cell_sandbox: ReadPolicy | None) -> bytes | None:
     """PATH's bytes, read the way `render_check.check_file` reads a page
     (`render_check.read_page_bytes`), or None when it can't be read so."""
     try:
@@ -178,7 +178,7 @@ class TurnPages:
         # that left it so found it (`hold`).
         self._held: dict[PageKey, bytes] = {}
 
-    def capture(self, store, *, cell_sandbox: CellSandbox | None) -> None:
+    def capture(self, store, *, cell_sandbox: ReadPolicy | None) -> None:
         """Keep the main page of every artifact but a fullstack app, the
         first time this turn something may change one. Later calls keep
         nothing, so a page made this turn has no copy and every copy is the
@@ -203,7 +203,7 @@ class TurnPages:
         """Whether this turn already took its copies (or tried and failed)."""
         return self._captured
 
-    def _read_copies(self, store, *, cell_sandbox: CellSandbox | None) -> None:
+    def _read_copies(self, store, *, cell_sandbox: ReadPolicy | None) -> None:
         """`capture`'s reads, under its lock."""
         from anton.core.tools.tool_handlers import PageKey
 

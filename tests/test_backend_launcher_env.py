@@ -4,6 +4,8 @@ import tempfile
 import threading
 from pathlib import Path
 
+import pytest
+
 import anton_state
 from anton.core.artifacts import backend_launcher
 from anton.core.artifacts.backend_launcher import (
@@ -466,6 +468,55 @@ def test_anton_state_root_refuses_group_writable_dir(monkeypatch, tmp_path):
 
     with pytest.raises(OSError):
         _anton_state_pythonpath_dir()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no O_NOFOLLOW; the host follows links there (anton.utils.nofollow)")
+async def test_a_backend_log_link_planted_by_agent_code_is_not_written_through(tmp_path):
+    """The host appends to backend.log; a link there must not send that write elsewhere."""
+    folder = tmp_path / "artifacts" / "app"
+    folder.mkdir(parents=True)
+    (folder / "backend.py").write_text("raise SystemExit(1)\n")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("untouched")
+    (folder / "backend.log").symlink_to(outside)
+
+    result = await launch_artifact_backend(
+        slug="app", artifact_folder=folder, scratchpad_pool=_PoolWithHostPython(), tracked_backends={},
+    )
+
+    assert isinstance(result, str) and result.startswith("Error: could not open the backend log")
+    assert outside.read_text() == "untouched"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no O_NOFOLLOW; the host follows links there (anton.utils.nofollow)")
+async def test_under_the_seatbelt_sandbox_a_linked_artifact_folder_is_not_written_through(tmp_path):
+    """Without a sandbox the host follows a linked artifact folder, as it always
+    has (test_host_writes_refuse_links); under one it refuses it."""
+    from anton.core.backends.seatbelt import SeatbeltSandbox
+
+    real = tmp_path / "elsewhere"
+    real.mkdir()
+    (real / "backend.py").write_text("raise SystemExit(1)\n")
+    (real / "requirements.txt").write_text("somepkg\n")
+    (tmp_path / "artifacts").mkdir()
+    folder = tmp_path / "artifacts" / "app"
+    folder.symlink_to(real)
+
+    class Pad:
+        async def install_packages(self, packages):
+            return "Installed somepkg"
+
+    pool = _PoolWithHostPython(Pad())
+    pool.seatbelt_sandbox = SeatbeltSandbox(
+        project_dir=tmp_path / "artifacts", private_dir=tmp_path / "private", denied_roots=(tmp_path / "home",),
+    )
+    result = await launch_artifact_backend(
+        slug="app", artifact_folder=folder, scratchpad_pool=pool, tracked_backends={},
+    )
+
+    assert isinstance(result, str) and result.startswith("Error: could not read `requirements.txt`")
+    assert "refused to follow a symlink" in result
+    assert not (real / "backend.log").exists()
 
 
 def test_a_project_dotenv_key_the_server_also_holds_reaches_a_backend(monkeypatch):

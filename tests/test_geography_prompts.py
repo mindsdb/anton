@@ -56,7 +56,7 @@ def test_standard_page_builders_receive_the_shared_geography_recipe(builder, tmp
 
 def _state(tmp_path, **overrides):
     values = dict(
-        session=AsyncMock(question_count=0), artifact_type="html-app",
+        session=AsyncMock(question_count=0, _scratchpads=None), artifact_type="html-app",
         artifact_path=tmp_path, slug="geography", user_request="Show an Earth globe",
         agent_understanding="A globe showing the supplied places",
         brief="A globe showing the supplied places", prd="# Globe requirements",
