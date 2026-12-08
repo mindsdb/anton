@@ -374,7 +374,7 @@ class _SandboxedPool:
         return SimpleNamespace()
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="no FIFOs on Windows")
+@darwin
 async def test_a_fifo_at_the_backend_log_does_not_stall_the_launch(layout):
     import asyncio
 
@@ -394,7 +394,7 @@ async def test_a_fifo_at_the_backend_log_does_not_stall_the_launch(layout):
     assert isinstance(result, str) and result.startswith("Error: could not open the backend log")
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="Windows follows links")
+@darwin
 async def test_the_backend_log_is_anchored_at_the_granted_project(layout, tmp_path):
     """The folder above the artifact sits inside the agent-writable project, so
     a link there must not carry the host's write outside it."""
@@ -413,6 +413,7 @@ async def test_the_backend_log_is_anchored_at_the_granted_project(layout, tmp_pa
     assert not (elsewhere / "backend.log").exists()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows refuses to rename a file that is open")
 def test_the_failure_tail_comes_from_the_validated_file_not_its_name(tmp_path):
     from anton.core.artifacts.backend_launcher import _scrubbed_log_tail
 
@@ -588,6 +589,7 @@ def test_an_artifact_folder_outside_the_project_is_an_oserror_not_a_valueerror(l
         _open_backend_log(layout.other, trusted_root=layout.sandbox.project_dir)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Seatbelt is never set on Windows")
 def test_a_sandbox_that_cannot_start_never_deletes_the_venv(layout, tmp_path, monkeypatch):
     """The health check raises instead of answering False, so a missing
     sandbox-exec keeps the person's venv and its packages."""
@@ -816,6 +818,7 @@ def test_a_seatbelt_pad_roots_the_hosts_venv_writes_at_the_workspace(tmp_path):
     assert runtime._host_write_root() == runtime._venvs_base
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Seatbelt is never set on Windows, and Windows has no O_NOFOLLOW")
 def test_a_seatbelt_pad_reads_venv_files_without_following_links(tmp_path):
     """A cell can relink `requirements.txt`; the host must not pull a denied file in through it."""
     from anton.core.backends import local
@@ -865,3 +868,58 @@ def test_installer_config_lookup_uses_the_pads_file_permissions(layout, monkeypa
         config.write_text("[install]\nproxy=http://fixture.example:3128\n")
         monkeypatch.setattr(runtime, "_unsandboxed_check_env", lambda: {"PIP_CONFIG_FILE": str(config)})
         assert (runtime._installer_pip_settings().get("PIP_PROXY") == "http://fixture.example:3128") is allowed
+
+
+# ── venv creation ────────────────────────────────────────────────────────────
+
+
+def test_a_seatbelt_pad_creates_its_venv_through_the_sandbox(tmp_path, monkeypatch):
+    """The venv sits where a running cell can relink a folder, so the create runs confined."""
+    from anton.core.backends.local import LocalScratchpadRuntime
+
+    wrapped = []
+
+    class Recording:
+        def prepare(self):
+            pass
+
+        def wrap(self, argv):
+            wrapped.append(list(argv))
+            return list(argv)
+
+        def child_env(self, env):
+            return dict(env)
+
+    pad = LocalScratchpadRuntime(
+        name="probe", _venvs_base=tmp_path / "venvs", coding_provider="anthropic", coding_model="",
+        coding_api_key="", coding_base_url="", seatbelt_sandbox=Recording(),
+    )
+    monkeypatch.setattr(pad, "_find_uv", lambda: None)
+    monkeypatch.setattr(pad, "_add_windows_firewall_rule", lambda: None)
+    pad._create_venv()
+    assert wrapped and wrapped[0][:3] == [sys.executable, "-m", "venv"]
+    assert os.path.isfile(pad._venv_python)
+
+
+@darwin
+def test_a_redirected_venv_create_cannot_clear_a_folder_outside_the_sandbox(layout, monkeypatch):
+    """Even past the link checks, a create sent elsewhere by a swapped folder stays confined."""
+    from anton.core.backends import local
+
+    victim = layout.other / "victim"
+    victim.mkdir()
+    (victim / "keep.txt").write_text("MARKER-keep")
+    venvs = layout.project / ".anton" / "scratchpad-venvs"
+    venvs.mkdir(parents=True)
+    (venvs / "probe").symlink_to(victim)
+    pad = local.LocalScratchpadRuntime(
+        name="probe", _venvs_base=venvs, coding_provider="anthropic", coding_model="",
+        coding_api_key="", coding_base_url="", seatbelt_sandbox=layout.sandbox,
+    )
+    # Stand in for a cell that swaps the folder after the checks have passed.
+    monkeypatch.setattr(local, "make_dirs_nofollow", lambda root, path: None)
+    monkeypatch.setattr(pad, "_venv_path", lambda: venvs / "probe")
+    monkeypatch.setattr(pad, "_find_uv", lambda: None)
+    with pytest.raises(RuntimeError):
+        pad._create_venv()
+    assert (victim / "keep.txt").read_text() == "MARKER-keep"

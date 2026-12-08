@@ -960,27 +960,27 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
 
         uv = self._uv()
         if uv:
+            argv = [uv, "venv", self._venv_dir, "--python", sys.executable, "--system-site-packages", "--quiet"]
+        elif self._seatbelt_sandbox is not None:
+            argv = [sys.executable, "-m", "venv", "--system-site-packages", "--without-pip", "--clear",
+                    "--copies" if sys.platform == "win32" else "--symlinks", self._venv_dir]
+        else:
+            argv = []
+        if argv:
+            # Under the desktop sandbox the create runs confined too: the venv
+            # sits in the workspace, where a running cell could swap a folder
+            # for a link between the checks above and the write, and only a
+            # confined create keeps a redirected write inside the sandbox.
+            argv, env = self._confined(argv, self._unsandboxed_check_env() if self._seatbelt_sandbox else None)
             try:
-                _sp.run(
-                    [
-                        uv,
-                        "venv",
-                        self._venv_dir,
-                        "--python",
-                        sys.executable,
-                        "--system-site-packages",
-                        "--quiet",
-                    ],
-                    check=True,
-                    capture_output=True,
-                    timeout=30,
-                )
+                _sp.run(argv, check=True, capture_output=True, timeout=60, env=env)
             except (_sp.CalledProcessError, _sp.TimeoutExpired) as exc:
                 # CalledProcessError/TimeoutExpired.__str__ omits the captured
-                # stderr, so uv's actual reason (bad --python, disk full) was
+                # stderr, so the actual reason (bad --python, disk full) was
                 # never seen — only "returned non-zero exit status N".
                 stderr = (exc.stderr or b"").decode("utf-8", errors="replace").strip()
-                raise RuntimeError(f"uv venv failed: {stderr}" if stderr else str(exc)) from exc
+                tool = "uv venv" if uv else "venv"
+                raise RuntimeError(f"{tool} failed: {stderr}" if stderr else str(exc)) from exc
         else:
             # symlinks=False is venv.create()'s own default on every platform
             # (only the `python -m venv` CLI defaults it per-OS); a copied
