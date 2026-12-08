@@ -224,9 +224,17 @@ def _replace_file(path: Path, data: bytes) -> None:
 
 def map_pad_path(text: str, *, artifacts_root: str | None, staging_root: str | None, workspace: str) -> Path:
     """A cell's path argument as an absolute path: `.anton/artifacts/<slug>/...`
-    goes to the staged copy when this turn has one, else to the artifacts root."""
+    goes to the staged copy when this turn has one, else to the artifacts root.
+    An absolute path into the artifacts root of a checked-out slug goes there too."""
     path = Path(text).expanduser()
     if path.is_absolute():
+        if artifacts_root and staging_root:
+            try:
+                rest = Path(os.path.normpath(path)).relative_to(os.path.normpath(artifacts_root)).parts
+            except ValueError:
+                return path
+            if rest and StagingArea(staging_root).is_marked(rest[0]):
+                return Path(staging_root).joinpath(*rest)
         return path
     parts = Path(text.replace("\\", "/")).parts
     if artifacts_root and parts[:2] == (".anton", "artifacts"):
@@ -235,6 +243,24 @@ def map_pad_path(text: str, *, artifacts_root: str | None, staging_root: str | N
             return Path(staging_root).joinpath(*rest)
         return Path(artifacts_root).joinpath(*rest)
     return Path(workspace) / path
+
+
+def read_only_target_reason(target: Path, *, artifacts_root: str | None, staging_root: str | None) -> str | None:
+    """Why a write to `target` cannot succeed in a staging turn: it is inside the
+    shared artifacts folder, which is read-only there. None when it can."""
+    if not (artifacts_root and staging_root):
+        return None
+    try:
+        rest = Path(os.path.normpath(target)).relative_to(os.path.normpath(artifacts_root)).parts
+    except ValueError:
+        return None
+    slug = rest[0] if rest else None
+    if slug is None:
+        return "the shared artifacts folder is read-only in this turn"
+    return (
+        f"`{slug}` is read-only in this turn: call `checkout_artifact('{slug}')` and write under the folder "
+        "it returns"
+    )
 
 
 def _read_record(path: Path) -> bytes | None:

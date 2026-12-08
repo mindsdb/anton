@@ -85,7 +85,7 @@ def committing(handler):
     return run
 
 
-def commit_gate(session, store, lines: list[str]):
+def commit_gate(session, store, lines: list[str], statuses: dict[str, str] | None = None):
     """A step before each preview check: the preview loads the shared folder,
     so the edit must reach it first. Open only when it did (`saved` or
     `unchanged`); otherwise the check is unverified, not a pass of the old page."""
@@ -94,6 +94,8 @@ def commit_gate(session, store, lines: list[str]):
     async def gate(slug: str) -> bool:
         report = await commit_staged(session, store)
         lines.extend(line for line in report.lines if line not in lines)
+        if statuses is not None:
+            statuses.update(report.statuses)
         return report.statuses.get(slug) in ("saved", "unchanged")
 
     return gate

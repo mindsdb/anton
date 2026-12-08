@@ -977,6 +977,17 @@ if _scratchpad_model:
                     f"not {len(reference_images)}"
                 )
             refs = [_images.load_reference_image(_pad_path(ref)) for ref in reference_images]
+            if path:
+                # Before the paid request: a target in a read-only artifact folder would lose the image.
+                from anton.core.artifacts.staging import read_only_target_reason
+
+                why_read_only = read_only_target_reason(
+                    _pad_path(path),
+                    artifacts_root=os.environ.get(ARTIFACTS_ROOT_ENV),
+                    staging_root=os.environ.get(ARTIFACTS_STAGING_ENV),
+                )
+                if why_read_only:
+                    raise RuntimeError(f"generate_image() refused: {why_read_only}, so no request was sent.")
             api_key = _current_llm_api_key() or _llm_provider_kwargs.get("api_key")
             model = _images.resolve_image_model(
                 os.environ.get(IMAGE_MODEL_ENV) or os.environ.get("ANTON_IMAGE_MODEL"),

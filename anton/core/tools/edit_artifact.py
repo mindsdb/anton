@@ -234,7 +234,7 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
             "turn: tell the user what its last browser check found.", ok=False, reason="out_of_repairs")
         return
 
-    from anton.core.artifacts.staging import CheckoutRefused
+    from anton.core.artifacts.staging import CheckoutRefused, commit_staged
     from anton.core.tools.artifact_staging import commit_gate, with_lines
 
     try:
@@ -243,7 +243,8 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
         yield ToolOutcome(f"Error: {exc}", ok=False, reason=exc.reason)
         return
     commit_lines: list[str] = []
-    gate = commit_gate(session, store, commit_lines) if store.staging is not None else None
+    commit_statuses: dict[str, str] = {}
+    gate = commit_gate(session, store, commit_lines, commit_statuses) if store.staging is not None else None
     sandbox = cell_sandbox_of(getattr(session, "_scratchpads", None))
     read_policy = read_policy_of(getattr(session, "_scratchpads", None))
     kind = artifact.type
@@ -360,6 +361,20 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
         if turn_pages is not None and check is not None and check.comparison is not None and status != "unverified":
             with contextlib.suppress(Exception):
                 turn_pages.record({key: check.comparison}, edited=[key])
+
+    if store.staging is not None and slug not in commit_statuses:
+        # No preview check ran the commit: send the edit now to learn whether it was kept.
+        report = await commit_staged(session, store)
+        commit_lines.extend(line for line in report.lines if line not in commit_lines)
+        commit_statuses.update(report.statuses)
+    if commit_statuses.get(slug) == "refused":
+        # The edit did not reach the artifact: the success text below would read as a save.
+        refusal = [line for line in commit_lines if line.startswith("Not saved")]
+        yield ToolOutcome(
+            "\n".join([*refusal, "The edit was not applied to the artifact. Tell the user it was not saved; "
+                        "do not report it as done."]),
+            ok=False, reason="artifact_read_only")
+        return
 
     changed = ", ".join(outcome.files) or "no file"
     calls = outcome.model_calls

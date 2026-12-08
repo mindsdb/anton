@@ -992,7 +992,8 @@ def foreign_artifacts_rule(foreign: frozenset[str]) -> str:
 _STAGING_RULE = (
     "Artifact folders are read-only in this turn. Before you change an existing artifact's files in a "
     "scratchpad cell, call `checkout_artifact(slug)` and write only under the folder it returns; "
-    "create_artifact, generate_artifact, generate_image, update_artifact and edit_artifact do this for you. "
+    "create_artifact, generate_artifact, update_artifact, edit_artifact and the generate_image tool (not the "
+    "generate_image() cell helper) do this for you. "
     "A folder path from an earlier turn may be gone: call `checkout_artifact` again. When a tool says "
     "\"Not saved\", the change did not reach the artifact: tell the user."
 )

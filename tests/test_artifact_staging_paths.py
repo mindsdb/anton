@@ -279,6 +279,23 @@ def test_a_pad_path_into_a_staged_artifact_goes_to_staging(staging, shared):
     ) == shared / "a-1" / "x.png"
 
 
+def test_an_absolute_pad_path_into_a_checked_out_artifact_goes_to_staging(staging, shared):
+    from anton.core.artifacts.staging import map_pad_path, read_only_target_reason
+
+    staging.mark("a-1")
+    kwargs = dict(artifacts_root=str(shared), staging_root=str(staging.root), workspace="/ws")
+
+    assert map_pad_path(str(shared / "a-1" / "x.png"), **kwargs) == staging.root / "a-1" / "x.png"
+    assert map_pad_path(str(shared / "b-2" / "x.png"), **kwargs) == shared / "b-2" / "x.png"
+    assert map_pad_path("/elsewhere/x.png", **kwargs) == Path("/elsewhere/x.png")
+
+    roots = dict(artifacts_root=str(shared), staging_root=str(staging.root))
+    assert read_only_target_reason(staging.root / "a-1" / "x.png", **roots) is None
+    assert read_only_target_reason(Path("/ws/x.png"), **roots) is None
+    assert "checkout_artifact('b-2')" in read_only_target_reason(shared / "b-2" / "x.png", **roots)
+    assert read_only_target_reason(shared / "b-2" / "x.png", artifacts_root=str(shared), staging_root=None) is None
+
+
 def test_the_cell_process_learns_the_staging_folder():
     from anton.core.artifacts.staging_contract import STAGING_ENV
     from anton.core.backends.wire import ARTIFACTS_STAGING_ENV

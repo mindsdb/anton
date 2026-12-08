@@ -1018,6 +1018,8 @@ async def test_edit_artifact_does_not_check_out_again_after_a_refusal_dropped_th
     items = await _collect(handle_edit_artifact(session, {"slug": slug, "task": "make it blue"}))
 
     assert "Not saved: 'Page' belongs to Ann. Nothing in it was changed." in items[-1].content
+    assert items[-1].ok is False and items[-1].reason == "artifact_read_only"
+    assert "Edited" not in items[-1].content
     assert not staging.is_marked(slug) and not (staging.root / slug).exists()
     assert calls == [[slug]]
     assert slug not in session._artifacts_touched
