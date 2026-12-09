@@ -1480,14 +1480,12 @@ def test_a_required_tier_that_is_not_an_identifier_is_dropped(raw):
 
 
 _WINDOW_BALANCE_USE_CTA = (
-    "Turn on balance use in Billing at "
-    "https://console.mindshub.ai/settings/organization/billing?highlight=balance-use "
-    "(and add credits if your balance is empty) to keep going at API rates, or wait for it to reset."
+    "Turn on balance use at https://console.mindshub.ai/settings/organization/billing?highlight=balance-use "
+    "(and add credits if empty), or wait for it to reset."
 )
 _TIER_BALANCE_USE_CTA = (
-    "Upgrade your plan, or turn on balance use in Billing at "
-    "https://console.mindshub.ai/settings/organization/billing?highlight=balance-use "
-    "(and add credits if your balance is empty) to keep going at API rates."
+    "Upgrade, or turn on balance use at "
+    "https://console.mindshub.ai/settings/organization/billing?highlight=balance-use (and add credits if empty)."
 )
 
 
@@ -1507,6 +1505,8 @@ def test_a_plan_window_stop_with_balance_use_off_points_at_the_setting():
         f"Server returned 429: your MindsHub plan's 5-hour allowance is used up. "
         f"{_WINDOW_BALANCE_USE_CTA}"
     )
+    # Fits the cloud turn's 300-character cap on error text.
+    assert len(f"{type(err.value).__name__}: {err.value}") <= 300
 
 
 def test_a_model_tier_stop_with_balance_use_off_points_at_the_setting():
@@ -1522,6 +1522,8 @@ def test_a_model_tier_stop_with_balance_use_off_points_at_the_setting():
         f"Server returned 403: your MindsHub plan does not cover this model; "
         f"it needs Pro. {_TIER_BALANCE_USE_CTA}"
     )
+    # Fits the cloud turn's 300-character cap on error text.
+    assert len(f"{type(err.value).__name__}: {err.value}") <= 300
 
 
 def test_balance_use_is_read_inside_the_error_envelope():
