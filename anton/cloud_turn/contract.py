@@ -154,6 +154,8 @@ Events written back on stdout (JSONL):
       window (`WindowAllowanceExhaustedError`) adds `"window": "<5h|7d>"` when
       the gateway named it, and a model outside the plan's tier
       (`ModelNotInTierError`) adds `"required_tier": "<plus|pro|...>"` likewise.
+      Either of those two adds `"balance_use": "off"` when the subscriber turned
+      off using their balance beyond the plan.
 
 The tool/round step kinds the controller relays unchanged as `turn_step` are
 not spelled out above: `tool_start`, `tool_end`, `tool_result`, `compacted`,
@@ -1042,6 +1044,7 @@ class TurnRequestV1:
     host_tools: tuple[HostToolSpecV1, ...] = ()
     #: Engine and display name pairs excluded from this scheduled run.
     scheduled_excluded_connectors: tuple[tuple[str, str], ...] = ()
+    scheduled: bool = False
 
     @staticmethod
     def from_json(raw: str) -> "TurnRequestV1":
@@ -1092,6 +1095,7 @@ class TurnRequestV1:
             browser=BrowserConfig.from_dict(d.get("browser")),
             limits=_parse_limits(d.get("limits"), str(d["conversation_id"])),
             host_tools=parse_host_tools(d.get("host_tools"), str(d["conversation_id"])),
+            scheduled=d.get("scheduled") is True,
             scheduled_excluded_connectors=_parse_scheduled_exclusions(d.get("scheduled_excluded_connectors")),
         )
 
