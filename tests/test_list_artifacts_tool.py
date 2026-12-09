@@ -52,6 +52,55 @@ async def test_blank_match_keys_are_dropped_and_keys_are_stripped(session):
     assert out.content.splitlines()[-1] == "unmatched: nope"
 
 
+async def test_match_by_the_title_the_agent_was_given(session):
+    """A scheduled run told to update "Cowork daily turns" searched with this exact call, got
+    "No artifacts matched", and made a second copy."""
+    slug = await _create(session, "Cowork daily turns")
+    await _create(session, "Beta")
+    out = await handle_list_artifacts(session, {"match": ["cowork-daily-turns", "Cowork daily turns"]})
+    assert out.content.count("\n## ") == 1
+    assert f"## {slug}" in out.content
+    assert "unmatched" not in out.content
+
+
+@pytest.mark.parametrize("key", ["Cowork daily turns", "COWORK DAILY TURNS", "cowork-daily-turns"])
+async def test_match_by_title_ignores_case_and_accepts_the_slug_without_its_id(session, key):
+    slug = await _create(session, "Cowork daily turns")
+    await _create(session, "Beta")
+    out = await handle_list_artifacts(session, {"match": [key]})
+    assert out.content.count("\n## ") == 1
+    assert f"## {slug}" in out.content
+    assert "id: " in out.content
+
+
+async def test_match_by_slug_or_id_is_still_exact(session):
+    from anton.core.artifacts import ArtifactStore
+
+    slug = await _create(session, "Alpha")
+    await _create(session, "Alpha copy")
+    artifact_id = ArtifactStore(session._workspace.artifacts_dir).open(slug).id
+    for key in (slug, artifact_id):
+        out = await handle_list_artifacts(session, {"match": [key]})
+        assert out.content.count("\n## ") == 1
+        assert f"## {slug}" in out.content
+
+
+async def test_a_title_shared_by_several_artifacts_returns_them_all(session):
+    first = await _create(session, "Daily report")
+    second = await _create(session, "Daily report")
+    await _create(session, "Beta")
+    out = await handle_list_artifacts(session, {"match": ["daily report"]})
+    assert out.content.count("\n## ") == 2
+    assert f"## {first}" in out.content and f"## {second}" in out.content
+
+
+async def test_a_title_that_names_nothing_is_unmatched(session):
+    await _create(session, "Alpha")
+    out = await handle_list_artifacts(session, {"match": ["Cowork daily turns"]})
+    assert out.content.splitlines()[0] == "No artifacts matched."
+    assert out.content.splitlines()[-1] == "unmatched: Cowork daily turns"
+
+
 async def test_empty_match_lists_everything(session):
     await _create(session, "Alpha")
     await _create(session, "Beta")

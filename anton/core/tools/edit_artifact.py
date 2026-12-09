@@ -119,8 +119,7 @@ def _check_lines(outcome: "Outcome", label: str, *, published: bool = False) -> 
 
 
 def _resolve(store, key: str):
-    """(artifact, ambiguous matches, every artifact) for `key`: its slug or id, else its name or its slug
-    without the id suffix, else a name whose words all appear in `key` (or the reverse).
+    """(artifact, ambiguous matches, every artifact) for `key`: its slug or id, else what `named` finds.
 
     Accepting the name the user used saves the agent a list_artifacts round
     when it knows which artifact is meant but not its slug. Only an
@@ -132,12 +131,23 @@ def _resolve(store, key: str):
     found, _ = store.find([key])
     if found:
         return store.open(found[0].slug), [], []
+    hits, everything = named(store, key)
+    if len(hits) == 1:
+        return store.open(hits[0].slug), [], everything
+    return None, hits, everything
+
+
+def named(store, key: str):
+    """(matches, every artifact) for `key` as a name: an artifact whose name or slug without the id suffix
+    has the same words, else one whose name's words all appear in `key` (or the reverse). Metadata only,
+    not reconciled against disk.
+    """
     def words(text: str) -> list[str]:
         return [w for w in re.split(r"[^0-9a-z]+", text.casefold()) if w]
 
     wanted = words(key)
     if not wanted or not store.root.is_dir():
-        return None, [], []
+        return [], []
     exact, loose, everything = [], [], []
     for child in sorted(store.root.iterdir()):
         if not child.is_dir() or child.name.startswith("."):
@@ -153,12 +163,7 @@ def _resolve(store, key: str):
         elif name and (set(name) <= set(wanted) or set(wanted) <= set(name)):
             # "the Customer Survey Results report" for "Customer Survey Results"
             loose.append(meta)
-    for found in (exact, loose):
-        if len(found) == 1:
-            return store.open(found[0].slug), [], everything
-        if found:
-            return None, found, everything
-    return None, [], everything
+    return exact or loose, everything
 
 
 async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
