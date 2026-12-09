@@ -238,13 +238,13 @@ class ArtifactStore:
         first, then the shared root's. A dot name is never a slug. A staging
         folder without a regular `metadata.json` (a cell wrote by the staging
         path of an artifact already moved) is skipped, so the shared folder
-        of that slug stays listed. Raises OSError when the shared root cannot
-        be listed."""
+        of that slug stays listed. Raises OSError when the staging folder
+        (other than a missing one) or the shared root cannot be listed."""
         staged: set[str] = set()
         if self._staging_root is not None:
             try:
                 children = sorted(self._staging_root.iterdir())
-            except OSError:
+            except FileNotFoundError:
                 children = []
             for child in children:
                 if not child.name.startswith(".") and staged_folder(self._staging_root, child.name) is not None:

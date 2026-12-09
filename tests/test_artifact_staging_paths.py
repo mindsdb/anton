@@ -269,3 +269,37 @@ def test_generate_artifact_may_attach_an_image_from_staging(session, staging):
     )
 
     assert [attachment.name for attachment in kept] == ["cat.png"], dropped
+
+
+async def test_an_absolute_shared_path_of_a_staged_artifact_writes_into_staging(session, shared, staging):
+    from anton.core.tools.tool_handlers import handle_generate_image
+
+    session._llm = _ImageLLM()
+    slug = ArtifactStore(shared, staging_root=staging).create(name="Page", description="d", type="html-app").slug
+
+    outcome = await _last(handle_generate_image(
+        session, {"prompt": "a hero", "filename": str(shared / slug / "hero.png")},
+    ))
+
+    assert outcome.ok is True, outcome.content
+    assert Path(json.loads(outcome.content)["absolute_path"]).parent == staging / slug
+
+
+def test_iter_folders_lets_a_staging_listing_error_through(shared, staging, monkeypatch):
+    store = ArtifactStore(shared, staging_root=staging)
+    staging.mkdir(parents=True)
+    real = Path.iterdir
+
+    def iterdir(self):
+        if self == staging:
+            raise OSError(5, "I/O error")
+        return real(self)
+
+    monkeypatch.setattr(Path, "iterdir", iterdir)
+
+    with pytest.raises(OSError):
+        list(store.iter_folders())
+
+
+def test_iter_folders_skips_a_missing_staging_folder(shared, staging):
+    assert list(ArtifactStore(shared, staging_root=staging).iter_folders()) == []

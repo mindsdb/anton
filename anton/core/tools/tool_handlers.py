@@ -3616,6 +3616,10 @@ def _image_destination(session: "ChatSession", store, filename: str | None) -> "
         if inside is not None and inside.parts and staged_folder(staging, inside.parts[0]) is None:
             # A staging path from an earlier turn: that artifact is in the shared folder now.
             target = artifacts.joinpath(*inside.parts)
+    if staging is not None and artifacts is not None:
+        inside = _relative_inside(target, artifacts)
+        if inside is not None and inside.parts and store.is_staged(inside.parts[0]):
+            target = staging.joinpath(*inside.parts)
     if not target.name or not target.stem:
         return f"filename must end in a file name: {filename}"
     # Staging first: it lies inside the workspace, whose dot-folders are refused.

@@ -1,6 +1,7 @@
 """Hints after a cell that could not write under the shared artifacts root."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -209,3 +210,35 @@ async def test_the_inline_exec_path_passes_the_cells_error(tmp_path, monkeypatch
         await session.close()
 
     assert _read_only_line(slug) in content
+
+
+def _staged_line(staging: Path, slug: str) -> str:
+    return f"`{slug}` is a new artifact: write its files under {staging}/{slug}"
+
+
+@pytest.mark.parametrize("make_error", [_erofs, _enoent])
+def test_a_write_into_a_staged_artifacts_shared_path_names_the_staging_folder(shared, staging, make_error):
+    store = ArtifactStore(shared, staging_root=staging)
+    slug = store.create(name="New", description="d", type="html-app").slug
+
+    assert cell_hint_lines(store, make_error(shared / slug / "index.html")) == [_staged_line(staging, slug)]
+
+
+def test_one_unreadable_staging_folder_keeps_the_other_hints(shared, staging, monkeypatch):
+    from anton.core.tools import artifact_staging
+
+    slug = ArtifactStore(shared).create(name="Sales", description="d", type="html-app").slug
+    store = ArtifactStore(shared, staging_root=staging)
+    (staging / slug).mkdir(parents=True)
+
+    real = os.lstat
+
+    def lstat(path, *args, **kwargs):
+        if Path(path) == staging / slug:
+            raise OSError(5, "I/O error")
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(artifact_staging.os, "lstat", lstat)
+    mine = ArtifactStore(shared).create(name="Theirs", description="d", type="html-app").slug
+
+    assert cell_hint_lines(store, _erofs(shared / mine / "index.html"), {}) == [_read_only_line(mine)]

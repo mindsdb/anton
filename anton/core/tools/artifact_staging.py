@@ -53,6 +53,8 @@ def _hint_lines(store, cell_error: str) -> list[str]:
     if slug is None:
         return []
     shown = _escape(slug)
+    if store.is_staged(slug):
+        return [f"`{shown}` is a new artifact: write its files under {store.staging_root}/{shown}"]
     if store.read_metadata(slug) is not None:
         if not read_only:
             return []
@@ -85,7 +87,10 @@ def _moved_lines(store, cell_error: str, stamps: dict[str, int]) -> list[str]:
     for slug in _leftover_slugs(staging):
         if not _in_shared_root(store, slug):
             continue
-        newest = _newest_mtime_ns(staging / slug)
+        try:
+            newest = _newest_mtime_ns(staging / slug)
+        except OSError:
+            continue
         if stamps.get(slug) == newest:
             continue
         stamps[slug] = newest

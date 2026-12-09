@@ -69,7 +69,7 @@ What it finds:
   in-process SQLite or DuckDB handle that opens it, which the card quotes
   with the file, each statement whole, as it quotes a SQL write. An append,
   and an overwrite of a file the agent owns (one under ``.anton/artifacts``,
-  ``.anton/skill_drafts`` or ``.anton/output``, or one an earlier cell in the
+  ``.anton/skill_drafts``, ``.anton/output`` or ``.anton/artifact-staging``, or one an earlier cell in the
   conversation wrote, unless that cell stopped on an error or picked the
   name when it ran, as a dated export does), are reported but not held. ``open`` in an ``x`` mode
   can't replace a file, so it isn't one.
@@ -10117,8 +10117,8 @@ def _errored_names_read(cells: list[_Cell], *, errored: frozenset[int]) -> bool:
 
 class _OwnedFiles:
     """The files the turn began with that the agent owns, so it may rewrite
-    them with no card: those under `.anton/artifacts`, `.anton/skill_drafts`
-    and `.anton/output` (`_AGENT_FOLDERS`), and those a write that ran in an
+    them with no card: those under `.anton/artifacts`, `.anton/skill_drafts`,
+    `.anton/output` and `.anton/artifact-staging` (`_AGENT_FOLDERS`), and those a write that ran in an
     earlier cell of the conversation replaced. The earlier cells are read the
     first time a check asks, since most cells overwrite nothing. A cell in
     `errored`, by index, stopped on an error, so the check can't tell which
