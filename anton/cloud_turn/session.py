@@ -969,6 +969,23 @@ _POD_PROMPT_SUFFIX_WITH_TEMPLATES = "\n\n".join(
     (CLOUD_ARTIFACT_DELIVERY_GUIDANCE, _CREDENTIAL_CONTEXT_WITH_TEMPLATES)
 )
 
+_FOREIGN_ARTIFACTS_RULE = (
+    "Some artifacts in this project belong to other members or have no owner. `list_artifacts` marks each one "
+    "`access: read-only for you`. You may read them, but never change, rename or delete their files, "
+    "with a tool or in the scratchpad. If the user asks you to change one, say that it belongs to "
+    "another member or has no owner, and offer to build a copy as a new artifact. Build the copy only when "
+    "the user asks for it. Make the copy a new artifact with `create_artifact` (or `generate_artifact` with a "
+    "new `name`) and copy only its content files into it: never `metadata.json`, `README.md`, or a "
+    "file or folder whose name starts with a dot."
+)
+
+
+def foreign_artifacts_rule(present: bool) -> str:
+    """The prompt suffix for a turn whose project holds artifacts it may not
+    change; empty without any. Names no artifact, so the text is the same on
+    every turn that has it."""
+    return f"\n\n{_FOREIGN_ARTIFACTS_RULE}" if present else ""
+
 
 def _connector_usage_notes(connectors: dict | None) -> dict[str, str]:
     """engine -> usage notes from the turn's `connectors` block.
@@ -1056,9 +1073,16 @@ def build_cloud_chat_session(
         settings.artifacts_dir = str(artifacts_root)
     # A read-only shared root (the controller mounts each of the user's own
     # artifacts writable inside it) sends new artifacts to the staging folder.
-    from anton.core.artifacts.staging import cloud_staging_root
+    from anton.core.artifacts.staging import any_read_only_artifact, cloud_staging_root
 
     artifact_staging_root = cloud_staging_root()
+    # Only with staging: an execution-only turn's root is read-only as a
+    # whole, and the rule's "other members" would be untrue there.
+    read_only_rule = foreign_artifacts_rule(
+        artifact_staging_root is not None
+        and artifacts_root is not None
+        and any_read_only_artifact(artifacts_root)
+    )
     settings.resolve_workspace(str(base))
     if request.model:
         settings.planning_model = request.model
@@ -1238,6 +1262,7 @@ def build_cloud_chat_session(
             suffix=(
                 (f"{custom_api_notes}\n\n" if custom_api_notes else "")
                 + (_POD_PROMPT_SUFFIX_WITH_TEMPLATES if connector_drafts is not None else _POD_PROMPT_SUFFIX)
+                + read_only_rule
                 + render_always_on_skills(_always_on_skills(turn_skills))
             ),
         ),

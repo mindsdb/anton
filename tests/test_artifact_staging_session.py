@@ -112,3 +112,57 @@ def test_a_turn_without_the_project_artifacts_mount_gets_none(tmp_path, monkeypa
     _, cfg = _build(tmp_path, monkeypatch)
 
     assert cfg.artifact_staging_root is None
+
+
+def _artifact(root: Path, name: str) -> str:
+    from anton.core.artifacts import ArtifactStore
+
+    return ArtifactStore(root).create(name=name, description="d", type="html-app").slug
+
+
+def test_the_rule_is_text_only_when_a_read_only_artifact_is_present():
+    from anton.cloud_turn.session import _FOREIGN_ARTIFACTS_RULE, foreign_artifacts_rule
+
+    assert foreign_artifacts_rule(False) == ""
+    assert foreign_artifacts_rule(True) == f"\n\n{_FOREIGN_ARTIFACTS_RULE}"
+    assert "access: read-only for you" in _FOREIGN_ARTIFACTS_RULE
+
+
+def test_a_staging_turn_with_another_members_artifact_gets_the_rule(tmp_path, monkeypatch):
+    from anton.cloud_turn.session import _FOREIGN_ARTIFACTS_RULE
+
+    root = tmp_path / "project-artifacts"
+    theirs = _artifact(root, "Theirs")
+    mine = _artifact(root, "Mine")
+    monkeypatch.setenv(_ARTIFACTS_ROOT_ENV, str(root))
+    deny_writes(monkeypatch, root, allow=(root / mine,))
+
+    _, cfg = _build(tmp_path, monkeypatch)
+
+    assert _FOREIGN_ARTIFACTS_RULE in cfg.system_prompt_context.suffix
+    assert theirs not in cfg.system_prompt_context.suffix
+
+
+def test_a_staging_turn_with_only_its_own_artifacts_has_no_rule(tmp_path, monkeypatch):
+    from anton.cloud_turn.session import _FOREIGN_ARTIFACTS_RULE
+
+    root = tmp_path / "project-artifacts"
+    mine = _artifact(root, "Mine")
+    monkeypatch.setenv(_ARTIFACTS_ROOT_ENV, str(root))
+    deny_writes(monkeypatch, root, allow=(root / mine,))
+
+    _, cfg = _build(tmp_path, monkeypatch)
+
+    assert _FOREIGN_ARTIFACTS_RULE not in cfg.system_prompt_context.suffix
+
+
+def test_a_turn_with_a_writable_root_has_no_rule(tmp_path, monkeypatch):
+    from anton.cloud_turn.session import _FOREIGN_ARTIFACTS_RULE
+
+    root = tmp_path / "project-artifacts"
+    _artifact(root, "Theirs")
+    monkeypatch.setenv(_ARTIFACTS_ROOT_ENV, str(root))
+
+    _, cfg = _build(tmp_path, monkeypatch)
+
+    assert _FOREIGN_ARTIFACTS_RULE not in cfg.system_prompt_context.suffix
