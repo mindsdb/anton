@@ -587,7 +587,7 @@ def test_a_plan_stop_with_balance_use_off_carries_it_on_the_wire(status, body):
     )))
     assert events[0]["kind"] == "turn_failed"
     assert events[0]["balance_use"] == "off"
-    assert "turn on balance use in billing" in events[0]["error"].lower()
+    assert "turn on balance use at" in events[0]["error"].lower()
 
 
 def test_a_constructed_plan_stop_with_balance_use_off_carries_it_on_the_wire():
