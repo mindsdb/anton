@@ -103,7 +103,7 @@ def anton_env(get_env: Callable[[str], str | None], model_name: str | None) -> d
         raise RuntimeError("set ANTON_FH_API_KEY or OPENAI_API_KEY")
     model = model_id(get_env, model_name)
     effort = _first(get_env, "ANTON_FH_REASONING_EFFORT") or DEFAULT_REASONING_EFFORT
-    return {
+    env = {
         "ANTON_PLANNING_PROVIDER": "openai-compatible",
         "ANTON_CODING_PROVIDER": "openai-compatible",
         "ANTON_PLANNING_MODEL": model,
@@ -113,12 +113,12 @@ def anton_env(get_env: Callable[[str], str | None], model_name: str | None) -> d
         "ANTON_MAX_TOKENS": _first(get_env, "ANTON_FH_MAX_TOKENS") or DEFAULT_MAX_TOKENS,
         "ANTON_PLANNING_REASONING_EFFORT": effort,
         "ANTON_CODING_REASONING_EFFORT": effort,
-        # Headless SWE mini-bash mode + native interleaved CoT replay +
-        # Fireworks/Baseten session affinity + 250K compaction ceiling (with
-        # kimi-k3 registered at its true 1M context window).
+        # Headless SWE mode + native interleaved CoT replay +
+        # Fireworks/Baseten session affinity + 400K lossy compaction ceiling
+        # (lossless old-reasoning pruning keeps long runs compact well below it).
         "ANTON_SWE_MODE": "1",
         "ANTON_SESSION_AFFINITY": "1",
-        "ANTON_CONTEXT_COMPACTION_MAX_TOKENS": "250000",
+        "ANTON_CONTEXT_COMPACTION_MAX_TOKENS": "400000",
         "ANTON_USAGE_LOG": "1",
         # Artifacts would otherwise land under the workspace and in the graded diff.
         "ANTON_CLOUD_ARTIFACTS_ROOT": "/tmp/anton-artifacts",
@@ -131,6 +131,10 @@ def anton_env(get_env: Callable[[str], str | None], model_name: str | None) -> d
         "ANTON_POSTHOG_KEY": "",
         "ANTON_DISABLE_AUTOUPDATES": "true",
     }
+    timeout_sec = _first(get_env, "ANTON_FH_AGENT_TIMEOUT_SEC", "AGENT_TIMEOUT_SEC")
+    if timeout_sec:
+        env["ANTON_FH_AGENT_TIMEOUT_SEC"] = timeout_sec
+    return env
 
 
 def run_script(instruction: str, logs_dir: str) -> str:

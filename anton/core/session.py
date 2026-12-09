@@ -1412,6 +1412,13 @@ _SOLVABILITY_CLAUSE = (
 # Tool rounds after a compaction before the next one, so a history that stays
 # large after compacting is not summarized again every round.
 _COMPACTION_COOLDOWN_ROUNDS = 15
+# Strictly SWE-mode periodic lossless pruning of old replayed reasoning blocks
+# on long runs. Normal runs (<100K prompt tokens) are never mutated so KV caches
+# and full interleaved CoT remain 100% intact.
+_SWE_COT_PRUNE_MIN_PROMPT_TOKENS = 100_000
+_SWE_COT_PRUNE_KEEP_RECENT_ASSISTANTS = 8
+_SWE_COT_PRUNE_COOLDOWN_ROUNDS = 16
+_SWE_COT_PRUNE_MIN_CHARS = 16_000
 # What a compaction keeps unsummarized, so a compacted history has a known size.
 _COMPACTION_RECENT_TOKENS = 30_000
 # A summarizer can miss its record once and succeed on the next try, so one
@@ -2350,11 +2357,18 @@ class ChatSession:
         self._tool_allowlist = config.tool_allowlist
         self._swe_mode = bool(config.swe_mode)
         if self._swe_mode:
-            from anton.core.tools.swe_bash import SweBashState
+            from anton.core.tools.swe_bash import SWE_COMPACTION_MAX_TOKENS, SweBashState
 
             self._swe_bash_state = SweBashState.create(
                 config.workspace.base if config.workspace else None
             )
+            # In SWE mode on 1M-window models, avoid premature cache-busting
+            # compaction at 250K while keeping default Cowork untouched.
+            if (
+                self._context_compaction_max_tokens <= 0
+                or self._context_compaction_max_tokens == 250_000
+            ):
+                self._context_compaction_max_tokens = SWE_COMPACTION_MAX_TOKENS
         else:
             self._swe_bash_state = None
         self._swe_original_task_prompt: str = ""
@@ -2731,6 +2745,8 @@ class ChatSession:
         self._compaction_failures_this_turn = 0
         # Tool round of this turn's latest compaction attempt, None before one.
         self._last_compaction_round: int | None = None
+        self._swe_last_cot_prune_round: int | None = None
+        self._swe_cot_prune_count: int = 0
         # Backends launched via the launch_backend tool. Keyed by
         # artifact slug; each entry holds the asyncio.subprocess.Process
         # plus its port. Reaped in close() so backend processes don't
@@ -3067,6 +3083,10 @@ class ChatSession:
             from anton.core.tools.swe_bash import SWE_BASH_TIMEOUT_NUDGE
 
             return SWE_BASH_TIMEOUT_NUDGE if reason == "timeout" else ""
+        if tool_name == "edit_file":
+            from anton.core.tools.swe_bash import SWE_EDIT_FILE_NUDGE
+
+            return SWE_EDIT_FILE_NUDGE
         if tool_name != "scratchpad":
             return RESILIENCE_NUDGE
         low = result_text.lower()
@@ -3321,6 +3341,119 @@ class ChatSession:
                     updated = {**updated, "content": kept}
             if updated is not msg:
                 self._history[i] = updated
+
+    def _maybe_prune_swe_reasoning(
+        self,
+        prompt_tokens: int,
+        *,
+        min_prompt_tokens: int = _SWE_COT_PRUNE_MIN_PROMPT_TOKENS,
+        keep_recent: int = _SWE_COT_PRUNE_KEEP_RECENT_ASSISTANTS,
+        cooldown_rounds: int = _SWE_COT_PRUNE_COOLDOWN_ROUNDS,
+        min_chars: int = _SWE_COT_PRUNE_MIN_CHARS,
+        ignore_cooldown: bool = False,
+    ) -> bool:
+        """Periodically strip old unsigned thinking/reasoning blocks in SWE mode.
+
+        Never mutates history on normal runs (<100K prompt tokens). When a long
+        SWE run reaches >=100K prompt tokens (with >=16-round cooldown), strips
+        ``thinking`` / ``reasoning_content`` from assistant messages older than
+        the most recent 8 assistant messages while preserving 100% of user
+        prompts, assistant text/tool_calls, tool_results, and the latest 8
+        rounds' full reasoning.
+        """
+        if not getattr(self, "_swe_mode", False):
+            return False
+        if prompt_tokens < min_prompt_tokens:
+            return False
+        turn_rounds = getattr(self, "_turn_tool_rounds", 0)
+        last_prune = getattr(self, "_swe_last_cot_prune_round", None)
+        if (
+            not ignore_cooldown
+            and last_prune is not None
+            and (turn_rounds - last_prune) < cooldown_rounds
+        ):
+            return False
+
+        assistant_indices = [
+            i
+            for i, msg in enumerate(self._history)
+            if isinstance(msg, dict) and msg.get("role") == "assistant"
+        ]
+        if len(assistant_indices) <= keep_recent:
+            return False
+
+        cutoff_indices = (
+            assistant_indices[:-keep_recent] if keep_recent > 0 else assistant_indices
+        )
+        updates: list[tuple[int, dict]] = []
+        stripped_chars = 0
+
+        for i in cutoff_indices:
+            msg = self._history[i]
+            updated = msg
+            msg_stripped = 0
+
+            if "reasoning_content" in updated:
+                rc = updated.get("reasoning_content")
+                if isinstance(rc, str):
+                    msg_stripped += len(rc)
+                updated = {k: v for k, v in updated.items() if k != "reasoning_content"}
+
+            content = updated.get("content")
+            if isinstance(content, list):
+                removable = [
+                    b
+                    for b in content
+                    if isinstance(b, dict)
+                    and b.get("type") == "thinking"
+                    and not b.get("signature")
+                ]
+                if removable:
+                    kept = [
+                        b
+                        for b in content
+                        if not (
+                            isinstance(b, dict)
+                            and b.get("type") == "thinking"
+                            and not b.get("signature")
+                        )
+                    ]
+                    if kept:
+                        for b in removable:
+                            thinking_text = b.get("thinking")
+                            if isinstance(thinking_text, str):
+                                msg_stripped += len(thinking_text)
+                        updated = {**updated, "content": kept}
+
+            if updated is not msg:
+                updates.append((i, updated))
+                stripped_chars += msg_stripped
+
+        if not updates or stripped_chars < min_chars:
+            return False
+
+        for i, updated in updates:
+            self._history[i] = updated
+
+        self._swe_last_cot_prune_round = turn_rounds
+        self._swe_cot_prune_count = getattr(self, "_swe_cot_prune_count", 0) + 1
+        if usage_log_enabled():
+            logging.getLogger("anton.usage").info(
+                "swe_cot_prune %s",
+                json.dumps(
+                    {
+                        "round": turn_rounds,
+                        "prompt_tokens": prompt_tokens,
+                        "stripped_messages": len(updates),
+                        "stripped_chars": stripped_chars,
+                        "kept_recent": keep_recent,
+                        "total_assistants": len(assistant_indices),
+                        "prune_count": self._swe_cot_prune_count,
+                    },
+                    separators=(",", ":"),
+                ),
+            )
+        return True
 
     def _extract_swe_original_task_prompt(self, turns: list[dict]) -> str:
         """Capture and cache the full original user task prompt verbatim in SWE mode."""
@@ -3850,9 +3983,10 @@ class ChatSession:
 
     def _build_core_tools(self) -> None:
         if getattr(self, "_swe_mode", False):
-            from anton.core.tools.swe_bash import SWE_BASH_TOOL
+            from anton.core.tools.swe_bash import SWE_BASH_TOOL, SWE_EDIT_FILE_TOOL
 
             self.tool_registry.register_tool(SWE_BASH_TOOL)
+            self.tool_registry.register_tool(SWE_EDIT_FILE_TOOL)
             self.tool_registry.register_tool(READ_IMAGE_TOOL)
             return
 
@@ -6916,12 +7050,17 @@ class ChatSession:
         self._compacted_this_turn = False
         self._compaction_failures_this_turn = 0
         self._last_compaction_round = None
+        self._swe_last_cot_prune_round = None
+        self._swe_cot_prune_count = 0
         self._turn_continuations = 0
         self._time_limit_continued_s = 0
         self._time_limit_resumed = False
         self._turn_started_monotonic = time.monotonic()
-        if getattr(self, "_swe_mode", False) and user_msg_str and not self._swe_original_task_prompt:
-            self._swe_original_task_prompt = user_msg_str
+        if getattr(self, "_swe_mode", False):
+            if user_msg_str and not self._swe_original_task_prompt:
+                self._swe_original_task_prompt = user_msg_str
+            if self._swe_bash_state is not None:
+                self._swe_bash_state.reset_turn_pacing(self._turn_started_monotonic)
         self._turn_steps = []
         self._finish_authorized = None
         self._limits_passed_by_message = set()
@@ -7824,6 +7963,10 @@ class ChatSession:
         if not (
             usage.context_pressure > self._context_pressure_threshold
             or (cap > 0 and usage.context_tokens >= cap)
+        ):
+            return
+        if getattr(self, "_swe_mode", False) and self._maybe_prune_swe_reasoning(
+            usage.context_tokens, ignore_cooldown=True
         ):
             return
         compacted = await self._summarize_history()
@@ -8755,6 +8898,27 @@ class ChatSession:
                 if _added is not None:
                     tool_results.append(_added)
 
+                if getattr(self, "_swe_mode", False) and self._swe_bash_state is not None and tool_results:
+                    from anton.core.tools.swe_bash import (
+                        SWE_BASH_TIMEOUT_NUDGE,
+                        SWE_EDIT_FILE_NUDGE,
+                        append_pacing_notes_to_tool_results,
+                    )
+
+                    _had_tool_nudge = any(
+                        isinstance(tr, dict)
+                        and isinstance(tr.get("content"), str)
+                        and (SWE_BASH_TIMEOUT_NUDGE in tr["content"] or SWE_EDIT_FILE_NUDGE in tr["content"])
+                        for tr in tool_results
+                    )
+                    _swe_notes = self._swe_bash_state.collect_pacing_notes(
+                        turn_rounds=self._turn_tool_rounds,
+                        started_monotonic=self._turn_started_monotonic,
+                        skip_streak_nudge=_had_tool_nudge,
+                    )
+                    if _swe_notes:
+                        append_pacing_notes_to_tool_results(tool_results, _swe_notes)
+
                 self._append_history({"role": "user", "content": tool_results})
                 # Every model call resends the whole history: one render
                 # screenshot in it, the newest, is enough.
@@ -8768,6 +8932,9 @@ class ChatSession:
                         yield event
                     _reply_persisted = True
                     break
+
+                if getattr(self, "_swe_mode", False):
+                    self._maybe_prune_swe_reasoning(llm_response.usage.context_tokens)
 
                 # Rebuild: a tool this round (e.g. recall_skill) may have
                 # registered new tools the follow-up must see.

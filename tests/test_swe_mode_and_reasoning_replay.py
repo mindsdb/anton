@@ -198,3 +198,125 @@ def test_anton_common_model_id_preserves_org_namespaces():
     assert ac.model_id(empty, "meta-models/muse-spark-open") == "meta-models/muse-spark-open"
     assert ac.model_id(empty, "accounts/fireworks/models/kimi-k3") == "accounts/fireworks/models/kimi-k3"
     assert ac.model_id(lambda k: "custom-override" if k == "ANTON_FH_MODEL" else None, "openai/kimi-k3") == "custom-override"
+
+
+# ---------------------------------------------------------------------------
+# SWE Mode v2 tests (bash hygiene, cwd-aware edit_file, pacing, PeriodicCoTTrim)
+# ---------------------------------------------------------------------------
+
+
+def test_swe_bash_sanitize_ansi_cr_and_repeated_lines():
+    from anton.core.tools.swe_bash import sanitize_bash_output, truncate_head_tail
+
+    raw = (
+        "\x1b[32mBuilding...\x1b[0m\n"
+        "progress 10%\rprogress 50%\rprogress 100%\n"
+        + ("same warning line\n" * 12)
+        + "done\n"
+    )
+    cleaned = sanitize_bash_output(raw)
+    assert "\x1b[" not in cleaned
+    assert "\r" not in cleaned
+    assert "progress 100%" in cleaned
+    assert "progress 10%" not in cleaned
+    assert "done" in cleaned
+    assert len(cleaned) < len(raw)
+
+    big = "A" * 5000 + "B" * 10000 + "C" * 5000
+    trunc = truncate_head_tail(big)
+    assert len(trunc) < 10_000
+    assert trunc.startswith("A" * 100)
+    assert trunc.endswith("C" * 100)
+
+
+def test_swe_edit_file_exact_replace_all_and_mismatch(tmp_path):
+    from anton.core.tools.swe_bash import _edit_file_blocking
+
+    target = tmp_path / "app.py"
+    target.write_text("x = 1\ny = 2\nx = 1\n", encoding="utf-8")
+
+    out1 = _edit_file_blocking(target=target, cwd=tmp_path, raw_path="app.py", old_string="x = 1", new_string="x = 9", replace_all=False)
+    assert "Error:" in out1.content and "2" in out1.content
+
+    out2 = _edit_file_blocking(target=target, cwd=tmp_path, raw_path="app.py", old_string="x = 1", new_string="x = 9", replace_all=True)
+    assert "Error:" not in out2.content
+    assert target.read_text(encoding="utf-8") == "x = 9\ny = 2\nx = 9\n"
+
+    out3 = _edit_file_blocking(target=target, cwd=tmp_path, raw_path="app.py", old_string="y = 2", new_string="y = 42", replace_all=False)
+    assert "Error:" not in out3.content
+    assert target.read_text(encoding="utf-8") == "x = 9\ny = 42\nx = 9\n"
+
+    out4 = _edit_file_blocking(target=target, cwd=tmp_path, raw_path="app.py", old_string="y = 999", new_string="y = 0", replace_all=False)
+    assert "Error:" in out4.content and "y = 42" in out4.content
+
+
+def test_swe_pacing_wall_clock_and_true_stall(monkeypatch, tmp_path):
+    from anton.core.tools.swe_bash import SweBashState, append_pacing_notes_to_tool_results
+
+    monkeypatch.setenv("ANTON_FH_AGENT_TIMEOUT_SEC", "1000")
+    st = SweBashState(initial_cwd=tmp_path, cwd=tmp_path)
+    st.reset_turn_pacing(started_monotonic=100.0)
+
+    assert st.collect_pacing_notes(turn_rounds=5, now=600.0) == []
+
+    # 4 consecutive non-zero bash exits -> true-stall notice
+    for _ in range(4):
+        st.record_bash_exit(1)
+    stall_notes = st.collect_pacing_notes(turn_rounds=6, now=620.0)
+    assert len(stall_notes) == 1
+    st.record_bash_exit(0)
+
+    # Crossing 70% -> 1-shot wall-clock notice
+    notes_70 = st.collect_pacing_notes(turn_rounds=7, now=810.0)
+    assert len(notes_70) == 1
+    assert st.collect_pacing_notes(turn_rounds=8, now=820.0) == []
+
+    # Crossing 88% -> 1-shot final wrap-up notice
+    notes_88 = st.collect_pacing_notes(turn_rounds=9, now=990.0)
+    assert len(notes_88) == 1
+
+    tr = [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]
+    assert append_pacing_notes_to_tool_results(tr, notes_88)
+    assert "ok" in tr[0]["content"]
+
+
+def test_swe_periodic_cot_pruning_keeps_last_8_and_tool_history():
+    from anton.core.session import ChatSession
+
+    sess = ChatSession.__new__(ChatSession)
+    sess._swe_mode = True
+    sess._swe_last_cot_prune_round = None
+    sess._swe_cot_prune_count = 0
+    sess._turn_tool_rounds = 12
+    sess.conversation_id = "test-cot-prune"
+    sess._history = [{"role": "user", "content": "Solve task"}]
+    for i in range(12):
+        sess._history.append({
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": f"thought-{i}-" + ("x" * 6000)},
+                {"type": "tool_use", "id": f"tu_{i}", "name": "bash", "input": {"command": f"echo {i}"}},
+            ],
+        })
+        sess._history.append({
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": f"tu_{i}", "content": f"out {i}"}],
+        })
+
+    assert not sess._maybe_prune_swe_reasoning(80_000)
+    assert sess._swe_cot_prune_count == 0
+
+    assert sess._maybe_prune_swe_reasoning(120_000)
+    assert sess._swe_cot_prune_count == 1
+    assistants = [m for m in sess._history if m["role"] == "assistant"]
+    assert len(assistants) == 12
+    for m in assistants[:4]:
+        types = [b["type"] for b in m["content"]]
+        assert "thinking" not in types
+        assert "tool_use" in types
+    for m in assistants[4:]:
+        types = [b["type"] for b in m["content"]]
+        assert "thinking" in types and "tool_use" in types
+
+    sess._turn_tool_rounds = 15
+    assert not sess._maybe_prune_swe_reasoning(125_000)
