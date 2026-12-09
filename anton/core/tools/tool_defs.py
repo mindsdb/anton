@@ -363,7 +363,10 @@ LIST_ARTIFACTS_TOOL = ToolDef(
             "match": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "Slugs or ids to filter.",
+                "description": (
+                    "Slugs, ids or titles to filter (titles ignore case; a title names every artifact it "
+                    "could mean, so pick among them)."
+                ),
             },
         },
     },
