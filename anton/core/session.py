@@ -8147,7 +8147,8 @@ class ChatSession:
                                         # prepare's card does above.
                                         lint = None
                                         agen = self._run_draining(check_cell_artifacts(
-                                            self, store=artifact_store, before=before_artifacts
+                                            self, store=artifact_store, before=before_artifacts,
+                                            cell_error=(cell.error or ""),
                                         ))
                                         try:
                                             async for _kind, _payload in agen:
@@ -8159,7 +8160,8 @@ class ChatSession:
                                             await agen.aclose()
                                     else:
                                         lint = await check_cell_artifacts(
-                                            self, store=artifact_store, before=before_artifacts
+                                            self, store=artifact_store, before=before_artifacts,
+                                            cell_error=(cell.error or ""),
                                         )
                                     result_text = cell_content_with_lint(
                                         result_text, lint,

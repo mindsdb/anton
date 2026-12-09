@@ -1,0 +1,211 @@
+"""Hints after a cell that could not write under the shared artifacts root."""
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from anton.core.artifacts import ArtifactStore
+from anton.core.tools.artifact_staging import cell_hint_lines
+from tests._read_only_helpers import deny_writes
+
+
+def _erofs(path: Path) -> str:
+    return (
+        "Traceback (most recent call last):\n  File \"<cell>\", line 1, in <module>\n"
+        f"OSError: [Errno 30] Read-only file system: '{path}'"
+    )
+
+
+def _enoent(path: Path) -> str:
+    return f"FileNotFoundError: [Errno 2] No such file or directory: '{path}'"
+
+
+@pytest.fixture
+def shared(tmp_path) -> Path:
+    path = tmp_path / "shared"
+    path.mkdir()
+    return path
+
+
+@pytest.fixture
+def staging(tmp_path) -> Path:
+    return tmp_path / "ws" / ".anton" / "artifact-staging"
+
+
+def _read_only_line(slug: str) -> str:
+    return (
+        f"`{slug}` is read-only for you: you can read its files but not change them. If the user wants it "
+        "changed, say so and offer to build a copy as a new artifact."
+    )
+
+
+def _create_line(slug: str) -> str:
+    return (
+        f"There is no artifact `{slug}`: register a new one with create_artifact and write its files under "
+        "the folder it returns."
+    )
+
+
+def test_a_write_into_a_read_only_artifact_gets_the_read_only_hint(shared):
+    slug = ArtifactStore(shared).create(name="Theirs", description="d", type="html-app").slug
+
+    assert cell_hint_lines(ArtifactStore(shared), _erofs(shared / slug / "index.html")) == [_read_only_line(slug)]
+
+
+def test_a_new_folder_under_the_read_only_root_gets_the_create_hint(shared, staging):
+    store = ArtifactStore(shared, staging_root=staging)
+
+    assert cell_hint_lines(store, _erofs(shared / "my-report")) == [_create_line("my-report")]
+
+
+def test_a_write_into_a_missing_folder_gets_the_create_hint(shared, staging):
+    store = ArtifactStore(shared, staging_root=staging)
+
+    assert cell_hint_lines(store, _enoent(shared / "my-report" / "index.html")) == [_create_line("my-report")]
+
+
+def test_without_staging_a_missing_folder_gets_no_hint(shared):
+    store = ArtifactStore(shared)
+
+    assert cell_hint_lines(store, _enoent(shared / "my-report" / "index.html")) == []
+    assert cell_hint_lines(store, _erofs(shared / "my-report")) == []
+
+
+def test_a_missing_file_inside_an_existing_artifact_gets_no_hint(shared, staging):
+    slug = ArtifactStore(shared).create(name="Mine", description="d", type="html-app").slug
+    store = ArtifactStore(shared, staging_root=staging)
+
+    assert cell_hint_lines(store, _enoent(shared / slug / "data" / "x.csv")) == []
+
+
+def _moved_line(shared: Path, slug: str) -> str:
+    return f"`{slug}` was saved to the project; write under {shared}/{slug}"
+
+
+def test_a_write_by_a_moved_artifacts_staging_path_gets_the_moved_hint(shared, staging):
+    slug = ArtifactStore(shared).create(name="Sales", description="d", type="html-app").slug
+    store = ArtifactStore(shared, staging_root=staging)
+    stamps: dict[str, int] = {}
+    (staging / slug).mkdir(parents=True)
+    (staging / slug / "index.html").write_text("<p>v2</p>", encoding="utf-8")
+
+    assert cell_hint_lines(store, "", stamps) == [_moved_line(shared, slug)]
+    # The next cell leaves the folder as it is: the hint is not repeated.
+    assert cell_hint_lines(store, "", stamps) == []
+
+
+def test_a_failed_write_by_a_moved_artifacts_staging_path_gets_the_moved_hint(shared, staging):
+    slug = ArtifactStore(shared).create(name="Sales", description="d", type="html-app").slug
+    store = ArtifactStore(shared, staging_root=staging)
+
+    assert cell_hint_lines(store, _enoent(staging / slug / "index.html")) == [_moved_line(shared, slug)]
+
+
+def test_a_staged_artifacts_own_folder_gets_no_moved_hint(shared, staging):
+    store = ArtifactStore(shared, staging_root=staging)
+    slug = store.create(name="New", description="d", type="html-app").slug
+    (staging / slug / "index.html").write_text("<p>v1</p>", encoding="utf-8")
+
+    assert cell_hint_lines(store, "", {}) == []
+
+
+def test_a_staging_folder_of_a_slug_the_project_does_not_have_gets_no_moved_hint(shared, staging):
+    store = ArtifactStore(shared, staging_root=staging)
+    (staging / "stray-1").mkdir(parents=True)
+
+    assert cell_hint_lines(store, "", {}) == []
+
+
+def test_other_errors_and_other_paths_get_no_hint(shared, staging, tmp_path):
+    store = ArtifactStore(shared, staging_root=staging)
+
+    assert cell_hint_lines(store, "ValueError: bad value") == []
+    assert cell_hint_lines(store, _erofs(tmp_path / "elsewhere" / "x")) == []
+    assert cell_hint_lines(store, "") == []
+    assert cell_hint_lines(None, _erofs(shared / "x")) == []
+
+
+async def test_the_hint_reaches_the_cells_lint_block(shared, staging):
+    from anton.core.tools.tool_handlers import (
+        cell_content_with_lint,
+        check_cell_artifacts,
+        resolve_artifact_store,
+        snapshot_existing_artifacts,
+    )
+    from tests.test_artifact_turn_tracking import FakeSession
+
+    session = FakeSession(shared)
+    session._artifact_staging_root = staging
+    store = resolve_artifact_store(session)
+    before = snapshot_existing_artifacts(store)
+
+    lint = await check_cell_artifacts(session, store=store, before=before, cell_error=_erofs(shared / "my-report"))
+    text = cell_content_with_lint("[error]\nOSError", lint, cell_ok=False)
+
+    assert f"[artifact lint]\n{_create_line('my-report')}" in text
+
+
+async def test_the_moved_hint_is_given_once_per_change_in_a_session(shared, staging):
+    from anton.core.tools.tool_handlers import check_cell_artifacts, resolve_artifact_store, snapshot_existing_artifacts
+    from tests.test_artifact_turn_tracking import FakeSession
+
+    slug = ArtifactStore(shared).create(name="Sales", description="d", type="html-app").slug
+    session = FakeSession(shared)
+    session._artifact_staging_root = staging
+    store = resolve_artifact_store(session)
+    (staging / slug).mkdir(parents=True)
+    (staging / slug / "index.html").write_text("<p>v2</p>", encoding="utf-8")
+
+    first = await check_cell_artifacts(session, store=store, before=snapshot_existing_artifacts(store))
+    second = await check_cell_artifacts(session, store=store, before=snapshot_existing_artifacts(store))
+
+    assert first.messages[0] == _moved_line(shared, slug)
+    assert _moved_line(shared, slug) not in second.messages
+
+
+async def test_the_inline_exec_path_passes_the_cells_error(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+
+    from anton.core.backends.base import Cell
+    from anton.core.llm.provider import StreamComplete
+    from anton.core.session import ChatSession, ChatSessionConfig, _VerifierVerdict
+    from tests.conftest import make_mock_llm
+    from tests.test_streaming_exec_artifact_lint import _FakeAsyncIter, _scratchpad_exec_response, _text_response
+
+    workspace = MagicMock(base=tmp_path)
+    workspace.artifacts_dir = tmp_path / "artifacts"
+    slug = ArtifactStore(workspace.artifacts_dir).create(name="Theirs", description="d", type="html-app").slug
+    target = workspace.artifacts_dir / slug / "index.html"
+    deny_writes(monkeypatch, workspace.artifacts_dir / slug)
+
+    class _ReadOnlyPad:
+        async def install_packages(self, packages):  # pragma: no cover - unused here
+            return "nothing to install"
+
+        async def execute_streaming(self, code, **kwargs):
+            yield Cell(code=code, stdout="", stderr="", error=_erofs(target), description="write the page")
+
+    llm = make_mock_llm()
+    llm.generate_object_code = AsyncMock(return_value=_VerifierVerdict(status="COMPLETE", reason="done"))
+    calls = 0
+
+    def plan_stream(**kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return _FakeAsyncIter([StreamComplete(response=_scratchpad_exec_response("Writing the page."))])
+        return _FakeAsyncIter([StreamComplete(response=_text_response("Done."))])
+
+    llm.plan_stream = plan_stream
+    session = ChatSession(ChatSessionConfig(llm_client=llm, workspace=workspace))
+    session._scratchpads.get_or_create = AsyncMock(return_value=_ReadOnlyPad())
+    try:
+        async for _ in session.turn_stream("update their page"):
+            pass
+        results = [m for m in session.history if m["role"] == "user" and isinstance(m["content"], list)]
+        content = results[0]["content"][0]["content"]
+    finally:
+        await session.close()
+
+    assert _read_only_line(slug) in content

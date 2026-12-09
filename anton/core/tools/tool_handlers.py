@@ -1237,7 +1237,7 @@ async def capture_turn_pages(session: "ChatSession", store) -> None:
         _log.warning("keeping the turn's copies of the artifacts' pages failed", exc_info=True)
 
 
-async def check_cell_artifacts(
+async def _check_cell_artifacts(
     session: "ChatSession", *, store, before: dict[str, ArtifactFiles]
 ) -> ArtifactLint:
     """After an exec cell: attribute its artifact edits, check the changed
@@ -1339,6 +1339,29 @@ async def check_cell_artifacts(
         # A service that sends a screenshot it was not asked for.
         return replace(lint, screenshot=None, screenshot_page="", live_app_lines=live_app_lines)
     return replace(lint, live_app_lines=live_app_lines)
+
+
+async def check_cell_artifacts(
+    session: "ChatSession", *, store, before: dict[str, ArtifactFiles], cell_error: str = ""
+) -> ArtifactLint:
+    """`_check_cell_artifacts`, with the hints a failed write under the
+    shared artifacts root, or a write by a moved artifact's staging path,
+    needs first (`artifact_staging.cell_hint_lines`)."""
+    import asyncio
+
+    from anton.core.tools.artifact_staging import cell_hint_lines
+
+    lint = await _check_cell_artifacts(session, store=store, before=before)
+    stamps = getattr(session, "_staging_leftover_stamps", None)
+    if not isinstance(stamps, dict):
+        stamps = {}
+        try:
+            session._staging_leftover_stamps = stamps
+        except AttributeError:
+            pass
+    hints = await asyncio.to_thread(cell_hint_lines, store, cell_error, stamps)
+    lines = [line for line in hints if line not in lint.messages]
+    return replace(lint, messages=[*lines, *lint.messages]) if lines else lint
 
 
 async def _relaunch_live_apps(
@@ -3125,7 +3148,9 @@ async def handle_scratchpad(
             # the streaming path emits the same.
             observe_scratchpad_cell(session, name, cell)
             lint = (
-                await check_cell_artifacts(session, store=artifact_store, before=before_artifacts)
+                await check_cell_artifacts(
+                    session, store=artifact_store, before=before_artifacts, cell_error=(cell.error or ""),
+                )
                 if artifact_store is not None
                 else ArtifactLint()
             )

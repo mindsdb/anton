@@ -1,0 +1,134 @@
+"""Hints after a cell whose write under an artifacts folder went wrong."""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+import stat
+from pathlib import Path
+
+from anton.core.artifacts.internal_files import METADATA_FILENAME
+from anton.core.artifacts.staging import staged_folder, staged_key
+
+_log = logging.getLogger(__name__)
+
+READ_ONLY_ERROR = "Read-only file system"
+MISSING_ERROR = "No such file or directory"
+
+
+def _slug_after(root: Path, text: str) -> str | None:
+    match = re.search(re.escape(str(root).rstrip("/")) + r"/([^/\s'\"]+)", text)
+    return match.group(1) if match else None
+
+
+def cell_hint_lines(store, cell_error: str, stamps: dict[str, int] | None = None) -> list[str]:
+    """What the model must read after a cell: a write under the shared
+    artifacts root failed because the artifact is read-only for it or, in a
+    staging turn, does not exist yet; or the cell wrote by the staging path
+    of an artifact already moved into the shared root. STAMPS keeps, across
+    a session's cells, the newest mtime of each such staging folder already
+    hinted, so a folder no cell changed since is not hinted again. Never raises."""
+    if store is None:
+        return []
+    try:
+        lines = _hint_lines(store, cell_error) if cell_error else []
+        for line in _moved_lines(store, cell_error, {} if stamps is None else stamps):
+            if line not in lines:
+                lines.append(line)
+        return lines
+    except Exception:
+        _log.warning("could not read the cell's error for artifact hints", exc_info=True)
+        return []
+
+
+def _hint_lines(store, cell_error: str) -> list[str]:
+    from anton.core.artifacts.listing import _escape
+
+    read_only = READ_ONLY_ERROR in cell_error
+    if not read_only and MISSING_ERROR not in cell_error:
+        return []
+    root = Path(store.root)
+    slug = _slug_after(root, cell_error) or _slug_after(root.resolve(), cell_error)
+    if slug is None:
+        return []
+    shown = _escape(slug)
+    if store.read_metadata(slug) is not None:
+        if not read_only:
+            return []
+        return [
+            f"`{shown}` is read-only for you: you can read its files but not change them. If the user wants it "
+            "changed, say so and offer to build a copy as a new artifact."
+        ]
+    if store.staging_root is None:
+        return []
+    return [
+        f"There is no artifact `{shown}`: register a new one with create_artifact and write its files under "
+        "the folder it returns."
+    ]
+
+
+def _moved_lines(store, cell_error: str, stamps: dict[str, int]) -> list[str]:
+    """Hints for a write by the staging path of an artifact already in the
+    shared root: cowork-server drops that staging folder after the turn, so
+    the write would be lost."""
+    from anton.core.artifacts.listing import _escape
+
+    if store.staging_root is None:
+        return []
+    staging = Path(store.staging_root)
+    slugs: list[str] = []
+    if READ_ONLY_ERROR in cell_error or MISSING_ERROR in cell_error:
+        named = _slug_after(staging, cell_error) or _slug_after(staging.resolve(), cell_error)
+        if named is not None:
+            slugs.append(named)
+    for slug in _leftover_slugs(staging):
+        if not _in_shared_root(store, slug):
+            continue
+        newest = _newest_mtime_ns(staging / slug)
+        if stamps.get(slug) == newest:
+            continue
+        stamps[slug] = newest
+        slugs.append(slug)
+    lines: list[str] = []
+    for slug in slugs:
+        key = staged_key(slug)
+        if key is None or staged_folder(staging, key) is not None or not _in_shared_root(store, key):
+            continue
+        shown = _escape(key)
+        line = f"`{shown}` was saved to the project; write under {store.root}/{shown}"
+        if line not in lines:
+            lines.append(line)
+    return lines
+
+
+def _leftover_slugs(staging: Path) -> list[str]:
+    """Real folders in STAGING that are not staged artifacts: no `metadata.json` of their own."""
+    try:
+        with os.scandir(staging) as entries:
+            names = sorted(
+                entry.name for entry in entries
+                if staged_key(entry.name) == entry.name and entry.is_dir(follow_symlinks=False)
+            )
+    except OSError:
+        return []
+    return [name for name in names if staged_folder(staging, name) is None]
+
+
+def _in_shared_root(store, slug: str) -> bool:
+    try:
+        return stat.S_ISREG(os.lstat(Path(store.root) / slug / METADATA_FILENAME).st_mode)
+    except OSError:
+        return False
+
+
+def _newest_mtime_ns(folder: Path) -> int:
+    """The newest mtime in FOLDER, the folder itself included; links are not followed."""
+    newest = os.lstat(folder).st_mtime_ns
+    for parent, dirs, files in os.walk(folder):
+        for name in (*dirs, *files):
+            try:
+                newest = max(newest, os.lstat(os.path.join(parent, name)).st_mtime_ns)
+            except OSError:
+                continue
+    return newest
