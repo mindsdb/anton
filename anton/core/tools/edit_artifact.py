@@ -263,7 +263,7 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
         kind, slug=slug, cell_sandbox=sandbox, previous_html=previous_html, screenshot=screenshots,
         read_policy=read_policy,
         preview_checker=None if published_only else getattr(session, "_preview_checker", None),
-        live_app_address=live_address,
+        live_app_address=live_address, preview_staged=store.is_staged(slug),
     )
     settings = getattr(session, "_settings", None)
     queue: asyncio.Queue = asyncio.Queue()

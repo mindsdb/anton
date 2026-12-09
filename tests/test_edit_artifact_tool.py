@@ -322,3 +322,33 @@ async def test_a_published_only_html_edit_still_asks_the_preview(tmp_path, monke
 
     assert asked == [slug]
     assert "The app's preview shows its published version" not in outcome.content
+
+async def test_an_edit_of_a_staged_artifact_does_not_ask_the_preview(tmp_path, monkeypatch):
+    monkeypatch.delenv("ANTON_HTML_LINT_BROWSER", raising=False)
+    staging = tmp_path / "ws" / ".anton" / "artifact-staging"
+    store = ArtifactStore(tmp_path / "artifacts", staging_root=staging)
+    slug = store.create(name="Sales", description="sales page", type="html-app", primary="index.html").slug
+    (store.folder_for(slug) / "index.html").write_text(PAGE)
+    asked = []
+    session = _session(tmp_path, ScriptedLLM([reply(diff(COLOR_PATCH))]),
+                       _preview_checker=_recording_preview(asked), _artifact_staging_root=staging)
+
+    _, outcome = await _drive(session, {"slug": slug, "task": "make the heading navy"})
+
+    assert asked == []
+    assert isinstance(outcome, ToolOutcome) and outcome.ok is True
+    assert "color: navy" in (staging / slug / "index.html").read_text()
+
+
+async def test_an_edit_of_a_shared_artifact_still_asks_the_preview_in_a_staging_turn(tmp_path, monkeypatch):
+    monkeypatch.delenv("ANTON_HTML_LINT_BROWSER", raising=False)
+    store, slug = _artifact(tmp_path)
+    asked = []
+    session = _session(tmp_path, ScriptedLLM([reply(diff(COLOR_PATCH))]),
+                       _preview_checker=_recording_preview(asked),
+                       _artifact_staging_root=tmp_path / "ws" / ".anton" / "artifact-staging")
+
+    _, outcome = await _drive(session, {"slug": slug, "task": "make the heading navy"})
+
+    assert asked == [slug]
+    assert outcome.ok is True
