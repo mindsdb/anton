@@ -23,7 +23,15 @@ from anton.core.artifacts.geography import GeographyRequirement, check_geography
 from anton.core.artifacts.html_lint import lint_html, lint_url
 from anton.core.artifacts.render_check import RenderFinding
 from anton.core.artifacts.report_tools import shown_markup
-from anton.core.backends.sandbox import CellSandbox, SandboxedSpawn, cell_sandbox_of
+from anton.core.backends.seatbelt import SeatbeltSandbox, seatbelt_of
+from anton.core.backends.sandbox import (
+    CellSandbox,
+    ReadPolicy,
+    SandboxedSpawn,
+    agent_env,
+    cell_sandbox_of,
+    inherits_server_env,
+)
 from anton.core.utils.scratchpad import install_call_failed
 from anton.utils.datasources import scrub_output
 
@@ -883,7 +891,12 @@ def check_inline_js_syntax(html: str, *, timeout_s: float = 3.0, cell_sandbox: C
 
 
 def verify_frontend_live(
-    entry: Path, *, cell_sandbox: CellSandbox | None, screenshot: bool = True, previous_html: str | None = None
+    entry: Path,
+    *,
+    cell_sandbox: CellSandbox | None,
+    screenshot: bool = True,
+    previous_html: str | None = None,
+    read_policy: ReadPolicy | None = None,
 ) -> BrowserCheck:
     """Load the written page once in a browser.
 
@@ -900,8 +913,8 @@ def verify_frontend_live(
     page the way the app preview does, sandbox policy or not: the browser
     runs in its own container and only the page's text leaves this process.
     Otherwise the local Electron browser loads it (`html_lint`), which a
-    sandbox policy refuses. `screenshot=False` asks the service for no
-    screenshot. `previous_html`, the page as the turn found it, asks the
+    shared-server policy refuses. Desktop checks serve allowed files over
+    HTTP. `screenshot=False` asks the service for no screenshot. `previous_html`, the page as the turn found it, asks the
     render-check service to compare the two; a loaded page's `comparison`
     carries the answer. The local browser compares nothing. A loaded page's
     `coverage` names the views the browser measured: the service's, with the
@@ -924,9 +937,11 @@ def verify_frontend_live(
     `lint_html`: Electron's `loadFile` reads a relative path against its own
     app directory, not the cwd.
     """
+    policy = read_policy if read_policy is not None else cell_sandbox
     if render_check.configured_url() is not None:
         outcome = render_check.check_file(
-            entry.resolve(), cell_sandbox=cell_sandbox, screenshot=screenshot, previous_html=previous_html
+            entry.resolve(), cell_sandbox=policy,
+            screenshot=screenshot, previous_html=previous_html,
         )
         if outcome.status == "unverified":
             found = render_check.unverified_findings(outcome)
@@ -939,7 +954,7 @@ def verify_frontend_live(
             status="passed" if verdict.ok else "failed", verdict=verdict, screenshot=outcome.screenshot,
             coverage=outcome.coverage, views=tuple(outcome.views), comparison=outcome.comparison,
         )
-    findings = lint_html(entry.resolve(), cell_sandbox=cell_sandbox)
+    findings = lint_html(entry.absolute(), cell_sandbox=policy)
     if findings is None:
         return BrowserCheck(
             status="unverified", reason=browser_check_skip_reason(sandboxed=cell_sandbox is not None)
@@ -1023,7 +1038,7 @@ def _render_verdict(findings: list[RenderFinding]) -> VerifyResult:
     return VerifyResult(errors=errors)
 
 
-def verify_app_live(url: str, *, cell_sandbox: CellSandbox | None) -> VerifyResult | None:
+def verify_app_live(url: str, *, cell_sandbox: ReadPolicy | None) -> VerifyResult | None:
     """Load the fullstack page from its running backend in a headless browser.
 
     The counterpart of `verify_frontend_live` for `static/index.html`: served
@@ -1484,18 +1499,22 @@ async def _spawn_check(
     argv: list[str],
     cwd: Path,
     env: dict[str, str] | None,
+    seatbelt: SeatbeltSandbox | None = None,
 ) -> _Check:
     """Start one verifier check, through the sandbox launcher when the pool has a policy.
 
-    With no policy the call is the verifier's original one: no `env` keyword
-    when `env` is None, so the child inherits the server's environment.
+    With no policy the child gets `env` as given; None means the server's own.
+    Under the desktop's Seatbelt sandbox it starts through `sandbox-exec`.
     """
     if policy is None:
+        if seatbelt is not None:
+            seatbelt.prepare()
+            argv, env = seatbelt.wrap(argv), seatbelt.child_env(env if env is not None else os.environ)
         return _Check(await asyncio.create_subprocess_exec(
             *argv,
             cwd=str(cwd),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            **({} if env is None else {"env": env}),
+            env=env,
         ))
     launch = policy.launch(argv, env=policy.child_env(env or {}))
     try:
@@ -1547,7 +1566,12 @@ def _sandboxed_check_env(ds_env: dict[str, str] | None) -> dict[str, str]:
 
 
 async def _check_backend_syntax(
-    venv_python: str, artifact_path: Path, *, policy: CellSandbox | None = None
+    venv_python: str,
+    artifact_path: Path,
+    *,
+    policy: CellSandbox | None = None,
+    inherit_server_env: bool = False,
+    seatbelt: SeatbeltSandbox | None = None,
 ) -> str | None:
     """Compile `backend.py` with the backend's own interpreter.
 
@@ -1557,12 +1581,21 @@ async def _check_backend_syntax(
     the stdlib module; `-B` disables bytecode writes regardless of env. `-I`
     also drops an inherited `PYTHONUTF8`, so `-X utf8` keeps stderr in UTF-8,
     which is how it is decoded here.
+
+    The venv's Python still reads its site-packages' `.pth` files, which
+    agent code can write, so with no policy the check gets the allowlist,
+    unless the host keeps the server's environment (`inherit_server_env`).
     """
+    if policy is not None or inherit_server_env:
+        env = None
+    else:
+        env = agent_env(dict(os.environ), ds_env={}, host_basics=True)
     check = await _spawn_check(
         policy=policy,
         argv=[venv_python, "-I", "-B", "-X", "utf8", "-c", _SYNTAX_CHECK_SCRIPT],
         cwd=artifact_path,
-        env=None,
+        env=env,
+        seatbelt=seatbelt,
     )
     finished = await _finish_check(check, timeout=_COMPILE_TIMEOUT if policy is not None else None)
     if finished is None:
@@ -1617,18 +1650,19 @@ async def verify_backend(
     installed, since its app slot installs nothing: a requirement the
     slot lacks fails the check instead, before any launch card.
     """
-    backend_py = artifact_path / "backend.py"
-    if not backend_py.is_file():
-        return VerifyResult(errors=["backend.py was not written."]), []
-    source = backend_py.read_text(encoding="utf-8")
-    req_text = ""
-    req_path = artifact_path / "requirements.txt"
-    if req_path.is_file():
-        req_text = req_path.read_text(encoding="utf-8")
-    state_manifest: str | None = None
-    manifest_path = artifact_path / "state_manifest.json"
-    if manifest_path.is_file():
-        state_manifest = manifest_path.read_text(encoding="utf-8")
+    from anton.core.artifacts.backend_launcher import read_artifact_text
+
+    # Under a read policy these are read as the sandbox would, so a link agent
+    # code planted at one of them can't bring a denied file's lines into the
+    # verifier's errors.
+    try:
+        source = read_artifact_text(artifact_path, "backend.py", scratchpad_pool)
+        if source is None:
+            return VerifyResult(errors=["backend.py was not written."]), []
+        req_text = read_artifact_text(artifact_path, "requirements.txt", scratchpad_pool) or ""
+        state_manifest = read_artifact_text(artifact_path, "state_manifest.json", scratchpad_pool)
+    except OSError as exc:
+        return VerifyResult(errors=[f"A backend file could not be read: {exc}"]), []
 
     # Provision venv and install deps. The launcher's parser, so the verifier
     # installs exactly what the real launch will: `anton_state` is skipped
@@ -1659,7 +1693,10 @@ async def verify_backend(
     policy = cell_sandbox_of(scratchpad_pool)
 
     try:
-        compile_error = await _check_backend_syntax(venv_python, artifact_path, policy=policy)
+        compile_error = await _check_backend_syntax(
+            venv_python, artifact_path, policy=policy, inherit_server_env=inherits_server_env(pad),
+            seatbelt=seatbelt_of(scratchpad_pool),
+        )
     except asyncio.TimeoutError:
         return VerifyResult(errors=[f"backend.py compile timed out after {_COMPILE_TIMEOUT:.0f}s."]), \
             _ds_keys(source)
@@ -1677,7 +1714,12 @@ async def verify_backend(
         policy=policy,
         argv=[venv_python, "-B", "-c", _INTROSPECT_SCRIPT],
         cwd=artifact_path,
-        env=build_backend_env(None, ds_env) if policy is None else _sandboxed_check_env(ds_env),
+        env=(
+            build_backend_env(None, ds_env, inherit_server_env=inherits_server_env(pad))
+            if policy is None
+            else _sandboxed_check_env(ds_env)
+        ),
+        seatbelt=seatbelt_of(scratchpad_pool),
     )
     finished = await _finish_check(check, timeout=import_timeout)
     if finished is None:

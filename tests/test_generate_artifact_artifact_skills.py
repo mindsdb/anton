@@ -50,6 +50,7 @@ def _store(tmp_path: Path) -> SkillStore:
 def _session(store=None) -> AsyncMock:
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     session.question_count = 0
     if store is not None:
         session._skill_store = store

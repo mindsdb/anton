@@ -623,6 +623,19 @@ async def test_static_checker_finds_json_python_and_script_errors(tmp_path):
         assert any("inline script" in f.message for f in result.findings)
 
 
+async def test_static_checker_honors_file_read_policy(app):
+    class Policy:
+        def allows_read(self, path):
+            return path.name != "backend.py"
+
+    (app / "backend.py").write_text("invalid syntax here!")
+    ws = ArtifactWorkspace(app, kind="html-app")
+    result = await StaticChecker(node=None, read_policy=Policy()).check(ws, ["backend.py"])
+    assert result.status == "failed"
+    assert [finding.kind for finding in result.findings] == ["unreadable_file"]
+    assert "invalid syntax" not in result.describe()
+
+
 async def test_static_checker_passes_a_good_page(app):
     ws = ArtifactWorkspace(app, kind="html-app")
     assert (await StaticChecker().check(ws, ["index.html"])).status == "passed"

@@ -691,3 +691,20 @@ def test_patch_composition_shape(tmp_path):
     ws.write({"index.html": new})
     assert "<title>Q3</title>" in (tmp_path / "index.html").read_text()
     assert observed_data.previous_data((tmp_path / "index.html").read_text())
+
+
+def test_desktop_workspace_edits_and_restores_only_in_the_project(tmp_path):
+    from anton.core.backends.seatbelt import SeatbeltSandbox
+
+    project = tmp_path / "project"
+    art = project / "report"
+    _put(art, "notes.md", "original")
+    policy = SeatbeltSandbox(project, tmp_path / "cache", (tmp_path / "private",))
+    ws = ArtifactWorkspace(art, kind="document", sandbox=policy)
+    saved = ws.snapshot(["notes.md"])
+    ws.write({"notes.md": "revised"})
+    assert ws.read("notes.md") == "revised"
+    saved.restore()
+    assert ws.read("notes.md") == "original"
+    with pytest.raises(PermissionError):
+        ArtifactWorkspace(tmp_path / "private", kind="document", sandbox=policy)

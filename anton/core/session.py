@@ -29,6 +29,7 @@ from anton.core.artifacts.geography import GeographyRequirement
 from anton.core.backends.base import Cell, ScratchpadRuntimeFactory
 from anton.core.backends.local import local_scratchpad_runtime_factory
 from anton.core.backends.sandbox import CellSandbox, cell_sandbox_of
+from anton.core.backends.seatbelt import SeatbeltSandbox
 from anton.core.datasources.data_vault import DataVault
 from anton.core.idle_scratchpad import (
     IDLE_ROUNDS_BEFORE_WITHHOLD,
@@ -1802,8 +1803,6 @@ _FAST_COMPLETE_UNCERTAIN_RE = re.compile(
     re.IGNORECASE,
 )
 
-_FAST_COMPLETE_JEV_MIN_P = 0.65
-
 
 def _extract_tool_result_text(result_text: str | list[dict]) -> str:
     if isinstance(result_text, str):
@@ -2000,6 +1999,10 @@ class ChatSessionConfig:
     # session, since the folders differ per person; a runtime factory that
     # cannot take it makes the session refuse to build.
     cell_sandbox: CellSandbox | None = None
+    # The macOS desktop's confinement for the same spawns (`seatbelt`). It
+    # turns no feature off, unlike `cell_sandbox`; a factory that cannot take
+    # it makes the session refuse to build.
+    seatbelt_sandbox: SeatbeltSandbox | None = None
     # Who launches live apps and where each launch is recorded. Set by a host
     # that runs live apps in app slots (`live_app_slots`); None launches none.
     live_app_host: LiveAppHost | None = None
@@ -2093,6 +2096,7 @@ class ChatSessionConfig:
     # assumptions inline instead of stopping to ask ("do first, ask later").
     # When False, it falls back to the cautious ask-first discipline.
     act_first: bool = True
+    scheduled_run: bool = field(default=False, kw_only=True)
     tools: list[ToolDef] = field(default_factory=list)
     output_dir: str = ".anton/output"
     # Web tools — on by default. Each is independently resolved at session
@@ -2195,6 +2199,7 @@ class ChatSession:
         self._preview_checker = config.preview_checker
         self._max_tool_rounds = s.max_tool_rounds
         self._max_continuations = s.max_continuations
+        self._scheduled_run = config.scheduled_run
         self._verify_min_tool_rounds = s.verify_min_tool_rounds
         # getattr: hosts may pass settings objects that predate these fields.
         self._jev_enabled = getattr(s, "verifier_jev", "on") == "on"
@@ -2526,6 +2531,7 @@ class ChatSession:
             data_vault=config.data_vault,
             workspace_env_overlay=config.workspace_env_overlay,
             cell_sandbox=config.cell_sandbox,
+            seatbelt_sandbox=config.seatbelt_sandbox,
             internet_research_enabled=config.internet_research_enabled,
             classify_enabled=self._classify_enabled,
             image_model=_named_model(getattr(self._llm, "image_model", None)),
@@ -7726,6 +7732,7 @@ class ChatSession:
         # for added user text, so the verifier gate still sees them.
         _carried_rounds = 0
         _carried_substantive_rounds = 0
+        _carried_made_page = False
 
         while True:  # Completion verification loop
             # Per-iteration, NOT per-turn: the flag means "the reply currently in
@@ -7742,9 +7749,9 @@ class ChatSession:
             _carried_rounds = 0
             attempt_substantive_rounds = _carried_substantive_rounds
             _carried_substantive_rounds = 0
+            attempt_made_page = _carried_made_page
+            _carried_made_page = False
             attempt_had_error = False
-            attempt_artifact_calls = 0
-            attempt_verified_artifacts = 0
             error_streak: dict[str, int] = {}
             resilience_nudged: set[str] = set()
             idle_scratchpad_rounds = 0
@@ -8426,10 +8433,8 @@ class ChatSession:
                     ))
 
                     if tc.name in ("generate_artifact", "edit_artifact"):
-                        attempt_artifact_calls += 1
-                        if _is_verified_artifact_result(tc.name, result_text, tool_ok):
-                            attempt_verified_artifacts += 1
-                        else:
+                        attempt_made_page = True
+                        if not _is_verified_artifact_result(tc.name, result_text, tool_ok):
                             attempt_had_error = True
                     elif tool_ok is False or bool(_tool_error_type):
                         attempt_had_error = True
@@ -8771,14 +8776,21 @@ class ChatSession:
                     llm_response = response.response
                     _carried_rounds = attempt_rounds
                     _carried_substantive_rounds = attempt_substantive_rounds
+                    _carried_made_page = attempt_made_page
                     continue
 
             # --- Completion verification ---
             # Skip when too few tool rounds were used (pure Q&A and, at the
             # default of 2, single-round turns), when we hit the max-rounds
             # hard stop, or after an unanswered question.
+            # An unattended task may ask for confirmation before using any
+            # tools. Check that reply for WAITING without starting more work.
+            short_reply = attempt_rounds < self._verify_min_tool_rounds
             if (
-                attempt_rounds < self._verify_min_tool_rounds
+                (short_reply and (
+                    not self._scheduled_run or self._verifier_latch.latched
+                    or self._turn_continuations >= self._max_continuations
+                ))
                 or _max_rounds_hit
                 or _spend_ceiling_hit
                 or _time_limit_hit
@@ -8921,18 +8933,11 @@ class ChatSession:
             # errors or error/refusal/uncertainty wording in the reply).
             _clean_reply = _is_clean_reply_for_fast_complete(reply)
             if not self._verifier_latch.latched and self._turn_continuations == 0 and not attempt_had_error and _clean_reply:
-                if attempt_artifact_calls > 0 and attempt_verified_artifacts == attempt_artifact_calls:
-                    logger.info(
-                        "completion-verifier fast-path=COMPLETE reason=verified_artifact "
-                        "continuation=%d/%d tool_rounds=%d",
-                        self._turn_continuations,
-                        self._max_continuations,
-                        self._turn_tool_rounds,
-                    )
-                    break
+                # A page passing its browser check says nothing about the rest of the request.
                 if (
                     self._verify_min_tool_rounds >= 2
                     and attempt_substantive_rounds < self._verify_min_tool_rounds
+                    and not attempt_made_page
                 ):
                     logger.info(
                         "completion-verifier fast-path=COMPLETE reason=single_action_round "
@@ -8941,6 +8946,10 @@ class ChatSession:
                         self._max_continuations,
                         self._turn_tool_rounds,
                     )
+                    if self._turn_cost is not None:
+                        # Not verified: without the flag this turn books like a verified pass.
+                        self._turn_cost.verification_skipped = True
+                        self._turn_cost.verifier_failure = "fast_path_single_action_round"
                     break
 
             # Ask the cheap coding model to self-assess completion over a compact,
@@ -8955,19 +8964,6 @@ class ChatSession:
                 # Still latched here means this is the LLM re-probe: only an LLM verdict can clear it.
                 jev_result = None if self._verifier_latch.latched else await self._jev_verdict(_verify_request)
                 jev_decided = self._jev_decides(jev_result)
-                if (
-                    not jev_decided
-                    and not self._verifier_latch.latched
-                    and self._turn_continuations == 0
-                    and not attempt_had_error
-                    and _clean_reply
-                    and jev_result is not None
-                    and not jev_result.error
-                    and jev_result.status == "COMPLETE"
-                    and jev_result.p_status is not None
-                    and jev_result.p_status >= _FAST_COMPLETE_JEV_MIN_P
-                ):
-                    jev_decided = True
                 verdict = (
                     _VerifierVerdict(status=jev_result.status, reason=f"Decided by Jev (p={jev_result.p_status:.2f}).")
                     if jev_decided
@@ -9047,6 +9043,9 @@ class ChatSession:
             if jev_result is not None:
                 llm_status = verdict.status if verdict is not None and not jev_decided else None
                 self._record_jev(jev_result, jev_decided, llm_status)
+
+            if short_reply and (verdict is None or verdict.status != "WAITING"):
+                break
 
             if verdict is not None:
                 # A working LLM verdict clears the latch: whatever was failing
@@ -9234,6 +9233,8 @@ class ChatSession:
             )
 
             if status in ("COMPLETE", "WAITING"):
+                if self._scheduled_run and status == "WAITING" and self._turn_cost is not None:
+                    self._turn_cost.ended_by = "question_unanswered"
                 # COMPLETE = the request is done. WAITING = the assistant asked the
                 # user something it genuinely needs, or gave a reasoned refusal —
                 # a valid stop, NOT unfinished work. In both cases the turn's final
