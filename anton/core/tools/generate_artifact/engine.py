@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING
 
 from anton.core.artifacts.internal_files import API_SPEC_FILENAME, PRD_FILENAME
 from anton.core.artifacts.models import GENERATOR_ARTIFACT_TYPES
+from anton.core.artifacts.staging import owned_artifact_roots
 from anton.core.backends.sandbox import read_policy_of
 from anton.utils.datasources import scrub_credentials
 from anton.core.llm.client import asked_model, routed_model
@@ -497,14 +498,13 @@ async def generate(
     # supposed to be inside of; a session without one (bench, some tests)
     # gets the strict reading, not a permissive one.
     ws_base = getattr(getattr(session, "_workspace", None), "base", None)
-    # The artifacts root is anton's own, so an image `generate_image` saved
-    # there can go into the page.
-    artifacts_root = getattr(getattr(session, "_workspace", None), "artifacts_dir", None)
+    # The artifacts root and the staging folder are anton's own, so an image
+    # `generate_image` saved in either can go into the page.
     kept, dropped = resolve_attachments(
         attachments,
         workspace=ws_base if isinstance(ws_base, Path) else None,
         policy=read_policy_of(getattr(session, "_scratchpads", None)),
-        owned_roots=(artifacts_root,) if isinstance(artifacts_root, Path) else (),
+        owned_roots=owned_artifact_roots(session),
     )
     state.attachments = kept
     if kept or dropped:

@@ -126,3 +126,146 @@ async def test_inspect_artifact_reads_the_staged_folder(shared, staging, store, 
 
     assert outcome.ok is True
     assert seen == [(staging / slug).absolute()]
+
+
+import json  # noqa: E402
+
+from tests.test_artifact_turn_tracking import FakeSession  # noqa: E402
+
+
+@pytest.fixture
+def session(shared, staging) -> FakeSession:
+    built = FakeSession(shared)
+    built._workspace.base = staging.parent.parent
+    built._artifact_staging_root = staging
+    return built
+
+
+async def _last(stream):
+    last = None
+    async for item in stream:
+        last = item
+    return last
+
+
+class _Usage:
+    input_tokens = image_input_tokens = output_tokens = image_output_tokens = 0
+
+
+class _Image:
+    data = b"\x89PNG\r\n\x1a\n" + b"0" * 16
+    extension = "png"
+    mime_type = "image/png"
+    width = height = 1
+    model = "m"
+    usage = _Usage()
+    revised_prompt = None
+
+
+class _ImageLLM:
+    async def resolve_image_model(self):
+        return "m"
+
+    async def generate_image(self, **kwargs):
+        return _Image()
+
+
+async def test_a_new_image_artifact_is_made_in_staging_with_its_final_project_path(session, shared, staging):
+    from anton.core.tools.tool_handlers import handle_generate_image
+
+    session._llm = _ImageLLM()
+
+    outcome = await _last(handle_generate_image(session, {"prompt": "a cat"}))
+
+    assert outcome.ok is True, outcome.content
+    payload = json.loads(outcome.content)
+    slug = payload["artifact_slug"]
+    assert list(shared.iterdir()) == []
+    assert (staging / slug).is_dir()
+    assert payload["path"].startswith(f".anton/artifacts/{slug}/")
+    assert payload["absolute_path"].startswith(str(staging / slug))
+    assert slug in session._artifacts_touched
+
+
+async def test_an_image_into_a_staged_artifact_goes_into_staging(session, shared, staging):
+    from anton.core.tools.tool_handlers import handle_generate_image
+
+    session._llm = _ImageLLM()
+    slug = ArtifactStore(shared, staging_root=staging).create(name="Page", description="d", type="html-app").slug
+
+    outcome = await _last(handle_generate_image(
+        session, {"prompt": "a hero", "filename": f".anton/artifacts/{slug}/hero.png"},
+    ))
+
+    assert outcome.ok is True, outcome.content
+    payload = json.loads(outcome.content)
+    saved = Path(payload["absolute_path"])
+    assert payload["artifact_slug"] == slug
+    assert saved.parent == staging / slug
+    assert payload["path"] == f".anton/artifacts/{slug}/{saved.name}"
+    assert not (shared / slug).exists()
+
+
+async def test_a_staging_path_whose_artifact_has_moved_writes_into_the_shared_folder(session, shared, staging):
+    from anton.core.tools.tool_handlers import handle_generate_image
+
+    session._llm = _ImageLLM()
+    slug = ArtifactStore(shared).create(name="Moved", description="d", type="html-app").slug
+
+    outcome = await _last(handle_generate_image(
+        session, {"prompt": "a hero", "filename": str(staging / slug / "hero.png")},
+    ))
+
+    assert outcome.ok is True, outcome.content
+    assert Path(json.loads(outcome.content)["absolute_path"]).parent == shared / slug
+
+
+def test_a_staged_file_is_readable_by_the_read_tools(session, staging):
+    from anton.core.tools import file_access
+    from anton.core.tools.tool_handlers import _read_roots
+
+    store = ArtifactStore(session._workspace.artifacts_dir, staging_root=staging)
+    slug = _new_page(store)
+
+    base, owned = _read_roots(session)
+
+    assert staging in owned
+    path = (staging / slug / "index.html").resolve()
+    assert file_access.read_refusal(path, workspace=base, owned_roots=owned) is None
+
+
+def test_staging_assets_may_read_the_staging_folder(session, staging, monkeypatch):
+    from anton.core.tools.generate_artifact import orchestrator
+
+    seen: dict = {}
+
+    def stage_assets(items, artifact_path, *, static, owned_roots, policy):
+        seen["owned_roots"] = owned_roots
+        return []
+
+    monkeypatch.setattr(orchestrator.attachments, "stage_assets", stage_assets)
+    state = SimpleNamespace(
+        attachments=[SimpleNamespace(name="cat.png", skipped=None)], session=session,
+        artifact_path=staging / "page-1", is_fullstack=False, files_written=[], verify_warnings=[],
+        record=lambda *args, **kwargs: None,
+    )
+
+    orchestrator._stage_attachments(state)
+
+    assert seen["owned_roots"] == (session._workspace.artifacts_dir, staging)
+
+
+def test_generate_artifact_may_attach_an_image_from_staging(session, staging):
+    from anton.core.artifacts.staging import owned_artifact_roots
+    from anton.core.tools.generate_artifact.attachments import resolve_attachments
+    from tests.test_image_generation import PNG
+
+    image = staging / "cat-1" / "cat.png"
+    image.parent.mkdir(parents=True)
+    image.write_bytes(PNG)
+
+    kept, dropped = resolve_attachments(
+        [str(image)], workspace=session._workspace.base, owned_roots=owned_artifact_roots(session),
+    )
+
+    assert [attachment.name for attachment in kept] == ["cat.png"], dropped
