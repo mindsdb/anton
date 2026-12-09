@@ -775,9 +775,13 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         """The uv binary to build and install with, or None for stdlib venv and pip.
 
         Never uv under a sandbox policy: _find_uv searches the server's home,
-        which unlocked agent code can write, and uv would run unlocked.
+        which unlocked agent code can write, and uv would run unlocked. Nor in
+        a Windows AppContainer: uv names the interpreter by its drive letter,
+        which a container may not look up, so it can't install there.
         """
         if self._cell_sandbox is not None:
+            return None
+        if type(self._seatbelt_sandbox).__name__ == "AppContainerSandbox":
             return None
         return self._find_uv()
 
@@ -1340,7 +1344,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         await self._run_venv_work(self._ensure_venv)
 
         policy = self._cell_sandbox
-        if policy is None:
+        if policy is None and self._seatbelt_sandbox is None:
             boot_code = _read_boot_script()
             fd, path = tempfile.mkstemp(suffix=".py", prefix="anton_scratchpad_")
             os.write(fd, boot_code.encode("utf-8"))
@@ -1350,7 +1354,8 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         else:
             # The installed copy, with -P: a temp copy would put the shared
             # temp folder first on the cell's sys.path, and the script's own
-            # folder would shadow top-level names.
+            # folder would shadow top-level names. A desktop sandbox also may
+            # not reach the server's temp folder (Windows' AppContainer can't).
             argv = [self._venv_python, "-P", str(_BOOT_SCRIPT_PATH)]
 
         # Force UTF-8 in the child (ENG-824).

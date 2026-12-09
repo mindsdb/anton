@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 import pytest
 
 from anton.core.backends.index_proxy import IndexProxy
-from tests import test_agent_code_spawn_env as registry_tests
+from tests.windows import test_agent_code_spawn_env as registry_tests
 
 private_index = registry_tests.private_index
 

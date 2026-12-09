@@ -20,7 +20,7 @@ import pytest
 from anton.core.backends.sandbox import cell_sandbox_of, read_policy_of
 from anton.core.backends.seatbelt import CACHE_ENV, SeatbeltSandbox, SeatbeltUnavailable, seatbelt_of
 
-from tests.test_agent_code_spawn_env import private_index  # noqa: E402,F401  (fixture)
+from tests.windows.test_agent_code_spawn_env import private_index  # noqa: E402,F401  (fixture)
 
 darwin = pytest.mark.skipif(sys.platform != "darwin", reason="Seatbelt is macOS only")
 

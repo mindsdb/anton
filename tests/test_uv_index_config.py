@@ -9,7 +9,7 @@ import pytest
 from anton.core.backends import sandbox
 from anton.core.backends.index_proxy import IndexProxy
 from anton.core.backends.uv_config import routed_uv_config
-from tests.test_agent_code_spawn_env import private_index  # noqa: F401
+from tests.windows.test_agent_code_spawn_env import private_index  # noqa: F401
 
 
 def _snapshot(env, monkeypatch):

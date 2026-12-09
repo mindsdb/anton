@@ -11,7 +11,7 @@ from urllib.parse import urljoin, urlsplit
 import pytest
 
 from anton.core.backends.index_proxy import IndexProxy
-from tests.test_agent_code_spawn_env import open_relay_url
+from tests.windows.test_agent_code_spawn_env import open_relay_url
 
 
 @contextmanager

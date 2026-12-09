@@ -191,7 +191,7 @@ def _one_turn():
 
 
 def _session(workspace, *, jev_setting="on", base_url="https://api.mindshub.ai/v1", llm_status="COMPLETE", ssl_verify=None,
-             coding_provider=None, harness=None, surface=None):
+             coding_provider=None, harness=None, surface=None, scheduled_run=False):
     from anton.core.tools.registry import ToolOutcome
 
     llm = make_mock_llm()
@@ -205,7 +205,7 @@ def _session(workspace, *, jev_setting="on", base_url="https://api.mindshub.ai/v
         llm.coding_provider.current_api_key = AsyncMock(return_value="k")
     llm.plan_stream = _one_turn()
     session = ChatSession(ChatSessionConfig(
-        llm_client=llm, workspace=workspace, session_id="conv-jev",
+        llm_client=llm, workspace=workspace, session_id="conv-jev", scheduled_run=scheduled_run,
         settings=CoreSettings(verifier_jev=jev_setting), harness=harness, surface=surface,
     ))
     session.tool_registry.dispatch_tool = AsyncMock(return_value=ToolOutcome(content="1", ok=True))
@@ -227,6 +227,42 @@ def _jev(status, p, p_complete=None):
 
 def test_on_by_default():
     assert CoreSettings().verifier_jev == "on"
+
+
+@pytest.mark.parametrize("scheduled, verdict, expected", [
+    (True, "WAITING", ["question_unanswered"]),
+    (True, "COMPLETE", []),
+    (True, "INCOMPLETE", []),
+    (True, None, []),
+    (False, "WAITING", []),
+])
+async def test_plain_reply_before_any_tool_calls(workspace, scheduled, verdict, expected):
+    from anton.core.llm.provider import StreamTurnEnded
+
+    session, llm = _session(workspace, jev_setting="off", scheduled_run=scheduled)
+    session._verify_min_tool_rounds = 2
+    reply = "Please confirm, and I’ll send it."
+    llm.plan_stream = lambda **kwargs: _Stream([StreamComplete(response=LLMResponse(
+        content=reply, tool_calls=[], usage=Usage(input_tokens=10, output_tokens=5), stop_reason="end_turn",
+    ))])
+    if verdict:
+        llm.generate_object_code.return_value = _VerifierVerdict(status=verdict, reason="test")
+    else:
+        llm.generate_object_code.side_effect = ValueError("no verdict")
+    try:
+        endings = [event.ended_by async for event in session.turn_stream("Post the update")
+                   if isinstance(event, StreamTurnEnded)]
+        assert endings == expected
+        assert llm.generate_object_code.call_count == int(scheduled)
+        assert session._history[-1]["content"] == reply
+        if expected:
+            reply = "The update has been posted."
+            llm.generate_object_code.return_value = _VerifierVerdict(status="COMPLETE", reason="posted")
+            follow_up = [event async for event in session.turn_stream("Yes, send it.")]
+            assert not any(isinstance(event, StreamTurnEnded) for event in follow_up)
+            assert session._history[-1]["content"] == reply
+    finally:
+        await session.close()
 
 
 @pytest.mark.parametrize("status", ["COMPLETE", "WAITING"])
