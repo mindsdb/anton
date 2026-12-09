@@ -154,6 +154,8 @@ Events written back on stdout (JSONL):
       window (`WindowAllowanceExhaustedError`) adds `"window": "<5h|7d>"` when
       the gateway named it, and a model outside the plan's tier
       (`ModelNotInTierError`) adds `"required_tier": "<plus|pro|...>"` likewise.
+      Either of those two adds `"balance_use": "off"` when the subscriber turned
+      off using their balance beyond the plan.
 
 The tool/round step kinds the controller relays unchanged as `turn_step` are
 not spelled out above: `tool_start`, `tool_end`, `tool_result`, `compacted`,

@@ -580,6 +580,9 @@ async def _stream_turn(
             failed["window"] = exc.window
         if isinstance(exc, ModelNotInTierError) and exc.required_tier:
             failed["required_tier"] = exc.required_tier
+        # Balance use turned off points the host at the setting, not at adding funds.
+        if isinstance(exc, (WindowAllowanceExhaustedError, ModelNotInTierError)) and exc.balance_use:
+            failed["balance_use"] = exc.balance_use
         with contextlib.suppress(Exception):
             addons.return_unread()  # before the terminal: cowork stops reading at it
         wire(failed)

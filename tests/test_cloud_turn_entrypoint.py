@@ -576,6 +576,34 @@ def test_a_model_tier_stop_carries_its_required_tier_on_the_wire():
     )
 
 
+@pytest.mark.parametrize("status,body", [
+    pytest.param(429, {"code": "window_allowance_exhausted", "window": "5h"}, id="window"),
+    pytest.param(403, {"code": "model_not_in_tier", "required_tier": "pro"}, id="tier"),
+])
+def test_a_plan_stop_with_balance_use_off_carries_it_on_the_wire(status, body):
+    """cowork-server reads `balance_use` beside `error` to point the card at the setting."""
+    events = _drive(_FakeSession(raise_on_stream=_mapped_denial(
+        status=status, body={**body, "balance_use": "off"},
+    )))
+    assert events[0]["kind"] == "turn_failed"
+    assert events[0]["balance_use"] == "off"
+    assert "turn on balance use at" in events[0]["error"].lower()
+
+
+def test_a_constructed_plan_stop_with_balance_use_off_carries_it_on_the_wire():
+    stop = ModelNotInTierError(
+        "denied", reason="model_not_in_tier", status_code=403,
+        required_tier="pro", balance_use="off",
+    )
+    events = _drive(_FakeSession(raise_on_stream=stop))
+    assert events == [{
+        "kind": "turn_failed",
+        "error": "ModelNotInTierError: denied",
+        "required_tier": "pro",
+        "balance_use": "off",
+    }]
+
+
 @pytest.mark.parametrize("stop", [
     pytest.param(WindowAllowanceExhaustedError(
         "denied", reason="window_allowance_exhausted", status_code=429), id="window"),
