@@ -1157,13 +1157,15 @@ _MINDSHUB_TIER_CTA = (
     f"Upgrade your plan or add credits at {_MINDSHUB_BILLING_URL} to continue."
 )
 # With balance use off, credit alone does not help: the setting has to be on.
+# The body does not say whether the wallet is empty, so both name funds as a maybe.
+_MINDSHUB_BALANCE_USE_URL = f"{_MINDSHUB_BILLING_URL}?highlight=balance-use"
 _MINDSHUB_WINDOW_BALANCE_USE_CTA = (
-    f"Turn on balance use in Billing at {_MINDSHUB_BILLING_URL} to keep going at API rates,"
-    " or wait for it to reset."
+    f"Turn on balance use in Billing at {_MINDSHUB_BALANCE_USE_URL} (and add credits if your"
+    " balance is empty) to keep going at API rates, or wait for it to reset."
 )
 _MINDSHUB_TIER_BALANCE_USE_CTA = (
-    f"Upgrade your plan, or turn on balance use in Billing at {_MINDSHUB_BILLING_URL}"
-    " to keep going at API rates."
+    f"Upgrade your plan, or turn on balance use in Billing at {_MINDSHUB_BALANCE_USE_URL}"
+    " (and add credits if your balance is empty) to keep going at API rates."
 )
 
 

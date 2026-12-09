@@ -1480,12 +1480,14 @@ def test_a_required_tier_that_is_not_an_identifier_is_dropped(raw):
 
 
 _WINDOW_BALANCE_USE_CTA = (
-    "Turn on balance use in Billing at https://console.mindshub.ai/settings/organization/billing "
-    "to keep going at API rates, or wait for it to reset."
+    "Turn on balance use in Billing at "
+    "https://console.mindshub.ai/settings/organization/billing?highlight=balance-use "
+    "(and add credits if your balance is empty) to keep going at API rates, or wait for it to reset."
 )
 _TIER_BALANCE_USE_CTA = (
     "Upgrade your plan, or turn on balance use in Billing at "
-    "https://console.mindshub.ai/settings/organization/billing to keep going at API rates."
+    "https://console.mindshub.ai/settings/organization/billing?highlight=balance-use "
+    "(and add credits if your balance is empty) to keep going at API rates."
 )
 
 
