@@ -125,3 +125,16 @@ def owned_artifact_roots(session) -> tuple[Path, ...]:
         getattr(session, "_artifact_staging_root", None),
     )
     return tuple(root for root in roots if isinstance(root, Path))
+
+
+def pad_artifact_store(environ: Mapping[str, str], *, workspace: str):
+    """The store a cell's `generate_image()` makes its image artifact in: the
+    artifacts root the runtime passed, with its staging folder when there is one."""
+    from anton.core.artifacts.store import ArtifactStore
+    from anton.core.backends.wire import ARTIFACTS_ROOT_ENV, ARTIFACTS_STAGING_ENV
+
+    root = map_pad_path(
+        ".anton/artifacts", artifacts_root=environ.get(ARTIFACTS_ROOT_ENV), staging_root=None, workspace=workspace,
+    )
+    staging = (environ.get(ARTIFACTS_STAGING_ENV) or "").strip()
+    return ArtifactStore(root, staging_root=staging or None)

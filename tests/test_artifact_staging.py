@@ -225,3 +225,31 @@ def test_the_owned_roots_are_the_artifacts_root_and_the_staging_folder(tmp_path)
     assert owned_artifact_roots(SimpleNamespace(
         _workspace=SimpleNamespace(artifacts_dir="not-a-path"), _artifact_staging_root="not-a-path",
     )) == ()
+
+
+def test_the_pads_image_artifact_is_created_in_staging(tmp_path):
+    from anton.core.artifacts.staging import pad_artifact_store
+
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    staging = tmp_path / "ws" / ".anton" / "artifact-staging"
+    store = pad_artifact_store(
+        {"ANTON_SCRATCHPAD_ARTIFACTS_ROOT": str(shared), "ANTON_SCRATCHPAD_ARTIFACTS_STAGING": str(staging)},
+        workspace=str(tmp_path / "ws"),
+    )
+
+    artifact = store.create(name="Cat", description="d", type="image")
+
+    assert store.root == shared
+    assert store.root_for(artifact.slug) == (staging, staging / artifact.slug)
+    assert list(shared.iterdir()) == []
+
+
+def test_without_staging_the_pads_store_is_the_one_it_was(tmp_path):
+    from anton.core.artifacts.staging import pad_artifact_store
+
+    cloud = pad_artifact_store({"ANTON_SCRATCHPAD_ARTIFACTS_ROOT": str(tmp_path / "shared")}, workspace=str(tmp_path))
+    desktop = pad_artifact_store({}, workspace=str(tmp_path / "ws"))
+
+    assert (cloud.root, cloud.staging_root) == (tmp_path / "shared", None)
+    assert (desktop.root, desktop.staging_root) == (tmp_path / "ws" / ".anton" / "artifacts", None)

@@ -19,6 +19,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TextIO, TypeVar
 
+from anton.core.artifacts.staging import cloud_staging_root
 from anton.core.backends.base import ApiKeySupplier, Cell, ScratchpadRuntime, scrub_cell, stopped_line
 from anton.core.backends.seatbelt import SeatbeltSandbox, SeatbeltUnavailable
 from anton.core.backends.sandbox import (
@@ -36,6 +37,7 @@ from anton.core.backends.wire import (
     CELL_TOKEN_MARKER,
     CELL_TRACE_MARKER,
     ARTIFACTS_ROOT_ENV,
+    ARTIFACTS_STAGING_ENV,
     HEARTBEAT_MARKER,
     IMAGE_MARKER,
     IMAGE_MODEL_ENV,
@@ -1388,6 +1390,13 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
             env[ARTIFACTS_ROOT_ENV] = cloud_artifacts
         else:
             env.pop(ARTIFACTS_ROOT_ENV, None)
+        # From this process's environment, as the session decides it, so a
+        # project .env cannot point new artifacts elsewhere.
+        staging_root = cloud_staging_root()
+        if staging_root is not None:
+            env[ARTIFACTS_STAGING_ENV] = str(staging_root)
+        else:
+            env.pop(ARTIFACTS_STAGING_ENV, None)
         # Set or cleared here, after the workspace overlay, so neither an
         # inherited value nor a project .env decides it.
         if self._internet_research_enabled:
