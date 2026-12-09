@@ -2826,6 +2826,19 @@ def test_finish_clears_the_deck_mark_when_a_deck_is_rebuilt_as_something_else(tm
     assert store.read_metadata(slug).presentation is False
 
 
+def test_an_edit_keeps_the_deck_mark(tmp_path: Path):
+    """edit_artifact changes files and records the turn; the mark survives both writes."""
+    store = ArtifactStore(tmp_path / "artifacts")
+    slug = store.create(name="Retro", description="d", type="html-app").slug
+    store.update(slug, presentation=True)
+    store.record_turn(
+        slug, conversation_id="c1", conversation_title="t", turn_index=2,
+        summary="Made the title bigger", files_touched=["index.html"],
+    )
+    store.update(slug, primary="index.html")
+    assert store.read_metadata(slug).presentation is True
+
+
 def test_metadata_written_before_the_deck_mark_loads_as_not_a_deck(tmp_path: Path):
     import json
 
