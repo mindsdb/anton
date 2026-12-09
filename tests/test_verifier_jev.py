@@ -229,6 +229,10 @@ def test_on_by_default():
     assert CoreSettings().verifier_jev == "on"
 
 
+@pytest.mark.parametrize("reply", [
+    "Please confirm, and I’ll send it.",
+    "I’m ready to post this exact message to #paul-testing in Slack. Please confirm, and I’ll send it.",
+])
 @pytest.mark.parametrize("scheduled, verdict, expected", [
     (True, "WAITING", ["question_unanswered"]),
     (True, "COMPLETE", []),
@@ -236,12 +240,11 @@ def test_on_by_default():
     (True, None, []),
     (False, "WAITING", []),
 ])
-async def test_plain_reply_before_any_tool_calls(workspace, scheduled, verdict, expected):
+async def test_plain_reply_before_any_tool_calls(workspace, scheduled, verdict, expected, reply):
     from anton.core.llm.provider import StreamTurnEnded
 
     session, llm = _session(workspace, jev_setting="off", scheduled_run=scheduled)
     session._verify_min_tool_rounds = 2
-    reply = "Please confirm, and I’ll send it."
     llm.plan_stream = lambda **kwargs: _Stream([StreamComplete(response=LLMResponse(
         content=reply, tool_calls=[], usage=Usage(input_tokens=10, output_tokens=5), stop_reason="end_turn",
     ))])

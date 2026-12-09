@@ -8908,11 +8908,16 @@ class ChatSession:
             _clean_reply = _is_clean_reply_for_fast_complete(reply)
             if not self._verifier_latch.latched and self._turn_continuations == 0 and not attempt_had_error and _clean_reply:
                 # A page passing its browser check says nothing about the rest of the request.
-                if (
+                single_action_round = (
                     self._verify_min_tool_rounds >= 2
                     and attempt_substantive_rounds < self._verify_min_tool_rounds
                     and not attempt_made_page
-                ):
+                )
+                if single_action_round and self._scheduled_run:
+                    # A clean unattended reply can still ask a question nobody
+                    # will answer, so the verifier checks it, for WAITING only.
+                    short_reply = True
+                elif single_action_round:
                     logger.info(
                         "completion-verifier fast-path=COMPLETE reason=single_action_round "
                         "continuation=%d/%d tool_rounds=%d",
