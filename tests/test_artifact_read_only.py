@@ -8,6 +8,7 @@ import pytest
 
 from anton.core.artifacts import ArtifactStore
 from anton.core.artifacts.listing import READ_ONLY_LEGEND, READ_ONLY_MARK
+from anton.core.artifacts.staging_contract import STAGING_RELPATH
 from anton.core.tools.tool_handlers import (
     FOREIGN_ARTIFACT_REASON,
     foreign_artifact_refusal,
@@ -15,7 +16,7 @@ from anton.core.tools.tool_handlers import (
     handle_list_artifacts,
     resolve_artifact_store,
 )
-from tests._read_only_helpers import deny_writes
+from tests._read_only_helpers import deny_writes, last
 from tests.test_artifact_turn_tracking import FakeSession, _create
 
 
@@ -69,7 +70,7 @@ async def test_list_artifacts_with_stale_files_in_a_read_only_folder_writes_noth
 
 async def test_list_artifacts_shows_a_new_artifact_under_the_staging_folder(tmp_path, monkeypatch):
     shared = tmp_path / "shared"
-    staging = tmp_path / "ws" / ".anton" / "artifact-staging"
+    staging = tmp_path / "ws" / STAGING_RELPATH
     old = ArtifactStore(shared).create(name="Old", description="d", type="html-app").slug
     session = FakeSession(shared)
     session._artifact_staging_root = staging
@@ -94,13 +95,6 @@ async def test_the_sessions_store_leaves_read_only_metadata_alone(session, root,
 
     assert resolve_artifact_store(session).open(theirs) is not None
     assert (root / theirs / "metadata.json").read_bytes() == before
-
-
-async def _last(stream):
-    last = None
-    async for item in stream:
-        last = item
-    return last
 
 
 def _message(outcome) -> str:
@@ -188,7 +182,7 @@ async def test_edit_artifact_refuses_a_read_only_artifact(session, root, monkeyp
     (root / slug / "index.html").write_text("<p>hi</p>", encoding="utf-8")
     deny_writes(monkeypatch, root / slug)
 
-    outcome = await _last(handle_edit_artifact(session, {"slug": "Theirs", "task": "change the title"}))
+    outcome = await last(handle_edit_artifact(session, {"slug": "Theirs", "task": "change the title"}))
 
     assert _refused(outcome, "Theirs")
     assert (root / slug / "index.html").read_text(encoding="utf-8") == "<p>hi</p>"
@@ -202,7 +196,7 @@ async def test_generate_artifact_refuses_a_read_only_artifact(session, root, mon
     before = (root / slug / "metadata.json").read_bytes()
     deny_writes(monkeypatch, root / slug)
 
-    outcome = await _last(handle_generate_artifact(session, {
+    outcome = await last(handle_generate_artifact(session, {
         "slug": spelling.format(slug=slug), "user_request": "rebuild it", "user_language": "English",
         "agent_understanding": "rebuild the page",
     }))
@@ -218,7 +212,7 @@ async def test_generate_image_refuses_to_write_into_a_read_only_artifact(session
     session._workspace.base = root.parent
     deny_writes(monkeypatch, root / slug)
 
-    outcome = await _last(handle_generate_image(
+    outcome = await last(handle_generate_image(
         session, {"prompt": "a cat", "filename": f".anton/artifacts/{slug}/cat.png"},
     ))
 
@@ -234,7 +228,7 @@ async def test_generate_image_refuses_a_link_to_a_read_only_artifact(session, ro
     session._workspace.base = root.parent
     deny_writes(monkeypatch, root / slug)
 
-    outcome = await _last(handle_generate_image(
+    outcome = await last(handle_generate_image(
         session, {"prompt": "a cat", "filename": ".anton/artifacts/alias/cat.png"},
     ))
 

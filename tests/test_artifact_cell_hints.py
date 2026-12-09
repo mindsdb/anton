@@ -8,7 +8,10 @@ import pytest
 
 from anton.core.artifacts import ArtifactStore
 from anton.core.tools.artifact_staging import cell_hint_lines
+from tests import _read_only_helpers
 from tests._read_only_helpers import deny_writes
+
+shared, staging = _read_only_helpers.shared, _read_only_helpers.staging
 
 
 def _erofs(path: Path) -> str:
@@ -20,18 +23,6 @@ def _erofs(path: Path) -> str:
 
 def _enoent(path: Path) -> str:
     return f"FileNotFoundError: [Errno 2] No such file or directory: '{path}'"
-
-
-@pytest.fixture
-def shared(tmp_path) -> Path:
-    path = tmp_path / "shared"
-    path.mkdir()
-    return path
-
-
-@pytest.fixture
-def staging(tmp_path) -> Path:
-    return tmp_path / "ws" / ".anton" / "artifact-staging"
 
 
 def _read_only_line(slug: str) -> str:

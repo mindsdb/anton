@@ -7,19 +7,10 @@ from pathlib import Path
 import pytest
 
 from anton.core.artifacts import ArtifactStore
+from tests import _read_only_helpers
 from tests._read_only_helpers import deny_writes
 
-
-@pytest.fixture
-def shared(tmp_path) -> Path:
-    path = tmp_path / "shared"
-    path.mkdir()
-    return path
-
-
-@pytest.fixture
-def staging(tmp_path) -> Path:
-    return tmp_path / "ws" / ".anton" / "artifact-staging"
+shared, staging = _read_only_helpers.shared, _read_only_helpers.staging
 
 
 def _existing(shared: Path, name: str = "Theirs") -> str:
