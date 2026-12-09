@@ -101,6 +101,7 @@ def _tool_session(tmp_path, policy, monkeypatch):
         open=lambda slug: SimpleNamespace(slug=slug, datasources=["declared"]),
         folder_for=lambda slug: folder,
         update=lambda slug, **kw: updates.append(kw),
+        is_read_only=lambda slug: False,
     )
     monkeypatch.setattr(tool_handlers, "resolve_artifact_store", lambda session: store)
     session = SimpleNamespace(_scratchpads=_Pool(policy), _data_vault=None)

@@ -1743,6 +1743,9 @@ async def handle_launch_backend(session: "ChatSession", tc_input: dict) -> ToolO
         return SideEffectResult.failed(
             f"Error: no artifact found for slug `{slug}`.", reason="artifact_not_found"
         )
+    refusal = read_only_refusal(store, artifact, tool="launch_backend")
+    if refusal is not None:
+        return SideEffectResult.failed(refusal.content, reason=refusal.reason)
 
     rel_path = (tc_input.get("path") or "backend.py").strip()
     extra_args = tc_input.get("extra_args") or []

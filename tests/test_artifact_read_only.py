@@ -286,3 +286,25 @@ async def test_a_page_of_a_read_only_artifact_is_not_checked_after_a_cell(sessio
 
     assert lint.page_checks == {}
     assert lint.messages == []
+
+
+async def test_launch_backend_refuses_a_read_only_artifact_before_starting_it(session, root, monkeypatch):
+    import anton.core.artifacts.backend_launcher as launcher
+    from anton.core.tools.tool_handlers import handle_launch_backend
+
+    theirs = await _create(session, "Theirs")
+    deny_writes(monkeypatch, root / theirs)
+    started = []
+
+    async def fake_launch(**kwargs):
+        started.append(kwargs)
+        raise AssertionError("backend must not start")
+
+    monkeypatch.setattr(launcher, "launch_artifact_backend", fake_launch)
+
+    outcome = await handle_launch_backend(session, {"slug": theirs})
+
+    assert outcome.ok is False
+    assert outcome.reason == FOREIGN_ARTIFACT_REASON
+    assert started == []
+    assert not getattr(session, "_tracked_backends", None)
