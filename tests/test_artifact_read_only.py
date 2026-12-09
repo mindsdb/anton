@@ -294,6 +294,7 @@ async def test_launch_backend_refuses_a_read_only_artifact_before_starting_it(se
 
     theirs = await _create(session, "Theirs")
     deny_writes(monkeypatch, root / theirs)
+    session._scratchpads = object()
     started = []
 
     async def fake_launch(**kwargs):
@@ -308,3 +309,32 @@ async def test_launch_backend_refuses_a_read_only_artifact_before_starting_it(se
     assert outcome.reason == FOREIGN_ARTIFACT_REASON
     assert started == []
     assert not getattr(session, "_tracked_backends", None)
+
+
+async def test_launch_backend_still_launches_a_read_only_artifact_in_a_slot(session, root, monkeypatch, tmp_path_factory):
+    import anton.core.artifacts.live_app_slots as las
+    from anton.core.backends.sandbox import CellSandbox
+    from anton.core.tools.tool_handlers import handle_launch_backend
+    from types import SimpleNamespace
+
+    theirs = await _create(session, "Theirs")
+    deny_writes(monkeypatch, root / theirs)
+    home, tmp = tmp_path_factory.mktemp("home"), tmp_path_factory.mktemp("tmp")
+    policy = CellSandbox(project_dir=root.parent, home_dir=home, tmp_dir=tmp, user_name="bob")
+    session._scratchpads = SimpleNamespace(cell_sandbox=policy)
+    monkeypatch.setenv(las.SLOTS_ENV_VAR, "http://live-app-1:8001")
+    launched = []
+
+    async def fake_slot_launch(session_arg, **kwargs):
+        launched.append(kwargs["slug"])
+        return las.LiveAppLaunchResult(
+            slot=1, address="http://app1.view.localhost:8080/", slug=kwargs["slug"],
+            probe=(las.ProbeResult(path="/", status=200),),
+        )
+
+    monkeypatch.setattr(las, "launch_live_app", fake_slot_launch)
+
+    outcome = await handle_launch_backend(session, {"slug": theirs})
+
+    assert outcome.ok is True
+    assert launched == [theirs]

@@ -1743,10 +1743,6 @@ async def handle_launch_backend(session: "ChatSession", tc_input: dict) -> ToolO
         return SideEffectResult.failed(
             f"Error: no artifact found for slug `{slug}`.", reason="artifact_not_found"
         )
-    refusal = read_only_refusal(store, artifact, tool="launch_backend")
-    if refusal is not None:
-        return SideEffectResult.failed(refusal.content, reason=refusal.reason)
-
     rel_path = (tc_input.get("path") or "backend.py").strip()
     extra_args = tc_input.get("extra_args") or []
     health_path = tc_input.get("health_path") or "/"
@@ -1764,6 +1760,11 @@ async def handle_launch_backend(session: "ChatSession", tc_input: dict) -> ToolO
             session, store, artifact, rel_path=rel_path, extra_args=extra_args, health_path=health_path,
             health_timeout_given="health_timeout" in tc_input,
         )
+
+    # The slot path above writes nothing into the artifact folder; this one records the port.
+    refusal = read_only_refusal(store, artifact, tool="launch_backend")
+    if refusal is not None:
+        return SideEffectResult.failed(refusal.content, reason=refusal.reason)
 
     tracked = getattr(session, "_tracked_backends", None)
     if tracked is None:
