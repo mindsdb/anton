@@ -40,11 +40,11 @@ def any_read_only_artifact(root: Path | str) -> bool:
                 if entry.name.startswith("."):
                     continue
                 try:
-                    if not entry.is_dir(follow_symlinks=False):
+                    if not entry.is_dir(follow_symlinks=False) or os.access(entry.path, os.W_OK):
                         continue
                 except OSError:
                     continue
-                if os.path.isfile(os.path.join(entry.path, METADATA_FILENAME)) and folder_is_read_only(entry.path):
+                if os.path.isfile(os.path.join(entry.path, METADATA_FILENAME)):
                     return True
     except OSError:
         return False
@@ -100,7 +100,9 @@ def staged_folder(staging_root: Path | str, slug: str) -> Path | None:
     return folder
 
 
-def map_pad_path(text: str, *, artifacts_root: str | None, staging_root: str | None, workspace: str) -> Path:
+def map_pad_path(
+    text: str, *, artifacts_root: Path | str | None, staging_root: Path | str | None, workspace: Path | str,
+) -> Path:
     """A cell's path argument as an absolute path: `.anton/artifacts/<slug>/...`
     goes into the staging folder for a new artifact staged there, else under
     the artifacts root when one is set; any other relative path is under the workspace."""
@@ -116,13 +118,20 @@ def map_pad_path(text: str, *, artifacts_root: str | None, staging_root: str | N
     return Path(workspace) / path
 
 
+def artifact_staging_root_of(session) -> Path | None:
+    """The session's staging folder for new artifacts; None without one, and
+    for the partial sessions hosts and tests pass."""
+    root = getattr(session, "_artifact_staging_root", None)
+    return root if isinstance(root, Path) else None
+
+
 def owned_artifact_roots(session) -> tuple[Path, ...]:
     """The artifact folders anton manages for SESSION: the artifacts root and,
     in a staging turn, the staging folder. Values that are not paths (test
     doubles, partial sessions) are left out."""
     roots = (
         getattr(getattr(session, "_workspace", None), "artifacts_dir", None),
-        getattr(session, "_artifact_staging_root", None),
+        artifact_staging_root_of(session),
     )
     return tuple(root for root in roots if isinstance(root, Path))
 

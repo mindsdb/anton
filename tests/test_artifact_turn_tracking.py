@@ -49,6 +49,7 @@ class FakeSession:
         self._turn_count = turn_count
         self._artifacts_touched: set[str] = set()
         self._data_vault = None
+        self._staging_leftover_stamps: dict = {}
 
 
 @pytest.fixture

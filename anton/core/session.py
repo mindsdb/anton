@@ -2201,6 +2201,8 @@ class ChatSession:
         self._settings = config.settings
         self._preview_checker = config.preview_checker
         self._artifact_staging_root = config.artifact_staging_root
+        # A staged leftover's stamps at its last hint, so a cell hints once per change.
+        self._staging_leftover_stamps: dict = {}
         self._max_tool_rounds = s.max_tool_rounds
         self._max_continuations = s.max_continuations
         self._scheduled_run = config.scheduled_run
@@ -2539,6 +2541,7 @@ class ChatSession:
             internet_research_enabled=config.internet_research_enabled,
             classify_enabled=self._classify_enabled,
             image_model=_named_model(getattr(self._llm, "image_model", None)),
+            artifact_staging_root=config.artifact_staging_root,
         )
         # Sandboxed without live apps, nothing starts an app backend, so the
         # artifact tools and the prompt offer html-apps only.

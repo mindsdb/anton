@@ -980,13 +980,6 @@ _FOREIGN_ARTIFACTS_RULE = (
 )
 
 
-def foreign_artifacts_rule(present: bool) -> str:
-    """The prompt suffix for a turn whose project holds artifacts it may not
-    change; empty without any. Names no artifact, so the text is the same on
-    every turn that has it."""
-    return f"\n\n{_FOREIGN_ARTIFACTS_RULE}" if present else ""
-
-
 def _connector_usage_notes(connectors: dict | None) -> dict[str, str]:
     """engine -> usage notes from the turn's `connectors` block.
 
@@ -1077,11 +1070,14 @@ def build_cloud_chat_session(
 
     artifact_staging_root = cloud_staging_root()
     # Only with staging: an execution-only turn's root is read-only as a
-    # whole, and the rule's "other members" would be untrue there.
-    read_only_rule = foreign_artifacts_rule(
-        artifact_staging_root is not None
+    # whole, and the rule's "other members" would be untrue there. The rule
+    # names no artifact, so its text is the same on every turn that has it.
+    read_only_rule = (
+        f"\n\n{_FOREIGN_ARTIFACTS_RULE}"
+        if artifact_staging_root is not None
         and artifacts_root is not None
         and any_read_only_artifact(artifacts_root)
+        else ""
     )
     settings.resolve_workspace(str(base))
     if request.model:

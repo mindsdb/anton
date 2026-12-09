@@ -5,33 +5,16 @@ import json
 from dataclasses import fields
 from pathlib import Path
 
-import pytest
-
 from anton.cloud_turn.session import _ARTIFACTS_ROOT_ENV
-from anton.core.tools.tool_handlers import artifact_staging_root_of, handle_create_artifact, resolve_artifact_store
+from anton.core.artifacts.staging import artifact_staging_root_of
+from anton.core.artifacts.staging_contract import STAGING_RELPATH
+from anton.core.tools.tool_handlers import handle_create_artifact, resolve_artifact_store
+from tests import _read_only_helpers
 from tests._read_only_helpers import deny_writes
 from tests.test_artifact_turn_tracking import FakeSession
 from tests.test_cloud_turn_session import _build, _real_session_with_workspace
 
-
-@pytest.fixture
-def shared(tmp_path) -> Path:
-    path = tmp_path / "shared"
-    path.mkdir()
-    return path
-
-
-@pytest.fixture
-def staging(tmp_path) -> Path:
-    return tmp_path / "ws" / ".anton" / "artifact-staging"
-
-
-@pytest.fixture
-def session(shared, staging) -> FakeSession:
-    built = FakeSession(shared)
-    built._workspace.base = staging.parent.parent
-    built._artifact_staging_root = staging
-    return built
+shared, staging, session = _read_only_helpers.shared, _read_only_helpers.staging, _read_only_helpers.session
 
 
 def test_the_sessions_store_has_the_staging_root(session, staging):
@@ -78,7 +61,7 @@ def test_the_config_has_no_staging_root_by_default():
 
 
 def test_the_session_keeps_the_configs_staging_root(tmp_path):
-    staging = tmp_path / ".anton" / "artifact-staging"
+    staging = tmp_path / STAGING_RELPATH
 
     session = _real_session_with_workspace(tmp_path, artifact_staging_root=staging)
 
@@ -93,7 +76,7 @@ def test_a_cloud_turn_with_a_read_only_root_gets_a_staging_root(tmp_path, monkey
 
     _, cfg = _build(tmp_path, monkeypatch)
 
-    assert cfg.artifact_staging_root == tmp_path.resolve() / ".anton" / "artifact-staging"
+    assert cfg.artifact_staging_root == tmp_path.resolve() / STAGING_RELPATH
 
 
 def test_a_cloud_turn_with_a_writable_root_gets_none(tmp_path, monkeypatch):
@@ -120,11 +103,9 @@ def _artifact(root: Path, name: str) -> str:
     return ArtifactStore(root).create(name=name, description="d", type="html-app").slug
 
 
-def test_the_rule_is_text_only_when_a_read_only_artifact_is_present():
-    from anton.cloud_turn.session import _FOREIGN_ARTIFACTS_RULE, foreign_artifacts_rule
+def test_the_rule_names_the_listing_marker():
+    from anton.cloud_turn.session import _FOREIGN_ARTIFACTS_RULE
 
-    assert foreign_artifacts_rule(False) == ""
-    assert foreign_artifacts_rule(True) == f"\n\n{_FOREIGN_ARTIFACTS_RULE}"
     assert "access: read-only for you" in _FOREIGN_ARTIFACTS_RULE
 
 

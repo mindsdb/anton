@@ -1,26 +1,19 @@
 """Code that finds an artifact's folder sees a new artifact in the staging folder."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from anton.core.artifacts import ArtifactStore
+from tests import _read_only_helpers
+from tests._read_only_helpers import last
+
+shared, staging, session = _read_only_helpers.shared, _read_only_helpers.staging, _read_only_helpers.session
 
 PAGE = "<html><body><p>v1</p></body></html>"
-
-
-@pytest.fixture
-def shared(tmp_path) -> Path:
-    path = tmp_path / "shared"
-    path.mkdir()
-    return path
-
-
-@pytest.fixture
-def staging(tmp_path) -> Path:
-    return tmp_path / "ws" / ".anton" / "artifact-staging"
 
 
 @pytest.fixture
@@ -130,23 +123,6 @@ async def test_inspect_artifact_reads_the_staged_folder(shared, staging, store, 
 
 import json  # noqa: E402
 
-from tests.test_artifact_turn_tracking import FakeSession  # noqa: E402
-
-
-@pytest.fixture
-def session(shared, staging) -> FakeSession:
-    built = FakeSession(shared)
-    built._workspace.base = staging.parent.parent
-    built._artifact_staging_root = staging
-    return built
-
-
-async def _last(stream):
-    last = None
-    async for item in stream:
-        last = item
-    return last
-
 
 class _Usage:
     input_tokens = image_input_tokens = output_tokens = image_output_tokens = 0
@@ -175,7 +151,7 @@ async def test_a_new_image_artifact_is_made_in_staging_with_its_final_project_pa
 
     session._llm = _ImageLLM()
 
-    outcome = await _last(handle_generate_image(session, {"prompt": "a cat"}))
+    outcome = await last(handle_generate_image(session, {"prompt": "a cat"}))
 
     assert outcome.ok is True, outcome.content
     payload = json.loads(outcome.content)
@@ -193,7 +169,7 @@ async def test_an_image_into_a_staged_artifact_goes_into_staging(session, shared
     session._llm = _ImageLLM()
     slug = ArtifactStore(shared, staging_root=staging).create(name="Page", description="d", type="html-app").slug
 
-    outcome = await _last(handle_generate_image(
+    outcome = await last(handle_generate_image(
         session, {"prompt": "a hero", "filename": f".anton/artifacts/{slug}/hero.png"},
     ))
 
@@ -212,7 +188,7 @@ async def test_a_staging_path_whose_artifact_has_moved_writes_into_the_shared_fo
     session._llm = _ImageLLM()
     slug = ArtifactStore(shared).create(name="Moved", description="d", type="html-app").slug
 
-    outcome = await _last(handle_generate_image(
+    outcome = await last(handle_generate_image(
         session, {"prompt": "a hero", "filename": str(staging / slug / "hero.png")},
     ))
 
@@ -277,7 +253,7 @@ async def test_an_absolute_shared_path_of_a_staged_artifact_writes_into_staging(
     session._llm = _ImageLLM()
     slug = ArtifactStore(shared, staging_root=staging).create(name="Page", description="d", type="html-app").slug
 
-    outcome = await _last(handle_generate_image(
+    outcome = await last(handle_generate_image(
         session, {"prompt": "a hero", "filename": str(shared / slug / "hero.png")},
     ))
 
@@ -288,14 +264,14 @@ async def test_an_absolute_shared_path_of_a_staged_artifact_writes_into_staging(
 def test_iter_folders_lets_a_staging_listing_error_through(shared, staging, monkeypatch):
     store = ArtifactStore(shared, staging_root=staging)
     staging.mkdir(parents=True)
-    real = Path.iterdir
+    real = os.listdir
 
-    def iterdir(self):
-        if self == staging:
+    def listdir(path):
+        if Path(path) == staging:
             raise OSError(5, "I/O error")
-        return real(self)
+        return real(path)
 
-    monkeypatch.setattr(Path, "iterdir", iterdir)
+    monkeypatch.setattr(os, "listdir", listdir)
 
     with pytest.raises(OSError):
         list(store.iter_folders())

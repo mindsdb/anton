@@ -9,6 +9,7 @@ import stat
 from pathlib import Path
 
 from anton.core.artifacts.internal_files import METADATA_FILENAME
+from anton.core.artifacts.listing import _escape
 from anton.core.artifacts.staging import staged_folder, staged_key
 
 _log = logging.getLogger(__name__)
@@ -20,6 +21,13 @@ MISSING_ERROR = "No such file or directory"
 def _slug_after(root: Path, text: str) -> str | None:
     match = re.search(re.escape(str(root).rstrip("/")) + r"/([^/\s'\"]+)", text)
     return match.group(1) if match else None
+
+
+def _named_slug(root: Path, cell_error: str) -> str | None:
+    """The folder under ROOT that CELL_ERROR names as read-only or missing."""
+    if READ_ONLY_ERROR not in cell_error and MISSING_ERROR not in cell_error:
+        return None
+    return _slug_after(root, cell_error) or _slug_after(root.resolve(), cell_error)
 
 
 def cell_hint_lines(store, cell_error: str, stamps: dict[str, int] | None = None) -> list[str]:
@@ -43,20 +51,14 @@ def cell_hint_lines(store, cell_error: str, stamps: dict[str, int] | None = None
 
 
 def _hint_lines(store, cell_error: str) -> list[str]:
-    from anton.core.artifacts.listing import _escape
-
-    read_only = READ_ONLY_ERROR in cell_error
-    if not read_only and MISSING_ERROR not in cell_error:
-        return []
-    root = Path(store.root)
-    slug = _slug_after(root, cell_error) or _slug_after(root.resolve(), cell_error)
+    slug = _named_slug(Path(store.root), cell_error)
     if slug is None:
         return []
     shown = _escape(slug)
     if store.is_staged(slug):
         return [f"`{shown}` is a new artifact: write its files under {store.staging_root}/{shown}"]
     if store.read_metadata(slug) is not None:
-        if not read_only:
+        if READ_ONLY_ERROR not in cell_error:
             return []
         return [
             f"`{shown}` is read-only for you: you can read its files but not change them. If the user wants it "
@@ -74,16 +76,15 @@ def _moved_lines(store, cell_error: str, stamps: dict[str, int]) -> list[str]:
     """Hints for a write by the staging path of an artifact already in the
     shared root: cowork-server drops that staging folder after the turn, so
     the write would be lost."""
-    from anton.core.artifacts.listing import _escape
-
     if store.staging_root is None:
         return []
     staging = Path(store.staging_root)
     slugs: list[str] = []
-    if READ_ONLY_ERROR in cell_error or MISSING_ERROR in cell_error:
-        named = _slug_after(staging, cell_error) or _slug_after(staging.resolve(), cell_error)
-        if named is not None:
-            slugs.append(named)
+    named = _named_slug(staging, cell_error)
+    key = staged_key(named) if named is not None else None
+    if key is not None and staged_folder(staging, key) is None and _in_shared_root(store, key):
+        slugs.append(key)
+    # `_leftover_slugs` yields only folder names that are not staged artifacts.
     for slug in _leftover_slugs(staging):
         if not _in_shared_root(store, slug):
             continue
@@ -95,16 +96,7 @@ def _moved_lines(store, cell_error: str, stamps: dict[str, int]) -> list[str]:
             continue
         stamps[slug] = newest
         slugs.append(slug)
-    lines: list[str] = []
-    for slug in slugs:
-        key = staged_key(slug)
-        if key is None or staged_folder(staging, key) is not None or not _in_shared_root(store, key):
-            continue
-        shown = _escape(key)
-        line = f"`{shown}` was saved to the project; write under {store.root}/{shown}"
-        if line not in lines:
-            lines.append(line)
-    return lines
+    return [f"`{shown}` was saved to the project; write under {store.root}/{shown}" for shown in map(_escape, slugs)]
 
 
 def _leftover_slugs(staging: Path) -> list[str]:

@@ -88,6 +88,7 @@ class ScratchpadManager:
         internet_research_enabled: bool = True,
         classify_enabled: bool = True,
         image_model: str | None = None,
+        artifact_staging_root: Path | None = None,
     ) -> None:
         self._pads: dict[str, ScratchpadRuntime] = {}
         self._runtime_factory = runtime_factory
@@ -132,6 +133,10 @@ class ScratchpadManager:
         # pad to resolve it itself (`anton.core.llm.images.resolve_image_model`).
         self._image_model = image_model.strip() if isinstance(image_model, str) and image_model.strip() else None
         self._factory_takes_image_model = self._probe_factory_kwarg(runtime_factory, "image_model")
+        self._artifact_staging_root = artifact_staging_root
+        self._factory_takes_artifact_staging_root = self._probe_factory_kwarg(
+            runtime_factory, "artifact_staging_root"
+        )
         # Only a runtime that names `image_model` (the local one) speaks the pad's image protocol.
         self.pads_offer_images = self._factory_names_kwarg(runtime_factory, "image_model")
         global _warned_no_internet_research_kwarg
@@ -430,6 +435,11 @@ class ScratchpadManager:
                 **(
                     {"image_model": self._image_model}
                     if self._factory_takes_image_model and self._image_model is not None
+                    else {}
+                ),
+                **(
+                    {"artifact_staging_root": self._artifact_staging_root}
+                    if self._factory_takes_artifact_staging_root and self._artifact_staging_root is not None
                     else {}
                 ),
             )
