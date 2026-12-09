@@ -5993,6 +5993,7 @@ class ChatSession:
         wait_note: str | None = None,
         messages_factory: Callable[[], list[dict]] | None = None,
         allow_native_web_tools: bool = True,
+        confirm_user_inputs: bool = True,
     ) -> AsyncIterator[StreamEvent]:
         """Streaming analogue of plan_with_recovery.
 
@@ -6011,7 +6012,15 @@ class ChatSession:
         backend. That call needs this method for the COMPACTION, not for the
         capabilities that ride along with it.
         """
-        factory = messages_factory if messages_factory is not None else (lambda: self._history)
+        if messages_factory is not None:
+            factory = messages_factory
+        elif not confirm_user_inputs:
+            # A call that does not confirm in-flight added text must not show
+            # it to the model either: it would be re-queued as the next task
+            # after already shaping this call's reply.
+            factory = self._history_without_in_flight_user_inputs
+        else:
+            factory = lambda: self._history  # noqa: E731
         # Same defensive pre-flight as plan_with_recovery — see the
         # comment there for the why.
         def factory_validated():
@@ -6032,7 +6041,8 @@ class ChatSession:
         try:
             async for event in self._llm.plan_stream(messages=factory_validated(), **kwargs):
                 self._book_content_filter(event)
-                self._confirm_user_inputs_read(event)
+                if confirm_user_inputs:
+                    self._confirm_user_inputs_read(event)
                 yield event
             return
         except ContextOverflowError:
@@ -6049,7 +6059,8 @@ class ChatSession:
         try:
             async for event in self._llm.plan_stream(messages=factory_validated(), **kwargs):
                 self._book_content_filter(event)
-                self._confirm_user_inputs_read(event)
+                if confirm_user_inputs:
+                    self._confirm_user_inputs_read(event)
                 yield event
             return
         except ContextOverflowError:
@@ -6061,7 +6072,8 @@ class ChatSession:
         )
         async for event in self._llm.plan_stream(messages=factory_validated(), **kwargs):
             self._book_content_filter(event)
-            self._confirm_user_inputs_read(event)
+            if confirm_user_inputs:
+                self._confirm_user_inputs_read(event)
             yield event
 
     def _book_content_filter(self, event: StreamEvent) -> None:
@@ -6353,12 +6365,21 @@ class ChatSession:
 
     def withdraw_user_input(self, addon_id: str) -> bool:
         """Remove an added text the model has not been shown. False when it
-        was already shown (even by a call still running) or is unknown."""
+        was already shown (even by a call still running) or is unknown.
+
+        If the entry is currently in flight, mark it ``withdrawn_if_unread`` so
+        ``take_unread_user_inputs`` drops it rather than returning it as the
+        next task if the in-flight call fails or is cancelled.
+        """
         with self._user_input_lock:
             for i, entry in enumerate(self._user_inputs):
                 if entry["id"] == addon_id:
                     del self._user_inputs[i]
                     return True
+            for entry in self._user_inputs_in_flight:
+                if entry["id"] == addon_id:
+                    entry["withdrawn_if_unread"] = True
+                    break
             return False
 
     def take_unread_user_inputs(self) -> list[dict]:
@@ -6367,12 +6388,18 @@ class ChatSession:
 
         Includes text shown to a model call that never completed (it failed,
         or the turn was cancelled first); its block is taken back out of the
-        history so the next task does not carry it twice."""
+        history so the next task does not carry it twice. Entries that the user
+        explicitly withdrew while in flight are dropped from history and NOT
+        returned as a next task.
+        """
         with self._user_input_lock:
             in_flight, self._user_inputs_in_flight = self._user_inputs_in_flight, []
             unread, self._user_inputs = self._user_inputs, []
         self._drop_user_input_blocks([e["block"] for e in in_flight])
-        return [{"id": e["id"], "text": e["text"]} for e in in_flight + unread]
+        return [
+            {"id": e["id"], "text": e["text"]}
+            for e in [e for e in in_flight if not e.get("withdrawn_if_unread")] + unread
+        ]
 
     def _reset_user_inputs(self) -> None:
         """A new turn: nothing left over from the last one, fresh limits and marker."""
@@ -6430,6 +6457,25 @@ class ChatSession:
             callback([e["id"] for e in read])
         except Exception:
             logger.warning("on_user_input_read callback failed", exc_info=True)
+
+    def _history_without_in_flight_user_inputs(self) -> list[dict]:
+        """A copy of the history with the in-flight added-text blocks left out
+        (the history itself is untouched)."""
+        with self._user_input_lock:
+            blocks = [e["block"] for e in self._user_inputs_in_flight]
+        if not blocks:
+            return self._history
+        out: list[dict] = []
+        for msg in self._history:
+            content = msg.get("content")
+            if isinstance(content, list):
+                kept = [b for b in content if not any(b is blk for blk in blocks)]
+                if len(kept) != len(content):
+                    if not kept:
+                        continue
+                    msg = {**msg, "content": kept}
+            out.append(msg)
+        return out
 
     def _drop_user_input_blocks(self, blocks: list[dict]) -> None:
         """Take unread added-text blocks back out of the history. A message
@@ -7311,6 +7357,8 @@ class ChatSession:
                                 # let a provider-side search carry paths or user
                                 # content out of that error (#433 review).
                                 allow_native_web_tools=False,
+                                # Apology call did not process unread in-flight addons.
+                                confirm_user_inputs=False,
                             ):
                                 if isinstance(event, StreamTextDelta):
                                     assistant_text_parts.append(event.text)
