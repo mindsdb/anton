@@ -120,6 +120,24 @@ async def _fire_post_execute(session: "ChatSession", cell: Cell) -> None:
             )
 
 
+FOREIGN_ARTIFACT_REASON = "artifact_read_only"
+
+
+def foreign_artifact_refusal(name: str, *, tool: str = "") -> str:
+    """What a tool answers instead of changing an artifact whose folder this
+    turn may not write: another member's, or one with no owner.
+
+    Logs the refusal with the tool's name and without the artifact's. A
+    warning, because the pod logs nothing below that level and a refusal is
+    the event to see when this ships.
+    """
+    _log.warning(
+        "refused to change a read-only artifact",
+        extra={"event": "artifact_read_only_refused", "reason": FOREIGN_ARTIFACT_REASON, "tool": tool},
+    )
+    return f"You can't change '{name}' here; you can read it."
+
+
 def artifact_staging_root_of(session: "ChatSession") -> Path | None:
     """The session's staging folder for new artifacts; None without one, and
     for the partial sessions hosts and tests pass."""
@@ -1252,6 +1270,13 @@ async def check_cell_artifacts(
 
     after = await snapshot_cell_artifacts(session=session, store=store)
     track_edits_since(session, store, before, after=after)
+    # A changed folder this turn cannot write was changed by someone else: a
+    # finding about its pages would ask the agent to repair what it may not.
+    read_only = frozenset(
+        slug for slug, files in before.items()
+        if after.get(slug) not in (None, files) and store.is_read_only(slug)
+    )
+    checked_before = {slug: files for slug, files in before.items() if slug not in read_only}
     turn_pages = turn_pages_of(session)
     spent = getattr(session, "_out_of_repairs", None)
     held_back: frozenset[PageKey] = frozenset()
@@ -1284,7 +1309,7 @@ async def check_cell_artifacts(
     try:
         # The checkers take seconds; run them off the event loop.
         lint = await asyncio.to_thread(
-            lint_changed_artifact_files, store, before,
+            lint_changed_artifact_files, store, checked_before,
             cell_sandbox=cell_sandbox_of(getattr(session, "_scratchpads", None)),
             read_policy=read_policy_of(getattr(session, "_scratchpads", None)), screenshot=not refused,
             findings_listed_earlier=findings_listed_earlier,
@@ -1376,6 +1401,9 @@ def track_edits_since(
     for slug, files_before in before.items():
         files = after.get(slug)
         if files is not None and files != files_before and slug not in already_touched:
+            if store.is_read_only(slug):
+                # The cell cannot write this folder: someone else changed it.
+                continue
             _track_artifact(session, store, slug, summary="Edited via scratchpad")
     # Artifacts the cell CREATED, such as the image artifact the pad's
     # `generate_image()` registers. A sibling conversation can create one in
@@ -1537,6 +1565,18 @@ async def handle_update_artifact_metadata(session: "ChatSession", tc_input: dict
     slug = (tc_input.get("slug") or "").strip()
     if not slug:
         return SideEffectResult.failed("Error: `slug` is required.", reason="missing_slug")
+
+    # The stored slug, not the argument: the store resolves `<slug>/` and
+    # `./<slug>` to the same folder.
+    try:
+        theirs = store.read_metadata(slug)
+    except (OSError, ValueError):
+        theirs = None
+    if theirs is not None and store.is_read_only(theirs.slug):
+        return SideEffectResult.failed(
+            foreign_artifact_refusal(theirs.name, tool="update_artifact"),
+            reason=FOREIGN_ARTIFACT_REASON,
+        )
 
     kwargs: dict = {}
     if "primary" in tc_input:
@@ -2328,6 +2368,13 @@ async def handle_generate_artifact(session: "ChatSession", tc_input: dict):
     artifact = store.open(slug)
     if artifact is None:
         yield f"Error: no artifact found for slug `{slug}`."
+        return
+    # `artifact.slug`, not the argument: the store resolves `<slug>/` to the same folder.
+    if store.is_read_only(artifact.slug):
+        yield ToolOutcome(
+            content=foreign_artifact_refusal(artifact.name, tool="generate_artifact"),
+            ok=False, reason=FOREIGN_ARTIFACT_REASON,
+        )
         return
     spent = getattr(session, "_out_of_repairs", None)
     out_of_repairs = sorted(key.page for key in spent if key.slug == slug) if isinstance(spent, set) else []
@@ -3669,6 +3716,13 @@ async def handle_generate_image(session: "ChatSession", tc_input: dict):
     destination = _image_destination(session, store, filename)
     if isinstance(destination, str):
         yield ToolOutcome(content=f"Error: {destination}", ok=False, reason="invalid_path")
+        return
+    theirs = store.read_metadata(destination.slug) if destination.slug is not None else None
+    if theirs is not None and store.is_read_only(theirs.slug):
+        yield ToolOutcome(
+            content=foreign_artifact_refusal(theirs.name, tool="generate_image"),
+            ok=False, reason=FOREIGN_ARTIFACT_REASON,
+        )
         return
 
     limit = getattr(session, "_max_images_per_turn", DEFAULT_MAX_IMAGES)

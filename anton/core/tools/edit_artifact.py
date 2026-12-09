@@ -173,12 +173,14 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
     from anton.core.artifacts.page_copies import turn_pages_of
     from anton.core.backends.sandbox import cell_sandbox_of, read_policy_of
     from anton.core.tools.tool_handlers import (
+        FOREIGN_ARTIFACT_REASON,
         REPAIR_CELLS,
         PageKey,
         _display_name,
         _relaunch_live_apps,
         _track_artifact,
         capture_turn_pages,
+        foreign_artifact_refusal,
         images_refused,
         record_page_checks,
         render_screenshots_refused,
@@ -215,6 +217,11 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
         yield ToolOutcome(text, ok=False, reason="artifact_not_found")
         return
     slug = artifact.slug
+    if store.is_read_only(slug):
+        yield ToolOutcome(
+            foreign_artifact_refusal(artifact.name, tool="edit_artifact"), ok=False, reason=FOREIGN_ARTIFACT_REASON,
+        )
+        return
     spent = getattr(session, "_out_of_repairs", None)
     out_of_repairs = sorted(key.page for key in spent if key.slug == slug) if isinstance(spent, set) else []
     if out_of_repairs:
