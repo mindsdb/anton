@@ -2472,3 +2472,188 @@ async def test_record_receives_one_stop_and_finishes_cleanup_before_unlock(tmp_p
         await task
     assert host.events == [("record_cancelled", 1)]
     assert slots[0].resets == 1 and not admission.locked()
+
+
+def _make_fv_slot_fakes(tmp_path: Path):
+    import base64
+    from types import SimpleNamespace
+
+    slots = ("http://live-app-1:8001", "http://live-app-2:8001")
+    me = las.LiveAppLauncher(subject="sub-ana", email="ana@example.com")
+
+    class FakeSlot:
+        def __init__(self, n: int):
+            self.n = n
+            self.address = slots[n - 1]
+            self.boot = 1
+            self.state = "empty"
+            self.app: las.SlotApp | None = None
+            self.inject_busy_once = False
+            self.resets = 0
+
+        @property
+        def boot_id(self) -> str:
+            return f"boot-{self.n}-{self.boot}"
+
+        def status(self, *, timeout: float = 2.0) -> las.SlotStatus:
+            return las.SlotStatus(
+                version=1, boot_id=self.boot_id, booted_at="2026-10-21T04:00:00Z",
+                state=self.state, app=self.app,
+            )
+
+        def reset(self) -> None:
+            self.resets += 1
+            self.boot += 1
+            self.state, self.app = "empty", None
+
+        def launch(self, req: las.LaunchRequest) -> las.LaunchReply:
+            if self.inject_busy_once:
+                self.inject_busy_once = False
+                self.state = "running"
+                self.app = las.SlotApp(
+                    artifact="other-app",
+                    app_id="f" * 64,
+                    launcher=las.LiveAppLauncher(subject="sub-ext", email="ext@example.com"),
+                    started_at="2026-10-21T05:00:00Z",
+                    expires_at="2026-10-21T12:00:00Z",
+                    hashes=las.AppHashes(backend="x", requirements="x", connections="x", files="x"),
+                )
+                raise las.SlotRefused(409, las.SlotError(error="slot_busy"))
+            files = [las.LaunchFileData(f.path, base64.b64decode(f.content_b64)) for f in req.files]
+            self.state = "running"
+            self.app = las.SlotApp(
+                artifact=req.artifact,
+                app_id=req.app_id,
+                launcher=req.launcher,
+                started_at="2026-10-21T05:00:00Z",
+                expires_at="2026-10-21T12:00:00Z",
+                hashes=las.app_hashes(files, req.connections),
+            )
+            return las.LaunchReply(
+                state="running", boot_id=self.boot_id, started_at="2026-10-21T05:00:00Z", log_tail="ok",
+            )
+
+    class FakeHost:
+        def __init__(self):
+            self.launcher = me
+            self.launch_token = "t" * 64
+            self.lock = asyncio.Lock()
+            self.records = {1: "empty", 2: "empty"}
+            self.cancel_ref: list[asyncio.Task | None] = [None]
+
+        def launch_lock(self):
+            return self.lock
+
+        async def slots_full(self):
+            pass
+
+        async def slots_available(self):
+            pass
+
+        async def claim(self, slot: int):
+            self.records[slot] = "claimed"
+
+        async def launched(self, launch):
+            self.records[launch.slot] = "launched"
+            if self.cancel_ref[0] is not None:
+                self.cancel_ref[0].cancel()
+
+        async def launch_failed(self, slot: int):
+            self.records[slot] = "empty"
+
+    app_dir = tmp_path / "my-app"
+    app_dir.mkdir(exist_ok=True)
+    (app_dir / "backend.py").write_text("print('v1')\n", encoding="utf-8")
+    (app_dir / "requirements.txt").write_text("", encoding="utf-8")
+    conn_file = tmp_path / "connections.json"
+    conn_file.write_text(json.dumps({"version": 1, "connections": []}), encoding="utf-8")
+    env_patch = {
+        las.SLOTS_ENV_VAR: ",".join(slots),
+        las.CONNECTIONS_FILE_ENV_VAR: str(conn_file),
+        las.ADDRESS_ENV_VAR: "http://app{n}.view.localhost:8080/",
+    }
+    return app_dir, env_patch, FakeSlot, FakeHost, SimpleNamespace
+
+
+async def test_slot_busy_retry_releases_prior_claimed_slot(tmp_path: Path, monkeypatch) -> None:
+    app_dir, env_patch, FakeSlot, FakeHost, SimpleNamespace = _make_fv_slot_fakes(tmp_path)
+    fakes = [FakeSlot(1), FakeSlot(2)]
+    host = FakeHost()
+    sess = SimpleNamespace(_live_app_host=host, _data_vault=None, _scratchpads=None)
+    by_addr = {s.address: s for s in fakes}
+
+    async def auto_approve(*a, **kw):
+        return None
+
+    for k, v in env_patch.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(las, "SlotClient", lambda addr, *, token: by_addr[addr])
+    monkeypatch.setattr(las, "RESET_POLL_SECONDS", 0)
+    monkeypatch.setattr("anton.core.utils.scratchpad.ask_approval_card", auto_approve)
+
+    await las.launch_live_app(sess, slug="my-app", folder=app_dir, datasources=())
+    (app_dir / "backend.py").write_text("print('v2')\n", encoding="utf-8")
+    fakes[0].inject_busy_once = True
+    await las.launch_live_app(sess, slug="my-app", folder=app_dir, datasources=())
+    assert host.records == {1: "empty", 2: "launched"}
+
+
+async def test_cold_start_refuses_to_clobber_concurrent_newer_launch(tmp_path: Path, monkeypatch) -> None:
+    app_dir, env_patch, FakeSlot, FakeHost, SimpleNamespace = _make_fv_slot_fakes(tmp_path)
+    fakes = [FakeSlot(1), FakeSlot(2)]
+    host = FakeHost()
+    sess = SimpleNamespace(_live_app_host=host, _data_vault=None, _scratchpads=None)
+    by_addr = {s.address: s for s in fakes}
+    w1_waiting = asyncio.Event()
+    w1_release = asyncio.Event()
+    card_calls = 0
+
+    async def staggered_approve(*a, **kw):
+        nonlocal card_calls
+        card_calls += 1
+        if card_calls == 1:
+            w1_waiting.set()
+            await w1_release.wait()
+        return None
+
+    for k, v in env_patch.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(las, "SlotClient", lambda addr, *, token: by_addr[addr])
+    monkeypatch.setattr(las, "RESET_POLL_SECONDS", 0)
+    monkeypatch.setattr("anton.core.utils.scratchpad.ask_approval_card", staggered_approve)
+
+    (app_dir / "backend.py").write_text("print('v1-stale')\n", encoding="utf-8")
+    t1 = asyncio.create_task(las.launch_live_app(sess, slug="my-app", folder=app_dir, datasources=()))
+    await w1_waiting.wait()
+    (app_dir / "backend.py").write_text("print('v2-newer')\n", encoding="utf-8")
+    r2 = await las.launch_live_app(sess, slug="my-app", folder=app_dir, datasources=())
+    assert r2.slot == 1 and fakes[0].app is not None
+    v2_hash = fakes[0].app.hashes.backend
+    w1_release.set()
+    with pytest.raises(las.LiveAppLaunchError) as exc_info:
+        await t1
+    assert exc_info.value.cause == "slots_changed"
+    assert fakes[0].app.hashes.backend == v2_hash and fakes[0].resets == 0
+
+
+async def test_stop_after_host_launched_commits_resets_slot_and_clears_host_record(tmp_path: Path, monkeypatch) -> None:
+    app_dir, env_patch, FakeSlot, FakeHost, SimpleNamespace = _make_fv_slot_fakes(tmp_path)
+    fakes = [FakeSlot(1), FakeSlot(2)]
+    host = FakeHost()
+    sess = SimpleNamespace(_live_app_host=host, _data_vault=None, _scratchpads=None)
+    by_addr = {s.address: s for s in fakes}
+
+    async def auto_approve(*a, **kw):
+        return None
+
+    for k, v in env_patch.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(las, "SlotClient", lambda addr, *, token: by_addr[addr])
+    monkeypatch.setattr(las, "RESET_POLL_SECONDS", 0)
+    monkeypatch.setattr("anton.core.utils.scratchpad.ask_approval_card", auto_approve)
+
+    task = asyncio.create_task(las.launch_live_app(sess, slug="my-app", folder=app_dir, datasources=()))
+    host.cancel_ref[0] = task
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert fakes[0].state == "empty" and host.records[1] == "empty"
