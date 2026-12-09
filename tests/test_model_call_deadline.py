@@ -14,6 +14,7 @@ behavior (the guard below trips) rather than on an import.
 from __future__ import annotations
 
 import asyncio
+import gc
 import time
 from typing import NamedTuple
 
@@ -96,11 +97,17 @@ class _Outcome(NamedTuple):
 
 async def _outcome(awaitable) -> _Outcome:
     """Run under the guard; report what it raised (or None) and how long it took."""
+    # A full collection late in a long suite can take longer than the timing
+    # slack, so do it before the clock starts and keep it out of the window.
+    gc.collect()
+    gc.disable()
     started = time.monotonic()
     try:
         await asyncio.wait_for(awaitable, timeout=GUARD_S)
     except Exception as exc:  # noqa: BLE001 - the type is the assertion
         return _Outcome(exc=exc, elapsed=time.monotonic() - started)
+    finally:
+        gc.enable()
     return _Outcome(exc=None, elapsed=time.monotonic() - started)
 
 
