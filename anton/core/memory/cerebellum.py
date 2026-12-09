@@ -141,7 +141,9 @@ _DIFF_SYSTEM_PROMPT = (
 _DIFF_USER_TEMPLATE = """\
 Review these scratchpad cells (intent vs actual outcome) and extract only generalizable, \
 actionable lessons (< 25 words each) from genuine failures or divergences. Return an empty \
-list if everything went fine or nothing generalizes across sessions.
+list if everything went fine or nothing generalizes across sessions. Do NOT invent lessons the \
+cell evidence does not support. "Use low_memory=False with mixed-dtype CSVs" is a lesson; \
+"sales_q3.csv broke on line 12000" is not.
 
 Cells:
 

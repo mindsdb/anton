@@ -1801,8 +1801,6 @@ _FAST_COMPLETE_UNCERTAIN_RE = re.compile(
     re.IGNORECASE,
 )
 
-_FAST_COMPLETE_JEV_MIN_P = 0.65
-
 
 def _extract_tool_result_text(result_text: str | list[dict]) -> str:
     if isinstance(result_text, str):
@@ -7721,6 +7719,7 @@ class ChatSession:
         # for added user text, so the verifier gate still sees them.
         _carried_rounds = 0
         _carried_substantive_rounds = 0
+        _carried_made_page = False
 
         while True:  # Completion verification loop
             # Per-iteration, NOT per-turn: the flag means "the reply currently in
@@ -7737,9 +7736,9 @@ class ChatSession:
             _carried_rounds = 0
             attempt_substantive_rounds = _carried_substantive_rounds
             _carried_substantive_rounds = 0
+            attempt_made_page = _carried_made_page
+            _carried_made_page = False
             attempt_had_error = False
-            attempt_artifact_calls = 0
-            attempt_verified_artifacts = 0
             error_streak: dict[str, int] = {}
             resilience_nudged: set[str] = set()
             idle_scratchpad_rounds = 0
@@ -8421,10 +8420,8 @@ class ChatSession:
                     ))
 
                     if tc.name in ("generate_artifact", "edit_artifact"):
-                        attempt_artifact_calls += 1
-                        if _is_verified_artifact_result(tc.name, result_text, tool_ok):
-                            attempt_verified_artifacts += 1
-                        else:
+                        attempt_made_page = True
+                        if not _is_verified_artifact_result(tc.name, result_text, tool_ok):
                             attempt_had_error = True
                     elif tool_ok is False or bool(_tool_error_type):
                         attempt_had_error = True
@@ -8766,6 +8763,7 @@ class ChatSession:
                     llm_response = response.response
                     _carried_rounds = attempt_rounds
                     _carried_substantive_rounds = attempt_substantive_rounds
+                    _carried_made_page = attempt_made_page
                     continue
 
             # --- Completion verification ---
@@ -8909,18 +8907,11 @@ class ChatSession:
             # errors or error/refusal/uncertainty wording in the reply).
             _clean_reply = _is_clean_reply_for_fast_complete(reply)
             if not self._verifier_latch.latched and self._turn_continuations == 0 and not attempt_had_error and _clean_reply:
-                if attempt_artifact_calls > 0 and attempt_verified_artifacts == attempt_artifact_calls:
-                    logger.info(
-                        "completion-verifier fast-path=COMPLETE reason=verified_artifact "
-                        "continuation=%d/%d tool_rounds=%d",
-                        self._turn_continuations,
-                        self._max_continuations,
-                        self._turn_tool_rounds,
-                    )
-                    break
+                # A page passing its browser check says nothing about the rest of the request.
                 if (
                     self._verify_min_tool_rounds >= 2
                     and attempt_substantive_rounds < self._verify_min_tool_rounds
+                    and not attempt_made_page
                 ):
                     logger.info(
                         "completion-verifier fast-path=COMPLETE reason=single_action_round "
@@ -8929,6 +8920,10 @@ class ChatSession:
                         self._max_continuations,
                         self._turn_tool_rounds,
                     )
+                    if self._turn_cost is not None:
+                        # Not verified: without the flag this turn books like a verified pass.
+                        self._turn_cost.verification_skipped = True
+                        self._turn_cost.verifier_failure = "fast_path_single_action_round"
                     break
 
             # Ask the cheap coding model to self-assess completion over a compact,
@@ -8942,19 +8937,6 @@ class ChatSession:
             # Still latched here means this is the LLM re-probe: only an LLM verdict can clear it.
             jev_result = None if self._verifier_latch.latched else await self._jev_verdict(_verify_request)
             jev_decided = self._jev_decides(jev_result)
-            if (
-                not jev_decided
-                and not self._verifier_latch.latched
-                and self._turn_continuations == 0
-                and not attempt_had_error
-                and _clean_reply
-                and jev_result is not None
-                and not jev_result.error
-                and jev_result.status == "COMPLETE"
-                and jev_result.p_status is not None
-                and jev_result.p_status >= _FAST_COMPLETE_JEV_MIN_P
-            ):
-                jev_decided = True
             verdict = (
                 _VerifierVerdict(status=jev_result.status, reason=f"Decided by Jev (p={jev_result.p_status:.2f}).")
                 if jev_decided
