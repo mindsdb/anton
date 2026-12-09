@@ -294,9 +294,10 @@ logger = logging.getLogger(__name__)
 _UNWALKED = frozenset({".git", "node_modules", ".venv", "venv", "__pycache__"})
 # The folders under the project's .anton that the agent writes in, walked like
 # any other: `output` is where the CLI saves what it makes when it has no
-# artifacts. Every other folder there is the host's (scratchpad venvs, memory,
-# saved state) and is recorded but not walked.
-_ANTON_WALKED = frozenset({"artifacts", "skill_drafts", "output"})
+# artifacts, and `artifact-staging` is where a cloud turn creates new
+# artifacts when the shared folder is read-only. Every other folder there is
+# the host's (scratchpad venvs, memory, saved state) and is recorded but not walked.
+_ANTON_WALKED = frozenset({"artifacts", "skill_drafts", "output", "artifact-staging"})
 # A listing names entries under these after the project's own files and folders.
 _HOST_FOLDERS = _UNWALKED | {".anton"}
 # Entries a walk records before it stops; past it, a path on disk counts
@@ -824,8 +825,9 @@ def snapshot_project_files(
     """Record the files and folders under `root`.
 
     In the project, ``.anton`` holds the host's own files and folders: its
-    files are recorded, ``.anton/artifacts``, ``.anton/skill_drafts`` and
-    ``.anton/output``, where the agent writes, are walked, and every other
+    files are recorded, ``.anton/artifacts``, ``.anton/skill_drafts``,
+    ``.anton/output`` and ``.anton/artifact-staging``, where the agent writes,
+    are walked, and every other
     folder there is recorded unwalked, so a path under it counts as existing
     without walking the scratchpad venvs. A folder the walk can't read marks
     the snapshot failed, which makes every path under the root count as
