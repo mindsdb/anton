@@ -56,21 +56,29 @@ class CloudElicitor:
     supported_kinds = ("choice",)
     answer_hint = GUI_ANSWER_HINT
 
-    def __init__(self, emit: Callable[[dict], None]) -> None:
+    def __init__(self, emit: Callable[[dict], None], *, defer_already_answered: bool = False) -> None:
         self._emit = emit
         self.timeout_s = _timeout_from_env()
         self._questions: dict[str, _Question] = {}
         # Outlives `end()`: the answered event that reads it is drained from
         # the turn's event queue after `elicit()` has already ended the question.
         self._accepted: dict[str, str] = {}
+        self._closed = False
+        self._defer_already_answered = defer_already_answered
+        self._deferred_rejections: dict[str, list[tuple[str, str]]] = {}
 
     async def begin(self, question_id: str, request: AskRequest) -> None:
-        self._questions[question_id] = _Question(
-            request, asyncio.get_running_loop().create_future()
-        )
+        fut = asyncio.get_running_loop().create_future()
+        question = _Question(request, fut, closed=self._closed)
+        if self._closed:
+            fut.set_result(AskAnswer(status="cancelled"))
+        self._questions[question_id] = question
 
     async def ask(self, question_id: str, request: AskRequest) -> AskAnswer:
         question = self._questions[question_id]
+        if self._closed and not question.future.done():
+            question.closed = True
+            return AskAnswer(status="cancelled")
         timeout = request.timeout_s or self.timeout_s
         try:
             return await asyncio.wait_for(asyncio.shield(question.future), timeout)
@@ -85,6 +93,29 @@ class CloudElicitor:
         if question is not None and not question.future.done():
             question.future.cancel()  # timed out: nothing awaits it any more
 
+    def close(self) -> None:
+        """Stdin closed: wake every open question immediately instead of waiting for timeout."""
+        self._closed = True
+        for question in list(self._questions.values()):
+            question.closed = True
+            if not question.future.done():
+                question.future.set_result(AskAnswer(status="cancelled"))
+        # Deferred rejections stay queued: each one follows an accepted answer
+        # whose `ask_user_answered` has not reached the wire yet, and the stream
+        # flushes it right after that event (see `flush_deferred_rejections`).
+
+    def flush_deferred_rejections(self, question_id: str | None = None) -> None:
+        """Emit buffered `already_answered` rejections after `ask_user_answered` reaches the wire."""
+        if question_id is not None:
+            items = self._deferred_rejections.pop(question_id, ())
+            for answer_id, reason in items:
+                self._reject(question_id, answer_id, reason)
+            return
+        for qid, items in list(self._deferred_rejections.items()):
+            self._deferred_rejections.pop(qid, None)
+            for answer_id, reason in items:
+                self._reject(qid, answer_id, reason)
+
     def accepted_answer_id(self, question_id: str) -> str | None:
         return self._accepted.get(question_id)
 
@@ -97,7 +128,10 @@ class CloudElicitor:
             self._reject(question_id, answer_id, "not_found")
             return
         if question.future.done():
-            self._reject(question_id, answer_id, "already_answered")
+            if self._defer_already_answered:
+                self._deferred_rejections.setdefault(question_id, []).append((answer_id, "already_answered"))
+            else:
+                self._reject(question_id, answer_id, "already_answered")
             return
         if answer["skipped"]:
             result = AskAnswer(status="cancelled")
