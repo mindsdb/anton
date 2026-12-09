@@ -792,8 +792,9 @@ async def test_the_launch_backend_tool_relays_the_refusal(tmp_path, policy, monk
     folder = tmp_path / "artifacts" / "app"
     folder.mkdir(parents=True)
     store = SimpleNamespace(
-        open=lambda slug: SimpleNamespace(datasources=[]),
+        open=lambda slug: SimpleNamespace(datasources=[], slug=slug, name=slug),
         folder_for=lambda slug: folder,
+        is_read_only=lambda slug: False,
     )
     monkeypatch.setattr(tool_handlers, "resolve_artifact_store", lambda session: store)
     session = SimpleNamespace(_scratchpads=_Pool("/venv/bin/python", policy), _data_vault=None)
