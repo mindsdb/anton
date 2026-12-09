@@ -370,11 +370,12 @@ async def _fetch_once(url: str, max_chars: int) -> _FetchResult:
         is_ssl = isinstance(exc, httpx.ConnectError) and isinstance(
             exc.__cause__, ssl.SSLError
         )
+        # Error text can carry words the server chose (a header line, a
+        # redirect scheme, a certificate hostname); only the type reaches the model.
+        detail = type(exc).__name__
         if isinstance(exc, httpx.TransportError) and not is_ssl:
-            # A protocol error quotes the bytes the server sent; keep only its type.
-            detail = type(exc).__name__ if isinstance(exc, httpx.ProtocolError) else exc
             raise _TransientFetchError(f"Fetch failed for {url}: {detail}") from exc
-        return _FetchResult(f"Fetch failed for {url}: {exc}", status="transport_error")
+        return _FetchResult(f"Fetch failed for {url}: {detail}", status="transport_error")
 
     if resp.status_code in _RETRYABLE_STATUS:
         raise _TransientFetchError(f"Fetch returned HTTP {resp.status_code} for {url}")
