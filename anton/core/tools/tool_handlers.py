@@ -2830,9 +2830,18 @@ async def handle_list_artifacts(
     else:
         artifacts, unmatched = store.list(), []
     root = Path(store.root).absolute()
+    staged = {artifact.slug for artifact in artifacts if store.is_staged(artifact.slug)}
+    groups = [(root, artifacts)]
+    if staged:
+        # New artifacts wait in the conversation's staging folder until the turn ends.
+        groups = [
+            (Path(store.staging_root).absolute(), [a for a in artifacts if a.slug in staged]),
+            (root, [a for a in artifacts if a.slug not in staged]),
+        ]
+    read_only = frozenset(artifact.slug for artifact in artifacts if store.is_read_only(artifact.slug))
     # Tier 1: a listing was produced. No artifacts, or unmatched keys, is still
     # a correct answer, not a failure.
-    return ToolOutcome(content=render_listing([(root, artifacts)], fields, unmatched), ok=True)
+    return ToolOutcome(content=render_listing(groups, fields, unmatched, read_only=read_only), ok=True)
 
 
 async def handle_inspect_artifact(
