@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-import httpx
+import httpx2 as httpx
 import openai
 import pytest
 
@@ -248,6 +248,39 @@ def test_swe_edit_file_exact_replace_all_and_mismatch(tmp_path):
 
     out4 = _edit_file_blocking(target=target, cwd=tmp_path, raw_path="app.py", old_string="y = 999", new_string="y = 0", replace_all=False)
     assert "Error:" in out4.content and "y = 42" in out4.content
+
+
+def test_swe_edit_file_preserves_crlf_when_single_line_match_expands(tmp_path):
+    from anton.core.tools.swe_bash import _edit_file_blocking
+
+    target = tmp_path / "crlf.txt"
+    target.write_bytes(b"one\r\ntwo\r\n")
+    out = _edit_file_blocking(target=target, cwd=tmp_path, raw_path="crlf.txt", old_string="two", new_string="two\nthree", replace_all=False)
+    assert "Error:" not in out.content
+    assert target.read_bytes() == b"one\r\ntwo\r\nthree\r\n"
+
+
+def test_swe_edit_file_replace_all_reports_first_ten_lines(tmp_path):
+    from anton.core.tools.swe_bash import _edit_file_blocking
+
+    target = tmp_path / "many.txt"
+    target.write_text("x\n" * 25, encoding="utf-8")
+    out = _edit_file_blocking(target=target, cwd=tmp_path, raw_path="many.txt", old_string="x", new_string="y", replace_all=True)
+    assert "25 replacements" in out.content
+    assert "(+15 more)" in out.content
+    assert target.read_text(encoding="utf-8") == "y\n" * 25
+
+
+@pytest.mark.asyncio
+async def test_swe_bash_does_not_spin_after_output_eof(tmp_path):
+    import time
+
+    session = SimpleNamespace(_workspace=SimpleNamespace(base=tmp_path))
+    cpu_before = time.process_time()
+    out = await handle_swe_bash(session, {"command": "exec >/dev/null 2>&1; sleep 1.5", "timeout_s": 10})
+    cpu_used = time.process_time() - cpu_before
+    assert out.ok is not None
+    assert cpu_used < 0.75
 
 
 def test_swe_pacing_wall_clock_and_true_stall(monkeypatch, tmp_path):

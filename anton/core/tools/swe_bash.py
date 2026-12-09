@@ -508,6 +508,14 @@ def _run_bash_blocking(
                     break
                 wait_slice = min(0.05, remaining_drain)
 
+            if eof_reached:
+                # An EOF descriptor stays readable; don't spin on it while the
+                # process is still alive (e.g. output redirected away).
+                if proc.poll() is not None:
+                    break
+                time.sleep(wait_slice)
+                continue
+
             try:
                 ready, _, _ = select.select([fd], [], [], wait_slice)
             except (OSError, ValueError):
@@ -942,6 +950,14 @@ def _edit_file_blocking(
         if crlf_old in text:
             match_old = crlf_old
             match_new = new_string.replace("\n", "\r\n")
+    elif (
+        "\r\n" in text
+        and "\r" not in new_string
+        and "\n" not in text.replace("\r\n", "")
+    ):
+        # Verbatim single-line match in a pure-CRLF file: keep the file's
+        # line endings when the replacement introduces new lines.
+        match_new = new_string.replace("\n", "\r\n")
 
     positions: list[int] = []
     search_from = 0
@@ -985,7 +1001,9 @@ def _edit_file_blocking(
 
     first_pos = positions[0]
     first_start_line = text.count("\n", 0, first_pos) + 1
-    orig_line_nums = [text.count("\n", 0, p) + 1 for p in positions]
+    # Only the first ten line numbers are displayed; computing all of them
+    # would rescan the file prefix per match (quadratic for large replace_all).
+    orig_line_nums = [text.count("\n", 0, p) + 1 for p in positions[:10]]
 
     if replace_all:
         updated = text.replace(match_old, match_new)
@@ -1018,8 +1036,8 @@ def _edit_file_blocking(
         header = f"Edited {target} (1 replacement at {loc}; file now {len(new_file_lines)} lines):"
     else:
         shown_lines = ", ".join(str(n) for n in orig_line_nums[:10])
-        if len(orig_line_nums) > 10:
-            shown_lines += f", ... (+{len(orig_line_nums) - 10} more)"
+        if len(positions) > 10:
+            shown_lines += f", ... (+{len(positions) - 10} more)"
         header = (
             f"Edited {target} ({count} replacements starting at original lines {shown_lines}; "
             f"file now {len(new_file_lines)} lines). First edit context:"
