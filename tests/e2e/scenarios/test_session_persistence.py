@@ -40,7 +40,7 @@ def test_sessions_subcommand_lists_session(cfg, stub, tmp_path):
     assert_output(result, "create a session")
 
     result = run_anton(["--folder", str(tmp_path), "session", session_id], [],
-                       env=base_env(stub, memory_enabled=True), timeout=cfg.timeout(10))
+                       env=env, timeout=cfg.timeout(10))
     assert_exit_ok(result)
     assert_output(result, f"Session:  {session_id}")
     assert_output(result, "Turns:    1")

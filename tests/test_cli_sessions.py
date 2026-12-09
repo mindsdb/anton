@@ -17,6 +17,8 @@ from anton.channel.theme import build_rich_theme
 from anton.config.settings import AntonSettings
 from anton.memory.history_store import HistoryStore, format_local_time
 
+_SID = "20261208_141530"
+_STARTED = format_local_time(datetime(2026, 12, 8, 14, 15, 30, tzinfo=timezone.utc))
 _LAST = datetime(2026, 12, 9, 10, 42, tzinfo=timezone.utc)
 
 
@@ -31,9 +33,8 @@ def _settings(tmp_path: Path) -> AntonSettings:
 
 
 def _save(tmp_path: Path, session_id: str, history: list[dict]) -> None:
-    episodes = tmp_path / ".anton" / "episodes"
-    HistoryStore(episodes).save(session_id, history)
-    path = episodes / f"{session_id}_history.json"
+    HistoryStore.for_workspace(tmp_path).save(session_id, history)
+    path = tmp_path / ".anton" / "episodes" / f"{session_id}_history.json"
     os.utime(path, (_LAST.timestamp(), _LAST.timestamp()))
 
 
@@ -49,7 +50,7 @@ def _ctx(tmp_path: Path) -> SimpleNamespace:
 
 
 def test_sessions_lists_chat_history(tmp_path, out):
-    _save(tmp_path, "20261208_141530", [
+    _save(tmp_path, _SID, [
         {"role": "user", "content": "Load [bold]sales.csv"},
         {"role": "assistant", "content": "done"},
         {"role": "user", "content": "now chart it"},
@@ -58,9 +59,8 @@ def test_sessions_lists_chat_history(tmp_path, out):
     cli_mod.list_sessions(_ctx(tmp_path))
 
     text = out.getvalue()
-    assert "20261208_141530" in text
-    started = format_local_time(datetime(2026, 12, 8, 14, 15, 30, tzinfo=timezone.utc))
-    assert started in text
+    assert _SID in text
+    assert _STARTED in text
     assert format_local_time(_LAST) in text
     # Rich markup in user text is printed literally.
     assert "Load [bold]sales.csv" in text
@@ -73,19 +73,18 @@ def test_sessions_empty_workspace(tmp_path, out):
 
 def test_session_shows_times_turns_and_task(tmp_path, out):
     first = "Build a dashboard of monthly revenue by region " * 4
-    _save(tmp_path, "20261208_141530", [
+    _save(tmp_path, _SID, [
         {"role": "user", "content": first},
         {"role": "assistant", "content": "ok"},
         {"role": "user", "content": "thanks"},
     ])
 
-    cli_mod.show_session(_ctx(tmp_path), "20261208_141530")
+    cli_mod.show_session(_ctx(tmp_path), _SID)
 
     lines = out.getvalue().splitlines()
-    started = format_local_time(datetime(2026, 12, 8, 14, 15, 30, tzinfo=timezone.utc))
     assert lines[:4] == [
-        "Session:  20261208_141530",
-        f"Started:  {started}",
+        f"Session:  {_SID}",
+        f"Started:  {_STARTED}",
         f"Last:     {format_local_time(_LAST)}",
         "Turns:    2",
     ]
@@ -95,9 +94,9 @@ def test_session_shows_times_turns_and_task(tmp_path, out):
     assert first.startswith(task[:-3])
 
 
-@pytest.mark.parametrize("session_id", ["20990101_000000", "../episodes/20261208_141530"])
+@pytest.mark.parametrize("session_id", ["20990101_000000", f"../episodes/{_SID}"])
 def test_session_not_found(tmp_path, out, session_id):
-    _save(tmp_path, "20261208_141530", [{"role": "user", "content": "hi"}])
+    _save(tmp_path, _SID, [{"role": "user", "content": "hi"}])
 
     with pytest.raises(typer.Exit) as exc:
         cli_mod.show_session(_ctx(tmp_path), session_id)

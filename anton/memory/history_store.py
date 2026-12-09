@@ -40,6 +40,15 @@ def is_user_turn(message: dict) -> bool:
     )
 
 
+# The send-time stamp `anton.core.session._stamp_user_content` puts on user turns.
+USER_STAMP_RE = re.compile(r"^\[\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}\]\s*")
+
+
+def strip_user_stamp(text: str) -> str:
+    """Drop the leading send-time stamp from a user turn's text."""
+    return USER_STAMP_RE.sub("", text, count=1)
+
+
 def repair_replayed_tool_ids(history: list[dict]) -> tuple[list[dict], int]:
     """Re-key replayed tool blocks whose id never survived generation.
 
@@ -310,6 +319,14 @@ class HistoryStore:
     def __init__(self, episodes_dir: Path) -> None:
         self._dir = episodes_dir
 
+    @classmethod
+    def for_workspace(cls, workspace_path: Path | str) -> "HistoryStore":
+        """The store the CLI chat loop writes to for this workspace."""
+        return cls(Path(workspace_path) / ".anton" / "episodes")
+
+    def _path(self, session_id: str) -> Path:
+        return self._dir / f"{session_id}{_HISTORY_SUFFIX}"
+
     def save(self, session_id: str, history: list[dict]) -> None:
         """Atomically write history to ``{session_id}_history.json``.
 
@@ -317,7 +334,7 @@ class HistoryStore:
         """
         try:
             self._dir.mkdir(parents=True, exist_ok=True)
-            target = self._dir / f"{session_id}_history.json"
+            target = self._path(session_id)
             fd, tmp = tempfile.mkstemp(
                 dir=str(self._dir), suffix=".tmp", prefix=".hist_"
             )
@@ -336,7 +353,7 @@ class HistoryStore:
 
     def load(self, session_id: str) -> list[dict] | None:
         """Load history for *session_id*.  Returns ``None`` on missing/corrupt."""
-        path = self._dir / f"{session_id}_history.json"
+        path = self._path(session_id)
         if not path.is_file():
             return None
         try:
@@ -423,13 +440,14 @@ class HistoryStore:
     def list_sessions(self, limit: int = 20) -> list[dict]:
         """List recent sessions with history, newest-first.
 
-        Each entry is the dict ``_describe`` returns. Sessions without a
-        user turn and unreadable files are skipped.
+        Each entry is the dict ``_describe`` returns plus ``preview``, the
+        first message cut for the /resume picker. Sessions without a user
+        turn and unreadable files are skipped.
         """
         if not self._dir.is_dir():
             return []
 
-        files = sorted(self._dir.glob("*_history.json"), reverse=True)
+        files = sorted(self._dir.glob(f"*{_HISTORY_SUFFIX}"), reverse=True)
         results: list[dict] = []
         for path in files:
             if len(results) >= limit:
@@ -437,7 +455,7 @@ class HistoryStore:
             info = self._describe(path)
             if info is None:
                 continue
-            info["preview"] = _truncate(info["first_message"], _LIST_PREVIEW_CHARS)
+            info["preview"] = truncate(info["first_message"], _LIST_PREVIEW_CHARS)
             results.append(info)
 
         return results
@@ -448,64 +466,58 @@ class HistoryStore:
         # point outside the episodes directory.
         if not _SESSION_ID_RE.fullmatch(session_id):
             return None
-        return self._describe(self._dir / f"{session_id}_history.json")
+        return self._describe(self._path(session_id))
 
     def count_sessions(self) -> int:
         """Number of stored history files, without reading them."""
         if not self._dir.is_dir():
             return 0
-        return sum(1 for _ in self._dir.glob("*_history.json"))
+        return sum(1 for _ in self._dir.glob(f"*{_HISTORY_SUFFIX}"))
 
     @staticmethod
     def _describe(path: Path) -> dict | None:
         """Metadata of one history file.
 
-        Keys: ``session_id``, ``started_at`` (UTC, parsed from the id, or
-        ``None``), ``last_at`` (UTC file mtime: the file is rewritten after
-        every turn), ``date`` (local start time for display), ``turns`` and
-        ``first_message`` (whitespace-collapsed, not truncated).
+        Keys: ``session_id``, ``date`` (local start time, parsed from the
+        id), ``last_at`` (UTC file mtime: the file is rewritten after every
+        turn), ``turns`` and ``first_message`` (one line, see ``_message_text``).
         """
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
             mtime = path.stat().st_mtime
         except Exception:
             return None
-        if not isinstance(data, list) or not data:
+        if not isinstance(data, list):
             return None
 
         # tool_result replies are not turns
-        turns = sum(1 for m in data if isinstance(m, dict) and is_user_turn(m))
-        if turns == 0:
+        user_turns = [m for m in data if isinstance(m, dict) and is_user_turn(m)]
+        if not user_turns:
             return None
 
-        session_id = path.name.removesuffix("_history.json")
+        session_id = path.name.removesuffix(_HISTORY_SUFFIX)
         try:
             started_at = datetime.strptime(session_id, "%Y%m%d_%H%M%S").replace(
                 tzinfo=timezone.utc
             )
+            date = format_local_time(started_at)
         except ValueError:
-            started_at = None
-
-        first_message = ""
-        for m in data:
-            if isinstance(m, dict) and is_user_turn(m):
-                first_message = _message_text(m.get("content"))
-                break
+            date = session_id
 
         return {
             "session_id": session_id,
-            "started_at": started_at,
+            "date": date,
             "last_at": datetime.fromtimestamp(mtime, tz=timezone.utc),
-            "date": format_local_time(started_at) if started_at else session_id,
-            "turns": turns,
-            "first_message": first_message,
+            "turns": len(user_turns),
+            "first_message": _message_text(user_turns[0].get("content")),
         }
 
 
+_HISTORY_SUFFIX = "_history.json"
 _SESSION_ID_RE = re.compile(r"[A-Za-z0-9_-]+")
-# The send-time stamp anton.core.session._stamp_user_content puts on every user turn.
-_USER_STAMP_RE = re.compile(r"\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}\] ")
 _LIST_PREVIEW_CHARS = 60
+# Enough for any display; a pasted file as the first message is not copied whole.
+_FIRST_MESSAGE_CHARS = 1000
 
 
 def format_local_time(moment: datetime) -> str:
@@ -513,14 +525,15 @@ def format_local_time(moment: datetime) -> str:
     return moment.astimezone().strftime("%Y-%m-%d %H:%M")
 
 
-def _truncate(text: str, limit: int) -> str:
+def truncate(text: str, limit: int) -> str:
+    """*text* cut to *limit* characters, ending in ``...`` when cut."""
     return text if len(text) <= limit else text[: limit - 3] + "..."
 
 
 def _message_text(content) -> str:
-    """What the person typed, on one line, without the send-time stamp.
-
-    Multimodal input gives its first text block.
+    """What the person typed: one line, no send-time stamp, at most
+    ``_FIRST_MESSAGE_CHARS`` characters. Multimodal input gives its first
+    text block.
     """
     text = ""
     if isinstance(content, str):
@@ -530,7 +543,5 @@ def _message_text(content) -> str:
             if isinstance(block, dict) and block.get("type") == "text":
                 text = block.get("text", "")
                 break
-    text = str(text).lstrip()
-    if stamp := _USER_STAMP_RE.match(text):
-        text = text[stamp.end():]
+    text = strip_user_stamp(str(text).lstrip())[:_FIRST_MESSAGE_CHARS]
     return " ".join(text.split())

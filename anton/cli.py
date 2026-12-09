@@ -1827,19 +1827,12 @@ def dashboard(ctx: typer.Context) -> None:
 _SESSION_TASK_CHARS = 80
 
 
-def _history_store(settings):
-    from anton.memory.history_store import HistoryStore
-
-    # anton.chat._chat_loop writes history here, not under memory_dir.
-    return HistoryStore(Path(settings.workspace_path) / ".anton" / "episodes")
-
-
 @app.command("sessions")
 def list_sessions(ctx: typer.Context) -> None:
     """List recent chat sessions of this workspace."""
-    from anton.memory.history_store import format_local_time
+    from anton.memory.history_store import HistoryStore, format_local_time
 
-    sessions = _history_store(_get_settings(ctx)).list_sessions()
+    sessions = HistoryStore.for_workspace(_get_settings(ctx).workspace_path).list_sessions()
     if not sessions:
         console.print("[dim]No sessions found.[/]")
         return
@@ -1858,7 +1851,7 @@ def list_sessions(ctx: typer.Context) -> None:
             s["date"],
             format_local_time(s["last_at"]),
             str(s["turns"]),
-            escape(s["preview"]),
+            escape(s["first_message"]),
         )
 
     console.print(table)
@@ -1870,16 +1863,15 @@ def show_session(
     session_id: str = typer.Argument(..., help="Session ID to display"),
 ) -> None:
     """Show one chat session: start and last message time, turns, task."""
-    from anton.memory.history_store import format_local_time
+    from anton.memory.history_store import HistoryStore, format_local_time, truncate
 
-    session = _history_store(_get_settings(ctx)).get_session(session_id)
+    store = HistoryStore.for_workspace(_get_settings(ctx).workspace_path)
+    session = store.get_session(session_id)
     if session is None:
         console.print(f"[red]Session {escape(session_id)} not found.[/]")
         raise typer.Exit(1)
 
-    task = session["first_message"]
-    if len(task) > _SESSION_TASK_CHARS:
-        task = task[: _SESSION_TASK_CHARS - 3] + "..."
+    task = truncate(session["first_message"], _SESSION_TASK_CHARS)
 
     console.print(f"[bold]Session:[/]  {session['session_id']}")
     console.print(f"[bold]Started:[/]  {session['date']}")

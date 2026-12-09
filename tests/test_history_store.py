@@ -205,7 +205,7 @@ def test_get_session_describes_one_session(store: HistoryStore, episodes_dir: Pa
 
     assert info is not None
     assert info["session_id"] == "20260301_143052"
-    assert info["started_at"] == datetime(2026, 3, 1, 14, 30, 52, tzinfo=timezone.utc)
+    assert info["date"] == format_local_time(datetime(2026, 3, 1, 14, 30, 52, tzinfo=timezone.utc))
     assert info["last_at"] == datetime.fromtimestamp(1_772_400_000, tz=timezone.utc)
     assert info["turns"] == 2
     assert info["first_message"] == "first question"

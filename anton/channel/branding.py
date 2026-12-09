@@ -166,13 +166,7 @@ def render_banner(console: Console, *, animate: bool = True) -> None:
     )
 
 
-def render_dashboard(console: Console, settings: AntonSettings | None = None) -> None:
-    from pathlib import Path
-
-    from anton.config.settings import AntonSettings
-
-    if settings is None:
-        settings = AntonSettings()
+def render_dashboard(console: Console, settings: AntonSettings) -> None:
     tagline = pick_tagline()
 
     _render_robot_static(console)
@@ -187,8 +181,7 @@ def render_dashboard(console: Console, settings: AntonSettings | None = None) ->
     try:
         from anton.memory.history_store import HistoryStore
 
-        episodes_dir = Path(settings.workspace_path) / ".anton" / "episodes"
-        session_count = HistoryStore(episodes_dir).count_sessions()
+        session_count = HistoryStore.for_workspace(settings.workspace_path).count_sessions()
     except Exception:
         pass
 
