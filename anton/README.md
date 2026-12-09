@@ -824,6 +824,7 @@ The Hippocampus handles one scope (global OR project) and is the canonical file-
 | `encode_rule(text, kind, confidence, source)` | `rules.md` under correct `## Always/Never/When` section | Deduplicates. Uses file lock. |
 | `encode_lesson(text, topic, source)` | `lessons.md` + optionally `topics/{slug}.md` | Deduplicates. Append-only with lock. |
 | `rewrite_identity(entries)` | `profile.md` | Full rewrite (atomic via `.tmp` + rename). |
+| `merge_missing_identity(entries)` | `profile.md` | Adds only keys not already present, under the writer lock. |
 
 ### `cortex.py` — Executive Coordinator
 

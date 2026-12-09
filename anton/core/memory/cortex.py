@@ -527,22 +527,8 @@ class Cortex:
         orphaned = [e.text for e in self.project_hc.get_identities()]
         if not orphaned:
             return
-        existing_global_keys = {
-            e.text.split(":", 1)[0].strip().lower()
-            for e in self.global_hc.get_identities()
-            if ":" in e.text
-        }
-        to_migrate = [
-            fact
-            for fact in orphaned
-            if not (
-                ":" in fact
-                and fact.split(":", 1)[0].strip().lower() in existing_global_keys
-            )
-        ]
         try:
-            if to_migrate:
-                self.global_hc.rewrite_identity(to_migrate)
+            self.global_hc.merge_missing_identity(orphaned)
             self.project_hc.clear_identity()
         except OSError as exc:
             # Type name only; the message can quote a path under the person's

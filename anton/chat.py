@@ -1547,7 +1547,17 @@ async def _chat_loop(
 
     project_anton_dir = settings.workspace_path / ".anton"
     if needs_reconsolidation(project_anton_dir):
-        actions = reconsolidate(project_anton_dir)
+        # An interrupted migration resumes on the next launch (in-progress
+        # marker), so a failure here must never stop chat from starting.
+        try:
+            actions = reconsolidate(project_anton_dir)
+        except Exception as exc:
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "memory: legacy migration not finished (%s)", type(exc).__name__
+            )
+            actions = []
         if actions:
             console.print(f"[anton.muted]  Memory migration: {actions[0]}[/]")
 
