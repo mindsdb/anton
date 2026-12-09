@@ -1816,38 +1816,50 @@ def setup_search(ctx: typer.Context) -> None:
 
 
 @app.command("dashboard")
-def dashboard() -> None:
+def dashboard(ctx: typer.Context) -> None:
     """Show the Anton status dashboard."""
     from anton.channel.branding import render_dashboard
 
-    render_dashboard(console)
+    render_dashboard(console, _get_settings(ctx))
+
+
+# Same limit cowork uses for a task title built from the first message.
+_SESSION_TASK_CHARS = 80
+
+
+def _history_store(settings):
+    from anton.memory.history_store import HistoryStore
+
+    # anton.chat._chat_loop writes history here, not under memory_dir.
+    return HistoryStore(Path(settings.workspace_path) / ".anton" / "episodes")
 
 
 @app.command("sessions")
 def list_sessions(ctx: typer.Context) -> None:
-    """List recent sessions."""
-    from anton.memory.store import SessionStore
+    """List recent chat sessions of this workspace."""
+    from anton.memory.history_store import format_local_time
 
-    settings = _get_settings(ctx)
-    memory_dir = Path(settings.memory_dir)
-    store = SessionStore(memory_dir)
-
-    sessions = store.list_sessions()
+    sessions = _history_store(_get_settings(ctx)).list_sessions()
     if not sessions:
         console.print("[dim]No sessions found.[/]")
         return
 
+    # One line per session: on a narrow terminal the task is cut, not wrapped.
     table = Table(title="Recent Sessions")
-    table.add_column("ID", style="anton.cyan")
-    table.add_column("Task")
-    table.add_column("Status")
-    table.add_column("Summary")
+    table.add_column("ID", style="anton.cyan", no_wrap=True)
+    table.add_column("Started", no_wrap=True)
+    table.add_column("Last", no_wrap=True)
+    table.add_column("Turns", justify="right", no_wrap=True)
+    table.add_column("Task", no_wrap=True, overflow="ellipsis")
 
     for s in sessions:
-        preview = s.get("summary_preview") or ""
-        if len(preview) > 60:
-            preview = preview[:60] + "..."
-        table.add_row(s["id"], s.get("task", "")[:50], s.get("status", ""), preview)
+        table.add_row(
+            s["session_id"],
+            s["date"],
+            format_local_time(s["last_at"]),
+            str(s["turns"]),
+            escape(s["preview"]),
+        )
 
     console.print(table)
 
@@ -1857,25 +1869,24 @@ def show_session(
     ctx: typer.Context,
     session_id: str = typer.Argument(..., help="Session ID to display"),
 ) -> None:
-    """Show session details and summary."""
-    from anton.memory.store import SessionStore
+    """Show one chat session: start and last message time, turns, task."""
+    from anton.memory.history_store import format_local_time
 
-    settings = _get_settings(ctx)
-    memory_dir = Path(settings.memory_dir)
-    store = SessionStore(memory_dir)
-
-    session = store.get_session(session_id)
+    session = _history_store(_get_settings(ctx)).get_session(session_id)
     if session is None:
-        console.print(f"[red]Session {session_id} not found.[/]")
+        console.print(f"[red]Session {escape(session_id)} not found.[/]")
         raise typer.Exit(1)
 
-    console.print(f"[bold]Session:[/] {session['id']}")
-    console.print(f"[bold]Task:[/] {session.get('task', 'N/A')}")
-    console.print(f"[bold]Status:[/] {session.get('status', 'N/A')}")
+    task = session["first_message"]
+    if len(task) > _SESSION_TASK_CHARS:
+        task = task[: _SESSION_TASK_CHARS - 3] + "..."
 
-    summary = session.get("summary")
-    if summary:
-        console.print(f"\n[bold]Summary:[/]\n{summary}")
+    console.print(f"[bold]Session:[/]  {session['session_id']}")
+    console.print(f"[bold]Started:[/]  {session['date']}")
+    console.print(f"[bold]Last:[/]     {format_local_time(session['last_at'])}")
+    console.print(f"[bold]Turns:[/]    {session['turns']}")
+    console.print()
+    console.print(f"[bold]Task:[/] {escape(task)}")
 
 
 @app.command("learnings")

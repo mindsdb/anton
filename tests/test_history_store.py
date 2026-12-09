@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
-from anton.memory.history_store import HistoryStore
+from anton.memory.history_store import HistoryStore, format_local_time
 
 
 @pytest.fixture
@@ -146,7 +148,9 @@ def test_list_sessions_date_format(store: HistoryStore) -> None:
     ])
 
     sessions = store.list_sessions()
-    assert sessions[0]["date"] == "2026-03-01 14:30"
+    # The id is UTC; the listing shows local time.
+    expected = format_local_time(datetime(2026, 3, 1, 14, 30, 52, tzinfo=timezone.utc))
+    assert sessions[0]["date"] == expected
 
 
 def test_list_sessions_multimodal_preview(store: HistoryStore) -> None:
@@ -187,3 +191,52 @@ class TestWorkspaceIsolation:
         sessions_a = store_a.list_sessions()
         assert len(sessions_a) == 1
         assert sessions_a[0]["preview"] == "project A session"
+
+
+def test_get_session_describes_one_session(store: HistoryStore, episodes_dir: Path) -> None:
+    store.save("20260301_143052", [
+        {"role": "user", "content": "  first\n  question  "},
+        {"role": "assistant", "content": "answer"},
+        {"role": "user", "content": "second"},
+    ])
+    os.utime(episodes_dir / "20260301_143052_history.json", (1_772_400_000, 1_772_400_000))
+
+    info = store.get_session("20260301_143052")
+
+    assert info is not None
+    assert info["session_id"] == "20260301_143052"
+    assert info["started_at"] == datetime(2026, 3, 1, 14, 30, 52, tzinfo=timezone.utc)
+    assert info["last_at"] == datetime.fromtimestamp(1_772_400_000, tz=timezone.utc)
+    assert info["turns"] == 2
+    assert info["first_message"] == "first question"
+
+
+def test_get_session_missing_or_without_turns(store: HistoryStore) -> None:
+    store.save("20260301_100000", [{"role": "assistant", "content": "only reply"}])
+    assert store.get_session("20260301_100000") is None
+    assert store.get_session("20990101_000000") is None
+
+
+@pytest.mark.parametrize("session_id", ["../20260301_100000", "a/b", "", "x.json"])
+def test_get_session_rejects_ids_that_are_not_plain_tokens(
+    store: HistoryStore, session_id: str
+) -> None:
+    store.save("20260301_100000", [{"role": "user", "content": "hi"}])
+    assert store.get_session(session_id) is None
+
+
+def test_count_sessions(store: HistoryStore, tmp_path: Path) -> None:
+    assert HistoryStore(tmp_path / "nonexistent").count_sessions() == 0
+    for i in range(3):
+        store.save(f"20260301_10000{i}", [{"role": "user", "content": "hi"}])
+    assert store.count_sessions() == 3
+
+
+def test_first_message_drops_the_send_time_stamp(store: HistoryStore) -> None:
+    store.save("20260301_100000", [
+        {"role": "user", "content": "[2026-03-01 10:00] load sales.csv"},
+        {"role": "assistant", "content": "ok"},
+    ])
+
+    assert store.get_session("20260301_100000")["first_message"] == "load sales.csv"
+    assert store.list_sessions()[0]["preview"] == "load sales.csv"

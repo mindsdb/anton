@@ -26,10 +26,25 @@ def test_sessions_subcommand_lists_session(cfg, stub, tmp_path):
     run_anton(["--folder", str(tmp_path)], ["create a session", "exit"],
               env=base_env(stub, memory_enabled=True), timeout=cfg.timeout(20))
 
+    history_files = find_history_files(tmp_path)
+    assert len(history_files) == 1, "No history file to list"
+    session_id = history_files[0].name.removesuffix("_history.json")
+
+    env = base_env(stub, memory_enabled=True)
+    # Wide enough that the table does not cut the task column.
+    env["COLUMNS"] = "200"
     result = run_anton(["--folder", str(tmp_path), "sessions"], [],
+                       env=env, timeout=cfg.timeout(10))
+    assert_exit_ok(result)
+    assert_output(result, session_id)
+    assert_output(result, "create a session")
+
+    result = run_anton(["--folder", str(tmp_path), "session", session_id], [],
                        env=base_env(stub, memory_enabled=True), timeout=cfg.timeout(10))
     assert_exit_ok(result)
-    assert len((result.stdout + result.stderr).strip()) > 0, "Sessions command produced no output"
+    assert_output(result, f"Session:  {session_id}")
+    assert_output(result, "Turns:    1")
+    assert_output(result, "Task: create a session")
 
 
 def test_history_file_contains_correct_messages(cfg, stub, tmp_path):

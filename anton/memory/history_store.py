@@ -9,6 +9,7 @@ from __future__ import annotations
 import ast
 import json
 import os
+import re
 import tempfile
 import uuid
 from datetime import datetime, timezone
@@ -422,8 +423,8 @@ class HistoryStore:
     def list_sessions(self, limit: int = 20) -> list[dict]:
         """List recent sessions with history, newest-first.
 
-        Returns a list of dicts with keys:
-        ``session_id``, ``date``, ``turns``, ``preview``.
+        Each entry is the dict ``_describe`` returns. Sessions without a
+        user turn and unreadable files are skipped.
         """
         if not self._dir.is_dir():
             return []
@@ -433,51 +434,103 @@ class HistoryStore:
         for path in files:
             if len(results) >= limit:
                 break
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-            except Exception:
+            info = self._describe(path)
+            if info is None:
                 continue
-            if not isinstance(data, list) or not data:
-                continue
-
-            session_id = path.stem.removesuffix("_history")
-
-            # Count user turns (tool_result replies are not turns)
-            turns = sum(1 for m in data if is_user_turn(m))
-            if turns == 0:
-                continue
-
-            # Extract date from session_id (format: YYYYMMDD_HHMMSS)
-            try:
-                dt = datetime.strptime(session_id, "%Y%m%d_%H%M%S").replace(
-                    tzinfo=timezone.utc
-                )
-                date_str = dt.strftime("%Y-%m-%d %H:%M")
-            except ValueError:
-                date_str = session_id
-
-            # First user message as preview
-            preview = ""
-            for m in data:
-                if m.get("role") == "user":
-                    content = m.get("content", "")
-                    if isinstance(content, str):
-                        preview = content.strip()
-                    elif isinstance(content, list):
-                        # Multimodal content — find first text block
-                        for block in content:
-                            if isinstance(block, dict) and block.get("type") == "text":
-                                preview = block.get("text", "").strip()
-                                break
-                    break
-            if len(preview) > 60:
-                preview = preview[:57] + "..."
-
-            results.append({
-                "session_id": session_id,
-                "date": date_str,
-                "turns": turns,
-                "preview": preview,
-            })
+            info["preview"] = _truncate(info["first_message"], _LIST_PREVIEW_CHARS)
+            results.append(info)
 
         return results
+
+    def get_session(self, session_id: str) -> dict | None:
+        """Describe one session, or ``None`` if it is missing or has no turns."""
+        # The id becomes part of a file name; anything but a plain token could
+        # point outside the episodes directory.
+        if not _SESSION_ID_RE.fullmatch(session_id):
+            return None
+        return self._describe(self._dir / f"{session_id}_history.json")
+
+    def count_sessions(self) -> int:
+        """Number of stored history files, without reading them."""
+        if not self._dir.is_dir():
+            return 0
+        return sum(1 for _ in self._dir.glob("*_history.json"))
+
+    @staticmethod
+    def _describe(path: Path) -> dict | None:
+        """Metadata of one history file.
+
+        Keys: ``session_id``, ``started_at`` (UTC, parsed from the id, or
+        ``None``), ``last_at`` (UTC file mtime: the file is rewritten after
+        every turn), ``date`` (local start time for display), ``turns`` and
+        ``first_message`` (whitespace-collapsed, not truncated).
+        """
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            mtime = path.stat().st_mtime
+        except Exception:
+            return None
+        if not isinstance(data, list) or not data:
+            return None
+
+        # tool_result replies are not turns
+        turns = sum(1 for m in data if isinstance(m, dict) and is_user_turn(m))
+        if turns == 0:
+            return None
+
+        session_id = path.name.removesuffix("_history.json")
+        try:
+            started_at = datetime.strptime(session_id, "%Y%m%d_%H%M%S").replace(
+                tzinfo=timezone.utc
+            )
+        except ValueError:
+            started_at = None
+
+        first_message = ""
+        for m in data:
+            if isinstance(m, dict) and is_user_turn(m):
+                first_message = _message_text(m.get("content"))
+                break
+
+        return {
+            "session_id": session_id,
+            "started_at": started_at,
+            "last_at": datetime.fromtimestamp(mtime, tz=timezone.utc),
+            "date": format_local_time(started_at) if started_at else session_id,
+            "turns": turns,
+            "first_message": first_message,
+        }
+
+
+_SESSION_ID_RE = re.compile(r"[A-Za-z0-9_-]+")
+# The send-time stamp anton.core.session._stamp_user_content puts on every user turn.
+_USER_STAMP_RE = re.compile(r"\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}\] ")
+_LIST_PREVIEW_CHARS = 60
+
+
+def format_local_time(moment: datetime) -> str:
+    """``YYYY-MM-DD HH:MM`` in the machine's local time zone."""
+    return moment.astimezone().strftime("%Y-%m-%d %H:%M")
+
+
+def _truncate(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def _message_text(content) -> str:
+    """What the person typed, on one line, without the send-time stamp.
+
+    Multimodal input gives its first text block.
+    """
+    text = ""
+    if isinstance(content, str):
+        text = content
+    elif isinstance(content, list):
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "text":
+                text = block.get("text", "")
+                break
+    text = str(text).lstrip()
+    if stamp := _USER_STAMP_RE.match(text):
+        text = text[stamp.end():]
+    return " ".join(text.split())
