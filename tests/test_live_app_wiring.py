@@ -903,7 +903,7 @@ async def test_a_cell_that_edits_a_running_app_relaunches_it(tmp_path, policy, l
     (folder / "metadata.json").write_text("{}", encoding="utf-8")
     (folder / "static" / "index.html").write_text("v1", encoding="utf-8")
     (folder / "prd.md").write_text("p", encoding="utf-8")
-    store = SimpleNamespace(root=root)
+    store = ArtifactStore(root)
     before = tool_handlers.snapshot_existing_artifacts(store)
     (folder / "static" / "index.html").write_text("version two", encoding="utf-8")
     asked: list[list[str]] = []
@@ -930,7 +930,7 @@ async def test_a_cell_that_edits_only_the_prd_relaunches_nothing(tmp_path, polic
     folder.mkdir(parents=True)
     (folder / "metadata.json").write_text("{}", encoding="utf-8")
     (folder / "prd.md").write_text("p", encoding="utf-8")
-    store = SimpleNamespace(root=root)
+    store = ArtifactStore(root)
     before = tool_handlers.snapshot_existing_artifacts(store)
     (folder / "prd.md").write_text("a longer prd", encoding="utf-8")
     asked: list[list[str]] = []
@@ -1098,7 +1098,7 @@ async def test_a_put_back_whose_read_after_fails_still_relaunches_the_cells_own_
 async def test_a_cell_inside_a_generation_leaves_its_app_alone(tmp_path, policy, live_apps_on, monkeypatch):
     root = tmp_path / "artifacts"
     slug, folder = _running_app(root)
-    store = SimpleNamespace(root=root)
+    store = ArtifactStore(root)
     before = tool_handlers.snapshot_existing_artifacts(store)
     (folder / "static" / "index.html").write_text("half written", encoding="utf-8")
     asked: list[list[str]] = []

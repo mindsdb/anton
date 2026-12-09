@@ -301,10 +301,9 @@ class TurnPages:
         link, never past `render_check.MAX_PAGE_BYTES`; None when it can't
         be read so. Blocks on a file read: call it off the event loop."""
         try:
-            return read_bytes_nofollow(
-                store.root, store.root / key.slug / key.page, limit=render_check.MAX_PAGE_BYTES
-            )
-        except OSError:
+            root, folder = store.root_for(key.slug)
+            return read_bytes_nofollow(root, folder / key.page, limit=render_check.MAX_PAGE_BYTES)
+        except (OSError, ValueError):
             return None
 
     def _on_disk_is(self, key: PageKey, store, data: bytes) -> bool:
@@ -312,9 +311,10 @@ class TurnPages:
         read (`read_current`) only when its `lstat` size matches; a page
         that can't be stat'ed or read differs. Blocks on file I/O."""
         try:
-            if os.lstat(store.root / key.slug / key.page).st_size != len(data):
+            _root, folder = store.root_for(key.slug)
+            if os.lstat(folder / key.page).st_size != len(data):
                 return False
-        except OSError:
+        except (OSError, ValueError):
             return False
         return self.read_current(key, store) == data
 
@@ -322,8 +322,9 @@ class TurnPages:
         """Write DATA over KEY's page through a rename that never follows a
         link. Whether it did; a failure is logged."""
         try:
-            replace_bytes_nofollow(store.root, store.root / key.slug / key.page, data)
-        except OSError:
+            root, folder = store.root_for(key.slug)
+            replace_bytes_nofollow(root, folder / key.page, data)
+        except (OSError, ValueError):
             _log.warning("could not put %s/%s back", key.slug, key.page, exc_info=True)
             return False
         return True

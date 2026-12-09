@@ -232,23 +232,21 @@ class ArtifactsSnapshot(NamedTuple):
 
 
 def read_artifacts_snapshot(*, store) -> ArtifactsSnapshot:
-    """The artifacts folder as it stands now. An entry whose stat fails (a
-    folder at mode 0, EIO, a stale NFS handle) is skipped and named in
-    `unreadable`, so one such entry cannot stop every cell in the project.
-    Raises OSError when the artifacts folder itself cannot be read."""
-    root = store.root
-    if not root.is_dir():
-        return ArtifactsSnapshot(folders={}, unreadable=frozenset())
+    """The artifact folders as they stand now, new artifacts in the staging
+    folder included. An entry whose stat fails (a folder at mode 0, EIO, a
+    stale NFS handle) is skipped and named in `unreadable`, so one such entry
+    cannot stop every cell in the project. Raises OSError when the artifacts
+    folder itself cannot be read."""
     folders: dict[str, ArtifactFiles] = {}
     unreadable: set[str] = set()
-    for child in root.iterdir():
+    for slug, folder in store.iter_folders():
         try:
-            is_artifact = child.is_dir() and (child / "metadata.json").is_file()
+            is_artifact = (folder / "metadata.json").is_file()
         except OSError:
-            unreadable.add(child.name)
+            unreadable.add(slug)
             continue
         if is_artifact:
-            folders[child.name] = _artifact_files(child)
+            folders[slug] = _artifact_files(folder)
     return ArtifactsSnapshot(folders=folders, unreadable=frozenset(unreadable))
 
 
@@ -487,7 +485,7 @@ class _ChangedPage:
     size: int
 
     def key(self, store) -> PageKey:
-        return PageKey(slug=self.slug, page=self.path.relative_to(store.root / self.slug).as_posix())
+        return PageKey(slug=self.slug, page=self.path.relative_to(store.folder_for(self.slug)).as_posix())
 
 
 def _primary_name(store, slug: str) -> str | None:
@@ -980,7 +978,10 @@ def lint_changed_artifact_files(
         if files is None or files == files_before:
             continue
 
-        artifact_dir = store.root / slug
+        try:
+            artifact_dir = store.folder_for(slug)
+        except ValueError:
+            continue  # a folder linked from outside the root is not checked
         for rel, stamp in files.stamps.items():
             path = artifact_dir / rel
             if path.suffix.lower() == ".html":
@@ -2874,8 +2875,7 @@ async def handle_inspect_artifact(
         )
     # Tier 1: the page files were read. "Nothing reported yet" is a correct
     # answer, not a failure; the refusals above are tier 2 (a retry cannot help).
-    root = Path(store.root).absolute()
-    return ToolOutcome(content=render_inspection(artifact, root / artifact.slug), ok=True)
+    return ToolOutcome(content=render_inspection(artifact, Path(store.folder_for(artifact.slug)).absolute()), ok=True)
 
 
 async def handle_recall(session: ChatSession, tc_input: dict) -> str:
