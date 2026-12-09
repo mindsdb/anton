@@ -73,6 +73,21 @@ async def test_match_by_title_ignores_case_and_accepts_the_slug_without_its_id(s
     assert "id: " in out.content
 
 
+@pytest.mark.parametrize(("title", "query", "other_title"), [
+    ("月次報告", "月次報告", "週次報告"),
+    ("月次報告📈", "月次報告📈", "月次報告📉"),
+    ("Report 月次", "report 月次", "Report 週次"),
+    ("Отчёт", "ОТЧЕ\u0308Т", "Отчет"),
+])
+async def test_unicode_title_returns_only_the_existing_artifact(session, title, query, other_title):
+    slug = await _create(session, title)
+    await _create(session, other_title)
+
+    out = await handle_list_artifacts(session, {"match": [query]})
+
+    assert [line for line in out.content.splitlines() if line.startswith("## ")] == [f"## {slug}"]
+
+
 async def test_match_by_slug_or_id_is_still_exact(session):
     from anton.core.artifacts import ArtifactStore
 

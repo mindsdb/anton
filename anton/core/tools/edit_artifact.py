@@ -30,6 +30,7 @@ import asyncio
 import contextlib
 import logging
 import re
+import unicodedata
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -138,17 +139,20 @@ def _resolve(store, key: str):
 
 
 def named(store, key: str):
-    """(matches, every artifact) for `key` as a name: an artifact whose name or slug without the id suffix
-    has the same words, else one whose name's words all appear in `key` (or the reverse). Metadata only,
-    not reconciled against disk.
+    """Prefer a full title match, then matching title or slug words, then a subset of title words.
+    Return (matches, every artifact) using metadata only, without reconciling against disk.
     """
-    def words(text: str) -> list[str]:
-        return [w for w in re.split(r"[^0-9a-z]+", text.casefold()) if w]
+    def folded(text: str) -> str:
+        return unicodedata.normalize("NFC", text.casefold())
 
-    wanted = words(key)
-    if not wanted or not store.root.is_dir():
+    def words(text: str) -> list[str]:
+        return re.findall(r"[^\W_]+", text)
+
+    title = folded(key)
+    if not title or not store.root.is_dir():
         return [], []
-    exact, loose, everything = [], [], []
+    wanted = words(title)
+    titles, exact, loose, everything = [], [], [], []
     for child in sorted(store.root.iterdir()):
         if not child.is_dir() or child.name.startswith("."):
             continue
@@ -156,14 +160,20 @@ def named(store, key: str):
         if meta is None:
             continue
         everything.append(meta)
-        name = words(meta.name)
-        base = words(child.name.rsplit("-", 1)[0])
+        name_title = folded(meta.name)
+        if name_title == title:
+            titles.append(meta)
+            continue
+        if not wanted:
+            continue
+        name = words(name_title)
+        base = words(folded(child.name.rsplit("-", 1)[0]))
         if wanted in (name, base):
             exact.append(meta)
         elif name and (set(name) <= set(wanted) or set(wanted) <= set(name)):
             # "the Customer Survey Results report" for "Customer Survey Results"
             loose.append(meta)
-    return exact or loose, everything
+    return titles or exact or loose, everything
 
 
 async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
