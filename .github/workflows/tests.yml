@@ -158,7 +158,7 @@ jobs:
         run: uv python install 3.12
       - name: Check PowerShell release installation
         run: uv run --locked --group dev pytest tests/test_release_installers.py -k powershell -v
-      - name: Check a cell's environment on Windows
+      - name: Run the Windows tests
         run: uv run --locked --group dev pytest tests/windows/ -v -rs
 
   # Each caller's terminal check. pr-tests.yml selects the staging run's
