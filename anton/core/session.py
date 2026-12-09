@@ -443,6 +443,7 @@ def _discarded_tool_call_events(tc: ToolCall, reason: str | None = None) -> list
 
 
 if TYPE_CHECKING:
+    from pathlib import Path
     from rich.console import Console
     from anton.context.self_awareness import SelfAwarenessContext
     from anton.chat_ui import EscapeWatcher
@@ -2160,6 +2161,10 @@ class ChatSessionConfig:
     # after its own checks; None or "unavailable" counts as unverified, never
     # as passed. None (the default) asks no preview.
     preview_checker: "Callable[[str, float], Awaitable[dict | None]] | None" = None
+    # The conversation's staging folder when the project's shared artifacts
+    # folder is read-only for this turn: new artifacts are created there
+    # (`anton/core/artifacts/staging.py`). None creates them in place.
+    artifact_staging_root: "Path | None" = None
 
 
 class ChatSession:
@@ -2195,6 +2200,7 @@ class ChatSession:
         # session stays decoupled from the host's settings shape.
         self._settings = config.settings
         self._preview_checker = config.preview_checker
+        self._artifact_staging_root = config.artifact_staging_root
         self._max_tool_rounds = s.max_tool_rounds
         self._max_continuations = s.max_continuations
         self._scheduled_run = config.scheduled_run

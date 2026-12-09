@@ -1054,6 +1054,11 @@ def build_cloud_chat_session(
     artifacts_root = resolve_trusted_artifacts_root()
     if artifacts_root is not None:
         settings.artifacts_dir = str(artifacts_root)
+    # A read-only shared root (the controller mounts each of the user's own
+    # artifacts writable inside it) sends new artifacts to the staging folder.
+    from anton.core.artifacts.staging import cloud_staging_root
+
+    artifact_staging_root = cloud_staging_root()
     settings.resolve_workspace(str(base))
     if request.model:
         settings.planning_model = request.model
@@ -1252,6 +1257,7 @@ def build_cloud_chat_session(
         console=None,                       # headless
         elicitor=elicitor,                  # interactive turns only; None = no ask_user
         preview_checker=preview_checker,    # requests with preview_checks only; None = unverified
+        artifact_staging_root=artifact_staging_root,  # None: new artifacts go to the shared root
         # Whether cowork renders a tool's message to the user (UI turns do,
         # channel turns do not); only the request can say.
         tool_messages=request.tool_messages,

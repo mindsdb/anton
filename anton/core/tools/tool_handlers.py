@@ -119,6 +119,13 @@ async def _fire_post_execute(session: "ChatSession", cell: Cell) -> None:
             )
 
 
+def artifact_staging_root_of(session: "ChatSession") -> Path | None:
+    """The session's staging folder for new artifacts; None without one, and
+    for the partial sessions hosts and tests pass."""
+    root = getattr(session, "_artifact_staging_root", None)
+    return root if isinstance(root, Path) else None
+
+
 def resolve_artifact_store(session: "ChatSession"):
     """Return the artifact store rooted at the session's workspace.
 
@@ -130,7 +137,11 @@ def resolve_artifact_store(session: "ChatSession"):
     if workspace is None:
         return None
     from anton.core.artifacts import ArtifactStore
-    return ArtifactStore(workspace.artifacts_dir, policy=read_policy_of(getattr(session, "_scratchpads", None)))
+    return ArtifactStore(
+        workspace.artifacts_dir,
+        policy=read_policy_of(getattr(session, "_scratchpads", None)),
+        staging_root=artifact_staging_root_of(session),
+    )
 
 
 def _track_artifact(session: "ChatSession", store, slug: str, *, summary: str = "") -> None:
