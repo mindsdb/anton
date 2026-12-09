@@ -1,9 +1,31 @@
 from __future__ import annotations
 
 import json
+import os
+import sys
+import tempfile
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
+
+from anton.utils.filelock import exclusive_lock
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 class SessionStore:
@@ -13,6 +35,10 @@ class SessionStore:
         self._sessions_dir = base_dir / "sessions"
         self._sessions_dir.mkdir(parents=True, exist_ok=True)
         self._index_path = self._sessions_dir / "index.json"
+        self._index_lock_path = self._sessions_dir / ".index.lock"
+
+    def _index_lock(self):
+        return exclusive_lock(self._index_lock_path)
 
     def _read_index(self) -> list[dict]:
         if self._index_path.exists():
@@ -20,7 +46,14 @@ class SessionStore:
         return []
 
     def _write_index(self, index: list[dict]) -> None:
-        self._index_path.write_text(json.dumps(index, indent=2))
+        _atomic_write_text(self._index_path, json.dumps(index, indent=2))
+
+    def _update_index(self, mutator: Callable[[list[dict]], None]) -> None:
+        """Atomically read-modify-write index.json under exclusive process+file locks."""
+        with self._index_lock():
+            index = self._read_index()
+            mutator(index)
+            self._write_index(index)
 
     async def start_session(self, task: str) -> str:
         session_id = uuid.uuid4().hex[:12]
@@ -34,22 +67,20 @@ class SessionStore:
             "started_at": time.time(),
             "completed_at": None,
         }
-        (session_dir / "meta.json").write_text(json.dumps(meta, indent=2))
+        _atomic_write_text(session_dir / "meta.json", json.dumps(meta, indent=2))
 
         # Append task entry to transcript
         await self.append(session_id, {"type": "task", "content": task})
 
-        # Update index
-        index = self._read_index()
-        index.append({
+        # Update index atomically
+        self._update_index(lambda index: index.append({
             "id": session_id,
             "task": task,
             "status": "running",
             "started_at": meta["started_at"],
             "completed_at": None,
             "summary_preview": None,
-        })
-        self._write_index(index)
+        }))
 
         return session_id
 
@@ -61,8 +92,19 @@ class SessionStore:
             entry["ts"] = time.time()
 
         line = json.dumps(entry) + "\n"
-        with open(transcript_path, "a") as f:
-            f.write(line)
+        with open(transcript_path, "a", encoding="utf-8") as f:
+            if sys.platform != "win32":
+                import fcntl
+
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+                try:
+                    f.write(line)
+                    f.flush()
+                finally:
+                    fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+            else:
+                f.write(line)
+                f.flush()
 
     async def complete_session(self, session_id: str, summary: str) -> None:
         session_dir = self._sessions_dir / session_id
@@ -73,23 +115,24 @@ class SessionStore:
         meta = json.loads(meta_path.read_text())
         meta["status"] = "completed"
         meta["completed_at"] = now
-        meta_path.write_text(json.dumps(meta, indent=2))
+        _atomic_write_text(meta_path, json.dumps(meta, indent=2))
 
         # Write summary.md
-        (session_dir / "summary.md").write_text(summary)
+        _atomic_write_text(session_dir / "summary.md", summary)
 
         # Append completion entry to transcript
         await self.append(session_id, {"type": "complete", "summary": summary})
 
-        # Update index
-        index = self._read_index()
-        for entry in index:
-            if entry["id"] == session_id:
-                entry["status"] = "completed"
-                entry["completed_at"] = now
-                entry["summary_preview"] = summary[:200]
-                break
-        self._write_index(index)
+        # Update index atomically
+        def _mark_complete(index: list[dict]) -> None:
+            for entry in index:
+                if entry["id"] == session_id:
+                    entry["status"] = "completed"
+                    entry["completed_at"] = now
+                    entry["summary_preview"] = summary[:200]
+                    break
+
+        self._update_index(_mark_complete)
 
     async def fail_session(self, session_id: str, error: str) -> None:
         session_dir = self._sessions_dir / session_id
@@ -100,19 +143,20 @@ class SessionStore:
         meta = json.loads(meta_path.read_text())
         meta["status"] = "failed"
         meta["completed_at"] = now
-        meta_path.write_text(json.dumps(meta, indent=2))
+        _atomic_write_text(meta_path, json.dumps(meta, indent=2))
 
         # Append failure entry to transcript
         await self.append(session_id, {"type": "failed", "error": error})
 
-        # Update index
-        index = self._read_index()
-        for entry in index:
-            if entry["id"] == session_id:
-                entry["status"] = "failed"
-                entry["completed_at"] = now
-                break
-        self._write_index(index)
+        # Update index atomically
+        def _mark_failed(index: list[dict]) -> None:
+            for entry in index:
+                if entry["id"] == session_id:
+                    entry["status"] = "failed"
+                    entry["completed_at"] = now
+                    break
+
+        self._update_index(_mark_failed)
 
     def list_sessions(self, limit: int = 20) -> list[dict]:
         index = self._read_index()
