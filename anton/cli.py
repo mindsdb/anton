@@ -1837,13 +1837,15 @@ def list_sessions(ctx: typer.Context) -> None:
         console.print("[dim]No sessions found.[/]")
         return
 
-    # One line per session: on a narrow terminal the task is cut, not wrapped.
-    table = Table(title="Recent Sessions")
-    table.add_column("ID", style="anton.cyan", no_wrap=True)
+    # One line per session. Task takes the width the other columns leave and
+    # is the one cut; without expand + ratio Rich shrinks every column, ID too.
+    table = Table(title="Recent Sessions", expand=True)
+    id_width = max(len(s["session_id"]) for s in sessions)
+    table.add_column("ID", style="anton.cyan", no_wrap=True, min_width=id_width)
     table.add_column("Started", no_wrap=True)
     table.add_column("Last", no_wrap=True)
     table.add_column("Turns", justify="right", no_wrap=True)
-    table.add_column("Task", no_wrap=True, overflow="ellipsis")
+    table.add_column("Task", no_wrap=True, overflow="ellipsis", ratio=1)
 
     for s in sessions:
         table.add_row(

@@ -66,6 +66,23 @@ def test_sessions_lists_chat_history(tmp_path, out):
     assert "Load [bold]sales.csv" in text
 
 
+def test_sessions_on_a_narrow_terminal_cuts_only_the_task(tmp_path, monkeypatch):
+    long_task = "Load sales.csv and show monthly revenue by region " * 3
+    _save(tmp_path, _SID, [{"role": "user", "content": long_task}])
+    buf = io.StringIO()
+    monkeypatch.setattr(cli_mod, "console", _console(buf, 80))
+
+    cli_mod.list_sessions(_ctx(tmp_path))
+
+    row = next(line for line in buf.getvalue().splitlines() if _SID in line)
+    assert _STARTED in row
+    assert format_local_time(_LAST) in row
+    assert " 1 " in row
+    assert "Load sales" in row
+    assert "\u2026" in row
+    assert all(len(line) <= 80 for line in buf.getvalue().splitlines())
+
+
 def test_sessions_empty_workspace(tmp_path, out):
     cli_mod.list_sessions(_ctx(tmp_path))
     assert "No sessions found." in out.getvalue()
