@@ -11,6 +11,7 @@ from pathlib import Path
 from anton.core.artifacts.internal_files import METADATA_FILENAME
 from anton.core.artifacts.listing import _escape
 from anton.core.artifacts.staging import staged_folder, staged_key
+from anton.core.artifacts.staging_contract import COMMIT_MAX_BYTES, COMMIT_MAX_FILES, is_commit_protected
 
 _log = logging.getLogger(__name__)
 
@@ -36,12 +37,15 @@ def cell_hint_lines(store, cell_error: str, stamps: dict[str, int] | None = None
     staging turn, does not exist yet; or the cell wrote by the staging path
     of an artifact already moved into the shared root. STAMPS keeps, across
     a session's cells, the newest mtime of each such staging folder already
-    hinted, so a folder no cell changed since is not hinted again. Never raises."""
+    hinted, so a folder no cell changed since is not hinted again; it also
+    keeps which staged artifacts were reported past the server's size limits.
+    Never raises."""
     if store is None:
         return []
     try:
         lines = _hint_lines(store, cell_error) if cell_error else []
-        for line in _moved_lines(store, cell_error, {} if stamps is None else stamps):
+        stamps = {} if stamps is None else stamps
+        for line in [*_moved_lines(store, cell_error, stamps), *_too_large_lines(store, stamps)]:
             if line not in lines:
                 lines.append(line)
         return lines
@@ -135,3 +139,65 @@ def _newest_mtime_ns(folder: Path) -> int:
             except OSError:
                 continue
     return newest
+
+
+_TOO_LARGE_STAMP = "\x00too-large/"
+
+
+def _too_large_lines(store, stamps: dict[str, int]) -> list[str]:
+    """A staged artifact past COMMIT_MAX_FILES or COMMIT_MAX_BYTES is refused
+    at the end of the turn, so the model must hear it before it reports the
+    artifact built. Each artifact is reported once while it stays too large."""
+    if store.staging_root is None:
+        return []
+    staging = Path(store.staging_root)
+    lines: list[str] = []
+    for slug in _staged_slugs(staging):
+        key = _TOO_LARGE_STAMP + slug
+        reason = _too_large(staging / slug)
+        if reason is None:
+            stamps.pop(key, None)
+            continue
+        if key in stamps:
+            continue
+        stamps[key] = 1
+        lines.append(
+            f"`{_escape(slug)}` has {reason} and will not be saved to the project at the end of this turn. "
+            "Remove files it does not need before you report it built."
+        )
+    return lines
+
+
+def _staged_slugs(staging: Path) -> list[str]:
+    try:
+        with os.scandir(staging) as entries:
+            names = sorted(entry.name for entry in entries if staged_key(entry.name) == entry.name)
+    except OSError:
+        return []
+    return [name for name in names if staged_folder(staging, name) is not None]
+
+
+def _too_large(folder: Path) -> str | None:
+    """Which limit FOLDER passes, counted as cowork-server counts it: regular
+    files that are not protected names, links not followed; None within both."""
+    files = 0
+    total = 0
+    for parent, dirs, names in os.walk(folder):
+        prefix = Path(parent).relative_to(folder).parts
+        dirs[:] = [name for name in dirs if not is_commit_protected((*prefix, name))]
+        for name in names:
+            if is_commit_protected((*prefix, name)):
+                continue
+            try:
+                found = os.lstat(os.path.join(parent, name))
+            except OSError:
+                continue
+            if not stat.S_ISREG(found.st_mode):
+                continue
+            files += 1
+            total += found.st_size
+            if files > COMMIT_MAX_FILES:
+                return f"more than {COMMIT_MAX_FILES} files"
+            if total > COMMIT_MAX_BYTES:
+                return f"more than {COMMIT_MAX_BYTES >> 20} MiB of files"
+    return None

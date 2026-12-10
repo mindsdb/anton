@@ -238,3 +238,55 @@ def test_one_unreadable_staging_folder_keeps_the_other_hints(shared, staging, mo
     mine = ArtifactStore(shared).create(name="Theirs", description="d", type="html-app").slug
 
     assert cell_hint_lines(store, _erofs(shared / mine / "index.html"), {}) == [_read_only_line(mine)]
+
+
+def _too_large_line(slug: str, reason: str) -> str:
+    return (
+        f"`{slug}` has {reason} and will not be saved to the project at the end of this turn. "
+        "Remove files it does not need before you report it built."
+    )
+
+
+def test_a_staged_artifact_past_the_file_limit_is_reported_once_while_too_large(shared, staging, monkeypatch):
+    from anton.core.tools import artifact_staging
+
+    monkeypatch.setattr(artifact_staging, "COMMIT_MAX_FILES", 3)
+    store = ArtifactStore(shared, staging_root=staging)
+    slug = store.create(name="Big", description="d", type="html-app").slug
+    stamps: dict[str, int] = {}
+    # create() writes metadata.json and README.md; a protected name is not counted.
+    (staging / slug / "index.html").write_text("<p>v1</p>", encoding="utf-8")
+    (staging / slug / ".revisions").mkdir()
+    (staging / slug / ".revisions" / "r1").write_text("x", encoding="utf-8")
+    assert cell_hint_lines(store, "", stamps) == []
+
+    (staging / slug / "data.csv").write_text("a,b", encoding="utf-8")
+    line = _too_large_line(slug, "more than 3 files")
+    assert cell_hint_lines(store, "", stamps) == [line]
+    assert cell_hint_lines(store, "", stamps) == []
+
+    (staging / slug / "data.csv").unlink()
+    assert cell_hint_lines(store, "", stamps) == []
+    (staging / slug / "data.csv").write_text("a,b", encoding="utf-8")
+    assert cell_hint_lines(store, "", stamps) == [line]
+
+
+def test_a_staged_artifact_past_the_byte_limit_is_reported(shared, staging, monkeypatch):
+    from anton.core.tools import artifact_staging
+
+    monkeypatch.setattr(artifact_staging, "COMMIT_MAX_BYTES", 3 << 20)
+    store = ArtifactStore(shared, staging_root=staging)
+    slug = store.create(name="Big", description="d", type="html-app").slug
+    with open(staging / slug / "data.bin", "wb") as handle:
+        handle.truncate((3 << 20) + 1)
+
+    assert cell_hint_lines(store, "", {}) == [_too_large_line(slug, "more than 3 MiB of files")]
+
+
+def test_without_staging_no_size_is_checked(shared):
+    store = ArtifactStore(shared)
+    slug = store.create(name="Big", description="d", type="html-app").slug
+    with open(shared / slug / "data.bin", "wb") as handle:
+        handle.truncate(4 << 20)
+
+    assert cell_hint_lines(store, "", {}) == []
