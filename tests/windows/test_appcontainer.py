@@ -535,30 +535,9 @@ async def test_a_real_cell_runs_in_the_container(layout):
         await pad.close()
 
 
-#: What anton's hook did before it loaded ctypes up front: its stand-in for
-#: ``nt._getfinalpathname`` imported ctypes on first use. A venv made then keeps
-#: this copy, and its .pth loads it before the current hook.
-OLDER_VENV_HOOK = '''\
-import os as _os
-import sys as _sys
-
-if _sys.platform == "win32" and "ANTON_APPCONTAINER_VOLUMES" in _os.environ and not hasattr(_os, "_anton_container"):
-    _os._anton_container = True
-    import nt as _nt
-    import ntpath as _ntpath
-
-    _final = _nt._getfinalpathname
-
-    def _getfinalpathname(path):
-        try:
-            return _final(path)
-        except PermissionError:
-            import ctypes
-            ctypes.WinDLL("kernel32", use_last_error=True)
-            raise
-
-    _nt._getfinalpathname = _ntpath._getfinalpathname = _getfinalpathname
-'''
+# Exact SITECUSTOMIZE from staging 17bc29892b6afb3db2a520a3d9ec5ff14f0c2b77,
+# before #947. Keep the full mkdir, null-device and subprocess compatibility shims.
+OLDER_VENV_HOOK = (Path(__file__).parent / "fixtures" / "appcontainer_hook_v1.py").read_text(encoding="utf-8")
 
 
 @windows
@@ -567,9 +546,18 @@ def test_a_cell_can_import_ctypes(layout):
     sandbox, *_ = layout
     result = run_cell(sandbox, """
         import ctypes, sysconfig, os, sys
-        print("ok", os.path.realpath(sys.executable) != "")
+        assert os.path.samefile(os.path.realpath(sys.executable, strict=True), sys.executable)
+        assert os.path.samefile(os.path.realpath("data.csv", strict=True), "data.csv")
+        try:
+            os.path.realpath("missing.csv", strict=True)
+        except FileNotFoundError:
+            pass
+        else:
+            raise AssertionError("strict realpath accepted a missing file")
+        print("ok")
     """)
-    assert result.stdout.strip() == "ok True", result.stderr
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.strip() == "ok", result.stderr
 
 
 @windows
@@ -581,10 +569,132 @@ def test_a_venv_holding_an_older_hook_still_runs_cells_and_gets_the_current_one(
     (site / f"{appcontainer.VENV_HOOK}.py").write_text(OLDER_VENV_HOOK, encoding="utf-8")
     (site / f"{appcontainer.VENV_HOOK}.pth").write_text(f"import {appcontainer.VENV_HOOK}\n", encoding="utf-8")
     sandbox.prepare()
-    code = "import ctypes, os, sys; print('ok', bool(os.path.realpath(sys.executable)))"
+    code = textwrap.dedent("""
+        import ctypes, os, sys, tempfile, pathlib, subprocess
+        assert os._anton_container == 2
+        assert os.path.samefile(os.path.realpath(sys.executable, strict=True), sys.executable)
+        assert os.path.samefile(os.path.realpath("data.csv", strict=True), "data.csv")
+        try:
+            os.path.realpath("missing.csv", strict=True)
+        except FileNotFoundError:
+            pass
+        else:
+            raise AssertionError("strict realpath accepted a missing file")
+        with tempfile.TemporaryDirectory() as folder:
+            path = pathlib.Path(folder) / "works.txt"
+            path.write_text("inherited ACL")
+            assert path.read_text() == "inherited ACL"
+        with open(os.devnull, "w") as sink:
+            sink.write("discarded")
+        with open(os.devnull) as source:
+            assert source.read() == ""
+        fd = os.open(os.devnull, os.O_RDONLY)
+        try:
+            assert os.read(fd, 1) == b""
+        finally:
+            os.close(fd)
+        child = subprocess.run(
+            [sys.executable, "-c", "import sys; assert sys.stdin.read() == ''; print('discarded'); print('discarded', file=sys.stderr)"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=30,
+        )
+        assert child.returncode == 0, child.returncode
+        print("ok")
+    """)
     env = sandbox.child_env({k: v for k, v in os.environ.items() if k.upper() in AGENT_BASICS})
     for _ in range(2):
         result = subprocess.run(sandbox.wrap([str(venv / "Scripts" / "python.exe"), "-c", code]),
                                 capture_output=True, text=True, cwd=project, env=env, timeout=60)
-        assert result.stdout.strip() == "ok True", result.stderr
-    assert (site / f"{appcontainer.VENV_HOOK}.py").read_text(encoding="utf-8") == appcontainer.SITECUSTOMIZE
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.stdout.strip() == "ok", result.stderr
+        assert (site / f"{appcontainer.VENV_HOOK}.py").read_text(encoding="utf-8") == appcontainer.SITECUSTOMIZE
+
+
+@pytest.mark.parametrize("older", [False, True], ids=["fresh", "migrating"])
+@pytest.mark.parametrize("failure_at", ["ctypes", "persistence"])
+def test_a_failed_hook_rolls_back_and_can_retry(monkeypatch, older, failure_at):
+    """Failed imports and late exceptions restore every patch and preserve the prior version."""
+    import builtins
+    import io
+    import ntpath
+    import types
+
+    native_final = lambda path: path
+    nt = types.SimpleNamespace(_getfinalpathname=native_final)
+    mkdir_calls = []
+    real_open = os.open
+
+    def denied_null(path, *args, **kwargs):
+        if path == os.devnull:
+            raise PermissionError("AppContainer cannot open the null device")
+        return real_open(path, *args, **kwargs)
+
+    # The patch context also restores all functions installed by the hook.
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "platform", "win32")
+        patch.setattr(sys, "prefix", sys.base_prefix)
+        patch.setenv(appcontainer.VOLUMES_ENV, "C:=test-device")
+        patch.delattr(os, "_anton_container", raising=False)
+        patch.setattr(os, "mkdir", lambda path, mode, **kwargs: mkdir_calls.append(mode))
+        patch.setattr(os, "open", denied_null)
+        patch.setattr(builtins, "open", builtins.open)
+        patch.setattr(io, "open", io.open)
+        patch.setattr(subprocess.Popen, "_get_handles", lambda *args: None, raising=False)
+        patch.setitem(sys.modules, "nt", nt)
+        patch.setattr(ntpath, "_getfinalpathname", native_final, raising=False)
+        if older:
+            module = types.ModuleType(appcontainer.VENV_HOOK)
+            patch.setitem(sys.modules, appcontainer.VENV_HOOK, module)
+            exec(compile(OLDER_VENV_HOOK, "old-hook", "exec"), module.__dict__)
+            assert os._anton_container is True
+        else:
+            patch.delitem(sys.modules, appcontainer.VENV_HOOK, raising=False)
+
+        def state():
+            return (os.mkdir, os.open, builtins.open, io.open, subprocess.Popen._get_handles,
+                    nt._getfinalpathname, ntpath._getfinalpathname)
+
+        previous = state()
+        marker = getattr(os, "_anton_container", None)
+        real_import = builtins.__import__
+
+        def failing_import(name, *args, **kwargs):
+            if name == "ctypes":
+                # Initialization has already patched compatibility functions and
+                # restored the native final-path function when the import fails.
+                assert nt._getfinalpathname is native_final
+                raise ImportError("injected ctypes failure")
+            return real_import(name, *args, **kwargs)
+
+        def failing_open(path, *args, **kwargs):
+            if path == "current-hook.py":
+                assert nt._getfinalpathname is not native_final
+                raise RuntimeError("injected persistence failure")
+            return previous[2](path, *args, **kwargs)
+
+        namespace = {"__file__": "current-hook.py"}
+        code = compile(appcontainer.SITECUSTOMIZE, "current-hook", "exec")
+        with patch.context() as failure:
+            if failure_at == "ctypes":
+                failure.setattr(builtins, "__import__", failing_import)
+                error = ImportError
+            else:
+                failure.setattr(sys, "prefix", "test-venv")
+                failure.setattr(builtins, "open", failing_open)
+                error = RuntimeError
+            with pytest.raises(error, match="injected .* failure"):
+                exec(code, namespace)
+        assert getattr(os, "_anton_container", None) is marker
+        assert state() == previous
+
+        exec(code, namespace)
+        assert os._anton_container == 2
+        os.mkdir("unused", 0o700)
+        assert mkdir_calls == [0o777]
+        with open(os.devnull) as source:
+            assert source.read() == ""
+        completed = state()
+        if older:
+            assert completed[:5] == previous[:5]
+        exec(code, namespace)
+        assert state() == completed
