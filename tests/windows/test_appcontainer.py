@@ -629,12 +629,16 @@ def test_a_failed_hook_rolls_back_and_can_retry(monkeypatch, older, failure_at):
             raise PermissionError("AppContainer cannot open the null device")
         return real_open(path, *args, **kwargs)
 
-    # The patch context also restores all functions installed by the hook.
+    # Record absence too: deleting an already absent attribute would not make
+    # monkeypatch clean up the version marker installed by a successful retry.
+    missing = object()
+    host_marker = getattr(os, "_anton_container", missing)
     with monkeypatch.context() as patch:
         patch.setattr(sys, "platform", "win32")
         patch.setattr(sys, "prefix", sys.base_prefix)
         patch.setenv(appcontainer.VOLUMES_ENV, "C:=test-device")
-        patch.delattr(os, "_anton_container", raising=False)
+        patch.setattr(os, "_anton_container", None, raising=False)
+        patch.delattr(os, "_anton_container")
         patch.setattr(os, "mkdir", lambda path, mode, **kwargs: mkdir_calls.append(mode))
         patch.setattr(os, "open", denied_null)
         patch.setattr(builtins, "open", builtins.open)
@@ -698,3 +702,4 @@ def test_a_failed_hook_rolls_back_and_can_retry(monkeypatch, older, failure_at):
             assert completed[:5] == previous[:5]
         exec(code, namespace)
         assert state() == completed
+    assert getattr(os, "_anton_container", missing) is host_marker
