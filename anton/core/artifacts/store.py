@@ -268,8 +268,9 @@ class ArtifactStore:
         """(slug, folder) of every candidate artifact folder: the staged ones
         first, then the shared root's. A dot name is never a slug. A staging
         folder without a regular `metadata.json` (a cell wrote by the staging
-        path of an artifact already moved) is skipped, so the shared folder
-        of that slug stays listed. Raises OSError when the staging folder
+        path of an artifact already moved), or with a slug the shared root
+        already has (a cell's copy), is skipped, so the shared folder of that
+        slug stays listed, as `_staged` decides. Raises OSError when the staging folder
         (other than a missing one) or the shared root cannot be listed."""
         staged: set[str] = set()
         if self._staging_root is not None:
@@ -278,7 +279,7 @@ class ArtifactStore:
             except FileNotFoundError:
                 names = []
             for name in names:
-                if not name.startswith(".") and staged_folder(self._staging_root, name) is not None:
+                if not name.startswith(".") and self._staged(name) is not None:
                     staged.add(name)
                     yield name, self._staging_root / name
         if not self._root.is_dir():

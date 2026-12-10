@@ -10,7 +10,7 @@ from pathlib import Path
 
 from anton.core.artifacts.internal_files import METADATA_FILENAME
 from anton.core.artifacts.listing import _escape
-from anton.core.artifacts.staging import staged_folder, staged_key
+from anton.core.artifacts.staging import staged_key
 from anton.core.artifacts.staging_contract import COMMIT_MAX_BYTES, COMMIT_MAX_FILES, is_commit_protected
 
 _log = logging.getLogger(__name__)
@@ -88,11 +88,12 @@ def _moved_lines(store, cell_error: str, stamps: dict[str, int]) -> list[str]:
     slugs: list[str] = []
     named = _named_slug(staging, cell_error)
     key = staged_key(named) if named is not None else None
-    if key is not None and staged_folder(staging, key) is None and _in_shared_root(store, key):
+    if key is not None and _in_shared_root(store, key):
         slugs.append(key)
-    # `_leftover_slugs` yields only folder names that are not staged artifacts.
-    for slug in _leftover_slugs(staging):
-        if not _in_shared_root(store, slug):
+    # A staging folder of a slug the shared root has is never moved, with or
+    # without a `metadata.json` of its own (a cell's copy of the artifact).
+    for slug in _staging_slugs(staging):
+        if slug in slugs or not _in_shared_root(store, slug):
             continue
         try:
             newest = _newest_mtime_ns(staging / slug)
@@ -109,17 +110,16 @@ def _moved_lines(store, cell_error: str, stamps: dict[str, int]) -> list[str]:
     ]
 
 
-def _leftover_slugs(staging: Path) -> list[str]:
-    """Real folders in STAGING that are not staged artifacts: no `metadata.json` of their own."""
+def _staging_slugs(staging: Path) -> list[str]:
+    """Names of the real folders in STAGING that can be slugs."""
     try:
         with os.scandir(staging) as entries:
-            names = sorted(
+            return sorted(
                 entry.name for entry in entries
                 if staged_key(entry.name) == entry.name and entry.is_dir(follow_symlinks=False)
             )
     except OSError:
         return []
-    return [name for name in names if staged_folder(staging, name) is None]
 
 
 def _in_shared_root(store, slug: str) -> bool:
@@ -152,7 +152,9 @@ def _too_large_lines(store, stamps: dict[str, int]) -> list[str]:
         return []
     staging = Path(store.staging_root)
     lines: list[str] = []
-    for slug in _staged_slugs(staging):
+    for slug in _staging_slugs(staging):
+        if not store.is_staged(slug):
+            continue
         key = _TOO_LARGE_STAMP + slug
         reason = _too_large(staging / slug)
         if reason is None:
@@ -166,15 +168,6 @@ def _too_large_lines(store, stamps: dict[str, int]) -> list[str]:
             "Remove files it does not need before you report it built."
         )
     return lines
-
-
-def _staged_slugs(staging: Path) -> list[str]:
-    try:
-        with os.scandir(staging) as entries:
-            names = sorted(entry.name for entry in entries if staged_key(entry.name) == entry.name)
-    except OSError:
-        return []
-    return [name for name in names if staged_folder(staging, name) is not None]
 
 
 def _too_large(folder: Path) -> str | None:

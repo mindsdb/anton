@@ -92,6 +92,17 @@ def test_a_write_by_a_moved_artifacts_staging_path_gets_the_moved_hint(shared, s
     assert cell_hint_lines(store, "", stamps) == []
 
 
+def test_a_cells_copy_of_a_shared_artifact_gets_the_moved_hint(shared, staging):
+    import shutil
+
+    slug = ArtifactStore(shared).create(name="Sales", description="d", type="html-app").slug
+    store = ArtifactStore(shared, staging_root=staging)
+    shutil.copytree(shared / slug, staging / slug)
+    (staging / slug / "index.html").write_text("<p>v2</p>", encoding="utf-8")
+
+    assert cell_hint_lines(store, "", {}) == [_moved_line(shared, slug)]
+
+
 def test_a_failed_write_by_a_moved_artifacts_staging_path_gets_the_moved_hint(shared, staging):
     slug = ArtifactStore(shared).create(name="Sales", description="d", type="html-app").slug
     store = ArtifactStore(shared, staging_root=staging)

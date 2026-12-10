@@ -286,6 +286,13 @@ def test_a_cells_copy_of_a_shared_artifact_does_not_hide_it(store, shared, stagi
 
     slug = ArtifactStore(shared).create(name="Theirs", description="d", type="html-app").slug
     shutil.copytree(shared / slug, staging / slug)
+    (staging / slug / "copy.html").write_text("<p>copy</p>", encoding="utf-8")
 
     assert not store.is_staged(slug)
     assert store.folder_for(slug) == shared / slug
+    assert dict(store.iter_folders()) == {slug: shared / slug}
+    assert [artifact.slug for artifact in store.list()] == [slug]
+
+    from anton.core.tools.tool_handlers import read_artifacts_snapshot
+
+    assert "copy.html" not in read_artifacts_snapshot(store=store).folders[slug].stamps
