@@ -36,6 +36,10 @@ INTERNET_RESEARCH_ENV = "ANTON_SCRATCHPAD_INTERNET_RESEARCH"
 # "off" when the session does not label texts with Jev: the pad's classify()
 # and classify_yes_no() then raise instead of calling it.
 CLASSIFY_ENV = "ANTON_SCRATCHPAD_CLASSIFY"
+# "off" when the organization has zero data retention: the pad's web_search()
+# then raises. Other internet access from the pad stays allowed. Named apart from
+# the `scratchpad_web_search` setting's env, which a nested Anton would inherit.
+WEB_SEARCH_ENV = "ANTON_SCRATCHPAD_WEB_SEARCH_HELPER"
 # The image model the pad's generate_image() asks for (ENG-4024). Unset: the
 # pad resolves it itself, from ANTON_IMAGE_MODEL or the MindsHub catalogue.
 IMAGE_MODEL_ENV = "ANTON_SCRATCHPAD_IMAGE_MODEL"
@@ -96,7 +100,8 @@ MISSING_MODULE_HINT = (
 INJECTED_HELPER_NAMES = frozenset(
     {
         "get_llm", "agentic_loop", "classify", "classify_yes_no", "web_search",
-        "generate_image", "query_minds_data", "call_minds_api", "progress", "sample",
+        "generate_image", "query_minds_data", "list_minds_schema", "call_minds_api", "progress",
+        "sample",
     }
 )
 # The list the boot binds in the cell namespace for the data helpers to

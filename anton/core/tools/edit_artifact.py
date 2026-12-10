@@ -30,6 +30,7 @@ import asyncio
 import contextlib
 import logging
 import re
+import unicodedata
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -119,8 +120,7 @@ def _check_lines(outcome: "Outcome", label: str, *, published: bool = False) -> 
 
 
 def _resolve(store, key: str):
-    """(artifact, ambiguous matches, every artifact) for `key`: its slug or id, else its name or its slug
-    without the id suffix, else a name whose words all appear in `key` (or the reverse).
+    """(artifact, ambiguous matches, every artifact) for `key`: its slug or id, else what `named` finds.
 
     Accepting the name the user used saves the agent a list_artifacts round
     when it knows which artifact is meant but not its slug. Only an
@@ -132,35 +132,50 @@ def _resolve(store, key: str):
     found, _ = store.find([key])
     if found:
         return store.open(found[0].slug), [], []
-    def words(text: str) -> list[str]:
-        return [w for w in re.split(r"[^0-9a-z]+", text.casefold()) if w]
+    hits, everything = named(store, key)
+    if len(hits) == 1:
+        return store.open(hits[0].slug), [], everything
+    return None, hits, everything
 
-    wanted = words(key)
-    if not wanted:
-        return None, [], []
+
+def named(store, key: str):
+    """Prefer a full title match, then matching title or slug words, then a subset of title words.
+    Return (matches, every artifact) using metadata only, without reconciling against disk.
+    """
+    def folded(text: str) -> str:
+        return unicodedata.normalize("NFC", text.casefold())
+
+    def words(text: str) -> list[str]:
+        return re.findall(r"[^\W_]+", text)
+
+    title = folded(key)
+    if not title:
+        return [], []
+    wanted = words(title)
     try:
         folders = sorted(store.iter_folders(), key=lambda item: item[0])
     except OSError:
-        return None, [], []
-    exact, loose, everything = [], [], []
+        return [], []
+    titles, exact, loose, everything = [], [], [], []
     for folder_name, _folder in folders:
         meta = store.read_metadata(folder_name)
         if meta is None:
             continue
         everything.append(meta)
-        name = words(meta.name)
-        base = words(folder_name.rsplit("-", 1)[0])
+        name_title = folded(meta.name)
+        if name_title == title:
+            titles.append(meta)
+            continue
+        if not wanted:
+            continue
+        name = words(name_title)
+        base = words(folded(folder_name.rsplit("-", 1)[0]))
         if wanted in (name, base):
             exact.append(meta)
         elif name and (set(name) <= set(wanted) or set(wanted) <= set(name)):
             # "the Customer Survey Results report" for "Customer Survey Results"
             loose.append(meta)
-    for found in (exact, loose):
-        if len(found) == 1:
-            return store.open(found[0].slug), [], everything
-        if found:
-            return None, found, everything
-    return None, [], everything
+    return titles or exact or loose, everything
 
 
 async def handle_edit_artifact(session: "ChatSession", tc_input: dict):

@@ -45,6 +45,7 @@ from anton.core.repeated_calls import (
     without_tools,
 )
 from anton.core.llm import jev as _jev
+from anton.core.llm.proactive import clean_user_progress, progress_line
 from anton.core.llm.effort import (
     TRUNCATION_RETRY_NOTE,
     client_stream_budget,
@@ -2095,6 +2096,14 @@ class ChatSessionConfig:
     # assumptions inline instead of stopping to ask ("do first, ask later").
     # When False, it falls back to the cautious ask-first discipline.
     act_first: bool = True
+    # Proactive mode (ENG-5349, `anton.core.llm.proactive`): the PROACTIVE NEXT
+    # STEPS rules in the prompt. Off unless the host turns it on.
+    proactive_mode: bool = False
+    # What the person has done so far, from the host's records, for this turn:
+    # artifacts_total, artifacts_in_conversation, schedules_total,
+    # connectors_total (ints), first_conversation (bool), plan (str). Read only
+    # with `proactive_mode`; malformed fields are dropped.
+    user_progress: dict | None = None
     scheduled_run: bool = field(default=False, kw_only=True)
     tools: list[ToolDef] = field(default_factory=list)
     output_dir: str = ".anton/output"
@@ -2331,6 +2340,8 @@ class ChatSession:
         self._output_dir = config.output_dir
         self._proactive_dashboards = config.proactive_dashboards
         self._act_first = config.act_first
+        self._proactive_mode = config.proactive_mode is True
+        self._user_progress = clean_user_progress(config.user_progress) if self._proactive_mode else None
         self._background_memory = config.background_memory
         self._memory_writes: set[asyncio.Task] = set()
         self._started_at = config.started_at
@@ -2523,6 +2534,7 @@ class ChatSession:
             getattr(s, "classify_jev", "on") == "on"
             and classify_base_url(coding_conn.base_url or "") == ENDPOINT_MINDSHUB
         )
+        self._scratchpad_web_search_enabled = getattr(s, "scratchpad_web_search", "on") == "on"
         self._scratchpads = ScratchpadManager(
             runtime_factory=config.runtime_factory,
             coding_provider=coding_conn.provider,
@@ -2540,6 +2552,7 @@ class ChatSession:
             seatbelt_sandbox=config.seatbelt_sandbox,
             internet_research_enabled=config.internet_research_enabled,
             classify_enabled=self._classify_enabled,
+            scratchpad_web_search_enabled=self._scratchpad_web_search_enabled,
             image_model=_named_model(getattr(self._llm, "image_model", None)),
             artifact_staging_root=config.artifact_staging_root,
         )
@@ -2722,10 +2735,13 @@ class ChatSession:
         # through every ``plan*`` call); ``_fallback_web_tools`` is the set
         # we run ourselves via handler-dispatched ToolDefs (registered in
         # ``_build_core_tools``). The two sets are disjoint by construction.
+        # Zero data retention (`scratchpad_web_search` off) refuses the
+        # provider-side search too, so it drops both here whatever the host set.
+        web_allowed = config.internet_research_enabled and self._scratchpad_web_search_enabled
         desired_web: set[str] = set()
-        if config.web_search_enabled and config.internet_research_enabled:
+        if config.web_search_enabled and web_allowed:
             desired_web.add("web_search")
-        if config.web_fetch_enabled and config.internet_research_enabled:
+        if config.web_fetch_enabled and web_allowed:
             desired_web.add("web_fetch")
         provider_native = self._llm.planning_provider.native_web_tools()
         self._native_web_tools: set[str] = desired_web & provider_native
@@ -3018,6 +3034,13 @@ class ChatSession:
             nudge = self._select_resilience_nudge(tool_name, result_text, reason)
             if not getattr(self, "_internet_research_enabled", True):
                 nudge = _NO_INTERNET_NUDGES.get(nudge, nudge)
+            elif nudge == SCRATCHPAD_INSTALL_NUDGE and not getattr(self, "_scratchpad_web_search_enabled", True):
+                nudge = NO_INTERNET_SCRATCHPAD_INSTALL_NUDGE  # Same text minus web_search().
+            if (
+                nudge in (SCRATCHPAD_INSTALL_NUDGE, NO_INTERNET_SCRATCHPAD_INSTALL_NUDGE)
+                and not getattr(self, "_classify_enabled", True)
+            ):
+                nudge = nudge.replace("classify, classify_yes_no, ", "")  # Not globals here either.
             if nudge:
                 result_text += nudge
                 resilience_nudged.add(tool_name)
@@ -3544,11 +3567,14 @@ class ChatSession:
             app_backends_reachable=getattr(self, "_app_backends_reachable", True),
             internet_research=getattr(self, "_internet_research_enabled", True),
             classify=getattr(self, "_classify_enabled", True),
+            web_search=getattr(self, "_scratchpad_web_search_enabled", True),
             reading_files_offered=self._reading_files_offered(),
             direct_reports=self._direct_reports_enabled(),
             lean=self._lean_prompt_enabled(),
             proactive_dashboards=self._proactive_dashboards,
             act_first=self._act_first,
+            proactive_mode=self._proactive_mode,
+            progress_context=progress_line(self._user_progress) if self._proactive_mode else "",
             output_dir=self._output_dir,
             tool_defs=self.tool_registry.get_tool_defs(),
             memory_context=memory_section,
@@ -3740,11 +3766,13 @@ class ChatSession:
         scratchpad_tool = replace(_scratchpad_tool_def(
             internet_research=getattr(self, "_internet_research_enabled", True),
             classify=getattr(self, "_classify_enabled", True),
+            web_search=getattr(self, "_scratchpad_web_search_enabled", True),
         ))
         if self._lean_prompt_enabled():
             scratchpad_tool.description = lean_scratchpad_description(
                 internet_research=getattr(self, "_internet_research_enabled", True),
                 classify=getattr(self, "_classify_enabled", True),
+                web_search=getattr(self, "_scratchpad_web_search_enabled", True),
             )
         pkg_list = self._scratchpads.available_packages
         if pkg_list:
@@ -8919,11 +8947,16 @@ class ChatSession:
             _clean_reply = _is_clean_reply_for_fast_complete(reply)
             if not self._verifier_latch.latched and self._turn_continuations == 0 and not attempt_had_error and _clean_reply:
                 # A page passing its browser check says nothing about the rest of the request.
-                if (
+                single_action_round = (
                     self._verify_min_tool_rounds >= 2
                     and attempt_substantive_rounds < self._verify_min_tool_rounds
                     and not attempt_made_page
-                ):
+                )
+                if single_action_round and self._scheduled_run:
+                    # A clean unattended reply can still ask a question nobody
+                    # will answer, so the verifier checks it, for WAITING only.
+                    short_reply = True
+                elif single_action_round:
                     logger.info(
                         "completion-verifier fast-path=COMPLETE reason=single_action_round "
                         "continuation=%d/%d tool_rounds=%d",
