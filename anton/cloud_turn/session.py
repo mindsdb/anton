@@ -1258,6 +1258,8 @@ def build_cloud_chat_session(
         # Whether the client draws chart blocks, inline artifacts and widgets
         # (ENG-4684); off, none of it reaches the session.
         inline_visuals=request.inline_visuals,
+        proactive_mode=request.proactive_mode,
+        user_progress=request.user_progress,
         # The user's UI language (ENG-4149); the session drops a bad value.
         ui_locale=request.ui_locale,
         cortex=cortex,                      # org memory; writes are reported, not stored

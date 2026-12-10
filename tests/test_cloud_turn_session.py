@@ -2001,3 +2001,29 @@ def test_the_contract_reads_inline_visuals_only_as_a_json_true():
     for value in (False, "true", 1, None):
         assert parse(inline_visuals=value) is False
     assert parse() is False
+
+
+# ── ENG-5349: proactive mode and the person's progress from the request ──────
+
+def test_the_contract_reads_proactive_mode_only_as_a_json_true():
+    base = dict(protocol_version=1, conversation_id="c", input="hi")
+
+    def parse(**extra):
+        return TurnRequestV1.from_json(json.dumps({**base, **extra}))
+
+    assert parse(proactive_mode=True).proactive_mode is True
+    for value in (False, "true", 1, None):
+        assert parse(proactive_mode=value).proactive_mode is False
+    assert parse(user_progress={"schedules_total": 1}).user_progress == {"schedules_total": 1}
+    assert parse(user_progress="nope").user_progress is None
+
+
+@pytest.mark.asyncio
+async def test_a_proactive_turn_tells_the_agent_where_the_person_is(tmp_path, monkeypatch):
+    session = _real_cloud_session(
+        tmp_path, monkeypatch, proactive_mode=True,
+        user_progress={"artifacts_total": 0, "schedules_total": 0, "plan": "free"},
+    )
+    prompt = await session._build_system_prompt("hi")
+    assert "PROACTIVE NEXT STEPS" in prompt
+    assert "NEW PERSON rule applies" in prompt

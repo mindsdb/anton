@@ -12,6 +12,7 @@ from anton.core.artifacts.live_data_guidance import (
 )
 
 from .identity import DeploymentIdentity, build_runtime_identity_section
+from .proactive import PROACTIVE_NEXT_STEPS
 from .prompts import (
     ARTIFACTS_PROMPT,
     ARTIFACTS_PROMPT_PUBLISHED_APPS,
@@ -420,6 +421,8 @@ class ChatSystemPromptBuilder:
         proactive_dashboards: bool,
         output_dir: str,
         act_first: bool = True,
+        proactive_mode: bool = False,
+        progress_context: str = "",
         tool_defs: list["ToolDef"] | None = None,
         memory_context: str = "",
         project_context: str = "",
@@ -454,7 +457,10 @@ class ChatSystemPromptBuilder:
         session's `inline_visuals`) teaches ```chartjs / ```mermaid blocks and inline
         artifacts, which only the Cowork chat draws.
         ``app_backends_reachable`` False (`ChatSessionConfig.app_backends_reachable`)
-        leaves out the instruction to hand out a running backend's URL."""
+        leaves out the instruction to hand out a running backend's URL.
+        ``proactive_mode`` (ENG-5349) adds the PROACTIVE NEXT STEPS rules to
+        the stable part; ``progress_context`` (`proactive.progress_line`) is
+        the per-turn WHERE THIS PERSON IS line, in the volatile tail."""
         direct_generation = any(getattr(tool, "name", "") == "generate_artifact"
                                 and "name" in tool.input_schema.get("properties", {})
                                 for tool in tool_defs or [])
@@ -547,6 +553,10 @@ class ChatSystemPromptBuilder:
         # Geography must reach direct writes and repairs even without a skill store.
         prompt += "\n\n" + GEOGRAPHY_GUIDANCE
 
+        # Fixed for the session, so cache-stable like the discipline above.
+        if proactive_mode:
+            prompt += "\n\n" + PROACTIVE_NEXT_STEPS
+
         # Short pointer only — the full backend/fullstack contract lives in the
         # built-in `build-fullstack-backend` skill (recalled on demand).
         if fullstack_offered:
@@ -621,6 +631,9 @@ class ChatSystemPromptBuilder:
         # change between turns, so it must never sit in the cached prefix.
         if workspace_context:
             volatile += workspace_context
+        # What the person has done so far (ENG-5349): changes between turns.
+        if progress_context:
+            volatile += progress_context
 
         if project_stable.strip() or volatile.strip():
             prompt += SESSION_CONTEXT_MARKER
