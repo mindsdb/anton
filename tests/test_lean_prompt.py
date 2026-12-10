@@ -70,6 +70,11 @@ def test_the_lean_scratchpad_offers_only_the_helpers_the_session_has(internet_re
     assert ("classify" in text) is classify
 
 
+def test_the_lean_scratchpad_leaves_out_web_search_under_zero_data_retention():
+    assert "web_search" not in lean_scratchpad_description(web_search=False)
+    assert "web_search" in lean_scratchpad_description(web_search=True)
+
+
 def test_the_lean_prompt_keeps_the_artifact_sections_and_the_no_internet_block():
     assert prompts.ARTIFACTS_PROMPT in _build(lean=True)
     block = prompts.NO_INTERNET_DATA_SOURCES.strip()
