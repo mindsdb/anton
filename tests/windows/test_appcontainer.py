@@ -528,3 +528,58 @@ async def test_a_real_cell_runs_in_the_container(layout):
         assert pad._verify_venv_python()
     finally:
         await pad.close()
+
+
+#: What anton's hook did before it loaded ctypes up front: its stand-in for
+#: ``nt._getfinalpathname`` imported ctypes on first use. A venv made then keeps
+#: this copy, and its .pth loads it before the current hook.
+OLDER_VENV_HOOK = '''\
+import os as _os
+import sys as _sys
+
+if _sys.platform == "win32" and "ANTON_APPCONTAINER_VOLUMES" in _os.environ and not hasattr(_os, "_anton_container"):
+    _os._anton_container = True
+    import nt as _nt
+    import ntpath as _ntpath
+
+    _final = _nt._getfinalpathname
+
+    def _getfinalpathname(path):
+        try:
+            return _final(path)
+        except PermissionError:
+            import ctypes
+            ctypes.WinDLL("kernel32", use_last_error=True)
+            raise
+
+    _nt._getfinalpathname = _ntpath._getfinalpathname = _getfinalpathname
+'''
+
+
+@windows
+def test_a_cell_can_import_ctypes(layout):
+    """On Python 3.13 ctypes imports sysconfig, which resolves the interpreter's path while ctypes loads."""
+    sandbox, *_ = layout
+    result = run_cell(sandbox, """
+        import ctypes, sysconfig, os, sys
+        print("ok", os.path.realpath(sys.executable) != "")
+    """)
+    assert result.stdout.strip() == "ok True", result.stderr
+
+
+@windows
+def test_a_venv_holding_an_older_hook_still_runs_cells_and_gets_the_current_one(layout):
+    sandbox, project, _, _ = layout
+    venv = project / ".venv"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True)
+    site = venv / "Lib" / "site-packages"
+    (site / f"{appcontainer.VENV_HOOK}.py").write_text(OLDER_VENV_HOOK, encoding="utf-8")
+    (site / f"{appcontainer.VENV_HOOK}.pth").write_text(f"import {appcontainer.VENV_HOOK}\n", encoding="utf-8")
+    sandbox.prepare()
+    code = "import ctypes, os, sys; print('ok', bool(os.path.realpath(sys.executable)))"
+    env = sandbox.child_env({k: v for k, v in os.environ.items() if k.upper() in AGENT_BASICS})
+    for _ in range(2):
+        result = subprocess.run(sandbox.wrap([str(venv / "Scripts" / "python.exe"), "-c", code]),
+                                capture_output=True, text=True, cwd=project, env=env, timeout=60)
+        assert result.stdout.strip() == "ok True", result.stderr
+    assert (site / f"{appcontainer.VENV_HOOK}.py").read_text(encoding="utf-8") == appcontainer.SITECUSTOMIZE

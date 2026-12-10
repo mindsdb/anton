@@ -89,8 +89,16 @@ SITECUSTOMIZE = """\
 import os as _os
 import sys as _sys
 
-if _sys.platform == "win32" and "ANTON_APPCONTAINER_VOLUMES" in _os.environ and not hasattr(_os, "_anton_container"):
-    _os._anton_container = True
+# The version guards against running twice in one process. A venv made by an
+# older anton keeps that anton's copy of this hook, and its .pth loads it before
+# this file, so a newer hook must still run after an older one and replace it.
+_run = _sys.platform == "win32" and "ANTON_APPCONTAINER_VOLUMES" in _os.environ and getattr(_os, "_anton_container", None) != 2
+_older = _run and hasattr(_os, "_anton_container")
+if _run:
+    _os._anton_container = 2
+
+# An older hook has already made these changes.
+if _run and not _older:
     _mkdir = _os.mkdir
 
     def _inheriting_mkdir(path, mode=0o777, *, dir_fd=None):
@@ -183,14 +191,23 @@ if _sys.platform == "win32" and "ANTON_APPCONTAINER_VOLUMES" in _os.environ and 
 
         _subprocess.Popen._get_handles = _handles
 
+if _run:
     import nt as _nt
     import ntpath as _ntpath
 
-    _final = _nt._getfinalpathname
+    # An older hook's stand-in imports ctypes on first use. On Python 3.13
+    # ctypes imports sysconfig, which calls realpath, which calls that stand-in
+    # with ctypes half loaded, and every process in the container died. Put the
+    # real function back, then load ctypes before replacing it again.
+    _final = getattr(_sys.modules.get("_anton_appcontainer_hook"), "_final", None) if _older else None
+    _final = _final or _nt._getfinalpathname
+    _nt._getfinalpathname = _ntpath._getfinalpathname = _final
+    import ctypes as _ctypes
+
     _volumes = [pair.split("=", 1) for pair in _os.environ.get("ANTON_APPCONTAINER_VOLUMES", "").split(";") if "=" in pair]
 
     def _device_name(path):
-        import ctypes
+        ctypes = _ctypes
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
         k32.CreateFileW.restype = ctypes.c_void_p
         handle = k32.CreateFileW(str(path), 0, 7, None, 3, 0x02000000, None)
