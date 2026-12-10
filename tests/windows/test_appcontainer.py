@@ -425,7 +425,8 @@ def test_killing_the_launcher_ends_everything_the_cell_started(layout):
                                 cwd=project, env=sandbox.child_env(dict(__import__("os").environ)))
     pid_file = project / "child.pid"
     deadline = time.time() + 30
-    while not pid_file.exists() and time.time() < deadline:
+    # The file exists before the cell finishes writing it.
+    while not (pid_file.exists() and pid_file.read_text().strip()) and time.time() < deadline:
         time.sleep(0.2)
     pid = int(pid_file.read_text())
     launcher.kill()
