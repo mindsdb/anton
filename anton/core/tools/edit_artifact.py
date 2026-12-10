@@ -383,32 +383,13 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
     yield ToolOutcome("\n".join(lines), ok=True)
 
 
-# The editor only rewrites files: it cannot query a source, and it restores a
-# page's embedded data (observed_data.bind's blocks) unchanged on save. So a
-# request for new data goes to `update_artifact_data`, which rebinds it with
-# the escaping, credential check and figure checks that observed_data.bind
-# applies; a hand edit of the embedded JSON would skip them. The quick-edit
-# bar's router sends the same requests to the agent (artifact_editor/router.py).
-DATA_REFRESH_RULE = (
-    "`edit_artifact` cannot query a source, fetch new data or change an artifact's embedded data "
-    "(window.ARTIFACT_DATA): it keeps that data as it is. To refresh an artifact's data, or to add rows, "
-    "periods or metrics its data does not have, query the source yourself in the scratchpad, save the result "
-    "as JSON with the same fields, and call `update_artifact_data(slug, data_file)`: it swaps the data and "
-    "keeps the page. If the page must read different fields, rebuild it with `generate_artifact` on its slug "
-    "instead. Never hand a data refresh to `edit_artifact`, and never write the data into the page's "
-    "`cowork-observed-json` element or observed-data.json by hand: that skips the escaping and credential "
-    "checks. A fullstack app reads its data live from its backend, so a change to what the backend returns "
-    "still goes to `edit_artifact`."
-)
-
-EDIT_ARTIFACT_PROMPT = f"""EDITING AN EXISTING ARTIFACT:
+EDIT_ARTIFACT_PROMPT = """EDITING AN EXISTING ARTIFACT:
 For changes to a registered artifact (style, label, chart, filter, sort, bug fix, or \
 failed browser check), call `edit_artifact(slug, task)` directly (`slug` may be its \
 name — no `list_artifacts` needed first); do not patch in scratchpad or rebuild with \
 `generate_artifact` unless asked. For figure-verification updates, ALWAYS call \
 `edit_artifact` to add a visible verification note on the page even if unchanged. \
-Registered artifacts only — never for plain project files (edit those in scratchpad).
-{DATA_REFRESH_RULE}"""
+Registered artifacts only — never for plain project files (edit those in scratchpad)."""
 
 # An unverified full-stack edit where the user sees the app only through its
 # published preview, which shows the old version until the next publish.
@@ -427,8 +408,7 @@ def _tool():
         description=(
             "Edit an existing registered artifact in place (restyle, relabel, filter/sort/chart, "
             "verification notes, bug/browser-check fixes). Reads, patches, browser-checks, and "
-            "rolls back on failure. Registered artifacts only — never plain project files. Cannot fetch or "
-            "change embedded data: use update_artifact_data."
+            "rolls back on failure. Registered artifacts only — never plain project files."
         ),
         input_schema={
             "type": "object",
@@ -477,16 +457,12 @@ SECTION_ROUTES: tuple[tuple[str, str], ...] = (
         "report_tools.update/insert can update an existing report. For a substantial\n"
         "rebuild, use generate_artifact with the existing slug and requested change.",
         "For edits/repairs short of a rebuild, call `edit_artifact(slug, task)` (do not "
-        "patch in scratchpad). Refreshing or adding data to a page that embeds it is not an edit: "
-        "query it yourself and call `update_artifact_data`. A fullstack app reads its data from its "
-        "backend, so that is an edit. For a rebuild, call `generate_artifact` with the existing slug.",
+        "patch in scratchpad). For a rebuild, call `generate_artifact` with the existing slug.",
     ),
     # prompts.ARTIFACTS_PROMPT step 4 and its browser_check_failed exception
     (
         "Read the files you will change with `read_text_file`, then edit them in the scratchpad.",
-        "Change it with `edit_artifact(slug, task)` (do not patch in scratchpad). Refreshing or adding "
-        "data to a page that embeds it is not an edit: query it yourself and call `update_artifact_data`. "
-        "A fullstack app reads its data from its backend, so that is an edit.",
+        "Change it with `edit_artifact(slug, task)` (do not patch in scratchpad).",
     ),
     (
         "you repair it in a scratchpad cell as its `instruction` says.",

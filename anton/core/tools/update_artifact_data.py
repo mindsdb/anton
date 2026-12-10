@@ -364,10 +364,15 @@ async def handle_update_artifact_data(session: "ChatSession", tc_input: dict) ->
 
 
 UPDATE_ARTIFACT_DATA_PROMPT = """REFRESHING AN ARTIFACT'S DATA:
-For an html-app with embedded data, query the source yourself in the scratchpad and save new data \
-as one JSON file with the same fields as the artifact's current data (read its observed-data.json for the shape; new fields are fine), \
-then call `update_artifact_data(slug, data_file)`. It swaps the page's embedded data, keeps the page, \
-and checks it. Fullstack apps read live data from their backend and need backend changes instead. Do not edit the data block by hand, and do not rebuild the artifact for a refresh."""
+Prefer `update_artifact_data(slug, data_file)` for routine data refreshes of an html-app with one \
+embedded dataset when its page should stay unchanged. Query the source yourself in the scratchpad \
+and save the result as JSON with the same fields as the artifact's current data (read its \
+observed-data.json for the shape; new fields are fine). The tool swaps the data, preserves the page \
+and applies the data-binding safeguards and page checks. The page editor cannot query sources \
+and preserves embedded data. `generate_artifact` remains available on the existing slug for data \
+refreshes as well as broader rebuilds, including when this narrower tool cannot handle the artifact; \
+a rebuild may change the page. Fullstack apps read live data from their backend and use the existing \
+backend-editing flow. Keep the escaping and credential safeguards when embedding source data."""
 
 
 def _tool():
@@ -377,9 +382,10 @@ def _tool():
         name="update_artifact_data",
         description=(
             "Replace an existing artifact's embedded data (window.ARTIFACT_DATA) with fresh data you saved "
-            "as a JSON file, keeping the page unchanged. Refuses data that lacks a field the old data had. "
+            "as a JSON file, keeping the page unchanged. Prefer for routine refreshes of an html-app with one "
+            "embedded dataset. Refuses data that lacks a field the old data had. "
             "Checks the page and rolls back on failure. For data refreshes only, not for changing how the "
-            "page looks or works."
+            "page looks or works. generate_artifact remains available for broader updates and rebuilds."
         ),
         input_schema={
             "type": "object",

@@ -339,3 +339,12 @@ async def test_cancellation_during_write_waits_before_restoring(tmp_path, monkey
     assert (folder / "index.html").read_text() == PAGE
     assert json.loads((folder / "observed-data.json").read_text()) == OLD
     assert slug not in session._artifacts_touched
+
+
+def test_refresh_guidance_prefers_the_narrow_tool_and_keeps_generation_available():
+    from anton.core.tools.update_artifact_data import UPDATE_ARTIFACT_DATA_TOOL
+
+    assert "Prefer `update_artifact_data(slug, data_file)`" in UPDATE_ARTIFACT_DATA_TOOL.prompt
+    assert "`generate_artifact` remains available on the existing slug for data" in UPDATE_ARTIFACT_DATA_TOOL.prompt
+    assert "refreshes as well as broader rebuilds" in UPDATE_ARTIFACT_DATA_TOOL.prompt
+    assert "generate_artifact remains available" in UPDATE_ARTIFACT_DATA_TOOL.description
