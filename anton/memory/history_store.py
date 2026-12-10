@@ -438,7 +438,7 @@ class HistoryStore:
         return history
 
     def list_sessions(self, limit: int = 20) -> list[dict]:
-        """List recent sessions with history, newest-first.
+        """List sessions with history, most recently active first.
 
         Each entry is the dict ``_describe`` returns plus ``preview``, the
         first message cut for the /resume picker. Sessions without a user
@@ -447,7 +447,11 @@ class HistoryStore:
         if not self._dir.is_dir():
             return []
 
-        files = sorted(self._dir.glob(f"*{_HISTORY_SUFFIX}"), reverse=True)
+        files = sorted(
+            self._dir.glob(f"*{_HISTORY_SUFFIX}"),
+            key=lambda p: (_mtime(p), p.name),
+            reverse=True,
+        )
         results: list[dict] = []
         for path in files:
             if len(results) >= limit:
@@ -481,6 +485,11 @@ class HistoryStore:
         Keys: ``session_id``, ``date`` (local start time, parsed from the
         id), ``last_at`` (UTC file mtime: the file is rewritten after every
         turn), ``turns`` and ``first_message`` (one line, see ``_message_text``).
+
+        ``turns`` and ``first_message`` come from the episodic log when there
+        is one: the history file holds what the model sees, where compaction
+        replaces early turns with a summary and completion-check notes are
+        stored as user messages.
         """
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -504,12 +513,18 @@ class HistoryStore:
         except ValueError:
             date = session_id
 
+        logged = _logged_user_inputs(path.with_name(f"{session_id}.jsonl"))
+        if logged is not None:
+            turns, first_content = logged
+        else:
+            turns, first_content = len(user_turns), user_turns[0].get("content")
+
         return {
             "session_id": session_id,
             "date": date,
             "last_at": datetime.fromtimestamp(mtime, tz=timezone.utc),
-            "turns": len(user_turns),
-            "first_message": _message_text(user_turns[0].get("content")),
+            "turns": turns,
+            "first_message": _message_text(first_content),
         }
 
 
@@ -518,6 +533,48 @@ _SESSION_ID_RE = re.compile(r"[A-Za-z0-9_-]+")
 _LIST_PREVIEW_CHARS = 60
 # Enough for any display; a pasted file as the first message is not copied whole.
 _FIRST_MESSAGE_CHARS = 1000
+
+
+def _mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def _logged_user_inputs(log_path: Path) -> tuple[int, str | list] | None:
+    """``(count, first input)`` of the user turns in an episodic log.
+
+    ``None`` when the log is missing (e.g. after ``/memory reset episodic``)
+    or has no user turn.
+    """
+    count, first = 0, None
+    try:
+        with log_path.open(encoding="utf-8") as f:
+            for line in f:
+                # Cheap filter: tool results make up most of the log.
+                if '"role": "user"' not in line:
+                    continue
+                try:
+                    episode = json.loads(line)
+                except ValueError:
+                    continue
+                if episode.get("role") != "user":
+                    continue
+                count += 1
+                if first is None:
+                    first = episode.get("content") or ""
+    except OSError:
+        return None
+    if count == 0:
+        return None
+    # Multimodal input is logged as the repr of its block list.
+    if isinstance(first, str) and first.startswith("[{"):
+        try:
+            first = ast.literal_eval(first)
+        except Exception:
+            pass
+    return count, first
 
 
 def format_local_time(moment: datetime) -> str:

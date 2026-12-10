@@ -240,3 +240,70 @@ def test_first_message_drops_the_send_time_stamp(store: HistoryStore) -> None:
 
     assert store.get_session("20260301_100000")["first_message"] == "load sales.csv"
     assert store.list_sessions()[0]["preview"] == "load sales.csv"
+
+
+def _log_user_inputs(episodes_dir: Path, session_id: str, inputs: list[str]) -> None:
+    from dataclasses import asdict
+
+    from anton.core.memory.episodes import Episode
+
+    lines = []
+    for turn, text in enumerate(inputs, 1):
+        for role, content in (("user", text), ("tool_result", "rows: 10")):
+            episode = Episode(ts="2026-03-01T10:00:00+00:00", session=session_id,
+                              turn=turn, role=role, content=content)
+            lines.append(json.dumps(asdict(episode), ensure_ascii=False))
+    (episodes_dir / f"{session_id}.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def test_compacted_session_takes_task_and_turns_from_the_episodic_log(
+    store: HistoryStore, episodes_dir: Path
+) -> None:
+    # After compaction the history starts with a summary, and completion-check
+    # notes are stored as user messages; neither is something the person typed.
+    store.save("20260301_100000", [
+        {"role": "user", "content": "[COMPACTED CONTEXT — REFERENCE ONLY]\nCompacted record"},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": "[2026-03-01 11:00] now chart it"},
+        {"role": "assistant", "content": "done"},
+        {"role": "user", "content": "[Automatic completion check, not written by the user] go on"},
+    ])
+    _log_user_inputs(episodes_dir, "20260301_100000",
+                     ["load sales.csv", "clean it", "now chart it"])
+
+    info = store.get_session("20260301_100000")
+
+    assert info["first_message"] == "load sales.csv"
+    assert info["turns"] == 3
+
+
+def test_without_an_episodic_log_the_history_is_used(store: HistoryStore) -> None:
+    store.save("20260301_100000", [
+        {"role": "user", "content": "q1"},
+        {"role": "assistant", "content": "a1"},
+        {"role": "user", "content": "q2"},
+    ])
+
+    info = store.get_session("20260301_100000")
+
+    assert info["first_message"] == "q1"
+    assert info["turns"] == 2
+
+
+def test_multimodal_input_in_the_episodic_log(store: HistoryStore, episodes_dir: Path) -> None:
+    store.save("20260301_100000", [{"role": "user", "content": "x"}])
+    blocks = [{"type": "text", "text": "describe this image"}, {"type": "image", "source": {}}]
+    _log_user_inputs(episodes_dir, "20260301_100000", [str(blocks)])
+
+    assert store.get_session("20260301_100000")["first_message"] == "describe this image"
+
+
+def test_list_sessions_orders_by_last_activity(store: HistoryStore, episodes_dir: Path) -> None:
+    store.save("20260301_100000", [{"role": "user", "content": "old, resumed today"}])
+    store.save("20260302_100000", [{"role": "user", "content": "newer start"}])
+    os.utime(episodes_dir / "20260301_100000_history.json", (2_000_000_000, 2_000_000_000))
+    os.utime(episodes_dir / "20260302_100000_history.json", (1_900_000_000, 1_900_000_000))
+
+    ids = [s["session_id"] for s in store.list_sessions()]
+
+    assert ids == ["20260301_100000", "20260302_100000"]
