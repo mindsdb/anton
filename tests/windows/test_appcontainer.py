@@ -404,7 +404,11 @@ def test_stdin_stdout_and_the_exit_code_pass_through(layout):
         sys.stderr.write("to stderr")
         sys.exit(7)
     """, stdin="hello")
-    assert (result.returncode, result.stdout, result.stderr) == (7, "HELLO", "to stderr")
+    # Python 3.13 warns at startup, before any hook runs, that it can't resolve
+    # its own path: the container may not ask the mount manager.
+    stderr = "".join(line for line in result.stderr.splitlines(keepends=True)
+                     if not line.startswith("Failed to find real location of "))
+    assert (result.returncode, result.stdout, stderr) == (7, "HELLO", "to stderr")
 
 
 @windows
