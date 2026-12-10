@@ -45,6 +45,7 @@ from anton.core.repeated_calls import (
     without_tools,
 )
 from anton.core.llm import jev as _jev
+from anton.core.llm.proactive import clean_user_progress, progress_line
 from anton.core.llm.effort import (
     TRUNCATION_RETRY_NOTE,
     client_stream_budget,
@@ -2094,6 +2095,14 @@ class ChatSessionConfig:
     # assumptions inline instead of stopping to ask ("do first, ask later").
     # When False, it falls back to the cautious ask-first discipline.
     act_first: bool = True
+    # Proactive mode (ENG-5349, `anton.core.llm.proactive`): the PROACTIVE NEXT
+    # STEPS rules in the prompt. Off unless the host turns it on.
+    proactive_mode: bool = False
+    # What the person has done so far, from the host's records, for this turn:
+    # artifacts_total, artifacts_in_conversation, schedules_total,
+    # connectors_total (ints), first_conversation (bool), plan (str). Read only
+    # with `proactive_mode`; malformed fields are dropped.
+    user_progress: dict | None = None
     scheduled_run: bool = field(default=False, kw_only=True)
     tools: list[ToolDef] = field(default_factory=list)
     output_dir: str = ".anton/output"
@@ -2323,6 +2332,8 @@ class ChatSession:
         self._output_dir = config.output_dir
         self._proactive_dashboards = config.proactive_dashboards
         self._act_first = config.act_first
+        self._proactive_mode = config.proactive_mode is True
+        self._user_progress = clean_user_progress(config.user_progress) if self._proactive_mode else None
         self._background_memory = config.background_memory
         self._memory_writes: set[asyncio.Task] = set()
         self._started_at = config.started_at
@@ -3540,6 +3551,8 @@ class ChatSession:
             lean=self._lean_prompt_enabled(),
             proactive_dashboards=self._proactive_dashboards,
             act_first=self._act_first,
+            proactive_mode=self._proactive_mode,
+            progress_context=progress_line(self._user_progress) if self._proactive_mode else "",
             output_dir=self._output_dir,
             tool_defs=self.tool_registry.get_tool_defs(),
             memory_context=memory_section,
