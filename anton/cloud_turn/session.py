@@ -1200,6 +1200,7 @@ def build_cloud_chat_session(
 
     custom_api_notes = render_custom_api_notes(request.custom_api, request.connectors)
     config = ChatSessionConfig(
+        scheduled_artifact_refresh=request.scheduled_artifact_refresh,
         scheduled_run=request.scheduled and not request.interactive,
         llm_client=llm_client,
         settings=settings,

@@ -238,12 +238,12 @@ def _prepare_refresh(
     if not isinstance(bound, dict) or not bound:
         return ToolOutcome(
             f"Error: “{name}” embeds no data: its page has no <script id=\"{observed_data.DATA_ID}\"> block, "
-            "so its figures are written into the page itself. Rebuild it with generate_artifact to give it new "
-            "data.", ok=False, reason="no_embedded_data")
+            "so a data-only refresh is unavailable. Report this limitation; a rebuild needs separate approval.",
+            ok=False, reason="no_embedded_data")
     if len(bound) != 1:
         return ToolOutcome(
             f"Error: “{name}” embeds {len(bound)} datasets ({', '.join(sorted(bound))}); update_artifact_data "
-            "replaces a page's only dataset. Rebuild it with generate_artifact.", ok=False,
+            "replaces a page's only dataset. Report this limitation; a rebuild needs separate approval.", ok=False,
             reason="several_datasets")
     (key, old), = bound.items()
 
@@ -256,7 +256,7 @@ def _prepare_refresh(
             + "\n  ".join(shown) + more
             + "\nGive the JSON every field the old data had, with the same types (new fields are fine). Call "
             "read_text_file on the artifact's observed-data.json to see the old shape. If the page must read "
-            "different fields, that is a rebuild: use generate_artifact.", ok=False, reason="shape_changed")
+            "different fields, report the schema change before proposing a rebuild.", ok=False, reason="shape_changed")
 
     checks = re.search(r'\bid=["\']' + re.escape(observed_data.CHECKS_ID) + r'["\']', html) is not None
     try:
@@ -439,30 +439,12 @@ async def handle_update_artifact_data(session: ChatSession, tc_input: dict) -> T
     return _refresh_outcome(refresh, check)
 
 
-UPDATE_ARTIFACT_DATA_PROMPT = """REFRESHING AN ARTIFACT'S DATA:
-Prefer `update_artifact_data(slug, data_file)` for routine data refreshes of an html-app with one \
-embedded dataset when its page should stay unchanged. Query the source yourself in the scratchpad \
-and save the result as JSON with the same fields as the artifact's current data (read its \
-observed-data.json for the shape; new fields are fine). The tool swaps the data, preserves the page \
-and applies the data-binding safeguards and page checks. The page editor cannot query sources \
-and preserves embedded data. `generate_artifact` remains available on the existing slug for data \
-refreshes as well as broader rebuilds, including when this narrower tool cannot handle the artifact; \
-a rebuild may change the page. Fullstack apps read live data from their backend and use the existing \
-backend-editing flow. Keep the escaping and credential safeguards when embedding source data."""
-
-
 def _tool():
     from anton.core.tools.tool_defs import ToolDef
 
     return ToolDef(
         name="update_artifact_data",
-        description=(
-            "Replace an existing artifact's embedded data (window.ARTIFACT_DATA) with fresh data you saved "
-            "as a JSON file, keeping the page unchanged. Prefer for routine refreshes of an html-app with one "
-            "embedded dataset. Refuses data that lacks a field the old data had. "
-            "Checks the page and rolls back on failure. For data refreshes only, not for changing how the "
-            "page looks or works. generate_artifact remains available for broader updates and rebuilds."
-        ),
+        description="Refresh one embedded dataset from JSON while preserving the HTML page and its layout.",
         input_schema={
             "type": "object",
             "properties": {
@@ -475,7 +457,7 @@ def _tool():
             "required": ["slug", "data_file"],
         },
         handler=handle_update_artifact_data,
-        prompt=UPDATE_ARTIFACT_DATA_PROMPT,
+        unlock_skill="refresh-artifact-data",
     )
 
 

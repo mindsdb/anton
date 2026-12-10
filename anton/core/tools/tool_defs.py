@@ -141,7 +141,7 @@ LEAN_TOOL_DESCRIPTIONS = {
     "list_artifacts": "List workspace artifacts, newest first (`match` for full record).",
     "launch_backend": "Start/restart a hand-built backend (`build-fullstack-backend`; not needed after generate_artifact).",
     "edit_artifact": (
-        "Edit an existing artifact in place (restyle/relabel/filter/sort/chart, figure-verification "
+        "Change an artifact’s layout or behavior (restyle/relabel/filter/sort/chart, figure-verification "
         "note, bug/browser fix). Use instead of scratchpad or generate_artifact (unless rebuilding)."
     ),
     "connect_new_datasource": "Save user-pasted credentials via known_variables; use via DS_<ENGINE>_<NAME>__<FIELD>.",
@@ -168,8 +168,8 @@ def lean_tool_description(tool: dict, tools: dict[str, dict]) -> str | None:
                  + (", and launches fullstack backends" if fullstack else "") + ". Do not fetch its data first"
                  + (" or call create_artifact" if single else "") + ". Follow the instruction in its result.")
         if editor:
-            text += (" Pass an existing slug only to rebuild; for changes use edit_artifact." if single
-                     else " For changes to an existing artifact use edit_artifact.")
+            text += (" Pass an existing slug only to rebuild; for page edits use edit_artifact." if single
+                     else " For page edits to an existing artifact use edit_artifact.")
         return text
     if name == "create_artifact":
         direct = "fully specified" in tool["description"]

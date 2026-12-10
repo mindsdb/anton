@@ -160,12 +160,12 @@ async def test_a_passed_check_is_recorded(tmp_path, monkeypatch):
     assert session._page_checks[PageKey(slug, "index.html")] == "passed"
 
 
-async def test_a_page_without_embedded_data_is_sent_to_a_rebuild(tmp_path):
+async def test_a_page_without_embedded_data_requires_approval_to_rebuild(tmp_path):
     store, slug, folder = _artifact(tmp_path, page="<!DOCTYPE html><html><head></head><body>42</body></html>")
     outcome = await handle_update_artifact_data(
         _session(tmp_path), {"slug": slug, "data_file": _data_file(tmp_path, NEW)})
     assert outcome.ok is False and outcome.reason == "no_embedded_data"
-    assert "generate_artifact" in outcome.content
+    assert "separate approval" in outcome.content
 
 
 async def test_a_file_outside_the_project_is_refused(tmp_path):
@@ -341,10 +341,11 @@ async def test_cancellation_during_write_waits_before_restoring(tmp_path, monkey
     assert slug not in session._artifacts_touched
 
 
-def test_refresh_guidance_prefers_the_narrow_tool_and_keeps_generation_available():
-    from anton.core.tools.update_artifact_data import UPDATE_ARTIFACT_DATA_TOOL
-
-    assert "Prefer `update_artifact_data(slug, data_file)`" in UPDATE_ARTIFACT_DATA_TOOL.prompt
-    assert "`generate_artifact` remains available on the existing slug for data" in UPDATE_ARTIFACT_DATA_TOOL.prompt
-    assert "refreshes as well as broader rebuilds" in UPDATE_ARTIFACT_DATA_TOOL.prompt
-    assert "generate_artifact remains available" in UPDATE_ARTIFACT_DATA_TOOL.description
+async def test_multiple_embedded_datasets_refuse_a_data_only_refresh(tmp_path):
+    page = observed_data.bind("<html><head></head><body></body></html>", {"first": OLD, "second": NEW})
+    _, slug, folder = _artifact(tmp_path, page=page)
+    outcome = await handle_update_artifact_data(
+        _session(tmp_path), {"slug": slug, "data_file": _data_file(tmp_path, NEW)})
+    assert outcome.reason == "several_datasets"
+    assert "separate approval" in outcome.content
+    assert (folder / "index.html").read_text() == page

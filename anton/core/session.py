@@ -17,6 +17,7 @@ import logging
 import re
 import secrets
 import sys
+import tempfile
 import threading
 import time
 from typing import TYPE_CHECKING, List, Literal, get_args
@@ -2094,6 +2095,7 @@ class ChatSessionConfig:
     # assumptions inline instead of stopping to ask ("do first, ask later").
     # When False, it falls back to the cautious ask-first discipline.
     act_first: bool = True
+    scheduled_artifact_refresh: bool = field(default=False, kw_only=True)
     scheduled_run: bool = field(default=False, kw_only=True)
     tools: list[ToolDef] = field(default_factory=list)
     output_dir: str = ".anton/output"
@@ -2198,6 +2200,8 @@ class ChatSession:
         self._max_tool_rounds = s.max_tool_rounds
         self._max_continuations = s.max_continuations
         self._scheduled_run = config.scheduled_run
+        self._scheduled_artifact_refresh = config.scheduled_run and config.scheduled_artifact_refresh
+        self._refresh_tempdir: tempfile.TemporaryDirectory | None = None
         self._verify_min_tool_rounds = s.verify_min_tool_rounds
         # getattr: hosts may pass settings objects that predate these fields.
         self._jev_enabled = getattr(s, "verifier_jev", "on") == "on"
@@ -3536,6 +3540,7 @@ class ChatSession:
             internet_research=getattr(self, "_internet_research_enabled", True),
             classify=getattr(self, "_classify_enabled", True),
             reading_files_offered=self._reading_files_offered(),
+            refresh_offered=self._artifact_refresh_offered(),
             direct_reports=self._direct_reports_enabled(),
             lean=self._lean_prompt_enabled(),
             proactive_dashboards=self._proactive_dashboards,
@@ -3624,6 +3629,11 @@ class ChatSession:
         installed = {p.lower() for p in (getattr(scratchpads, "available_packages", None) or [])}
         return self._READING_FILES_PACKAGES <= installed
 
+    def _artifact_refresh_offered(self) -> bool:
+        return self._workspace is not None and (
+            self._tool_allowlist is None or {"recall_skill", "update_artifact_data"} <= self._tool_allowlist
+        )
+
     def _build_tools(self) -> list[dict]:
         if not self.tool_registry:
             self._build_core_tools()
@@ -3685,6 +3695,25 @@ class ChatSession:
         recalls are safe. No-op if the label unlocks no bundle.
         """
         for tool in self._deferred_bundles.get(label, []):
+            if self._tool_allowlist is not None and tool.name not in self._tool_allowlist:
+                continue
+            if label == "refresh-artifact-data" and tool.name == "update_artifact_data":
+                if self._refresh_tempdir is not None:
+                    continue
+                # Both scratchpad and host see the workspace, including on hosted runs.
+                self._refresh_tempdir = tempfile.TemporaryDirectory(
+                    prefix="anton-refresh-", dir=self._workspace.base,
+                )
+                prompt = None
+                if self._scheduled_artifact_refresh:
+                    from anton.core.tools.skill_format import parse_skill_dir
+
+                    skill = parse_skill_dir(self._skill_store.builtin_root / label)
+                    if skill is not None:
+                        prompt = skill.instructions
+                tool = replace(tool, description=(
+                    f"{tool.description} Save scratchpad JSON in {self._refresh_tempdir.name}/fresh.json."
+                ), prompt=prompt)
             self.tool_registry.register_tool(tool)
 
     def _replay_tool_bundles_from_history(self) -> None:
@@ -3895,10 +3924,12 @@ class ChatSession:
                 generate = route_edits_to_editor(generate)
                 self.tool_registry.register_tool(EDIT_ARTIFACT_TOOL)
             self.tool_registry.register_tool(generate)
-            # A data refresh keeps the page: neither the editor nor a rebuild does that.
+            # Chat unlocks refresh on recall. A typed refresh schedule starts with it.
             from anton.core.tools.update_artifact_data import UPDATE_ARTIFACT_DATA_TOOL
 
-            self.tool_registry.register_tool(UPDATE_ARTIFACT_DATA_TOOL)
+            self._deferred_bundles.setdefault("refresh-artifact-data", []).append(UPDATE_ARTIFACT_DATA_TOOL)
+            if self._scheduled_artifact_refresh and self._artifact_refresh_offered():
+                self._register_tool_bundle("refresh-artifact-data")
             # Pictures, saved as image artifacts — so also only with a
             # workspace, and only once `_settle_image_offer` found an images
             # API to send them to.
@@ -4004,8 +4035,13 @@ class ChatSession:
     async def close(self) -> None:
         """Clean up scratchpads and other resources."""
         try:
-            await self._reap_tracked_backends()
-            await self._scratchpads.close_all()
+            try:
+                await self._reap_tracked_backends()
+                await self._scratchpads.close_all()
+            finally:
+                if self._refresh_tempdir is not None:
+                    self._refresh_tempdir.cleanup()
+                    self._refresh_tempdir = None
         finally:
             # Guaranteed even if either step above raises — ScratchpadManager
             # has no internal try/except around each pad's own close(), so

@@ -179,7 +179,8 @@ async def test_session_offers_the_editor_and_routes_generate(make_session, tmp_p
     workspace = Workspace(tmp_path)
     on = make_session(workspace=workspace, settings=CoreSettings(artifact_editor="on"))
     names = _tool_names(on)
-    assert {"edit_artifact", "generate_artifact", "update_artifact_data"} <= set(names)
+    assert {"edit_artifact", "generate_artifact"} <= set(names)
+    assert "update_artifact_data" not in names
     generate = next(t for t in on.tool_registry.get_tool_defs() if t.name == "generate_artifact")
     assert "call edit_artifact instead" in generate.description
     assert editor_offered(on)

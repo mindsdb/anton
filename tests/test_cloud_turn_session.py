@@ -628,8 +628,9 @@ _DAY_TWO = _stdlib_datetime(2030, 1, 2, 0, 5)
 
 
 # Withheld by a pod turn that reports no surface: `generate_image` with no images
-# API (ENG-4024), `inspect_artifact` outside a Cowork surface (ENG-4684).
-_WITHHELD_WITHOUT_SURFACE = {"generate_image", "inspect_artifact"}
+# API (ENG-4024), `inspect_artifact` outside a Cowork surface (ENG-4684),
+# and the data refresh tool until its skill is recalled.
+_INITIALLY_WITHHELD = {"generate_image", "inspect_artifact", "update_artifact_data"}
 
 
 def _real_cloud_session(tmp_path, monkeypatch, **req_overrides):
@@ -795,7 +796,7 @@ def test_final_tool_set_equals_allowlist_after_real_build(tmp_path, monkeypatch)
     names = {t.name for t in session.tool_registry.get_tool_defs()}
     # `generate_image` is withheld where no images API serves it, as with
     # this mock client (ENG-4024); every other allowlisted tool is built.
-    assert names == set(CLOUD_TOOL_ALLOWLIST) - _WITHHELD_WITHOUT_SURFACE, (
+    assert names == set(CLOUD_TOOL_ALLOWLIST) - _INITIALLY_WITHHELD, (
         f"cloud tool set drifted from the allowlist: {sorted(names)}"
     )
 
@@ -811,7 +812,6 @@ def test_the_tool_list_without_extra_tools_has_one_order_and_the_same_bytes_each
     assert [tool["name"] for tool in json.loads(first)] == [
         "scratchpad", "read_image", "read_text_file", "memorize", "recall_skill", "create_skill_draft",
         "create_artifact", "list_artifacts", "update_artifact", "edit_artifact", "generate_artifact",
-        "update_artifact_data",
     ]
 
 
@@ -858,7 +858,7 @@ def test_a_real_turn_with_connector_drafts_registers_and_drains_the_tool(tmp_pat
     session._build_tools()
     names = {t.name for t in session.tool_registry.get_tool_defs()}
     # `generate_image` is withheld with no images API (ENG-4024).
-    assert names == (set(CLOUD_TOOL_ALLOWLIST) - _WITHHELD_WITHOUT_SURFACE) | {"create_connector_draft"}
+    assert names == (set(CLOUD_TOOL_ALLOWLIST) - _INITIALLY_WITHHELD) | {"create_connector_draft"}
 
     draft = {
         "connector_id": "acme", "label": "Acme", "fields": [{"name": "api_key", "label": "Key"}],
@@ -920,7 +920,7 @@ def test_a_cloud_session_with_a_router_block_registers_exactly_the_browser_too(t
     session._build_tools()
     names = {t.name for t in session.tool_registry.get_tool_defs()}
     # `generate_image` is withheld with no images API (ENG-4024).
-    assert names == (set(CLOUD_TOOL_ALLOWLIST) - _WITHHELD_WITHOUT_SURFACE) | {"browser"}
+    assert names == (set(CLOUD_TOOL_ALLOWLIST) - _INITIALLY_WITHHELD) | {"browser"}
 
 
 def test_the_environment_never_gives_a_browser(tmp_path, monkeypatch):
@@ -1083,7 +1083,7 @@ def test_memorize_is_offered_with_or_without_existing_memory(tmp_path, monkeypat
         session._build_tools()
         names = {t.name for t in session.tool_registry.get_tool_defs()}
         # `generate_image` is withheld with no images API (ENG-4024).
-        assert names == set(CLOUD_TOOL_ALLOWLIST) - _WITHHELD_WITHOUT_SURFACE
+        assert names == set(CLOUD_TOOL_ALLOWLIST) - _INITIALLY_WITHHELD
         assert "memorize" in names
 
 
@@ -1983,7 +1983,7 @@ def test_an_inline_visuals_turn_registers_inspect_artifact(tmp_path, monkeypatch
     session = _real_cloud_session(tmp_path, monkeypatch, trace={"surface": "web"}, inline_visuals=True)
     session._build_tools()
     names = {t.name for t in session.tool_registry.get_tool_defs()}
-    assert names == set(CLOUD_TOOL_ALLOWLIST) - {"generate_image"}
+    assert names == set(CLOUD_TOOL_ALLOWLIST) - {"generate_image", "update_artifact_data"}
 
 
 def test_a_web_turn_without_inline_visuals_has_none_of_it(tmp_path, monkeypatch):
@@ -2004,3 +2004,61 @@ def test_the_contract_reads_inline_visuals_only_as_a_json_true():
     for value in (False, "true", 1, None):
         assert parse(inline_visuals=value) is False
     assert parse() is False
+
+
+@pytest.mark.parametrize(("scheduled", "opt_in", "interactive", "preloaded"), [
+    (True, True, False, True),
+    (True, False, False, False),
+    (False, True, False, False),
+    (True, True, True, False),
+])
+async def test_refresh_skill_routes_and_cleans_its_own_input(
+    tmp_path, monkeypatch, scheduled, opt_in, interactive, preloaded,
+):
+    from anton.core.memory import skills
+    from anton.core.tools.recall_skill import handle_recall_skill
+    from anton.core.tools.update_artifact_data import _read_data_file
+
+    monkeypatch.setattr(skills, "_BUILTIN_SKILLS_ROOT", Path(skills.__file__).parent / "builtin_skills")
+    monkeypatch.setenv(_WORKSPACE_PATH_ENV, str(tmp_path))
+    monkeypatch.setattr(llm_client_mod.LLMClient, "from_settings", classmethod(lambda cls, settings: _mock_llm()))
+    request = TurnRequestV1.from_json(json.dumps({
+        "protocol_version": 1, "conversation_id": "refresh", "input": "run",
+        "scheduled_artifact_refresh": opt_in, "scheduled": scheduled, "interactive": interactive,
+    }))
+    session = build_cloud_chat_session(request)
+    caller_file = tmp_path / "source.json"
+    caller_file.write_text('{"count": 42}')
+    try:
+        prompt = await session._build_system_prompt()
+        assert "refresh-artifact-data" in prompt
+        assert ("Query the requested source" in prompt) is preloaded
+        assert ("update_artifact_data" in {t["name"] for t in session._build_tools()}) is preloaded
+        if not preloaded:
+            assert list(tmp_path.glob("anton-refresh-*")) == []
+            result = await handle_recall_skill(session, {"label": "refresh-artifact-data"})
+            assert result.ok and "Query the requested source" in result.content
+        staging, = tmp_path.glob("anton-refresh-*")
+        staged = staging / "fresh.json"
+        tool = next(t for t in session._build_tools() if t["name"] == "update_artifact_data")
+        assert str(staged) in tool["description"]
+        staged.write_bytes(caller_file.read_bytes())
+        assert _read_data_file(session, str(staged)) == ({"count": 42}, None)
+    finally:
+        await session.close()
+    assert not staging.exists()
+    assert caller_file.is_file()
+
+
+@pytest.mark.parametrize("failure", [RuntimeError, asyncio.CancelledError])
+async def test_refresh_staging_cleanup_survives_interrupted_teardown(tmp_path, monkeypatch, failure):
+    from unittest.mock import AsyncMock
+
+    session = _real_cloud_session(tmp_path, monkeypatch, scheduled=True, scheduled_artifact_refresh=True)
+    session._build_tools()
+    staging, = tmp_path.glob("anton-refresh-*")
+    (staging / "fresh.json").write_text("{}")
+    session._scratchpads.close_all = AsyncMock(side_effect=failure)
+    with pytest.raises(failure):
+        await session.close()
+    assert not staging.exists()

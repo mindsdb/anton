@@ -603,6 +603,9 @@ def _hidden_labels(session) -> frozenset[str]:
     offered = getattr(session, "_reading_files_offered", None)
     if callable(offered) and not offered():
         hidden.add("reading-files")
+    refresh_offered = getattr(session, "_artifact_refresh_offered", None)
+    if not callable(refresh_offered) or not refresh_offered():
+        hidden.add("refresh-artifact-data")
     if not renders_chart_blocks(session):
         hidden.add(INLINE_PAGES_SKILL)
     return frozenset(hidden)

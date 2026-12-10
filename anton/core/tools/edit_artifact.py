@@ -384,7 +384,7 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
 
 
 EDIT_ARTIFACT_PROMPT = """EDITING AN EXISTING ARTIFACT:
-For changes to a registered artifact (style, label, chart, filter, sort, bug fix, or \
+For page edits to a registered artifact (style, label, chart, filter, sort, bug fix, or \
 failed browser check), call `edit_artifact(slug, task)` directly (`slug` may be its \
 name — no `list_artifacts` needed first); do not patch in scratchpad or rebuild with \
 `generate_artifact` unless asked. For figure-verification updates, ALWAYS call \
@@ -406,7 +406,7 @@ def _tool():
     return ToolDef(
         name="edit_artifact",
         description=(
-            "Edit an existing registered artifact in place (restyle, relabel, filter/sort/chart, "
+            "Change the layout or behavior of a registered artifact (restyle, relabel, filter/sort/chart, "
             "verification notes, bug/browser-check fixes). Reads, patches, browser-checks, and "
             "rolls back on failure. Registered artifacts only — never plain project files."
         ),
@@ -432,7 +432,7 @@ _GENERATE_EDIT_SENTENCE = (
     "For an EDIT, pass the existing slug instead of name so the existing artifact is updated."
 )
 _GENERATE_EDIT_WITH_EDITOR = (
-    "To CHANGE an existing artifact, call edit_artifact instead; pass an existing slug here only to rebuild."
+    "To change the page layout or behavior, call edit_artifact instead; pass an existing slug here only to rebuild."
 )
 
 # (old, new) pairs applied to the system prompt's ARTIFACTS section when

@@ -273,6 +273,7 @@ class ChatSystemPromptBuilder:
         direct_reports: bool = True,
         internet_research: bool = True,
         reading_files_offered: bool = True,
+        refresh_offered: bool = False,
         chart_blocks: bool = False,
     ) -> tuple[str, str]:
         """Build static (built-in) and session-specific (custom/project) skill sections.
@@ -328,6 +329,8 @@ class ChatSystemPromptBuilder:
                 continue
             if not internet_research and label == "public-data-sources":
                 continue
+            if not refresh_offered and label == "refresh-artifact-data":
+                continue
             if not reading_files_offered and label == "reading-files":
                 continue
             if not chart_blocks and label == INLINE_PAGES_SKILL:
@@ -370,6 +373,7 @@ class ChatSystemPromptBuilder:
         direct_reports: bool = True,
         internet_research: bool = True,
         reading_files_offered: bool = True,
+        refresh_offered: bool = False,
         chart_blocks: bool = False,
     ) -> str:
         """Build the '## Procedural memory' section listing available skills."""
@@ -379,7 +383,7 @@ class ChatSystemPromptBuilder:
             fullstack_offered=fullstack_offered,
             direct_reports=direct_reports,
             internet_research=internet_research,
-            reading_files_offered=reading_files_offered,
+            reading_files_offered=reading_files_offered, refresh_offered=refresh_offered,
             chart_blocks=chart_blocks,
         )
         if static_section and custom_section:
@@ -435,6 +439,7 @@ class ChatSystemPromptBuilder:
         internet_research: bool = True,
         classify: bool = True,
         reading_files_offered: bool = True,
+        refresh_offered: bool = False,
         ui_locale_context: str = "",
         chart_blocks: bool = False,
         app_backends_reachable: bool = True,
@@ -575,7 +580,7 @@ class ChatSystemPromptBuilder:
         procedural_memory, custom_skills = self._build_procedural_memory_sections(
             skill_store, direct_generation=direct_generation, fullstack_offered=fullstack_offered,
             direct_reports=direct_reports, internet_research=internet_research,
-            reading_files_offered=reading_files_offered, chart_blocks=chart_blocks,
+            reading_files_offered=reading_files_offered, refresh_offered=refresh_offered, chart_blocks=chart_blocks,
         )
         if procedural_memory:
             prompt += procedural_memory
