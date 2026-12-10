@@ -513,11 +513,19 @@ class HistoryStore:
         except ValueError:
             date = session_id
 
+        history_first = user_turns[0].get("content")
         logged = _logged_user_inputs(path.with_name(f"{session_id}.jsonl"))
-        if logged is not None:
-            turns, first_content = logged
+        if logged is None:
+            turns, first_content = len(user_turns), history_first
         else:
-            turns, first_content = len(user_turns), user_turns[0].get("content")
+            turns, first_content = logged
+            # The log keeps multimodal input only as the cut repr of its blocks.
+            # A list in the history is that input itself: compaction leaves a
+            # string summary in its place.
+            if isinstance(history_first, list):
+                first_content = history_first
+            elif first_content.startswith(_LOGGED_BLOCKS_PREFIX):
+                first_content = ""
 
         return {
             "session_id": session_id,
@@ -533,6 +541,8 @@ _SESSION_ID_RE = re.compile(r"[A-Za-z0-9_-]+")
 _LIST_PREVIEW_CHARS = 60
 # Enough for any display; a pasted file as the first message is not copied whole.
 _FIRST_MESSAGE_CHARS = 1000
+# How the episodic log stores multimodal input: str() of its block list.
+_LOGGED_BLOCKS_PREFIX = "[{'type': "
 
 
 def _mtime(path: Path) -> float:
@@ -542,13 +552,13 @@ def _mtime(path: Path) -> float:
         return 0.0
 
 
-def _logged_user_inputs(log_path: Path) -> tuple[int, str | list] | None:
+def _logged_user_inputs(log_path: Path) -> tuple[int, str] | None:
     """``(count, first input)`` of the user turns in an episodic log.
 
-    ``None`` when the log is missing (e.g. after ``/memory reset episodic``)
-    or has no user turn.
+    ``None`` when the log is missing (e.g. after ``/memory reset episodic``),
+    unreadable, or has no user turn.
     """
-    count, first = 0, None
+    count, first = 0, ""
     try:
         with log_path.open(encoding="utf-8") as f:
             for line in f:
@@ -559,22 +569,15 @@ def _logged_user_inputs(log_path: Path) -> tuple[int, str | list] | None:
                     episode = json.loads(line)
                 except ValueError:
                     continue
-                if episode.get("role") != "user":
+                if not isinstance(episode, dict) or episode.get("role") != "user":
                     continue
+                if count == 0:
+                    first = str(episode.get("content") or "")
                 count += 1
-                if first is None:
-                    first = episode.get("content") or ""
-    except OSError:
+    except (OSError, ValueError):
+        # ValueError: a line torn mid-character fails to decode.
         return None
-    if count == 0:
-        return None
-    # Multimodal input is logged as the repr of its block list.
-    if isinstance(first, str) and first.startswith("[{"):
-        try:
-            first = ast.literal_eval(first)
-        except Exception:
-            pass
-    return count, first
+    return (count, first) if count else None
 
 
 def format_local_time(moment: datetime) -> str:

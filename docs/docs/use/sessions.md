@@ -26,9 +26,9 @@ anton --resume    # or: anton -r
 anton sessions
 ```
 
-Prints a table of the 20 most recent sessions in this workspace: ID, start
-time, time of the last message, number of turns, and the task (your first
-message, shortened). To see one session:
+Prints a table of the 20 most recently active sessions in this workspace: ID,
+start time, time of the last message, number of turns, and the task (your
+first message, shortened). To see one session:
 
 ```bash
 anton session <id>
@@ -44,7 +44,8 @@ Task: Load sales.csv and show monthly revenue by region
 ```
 
 Times are shown in your local time zone. The session ID is the start time in
-UTC. Sessions are recorded only while
+UTC. Turns counts the messages you sent, including ones you interrupted.
+Sessions are recorded only while
 [episodic memory](/teach/episodes-and-recall) is on (the default).
 
 ## Sharing sessions with `/share`

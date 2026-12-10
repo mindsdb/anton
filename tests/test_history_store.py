@@ -290,12 +290,57 @@ def test_without_an_episodic_log_the_history_is_used(store: HistoryStore) -> Non
     assert info["turns"] == 2
 
 
-def test_multimodal_input_in_the_episodic_log(store: HistoryStore, episodes_dir: Path) -> None:
-    store.save("20260301_100000", [{"role": "user", "content": "x"}])
-    blocks = [{"type": "text", "text": "describe this image"}, {"type": "image", "source": {}}]
-    _log_user_inputs(episodes_dir, "20260301_100000", [str(blocks)])
+def test_pasted_image_first_takes_the_text_from_the_history(
+    store: HistoryStore, episodes_dir: Path
+) -> None:
+    # Clipboard input puts the image block first; its repr in the log is cut
+    # at 2000 characters, long before the text block.
+    blocks = [
+        {"type": "image", "source": {"type": "base64", "data": "A" * 3000}},
+        {"type": "text", "text": "what is on this chart?"},
+    ]
+    store.save("20260301_100000", [{"role": "user", "content": blocks}])
+    _log_user_inputs(episodes_dir, "20260301_100000", [str(blocks)[:2000], "next"])
 
-    assert store.get_session("20260301_100000")["first_message"] == "describe this image"
+    info = store.get_session("20260301_100000")
+
+    assert info["first_message"] == "what is on this chart?"
+    assert info["turns"] == 2
+
+
+def test_compacted_session_that_started_with_an_image_has_no_task(
+    store: HistoryStore, episodes_dir: Path
+) -> None:
+    blocks = [{"type": "image", "source": {"data": "A" * 3000}}, {"type": "text", "text": "x"}]
+    store.save("20260301_100000", [
+        {"role": "user", "content": "[COMPACTED CONTEXT — REFERENCE ONLY]\nCompacted record"},
+    ])
+    _log_user_inputs(episodes_dir, "20260301_100000", [str(blocks)[:2000]])
+
+    assert store.get_session("20260301_100000")["first_message"] == ""
+
+
+def test_typed_json_array_stays_text(store: HistoryStore, episodes_dir: Path) -> None:
+    typed = '[{"id": 1, "name": "a"}]'
+    store.save("20260301_100000", [{"role": "user", "content": f"[2026-03-01 10:00] {typed}"}])
+    _log_user_inputs(episodes_dir, "20260301_100000", [typed])
+
+    assert store.get_session("20260301_100000")["first_message"] == typed
+
+
+def test_torn_episodic_log_falls_back_to_the_history(
+    store: HistoryStore, episodes_dir: Path
+) -> None:
+    store.save("20260301_100000", [{"role": "user", "content": "q1"}])
+    _log_user_inputs(episodes_dir, "20260301_100000", ["q1", "q2"])
+    log = episodes_dir / "20260301_100000.jsonl"
+    # A write killed mid-character leaves invalid UTF-8; a stray non-object line.
+    log.write_bytes(log.read_bytes() + b'[1]\n{"role": "user", "content": "\xd0')
+
+    sessions = store.list_sessions()
+
+    assert sessions[0]["first_message"] == "q1"
+    assert sessions[0]["turns"] == 1
 
 
 def test_list_sessions_orders_by_last_activity(store: HistoryStore, episodes_dir: Path) -> None:
