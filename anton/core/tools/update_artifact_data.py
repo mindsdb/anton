@@ -20,6 +20,7 @@ import asyncio
 import contextlib
 import json
 import re
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -27,6 +28,10 @@ from typing import TYPE_CHECKING
 from anton.core.tools.registry import ToolOutcome
 
 if TYPE_CHECKING:
+    from anton.core.artifact_editor.checkers import CheckResult
+    from anton.core.artifact_editor.workspace import ArtifactWorkspace
+    from anton.core.artifacts import ArtifactStore
+    from anton.core.artifacts.models import Artifact
     from anton.core.session import ChatSession
 
 MAX_DATA_BYTES = 4 * 1024 * 1024
@@ -164,36 +169,24 @@ def _read_data_file(session: "ChatSession", raw: str):
     return value, None
 
 
-async def handle_update_artifact_data(session: "ChatSession", tc_input: dict) -> ToolOutcome:
-    from anton.core.artifact_editor.checkers import select_checker
-    from anton.core.artifact_editor.workspace import ArtifactWorkspace, WorkspaceError
-    from anton.core.artifacts.page_copies import turn_pages_of
-    from anton.core.backends.sandbox import cell_sandbox_of
-    from anton.core.tools.edit_artifact import _check_lines, _resolve
-    from anton.core.tools.generate_artifact import observed_data, places
-    from anton.core.tools.tool_handlers import (
-        PageKey,
-        _display_name,
-        _track_artifact,
-        capture_turn_pages,
-        record_page_checks,
-        render_screenshots_refused,
-        resolve_artifact_store,
-        snapshot_cell_artifacts,
-        track_edits_since,
-    )
+@dataclass(frozen=True)
+class _Refresh:
+    """Validated replacement bytes and the originals needed to undo them."""
 
-    store = resolve_artifact_store(session)
-    if store is None:
-        return ToolOutcome("Artifact store unavailable (no workspace bound to this session).", ok=False,
-                           reason="store_unavailable")
-    slug = str(tc_input.get("slug") or "").strip()
-    raw_path = str(tc_input.get("data_file") or "").strip()
-    if not slug:
-        return ToolOutcome("Error: `slug` (the artifact to refresh) is required.", ok=False, reason="missing_slug")
-    if not raw_path:
-        return ToolOutcome("Error: `data_file` (the JSON file holding the new data) is required.", ok=False,
-                           reason="missing_data_file")
+    workspace: ArtifactWorkspace
+    slug: str
+    name: str
+    page: str
+    old: dict | list
+    new: dict | list
+    changes: dict[str, tuple[bytes, int] | None]
+    originals: dict[str, tuple[bytes, int] | None]
+
+
+def _resolve_refresh_target(store: ArtifactStore, slug: str) -> Artifact | ToolOutcome:
+    from anton.core.tools.edit_artifact import _resolve
+    from anton.core.tools.tool_handlers import _display_name
+
     artifact, ambiguous, known = _resolve(store, slug)
     if artifact is None:
         listed = ", ".join(f"`{c.slug}` ({c.name})" for c in (ambiguous or known)[:20])
@@ -212,15 +205,19 @@ async def handle_update_artifact_data(session: "ChatSession", tc_input: dict) ->
             "page (html-app). Change this artifact's data the way the artifact itself loads it.", ok=False,
             reason="invalid_type")
 
-    new, problem = await asyncio.to_thread(_read_data_file, session, raw_path)
-    if problem is not None:
-        return problem
-    if observed_data.credential_bearing(new):
-        return ToolOutcome(
-            "Error: the new data holds what looks like a credential (a password, token or key field, or a URL "
-            "with a password). Remove it from the JSON and call update_artifact_data again; a page's data is "
-            "visible to everyone who opens it.", ok=False, reason="data_has_credentials")
+    return artifact
 
+
+def _prepare_refresh(
+    session: ChatSession, store: ArtifactStore, artifact: Artifact, new: dict | list,
+) -> _Refresh | ToolOutcome:
+    """Read and validate the existing page, then prepare both replacement files without writing."""
+    from anton.core.artifact_editor.workspace import ArtifactWorkspace, WorkspaceError
+    from anton.core.backends.sandbox import cell_sandbox_of
+    from anton.core.tools.generate_artifact import observed_data, places
+    from anton.core.tools.tool_handlers import _display_name
+
+    slug, name = artifact.slug, _display_name(artifact, artifact.slug)
     folder = Path(store.folder_for(slug))
     sandbox = cell_sandbox_of(getattr(session, "_scratchpads", None))
     primary = artifact.primary if artifact.primary and (folder / artifact.primary).is_file() else None
@@ -277,11 +274,29 @@ async def handle_update_artifact_data(session: "ChatSession", tc_input: dict) ->
     }
     originals = {page: page_raw, HANDOFF: handoff_raw}
 
-    await capture_turn_pages(session, store)
-    before = await snapshot_cell_artifacts(session=session, store=store)
+    return _Refresh(
+        workspace=ws, slug=slug, name=name, page=page, old=old, new=new,
+        changes=changes, originals=originals,
+    )
+
+
+async def _apply_and_check(
+    session: ChatSession, store: ArtifactStore, refresh: _Refresh,
+) -> CheckResult | ToolOutcome:
+    """Keep the write, check and rollback lifecycle together, including cancellation recovery."""
+    from anton.core.artifact_editor.checkers import select_checker
+    from anton.core.artifact_editor.workspace import WorkspaceError
+    from anton.core.artifacts.page_copies import turn_pages_of
+    from anton.core.backends.sandbox import cell_sandbox_of
+    from anton.core.tools.edit_artifact import _check_lines
+    from anton.core.tools.tool_handlers import PageKey, render_screenshots_refused
+
+    ws, slug, name, page = refresh.workspace, refresh.slug, refresh.name, refresh.page
+    changes, originals = refresh.changes, refresh.originals
+    sandbox = cell_sandbox_of(getattr(session, "_scratchpads", None))
     turn_pages = turn_pages_of(session)
-    page_key = PageKey(slug=slug, page=page)
-    previous_html = turn_pages.previous(page_key) if turn_pages is not None else None
+    previous_html = turn_pages.previous(PageKey(slug=slug, page=page)) if turn_pages is not None else None
+
     async def restore():
         try:
             await asyncio.to_thread(ws._commit, originals)
@@ -337,18 +352,39 @@ async def handle_update_artifact_data(session: "ChatSession", tc_input: dict) ->
                      "the page's data to get around the check.")
         return ToolOutcome("\n".join(lines), ok=False, reason="data_check_failed")
 
+    return check
+
+
+async def _record_refresh(
+    session: ChatSession, store: ArtifactStore, refresh: _Refresh, check: CheckResult, before,
+) -> None:
+    """Record only a committed refresh, using the existing artifact and page tracking."""
+    from anton.core.artifacts.page_copies import turn_pages_of
+    from anton.core.tools.tool_handlers import (
+        PageKey, _track_artifact, record_page_checks, snapshot_cell_artifacts, track_edits_since,
+    )
+
+    slug = refresh.slug
+    page_key = PageKey(slug=slug, page=refresh.page)
+    turn_pages = turn_pages_of(session)
     with contextlib.suppress(Exception):
         store.rescan_files(slug)
     after = await snapshot_cell_artifacts(session=session, store=store)
     _track_artifact(session, store, slug, summary="Refreshed its data")
     track_edits_since(session, store, before, after=after)
-    status = check.status if check is not None else "unverified"
+    status = check.status
     if status != "unverified":
         record_page_checks(session, checks={page_key: status})
         if turn_pages is not None and check.comparison is not None:
             with contextlib.suppress(Exception):
                 turn_pages.record({page_key: check.comparison}, edited=[page_key])
 
+
+def _refresh_outcome(refresh: _Refresh, check: CheckResult) -> ToolOutcome:
+    from anton.core.tools.edit_artifact import _check_lines
+
+    slug, name, old, new = refresh.slug, refresh.name, refresh.old, refresh.new
+    label, outcome = f"{slug}/{refresh.page}", SimpleNamespace(check=check)
     before_rows, after_rows = _rows(old), _rows(new)
     lines = [f"Refreshed the data of “{name}” (`{slug}`): {before_rows} records before, {after_rows} now. "
              "The page itself is unchanged."]
@@ -361,6 +397,46 @@ async def handle_update_artifact_data(session: "ChatSession", tc_input: dict) ->
     lines.append("Tell the user the data is refreshed and the period it now covers. Do not re-read or re-verify "
                  "the files.")
     return ToolOutcome("\n".join(lines), ok=True)
+
+
+async def handle_update_artifact_data(session: ChatSession, tc_input: dict) -> ToolOutcome:
+    """Resolve the target, prepare a refresh, apply it safely, then record its result."""
+    from anton.core.tools.generate_artifact import observed_data
+    from anton.core.tools.tool_handlers import capture_turn_pages, resolve_artifact_store, snapshot_cell_artifacts
+
+    store = resolve_artifact_store(session)
+    if store is None:
+        return ToolOutcome("Artifact store unavailable (no workspace bound to this session).", ok=False,
+                           reason="store_unavailable")
+    slug = str(tc_input.get("slug") or "").strip()
+    raw_path = str(tc_input.get("data_file") or "").strip()
+    if not slug:
+        return ToolOutcome("Error: `slug` (the artifact to refresh) is required.", ok=False, reason="missing_slug")
+    if not raw_path:
+        return ToolOutcome("Error: `data_file` (the JSON file holding the new data) is required.", ok=False,
+                           reason="missing_data_file")
+    artifact = _resolve_refresh_target(store, slug)
+    if isinstance(artifact, ToolOutcome):
+        return artifact
+    new, problem = await asyncio.to_thread(_read_data_file, session, raw_path)
+    if problem is not None:
+        return problem
+    if observed_data.credential_bearing(new):
+        return ToolOutcome(
+            "Error: the new data holds what looks like a credential (a password, token or key field, or a URL "
+            "with a password). Remove it from the JSON and call update_artifact_data again; a page's data is "
+            "visible to everyone who opens it.", ok=False, reason="data_has_credentials")
+    refresh = _prepare_refresh(session, store, artifact, new)
+    if isinstance(refresh, ToolOutcome):
+        return refresh
+
+    await capture_turn_pages(session, store)
+    before = await snapshot_cell_artifacts(session=session, store=store)
+    check = await _apply_and_check(session, store, refresh)
+    if isinstance(check, ToolOutcome):
+        return check
+    await _record_refresh(session, store, refresh, check, before)
+    return _refresh_outcome(refresh, check)
 
 
 UPDATE_ARTIFACT_DATA_PROMPT = """REFRESHING AN ARTIFACT'S DATA:
