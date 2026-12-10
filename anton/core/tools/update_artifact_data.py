@@ -61,27 +61,31 @@ def _kind(value) -> str:
     return "null"
 
 
-def _merged(items: list):
-    """One stand-in for an array's elements: objects merged key by key, else the first non-null."""
+def _merged(items: list, depth: int = 0):
+    """Merge the old rows' fields into one reference, including nested objects and arrays."""
+    if depth > 12:
+        raise ValueError("The existing data is nested too deeply to compare safely.")
     objects = [item for item in items if isinstance(item, dict)]
     if objects:
-        merged: dict = {}
-        for item in objects:
-            for key, value in item.items():
-                if merged.get(key) is None:
-                    merged[key] = value
-        return merged
+        keys = dict.fromkeys(key for item in objects for key in item)
+        return {key: _merged([item[key] for item in objects if key in item], depth + 1) for key in keys}
+    arrays = [item for item in items if isinstance(item, list)]
+    if arrays:
+        return [value for item in arrays for value in item]
     return next((item for item in items if item is not None), None)
 
 
 def shape_gaps(old, new, path: str = "data", depth: int = 0) -> list[str]:
-    """What the page could read in `old` that `new` lacks or holds as another type.
+    """Fields every new row must retain, with matching types and container structure.
 
-    New fields are allowed: the page ignores what it never reads. A null on
-    either side matches anything, since a source returns null for an empty
-    measure. An empty array matches any array.
+    New fields, empty arrays and null scalar measures are allowed. A null
+    cannot replace an object or array that the page may traverse.
     """
-    if old is None or new is None or depth > 12:
+    if depth > 12:
+        return [f"{path} is nested too deeply to compare safely"]
+    if old is None:
+        return []
+    if new is None and not isinstance(old, (dict, list)):
         return []
     if _kind(old) != _kind(new):
         return [f"{path} was {_kind(old)}, is now {_kind(new)}"]
@@ -95,7 +99,12 @@ def shape_gaps(old, new, path: str = "data", depth: int = 0) -> list[str]:
                 gaps += shape_gaps(value, new[key], where, depth + 1)
         return gaps
     if isinstance(old, list) and old and new:
-        return shape_gaps(_merged(old), _merged(new), f"{path}[]", depth + 1)
+        try:
+            reference = _merged(old, depth)
+        except ValueError as exc:
+            return [f"{path}: {exc}"]
+        return [gap for i, item in enumerate(new)
+                for gap in shape_gaps(reference, item, f"{path}[{i}]", depth + 1)]
     return []
 
 
@@ -161,7 +170,7 @@ async def handle_update_artifact_data(session: "ChatSession", tc_input: dict) ->
     from anton.core.artifacts.page_copies import turn_pages_of
     from anton.core.backends.sandbox import cell_sandbox_of
     from anton.core.tools.edit_artifact import _check_lines, _resolve
-    from anton.core.tools.generate_artifact import observed_data
+    from anton.core.tools.generate_artifact import observed_data, places
     from anton.core.tools.tool_handlers import (
         PageKey,
         _display_name,
@@ -252,11 +261,10 @@ async def handle_update_artifact_data(session: "ChatSession", tc_input: dict) ->
             "read_text_file on the artifact's observed-data.json to see the old shape. If the page must read "
             "different fields, that is a rebuild: use generate_artifact.", ok=False, reason="shape_changed")
 
-    places = _script_json(html, observed_data.PLACES_ID)
     checks = re.search(r'\bid=["\']' + re.escape(observed_data.CHECKS_ID) + r'["\']', html) is not None
     try:
-        new_html = observed_data.bind(html, {key: new}, places if isinstance(places, dict) else None,
-                                      checks=checks)
+        new_html = observed_data.bind(
+            html, {key: new}, places.index({key: new}) if places.needed(html) else None, checks=checks)
     except ValueError as exc:
         return ToolOutcome(f"Error: cannot bind the data into `{slug}/{page}`: {exc}", ok=False,
                            reason="bind_failed")
@@ -274,37 +282,57 @@ async def handle_update_artifact_data(session: "ChatSession", tc_input: dict) ->
     turn_pages = turn_pages_of(session)
     page_key = PageKey(slug=slug, page=page)
     previous_html = turn_pages.previous(page_key) if turn_pages is not None else None
-    try:
-        await asyncio.to_thread(ws._commit, changes)
-    except (WorkspaceError, OSError) as exc:
-        return ToolOutcome(f"Error: cannot write `{slug}`: {exc}. Nothing was changed.", ok=False,
-                           reason="write_failed")
-
-    screenshots = not render_screenshots_refused(session)
-    checker = select_checker(
-        "html-app", slug=slug, cell_sandbox=sandbox, previous_html=previous_html, screenshot=screenshots,
-        preview_checker=getattr(session, "_preview_checker", None),
-    )
-    try:
-        check = await checker.check(ws, [page])
-    except Exception as exc:  # noqa: BLE001 - a checker that breaks must not leave a half-checked page
-        check = None
-        check_error = str(exc)
-    else:
-        check_error = ""
-
-    label = f"{slug}/{page}"
-
-    outcome = SimpleNamespace(check=check)  # what _check_lines reads
-    if check is not None and check.status == "failed":
+    async def restore():
         try:
             await asyncio.to_thread(ws._commit, originals)
         finally:
             with contextlib.suppress(Exception):
                 store.rescan_files(slug)
-        lines = [f"Error: “{name}” failed its browser check with the new data, so its page and data are back as "
+
+    # Cancelling to_thread does not stop its worker. Wait for the write to
+    # settle before restoring, so it cannot overwrite the restored files later.
+    commit = asyncio.create_task(asyncio.to_thread(ws._commit, changes))
+    try:
+        await asyncio.shield(commit)
+    except asyncio.CancelledError:
+        try:
+            await commit
+        finally:
+            await restore()
+        raise
+    except (WorkspaceError, OSError) as exc:
+        return ToolOutcome(f"Error: cannot write `{slug}`: {exc}. Nothing was changed.", ok=False,
+                           reason="write_failed")
+
+    check_error = ""
+    try:
+        screenshots = not render_screenshots_refused(session)
+        checker = select_checker(
+            "html-app", slug=slug, cell_sandbox=sandbox, previous_html=previous_html, screenshot=screenshots,
+            preview_checker=getattr(session, "_preview_checker", None),
+        )
+        check = await checker.check(ws, [page])
+    except asyncio.CancelledError:
+        await restore()
+        raise
+    except Exception as exc:  # noqa: BLE001 - a broken checker must not leave a half-checked page
+        check = None
+        check_error = str(exc) or type(exc).__name__
+
+    label = f"{slug}/{page}"
+    outcome = SimpleNamespace(check=check)  # what _check_lines reads
+    if check is None or check.status == "failed":
+        try:
+            await restore()
+        except (WorkspaceError, OSError) as exc:
+            return ToolOutcome(
+                f"Error: “{name}” could not be checked and its previous files could not be restored: {exc}. "
+                "Do not report the refresh as successful; its files need recovery.", ok=False, reason="write_failed")
+        lines = [f"Error: “{name}” could not pass its check with the new data, so its page and data are back as "
                  "they were before this call."]
         lines += _check_lines(outcome, label)
+        if check_error:
+            lines.append(f"{label} — the page could not be checked: {check_error}.")
         lines.append("Tell the user the refresh could not be applied and what the check found. Do not hand-edit "
                      "the page's data to get around the check.")
         return ToolOutcome("\n".join(lines), ok=False, reason="data_check_failed")
@@ -330,19 +358,16 @@ async def handle_update_artifact_data(session: "ChatSession", tc_input: dict) ->
         lines.append("New fields the page does not read yet: " + ", ".join(added[:_MAX_GAPS_SHOWN])
                      + ". Call edit_artifact only if the user wants them shown.")
     lines += _check_lines(outcome, label)
-    if check_error:
-        lines.append(f"{label} — the page could not be checked: {check_error}.")
     lines.append("Tell the user the data is refreshed and the period it now covers. Do not re-read or re-verify "
                  "the files.")
     return ToolOutcome("\n".join(lines), ok=True)
 
 
 UPDATE_ARTIFACT_DATA_PROMPT = """REFRESHING AN ARTIFACT'S DATA:
-To give an existing artifact new data (a scheduled refresh, this week's numbers, rows its data does \
-not have), query the source yourself in the scratchpad, save the result as one JSON file with the same \
-fields as the artifact's current data (read its observed-data.json for the shape; new fields are fine), \
+For an html-app with embedded data, query the source yourself in the scratchpad and save new data \
+as one JSON file with the same fields as the artifact's current data (read its observed-data.json for the shape; new fields are fine), \
 then call `update_artifact_data(slug, data_file)`. It swaps the page's embedded data, keeps the page, \
-and checks it. Do not edit the data block by hand, and do not rebuild the artifact for a refresh."""
+and checks it. Fullstack apps read live data from their backend and need backend changes instead. Do not edit the data block by hand, and do not rebuild the artifact for a refresh."""
 
 
 def _tool():

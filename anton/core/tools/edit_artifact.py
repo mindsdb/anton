@@ -427,7 +427,8 @@ def _tool():
         description=(
             "Edit an existing registered artifact in place (restyle, relabel, filter/sort/chart, "
             "verification notes, bug/browser-check fixes). Reads, patches, browser-checks, and "
-            "rolls back on failure. Registered artifacts only — never plain project files. Cannot fetch or change embedded data: use update_artifact_data."
+            "rolls back on failure. Registered artifacts only — never plain project files. Cannot fetch or "
+            "change embedded data: use update_artifact_data."
         ),
         input_schema={
             "type": "object",
