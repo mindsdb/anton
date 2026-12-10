@@ -1,0 +1,95 @@
+import json
+from pathlib import Path
+
+import pytest
+
+from anton.core.artifacts import ArtifactStore
+from anton.core.artifacts.refresh_data import refresh_data
+from anton.core.memory import skills
+from anton.core.tools.generate_artifact import observed_data
+from anton.core.tools.recall_skill import handle_recall_skill
+from anton.core.tools.tool_handlers import handle_scratchpad
+from anton.workspace import Workspace
+
+
+def dashboard(root):
+    store = ArtifactStore(root)
+    artifact = store.create(name="Counts", description="Daily counts", type="html-app", primary="counts.html")
+    folder = store.folder_for(artifact.slug)
+    old = {"rows": [{"count": 12, "label": "Monday"}]}
+    key = observed_data.identity(old)
+    code = f'<script>document.body.textContent = window.ARTIFACT_DATA["{key}"].rows[0].count;</script>'
+    page = observed_data.bind(f"<html><head></head><body>{code}</body></html>", {key: old}, checks=True)
+    (folder / "counts.html").write_text(page)
+    (folder / "observed-data.json").write_text(json.dumps(old))
+    return folder, key, code
+
+
+async def test_skill_refreshes_in_existing_scratchpad(make_session, tmp_path, monkeypatch):
+    monkeypatch.setattr(skills, "_BUILTIN_SKILLS_ROOT", Path(skills.__file__).parent / "builtin_skills")
+    monkeypatch.delenv("ANTON_RENDER_CHECK_URL", raising=False)
+    workspace = Workspace(tmp_path)
+    workspace.initialize()
+    folder, key, code = dashboard(workspace.artifacts_dir)
+    session = make_session(workspace=workspace)
+    session._skill_store = skills.SkillStore(root=tmp_path / "skills")
+    try:
+        before = session._build_tools()
+        assert "update_artifact_data" not in {tool["name"] for tool in before}
+        assert "refresh-artifact-data" in await session._build_system_prompt()
+        recalled = await handle_recall_skill(session, {"label": "refresh-artifact-data"})
+        assert recalled.ok and "from anton.core.artifacts.refresh_data import refresh_data" in recalled.content
+        assert session._build_tools() == before
+        fresh = {"rows": [{"count": 24, "label": "</script>"}]}
+        result = await handle_scratchpad(session, {
+            "action": "exec", "name": "dashboard",
+            "code": f"from anton.core.artifacts.refresh_data import refresh_data\n"
+                    f"undo_refresh = refresh_data({str(folder)!r}, {fresh!r})",
+        })
+        assert result.ok, result.content
+        html = (folder / "counts.html").read_text()
+        assert code in html and r"\u003c/script>" in html
+        assert observed_data.previous_data(html, fresh) == {key: fresh}
+        assert json.loads((folder / "observed-data.json").read_text()) == fresh
+        assert folder.name in session._artifacts_touched
+        undone = await handle_scratchpad(session, {"action": "exec", "name": "dashboard", "code": "undo_refresh()"})
+        assert undone.ok, undone.content
+        assert json.loads((folder / "observed-data.json").read_text())["rows"][0]["count"] == 12
+    finally:
+        await session.close()
+
+
+@pytest.mark.parametrize("fresh", [
+    {"rows": [{"count": 9}]},
+    {"rows": [{"count": True, "label": "Monday"}]},
+    {"rows": [{"count": 3, "label": "Monday"}], "api_key": "example"},
+    {"rows": [{"count": 3, "label": "x" * (4 * 1024 * 1024)}]},
+])
+def test_invalid_refresh_preserves_both_files(tmp_path, fresh):
+    folder, _, _ = dashboard(tmp_path)
+    files = [folder / "counts.html", folder / "observed-data.json"]
+    before = [p.read_bytes() for p in files]
+    with pytest.raises(ValueError):
+        refresh_data(folder, fresh)
+    assert [p.read_bytes() for p in files] == before
+
+
+def test_ambiguous_datasets_are_left_intact(tmp_path):
+    folder, _, _ = dashboard(tmp_path)
+    page = folder / "counts.html"
+    html = observed_data.bind(page.read_text(), {"one": [1], "two": [2]})
+    page.write_text(html)
+    with pytest.raises(ValueError, match="exactly one"):
+        refresh_data(folder, [3])
+    assert page.read_text() == html
+
+
+def test_undo_refuses_to_overwrite_a_later_edit(tmp_path):
+    folder, _, _ = dashboard(tmp_path)
+    undo = refresh_data(folder, {"rows": []})
+    page = folder / "counts.html"
+    later = page.read_text() + "<!-- later edit -->"
+    page.write_text(later)
+    with pytest.raises(ValueError, match="changed after"):
+        undo()
+    assert page.read_text() == later

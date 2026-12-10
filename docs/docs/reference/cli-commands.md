@@ -56,7 +56,7 @@ anton dashboard
 
 ## `anton sessions`
 
-List recent sessions as a table: ID, task, status, and a short summary preview.
+List the 20 most recently active chat sessions of the workspace as a table: ID, start time, time of the last message, number of turns, and the task (the first message, shortened). See [Sessions](/use/sessions).
 
 ```bash
 anton sessions
@@ -64,7 +64,7 @@ anton sessions
 
 ## `anton session <id>`
 
-Show one session's details — its task, status, and full summary. Get the ID from `anton sessions`. Exits with an error if the ID isn't found.
+Show one session: start time, time of the last message, number of turns, and the task (the first message, up to 80 characters). Get the ID from `anton sessions`. Exits with an error if the ID isn't found.
 
 ```bash
 anton session 20260227_143052

@@ -406,7 +406,7 @@ def _tool():
     return ToolDef(
         name="edit_artifact",
         description=(
-            "Change the layout or behavior of a registered artifact (restyle, relabel, filter/sort/chart, "
+            "Change a registered artifact’s layout or behavior (restyle, relabel, filter/sort/chart, "
             "verification notes, bug/browser-check fixes). Reads, patches, browser-checks, and "
             "rolls back on failure. Registered artifacts only — never plain project files."
         ),
@@ -432,7 +432,7 @@ _GENERATE_EDIT_SENTENCE = (
     "For an EDIT, pass the existing slug instead of name so the existing artifact is updated."
 )
 _GENERATE_EDIT_WITH_EDITOR = (
-    "To change the page layout or behavior, call edit_artifact instead; pass an existing slug here only to rebuild."
+    "To change an existing page’s layout or behavior, call edit_artifact instead; pass an existing slug here only to rebuild."
 )
 
 # (old, new) pairs applied to the system prompt's ARTIFACTS section when

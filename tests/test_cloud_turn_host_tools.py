@@ -413,7 +413,7 @@ async def test_a_real_session_offers_the_proxy_and_puts_its_prompt_in_the_system
     names = {t.name for t in session.tool_registry.get_tool_defs()}
     # `generate_image` is withheld where no images API serves it, as with this mock client,
     # and `inspect_artifact` outside a Cowork surface (ENG-4684); this session reports none.
-    assert names == (set(CLOUD_TOOL_ALLOWLIST) - {"generate_image", "inspect_artifact", "update_artifact_data"}) | {"read_note"}
+    assert names == (set(CLOUD_TOOL_ALLOWLIST) - {"generate_image", "inspect_artifact"}) | {"read_note"}
     assert NOTE_TOOL["prompt"] in prompt
 
 

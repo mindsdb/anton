@@ -106,7 +106,6 @@ CLOUD_TOOL_ALLOWLIST = frozenset(
         # through its published preview (app_backends_reachable=False below).
         "generate_artifact",
         "edit_artifact",
-        "update_artifact_data",
     }
 )
 
@@ -1069,6 +1068,9 @@ def build_cloud_chat_session(
     if not request.jev_classify:
         # The organization turned off labelling texts with Jev.
         settings.classify_jev = "off"
+    if not request.web_search:
+        # Zero data retention: the scratchpad offers no web_search().
+        settings.scratchpad_web_search = "off"
     # The tenant's limits replace anton's own defaults, as the desktop harness
     # overlays them for an in-process turn. Without them a web turn stopped at
     # the defaults whatever the tenant set.
@@ -1200,7 +1202,6 @@ def build_cloud_chat_session(
 
     custom_api_notes = render_custom_api_notes(request.custom_api, request.connectors)
     config = ChatSessionConfig(
-        scheduled_artifact_refresh=request.scheduled_artifact_refresh,
         scheduled_run=request.scheduled and not request.interactive,
         llm_client=llm_client,
         settings=settings,
@@ -1260,6 +1261,8 @@ def build_cloud_chat_session(
         # Whether the client draws chart blocks, inline artifacts and widgets
         # (ENG-4684); off, none of it reaches the session.
         inline_visuals=request.inline_visuals,
+        proactive_mode=request.proactive_mode,
+        user_progress=request.user_progress,
         # The user's UI language (ENG-4149); the session drops a bad value.
         ui_locale=request.ui_locale,
         cortex=cortex,                      # org memory; writes are reported, not stored

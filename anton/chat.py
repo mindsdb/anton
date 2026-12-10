@@ -1600,6 +1600,7 @@ async def _chat_loop(
         tool_messages=True,
         proactive_dashboards=settings.proactive_dashboards,
         act_first=settings.act_first,
+        proactive_mode=settings.proactive_mode,
         output_dir=settings.artifacts_dir,
         tools=list(DEFAULT_SESSION_TOOLS),
         web_search_enabled=settings.web_search_enabled,

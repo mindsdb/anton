@@ -12,6 +12,7 @@ from anton.core.artifacts.live_data_guidance import (
 )
 
 from .identity import DeploymentIdentity, build_runtime_identity_section
+from .proactive import PROACTIVE_NEXT_STEPS
 from .prompts import (
     ARTIFACTS_PROMPT,
     ARTIFACTS_PROMPT_PUBLISHED_APPS,
@@ -29,6 +30,8 @@ from .prompts import (
     NO_INTERNET_CHAT_SYSTEM_PROMPT,
     NO_INTERNET_DATA_SOURCES,
     NO_INTERNET_NO_CLASSIFY_CHAT_SYSTEM_PROMPT,
+    NO_WEB_SEARCH_CHAT_SYSTEM_PROMPT,
+    NO_WEB_SEARCH_NO_CLASSIFY_CHAT_SYSTEM_PROMPT,
     STATIC_ARTIFACTS_PROMPT,
     VISUALIZATIONS_MARKDOWN_OUTPUT_FORMAT_PROMPT,
     VISUALIZATIONS_HTML_OUTPUT_FORMAT_PROMPT,
@@ -273,7 +276,6 @@ class ChatSystemPromptBuilder:
         direct_reports: bool = True,
         internet_research: bool = True,
         reading_files_offered: bool = True,
-        refresh_offered: bool = False,
         chart_blocks: bool = False,
     ) -> tuple[str, str]:
         """Build static (built-in) and session-specific (custom/project) skill sections.
@@ -329,8 +331,6 @@ class ChatSystemPromptBuilder:
                 continue
             if not internet_research and label == "public-data-sources":
                 continue
-            if not refresh_offered and label == "refresh-artifact-data":
-                continue
             if not reading_files_offered and label == "reading-files":
                 continue
             if not chart_blocks and label == INLINE_PAGES_SKILL:
@@ -373,7 +373,6 @@ class ChatSystemPromptBuilder:
         direct_reports: bool = True,
         internet_research: bool = True,
         reading_files_offered: bool = True,
-        refresh_offered: bool = False,
         chart_blocks: bool = False,
     ) -> str:
         """Build the '## Procedural memory' section listing available skills."""
@@ -383,7 +382,7 @@ class ChatSystemPromptBuilder:
             fullstack_offered=fullstack_offered,
             direct_reports=direct_reports,
             internet_research=internet_research,
-            reading_files_offered=reading_files_offered, refresh_offered=refresh_offered,
+            reading_files_offered=reading_files_offered,
             chart_blocks=chart_blocks,
         )
         if static_section and custom_section:
@@ -424,6 +423,8 @@ class ChatSystemPromptBuilder:
         proactive_dashboards: bool,
         output_dir: str,
         act_first: bool = True,
+        proactive_mode: bool = False,
+        progress_context: str = "",
         tool_defs: list["ToolDef"] | None = None,
         memory_context: str = "",
         project_context: str = "",
@@ -438,8 +439,8 @@ class ChatSystemPromptBuilder:
         direct_reports: bool = True,
         internet_research: bool = True,
         classify: bool = True,
+        web_search: bool = True,
         reading_files_offered: bool = True,
-        refresh_offered: bool = False,
         ui_locale_context: str = "",
         chart_blocks: bool = False,
         app_backends_reachable: bool = True,
@@ -453,13 +454,17 @@ class ChatSystemPromptBuilder:
         (`ChatSessionConfig.internet_research_enabled`) swaps the internet
         guidance for "use the connected data only" and leaves out the
         public-data-sources skill's line. ``classify`` False leaves out the
-        scratchpad's classify() and classify_yes_no(). ``ui_locale_context`` is
+        scratchpad's classify() and classify_yes_no(). ``web_search`` False
+        (zero data retention) leaves out the scratchpad's web_search(). ``ui_locale_context`` is
         the language line (`anton.core.llm.ui_locale.ui_locale_line`); empty
         adds nothing. ``chart_blocks`` True (`renders_chart_blocks` of the
         session's `inline_visuals`) teaches ```chartjs / ```mermaid blocks and inline
         artifacts, which only the Cowork chat draws.
         ``app_backends_reachable`` False (`ChatSessionConfig.app_backends_reachable`)
-        leaves out the instruction to hand out a running backend's URL."""
+        leaves out the instruction to hand out a running backend's URL.
+        ``proactive_mode`` (ENG-5349) adds the PROACTIVE NEXT STEPS rules to
+        the stable part; ``progress_context`` (`proactive.progress_line`) is
+        the per-turn WHERE THIS PERSON IS line, in the volatile tail."""
         direct_generation = any(getattr(tool, "name", "") == "generate_artifact"
                                 and "name" in tool.input_schema.get("properties", {})
                                 for tool in tool_defs or [])
@@ -535,8 +540,11 @@ class ChatSystemPromptBuilder:
                 prompt += "\n\n" + NO_INTERNET_DATA_SOURCES.strip()
             prompt += f"\n\n{artifacts_section}\n\n{visualizations_section}"
         else:
-            if internet_research:
+            if internet_research and web_search:
                 chat_prompt = CHAT_SYSTEM_PROMPT if classify else NO_CLASSIFY_CHAT_SYSTEM_PROMPT
+            elif internet_research:
+                chat_prompt = (NO_WEB_SEARCH_CHAT_SYSTEM_PROMPT if classify
+                               else NO_WEB_SEARCH_NO_CLASSIFY_CHAT_SYSTEM_PROMPT)
             else:
                 chat_prompt = (NO_INTERNET_CHAT_SYSTEM_PROMPT if classify
                                else NO_INTERNET_NO_CLASSIFY_CHAT_SYSTEM_PROMPT)
@@ -551,6 +559,10 @@ class ChatSystemPromptBuilder:
 
         # Geography must reach direct writes and repairs even without a skill store.
         prompt += "\n\n" + GEOGRAPHY_GUIDANCE
+
+        # Fixed for the session, so cache-stable like the discipline above.
+        if proactive_mode:
+            prompt += "\n\n" + PROACTIVE_NEXT_STEPS
 
         # Short pointer only — the full backend/fullstack contract lives in the
         # built-in `build-fullstack-backend` skill (recalled on demand).
@@ -580,7 +592,7 @@ class ChatSystemPromptBuilder:
         procedural_memory, custom_skills = self._build_procedural_memory_sections(
             skill_store, direct_generation=direct_generation, fullstack_offered=fullstack_offered,
             direct_reports=direct_reports, internet_research=internet_research,
-            reading_files_offered=reading_files_offered, refresh_offered=refresh_offered, chart_blocks=chart_blocks,
+            reading_files_offered=reading_files_offered, chart_blocks=chart_blocks,
         )
         if procedural_memory:
             prompt += procedural_memory
@@ -626,6 +638,9 @@ class ChatSystemPromptBuilder:
         # change between turns, so it must never sit in the cached prefix.
         if workspace_context:
             volatile += workspace_context
+        # What the person has done so far (ENG-5349): changes between turns.
+        if progress_context:
+            volatile += progress_context
 
         if project_stable.strip() or volatile.strip():
             prompt += SESSION_CONTEXT_MARKER

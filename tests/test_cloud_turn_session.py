@@ -385,6 +385,15 @@ def test_jev_classify_sets_the_scratchpad_classify(tmp_path, monkeypatch, jev_cl
     assert cfg.settings.classify_jev == classify_jev
 
 
+@pytest.mark.parametrize(("web_search", "scratchpad_web_search"), [(False, "off"), (True, "on")])
+def test_web_search_sets_the_scratchpad_web_search(tmp_path, monkeypatch, web_search, scratchpad_web_search):
+    monkeypatch.delenv("ANTON_SCRATCHPAD_WEB_SEARCH", raising=False)
+    _, cfg = _build(tmp_path, monkeypatch, web_search=web_search)
+    assert cfg.settings.scratchpad_web_search == scratchpad_web_search
+    # The pod's native web tools stay as they were; only the scratchpad helper follows the flag.
+    assert cfg.web_search_enabled is False
+
+
 @pytest.mark.parametrize("ui_locale", ["es", None])
 def test_ui_locale_reaches_the_session(tmp_path, monkeypatch, ui_locale):
     """ENG-4149: the request's UI language is the session's."""
@@ -628,9 +637,8 @@ _DAY_TWO = _stdlib_datetime(2030, 1, 2, 0, 5)
 
 
 # Withheld by a pod turn that reports no surface: `generate_image` with no images
-# API (ENG-4024), `inspect_artifact` outside a Cowork surface (ENG-4684),
-# and the data refresh tool until its skill is recalled.
-_INITIALLY_WITHHELD = {"generate_image", "inspect_artifact", "update_artifact_data"}
+# API (ENG-4024), `inspect_artifact` outside a Cowork surface (ENG-4684).
+_WITHHELD_WITHOUT_SURFACE = {"generate_image", "inspect_artifact"}
 
 
 def _real_cloud_session(tmp_path, monkeypatch, **req_overrides):
@@ -796,7 +804,7 @@ def test_final_tool_set_equals_allowlist_after_real_build(tmp_path, monkeypatch)
     names = {t.name for t in session.tool_registry.get_tool_defs()}
     # `generate_image` is withheld where no images API serves it, as with
     # this mock client (ENG-4024); every other allowlisted tool is built.
-    assert names == set(CLOUD_TOOL_ALLOWLIST) - _INITIALLY_WITHHELD, (
+    assert names == set(CLOUD_TOOL_ALLOWLIST) - _WITHHELD_WITHOUT_SURFACE, (
         f"cloud tool set drifted from the allowlist: {sorted(names)}"
     )
 
@@ -858,7 +866,7 @@ def test_a_real_turn_with_connector_drafts_registers_and_drains_the_tool(tmp_pat
     session._build_tools()
     names = {t.name for t in session.tool_registry.get_tool_defs()}
     # `generate_image` is withheld with no images API (ENG-4024).
-    assert names == (set(CLOUD_TOOL_ALLOWLIST) - _INITIALLY_WITHHELD) | {"create_connector_draft"}
+    assert names == (set(CLOUD_TOOL_ALLOWLIST) - _WITHHELD_WITHOUT_SURFACE) | {"create_connector_draft"}
 
     draft = {
         "connector_id": "acme", "label": "Acme", "fields": [{"name": "api_key", "label": "Key"}],
@@ -920,7 +928,7 @@ def test_a_cloud_session_with_a_router_block_registers_exactly_the_browser_too(t
     session._build_tools()
     names = {t.name for t in session.tool_registry.get_tool_defs()}
     # `generate_image` is withheld with no images API (ENG-4024).
-    assert names == (set(CLOUD_TOOL_ALLOWLIST) - _INITIALLY_WITHHELD) | {"browser"}
+    assert names == (set(CLOUD_TOOL_ALLOWLIST) - _WITHHELD_WITHOUT_SURFACE) | {"browser"}
 
 
 def test_the_environment_never_gives_a_browser(tmp_path, monkeypatch):
@@ -1083,7 +1091,7 @@ def test_memorize_is_offered_with_or_without_existing_memory(tmp_path, monkeypat
         session._build_tools()
         names = {t.name for t in session.tool_registry.get_tool_defs()}
         # `generate_image` is withheld with no images API (ENG-4024).
-        assert names == set(CLOUD_TOOL_ALLOWLIST) - _INITIALLY_WITHHELD
+        assert names == set(CLOUD_TOOL_ALLOWLIST) - _WITHHELD_WITHOUT_SURFACE
         assert "memorize" in names
 
 
@@ -1849,8 +1857,6 @@ def test_no_pod_tool_can_capture_a_credential(tmp_path, monkeypatch):
         "create_skill_draft",
         # Takes a prompt and image paths: nothing a credential could ride in.
         "generate_image",
-        # Takes a slug and a file path, and refuses data that holds a credential.
-        "update_artifact_data",
         # Takes an artifact slug and reads two page files: no credential field.
         "inspect_artifact",
         # Take an artifact slug or name and free-text request fields: no field a credential is asked for.
@@ -1983,7 +1989,7 @@ def test_an_inline_visuals_turn_registers_inspect_artifact(tmp_path, monkeypatch
     session = _real_cloud_session(tmp_path, monkeypatch, trace={"surface": "web"}, inline_visuals=True)
     session._build_tools()
     names = {t.name for t in session.tool_registry.get_tool_defs()}
-    assert names == set(CLOUD_TOOL_ALLOWLIST) - {"generate_image", "update_artifact_data"}
+    assert names == set(CLOUD_TOOL_ALLOWLIST) - {"generate_image"}
 
 
 def test_a_web_turn_without_inline_visuals_has_none_of_it(tmp_path, monkeypatch):
@@ -2006,59 +2012,27 @@ def test_the_contract_reads_inline_visuals_only_as_a_json_true():
     assert parse() is False
 
 
-@pytest.mark.parametrize(("scheduled", "opt_in", "interactive", "preloaded"), [
-    (True, True, False, True),
-    (True, False, False, False),
-    (False, True, False, False),
-    (True, True, True, False),
-])
-async def test_refresh_skill_routes_and_cleans_its_own_input(
-    tmp_path, monkeypatch, scheduled, opt_in, interactive, preloaded,
-):
-    from anton.core.memory import skills
-    from anton.core.tools.recall_skill import handle_recall_skill
-    from anton.core.tools.update_artifact_data import _read_data_file
+# ── ENG-5349: proactive mode and the person's progress from the request ──────
 
-    monkeypatch.setattr(skills, "_BUILTIN_SKILLS_ROOT", Path(skills.__file__).parent / "builtin_skills")
-    monkeypatch.setenv(_WORKSPACE_PATH_ENV, str(tmp_path))
-    monkeypatch.setattr(llm_client_mod.LLMClient, "from_settings", classmethod(lambda cls, settings: _mock_llm()))
-    request = TurnRequestV1.from_json(json.dumps({
-        "protocol_version": 1, "conversation_id": "refresh", "input": "run",
-        "scheduled_artifact_refresh": opt_in, "scheduled": scheduled, "interactive": interactive,
-    }))
-    session = build_cloud_chat_session(request)
-    caller_file = tmp_path / "source.json"
-    caller_file.write_text('{"count": 42}')
-    try:
-        prompt = await session._build_system_prompt()
-        assert "refresh-artifact-data" in prompt
-        assert ("Query the requested source" in prompt) is preloaded
-        assert ("update_artifact_data" in {t["name"] for t in session._build_tools()}) is preloaded
-        if not preloaded:
-            assert list(tmp_path.glob("anton-refresh-*")) == []
-            result = await handle_recall_skill(session, {"label": "refresh-artifact-data"})
-            assert result.ok and "Query the requested source" in result.content
-        staging, = tmp_path.glob("anton-refresh-*")
-        staged = staging / "fresh.json"
-        tool = next(t for t in session._build_tools() if t["name"] == "update_artifact_data")
-        assert str(staged) in tool["description"]
-        staged.write_bytes(caller_file.read_bytes())
-        assert _read_data_file(session, str(staged)) == ({"count": 42}, None)
-    finally:
-        await session.close()
-    assert not staging.exists()
-    assert caller_file.is_file()
+def test_the_contract_reads_proactive_mode_only_as_a_json_true():
+    base = dict(protocol_version=1, conversation_id="c", input="hi")
+
+    def parse(**extra):
+        return TurnRequestV1.from_json(json.dumps({**base, **extra}))
+
+    assert parse(proactive_mode=True).proactive_mode is True
+    for value in (False, "true", 1, None):
+        assert parse(proactive_mode=value).proactive_mode is False
+    assert parse(user_progress={"schedules_total": 1}).user_progress == {"schedules_total": 1}
+    assert parse(user_progress="nope").user_progress is None
 
 
-@pytest.mark.parametrize("failure", [RuntimeError, asyncio.CancelledError])
-async def test_refresh_staging_cleanup_survives_interrupted_teardown(tmp_path, monkeypatch, failure):
-    from unittest.mock import AsyncMock
-
-    session = _real_cloud_session(tmp_path, monkeypatch, scheduled=True, scheduled_artifact_refresh=True)
-    session._build_tools()
-    staging, = tmp_path.glob("anton-refresh-*")
-    (staging / "fresh.json").write_text("{}")
-    session._scratchpads.close_all = AsyncMock(side_effect=failure)
-    with pytest.raises(failure):
-        await session.close()
-    assert not staging.exists()
+@pytest.mark.asyncio
+async def test_a_proactive_turn_tells_the_agent_where_the_person_is(tmp_path, monkeypatch):
+    session = _real_cloud_session(
+        tmp_path, monkeypatch, proactive_mode=True,
+        user_progress={"artifacts_total": 0, "schedules_total": 0, "plan": "free"},
+    )
+    prompt = await session._build_system_prompt("hi")
+    assert "PROACTIVE NEXT STEPS" in prompt
+    assert "NEW PERSON rule applies" in prompt

@@ -1,12 +1,20 @@
 ---
 name: refresh-artifact-data
-description: Refresh a dashboard’s embedded data while keeping its layout.
+description: Refresh an existing dashboard’s numbers while preserving its page and layout.
 metadata:
   display_name: Refresh dashboard data
   provenance: builtin
 ---
-For a data-only refresh of an HTML artifact with one embedded dataset, use `update_artifact_data`. For a fullstack app, check how its backend supplies live data.
+Use this procedure for chat and scheduled data refreshes. Use the page editor for changes to appearance or behavior. For both kinds of changes, finish the refresh before editing the page.
 
-Read the artifact's `observed-data.json` for its shape. Query the requested source and reporting period in the scratchpad. Save the resulting JSON object or array as `fresh.json` in the temporary directory named in the tool description. Use an existing JSON file directly if the user supplied one. Keep the original fields and types. Exclude credentials.
+1. Find the existing artifact with `list_artifacts(match=[name_or_slug])`. Use the returned root and slug to locate its folder. A fullstack app reads live backend data; follow its backend workflow. For an HTML dashboard inspect the shape of its embedded data or its `observed-data.json`.
+2. Query the source for the requested period in one named scratchpad. Keep the result as a JSON-compatible Python dict or list named `fresh` in that scratchpad. Check the period, fields, types and units. Omit credentials. Keep intermediate results in memory.
+3. In the same scratchpad, run:
 
-Call `update_artifact_data(slug, data_file)`. The tool validates the data, updates the existing page and reports the result. If the page embeds zero or multiple datasets, or the new shape is incompatible, explain the limitation. A rebuild can change the layout and requires the user's approval. For a request that also changes the page, refresh the values first, then use the page editor for the requested layout or behavior change.
+   ```python
+   from anton.core.artifacts.refresh_data import refresh_data
+   undo_refresh = refresh_data(artifact_folder, fresh)
+   ```
+
+   Use the folder from step 1 for `artifact_folder`. The helper preserves the existing data key and page code, refreshes derived map and figure data, and writes the page and canonical data file together. It refuses incompatible data and pages with zero or multiple embedded datasets. Report refusals; ask before proposing a rebuild that could change the layout.
+4. Read the scratchpad’s artifact lint result. If the browser check fails, call `undo_refresh()` in the same scratchpad and report the failure. If no browser check was available, say the page is unverified. On success, report the artifact and the period its new figures cover.

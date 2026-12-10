@@ -499,7 +499,7 @@ async def run(state):
     # previous build's: the edit binds none of it, and the writer builds the
     # page from the caller's rows.
     from_known_data = bool(state.known_data_verified)
-    # Data refreshed by update_artifact_data sits under the page's old key;
+    # Data refreshed by the dashboard refresh skill sits under the page's old key;
     # the unchanged hand-off vouches for it, so the rebuild keeps it.
     trusted = None
     if handoff is None:

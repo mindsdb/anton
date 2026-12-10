@@ -400,11 +400,9 @@ def strip_binding(html):
 
 
 def previous_data(html, trusted=None):
-    """The page's bound data whose key is its own identity.
+    """Keep entries authenticated by their key or by the canonical observed-data.json.
 
-    `trusted`: the folder's observed-data.json. update_artifact_data binds
-    fresh data under the page's old key, so the key no longer hashes the data;
-    an entry equal to the hand-off is kept all the same.
+    A data-only refresh preserves the key that page code already reads.
     """
     trusted_identity = identity(trusted) if trusted is not None else None
     match = re.search(r'<script\b(?=[^>]*\bid=["\']cowork-observed-json["\'])[^>]*>(.*?)</script\b[^>]*>',
@@ -413,7 +411,10 @@ def previous_data(html, trusted=None):
         try:
             value = json.loads(match.group(1), parse_constant=_invalid_constant)
             if isinstance(value, dict):
-                return {key: item for key, item in value.items() if identity(item) in (key, trusted_identity) and not credential_bearing(item)}
+                return {
+                    key: item for key, item in value.items()
+                    if identity(item) in (key, trusted_identity) and not credential_bearing(item)
+                }
         except (ValueError, RecursionError):
             pass
     return {}
