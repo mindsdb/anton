@@ -73,25 +73,36 @@ def clean_user_progress(raw: Any) -> dict[str, Any] | None:
 
 
 def progress_line(progress: Mapping[str, Any] | None) -> str:
-    """WHERE THIS PERSON IS, for the volatile tail; empty without facts."""
+    """WHERE THIS PERSON IS, for the volatile tail; empty without facts.
+
+    Yes/no states, never raw counts: the line sits in the system prompt ahead
+    of the history, so on Claude every change re-caches the whole history on
+    the next turn (the reason memory is pinned for the conversation). A count
+    changes after every artifact; "has made an artifact" flips once in a
+    person's life. What was made in this conversation the agent reads from
+    the history, so ``artifacts_in_conversation`` is accepted but not shown.
+    """
     progress = clean_user_progress(progress)
     if not progress:
         return ""
+
+    def yes_no(value: bool) -> str:
+        return "yes" if value else "no"
+
     parts: list[str] = []
     if "artifacts_total" in progress:
-        made = f"artifacts made: {progress['artifacts_total']}"
-        if "artifacts_in_conversation" in progress:
-            made += f" ({progress['artifacts_in_conversation']} in this conversation)"
-        parts.append(made)
+        parts.append(f"has made an artifact: {yes_no(progress['artifacts_total'] > 0)}")
     if "schedules_total" in progress:
-        parts.append(f"schedules: {progress['schedules_total']}")
+        parts.append(f"has a schedule: {yes_no(progress['schedules_total'] > 0)}")
     if "connectors_total" in progress:
-        parts.append(f"apps connected: {progress['connectors_total']}")
+        parts.append(f"has connected an app: {yes_no(progress['connectors_total'] > 0)}")
     if "first_conversation" in progress:
-        parts.append(f"first conversation: {'yes' if progress['first_conversation'] else 'no'}")
+        parts.append(f"first conversation: {yes_no(progress['first_conversation'])}")
     if "plan" in progress:
         parts.append(f"plan: {progress['plan']}")
-    line = "WHERE THIS PERSON IS (from the host's records, this turn): " + "; ".join(parts) + "."
+    if not parts:
+        return ""
+    line = "WHERE THIS PERSON IS (from the host's records): " + "; ".join(parts) + "."
     if progress.get("artifacts_total") == 0 and progress.get("schedules_total") == 0:
         line += " They have no artifact and no schedule yet: the NEW PERSON rule applies."
     return f"\n\n{line}"

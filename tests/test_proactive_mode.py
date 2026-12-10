@@ -50,14 +50,14 @@ def test_the_rules_keep_to_what_was_agreed():
 
 def test_a_new_person_is_named_as_one():
     line = progress_line(NEW)
-    assert "artifacts made: 0 (0 in this conversation)" in line
+    assert "has made an artifact: no" in line and "has a schedule: no" in line
     assert "first conversation: yes" in line and "plan: free" in line
     assert "NEW PERSON rule applies" in line
 
 
 def test_someone_with_work_is_not_called_new():
     line = progress_line({**NEW, "artifacts_total": 3, "first_conversation": False})
-    assert "artifacts made: 3" in line and "NEW PERSON" not in line
+    assert "has made an artifact: yes" in line and "NEW PERSON" not in line
 
 
 def test_unknown_counts_never_make_someone_new():
@@ -85,3 +85,18 @@ async def test_a_session_reads_the_facts_only_with_proactive_mode_on(make_sessio
     off_prompt = await off._build_system_prompt("hi")
     assert "PROACTIVE NEXT STEPS" in on_prompt and "NEW PERSON rule applies" in on_prompt
     assert "PROACTIVE NEXT STEPS" not in off_prompt and "WHERE THIS PERSON IS (from" not in off_prompt
+
+
+def test_the_line_holds_still_while_counts_grow_so_the_history_stays_cached():
+    """On Claude the line sits ahead of the history: a change re-caches all of
+    it. More artifacts, schedules or apps of the same kind change nothing."""
+    some = {**NEW, "artifacts_total": 1, "artifacts_in_conversation": 1, "schedules_total": 1,
+            "connectors_total": 1, "first_conversation": False}
+    more = {**some, "artifacts_total": 9, "artifacts_in_conversation": 4, "schedules_total": 3,
+            "connectors_total": 5}
+    assert progress_line(some) == progress_line(more)
+    assert progress_line(NEW) != progress_line(some)
+
+
+def test_only_unshown_facts_say_nothing():
+    assert progress_line({"artifacts_in_conversation": 2}) == ""
