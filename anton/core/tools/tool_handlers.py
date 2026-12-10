@@ -140,7 +140,9 @@ def foreign_artifact_refusal(name: str, *, tool: str = "") -> str:
         "refused to change a read-only artifact",
         extra={"event": "artifact_read_only_refused", "reason": FOREIGN_ARTIFACT_REASON, "tool": tool},
     )
-    return f"You can't change '{name}' here; you can read it."
+    from anton.core.artifacts.listing import _escape
+
+    return f"You can't change '{_escape(name)}' in this turn, so nothing in it changed. You can still read it."
 
 
 def read_only_refusal(store, artifact, *, tool: str) -> ToolOutcome | None:

@@ -60,6 +60,8 @@ def _hint_lines(store, cell_error: str) -> list[str]:
     if store.read_metadata(slug) is not None:
         if READ_ONLY_ERROR not in cell_error:
             return []
+        if store.staging_root is None:
+            return [f"`{shown}` is read-only for you: you can read its files but not change them."]
         return [
             f"`{shown}` is read-only for you: you can read its files but not change them. If the user wants it "
             "changed, say so and offer to build a copy as a new artifact."
@@ -67,8 +69,8 @@ def _hint_lines(store, cell_error: str) -> list[str]:
     if store.staging_root is None:
         return []
     return [
-        f"There is no artifact `{shown}`: register a new one with create_artifact and write its files under "
-        "the folder it returns."
+        f"There is no artifact `{shown}`. To read an existing one, check its slug with list_artifacts first; to "
+        "make a new one, register it with create_artifact and write its files under the folder it returns."
     ]
 
 
@@ -96,7 +98,11 @@ def _moved_lines(store, cell_error: str, stamps: dict[str, int]) -> list[str]:
             continue
         stamps[slug] = newest
         slugs.append(slug)
-    return [f"`{shown}` was saved to the project; write under {store.root}/{shown}" for shown in map(_escape, slugs)]
+    return [
+        f"`{shown}` was already saved to the project, and writes to its staging folder are not saved; "
+        f"write under {store.root}/{shown}"
+        for shown in map(_escape, slugs)
+    ]
 
 
 def _leftover_slugs(staging: Path) -> list[str]:

@@ -114,7 +114,9 @@ def _refused(outcome, name: str) -> bool:
 
 
 def test_the_refusal_names_the_artifact():
-    assert foreign_artifact_refusal("Sales report") == "You can't change 'Sales report' here; you can read it."
+    assert foreign_artifact_refusal("Sales report") == (
+        "You can't change 'Sales report' in this turn, so nothing in it changed. You can still read it."
+    )
     assert FOREIGN_ARTIFACT_REASON == "artifact_read_only"
 
 

@@ -279,3 +279,13 @@ def test_iter_folders_lets_a_staging_listing_error_through(shared, staging, monk
 
 def test_iter_folders_skips_a_missing_staging_folder(shared, staging):
     assert list(ArtifactStore(shared, staging_root=staging).iter_folders()) == []
+
+
+def test_a_cells_copy_of_a_shared_artifact_does_not_hide_it(store, shared, staging):
+    import shutil
+
+    slug = ArtifactStore(shared).create(name="Theirs", description="d", type="html-app").slug
+    shutil.copytree(shared / slug, staging / slug)
+
+    assert not store.is_staged(slug)
+    assert store.folder_for(slug) == shared / slug

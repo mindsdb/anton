@@ -231,7 +231,11 @@ class ArtifactStore:
         return self._staged(slug) is not None
 
     def _staged(self, slug: str) -> Path | None:
-        return staged_folder(self._staging_root, slug) if self._staging_root is not None else None
+        # A new artifact's slug is free in the shared root; a cell's copy of a
+        # shared artifact must not hide it.
+        if self._staging_root is None or os.path.lexists(self._root / slug):
+            return None
+        return staged_folder(self._staging_root, slug)
 
     def _locate(self, slug: str) -> tuple[Path, Path]:
         """(the root SLUG's folder is under, the folder). Only a staging

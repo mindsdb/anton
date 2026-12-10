@@ -25,24 +25,26 @@ def _enoent(path: Path) -> str:
     return f"FileNotFoundError: [Errno 2] No such file or directory: '{path}'"
 
 
-def _read_only_line(slug: str) -> str:
-    return (
-        f"`{slug}` is read-only for you: you can read its files but not change them. If the user wants it "
-        "changed, say so and offer to build a copy as a new artifact."
-    )
+def _read_only_line(slug: str, *, offer: bool = True) -> str:
+    line = f"`{slug}` is read-only for you: you can read its files but not change them."
+    if not offer:
+        return line
+    return f"{line} If the user wants it changed, say so and offer to build a copy as a new artifact."
 
 
 def _create_line(slug: str) -> str:
     return (
-        f"There is no artifact `{slug}`: register a new one with create_artifact and write its files under "
-        "the folder it returns."
+        f"There is no artifact `{slug}`. To read an existing one, check its slug with list_artifacts first; to "
+        "make a new one, register it with create_artifact and write its files under the folder it returns."
     )
 
 
 def test_a_write_into_a_read_only_artifact_gets_the_read_only_hint(shared):
     slug = ArtifactStore(shared).create(name="Theirs", description="d", type="html-app").slug
 
-    assert cell_hint_lines(ArtifactStore(shared), _erofs(shared / slug / "index.html")) == [_read_only_line(slug)]
+    assert cell_hint_lines(ArtifactStore(shared), _erofs(shared / slug / "index.html")) == [
+        _read_only_line(slug, offer=False)
+    ]
 
 
 def test_a_new_folder_under_the_read_only_root_gets_the_create_hint(shared, staging):
@@ -72,7 +74,10 @@ def test_a_missing_file_inside_an_existing_artifact_gets_no_hint(shared, staging
 
 
 def _moved_line(shared: Path, slug: str) -> str:
-    return f"`{slug}` was saved to the project; write under {shared}/{slug}"
+    return (
+        f"`{slug}` was already saved to the project, and writes to its staging folder are not saved; "
+        f"write under {shared}/{slug}"
+    )
 
 
 def test_a_write_by_a_moved_artifacts_staging_path_gets_the_moved_hint(shared, staging):
@@ -200,7 +205,7 @@ async def test_the_inline_exec_path_passes_the_cells_error(tmp_path, monkeypatch
     finally:
         await session.close()
 
-    assert _read_only_line(slug) in content
+    assert _read_only_line(slug, offer=False) in content
 
 
 def _staged_line(staging: Path, slug: str) -> str:

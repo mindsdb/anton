@@ -986,6 +986,18 @@ if _scratchpad_model:
                     f"not {len(reference_images)}"
                 )
             refs = [_images.load_reference_image(_pad_path(ref)) for ref in reference_images]
+            if path:
+                # Like the tool, refuse a read-only artifact folder before any request is sent.
+                from anton.core.artifacts.staging import folder_is_read_only
+
+                parent = _pad_path(path).parent
+                while not parent.exists() and parent != parent.parent:
+                    parent = parent.parent
+                if folder_is_read_only(parent):
+                    raise RuntimeError(
+                        f"generate_image() refused: {parent} is read-only for you in this turn, so no request "
+                        "was sent. Nothing was written."
+                    )
             api_key = _current_llm_api_key() or _llm_provider_kwargs.get("api_key")
             model = _images.resolve_image_model(
                 os.environ.get(IMAGE_MODEL_ENV) or os.environ.get("ANTON_IMAGE_MODEL"),

@@ -970,10 +970,10 @@ _POD_PROMPT_SUFFIX_WITH_TEMPLATES = "\n\n".join(
 )
 
 _FOREIGN_ARTIFACTS_RULE = (
-    "Some artifacts in this project belong to other members or have no owner. `list_artifacts` marks each one "
+    "Some artifacts in this project are read-only for you in this turn. `list_artifacts` marks each one "
     "`access: read-only for you`. You may read them, but never change, rename or delete their files, "
-    "with a tool or in the scratchpad. If the user asks you to change one, say that it belongs to "
-    "another member or has no owner, and offer to build a copy as a new artifact. Build the copy only when "
+    "with a tool or in the scratchpad. If the user asks you to change one, say that you can't change it in "
+    "this turn and that nothing in it changed, and offer to build a copy as a new artifact. Build the copy only when "
     "the user asks for it. Make the copy a new artifact with `create_artifact` (or `generate_artifact` with a "
     "new `name`) and copy only its content files into it: never `metadata.json`, `README.md`, or a "
     "file or folder whose name starts with a dot."
