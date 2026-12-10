@@ -43,7 +43,9 @@ def test_promotion_inventory_matches_the_staging_publisher_and_runner_matrix():
     suites = read("tests.yml")["jobs"]
     expected = {}
     for name, job in suites.items():
-        shards = job.get("strategy", {}).get("matrix", {}).get("shard", [None])
+        matrix = job.get("strategy", {}).get("matrix", {})
+        # A job's matrix has one axis (shard, python); a hosted name shows its value.
+        shards = next(iter(matrix.values())) if matrix else [None]
         for shard in shards:
             hosted = "unit-tests / " + name + (f" ({shard})" if shard is not None else "")
             expected[hosted] = job["runs-on"]
