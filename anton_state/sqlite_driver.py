@@ -7,6 +7,7 @@ see the "zombie" — so behavior matches DynamoDB (spec §2).
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 import time
@@ -38,17 +39,42 @@ class SQLiteDriver:
         return con
 
     def _init_db(self) -> None:
-        with self._connect() as con:
+        with contextlib.closing(self._connect()) as con, con:
             con.execute(
                 "CREATE TABLE IF NOT EXISTS items ("
                 " pk TEXT NOT NULL, sk TEXT NOT NULL DEFAULT '',"
                 " body TEXT NOT NULL, expires_at REAL,"
                 " PRIMARY KEY (pk, sk))"
             )
+            # Highest version a removed row ever had. A recreated row must start
+            # above it, or a stale writer holding the old `if_version` would match
+            # the new row (ABA). Entries live only while the row is absent.
+            con.execute(
+                "CREATE TABLE IF NOT EXISTS tombstones ("
+                " pk TEXT NOT NULL, sk TEXT NOT NULL DEFAULT '',"
+                " v INTEGER NOT NULL, PRIMARY KEY (pk, sk))"
+            )
 
     # --- helpers ---
     def _sk_value(self, sk: str | None) -> str:
         return "" if self._sk is None else (sk or "")
+
+    @staticmethod
+    def _tomb_floor(con: sqlite3.Connection, pk: str, sk: str) -> int:
+        row = con.execute("SELECT v FROM tombstones WHERE pk=? AND sk=?", (pk, sk)).fetchone()
+        return row["v"] if row else 0
+
+    @staticmethod
+    def _record_tomb(con: sqlite3.Connection, pk: str, sk: str, v: int) -> None:
+        con.execute(
+            "INSERT INTO tombstones (pk, sk, v) VALUES (?,?,?) "
+            "ON CONFLICT(pk, sk) DO UPDATE SET v=max(v, excluded.v)",
+            (pk, sk, v),
+        )
+
+    @staticmethod
+    def _clear_tomb(con: sqlite3.Connection, pk: str, sk: str) -> None:
+        con.execute("DELETE FROM tombstones WHERE pk=? AND sk=?", (pk, sk))
 
     def _expires_of(self, item: dict) -> float | None:
         if self._ttl and self._ttl in item:
@@ -62,7 +88,7 @@ class SQLiteDriver:
     def get(self, pk: str, sk: str | None, *, consistent: bool) -> dict | None:
         validate_key(pk, sk, self.schema)
         now = time.time()
-        with self._connect() as con:
+        with contextlib.closing(self._connect()) as con:
             row = con.execute(
                 "SELECT body, expires_at FROM items WHERE pk=? AND sk=?",
                 (pk, self._sk_value(sk)),
@@ -81,23 +107,36 @@ class SQLiteDriver:
         try:
             con.execute("BEGIN IMMEDIATE")
             existing = con.execute(
-                "SELECT body FROM items WHERE pk=? AND sk=?", (pk, sk)
+                "SELECT body, expires_at FROM items WHERE pk=? AND sk=?", (pk, sk)
             ).fetchone()
+            now = time.time()
+            expired = (
+                existing is not None
+                and existing["expires_at"] is not None
+                and existing["expires_at"] < now
+            )
             cur = json.loads(existing["body"]) if existing else None
             if if_not_exists and existing is not None:
                 raise ConditionalCheckFailed(f"item already exists: {pk}/{sk}")
             if if_version is not None:
-                if cur is None or cur.get(_VERSION_ATTR) != if_version:
+                live = cur if (cur is not None and not expired) else None
+                if live is None or live.get(_VERSION_ATTR) != if_version:
                     raise ConditionalCheckFailed(
                         f"version mismatch on {pk}/{sk}: expected {if_version}"
                     )
-            # Server-managed version: never trust a client-supplied _v. Monotonic
-            # to prevent ABA lost-update: an optimistic-lock write -> if_version+1;
-            # any other put -> epoch-millis (practically always greater than any
-            # prior _v, so a stale if_version can't match a re-put generation).
-            # Matches the broker (plan #2).
+            # Server-managed version: never trust a client-supplied _v. Strictly
+            # monotonic to prevent ABA lost-update even within the same millisecond
+            # or after optimistic writes overtake wall-clock millis.
             stored = {k: v for k, v in item.items() if k != _VERSION_ATTR}
-            stored[_VERSION_ATTR] = (if_version + 1) if if_version is not None else int(time.time() * 1000)
+            prev_v = max(
+                cur.get(_VERSION_ATTR, 0) if cur is not None else 0,
+                self._tomb_floor(con, pk, sk),
+            )
+            stored[_VERSION_ATTR] = (
+                (if_version + 1)
+                if if_version is not None
+                else max(prev_v + 1, int(now * 1000))
+            )
             body = json.dumps(stored, separators=(",", ":"), ensure_ascii=False)
             expires = self._expires_of(stored)
             con.execute(
@@ -105,6 +144,7 @@ class SQLiteDriver:
                 "ON CONFLICT(pk, sk) DO UPDATE SET body=excluded.body, expires_at=excluded.expires_at",
                 (pk, sk, body, expires),
             )
+            self._clear_tomb(con, pk, sk)
             con.commit()
         except sqlite3.OperationalError as e:
             con.rollback()
@@ -121,15 +161,22 @@ class SQLiteDriver:
         con = self._connect()
         try:
             con.execute("BEGIN IMMEDIATE")
+            existing = con.execute(
+                "SELECT body, expires_at FROM items WHERE pk=? AND sk=?", (pk, skv)
+            ).fetchone()
             if if_version is not None:
-                existing = con.execute(
-                    "SELECT body FROM items WHERE pk=? AND sk=?", (pk, skv)
-                ).fetchone()
-                cur = json.loads(existing["body"]) if existing else None
+                expired = (
+                    existing is not None
+                    and existing["expires_at"] is not None
+                    and existing["expires_at"] < time.time()
+                )
+                cur = json.loads(existing["body"]) if (existing and not expired) else None
                 if cur is None or cur.get(_VERSION_ATTR) != if_version:
                     raise ConditionalCheckFailed(
                         f"version mismatch on {pk}/{skv}: expected {if_version}"
                     )
+            if existing is not None:
+                self._record_tomb(con, pk, skv, json.loads(existing["body"]).get(_VERSION_ATTR, 0))
             con.execute("DELETE FROM items WHERE pk=? AND sk=?", (pk, skv))
             con.commit()
         except sqlite3.OperationalError as e:
@@ -172,9 +219,9 @@ class SQLiteDriver:
         # would otherwise return everything locally and silently truncate in prod.
         sql = "SELECT body FROM items WHERE " + " AND ".join(where) + " ORDER BY pk, sk"
         sql += " LIMIT ?"
-        params.append(DEFAULT_QUERY_LIMIT if limit is None else min(limit, MAX_QUERY_LIMIT))
+        params.append(DEFAULT_QUERY_LIMIT if limit is None else max(0, min(limit, MAX_QUERY_LIMIT)))
 
-        with self._connect() as con:
+        with contextlib.closing(self._connect()) as con:
             rows = con.execute(sql, params).fetchall()
         return [json.loads(r["body"]) for r in rows]
 
@@ -204,15 +251,21 @@ class SQLiteDriver:
             expired = (row is not None and row["expires_at"] is not None
                        and row["expires_at"] < time.time())
             item = json.loads(row["body"]) if (row and not expired) else {}
+            # An absent item resumes above any version a prior row of this key had
+            # (an expired zombie or a deleted row), never from zero.
+            floor = self._tomb_floor(con, pk, skv)
+            if row and expired:
+                floor = max(floor, json.loads(row["body"]).get(_VERSION_ATTR, 0))
             item = mutate(item)
             check_size(item)
-            item[_VERSION_ATTR] = item.get(_VERSION_ATTR, 0) + 1
+            item[_VERSION_ATTR] = item.get(_VERSION_ATTR, floor) + 1
             body = json.dumps(item, separators=(",", ":"), ensure_ascii=False)
             con.execute(
                 "INSERT INTO items (pk, sk, body, expires_at) VALUES (?,?,?,?) "
                 "ON CONFLICT(pk, sk) DO UPDATE SET body=excluded.body, expires_at=excluded.expires_at",
                 (pk, skv, body, self._expires_of(item)),
             )
+            self._clear_tomb(con, pk, skv)
             con.commit()
             return item
         except sqlite3.OperationalError as e:
@@ -242,7 +295,7 @@ class SQLiteDriver:
             check_number(v, f"add_fields[{k!r}]")
 
         def mut(item):
-            if if_version is not None and item.get(_VERSION_ATTR, 0) != if_version:
+            if if_version is not None and (_VERSION_ATTR not in item or item[_VERSION_ATTR] != if_version):
                 raise ConditionalCheckFailed(f"version mismatch on {pk}/{sk}: expected {if_version}")
             for k, v in (set_fields or {}).items():
                 item[k] = v
@@ -255,7 +308,14 @@ class SQLiteDriver:
     def sweep_expired(self) -> int:
         """Lazy physical cleanup of expired items (not called on the hot path)."""
         now = time.time()
-        with self._connect() as con:
+        with contextlib.closing(self._connect()) as con, con:
+            con.execute(
+                "INSERT INTO tombstones (pk, sk, v) "
+                "SELECT pk, sk, COALESCE(json_extract(body, '$._v'), 0) FROM items "
+                "WHERE expires_at IS NOT NULL AND expires_at < ? "
+                "ON CONFLICT(pk, sk) DO UPDATE SET v=max(v, excluded.v)",
+                (now,),
+            )
             cur = con.execute(
                 "DELETE FROM items WHERE expires_at IS NOT NULL AND expires_at < ?", (now,)
             )
