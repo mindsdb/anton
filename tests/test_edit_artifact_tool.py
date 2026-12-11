@@ -168,6 +168,21 @@ def test_every_artifacts_section_routes_edits_to_the_editor():
             assert old not in routed
 
 
+def test_a_data_refresh_is_sent_to_its_skill_wherever_edits_are_routed_to_the_editor():
+    from anton.core.llm import prompts
+    from anton.core.llm.static_artifact_prompt import ARTIFACTS, ARTIFACTS_PUBLISHED_APPS, STATIC_ARTIFACTS
+    from anton.core.tools.edit_artifact import DATA_REFRESH_RULE, EDIT_ARTIFACT_TOOL
+
+    assert 'recall_skill("refresh-artifact-data")' in DATA_REFRESH_RULE
+    assert DATA_REFRESH_RULE in EDIT_ARTIFACT_TOOL.prompt
+    assert "refresh-artifact-data" in EDIT_ARTIFACT_TOOL.description
+    for section in (ARTIFACTS, STATIC_ARTIFACTS, ARTIFACTS_PUBLISHED_APPS, prompts.ARTIFACTS_PROMPT,
+                    prompts.STATIC_ARTIFACTS_PROMPT, prompts.ARTIFACTS_PROMPT_PUBLISHED_APPS):
+        routed = route_section_to_editor(section)
+        if "do not patch in scratchpad" in routed:
+            assert DATA_REFRESH_RULE in routed
+
+
 def _tool_names(session) -> list[str]:
     session._build_tools()
     return [tool.name for tool in session.tool_registry.get_tool_defs()]

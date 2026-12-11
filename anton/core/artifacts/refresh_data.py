@@ -39,13 +39,16 @@ def _kind(value) -> str:
 
 
 def _merged(items: list, depth: int = 0):
-    """Merge the old rows' fields into one reference, including nested objects and arrays."""
+    """One reference row: the fields every old row has, including nested objects and arrays.
+
+    A field only some old rows carry is optional to the page, so new rows may omit it.
+    """
     if depth > 12:
         raise ValueError("The existing data is nested too deeply to compare safely.")
     objects = [item for item in items if isinstance(item, dict)]
     if objects:
-        keys = dict.fromkeys(key for item in objects for key in item)
-        return {key: _merged([item[key] for item in objects if key in item], depth + 1) for key in keys}
+        keys = [key for key in objects[0] if all(key in item for item in objects)]
+        return {key: _merged([item[key] for item in objects], depth + 1) for key in keys}
     arrays = [item for item in items if isinstance(item, list)]
     if arrays:
         return [value for item in arrays for value in item]

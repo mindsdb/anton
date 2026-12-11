@@ -93,3 +93,15 @@ def test_undo_refuses_to_overwrite_a_later_edit(tmp_path):
     with pytest.raises(ValueError, match="changed after"):
         undo()
     assert page.read_text() == later
+
+
+def test_a_field_only_some_old_rows_carry_stays_optional(tmp_path):
+    store = ArtifactStore(tmp_path)
+    artifact = store.create(name="Notes", description="Rows", type="html-app", primary="notes.html")
+    folder = store.folder_for(artifact.slug)
+    old = {"rows": [{"count": 1, "note": "late"}, {"count": 2}]}
+    page = observed_data.bind("<html><head></head><body></body></html>", {observed_data.identity(old): old})
+    (folder / "notes.html").write_text(page)
+    refresh_data(folder, {"rows": [{"count": 3}]})
+    with pytest.raises(ValueError, match="count is missing"):
+        refresh_data(folder, {"rows": [{"note": "x"}]})

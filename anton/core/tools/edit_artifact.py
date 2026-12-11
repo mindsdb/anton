@@ -383,13 +383,22 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
     yield ToolOutcome("\n".join(lines), ok=True)
 
 
-EDIT_ARTIFACT_PROMPT = """EDITING AN EXISTING ARTIFACT:
+# The editor only rewrites files: it cannot query a source, and it restores a
+# page's embedded data unchanged on save. Every place that routes edits to it
+# carries this exception, or a refresh is handed to it and fails.
+DATA_REFRESH_RULE = (
+    "Refreshing an artifact's data is not an edit: `edit_artifact` cannot query a source or change "
+    "embedded data. Call `recall_skill(\"refresh-artifact-data\")` and follow it in the scratchpad."
+)
+
+EDIT_ARTIFACT_PROMPT = f"""EDITING AN EXISTING ARTIFACT:
 For page edits to a registered artifact (style, label, chart, filter, sort, bug fix, or \
 failed browser check), call `edit_artifact(slug, task)` directly (`slug` may be its \
 name — no `list_artifacts` needed first); do not patch in scratchpad or rebuild with \
 `generate_artifact` unless asked. For figure-verification updates, ALWAYS call \
 `edit_artifact` to add a visible verification note on the page even if unchanged. \
-Registered artifacts only — never for plain project files (edit those in scratchpad)."""
+Registered artifacts only — never for plain project files (edit those in scratchpad).
+{DATA_REFRESH_RULE}"""
 
 # An unverified full-stack edit where the user sees the app only through its
 # published preview, which shows the old version until the next publish.
@@ -408,7 +417,8 @@ def _tool():
         description=(
             "Change a registered artifact’s layout or behavior (restyle, relabel, filter/sort/chart, "
             "verification notes, bug/browser-check fixes). Reads, patches, browser-checks, and "
-            "rolls back on failure. Registered artifacts only — never plain project files."
+            "rolls back on failure. Registered artifacts only — never plain project files. Cannot "
+            "fetch or change its data: use the `refresh-artifact-data` skill."
         ),
         input_schema={
             "type": "object",
@@ -457,12 +467,13 @@ SECTION_ROUTES: tuple[tuple[str, str], ...] = (
         "report_tools.update/insert can update an existing report. For a substantial\n"
         "rebuild, use generate_artifact with the existing slug and requested change.",
         "For edits/repairs short of a rebuild, call `edit_artifact(slug, task)` (do not "
-        "patch in scratchpad). For a rebuild, call `generate_artifact` with the existing slug.",
+        "patch in scratchpad). " + DATA_REFRESH_RULE + " For a rebuild, call `generate_artifact` "
+        "with the existing slug.",
     ),
     # prompts.ARTIFACTS_PROMPT step 4 and its browser_check_failed exception
     (
         "Read the files you will change with `read_text_file`, then edit them in the scratchpad.",
-        "Change it with `edit_artifact(slug, task)` (do not patch in scratchpad).",
+        "Change it with `edit_artifact(slug, task)` (do not patch in scratchpad). " + DATA_REFRESH_RULE,
     ),
     (
         "you repair it in a scratchpad cell as its `instruction` says.",

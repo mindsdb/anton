@@ -161,7 +161,8 @@ LEAN_TOOL_DESCRIPTIONS = {
     "launch_backend": "Start/restart a hand-built backend (`build-fullstack-backend`; not needed after generate_artifact).",
     "edit_artifact": (
         "Change an artifact’s layout or behavior (restyle/relabel/filter/sort/chart, figure-verification "
-        "note, bug/browser fix). Use instead of scratchpad or generate_artifact (unless rebuilding)."
+        "note, bug/browser fix). Use instead of scratchpad or generate_artifact (unless rebuilding). "
+        "Not for data refreshes: use the `refresh-artifact-data` skill."
     ),
     "connect_new_datasource": "Save user-pasted credentials via known_variables; use via DS_<ENGINE>_<NAME>__<FIELD>.",
     "publish_or_preview": "Check/preview/publish an HTML artifact ('publish' publishes directly when asked).",
