@@ -358,6 +358,7 @@ def test_swe_pacing_wall_clock_and_true_stall(monkeypatch, tmp_path):
     monkeypatch.setenv("ANTON_FH_AGENT_TIMEOUT_SEC", "1000")
     st = SweBashState(initial_cwd=tmp_path, cwd=tmp_path)
     st.reset_turn_pacing(started_monotonic=100.0)
+    st.record_edit()
 
     assert st.collect_pacing_notes(turn_rounds=5, now=600.0) == []
 
@@ -379,7 +380,66 @@ def test_swe_pacing_wall_clock_and_true_stall(monkeypatch, tmp_path):
 
     tr = [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]
     assert append_pacing_notes_to_tool_results(tr, notes_88)
-    assert "ok" in tr[0]["content"]
+    assert tr[0]["content"] == "ok"
+    assert tr[-1] == {"type": "text", "text": notes_88[0]}
+
+
+def test_pacing_note_reaches_chat_completions_as_its_own_user_message():
+    from anton.core.tools.swe_bash import append_pacing_notes_to_tool_results
+
+    tr = [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]
+    append_pacing_notes_to_tool_results(tr, ["[Loop breaker: stop]"])
+    msgs = [
+        {"role": "user", "content": "go"},
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "bash", "input": {}}]},
+        {"role": "user", "content": tr},
+    ]
+    out = _translate_messages("sys", msgs)
+    assert out[-2] == {"role": "tool", "tool_call_id": "t1", "content": "ok"}
+    assert out[-1]["role"] == "user"
+    assert "Loop breaker" in str(out[-1]["content"])
+
+
+def test_nothing_written_note_fires_once_at_a_third_of_the_budget(monkeypatch, tmp_path):
+    monkeypatch.setenv("ANTON_FH_AGENT_TIMEOUT_SEC", "900")
+    st = SweBashState(initial_cwd=tmp_path, cwd=tmp_path)
+    st.reset_turn_pacing(started_monotonic=0.0)
+    assert st.collect_pacing_notes(turn_rounds=1, now=200.0) == []
+    notes = st.collect_pacing_notes(turn_rounds=2, now=310.0)
+    assert len(notes) == 1 and "no file has been written" in notes[0]
+    assert st.collect_pacing_notes(turn_rounds=3, now=320.0) == []
+
+
+@pytest.mark.asyncio
+async def test_bash_timeout_is_clipped_to_the_time_left(monkeypatch, tmp_path):
+    import time as _time
+
+    monkeypatch.setenv("ANTON_FH_AGENT_TIMEOUT_SEC", "100")
+    st = SweBashState(cwd=tmp_path, initial_cwd=tmp_path)
+    st.reset_turn_pacing(started_monotonic=_time.monotonic() - 68)
+    result = await handle_swe_bash(SimpleNamespace(_swe_bash_state=st), {"command": "sleep 5", "timeout_s": 600})
+    assert result.ok is False
+    assert "the time left in the task" in result.content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("command", "refused"),
+    [
+        ("vim main.py", True),
+        ("git log | less", True),
+        ("tail -f /tmp/srv.log", True),
+        ("cd src && top", True),
+        ("tail -n 50 /tmp/srv.log", False),
+        ("grep -rn 'less than' src", False),
+        ("echo more", False),
+        ("cat <<'EOF' > notes.txt\nvim\nEOF", False),
+    ],
+)
+async def test_bash_refuses_commands_that_wait_on_a_terminal(tmp_path, command, refused):
+    st = SweBashState(cwd=tmp_path, initial_cwd=tmp_path)
+    result = await handle_swe_bash(SimpleNamespace(_swe_bash_state=st), {"command": command, "timeout_s": 15})
+    assert ("waits on a terminal" in result.content) is refused
 
 
 def test_swe_periodic_cot_pruning_keeps_last_8_and_tool_history():

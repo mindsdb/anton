@@ -44,6 +44,9 @@ SWE_COMPACTION_MAX_TOKENS = 400_000
 AGENT_TIMEOUT_ENV = "ANTON_FH_AGENT_TIMEOUT_SEC"
 WALL_CLOCK_WARN_FRACTION = 0.70
 WALL_CLOCK_URGENT_FRACTION = 0.88
+NOTHING_WRITTEN_FRACTION = 0.33
+# Seconds kept back from a command's timeout so the agent can still reply.
+_REPLY_RESERVE_S = 30
 NONZERO_EXIT_STREAK_TRIGGER = 4
 NONZERO_EXIT_STREAK_MAX_NUDGES = 2
 
@@ -71,6 +74,13 @@ _TAIL_BYTES = 65_536
 
 _REPEAT_LINE_COLLAPSE_THRESHOLD = 4
 _MAX_CONSECUTIVE_BLANK_LINES = 2
+
+# Programs that wait on a terminal or never end; with no TTY they only burn the clock.
+_INTERACTIVE_RE = re.compile(
+    r"(?:^|[;&|(]|&&|\|\|)\s*(?:sudo\s+)?(?:vim?|nvim|nano|emacs|less|more|top|htop|watch|man"
+    r"|tail\s+(?:-\w*\s+)*-[a-zA-Z]*[fF]\b)(?:\s|$)",
+    re.MULTILINE,
+)
 
 # Commands that look like a test run, and commands that look like they change files.
 _TEST_COMMAND_RE = re.compile(
@@ -143,6 +153,8 @@ class SweBashState:
     last_test_command: str | None = None
     last_test_rc: int | None = None
     writes_since_test: int = 0
+    writes_this_turn: int = 0
+    nothing_written_emitted: bool = False
     background_groups: dict[int, str] | None = None
     stop_check_done: bool = False
 
@@ -169,6 +181,16 @@ class SweBashState:
         self.next_streak_trigger = NONZERO_EXIT_STREAK_TRIGGER
         self.streak_nudge_count = 0
         self.stop_check_done = False
+        self.writes_this_turn = 0
+        self.nothing_written_emitted = False
+
+    def time_left(self, now: float | None = None) -> float | None:
+        """Seconds left in the task's time budget, or None when no budget is set."""
+        budget_s = agent_timeout_seconds()
+        if budget_s <= 0.0 or self.turn_started_monotonic is None:
+            return None
+        cur = time.monotonic() if now is None else now
+        return max(0.0, budget_s - (cur - self.turn_started_monotonic))
 
     def record_command(self, command: str, rc: int, *, pgid: int | None = None) -> None:
         """Note a test run, a file change, or a background process left running."""
@@ -178,6 +200,7 @@ class SweBashState:
             self.writes_since_test = 0
         elif _WRITE_COMMAND_RE.search(command):
             self.writes_since_test += 1
+            self.writes_this_turn += 1
         if pgid is not None and _group_alive(pgid):
             if self.background_groups is None:
                 self.background_groups = {}
@@ -185,6 +208,7 @@ class SweBashState:
 
     def record_edit(self) -> None:
         self.writes_since_test += 1
+        self.writes_this_turn += 1
 
     def stop_check_note(self, now: float | None = None) -> str | None:
         """Facts that argue against finishing now, once per turn; None when there are none."""
@@ -210,11 +234,8 @@ class SweBashState:
         if not facts:
             return None
         self.stop_check_done = True
-        left = ""
-        budget_s = agent_timeout_seconds()
-        if budget_s > 0.0 and self.turn_started_monotonic is not None:
-            cur = time.monotonic() if now is None else now
-            left = f" About {_format_duration(max(0.0, budget_s - (cur - self.turn_started_monotonic)))} left."
+        remaining = self.time_left(now)
+        left = "" if remaining is None else f" About {_format_duration(remaining)} left."
         return (
             "Before you finish, these facts from this session need a look:\n"
             + "\n".join(f"- {f}" for f in facts)
@@ -287,6 +308,19 @@ class SweBashState:
                     budget_s=round(budget_s, 1),
                 )
 
+            if (
+                frac >= NOTHING_WRITTEN_FRACTION
+                and not self.writes_this_turn
+                and not self.nothing_written_emitted
+                and not self.wall_clock_70_emitted
+            ):
+                self.nothing_written_emitted = True
+                notes.append(
+                    f"[Time budget: {pct}% used and no file has been written yet. Write a "
+                    "working first version of every required output now, then improve it.]"
+                )
+                _log_pacing_event("nothing_written", round=turn_rounds, elapsed_s=round(elapsed, 1))
+
         if (
             not skip_streak_nudge
             and not self.wall_clock_88_emitted
@@ -324,21 +358,17 @@ def _clip(command: str, limit: int = 120) -> str:
 
 
 def append_pacing_notes_to_tool_results(tool_results: list[dict], notes: list[str]) -> bool:
-    """Append pacing/loop-breaker notes to the footer of the last tool_result (KV-cache-preserving)."""
+    """Add pacing/loop-breaker notes as a text block after the tool results.
+
+    A note inside a tool result is mostly ignored; as its own block it reaches
+    Chat Completions models as a separate user message. Appended last, so the cached prefix holds.
+    """
     if not tool_results or not notes:
         return False
-    block_text = "\n".join(notes)
-    for entry in reversed(tool_results):
-        if not isinstance(entry, dict) or entry.get("type") != "tool_result":
-            continue
-        content = entry.get("content")
-        if isinstance(content, str):
-            entry["content"] = f"{content}\n\n{block_text}"
-            return True
-        if isinstance(content, list):
-            entry["content"] = [*content, {"type": "text", "text": f"\n{block_text}"}]
-            return True
-    return False
+    if not any(isinstance(e, dict) and e.get("type") == "tool_result" for e in tool_results):
+        return False
+    tool_results.append({"type": "text", "text": "\n".join(notes)})
+    return True
 
 
 class _BoundedOutputCollector:
@@ -645,6 +675,17 @@ async def handle_swe_bash(session: "ChatSession", tc_input: dict) -> ToolOutcome
             reason="missing_command",
         )
 
+    if "<<" not in command and _INTERACTIVE_RE.search(command):
+        return ToolOutcome(
+            content=(
+                "Error: this command waits on a terminal or never ends (an editor, pager, `top`, "
+                "`watch` or `tail -f`). Use `cat`/`sed -n`/`head` to read, `edit_file` or a "
+                "heredoc to write, and `tail -n` or a bounded loop to follow a log."
+            ),
+            ok=False,
+            reason="invalid_args",
+        )
+
     timeout_s = _clamp_timeout(tc_input.get("timeout_s"))
 
     state: SweBashState | None = getattr(session, "_swe_bash_state", None)
@@ -653,6 +694,11 @@ async def handle_swe_bash(session: "ChatSession", tc_input: dict) -> ToolOutcome
         state = SweBashState.create(base)
         with contextlib.suppress(AttributeError):
             session._swe_bash_state = state
+
+    remaining = state.time_left()
+    clipped = remaining is not None and timeout_s > remaining - _REPLY_RESERVE_S
+    if clipped:
+        timeout_s = max(MIN_TIMEOUT_S, int(remaining - _REPLY_RESERVE_S))
 
     prev_cwd = state.current_cwd()
     shell = _bash_executable()
@@ -706,7 +752,8 @@ async def handle_swe_bash(session: "ChatSession", tc_input: dict) -> ToolOutcome
     if timed_out:
         state.record_bash_exit(-1)
         state.record_command(command, -1)
-        header = f"exit_code: -1 (timed out after {timeout_s}s; process group terminated)"
+        why = ", the time left in the task" if clipped else ""
+        header = f"exit_code: -1 (timed out after {timeout_s}s{why}; process group terminated)"
         return ToolOutcome(content=f"{header}\n{output}", ok=False, reason="timeout")
 
     state.record_bash_exit(rc)
@@ -1290,7 +1337,9 @@ def build_swe_system_prompt(working_dir: Path | str) -> str:
         "- Do exactly what the spec says: no extra transforms, renames, or output beyond it.\n"
         "- Write each new candidate to a temporary path and move it into place only once it "
         "passes your checks, so a working version is never replaced by a broken one.\n"
-        "- When a requirement has a numeric threshold, aim well inside it, not at its edge.\n\n"
+        "- When a requirement has a numeric threshold, aim well inside it, not at its edge.\n"
+        "- Get a working first version of every required output onto disk early, then improve "
+        "it; an unfinished perfect version scores nothing.\n\n"
         "WORKFLOW\n"
         "1. Understand every requirement, then inspect the workspace, files, configs, and "
         "toolchains in one or two batched `bash` calls.\n"
