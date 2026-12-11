@@ -154,7 +154,6 @@ def test_flag(monkeypatch):
 
 def test_every_artifacts_section_routes_edits_to_the_editor():
     from anton.core.llm import prompts
-    from anton.core.tools.edit_artifact import RENAME_HINT
     from anton.core.llm.static_artifact_prompt import ARTIFACTS, ARTIFACTS_PUBLISHED_APPS, STATIC_ARTIFACTS
 
     sections = [ARTIFACTS, STATIC_ARTIFACTS, prompts.ARTIFACTS_PROMPT, prompts.NO_DIRECT_REPORTS_ARTIFACTS_PROMPT,
@@ -199,7 +198,6 @@ async def test_session_offers_the_editor_and_routes_generate(make_session, tmp_p
 
 def test_base_artifacts_prompts_keep_plain_project_files_out_of_artifact_tools_without_leaking_editor():
     from anton.core.llm import prompts
-    from anton.core.tools.edit_artifact import RENAME_HINT
     from anton.core.llm.static_artifact_prompt import ARTIFACTS, STATIC_ARTIFACTS
 
     for section in (

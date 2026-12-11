@@ -13,8 +13,11 @@ from pathlib import Path
 from unittest import mock
 from uuid import UUID
 
+import pytest
+
 from anton import publisher
 from anton.core.artifacts import ArtifactStore, artifact_key
+from anton.publish_access import resolve_publish_target
 from anton.publisher import publish
 
 
@@ -101,21 +104,63 @@ def test_set_title_posts_to_the_artifact_title_route():
     assert seen["timeout"] == 7
 
 
-def test_set_title_keeps_the_report_id_to_one_path_segment():
-    seen = {}
-
-    def fake_request(url, api_key, *, method="POST", payload=None, verify=True, timeout=30):
-        seen["url"] = url
-        return 200, b"{}"
-
-    with mock.patch.object(publisher, "minds_request_with_status", fake_request):
-        publisher.set_title("a/../b", "New", artifact_key=None, api_key="k", publish_url="https://api.example")
-
-    assert seen["url"] == "https://api.example/a/a%2F..%2Fb/_title"
+@pytest.mark.parametrize("report_id", ["a/../b", ".", "..", "r1/x", "r 1", ""])
+def test_set_title_refuses_a_report_id_outside_the_service_alphabet(report_id):
+    request = mock.Mock()
+    with mock.patch.object(publisher, "minds_request_with_status", request):
+        with pytest.raises(ValueError, match="report id"):
+            publisher.set_title(report_id, "New", artifact_key=None, api_key="k", publish_url="https://api.example")
+    request.assert_not_called()
 
 
 def test_published_artifact_name_is_the_primary_pages_name(tmp_path: Path):
     primary, _ = _static_artifact(tmp_path)
     (primary.parent / "other.html").write_text("<html></html>", encoding="utf-8")
-    assert publisher.published_artifact_name(primary.parent, "index.html") == "Sales report"
-    assert publisher.published_artifact_name(primary.parent, "other.html") is None
+    roots = [tmp_path / "artifacts"]
+    assert publisher.published_artifact_name(primary.parent, "index.html", roots) == "Sales report"
+    assert publisher.published_artifact_name(primary.parent, "other.html", roots) is None
+
+
+def _subfolder_primary_artifact(tmp_path: Path) -> Path:
+    """An html-app whose primary is dist/index.html, with a stray root index.html."""
+    store = ArtifactStore(tmp_path / "artifacts")
+    artifact = store.create(name="My Deck", description="x", type="html-app", primary="dist/index.html")
+    folder = store.folder_for(artifact.slug)
+    (folder / "dist").mkdir()
+    (folder / "dist" / "index.html").write_text("<html>own</html>", encoding="utf-8")
+    (folder / "index.html").write_text("<html>scratch</html>", encoding="utf-8")
+    return folder
+
+
+def test_published_artifact_name_finds_a_primary_in_a_subfolder(tmp_path: Path):
+    folder = _subfolder_primary_artifact(tmp_path)
+    roots = [tmp_path / "artifacts"]
+    _t, published_dir, key, _fs = resolve_publish_target(folder, roots)
+    assert publisher.published_artifact_name(published_dir, key, roots) == "My Deck"
+
+
+def test_published_artifact_name_skips_a_stray_root_page(tmp_path: Path):
+    folder = _subfolder_primary_artifact(tmp_path)
+    roots = [tmp_path / "artifacts"]
+    _t, published_dir, key, _fs = resolve_publish_target(folder / "index.html", roots)
+    assert publisher.published_artifact_name(published_dir, key, roots) is None
+
+
+def test_published_artifact_name_of_a_fullstack_app(tmp_path: Path):
+    store = ArtifactStore(tmp_path / "artifacts")
+    artifact = store.create(name="Live app", description="x", type="fullstack-stateless-app", primary="static/index.html")
+    folder = store.folder_for(artifact.slug)
+    (folder / "static").mkdir()
+    (folder / "static" / "index.html").write_text("<html>app</html>", encoding="utf-8")
+    (folder / "backend.py").write_text("app = None\n", encoding="utf-8")
+    roots = [tmp_path / "artifacts"]
+    _t, published_dir, key, fullstack = resolve_publish_target(folder, roots)
+    assert fullstack is True
+    assert publisher.published_artifact_name(published_dir, key, roots) == "Live app"
+
+
+def test_published_artifact_name_of_a_loose_file(tmp_path: Path):
+    loose = tmp_path / "artifacts" / "page.html"
+    loose.parent.mkdir()
+    loose.write_text("<html></html>", encoding="utf-8")
+    assert publisher.published_artifact_name(loose.parent, "page.html", [loose.parent]) is None

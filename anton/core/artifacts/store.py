@@ -135,8 +135,10 @@ ARTIFACT_NAME_MAX_CHARS = 200
 
 
 def normalize_artifact_name(value: str) -> str:
-    """`value` on one line; raises ValueError when it is blank or too long."""
-    name = " ".join(value.split()) if isinstance(value, str) else ""
+    """`value` on one line; raises ValueError when it is not a string, blank or too long."""
+    if not isinstance(value, str):
+        raise ValueError("`name` must be a string.")
+    name = " ".join(value.split())
     if not name:
         raise ValueError("`name` must not be empty.")
     if len(name) > ARTIFACT_NAME_MAX_CHARS:

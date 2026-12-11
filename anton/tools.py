@@ -602,7 +602,7 @@ async def handle_publish_or_preview(session: ChatSession, tc_input: dict) -> str
     )
 
     # The artifact's own page goes out under its name.
-    link_title = published_artifact_name(published_dir, published_key)
+    link_title = published_artifact_name(published_dir, published_key, [artifacts_root])
 
     if not settings.minds_api_key:
         console.print()

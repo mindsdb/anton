@@ -835,6 +835,14 @@ def test_update_refuses_a_blank_or_long_name_before_writing(store: ArtifactStore
     assert store.open(artifact.slug).name == "Keep"
 
 
+@pytest.mark.parametrize("name", [None, 42, ["x"]])
+def test_update_refuses_a_name_that_is_not_a_string(store: ArtifactStore, name):
+    artifact = store.create(name="Keep", description="x", type="html-app")
+    with pytest.raises(ValueError, match="must be a string"):
+        store.update(artifact.slug, name=name)
+    assert store.open(artifact.slug).name == "Keep"
+
+
 def test_update_of_a_missing_slug_with_a_bad_name_is_none(store: ArtifactStore):
     assert store.update("nope", name="") is None
 

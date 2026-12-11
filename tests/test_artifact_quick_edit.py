@@ -204,6 +204,11 @@ async def test_a_blank_reason_still_escalates(app):
     assert result.status == "escalate" and result.escalate_reason
 
 
+def test_a_quick_edit_hands_renaming_the_artifact_to_the_agent():
+    assert "renaming the artifact itself" in prompts.HAND_TO_AGENT_TOOL["description"]
+    assert "renaming the artifact itself" in prompts.QUICK_EDIT_INSTRUCTIONS
+
+
 async def test_the_default_editor_has_no_hand_over_tool(app):
     llm = ScriptedLLM([reply(diff(COLOR_PATCH))])
     editor = ArtifactEditor(ArtifactWorkspace(app, kind="html-app"), llm, ScriptedChecker("passed"))

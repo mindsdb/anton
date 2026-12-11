@@ -724,7 +724,7 @@ async def _handle_publish(
 
     # 3. Resolve where .published.json lives (unified convention) + read prev.
     _t, published_dir, published_key, _fs = resolve_publish_target(target, [artifacts_root])
-    link_title = published_artifact_name(published_dir, published_key)
+    link_title = published_artifact_name(published_dir, published_key, [artifacts_root])
     published_json = published_dir / ".published.json"
     published_map = {}
     try:

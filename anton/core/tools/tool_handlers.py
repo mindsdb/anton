@@ -1607,7 +1607,8 @@ async def handle_update_artifact_metadata(session: "ChatSession", tc_input: dict
             or (store.folder_for(slug) / _COWORK_DOC_FILENAME).is_file()
         ):
             return SideEffectResult.failed(
-                "This is a doc: rename it with the doc tools' rename_doc op.", reason="doc_rename"
+                "This is a doc: rename it with edit_doc op rename_doc (recall the doc-tools skill first).",
+                reason="doc_rename",
             )
         kwargs["name"] = tc_input["name"]
         if current is not None:

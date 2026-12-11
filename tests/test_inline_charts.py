@@ -679,6 +679,19 @@ async def test_update_artifact_refuses_a_blank_name(tmp_path):
     assert _metadata(tmp_path)["name"] == "Keep"
 
 
+async def test_update_artifact_refuses_a_name_that_is_not_a_string(tmp_path):
+    session = _session(tmp_path)
+    await handle_create_artifact(session, {"name": "Keep", "description": "d", "type": "html-app"})
+    slug = next(tmp_path.iterdir()).name
+
+    outcome = await handle_update_artifact_metadata(session, {"slug": slug, "name": 42})
+
+    assert outcome.ok is False
+    assert outcome.reason == "invalid_name"
+    assert "must be a string" in outcome.content
+    assert _metadata(tmp_path)["name"] == "Keep"
+
+
 async def test_update_artifact_does_not_report_other_value_errors_as_invalid_name(tmp_path):
     session = _session(tmp_path)
     await handle_create_artifact(session, {"name": "Keep", "description": "d", "type": "html-app"})
@@ -703,7 +716,8 @@ async def test_update_artifact_does_not_rename_a_doc(tmp_path, doc_by):
 
     assert outcome.ok is False
     assert outcome.reason == "doc_rename"
-    assert "rename_doc" in outcome.content
+    assert "edit_doc op rename_doc" in outcome.content
+    assert "doc-tools" in outcome.content
     assert _metadata(tmp_path)["name"] == "Notes"
 
 
