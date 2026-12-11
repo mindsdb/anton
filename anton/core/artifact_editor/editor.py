@@ -54,7 +54,6 @@ from anton.core.artifact_editor.checkers import CheckResult, Checker
 from anton.core.artifact_editor.patch import PatchParseError, apply_patch, parse_patch
 from anton.core.artifact_editor.records import EditRecord
 from anton.core.artifact_editor.workspace import ArtifactWorkspace, Snapshot, WorkspaceError
-from anton.core.llm.tracing import in_subpipeline
 
 if TYPE_CHECKING:
     from anton.core.llm.provider import LLMResponse, ToolCall
@@ -328,7 +327,8 @@ class ArtifactEditor:
 
     # ── the run ──────────────────────────────────────────────────────
 
-    @in_subpipeline("artifact_editor")
+    # Unlabelled: the router already spots the quick-edit bar's diff calls by their tools,
+    # and the edit_artifact tool's calls stay on the session's model, as before.
     async def edit(self, task: str) -> Outcome:
         """Make the change ``task`` asks for. Never raises except on cancellation.
 
