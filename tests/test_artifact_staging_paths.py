@@ -182,6 +182,27 @@ async def test_an_image_into_a_staged_artifact_goes_into_staging(session, shared
     assert not (shared / slug).exists()
 
 
+@pytest.mark.parametrize("by_staging_path", [False, True])
+async def test_an_image_for_an_artifact_copied_into_staging_goes_into_the_shared_folder(
+    session, shared, staging, by_staging_path
+):
+    import shutil
+
+    from anton.core.tools.tool_handlers import handle_generate_image
+
+    session._llm = _ImageLLM()
+    slug = ArtifactStore(shared).create(name="Mine", description="d", type="html-app").slug
+    shutil.copytree(shared / slug, staging / slug)
+    filename = f"{staging}/{slug}/hero.png" if by_staging_path else f".anton/artifacts/{slug}/hero.png"
+
+    outcome = await last(handle_generate_image(session, {"prompt": "a hero", "filename": filename}))
+
+    assert outcome.ok is True, outcome.content
+    saved = Path(json.loads(outcome.content)["absolute_path"])
+    assert saved.parent == shared / slug
+    assert not (staging / slug / saved.name).exists()
+
+
 async def test_a_staging_path_whose_artifact_has_moved_writes_into_the_shared_folder(session, shared, staging):
     from anton.core.tools.tool_handlers import handle_generate_image
 

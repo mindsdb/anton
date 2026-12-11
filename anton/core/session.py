@@ -187,6 +187,7 @@ from anton.core.utils.write_hold import parse_relay_hosts, unchecked_mode
 # handle_scratchpad's own exec branch (tool_handlers.py) rather than duplicated
 # here, since this inline streaming exec bypasses that handler entirely.
 from anton.core.tools.tool_handlers import (
+    FOREIGN_ARTIFACT_REASON,
     UNANSWERED_QUESTION_REASONS,
     _fire_post_execute,
     _fire_pre_execute,
@@ -3034,7 +3035,7 @@ class ChatSession:
         if (
             streak >= self._resilience_nudge_at
             and tool_name not in resilience_nudged
-            and reason != "artifact_read_only"
+            and reason != FOREIGN_ARTIFACT_REASON
         ):
             nudge = self._select_resilience_nudge(tool_name, result_text, reason)
             if not getattr(self, "_internet_research_enabled", True):

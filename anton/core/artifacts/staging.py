@@ -112,7 +112,11 @@ def map_pad_path(
     parts = Path(text.replace("\\", "/")).parts
     if artifacts_root and parts[:2] == (".anton", "artifacts"):
         rest = parts[2:]
-        if staging_root and rest and staged_folder(staging_root, rest[0]) is not None:
+        # A cell's copy of a shared artifact in staging is not a new artifact.
+        if (
+            staging_root and rest and staged_folder(staging_root, rest[0]) is not None
+            and not os.path.lexists(Path(artifacts_root) / rest[0])
+        ):
             return Path(staging_root).joinpath(*rest)
         return Path(artifacts_root).joinpath(*rest)
     return Path(workspace) / path

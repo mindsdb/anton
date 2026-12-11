@@ -3645,8 +3645,9 @@ def _image_destination(session: "ChatSession", store, filename: str | None) -> "
     staging = artifact_staging_root_of(session)
     if staging is not None and artifacts is not None:
         inside = _relative_inside(target, staging)
-        if inside is not None and inside.parts and staged_folder(staging, inside.parts[0]) is None:
-            # A staging path from an earlier turn: that artifact is in the shared folder now.
+        if inside is not None and inside.parts and not store.is_staged(inside.parts[0]):
+            # A staging path from an earlier turn, or a cell's copy of a shared
+            # artifact: that artifact is in the shared folder.
             target = artifacts.joinpath(*inside.parts)
         inside = _relative_inside(target, artifacts)
         if inside is not None and inside.parts and store.is_staged(inside.parts[0]):

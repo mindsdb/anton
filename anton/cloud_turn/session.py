@@ -1070,8 +1070,8 @@ def build_cloud_chat_session(
 
     artifact_staging_root = cloud_staging_root()
     # Only with staging: an execution-only turn's root is read-only as a
-    # whole, and the rule's "other members" would be untrue there. The rule
-    # names no artifact, so its text is the same on every turn that has it.
+    # whole, and there the rule's offer of a copy as a new artifact cannot be
+    # kept. The rule names no artifact, so its text is the same on every turn that has it.
     read_only_rule = (
         f"\n\n{_FOREIGN_ARTIFACTS_RULE}"
         if artifact_staging_root is not None

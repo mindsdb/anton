@@ -62,7 +62,8 @@ def _hint_lines(store, cell_error: str) -> list[str]:
     if store.is_staged(slug):
         return [f"`{shown}` is a new artifact: write its files under {store.staging_root}/{shown}"]
     if store.read_metadata(slug) is not None:
-        if READ_ONLY_ERROR not in cell_error:
+        # A chained traceback can name another artifact first: check the folder itself.
+        if READ_ONLY_ERROR not in cell_error or not store.is_read_only(slug):
             return []
         if store.staging_root is None:
             return [f"`{shown}` is read-only for you: you can read its files but not change them."]
@@ -103,11 +104,20 @@ def _moved_lines(store, cell_error: str, stamps: dict[str, int]) -> list[str]:
             continue
         stamps[slug] = newest
         slugs.append(slug)
-    return [
-        f"`{shown}` was already saved to the project, and writes to its staging folder are not saved; "
-        f"write under {store.root}/{shown}"
-        for shown in map(_escape, slugs)
-    ]
+    lines = []
+    for slug in slugs:
+        shown = _escape(slug)
+        if store.is_read_only(slug):
+            lines.append(
+                f"`{shown}` is read-only for you, and writes to its staging folder are not saved. If the user "
+                "wants it changed, say so and offer to build a copy as a new artifact."
+            )
+        else:
+            lines.append(
+                f"`{shown}` was already saved to the project, and writes to its staging folder are not saved; "
+                f"write under {store.root}/{shown}"
+            )
+    return lines
 
 
 def _staging_slugs(staging: Path) -> list[str]:

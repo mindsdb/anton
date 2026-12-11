@@ -253,3 +253,16 @@ def test_without_staging_the_pads_store_is_the_one_it_was(tmp_path):
 
     assert (cloud.root, cloud.staging_root) == (tmp_path / "shared", None)
     assert (desktop.root, desktop.staging_root) == (tmp_path / "ws" / ".anton" / "artifacts", None)
+
+
+def test_a_cell_path_into_an_artifact_copied_into_staging_maps_into_the_shared_root(tmp_path):
+    staging, shared = tmp_path / "staging", tmp_path / "shared"
+    _artifact_folder(staging, "mine-1")
+    _artifact_folder(shared, "mine-1")
+
+    mapped = map_pad_path(
+        ".anton/artifacts/mine-1/hero.png",
+        artifacts_root=str(shared), staging_root=str(staging), workspace=str(tmp_path / "ws"),
+    )
+
+    assert mapped == shared / "mine-1" / "hero.png"

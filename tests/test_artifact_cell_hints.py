@@ -39,8 +39,9 @@ def _create_line(slug: str) -> str:
     )
 
 
-def test_a_write_into_a_read_only_artifact_gets_the_read_only_hint(shared):
+def test_a_write_into_a_read_only_artifact_gets_the_read_only_hint(shared, monkeypatch):
     slug = ArtifactStore(shared).create(name="Theirs", description="d", type="html-app").slug
+    deny_writes(monkeypatch, shared / slug)
 
     assert cell_hint_lines(ArtifactStore(shared), _erofs(shared / slug / "index.html")) == [
         _read_only_line(slug, offer=False)
@@ -247,6 +248,7 @@ def test_one_unreadable_staging_folder_keeps_the_other_hints(shared, staging, mo
 
     monkeypatch.setattr(artifact_staging.os, "lstat", lstat)
     mine = ArtifactStore(shared).create(name="Theirs", description="d", type="html-app").slug
+    deny_writes(monkeypatch, shared / mine)
 
     assert cell_hint_lines(store, _erofs(shared / mine / "index.html"), {}) == [_read_only_line(mine)]
 
@@ -301,3 +303,31 @@ def test_without_staging_no_size_is_checked(shared):
         handle.truncate(4 << 20)
 
     assert cell_hint_lines(store, "", {}) == []
+
+
+def test_a_cells_copy_of_a_read_only_artifact_gets_the_read_only_moved_hint(shared, staging, monkeypatch):
+    import shutil
+
+    slug = ArtifactStore(shared).create(name="Theirs", description="d", type="html-app").slug
+    store = ArtifactStore(shared, staging_root=staging)
+    shutil.copytree(shared / slug, staging / slug)
+    deny_writes(monkeypatch, shared / slug)
+
+    assert cell_hint_lines(store, "", {}) == [
+        f"`{slug}` is read-only for you, and writes to its staging folder are not saved. If the user "
+        "wants it changed, say so and offer to build a copy as a new artifact."
+    ]
+
+
+def test_a_chained_error_naming_a_writable_artifact_first_gets_no_read_only_hint(shared, staging, monkeypatch):
+    store = ArtifactStore(shared, staging_root=staging)
+    mine = ArtifactStore(shared).create(name="Mine", description="d", type="html-app").slug
+    theirs = ArtifactStore(shared).create(name="Theirs", description="d", type="html-app").slug
+    deny_writes(monkeypatch, shared / theirs)
+    error = (
+        f"OSError: [Errno 18] Invalid cross-device link: '{shared / mine / 'a.png'}' -> '{shared / theirs}'\n"
+        "During handling of the above exception, another exception occurred:\n"
+        f"{_erofs(shared / theirs / 'a.png')}"
+    )
+
+    assert _read_only_line(mine) not in cell_hint_lines(store, error, {})
