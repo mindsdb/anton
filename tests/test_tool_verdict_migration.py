@@ -501,6 +501,8 @@ _ALL_HANDLERS = frozenset({
     "handle_recall_skill",
     "handle_scratchpad",
     "handle_select_path",
+    "handle_swe_bash",
+    "handle_swe_edit_file",
     "handle_update_artifact_metadata",
     "handle_web_fetch_fallback",
     "handle_web_search_fallback",
@@ -509,6 +511,11 @@ _ALL_HANDLERS = frozenset({
 #: The subset of the above that declares at least one explicit `ToolOutcome`
 #: verdict. Not a wish list — a lock.
 _VERDICT_DECLARING_HANDLERS = frozenset({
+    # SWE mode: tier 1 when the command ran, whatever its exit code (a failing
+    # test is information, not a tool failure) or the edit landed; tier 2 on a
+    # timeout, bad arguments or a match that did not place.
+    "handle_swe_bash",
+    "handle_swe_edit_file",
     # Tier 1 on a question that timed out or was skipped: the tool worked, and
     # its reason ends the turn. Every other result stays a bare return.
     "handle_ask_user",

@@ -209,6 +209,20 @@ _SENTINEL_REASONS = {
     # template in one turn. The message says which field or the cap.
     "invalid_draft": (TIER_SELF, "invalid_argument"),
     "draft_limit": (TIER_SELF, "invalid_argument"),
+    # SWE-mode `bash` and `edit_file`: bad arguments, a path or match the
+    # agent chose, or a command it let run past its own timeout.
+    "missing_command": (TIER_SELF, "missing_argument"),
+    "invalid_args": (TIER_SELF, "invalid_argument"),
+    "no_op": (TIER_SELF, "invalid_argument"),
+    "is_directory": (TIER_SELF, "invalid_argument"),
+    "binary_file": (TIER_SELF, "invalid_argument"),
+    "ambiguous_match": (TIER_SELF, "edit_not_applied"),
+    "not_found": (TIER_SELF, "edit_not_applied"),
+    "file_not_found": (TIER_SELF, "unknown_resource"),
+    "timeout": (TIER_SELF, CLS_TIMEOUT),
+    # Could be a full disk or a file the agent broke; nothing tells which.
+    "io_error": (TIER_UNCLASSIFIED, "unclassified"),
+    "spawn_failed": (TIER_UNCLASSIFIED, "unclassified"),
     # Genuine walls: the environment is missing something the agent cannot add.
     "package_install_failed": (TIER_WALL, "missing_dependency"),
     "store_unavailable": (TIER_WALL, "service_unavailable"),
