@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import inspect
 import json
 from contextvars import ContextVar, Token
 from dataclasses import asdict, dataclass, replace
@@ -213,13 +214,29 @@ def call_subpipeline(name: str):
         _call_subpipeline.reset(token)
 
 
+#: The sub-pipelines MindsHub's smart router knows (smart-fusion's VALID_SUBPIPELINES);
+#: any other value is silently ignored there.
+FUSION_SUBPIPELINES = frozenset({
+    "main_planning", "artifact_discovery", "artifact_writer", "artifact_editor",
+    "completion_verifier", "router_aux", "coding_other", "subagent",
+})
+
+
 def in_subpipeline(name: str):
     """Decorate an async function so its model calls belong to sub-pipeline `name`."""
+    if name not in FUSION_SUBPIPELINES:
+        raise ValueError(f"unknown fusion sub-pipeline: {name!r}")
+
     def decorate(fn):
+        if not inspect.iscoroutinefunction(fn):
+            raise TypeError(f"in_subpipeline needs an async function, got {fn!r}")
+
         @functools.wraps(fn)
         async def wrapper(*args, **kwargs):
             with call_subpipeline(name):
                 return await fn(*args, **kwargs)
+
+        wrapper.fusion_subpipeline = name
         return wrapper
     return decorate
 

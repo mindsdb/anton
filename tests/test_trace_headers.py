@@ -8,6 +8,8 @@ always wins over caller-supplied metadata on key collision.
 
 import json
 
+import pytest
+
 from anton.core.llm.openai import OpenAIProvider
 from anton.core.llm.tracing import (
     SURFACE_CLI,
@@ -295,23 +297,63 @@ async def test_in_subpipeline_labels_calls_inside_the_decorated_function():
     assert get_call_subpipeline() is None
 
 
-def test_artifact_pipeline_steps_carry_their_subpipeline():
-    import inspect
+async def test_in_subpipeline_resets_the_label_when_the_call_fails():
+    from anton.core.llm.tracing import get_call_subpipeline, in_subpipeline
 
+    @in_subpipeline("artifact_editor")
+    async def fail():
+        raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError):
+        await fail()
+    assert get_call_subpipeline() is None
+
+
+async def test_parallel_steps_keep_their_own_labels():
+    import asyncio
+
+    from anton.core.llm.tracing import get_call_subpipeline, in_subpipeline
+
+    @in_subpipeline("artifact_writer")
+    async def write():
+        await asyncio.sleep(0)
+        return get_call_subpipeline()
+
+    @in_subpipeline("artifact_discovery")
+    async def discover():
+        await asyncio.sleep(0)
+        return get_call_subpipeline()
+
+    assert await asyncio.gather(write(), discover()) == ["artifact_writer", "artifact_discovery"]
+
+
+def test_in_subpipeline_refuses_an_unknown_label_or_a_sync_function():
+    from anton.core.llm.tracing import in_subpipeline
+
+    with pytest.raises(ValueError):
+        in_subpipeline("artifact_writr")
+    with pytest.raises(TypeError):
+        in_subpipeline("artifact_writer")(lambda: None)
+
+
+def test_artifact_pipeline_steps_carry_their_subpipeline():
     from anton.core.tools.generate_artifact import fast_static, orchestrator
     from anton.core.tools.generate_artifact.discovery import orchestrator as discovery
 
     def label(fn):
-        # The decorator's closure holds the name it sets.
-        return inspect.getclosurevars(fn).nonlocals.get("name")
+        return getattr(fn, "fusion_subpipeline", None)
 
-    assert label(discovery.run_discovery) == "artifact_discovery"
-    assert label(fast_static.prepare) == "artifact_discovery"
-    assert label(orchestrator._data_phase) == "artifact_discovery"
     for fn in (
-        fast_static.run,
+        discovery.run_discovery,
+        fast_static.prepare,
+        orchestrator._data_phase,
+        # The specs continue the gathering conversation: discovery's model and warm cache.
         orchestrator._write_tech_spec,
         orchestrator._make_api_spec,
+    ):
+        assert label(fn) == "artifact_discovery", fn.__name__
+    for fn in (
+        fast_static.run,
         orchestrator._gen_verify_backend,
         orchestrator._gen_verify_frontend,
         orchestrator._run_and_verify_app,
