@@ -836,6 +836,8 @@ async def test_a_cloud_turn_builds_artifacts_with_the_pipeline_and_no_backend_ur
     assert "call generate_artifact(name, user_request" in prompt
     assert "use the running backend URL" not in prompt
     assert "the entry point is the `url`" not in prompt
+    assert "launch_backend" not in prompt
+    assert not [name for name, tool in tools.items() if "launch_backend" in tool.description]
 
 
 def test_a_cloud_turn_with_the_editor_off_builds_without_it(tmp_path, monkeypatch):

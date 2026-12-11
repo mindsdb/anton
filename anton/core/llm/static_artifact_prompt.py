@@ -56,9 +56,11 @@ STATIC_ARTIFACTS = cut_spans(
 
 # Where the user cannot open a backend the session starts
 # (`ChatSessionConfig.app_backends_reachable` is False): no backend URL as
-# the way to open an app.
+# the way to open an app, and no `launch_backend`, which is not offered there.
 ARTIFACTS_PUBLISHED_APPS = cut_spans(
     ARTIFACTS,
+    (" (and launches it; do not call\n`launch_backend`)", ";",
+     ", and a fullstack app opens in the artifact card's preview once published"),
     (" For a fullstack app, use the running backend URL", "\nPure inline", ""),
 )
 

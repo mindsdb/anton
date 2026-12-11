@@ -14,6 +14,7 @@ relying on the LLM to emit a marker or follow any convention.
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import re
 from typing import TYPE_CHECKING
@@ -770,6 +771,27 @@ def _derive_auto_query(session) -> str:
     return " ".join(combined.split())[:_MAX_AUTO_QUERY_CHARS]
 
 
+def _for_surface(session: "ChatSession", skill):
+    """(`skill` as this session should read it, preface). Where the user cannot
+    open a backend the session starts, the backend skill loses its
+    `launch_backend` steps; a customized copy the cut no longer fits keeps its
+    text and gets a preface saying the same."""
+    from anton.core.artifacts.backend_launcher import app_backends_reachable
+    from anton.core.tools.published_apps_skill import (
+        BACKEND_SKILL_LABEL,
+        PUBLISHED_APPS_BACKEND_PREFACE,
+        published_apps_backend_skill,
+    )
+
+    if skill.label != BACKEND_SKILL_LABEL or app_backends_reachable(session):
+        return skill, ""
+    try:
+        body = published_apps_backend_skill(skill.declarative_md)
+    except ValueError:
+        return skill, PUBLISHED_APPS_BACKEND_PREFACE
+    return dataclasses.replace(skill, declarative_md=body), ""
+
+
 def _recall_one(
     session: "ChatSession",
     store,
@@ -827,6 +849,8 @@ def _recall_one(
             "re-sending the body.",
         )
 
+    skill, surface_preface = _for_surface(session, skill)
+
     norm_query = " ".join(query.strip().lower().split()) if query else ""
     filtered_body: str | None = None
     if not full:
@@ -862,7 +886,7 @@ def _recall_one(
         DEPLOYMENT_PRODUCT_SKILL_PREFACE
         if skill.label == "cowork-product"
         and getattr(session, "_deployment_identity", None) is not None
-        else ""
+        else surface_preface
     )
 
     return (
