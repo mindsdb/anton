@@ -187,6 +187,7 @@ from anton.core.utils.write_hold import parse_relay_hosts, unchecked_mode
 # handle_scratchpad's own exec branch (tool_handlers.py) rather than duplicated
 # here, since this inline streaming exec bypasses that handler entirely.
 from anton.core.tools.tool_handlers import (
+    FOREIGN_ARTIFACT_REASON,
     UNANSWERED_QUESTION_REASONS,
     _fire_post_execute,
     _fire_pre_execute,
@@ -444,6 +445,7 @@ def _discarded_tool_call_events(tc: ToolCall, reason: str | None = None) -> list
 
 
 if TYPE_CHECKING:
+    from pathlib import Path
     from rich.console import Console
     from anton.context.self_awareness import SelfAwarenessContext
     from anton.chat_ui import EscapeWatcher
@@ -2170,6 +2172,10 @@ class ChatSessionConfig:
     # after its own checks; None or "unavailable" counts as unverified, never
     # as passed. None (the default) asks no preview.
     preview_checker: "Callable[[str, float], Awaitable[dict | None]] | None" = None
+    # The conversation's staging folder when the project's shared artifacts
+    # folder is read-only for this turn: new artifacts are created there
+    # (`anton/core/artifacts/staging.py`). None creates them in place.
+    artifact_staging_root: "Path | None" = None
 
 
 class ChatSession:
@@ -2205,6 +2211,9 @@ class ChatSession:
         # session stays decoupled from the host's settings shape.
         self._settings = config.settings
         self._preview_checker = config.preview_checker
+        self._artifact_staging_root = config.artifact_staging_root
+        # A staged leftover's stamps at its last hint, so a cell hints once per change.
+        self._staging_leftover_stamps: dict = {}
         self._max_tool_rounds = s.max_tool_rounds
         self._max_continuations = s.max_continuations
         self._scheduled_run = config.scheduled_run
@@ -2547,6 +2556,7 @@ class ChatSession:
             classify_enabled=self._classify_enabled,
             scratchpad_web_search_enabled=self._scratchpad_web_search_enabled,
             image_model=_named_model(getattr(self._llm, "image_model", None)),
+            artifact_staging_root=config.artifact_staging_root,
         )
         # Sandboxed without live apps, nothing starts an app backend, so the
         # artifact tools and the prompt offer html-apps only.
@@ -3022,7 +3032,12 @@ class ChatSession:
             resilience_nudged.discard(tool_name)
 
         streak = error_streak.get(tool_name, 0)
-        if streak >= self._resilience_nudge_at and tool_name not in resilience_nudged:
+        # A read-only refusal is final: the nudge to "try another way" would send the model hunting for a write.
+        if (
+            streak >= self._resilience_nudge_at
+            and tool_name not in resilience_nudged
+            and reason != FOREIGN_ARTIFACT_REASON
+        ):
             nudge = self._select_resilience_nudge(tool_name, result_text, reason)
             if not getattr(self, "_internet_research_enabled", True):
                 nudge = _NO_INTERNET_NUDGES.get(nudge, nudge)
@@ -8170,7 +8185,8 @@ class ChatSession:
                                         # prepare's card does above.
                                         lint = None
                                         agen = self._run_draining(check_cell_artifacts(
-                                            self, store=artifact_store, before=before_artifacts
+                                            self, store=artifact_store, before=before_artifacts,
+                                            cell_error=(cell.error or ""),
                                         ))
                                         try:
                                             async for _kind, _payload in agen:
@@ -8182,7 +8198,8 @@ class ChatSession:
                                             await agen.aclose()
                                     else:
                                         lint = await check_cell_artifacts(
-                                            self, store=artifact_store, before=before_artifacts
+                                            self, store=artifact_store, before=before_artifacts,
+                                            cell_error=(cell.error or ""),
                                         )
                                     result_text = cell_content_with_lint(
                                         result_text, lint,

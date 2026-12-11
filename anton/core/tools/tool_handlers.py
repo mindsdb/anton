@@ -13,6 +13,12 @@ from typing import TYPE_CHECKING, Callable, NamedTuple
 
 from anton.core.artifacts.geography import GeographyRequirement
 from anton.core.artifacts import geography_pages
+from anton.core.artifacts.staging import (
+    artifact_staging_root_of,
+    folder_is_read_only,
+    map_pad_path,
+    staged_folder,
+)
 from anton.core.artifacts.page_copies import FULLSTACK_TYPES as _FULLSTACK_TYPES
 from anton.core.artifacts.page_copies import display_name as _display_name
 from anton.core.backends.base import Cell
@@ -119,6 +125,36 @@ async def _fire_post_execute(session: "ChatSession", cell: Cell) -> None:
             )
 
 
+FOREIGN_ARTIFACT_REASON = "artifact_read_only"
+
+
+def foreign_artifact_refusal(name: str, *, tool: str = "") -> str:
+    """What a tool answers instead of changing an artifact whose folder this
+    turn may not write: another member's, or one with no owner.
+
+    Logs the refusal with the tool's name and without the artifact's. A
+    warning, because the pod logs nothing below that level and a refusal is
+    the event to see when this ships.
+    """
+    _log.warning(
+        "refused to change a read-only artifact",
+        extra={"event": "artifact_read_only_refused", "reason": FOREIGN_ARTIFACT_REASON, "tool": tool},
+    )
+    from anton.core.artifacts.listing import _escape
+
+    return f"You can't change '{_escape(name)}' in this turn, so nothing in it changed. You can still read it."
+
+
+def read_only_refusal(store, artifact, *, tool: str) -> ToolOutcome | None:
+    """The failed outcome TOOL returns instead of changing ARTIFACT when its
+    folder is read-only for this turn; None when ARTIFACT is None or writable."""
+    if artifact is None or not store.is_read_only(artifact.slug):
+        return None
+    return ToolOutcome(
+        content=foreign_artifact_refusal(artifact.name, tool=tool), ok=False, reason=FOREIGN_ARTIFACT_REASON,
+    )
+
+
 def resolve_artifact_store(session: "ChatSession"):
     """Return the artifact store rooted at the session's workspace.
 
@@ -130,7 +166,11 @@ def resolve_artifact_store(session: "ChatSession"):
     if workspace is None:
         return None
     from anton.core.artifacts import ArtifactStore
-    return ArtifactStore(workspace.artifacts_dir, policy=read_policy_of(getattr(session, "_scratchpads", None)))
+    return ArtifactStore(
+        workspace.artifacts_dir,
+        policy=read_policy_of(getattr(session, "_scratchpads", None)),
+        staging_root=artifact_staging_root_of(session),
+    )
 
 
 def _track_artifact(session: "ChatSession", store, slug: str, *, summary: str = "") -> None:
@@ -221,23 +261,21 @@ class ArtifactsSnapshot(NamedTuple):
 
 
 def read_artifacts_snapshot(*, store) -> ArtifactsSnapshot:
-    """The artifacts folder as it stands now. An entry whose stat fails (a
-    folder at mode 0, EIO, a stale NFS handle) is skipped and named in
-    `unreadable`, so one such entry cannot stop every cell in the project.
-    Raises OSError when the artifacts folder itself cannot be read."""
-    root = store.root
-    if not root.is_dir():
-        return ArtifactsSnapshot(folders={}, unreadable=frozenset())
+    """The artifact folders as they stand now, new artifacts in the staging
+    folder included. An entry whose stat fails (a folder at mode 0, EIO, a
+    stale NFS handle) is skipped and named in `unreadable`, so one such entry
+    cannot stop every cell in the project. Raises OSError when the artifacts
+    folder itself cannot be read."""
     folders: dict[str, ArtifactFiles] = {}
     unreadable: set[str] = set()
-    for child in root.iterdir():
+    for slug, folder in store.iter_folders():
         try:
-            is_artifact = child.is_dir() and (child / "metadata.json").is_file()
+            is_artifact = (folder / "metadata.json").is_file()
         except OSError:
-            unreadable.add(child.name)
+            unreadable.add(slug)
             continue
         if is_artifact:
-            folders[child.name] = _artifact_files(child)
+            folders[slug] = _artifact_files(folder)
     return ArtifactsSnapshot(folders=folders, unreadable=frozenset(unreadable))
 
 
@@ -476,7 +514,7 @@ class _ChangedPage:
     size: int
 
     def key(self, store) -> PageKey:
-        return PageKey(slug=self.slug, page=self.path.relative_to(store.root / self.slug).as_posix())
+        return PageKey(slug=self.slug, page=self.path.relative_to(store.folder_for(self.slug)).as_posix())
 
 
 def _primary_name(store, slug: str) -> str | None:
@@ -969,7 +1007,10 @@ def lint_changed_artifact_files(
         if files is None or files == files_before:
             continue
 
-        artifact_dir = store.root / slug
+        try:
+            artifact_dir = store.folder_for(slug)
+        except ValueError:
+            continue  # a folder linked from outside the root is not checked
         for rel, stamp in files.stamps.items():
             path = artifact_dir / rel
             if path.suffix.lower() == ".html":
@@ -1206,7 +1247,7 @@ async def capture_turn_pages(session: "ChatSession", store) -> None:
         _log.warning("keeping the turn's copies of the artifacts' pages failed", exc_info=True)
 
 
-async def check_cell_artifacts(
+async def _check_cell_artifacts(
     session: "ChatSession", *, store, before: dict[str, ArtifactFiles]
 ) -> ArtifactLint:
     """After an exec cell: attribute its artifact edits, check the changed
@@ -1238,7 +1279,14 @@ async def check_cell_artifacts(
     from anton.core.artifacts.page_copies import turn_pages_of
 
     after = await snapshot_cell_artifacts(session=session, store=store)
-    track_edits_since(session, store, before, after=after)
+    # A changed folder this turn cannot write was changed by someone else: a
+    # finding about its pages would ask the agent to repair what it may not.
+    read_only = frozenset(
+        slug for slug, files in before.items()
+        if after.get(slug) not in (None, files) and store.is_read_only(slug)
+    )
+    track_edits_since(session, store, before, after=after, read_only=read_only)
+    checked_before = {slug: files for slug, files in before.items() if slug not in read_only}
     turn_pages = turn_pages_of(session)
     spent = getattr(session, "_out_of_repairs", None)
     held_back: frozenset[PageKey] = frozenset()
@@ -1271,7 +1319,7 @@ async def check_cell_artifacts(
     try:
         # The checkers take seconds; run them off the event loop.
         lint = await asyncio.to_thread(
-            lint_changed_artifact_files, store, before,
+            lint_changed_artifact_files, store, checked_before,
             cell_sandbox=cell_sandbox_of(getattr(session, "_scratchpads", None)),
             read_policy=read_policy_of(getattr(session, "_scratchpads", None)), screenshot=not refused,
             findings_listed_earlier=findings_listed_earlier,
@@ -1301,6 +1349,25 @@ async def check_cell_artifacts(
         # A service that sends a screenshot it was not asked for.
         return replace(lint, screenshot=None, screenshot_page="", live_app_lines=live_app_lines)
     return replace(lint, live_app_lines=live_app_lines)
+
+
+async def check_cell_artifacts(
+    session: "ChatSession", *, store, before: dict[str, ArtifactFiles], cell_error: str = ""
+) -> ArtifactLint:
+    """`_check_cell_artifacts`, with the hints a failed write under the
+    shared artifacts root, or a write by a moved artifact's staging path,
+    needs first (`artifact_staging.cell_hint_lines`)."""
+    import asyncio
+
+    from anton.core.tools.artifact_staging import cell_hint_lines
+
+    lint = await _check_cell_artifacts(session, store=store, before=before)
+    stamps = getattr(session, "_staging_leftover_stamps", None)
+    if not isinstance(stamps, dict):
+        stamps = {}  # a partial session keeps no record between cells
+    hints = await asyncio.to_thread(cell_hint_lines, store, cell_error, stamps)
+    lines = [line for line in hints if line not in lint.messages]
+    return replace(lint, messages=[*lines, *lint.messages]) if lines else lint
 
 
 async def _relaunch_live_apps(
@@ -1342,7 +1409,12 @@ async def _relaunch_after_metadata(session: "ChatSession", store, slug: str) -> 
 
 
 def track_edits_since(
-    session: "ChatSession", store, before: dict[str, ArtifactFiles], *, after: dict[str, ArtifactFiles]
+    session: "ChatSession",
+    store,
+    before: dict[str, ArtifactFiles],
+    *,
+    after: dict[str, ArtifactFiles],
+    read_only: frozenset[str] | None = None,
 ) -> None:
     """Attribute the artifact edits one scratchpad cell made, from the
     snapshots taken right before it ran (`before`) and right after (`after`).
@@ -1358,11 +1430,17 @@ def track_edits_since(
     bump some other artifact's mtime) as narrow as possible: seconds, not
     minutes. Not zero — the same trade-off `index_turn_artifacts` already
     accepts for Hermes's edits.
+
+    `read_only`, when given, names the changed folders this turn cannot
+    write; otherwise each changed folder is asked.
     """
     already_touched = getattr(session, "_artifacts_touched", None) or ()
     for slug, files_before in before.items():
         files = after.get(slug)
         if files is not None and files != files_before and slug not in already_touched:
+            if (slug in read_only) if read_only is not None else store.is_read_only(slug):
+                # The cell cannot write this folder: someone else changed it.
+                continue
             _track_artifact(session, store, slug, summary="Edited via scratchpad")
     # Artifacts the cell CREATED, such as the image artifact the pad's
     # `generate_image()` registers. A sibling conversation can create one in
@@ -1525,6 +1603,16 @@ async def handle_update_artifact_metadata(session: "ChatSession", tc_input: dict
     if not slug:
         return SideEffectResult.failed("Error: `slug` is required.", reason="missing_slug")
 
+    # The stored slug, not the argument: the store resolves `<slug>/` and
+    # `./<slug>` to the same folder.
+    try:
+        theirs = store.read_metadata(slug)
+    except (OSError, ValueError):
+        theirs = None
+    refusal = read_only_refusal(store, theirs, tool="update_artifact")
+    if refusal is not None:
+        return SideEffectResult.failed(refusal.content, reason=refusal.reason)
+
     kwargs: dict = {}
     if "primary" in tc_input:
         kwargs["primary"] = tc_input["primary"]
@@ -1657,7 +1745,6 @@ async def handle_launch_backend(session: "ChatSession", tc_input: dict) -> ToolO
         return SideEffectResult.failed(
             f"Error: no artifact found for slug `{slug}`.", reason="artifact_not_found"
         )
-
     rel_path = (tc_input.get("path") or "backend.py").strip()
     extra_args = tc_input.get("extra_args") or []
     health_path = tc_input.get("health_path") or "/"
@@ -1675,6 +1762,11 @@ async def handle_launch_backend(session: "ChatSession", tc_input: dict) -> ToolO
             session, store, artifact, rel_path=rel_path, extra_args=extra_args, health_path=health_path,
             health_timeout_given="health_timeout" in tc_input,
         )
+
+    # The slot path above writes nothing into the artifact folder; this one records the port.
+    refusal = read_only_refusal(store, artifact, tool="launch_backend")
+    if refusal is not None:
+        return SideEffectResult.failed(refusal.content, reason=refusal.reason)
 
     tracked = getattr(session, "_tracked_backends", None)
     if tracked is None:
@@ -2316,6 +2408,11 @@ async def handle_generate_artifact(session: "ChatSession", tc_input: dict):
     if artifact is None:
         yield f"Error: no artifact found for slug `{slug}`."
         return
+    # `artifact.slug`, not the argument: the store resolves `<slug>/` to the same folder.
+    refusal = read_only_refusal(store, artifact, tool="generate_artifact")
+    if refusal is not None:
+        yield refusal
+        return
     spent = getattr(session, "_out_of_repairs", None)
     out_of_repairs = sorted(key.page for key in spent if key.slug == slug) if isinstance(spent, set) else []
     if out_of_repairs:
@@ -2831,9 +2928,28 @@ async def handle_list_artifacts(
     else:
         artifacts, unmatched = store.list(), []
     root = Path(store.root).absolute()
+    # One lookup per artifact names both its root (staging or shared) and its folder.
+    staged: set[str] = set()
+    read_only: set[str] = set()
+    for artifact in artifacts:
+        try:
+            base, folder = store.root_for(artifact.slug)
+        except ValueError:
+            continue
+        if base == store.staging_root:
+            staged.add(artifact.slug)
+        if folder_is_read_only(folder):
+            read_only.add(artifact.slug)
+    groups = [(root, artifacts)]
+    if staged:
+        # New artifacts wait in the conversation's staging folder until the turn ends.
+        groups = [
+            (Path(store.staging_root).absolute(), [a for a in artifacts if a.slug in staged]),
+            (root, [a for a in artifacts if a.slug not in staged]),
+        ]
     # Tier 1: a listing was produced. No artifacts, or unmatched keys, is still
     # a correct answer, not a failure.
-    return ToolOutcome(content=render_listing([(root, artifacts)], fields, unmatched), ok=True)
+    return ToolOutcome(content=render_listing(groups, fields, unmatched, read_only=frozenset(read_only)), ok=True)
 
 
 async def handle_inspect_artifact(
@@ -2866,8 +2982,7 @@ async def handle_inspect_artifact(
         )
     # Tier 1: the page files were read. "Nothing reported yet" is a correct
     # answer, not a failure; the refusals above are tier 2 (a retry cannot help).
-    root = Path(store.root).absolute()
-    return ToolOutcome(content=render_inspection(artifact, root / artifact.slug), ok=True)
+    return ToolOutcome(content=render_inspection(artifact, Path(store.folder_for(artifact.slug)).absolute()), ok=True)
 
 
 async def handle_recall(session: ChatSession, tc_input: dict) -> str:
@@ -3069,7 +3184,9 @@ async def handle_scratchpad(
             # the streaming path emits the same.
             observe_scratchpad_cell(session, name, cell)
             lint = (
-                await check_cell_artifacts(session, store=artifact_store, before=before_artifacts)
+                await check_cell_artifacts(
+                    session, store=artifact_store, before=before_artifacts, cell_error=(cell.error or ""),
+                )
                 if artifact_store is not None
                 else ArtifactLint()
             )
@@ -3455,23 +3572,26 @@ def _image_roots(session: "ChatSession") -> "tuple[Path, Path | None]":
 def _image_path(session: "ChatSession", text: str, policy: "CellSandbox | None") -> Path:
     """`text` as an absolute path, unresolved: as given when absolute (or
     `~`), under the artifacts root when it starts `.anton/artifacts/` (true on
-    a cloud pod, whose artifacts sit outside its workspace), else under the
-    workspace."""
+    a cloud pod, whose artifacts sit outside its workspace) or in the staging
+    folder for a new artifact staged there, else under the workspace."""
     path = _expand_home(text, policy)
     if path.is_absolute():
         return path
     base, artifacts = _image_roots(session)
-    parts = Path(text.replace("\\", "/")).parts
-    if artifacts is not None and parts[: len(_PROJECT_ARTIFACTS)] == _PROJECT_ARTIFACTS:
-        return artifacts.joinpath(*parts[len(_PROJECT_ARTIFACTS):])
-    return base / path
+    return map_pad_path(
+        text, artifacts_root=artifacts, staging_root=artifact_staging_root_of(session), workspace=base,
+    )
 
 
 def _project_path(session: "ChatSession", saved: Path) -> str:
     """`saved` as a path relative to the project root, the form Cowork's
-    `files-raw` route resolves; the absolute path when it is in neither root."""
+    `files-raw` route resolves; the absolute path when it is in no root. A
+    file in the staging folder gets the path it has once its artifact is
+    moved into the shared folder."""
     base, artifacts = _image_roots(session)
-    for root, prefix in ((base, ()), (artifacts, _PROJECT_ARTIFACTS)):
+    staging = artifact_staging_root_of(session)
+    # Staging first: it lies inside the workspace.
+    for root, prefix in ((staging, _PROJECT_ARTIFACTS), (base, ()), (artifacts, _PROJECT_ARTIFACTS)):
         if root is None:
             continue
         try:
@@ -3522,9 +3642,20 @@ def _image_destination(session: "ChatSession", store, filename: str | None) -> "
     except (OSError, RuntimeError, ValueError) as exc:
         return f"invalid filename '{filename}': {exc}"
     base, artifacts = _image_roots(session)
+    staging = artifact_staging_root_of(session)
+    if staging is not None and artifacts is not None:
+        inside = _relative_inside(target, staging)
+        if inside is not None and inside.parts and not store.is_staged(inside.parts[0]):
+            # A staging path from an earlier turn, or a cell's copy of a shared
+            # artifact: that artifact is in the shared folder.
+            target = artifacts.joinpath(*inside.parts)
+        inside = _relative_inside(target, artifacts)
+        if inside is not None and inside.parts and store.is_staged(inside.parts[0]):
+            target = staging.joinpath(*inside.parts)
     if not target.name or not target.stem:
         return f"filename must end in a file name: {filename}"
-    for root, is_artifacts in ((artifacts, True), (base, False)):
+    # Staging first: it lies inside the workspace, whose dot-folders are refused.
+    for root, is_artifacts in ((staging, True), (artifacts, True), (base, False)):
         if root is None:
             continue
         rel = _relative_inside(target, root)
@@ -3647,6 +3778,11 @@ async def handle_generate_image(session: "ChatSession", tc_input: dict):
     if isinstance(destination, str):
         yield ToolOutcome(content=f"Error: {destination}", ok=False, reason="invalid_path")
         return
+    theirs = store.read_metadata(destination.slug) if destination.slug is not None else None
+    refusal = read_only_refusal(store, theirs, tool="generate_image")
+    if refusal is not None:
+        yield refusal
+        return
 
     limit = getattr(session, "_max_images_per_turn", DEFAULT_MAX_IMAGES)
     used = getattr(session, "_images_this_turn", 0)
@@ -3710,7 +3846,7 @@ async def handle_generate_image(session: "ChatSession", tc_input: dict):
             primary=f"{stem}.{result.extension}",
         )
         slug = artifact.slug
-        directory, root = store.folder_for(slug), store.root
+        root, directory = store.root_for(slug)
     else:
         slug = destination.slug
         directory, root = destination.directory, destination.root
@@ -3722,7 +3858,7 @@ async def handle_generate_image(session: "ChatSession", tc_input: dict):
             from anton.utils.nofollow import rmtree_nofollow
 
             with contextlib.suppress(OSError, ValueError):
-                rmtree_nofollow(store.root, directory)
+                rmtree_nofollow(root, directory)
         yield ToolOutcome(
             content=f"Error: the image was generated but could not be saved: {exc}",
             ok=False, reason="image_failed",
@@ -3795,6 +3931,9 @@ def _read_roots(session: "ChatSession") -> "tuple[Path, tuple[Path, ...]]":
     artifacts_dir = getattr(workspace, "artifacts_dir", None)
     if isinstance(artifacts_dir, (str, Path)):
         owned.append(Path(artifacts_dir))
+    staging_root = artifact_staging_root_of(session)
+    if staging_root is not None:
+        owned.append(staging_root)
     drafts_root = getattr(session, "_skill_drafts_root", None)
     if isinstance(drafts_root, (str, Path)):
         owned.append(Path(drafts_root))

@@ -68,3 +68,20 @@ class TestSelectResilienceNudge:
         for nudge in (SCRATCHPAD_SIZE_NUDGE, SCRATCHPAD_TIMEOUT_NUDGE, SCRATCHPAD_STUCK_NUDGE):
             assert "archive.org" not in nudge
             assert "data source" not in nudge
+
+
+def test_a_read_only_artifact_refusal_gets_no_resilience_nudge():
+    from anton.core.tools.tool_handlers import FOREIGN_ARTIFACT_REASON
+
+    s = ChatSession.__new__(ChatSession)
+    s._resilience_nudge_at = 2
+    s._max_consecutive_errors = 5
+    streak: dict[str, int] = {}
+    nudged: set[str] = set()
+    for _ in range(2):
+        out = s._apply_error_tracking(
+            "refused", "edit_artifact", streak, nudged, ok=False, reason=FOREIGN_ARTIFACT_REASON,
+        )
+
+    assert out == "refused"
+    assert not nudged

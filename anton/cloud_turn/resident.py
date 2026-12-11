@@ -68,6 +68,7 @@ PRELOAD_MODULES = (
     "anton.core.browser.tool",
     "anton.core.memory.cortex",
     "anton.core.memory.hippocampus",
+    "anton.core.tools.artifact_staging",
     "anton.core.tools.edit_artifact",
     "anton.minds_client",
     "anton.tools",

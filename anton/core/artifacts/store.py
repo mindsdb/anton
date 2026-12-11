@@ -15,16 +15,19 @@ sanitize the name, suffix `-2` / `-3` / … on collision.
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
 import re
 import uuid
 from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
 from anton.core.artifacts.file_io import artifact_io_paths
+from anton.core.artifacts.staging import folder_is_read_only, staged_folder
 from anton.core.backends.sandbox import ReadPolicy
 from anton.utils.nofollow import make_dirs_nofollow, read_text_nofollow, replace_text_nofollow
 
@@ -56,6 +59,22 @@ from anton.core.artifacts.internal_files import (
 
 
 logger = logging.getLogger(__name__)
+
+
+# A folder `os.access` calls writable can still refuse the write (a read-only
+# mount seen through NFS or gVisor); a read then leaves the folder as it is.
+_READ_ONLY_ERRNOS = frozenset({errno.EROFS, errno.EACCES, errno.EPERM})
+
+
+@contextmanager
+def _ignore_read_only(slug: str, what: str) -> Iterator[None]:
+    """Swallow an OSError that says the artifact folder is read-only."""
+    try:
+        yield
+    except OSError as exc:
+        if exc.errno not in _READ_ONLY_ERRNOS:
+            raise
+        logger.info("artifact folder %s is read-only; its %s was not written", slug, what)
 
 
 # `_reconcile` matches these file names against the whole relative path and
@@ -179,15 +198,24 @@ class ArtifactStore:
     don't race on the same artifact slug.
     """
 
-    def __init__(self, root: Path | str, *, policy: ReadPolicy | None = None) -> None:
+    def __init__(
+        self, root: Path | str, *, policy: ReadPolicy | None = None, staging_root: Path | str | None = None,
+    ) -> None:
         self._root = Path(root)
         self._policy = policy
+        # Set when the shared root is read-only for this turn: new artifacts
+        # are created here, and cowork-server moves them after the turn.
+        self._staging_root = Path(staging_root) if staging_root is not None else None
 
     # ── Path helpers ────────────────────────────────────────────
 
     @property
     def root(self) -> Path:
         return self._root
+
+    @property
+    def staging_root(self) -> Path | None:
+        return self._staging_root
 
     def ensure_root(self) -> Path:
         if self._policy is None:
@@ -197,7 +225,24 @@ class ArtifactStore:
             make_dirs_nofollow(anchor, root)
         return self._root
 
-    def folder_for(self, slug: str) -> Path:
+    def is_staged(self, slug: str) -> bool:
+        """Whether `slug` is a new artifact waiting in the staging folder: a
+        staging folder counts only with a regular `metadata.json` of its own."""
+        return self._staged(slug) is not None
+
+    def _staged(self, slug: str) -> Path | None:
+        # A new artifact's slug is free in the shared root; a cell's copy of a
+        # shared artifact must not hide it.
+        if self._staging_root is None or os.path.lexists(self._root / slug):
+            return None
+        return staged_folder(self._staging_root, slug)
+
+    def _locate(self, slug: str) -> tuple[Path, Path]:
+        """(the root SLUG's folder is under, the folder). Only a staging
+        folder with its own `metadata.json` wins over the shared one."""
+        staged = self._staged(slug)
+        if staged is not None:
+            return self._staging_root, staged
         # `open`/`update` take the slug straight from tool input. Reject anything
         # that resolves outside the root (``..``, absolute, or symlink escape);
         # nested-but-contained paths are fine (create never emits them).
@@ -205,19 +250,74 @@ class ArtifactStore:
         root = self._root.resolve()
         if candidate != root and root not in candidate.parents:
             raise ValueError(f"artifact slug escapes the workspace: {slug!r}")
-        return self._root / slug
+        return self._root, self._root / slug
 
-    def _io_folder(self, slug: str) -> tuple[Path, Path]:
-        folder = self.folder_for(slug).absolute()
+    def root_for(self, slug: str) -> tuple[Path, Path]:
+        """(the root a nofollow helper must stay inside, the artifact's folder)."""
+        return self._locate(slug)
+
+    def is_read_only(self, slug: str) -> bool:
+        """Whether `slug`'s folder exists and this process may not write it."""
+        try:
+            folder = self.folder_for(slug)
+        except ValueError:
+            return False
+        return folder_is_read_only(folder)
+
+    def iter_folders(self) -> Iterator[tuple[str, Path]]:
+        """(slug, folder) of every candidate artifact folder: the staged ones
+        first, then the shared root's. A dot name is never a slug. A staging
+        folder without a regular `metadata.json` (a cell wrote by the staging
+        path of an artifact already moved), or with a slug the shared root
+        already has (a cell's copy), is skipped, so the shared folder of that
+        slug stays listed, as `_staged` decides. Raises OSError when the staging folder
+        (other than a missing one) or the shared root cannot be listed."""
+        staged: set[str] = set()
+        if self._staging_root is not None:
+            try:
+                names = sorted(os.listdir(self._staging_root))
+            except FileNotFoundError:
+                names = []
+            for name in names:
+                if not name.startswith(".") and self._staged(name) is not None:
+                    staged.add(name)
+                    yield name, self._staging_root / name
+        if not self._root.is_dir():
+            return
+        with os.scandir(self._root) as it:
+            entries = list(it)
+        for entry in entries:
+            if entry.name in staged or entry.name.startswith("."):
+                continue
+            try:
+                is_dir = entry.is_dir()
+            except OSError as exc:
+                # A symlink loop is not a folder; on any other error the caller's own read names it unreadable.
+                is_dir = exc.errno != errno.ELOOP
+            if is_dir:
+                yield entry.name, self._root / entry.name
+
+    def folder_for(self, slug: str) -> Path:
+        return self._locate(slug)[1]
+
+    def _io_paths(self, slug: str) -> tuple[Path, Path, Path]:
+        """(the folder's store root as I/O sees it, the nofollow anchor, the folder)."""
+        base, folder = self._locate(slug)
+        folder = folder.absolute()
         if self._policy is not None:
             anchor, folder = artifact_io_paths(folder, self._policy)
-            _, store_root = artifact_io_paths(self._root, self._policy)
+            _, store_root = artifact_io_paths(base, self._policy)
             folder.relative_to(store_root)
-            return anchor, folder
+            return store_root, anchor, folder
         # A caller can configure the store itself through an alias, or name
         # the same artifact by an absolute path under the canonical root.
-        root = self._root.absolute()
-        return (root if folder.is_relative_to(root) else root.resolve()), folder
+        root = base.absolute()
+        anchor = root if folder.is_relative_to(root) else root.resolve()
+        return anchor, anchor, folder
+
+    def _io_folder(self, slug: str) -> tuple[Path, Path]:
+        _, anchor, folder = self._io_paths(slug)
+        return anchor, folder
 
     def metadata_path(self, slug: str) -> Path:
         return self.folder_for(slug) / METADATA_FILENAME
@@ -226,6 +326,13 @@ class ArtifactStore:
         return self.folder_for(slug) / README_FILENAME
 
     # ── Slug uniqueness ─────────────────────────────────────────
+
+    def _taken(self, slug: str) -> bool:
+        if self.folder_for(slug).exists():
+            return True
+        return self._staging_root is not None and (
+            os.path.lexists(self._root / slug) or os.path.lexists(self._staging_root / slug)
+        )
 
     def _unique_slug(self, base: str) -> str:
         """Append `-2`, `-3`, … on collision. Mirrors
@@ -236,12 +343,12 @@ class ArtifactStore:
         help across stores (see `create`), which is why it is not the
         thing keeping slugs distinct.
         """
-        if not self.folder_for(base).exists():
+        if not self._taken(base):
             return base
         i = 2
         while True:
             candidate = f"{base}-{i}"
-            if not self.folder_for(candidate).exists():
+            if not self._taken(candidate):
                 return candidate
             i += 1
 
@@ -296,7 +403,8 @@ class ArtifactStore:
         """
         if display is not None and display not in ARTIFACT_DISPLAYS:
             raise ValueError(f"`display` must be one of {ARTIFACT_DISPLAYS} or None. Got: {display!r}.")
-        self.ensure_root()
+        if self._staging_root is None:
+            self.ensure_root()
         # The id prefix is part of the slug, so the id has to exist before it.
         artifact_id = _new_id()
         slug_base = _sanitize_slug(name, max_len=_NAME_MAX_LEN - _ID_SUFFIX_LEN)
@@ -320,6 +428,8 @@ class ArtifactStore:
             files=[],
             provenance=[],
         )
+        if self._staging_root is not None:
+            self._make_staged_folder(artifact)
         self._save(artifact)
         return artifact
 
@@ -392,10 +502,8 @@ class ArtifactStore:
         """
         self.ensure_root()
         out: list[Artifact] = []
-        for child in self._root.iterdir():
-            if not child.is_dir():
-                continue
-            artifact = self.read_metadata(child.name)
+        for slug, _folder in self.iter_folders():
+            artifact = self.read_metadata(slug)
             if artifact is not None:
                 # Reconcile against disk so file counts are accurate even
                 # though scratchpad writes bypass the store (see _reconcile_files).
@@ -439,21 +547,18 @@ class ArtifactStore:
             artifact_id = _as_id(key)
             if artifact_id is not None:
                 by_id.setdefault(artifact_id, []).append(key)
-        if by_id and self._root.is_dir():
+        if by_id:
             # A slug ends with `-<id[:8]>`, so the folders that do are loaded
             # first, and the scan stops once every id (unique in a store) has
             # its artifact.
             suffixes = tuple({f"-{artifact_id[:ARTIFACT_ID_SLUG_PREFIX_LEN]}" for artifact_id in by_id})
-            children = sorted(
-                (child for child in self._root.iterdir() if child.is_dir()),
-                key=lambda child: not child.name.endswith(suffixes),
-            )
+            folders = sorted(self.iter_folders(), key=lambda item: not item[0].endswith(suffixes))
             matched: set[str] = set()
             pending = set(by_id)
-            for child in children:
+            for slug, _folder in folders:
                 if not pending:
                     break
-                artifact = found.get(child.name) or self.read_metadata(child.name)
+                artifact = found.get(slug) or self.read_metadata(slug)
                 if artifact is not None and artifact.id in pending:
                     pending.discard(artifact.id)
                     found.setdefault(artifact.slug, artifact)
@@ -489,6 +594,9 @@ class ArtifactStore:
         artifact = self.read_metadata(slug)
         if artifact is None:
             return None
+        if self.is_read_only(artifact.slug):
+            # Turn info is bookkeeping: a folder this turn cannot write keeps its own.
+            return artifact
         prov_entry = next(
             (p for p in artifact.provenance if p.conversation == conversation_id),
             None,
@@ -513,7 +621,7 @@ class ArtifactStore:
             )
         )
         artifact.updatedAt = _utc_now()
-        self._save(artifact)
+        self._save_unless_read_only(artifact)
         return artifact
 
     def rescan_files(self, slug: str) -> Artifact | None:
@@ -579,8 +687,11 @@ class ArtifactStore:
             return artifact  # nothing changed on disk — don't rewrite metadata
 
         artifact.files = entries
+        if self.is_read_only(artifact.slug):
+            # The caller sees the files as they are on disk; the folder is not written.
+            return artifact
         artifact.updatedAt = _utc_now()
-        self._save(artifact)
+        self._save_unless_read_only(artifact)
         return artifact
 
     def render_readme(self, slug: str) -> str | None:
@@ -590,8 +701,11 @@ class ArtifactStore:
         if artifact is None:
             return None
         text = self._render_readme_text(artifact)
+        if self.is_read_only(artifact.slug):
+            return text
         root, folder = self._io_folder(artifact.slug)
-        replace_text_nofollow(root, folder / README_FILENAME, text)
+        with _ignore_read_only(artifact.slug, README_FILENAME):
+            replace_text_nofollow(root, folder / README_FILENAME, text)
         return text
 
     # ── Internals ───────────────────────────────────────────────
@@ -603,6 +717,24 @@ class ArtifactStore:
             root, folder / METADATA_FILENAME, artifact.model_dump_json(indent=2), create_parents=True,
         )
         replace_text_nofollow(root, folder / README_FILENAME, self._render_readme_text(artifact))
+
+    def _save_unless_read_only(self, artifact: Artifact) -> None:
+        """`_save`, except that a folder refusing the write as read-only is left as it is."""
+        with _ignore_read_only(artifact.slug, "metadata"):
+            self._save(artifact)
+
+    def _make_staged_folder(self, artifact: Artifact) -> None:
+        """The new artifact's folder in staging with its `metadata.json`, made
+        before `_save`: that file is what makes the folder staged, so the save
+        lands there."""
+        folder = (self._staging_root / artifact.slug).absolute()
+        if self._policy is None:
+            folder.mkdir(parents=True)
+            anchor, target = self._staging_root.absolute(), folder
+        else:
+            anchor, target = artifact_io_paths(folder, self._policy)
+            make_dirs_nofollow(anchor, target)
+        replace_text_nofollow(anchor, target / METADATA_FILENAME, artifact.model_dump_json(indent=2))
 
     def read_metadata(self, slug: str) -> Artifact | None:
         """The artifact's metadata as stored, without reconciling its file
@@ -618,7 +750,7 @@ class ArtifactStore:
         (an absolute path, or the real path of a root reached by a link)
         names it too."""
         try:
-            root, folder = self._io_folder(slug)
+            store_root, root, folder = self._io_paths(slug)
             path = folder / METADATA_FILENAME
         except (ValueError, OSError):
             # Escaping slug → treat as "no such artifact" so open/update stay graceful.
@@ -632,7 +764,6 @@ class ArtifactStore:
         except Exception:
             logger.warning("Could not load artifact metadata at %s", path, exc_info=True)
             return None
-        store_root = artifact_io_paths(self._root, self._policy)[1] if self._policy is not None else root
         artifact.slug = Path(os.path.normpath(folder)).relative_to(store_root).as_posix()
         return artifact
 
