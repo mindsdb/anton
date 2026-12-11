@@ -20,6 +20,7 @@ Gemini) ignore the context entirely.
 from __future__ import annotations
 
 import contextlib
+import functools
 import json
 from contextvars import ContextVar, Token
 from dataclasses import asdict, dataclass, replace
@@ -210,6 +211,17 @@ def call_subpipeline(name: str):
         yield
     finally:
         _call_subpipeline.reset(token)
+
+
+def in_subpipeline(name: str):
+    """Decorate an async function so its model calls belong to sub-pipeline `name`."""
+    def decorate(fn):
+        @functools.wraps(fn)
+        async def wrapper(*args, **kwargs):
+            with call_subpipeline(name):
+                return await fn(*args, **kwargs)
+        return wrapper
+    return decorate
 
 
 @contextlib.contextmanager

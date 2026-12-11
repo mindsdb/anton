@@ -158,46 +158,6 @@ async def run_quick_edit(
     from anton.core.artifact_editor.checkers import select_checker
     from anton.core.artifact_editor.editor import ArtifactEditor
     from anton.core.artifact_editor.workspace import ArtifactWorkspace
-    from anton.core.llm.tracing import call_subpipeline
-
-    with call_subpipeline("artifact_editor"):
-        return await _run_quick_edit_inner(
-            folder,
-            message,
-            kind=kind,
-            llm=llm,
-            checker=checker,
-            history=history,
-            on_progress=on_progress,
-            max_fix_rounds=max_fix_rounds,
-            primary=primary,
-            name=name,
-            role=role,
-            images=images,
-            select_checker=select_checker,
-            ArtifactEditor=ArtifactEditor,
-            ArtifactWorkspace=ArtifactWorkspace,
-        )
-
-
-async def _run_quick_edit_inner(
-    folder: Path,
-    message: str,
-    *,
-    kind: str,
-    llm,
-    checker: Checker | None,
-    history: list[dict] | None,
-    on_progress: Callable[[dict], None] | None,
-    max_fix_rounds: int,
-    primary: str | None,
-    name: str,
-    role: Literal["planning", "coding"],
-    images: bool,
-    select_checker,
-    ArtifactEditor,
-    ArtifactWorkspace,
-) -> QuickEditResult:
 
     started = time.monotonic()
     folder = Path(folder)

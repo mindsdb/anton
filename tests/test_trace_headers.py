@@ -283,3 +283,37 @@ def test_vault_has_connections_is_none_when_unknown():
     assert _vault_has_connections(_Vault(conns=[])) is False
     assert _vault_has_connections(_Vault(conns=[{"name": "pg"}])) is True
 
+
+async def test_in_subpipeline_labels_calls_inside_the_decorated_function():
+    from anton.core.llm.tracing import get_call_subpipeline, in_subpipeline
+
+    @in_subpipeline("artifact_writer")
+    async def write():
+        return get_call_subpipeline()
+
+    assert await write() == "artifact_writer"
+    assert get_call_subpipeline() is None
+
+
+def test_artifact_pipeline_steps_carry_their_subpipeline():
+    import inspect
+
+    from anton.core.tools.generate_artifact import fast_static, orchestrator
+    from anton.core.tools.generate_artifact.discovery import orchestrator as discovery
+
+    def label(fn):
+        # The decorator's closure holds the name it sets.
+        return inspect.getclosurevars(fn).nonlocals.get("name")
+
+    assert label(discovery.run_discovery) == "artifact_discovery"
+    assert label(fast_static.prepare) == "artifact_discovery"
+    assert label(orchestrator._data_phase) == "artifact_discovery"
+    for fn in (
+        fast_static.run,
+        orchestrator._write_tech_spec,
+        orchestrator._make_api_spec,
+        orchestrator._gen_verify_backend,
+        orchestrator._gen_verify_frontend,
+        orchestrator._run_and_verify_app,
+    ):
+        assert label(fn) == "artifact_writer", fn.__name__

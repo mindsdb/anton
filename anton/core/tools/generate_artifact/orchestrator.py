@@ -26,6 +26,7 @@ from anton.core.artifacts.internal_files import (
 )
 from anton.core.artifacts import live_app_slots
 from anton.core.llm.client import asked_model
+from anton.core.llm.tracing import in_subpipeline
 from anton.core.artifacts.store import BACKEND_LOG_FILENAME
 from anton.core.backends.sandbox import BACKENDS_OFF_MESSAGE, CellSandbox, cell_sandbox_of, read_policy_of
 from anton.core.utils.scratchpad import WriteGate
@@ -326,6 +327,7 @@ def _data_stop(*, state: GenState, reasoning: str, required: RequiredData | None
     return _not_enough_data(state=state, reasoning=reasoning, required=required)
 
 
+@in_subpipeline("artifact_discovery")
 async def _data_phase(state: GenState) -> str | None:
     """The emergency data loop: define -> can-fetch -> fetch, bounded.
 
@@ -450,6 +452,7 @@ async def _data_phase(state: GenState) -> str | None:
     return state.error
 
 
+@in_subpipeline("artifact_writer")
 async def _write_tech_spec(state: GenState) -> str | None:
     state.step_started("make_tech_spec")
     if state.messages:
@@ -545,6 +548,7 @@ def _spec_context(state: GenState) -> str:
     return "\n\n".join(parts)
 
 
+@in_subpipeline("artifact_writer")
 async def _make_api_spec(state: GenState) -> str | None:
     state.step_started("make_api_spec")
     stateless = state.artifact_type == "fullstack-stateless-app"
@@ -896,6 +900,7 @@ def _terminal_error(
     )
 
 
+@in_subpipeline("artifact_writer")
 async def _gen_verify_backend(state: GenState, extra_context: str = "") -> str | None:
     stateless = state.artifact_type == "fullstack-stateless-app"
     system = prompts.build_backend_system_prompt(
@@ -1078,6 +1083,7 @@ class _AttemptCheck(NamedTuple):
     entry: Path
 
 
+@in_subpipeline("artifact_writer")
 async def _gen_verify_frontend(
     state: GenState, extra_context: str = ""
 ) -> "str | BrowserCheckFailed | None":
@@ -1422,6 +1428,7 @@ def _launch_datasource_env(state: GenState) -> dict[str, str]:
     )
 
 
+@in_subpipeline("artifact_writer")
 async def _run_and_verify_app(state: GenState) -> "str | object | None":
     if _runs_live_apps(state):
         return await _run_and_verify_app_in_slot(state)

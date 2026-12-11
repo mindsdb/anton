@@ -12,6 +12,8 @@ because two fields describing one thing drift apart silently.
 
 from __future__ import annotations
 
+from anton.core.llm.tracing import in_subpipeline
+
 from . import checkpoint as cp
 from . import engine
 from .brief import announce_brief, classify_feedback, draft_brief, redraw_brief, show_and_confirm
@@ -166,6 +168,7 @@ async def _run_act_first(state: PrdState, *, entry: str) -> str:
     )
 
 
+@in_subpipeline("artifact_discovery")
 async def run_discovery(state: PrdState, *, entry: str) -> str:
     """Phases A-C. Returns the pipeline stage reached, or `CANCELLED`.
 
@@ -191,29 +194,26 @@ async def run_discovery(state: PrdState, *, entry: str) -> str:
     When `state.act_first` is set, `_run_act_first` runs instead: the brief is
     shown without waiting and never cancelled.
     """
-    from anton.core.llm.tracing import call_subpipeline
+    if state.act_first:
+        return await _run_act_first(state, entry=entry)
 
-    with call_subpipeline("artifact_discovery"):
-        if state.act_first:
-            return await _run_act_first(state, entry=entry)
+    if entry == cp.ENTRY_FULL:
+        await _run_gathering(state)
+        await draft_brief(state)
+        return await _confirm_loop(state)
 
-        if entry == cp.ENTRY_FULL:
-            await _run_gathering(state)
-            await draft_brief(state)
-            return await _confirm_loop(state)
+    if entry == cp.ENTRY_NEW_ITERATION:
+        await draft_brief(state)
+        return await _confirm_loop(state)
 
-        if entry == cp.ENTRY_NEW_ITERATION:
-            await draft_brief(state)
-            return await _confirm_loop(state)
+    if entry == cp.ENTRY_CONFIRM:
+        if state.call_changed:
+            await redraw_brief(state)
+            if _elicit_available(state.session):
+                return await _confirm_loop(state)
+        await write_prd(state)
+        return cp.STAGE_PRD_WRITTEN
 
-        if entry == cp.ENTRY_CONFIRM:
-            if state.call_changed:
-                await redraw_brief(state)
-                if _elicit_available(state.session):
-                    return await _confirm_loop(state)
-            await write_prd(state)
-            return cp.STAGE_PRD_WRITTEN
-
-        raise ValueError(
-            f"run_discovery called with an entry it does not own: {entry!r}"
-        )
+    raise ValueError(
+        f"run_discovery called with an entry it does not own: {entry!r}"
+    )

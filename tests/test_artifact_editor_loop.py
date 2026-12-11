@@ -190,6 +190,19 @@ async def test_happy_path_is_one_model_call(app):
     assert checker.calls == [["index.html"]]
 
 
+async def test_editor_calls_are_labelled_artifact_editor(app):
+    from anton.core.llm.tracing import get_call_subpipeline
+
+    seen = []
+
+    def step(_messages):
+        seen.append(get_call_subpipeline())
+        return reply(diff(COLOR_PATCH))
+
+    await editor(app, ScriptedLLM([step])).edit("make the heading navy")
+    assert seen == ["artifact_editor"]
+
+
 async def test_small_app_is_preloaded_as_a_read_files_pair_before_the_request(app):
     llm = ScriptedLLM([reply(diff(COLOR_PATCH))])
     await editor(app, llm).edit("make the heading navy")
