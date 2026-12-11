@@ -281,6 +281,11 @@ async def snapshot_cell_artifacts(*, session: "ChatSession", store) -> dict[str,
 # Bounded: never lint a huge file inline on the agent's turn.
 _ARTIFACT_LINT_SIZE_CEILING = 10 * 1024 * 1024  # 10 MB
 
+# A cowork doc keeps its title in this file and renames through its own
+# `rename_doc` op; the format belongs to cowork-server's docs.
+_COWORK_DOC_FILENAME = "doc.cdoc.json"
+_COWORK_DOC_SUFFIX = ".cdoc.json"
+
 # The render checks after one cell share this budget: the agent waits for
 # them before it sees the cell's result. A page that would start with less
 # than `_RENDER_CHECK_MIN_SECONDS` left is reported as not checked.
@@ -1507,6 +1512,7 @@ async def handle_update_artifact_metadata(session: "ChatSession", tc_input: dict
     """Update mutable metadata fields on an existing artifact.
 
     Only fields present in the input are modified. Supports:
+    - `name`: display name (the slug and folder stay); refused for a doc
     - `primary`: entry-point file path (empty string to clear; not an enum)
     - `port`: backend port number (fullstack apps only)
     - `datasources`: list of vault-connection slugs the backend reads from.
@@ -1593,8 +1599,26 @@ async def handle_update_artifact_metadata(session: "ChatSession", tc_input: dict
             return SideEffectResult.failed(display_error, reason="invalid_display")
         kwargs["display"] = display
 
+    if tc_input.get("name") is not None:
+        current = store.read_metadata(slug)
+        if current is None:
+            return SideEffectResult.failed(
+                f"Error: no artifact found for slug `{slug}`.", reason="artifact_not_found"
+            )
+        is_doc = (current.primary or "").endswith(_COWORK_DOC_SUFFIX) or (
+            store.folder_for(slug) / _COWORK_DOC_FILENAME
+        ).is_file()
+        if is_doc:
+            return SideEffectResult.failed(
+                "This is a doc: rename it with the doc tools' rename_doc op.", reason="doc_rename"
+            )
+        kwargs["name"] = tc_input["name"]
+
     earlier = store.open(slug) if "datasources" in kwargs else None
-    artifact = store.update(slug, **kwargs)
+    try:
+        artifact = store.update(slug, **kwargs)
+    except ValueError as exc:
+        return SideEffectResult.failed(f"Error: {exc}", reason="invalid_name")
     if artifact is None:
         return SideEffectResult.failed(
             f"Error: no artifact found for slug `{slug}`.", reason="artifact_not_found"
@@ -1611,7 +1635,7 @@ async def handle_update_artifact_metadata(session: "ChatSession", tc_input: dict
         success=True,
         message=(
             f"Updated artifact `{artifact.slug}` "
-            f"(primary={artifact.primary}, port={artifact.port}, "
+            f"(name={artifact.name!r}, primary={artifact.primary}, port={artifact.port}, "
             f"datasources={datasources}, display={artifact.display})."
         ) + live_app_block,
         resource_id=artifact.slug,
@@ -1619,6 +1643,7 @@ async def handle_update_artifact_metadata(session: "ChatSession", tc_input: dict
         committed_at=now_iso(),
         details={
             "slug": artifact.slug,
+            "name": artifact.name,
             "primary": artifact.primary,
             "port": artifact.port,
             "datasources": datasources,

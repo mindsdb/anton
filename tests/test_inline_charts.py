@@ -649,3 +649,58 @@ def test_cowork_prompt_speaks_of_the_chat():
     assert "Format all analysis output as markdown for the chat." in prompt
     assert "The chat is the primary display" in prompt
     assert "terminal is the primary display" not in prompt
+
+
+async def test_update_artifact_renames_and_reports_the_name(tmp_path):
+    session = _session(tmp_path)
+    await handle_create_artifact(session, {"name": "Sample slide", "description": "d", "type": "html-app"})
+    slug = next(tmp_path.iterdir()).name
+
+    outcome = await handle_update_artifact_metadata(session, {"slug": slug, "name": "November usage deck"})
+
+    assert outcome.ok is True
+    payload = json.loads(outcome.content)
+    assert _metadata(tmp_path)["name"] == "November usage deck"
+    assert next(tmp_path.iterdir()).name == slug
+    assert "November usage deck" in payload["message"]
+    assert payload["details"]["name"] == "November usage deck"
+
+
+async def test_update_artifact_refuses_a_blank_name(tmp_path):
+    session = _session(tmp_path)
+    await handle_create_artifact(session, {"name": "Keep", "description": "d", "type": "html-app"})
+    slug = next(tmp_path.iterdir()).name
+
+    outcome = await handle_update_artifact_metadata(session, {"slug": slug, "name": "  "})
+
+    assert outcome.ok is False
+    assert _metadata(tmp_path)["name"] == "Keep"
+
+
+@pytest.mark.parametrize("doc_by", ["primary", "file"])
+async def test_update_artifact_does_not_rename_a_doc(tmp_path, doc_by):
+    session = _session(tmp_path)
+    await handle_create_artifact(session, {"name": "Notes", "description": "d", "type": "document"})
+    folder = next(tmp_path.iterdir())
+    (folder / "doc.cdoc.json").write_text("{}", encoding="utf-8")
+    if doc_by == "primary":
+        await handle_update_artifact_metadata(session, {"slug": folder.name, "primary": "doc.cdoc.json"})
+    # "file": the doc file alone, with no primary pointing at it, marks a doc too.
+
+    outcome = await handle_update_artifact_metadata(session, {"slug": folder.name, "name": "Renamed"})
+
+    assert outcome.ok is False
+    assert "rename_doc" in outcome.content
+    assert _metadata(tmp_path)["name"] == "Notes"
+
+
+@pytest.mark.parametrize("tool", [
+    tool_defs.UPDATE_ARTIFACT_METADATA_TOOL,
+    tool_defs.STATIC_UPDATE_ARTIFACT_METADATA_TOOL,
+    tool_defs.without_display(tool_defs.UPDATE_ARTIFACT_METADATA_TOOL),
+    tool_defs.without_display(tool_defs.STATIC_UPDATE_ARTIFACT_METADATA_TOOL),
+])
+def test_every_update_artifact_variant_offers_a_rename(tool):
+    assert tool.input_schema["properties"]["name"]["type"] == "string"
+    assert "`name`" in tool.description
+    assert "<title>" in tool.description
