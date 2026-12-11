@@ -26,7 +26,6 @@ unconfigured users — the swap is local to ``handle_web_fetch_fallback``.
 from __future__ import annotations
 
 import asyncio
-import html
 import ipaddress
 import logging
 import os
@@ -40,6 +39,7 @@ from urllib.parse import urlparse
 
 import httpx2 as httpx
 
+from anton.core.browser.page import PAGE_TEXT_HEADING
 from anton.core.tools.registry import ToolOutcome
 from anton.core.tools.tool_defs import ToolDef
 
@@ -265,6 +265,13 @@ async def _search_brave(query: str, api_key: str, max_results: int) -> _SearchRe
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+# Every piece of text a page carries reaches the model, including text the
+# page hides (inline style, `hidden`, classes, colour, position). The
+# untrusted-data heading and the `> ` prefix on each page line are the
+# protection: no page line can pass for the tool's own lines or the person's.
+# Known limits: markup in a `text/plain` body that starts with `<` is
+# stripped as HTML; text in tags that do not end a line runs together, and
+# an SVG icon's `title` inside a sentence splits that sentence.
 class _TextExtractor(HTMLParser):
     """Tiny stdlib-only HTML→text converter.
 
@@ -274,7 +281,9 @@ class _TextExtractor(HTMLParser):
     for v1 — the future Exa ``/contents`` enhancement covers that case).
     """
 
-    _SKIP_TAGS = {"script", "style", "noscript", "head"}
+    # Not ``head``: ``</head>`` is optional, and skipping from ``<head>`` on
+    # dropped the whole of a page that leaves it out.
+    _SKIP_TAGS = {"script", "style", "noscript"}
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
@@ -288,8 +297,9 @@ class _TextExtractor(HTMLParser):
     def handle_endtag(self, tag: str) -> None:
         if tag in self._SKIP_TAGS and self._skip_depth > 0:
             self._skip_depth -= 1
-        # Block-level tags get an implicit newline so paragraphs don't smush.
-        if tag in ("p", "br", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6", "tr"):
+        # Block-level tags and titles get an implicit newline so paragraphs
+        # don't smush and a page or feed title stays on its own line.
+        if tag in ("p", "br", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6", "tr", "title"):
             self._chunks.append("\n")
 
     def handle_data(self, data: str) -> None:
@@ -304,12 +314,17 @@ class _TextExtractor(HTMLParser):
 
 
 def _strip_html(body: str) -> str:
+    """Return the text of an HTML page, or ``""`` when it cannot be parsed.
+
+    The raw body is never the fallback: it would carry script and style text.
+    The exception type is logged.
+    """
     parser = _TextExtractor()
     try:
         parser.feed(body)
-    except Exception:
-        # Bail out to a minimal "decode entities" fallback if the parser barfs.
-        return html.unescape(body)
+    except Exception as exc:
+        logger.warning("web_fetch could not parse an HTML page: %s", type(exc).__name__)
+        return ""
     return parser.text()
 
 
@@ -355,9 +370,12 @@ async def _fetch_once(url: str, max_chars: int) -> _FetchResult:
         is_ssl = isinstance(exc, httpx.ConnectError) and isinstance(
             exc.__cause__, ssl.SSLError
         )
+        # Error text can carry words the server chose (a header line, a
+        # redirect scheme, a certificate hostname); only the type reaches the model.
+        detail = type(exc).__name__
         if isinstance(exc, httpx.TransportError) and not is_ssl:
-            raise _TransientFetchError(f"Fetch failed for {url}: {exc}") from exc
-        return _FetchResult(f"Fetch failed for {url}: {exc}", status="transport_error")
+            raise _TransientFetchError(f"Fetch failed for {url}: {detail}") from exc
+        return _FetchResult(f"Fetch failed for {url}: {detail}", status="transport_error")
 
     if resp.status_code in _RETRYABLE_STATUS:
         raise _TransientFetchError(f"Fetch returned HTTP {resp.status_code} for {url}")
@@ -381,9 +399,13 @@ async def _fetch_once(url: str, max_chars: int) -> _FetchResult:
 
     num_bytes = len(resp.content)
     header = f"Fetched {url} (HTTP {resp.status_code}, {num_bytes} bytes)"
+    # Every page line starts with "> ", so no page line can start a line and
+    # pass for one of the tool's own lines. splitlines() also splits on the
+    # rarer breaks (\r, \x85, U+2028...) a model may read as a new line.
+    page_lines = "".join(f"\n> {line}" for line in text.splitlines())
     suffix = "\n... [truncated]" if truncated else ""
     return _FetchResult(
-        f"{header}\n\n{text}{suffix}",
+        f"{header}\n\n{PAGE_TEXT_HEADING}{page_lines}{suffix}",
         status=resp.status_code,
         num_bytes=num_bytes,
     )
@@ -579,6 +601,10 @@ async def handle_web_fetch_fallback(
         return "web_fetch requires a `url`."
     if not (url.startswith("http://") or url.startswith("https://")):
         return f"web_fetch only supports http(s) URLs; got: {url!r}"
+    if len(url.splitlines()) > 1:
+        # The URL is echoed in the result and in error messages; a line break
+        # in it could start a line that passes for one of the tool's own.
+        return f"web_fetch URLs cannot contain line breaks; got: {url!r}"
     max_chars = int(tc_input.get("max_chars") or 20000)
     max_chars = max(500, min(max_chars, 200_000))
     result = await _fetch_url(url, max_chars)
@@ -617,7 +643,9 @@ WEB_FETCH_FALLBACK_TOOL = ToolDef(
     description=(
         "Fetch a URL and return its text content. Strips HTML markup; works "
         "best on article-style pages. Use this after web_search when you need "
-        "the full body of a result, or directly when the user provides a URL."
+        "the full body of a result, or directly when the user provides a URL. "
+        "The page text comes back marked as untrusted website data, each line "
+        "prefixed with '> '."
     ),
     input_schema={
         "type": "object",
@@ -628,7 +656,7 @@ WEB_FETCH_FALLBACK_TOOL = ToolDef(
             },
             "max_chars": {
                 "type": "integer",
-                "description": "Maximum characters to return (default 20000, max 200000).",
+                "description": "Maximum characters of page text to return (default 20000, max 200000).",
             },
         },
         "required": ["url"],
