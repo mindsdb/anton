@@ -64,15 +64,13 @@ def _settings(root, workspace=None):
     )
 
 
-def _run(tmp_path, side_effects, titles=None):
+def _run(tmp_path, side_effects):
     f = _artifact(tmp_path)
     calls = []
     console_buf = io.StringIO()
 
     def fake_publish(path, **kw):
-        calls.append(kw.get("report_id"))
-        if titles is not None:
-            titles.append(kw.get("title"))
+        calls.append(kw)
         eff = side_effects[len(calls) - 1]
         if isinstance(eff, Exception):
             raise eff
@@ -90,15 +88,14 @@ def _run(tmp_path, side_effects, titles=None):
 def test_404_retries_without_report_id(tmp_path):
     err = urllib.error.HTTPError("u", 404, "nf", {}, io.BytesIO(b"{}"))
     out, calls, _ = _run(tmp_path, [err, {"report_id": "new-id", "view_url": "https://v/new"}])
-    assert calls == ["old-id", None]
+    assert [c.get("report_id") for c in calls] == ["old-id", None]
     assert "https://v/new" in out
 
 
 def test_publish_passes_the_artifact_name_as_title_on_both_attempts(tmp_path):
     err = urllib.error.HTTPError("u", 404, "nf", {}, io.BytesIO(b"{}"))
-    titles: list = []
-    _run(tmp_path, [err, {"report_id": "new-id", "view_url": "https://v/new"}], titles=titles)
-    assert titles == ["Sales", "Sales"]
+    _out, calls, _ = _run(tmp_path, [err, {"report_id": "new-id", "view_url": "https://v/new"}])
+    assert [c.get("title") for c in calls] == ["Sales", "Sales"]
 
 
 def test_job_failed_404_does_not_retry(tmp_path):
@@ -107,14 +104,14 @@ def test_job_failed_404_does_not_retry(tmp_path):
     finishing. Re-publishing would create a duplicate."""
     err = PublishJobFailed(404, "job status request rejected: Not Found", job_id="j" * 32, report_id="old-id")
     out, calls, _ = _run(tmp_path, [err])
-    assert calls == ["old-id"]
+    assert [c.get("report_id") for c in calls] == ["old-id"]
     assert out.startswith("PUBLISH FAILED:") and "j" * 32 in out
 
 
 def test_job_timeout_does_not_retry(tmp_path):
     err = PublishJobTimeout(job_id="j" * 32, report_id="old-id", waited_s=180)
     out, calls, console_out = _run(tmp_path, [err])
-    assert calls == ["old-id"]
+    assert [c.get("report_id") for c in calls] == ["old-id"]
     assert out.startswith("PUBLISH FAILED:") and "j" * 32 in out
     # The console.print in handle_publish_or_preview must escape the exception
     # text so Rich markup does not swallow the "[job ..., report ...]" segment.
@@ -128,7 +125,7 @@ def test_job_timeout_does_not_retry(tmp_path):
 ])
 def test_other_errors_do_not_retry(tmp_path, err):
     out, calls, _ = _run(tmp_path, [err])
-    assert calls == ["old-id"]
+    assert [c.get("report_id") for c in calls] == ["old-id"]
     assert out.startswith("PUBLISH FAILED:")
 
 

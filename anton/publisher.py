@@ -31,7 +31,7 @@ from anton.core.artifacts.internal_files import (
 from anton.core.artifacts.models import Artifact, artifact_key as artifact_key_for
 from anton.core.datasources.data_vault import DataVault, LocalDataVault, withheld_fields
 from anton.minds_client import DEFAULT_REQUEST_TIMEOUT_S, minds_request, minds_request_with_status
-from anton.publish_access import WEBSITE_MODE, access_from_owner_side, website_access
+from anton.publish_access import WEBSITE_MODE, access_from_owner_side, resolve_publish_target, website_access
 from anton.utils.datasources import scrub_credentials
 
 # LLM API key env vars whose values must be stripped from published files.
@@ -983,8 +983,6 @@ def published_artifact_name(published_dir: Path, published_key: str) -> str | No
     primary, else its first page); another page in it, or a loose file, keeps
     its page title.
     """
-    from anton.publish_access import resolve_publish_target
-
     artifact = _load_artifact_metadata(published_dir)
     if artifact is None or not artifact.name:
         return None

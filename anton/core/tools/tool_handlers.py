@@ -284,8 +284,8 @@ _ARTIFACT_LINT_SIZE_CEILING = 10 * 1024 * 1024  # 10 MB
 
 # A cowork doc keeps its title in this file and renames through its own
 # `rename_doc` op; the format belongs to cowork-server's docs.
-_COWORK_DOC_FILENAME = "doc.cdoc.json"
 _COWORK_DOC_SUFFIX = ".cdoc.json"
+_COWORK_DOC_FILENAME = "doc" + _COWORK_DOC_SUFFIX
 
 # The render checks after one cell share this budget: the agent waits for
 # them before it sees the cell's result. A page that would start with less
@@ -1602,21 +1602,19 @@ async def handle_update_artifact_metadata(session: "ChatSession", tc_input: dict
 
     if tc_input.get("name") is not None:
         current = store.read_metadata(slug)
-        if current is None:
-            return SideEffectResult.failed(
-                f"Error: no artifact found for slug `{slug}`.", reason="artifact_not_found"
-            )
-        is_doc = (current.primary or "").endswith(_COWORK_DOC_SUFFIX) or (
-            store.folder_for(slug) / _COWORK_DOC_FILENAME
-        ).is_file()
-        if is_doc:
+        if current is not None and (
+            (current.primary or "").endswith(_COWORK_DOC_SUFFIX)
+            or (store.folder_for(slug) / _COWORK_DOC_FILENAME).is_file()
+        ):
             return SideEffectResult.failed(
                 "This is a doc: rename it with the doc tools' rename_doc op.", reason="doc_rename"
             )
-        try:
-            kwargs["name"] = normalize_artifact_name(tc_input["name"])
-        except ValueError as exc:
-            return SideEffectResult.failed(f"Error: {exc}", reason="invalid_name")
+        kwargs["name"] = tc_input["name"]
+        if current is not None:
+            try:
+                kwargs["name"] = normalize_artifact_name(tc_input["name"])
+            except ValueError as exc:
+                return SideEffectResult.failed(f"Error: {exc}", reason="invalid_name")
 
     earlier = store.open(slug) if "datasources" in kwargs else None
     artifact = store.update(slug, **kwargs)

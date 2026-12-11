@@ -383,14 +383,16 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
     yield ToolOutcome("\n".join(lines), ok=True)
 
 
-EDIT_ARTIFACT_PROMPT = """EDITING AN EXISTING ARTIFACT:
+RENAME_HINT = "To rename an artifact, call `update_artifact(slug, name=...)`"
+
+EDIT_ARTIFACT_PROMPT = f"""EDITING AN EXISTING ARTIFACT:
 For changes to a registered artifact (style, label, chart, filter, sort, bug fix, or \
 failed browser check), call `edit_artifact(slug, task)` directly (`slug` may be its \
 name — no `list_artifacts` needed first); do not patch in scratchpad or rebuild with \
 `generate_artifact` unless asked. For figure-verification updates, ALWAYS call \
 `edit_artifact` to add a visible verification note on the page even if unchanged. \
 Registered artifacts only — never for plain project files (edit those in scratchpad). \
-To rename an artifact, call `update_artifact(slug, name=...)`; edit_artifact edits the page."""
+{RENAME_HINT}; edit_artifact edits the page."""
 
 # An unverified full-stack edit where the user sees the app only through its
 # published preview, which shows the old version until the next publish.
@@ -410,7 +412,7 @@ def _tool():
             "Edit an existing registered artifact in place (restyle, relabel, filter/sort/chart, "
             "verification notes, bug/browser-check fixes). Reads, patches, browser-checks, and "
             "rolls back on failure. Registered artifacts only — never plain project files. "
-            "To rename an artifact, call `update_artifact(slug, name=...)`; this tool edits the page."
+            f"{RENAME_HINT}; this tool edits the page."
         ),
         input_schema={
             "type": "object",
@@ -446,14 +448,14 @@ SECTION_ROUTES: tuple[tuple[str, str], ...] = (
     (
         "Find the existing artifact with list_artifacts, using match when its slug or\nid is known.",
         "If named, call `edit_artifact` with that name as `slug`; else find with `list_artifacts`. "
-        "To rename an artifact, call `update_artifact(slug, name=...)`.",
+        f"{RENAME_HINT}.",
     ),
     (
         "4. EDITING an existing artifact: call `list_artifacts` to find it; if you have its id, pass the id in "
         "`match`.",
         "4. EDITING an existing artifact: if named, call `edit_artifact` with that name as `slug`; "
         "else find with `list_artifacts` (pass id in `match` if known). "
-        "To rename an artifact, call `update_artifact(slug, name=...)`.",
+        f"{RENAME_HINT}.",
     ),
     # static_artifact_prompt.ARTIFACTS (the single-call generator's section)
     (

@@ -685,12 +685,8 @@ async def test_update_artifact_does_not_report_other_value_errors_as_invalid_nam
     slug = next(tmp_path.iterdir()).name
 
     with mock.patch.object(ArtifactStore, "update", side_effect=ValueError("boom")):
-        try:
-            outcome = await handle_update_artifact_metadata(session, {"slug": slug, "name": "Valid name"})
-        except ValueError:
-            return  # propagating is acceptable; mapping to invalid_name is not
-
-    assert outcome.reason != "invalid_name"
+        with pytest.raises(ValueError, match="boom"):
+            await handle_update_artifact_metadata(session, {"slug": slug, "name": "Valid name"})
 
 
 @pytest.mark.parametrize("doc_by", ["primary", "file"])

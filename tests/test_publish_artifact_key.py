@@ -93,25 +93,25 @@ def test_set_title_posts_to_the_artifact_title_route():
         result = publisher.set_title(
             "r1", "New", artifact_key="artifact/x", api_key="k", publish_url="https://api.example/", timeout=7,
         )
-        publisher.set_title("a/../b", "New", artifact_key=None, api_key="k", publish_url="https://api.example")
 
     assert result == {"report_id": "r1", "title": "New"}
-    # The id is one path segment, whatever a record holds.
-    assert seen["url"] == "https://api.example/a/a%2F..%2Fb/_title"
+    assert seen["url"] == "https://api.example/a/r1/_title"
     assert seen["method"] == "POST"
-    assert seen["body"] == {"title": "New", "artifact_key": None}
+    assert seen["body"] == {"title": "New", "artifact_key": "artifact/x"}
+    assert seen["timeout"] == 7
 
 
-def test_set_title_passes_its_timeout():
+def test_set_title_keeps_the_report_id_to_one_path_segment():
     seen = {}
 
     def fake_request(url, api_key, *, method="POST", payload=None, verify=True, timeout=30):
-        seen["timeout"] = timeout
+        seen["url"] = url
         return 200, b"{}"
 
     with mock.patch.object(publisher, "minds_request_with_status", fake_request):
-        publisher.set_title("r1", "New", artifact_key=None, api_key="k", publish_url="https://api.example", timeout=7)
-    assert seen["timeout"] == 7
+        publisher.set_title("a/../b", "New", artifact_key=None, api_key="k", publish_url="https://api.example")
+
+    assert seen["url"] == "https://api.example/a/a%2F..%2Fb/_title"
 
 
 def test_published_artifact_name_is_the_primary_pages_name(tmp_path: Path):

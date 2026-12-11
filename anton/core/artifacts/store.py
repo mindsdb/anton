@@ -132,12 +132,11 @@ _UNSET = object()
 
 #: Longest artifact name a rename accepts; publishing cuts a longer one instead.
 ARTIFACT_NAME_MAX_CHARS = 200
-_WHITESPACE_RUN = re.compile(r"\s+")
 
 
 def normalize_artifact_name(value: str) -> str:
     """`value` on one line; raises ValueError when it is blank or too long."""
-    name = _WHITESPACE_RUN.sub(" ", value if isinstance(value, str) else "").strip()
+    name = " ".join(value.split()) if isinstance(value, str) else ""
     if not name:
         raise ValueError("`name` must not be empty.")
     if len(name) > ARTIFACT_NAME_MAX_CHARS:
