@@ -1,5 +1,84 @@
 {
-  "description": "GET /sessions/{id}/page: the active tab as numbered elements and text. Secret fields (password, one-time code, card) carry value_hidden and never their value. challenges lists only check frames the person can see: a non-empty box in the viewport, not hidden. An element may carry context (the names of up to two containers around it, innermost last, joined by ' › ') and in_dialog (true inside an open dialog).",
+  "description": "GET /sessions/{id}/page: the active tab as numbered elements and text. Secret fields (password, one-time code, card) carry value_hidden and never their value. challenges lists only check frames the person can see: a non-empty box in the viewport, not hidden. An element may carry context (the names of up to two containers around it, innermost last, joined by ' › ') and in_dialog (true inside an open dialog). elements never lists a frame. Past the cap it lists the on-screen elements ahead of the off-screen ones, each group in page order, and truncated says more elements exist than are listed; when every shown element fits, a host may keep page order or use the same order. A host may list an open dialog's elements (in_dialog) ahead of both groups. A page may carry focus: an opaque token naming the focused node, the deepest one through frames that the host can read; when the focus is inside a frame the host can't read, the token names that frame's element. Equal tokens mean the same node. A host may omit focus, and omits it when nothing is focused. A page carries focus_on, which says what holds the focus: {\"kind\": \"element\", \"element\": N} when the focused node is element N of elements; {\"kind\": \"frame\", \"frame\": I} when the focus is inside frames[I], anywhere inside it when the host didn't read that frame and on a node of its own page when it did; {\"kind\": \"frame\", \"frame\": null} when the focus is inside a frame that frames doesn't list, such as one inside a frame the host read; {\"kind\": \"unlisted\", \"picks\": P} when the focused node is in the page's own document, its shadow roots included, and elements doesn't list it, such as a node past the cap, a canvas or a scroll pane; and {\"kind\": \"none\"} when nothing has the focus, the focused node being the page's body, its root element or none. picks says whether the unlisted node's arrow keys pick: true for a radio, an option, a select, a listbox or a combobox, by its tag, its input type or its role, and for a node whose aria-activedescendant names a radio or an option, as a radiogroup or a listbox that keeps the focus does; false for any other node, such as a canvas, a scroll pane, a link, a button, a checkbox or a text field; and true when the host can't tell. Each example of an unlisted focused node gives a page body's HTML, whose first element holds the focus, and the picks a host sends for it. Both hosts send focus_on with every page read, the page after a step included, each following the focus through shadow roots and into the frames it reads, as focus does; a host leaves it out only when it couldn't read the focus in time, and a host that predates it sends none. Anton holds a press with no element on the desktop app's browser, which holds no step itself, by what focus_on names when the press's arrow, Home, End, PageUp, PageDown or Space is its first key, with modifiers alone held with it: a radio at element N, with every other radio the page lists, or leaves out when truncated is true, since no read says which radios share its group, a select or a listbox at element N whose pick commits, and an option at element N, with every list the page lists whose pick commits, or leaves out when truncated is true, since no read says which list holds it; a control in frame I, or one its read left out when that read is cut, when the host read it, and any control in it when the host didn't; any control at frame null; a control the page didn't list at unlisted, on a cut page or not, when picks is true or the host sends none; and nothing at none. With no focus_on, or after a key that may move the focus first, such as Tab, it holds by every control the page and its frames list or may hold. After an approval, Anton reads the page again and refuses a step to the focus when focus_on names another element, frame or kind, or the same frame at another address, size or place, or when focus changed; a frame that came, went or changed elsewhere on the page doesn't refuse it. text is the page's text cut at max_text when the page isn't scrolled or the text fits; otherwise it starts at the top of the view after a leading '…', and the start of the text above the view follows when the budget allows. A secret editor's text is never in text or in any name, and max_text 0 gives ''. frames lists the page's rendered child frames, on-screen first, and a host may list after them, unread, the frames inside a frame it read. Each frame has url (origin and path for http and https, about:blank or about:srcdoc, otherwise the scheme alone), read, box (the frame's content box in screenshot pixels, null when the host can't place it), offscreen (true when it is out of view), and for a read frame its elements, text and truncated. A host sends secret with each frame it lists, read or not: true when that frame or a frame inside it at any depth is on a payment_frame_hosts host or holds a secret, card-named or sign-in field; otherwise false when it looked into the whole document of that frame and of each frame inside it within frames_phase_ms and found neither; and otherwise it leaves secret out, since it couldn't look into that frame, or a frame inside it, in that time. A host sends false only when its screenshot would mask no field in that frame and its hand-over watch would count none there: it sends true when its look, its screenshot's look or its watch's saw a secret, card-named or sign-in field there, and leaves secret out when its look couldn't see the whole document, such as a closed shadow root it couldn't enter, a frame inside it that it couldn't read, or a first document the page wrote into. A frame whose page is still loading holds no field yet, so its secret is true when the address its element names is on a payment_frame_hosts host, and false otherwise, unless the page wrote into the frame's first document, which a frame whose page answered with no content (204) keeps: a host reads that document as any other. Each example of a frame's look gives a page body's HTML, whose first frame element is the frame a host lists, and the secret answers a host may send for that frame when each look finishes in time, null for leaving it out; a frame element whose src is /no-content loads a page that answers 204 No Content. A frame is on a payment_frame_hosts host when its address's hostname, with any trailing dot dropped, is one of them or a name under one, unless payment_frame_exempt, read case-sensitive, matches the origin and path of that address, the address of the page the frame loaded or, while it loads, the one its element names. payment_frame_exempt matches the frames of Stripe's pricing table and buy button, which show a merchant's prices and a button and hold no card field, the metrics frame (m-outer-*) that Stripe's script adds inside each and to every page it loads on, which holds none either, and PayPal's Pay Later message (www.paypal.com/credit-presentment/smart/message), one line on paying later that opens PayPal's terms and holds no field, and no other address: Stripe's Elements frames (elements-inner-*), its controller frame, its Checkout, PayPal's buttons, card fields, checkout and Pay Later terms (credit-presentment/smart/modal) and every other address on a payment host stay on one. So a host reads such a frame, or leaves it unread, as it does any other site's frame, its secret says what the host's look into it found, and Anton keeps a watch beside it when that is false. Square's booking flow and Stripe Connect's embedded components stay on one too, though a booking or a payouts list shows no card field at first: a Square booking can ask for a card on file or a prepayment at its last step, and a Connect component such as payouts adds a bank account or a debit card, each in the same frame or a frame inside it, and Connect loads every component into the same address (ui_layer_*), so no address tells payouts from onboarding. A page carries unlisted_secret_frame for the page's child frames that frames leaves out because they aren't rendered, such as one inside a display: none, hidden or closed details element: true when one of them sits inside a form element, a form being among its element's ancestors with a shadow root's host counted as the parent of what the root holds, and it or a frame inside it at any depth is on a payment_frame_hosts host, by the address its element names or the page it loaded, or holds a secret, card-named or sign-in field (one whose page is still loading counts by its element's address alone); otherwise false when the host looked into each of them inside a form within frames_phase_ms and found neither, a page with none included; and otherwise it leaves unlisted_secret_frame out, since it couldn't look into one in that time. A frame that frames lists never counts toward unlisted_secret_frame, even one listed unread with box null, since its own secret covers it. So a checkout whose card option is collapsed, with a payment provider's frame under a display: none option inside its form, carries true, while a page that only loads a payment script, which adds its hidden frames to the page's body, carries false, as does one whose hidden frames inside a form are a human check's or an analytics script's. A collapsed card option outside any form carries false, and a payment provider's frame hidden inside any form carries true. Each example of a page's frame elements gives the HTML of a page's body and the unlisted_secret_frame a host sends for it when each look finishes in time. Anton watches no hand-over's wait_for on a page that leaves frames out, lists a frame whose secret isn't false, or carries an unlisted_secret_frame that isn't false: it hands the browser over without the watch, and its answer to the model says why. A host sends at with every frame whose box isn't null: the top-left {x, y} of the frame element's content box (the box that box gives in screenshot pixels) in its document's content coordinates, in CSS pixels rounded to whole ones. That is the box's top-left in the viewport plus the scroll offset of each element in the frame element's containing-block chain, plus its document's scroll unless that chain ends at an element fixed to the view. The chain holds the elements whose scroll moves it: an element in flow (static, relative or sticky) moves with its parent's scroll, and an absolute or fixed one with its containing block's as CSS defines it (an absolute one's nearest positioned ancestor, a fixed one's nearest ancestor with a transform, a filter or the like, else none), and so on up from each. So no scroll, its document's or an inner column's, changes the at of a frame that scrolls with the content, or of one fixed to the view. A frame that a sticky element holds stuck to the view keeps its box as its document scrolls, so its at moves by the scroll. A host sends each boolean field of a page read that it sends, an element's and a frame's included, as JSON true or false. Anton reads any other value, such as \"false\", 0 or null, as the safe one: truncated, a frame's truncated and value_hidden as true, a frame's read as false, offscreen as false, so the element or the frame counts as in view, a frame's secret and unlisted_secret_frame as left out, and a focus_on whose picks is neither as left out. Frame elements are read-only and carry no id and no field value: no value, a select's chosen option included, and no checked, though a select keeps its options. So a step reaches them only by position, and a type with focused true reaches the field the focus is in. A frame is never read when it is a human check, a consent page, on a payment_frame_hosts or sign_in_frame_hosts host or under one, holds a secret, card-named or sign-in field, or is under frame_min_read_px either way, and a host leaves unread a frame it finds the person can't see. Among its other checks, each host finds the person can't see a frame drawn at under frame_min_scale of its laid-out size either way; one drawn at faint_opacity or under, its own opacity and its filter's opacity() functions times each ancestor's; one that it or an ancestor draws through a mask, a blend mode, or filters that together leave under readable_spread of a color channel's range or blur it by more than readable_blur_px CSS pixels; and one that a hit test finds at no more than half of its sample points, one at random in each cell of a sample_grid by sample_grid grid over its part in view. A host reads at most frames_read frames, in the order frames lists them, and a frame it leaves unread for any of these reasons takes none of them. A field's card rule names only a field a person types a card's number or code in or picks it from: a select, an editor, or an input of any type but those card_field_skipped_types lists, read ignoring case (checkbox, radio, button, submit, reset, image, file, range, color and hidden), so an input with no type or one the browser doesn't know is one, as is a text, tel, number, password, search, email or url input, and a checkbox labeled 'Save my card number for next time' or a radio labeled 'Card number' is never card-named. Nor is a textarea, whose text is a message: a support form's or a chat's box whose placeholder says 'Never share your full card number in chat.' takes the person's words. The rule reads each value of the field's card_field_attributes, a missing one as empty: the values of its name, id, aria-label and placeholder attributes, then labels, the text content of each label of the field (a label whose for attribute names its id, or one around it, as the field's labels property lists them), and aria-labelledby, the text content of each element whose id that attribute names, found in the field's own document or shadow root, else in the page's document. Each of those two texts leaves out the text inside the field itself and joins its elements' texts with a space, or with ' | ' where card_field_exempt or card_field_exact_exempt reads it in the exact-name step below. It reads each value and that value's word-split form: each of card_field_word_breaks applied in order, case-sensitive, replacing every match with its first group and a space ($1 ), so cardNumberInput reads as card Number Input and CVVCode as CVV Code. Then every match of card_field_exempt, ignoring case, is replaced with a space in each value and in each split form on its own, so an exempt match never runs from one attribute into the next, but a match stays when the text before it in its form, read before any replacement, ends in a join, unless that text is all leading exempt names. The text ends in a join when card_field_join, ignoring case, matches it; a host reads card_field_join from the end of the exempt match before it, or from the form's start, which gives the same answer, since no join holds an exempt match's last character. The form's leading exempt names are what card_field_exempt_name, ignoring case, matches at the form's start and again where each match ends, until it doesn't match, and the text before a match is all leading exempt names when one of them ends where card_field_article, ignoring case, matches the rest of that text whole. So each pattern reads each part of a form once, and the rule takes time in step with a value's length. Where labels or aria-labelledby holds several texts, the exempt step reads them joined with a space as one text, except where a match of card_field_apart, ignoring case, runs from one text into the next: PAN, which is both India's tax ID and a card's primary account number, then card. Each text such a match runs into starts a new run of texts, each run has its exempt matches replaced on its own, and the runs then join with a space. So a field named number with two labels, a visually hidden 'PAN' and 'Card number', is card-named, while the two texts read as one would name India's PAN card's number. Every other exempt word reads across the texts, so a field whose aria-labelledby names an 'Aadhaar' element and a 'card number' element, a 'Gift card' element and a 'Number' element, or a 'PAN card' element and a 'Number' element is ordinary, as one label with their texts is. A field skips the exempt step when card_field_payment, ignoring case, matches any of its values or their split forms. The field's two name forms are then its values joined in that order with a space and its split forms joined the same way, and the field is card-named when card_field_name, ignoring case, matches either name form. A field whose name or id, ignoring case, is one of card_field_exact_names (pan, a card's primary account number, as payment forms name its field) is card-named too, unless no value holds a payment word and either card_field_exempt matches one of its values or their split forms, or card_field_exact_exempt, ignoring case, matches its other values, those of aria-label, placeholder, labels and aria-labelledby, joined in that order with ' | ' (a space, a bar and a space). card_field_exempt and card_field_exact_exempt both read labels and aria-labelledby with their elements' texts joined with ' | ' too, while the payment word check reads them joined with a space, as the card pattern does. Neither pattern counts the bar as a separator, so no word runs from one value, or one element's text, into the next: a field whose placeholder is 'PAN' and whose label is 'Card', one with two labels whose texts are 'PAN' and 'Card' (<label for=pan>PAN</label><label for=pan>Card</label>) or 'PAN' and 'Card number', and one whose aria-labelledby names an element whose text is 'PAN' and one whose text is 'Card' or 'Card number' each hold no PAN card and stay card-named. An exempt card's number that one element's text names whole still counts, so a field named pan whose aria-labelledby names a 'Library account' element and a 'Library card number' element is ordinary, while one whose two labels are 'Library' and 'card number' names no exempt card and stays card-named. card_field_exact_exempt matches India's PAN, a tax ID that Indian forms name pan too: a PAN card (PAN card, or Pancard run together), Aadhaar or Aadhar, a permanent account number, income tax or ITR, a PAN's shape (five letters, four digits and a letter, as in ABCDE1234F), or Hindi's पैन, स्थायी खाता संख्या or आयकर, each with no letter or digit, or Devanagari letter or sign, right before or after it; unless those values also name a card other than the PAN card (card, or Hindi's कार्ड, with no pan that starts a word, or पैन, and at most one space or separator right before it), a card in Spanish, Portuguese, French or Italian (tarjeta, cartão, cartao, carte or carta, or a plural of one, as a word of its own) or German (Karte, wherever it sits), a primary account number or Hindi's credit or debit (क्रेडिट, डेबिट), or hold a card number's digits or its mask: four digits, x's, bullets (•) or asterisks, then two runs of four to six and one of one to five, each after a space or a hyphen or none. PAN on its own doesn't count, since a payment form names a card's number PAN too. So a field named pan and labeled 'PAN card number', 'Permanent Account Number (PAN)' or 'पैन नंबर', or whose placeholder is ABCDE1234F, holds India's PAN and stays ordinary, while one labeled 'PAN', 'PAN number', 'Enter 16-digit PAN', 'Card', 'Card PAN' or 'PAN (primary account number)', or labeled 'PAN' with the placeholder '4111 1111 1111 1111' or the aria-label 'Debit card', stays card-named. This step names no field, whatever its values say, that the browser holds, with the other fields of its form named pan, to too few characters for a card's number, which takes 12 to 19 digits. A field's room is its maxLength, the browser's reading of its maxlength attribute, where it is an input whose type property is text, search, url, tel, email or password (a missing type, or one the browser doesn't know, reads as text) and its maxLength is 1 or more. Any other field's room has no limit: one with no maxlength, a maxlength of 0 or one the browser can't read (maxLength -1), and a number input or a select, which the browser holds to no maxlength. The step adds up the room of the field and of each other field of its form that the card rule reads (a select, or an input of a type card_field_skipped_types doesn't list) and whose name or id, ignoring case, is one of card_field_exact_names; a field with no form shares the fields with no form of its document or shadow root. Below 12, the field is ordinary; at 12 or more, the step reads the field's values as above. So a KYC form's field named pan, labeled 'PAN', with maxlength 10, a PAN's length, is ordinary, while the same field with no maxlength, a virtual terminal's field named pan labeled 'PAN' with maxlength 19, and each of four boxes named pan held to maxlength 4 that split a card's number on a card PIN reset page stay card-named. A hidden input named pan beside the KYC field takes nothing the person types, so the KYC field stays ordinary. anton runs no card rule itself: a read lists only part of a page (each frame apart, and nothing past its cap), so anton takes each listed field's value_hidden as its host marks it, and only the host sees a field's whole form. Only this step reads maxlength: a field whose values name a card's number or security code is card-named by the card pattern whatever its maxlength, so a CVV's field with maxlength 3 stays card-named. The card pattern matches a card's number or security code: number, num, no, code or # after card; number, num, no, cid or # after a cc that starts a word, in a name form that names no cost center or cost centre; cvc, cvc2, cvv, cvv2, csc, cvn or ccv as a word of its own or right after card or cc; verification or a security code after card; verification value; and security code, which counts only when no sentence of the name form that holds a security code also holds one of the words sent, texted, emailed, SMS, authenticator, captcha, gate and building, or one of their words in another language below, each as a word of its own, a name form's sentences ending at each period, question mark or exclamation mark that white space follows. So a label that says a security code was sent, such as 'Enter the security code we sent' or 'We sent a security code to your phone. Enter the security code below.', and a bare 'Verification code' name a one-time code, 'Building or gate security code' a door's and a field named captcha and labeled 'Enter security code' a human check's, not a card's, while 'Security code (3 digits). It is never sent to the merchant' and 'Card security code. Your security code is never texted or emailed.' name a card's, and so does 'Security code (check your email)', which keeps a one-time code the person types hidden. 'Cost center (CC #)' names an accounting code, while 'CC #' names a card's number. A label that names a card's security code without card, and names it again in a sentence with one of those words, reads as a sign-in's, so 'Security code. We'll never ask for your security code by SMS or email.' names none. Before a number, a code, verification or a security code, card counts wherever it sits, except where it ends one of these words, with no letter or digit right before the word: postcard, wildcard, scorecard, discard, placard, timecard, keycard, flashcard, scratchcard, railcard or photocard. So creditcardnumber, debitcardno, txtcardnumber, ordercardnumber and 'Credit card or giftcard number' name a card's number, and 'Postcard code', 'Wildcard code', 'Scorecard number', discardCode and 'placard number' name none. The exempt pattern matches the number, code or security code of a card that isn't a payment card, such as a gift or e-gift, loyalty, club, points, discount, library or insurance card, a health care, health plan, medical, prescription, vaccine, vaccination or immunization card, a disability, volunteer or youth card, a concession, pension or senior card, a transit, campus or access card (bus, Clipper, Oyster, top-up, campus, access, badge or key card), a travel or service card (flyer, flier, ff, service or services card), a shop's program card (Nectar, Advantage or Payback card), a government card (permit, ration, job, EHIC or Ayushman card) or an identity card (an ID, identification, green, residence, Social Security, Aadhaar, PAN, citizen or voter card, or an employee's or emp ID card), with an ID's id right after its word or not, so memberIdCardNo and txtEmpIdCardNo are an ID card's; and the last four digits of a card's number ('Last 4 digits of your card number'), which a sign-in asks for to tell the person's card apart. Each word of a transit, campus, access, travel, service, government or shop program card, and last, counts only with no letter or digit right before it, so 'Corporation card number' and 'AAdvantage card number' stay card-named. Store, smart and OneCard aren't exempt words, since such a card may pay, and nor is client, since a bank's debit card is a client card: 'Store card number', 'Smart card number', 'OneCard number' and 'Client card number or username' name a card's number, and so does 'Card number (on the back of your bus pass)', since the rule reads no word after the number. The card pattern matches a card's number and security code in Spanish, Portuguese, French, Italian and German too. A number word (número, numero, numéro, num, núm, nro, nr, nº, n°, n.º, no. or n.) that starts a word, then de, do, da, di, del, della, dello, dell, du, des, d' or none, then la, el, le, tu, su, seu, sua, votre, ta, tua, vostra, vuestra or none, then a card (tarjeta, cartão, cartao, carte or carta, or a plural of one) names a card's number: 'Número de tarjeta', 'Número do cartão', 'Numéro de votre carte', 'Numero della carta' and numeroTarjeta. So does a card that starts a word, then de, do, da or any of those or none, then a number word other than no. and n., as in cartao_numero. In German, Karte or Karten wherever it sits, then Nummer, Nummern, Nr or No, names a card's number ('Kartennummer', 'Kreditkartennummer', 'Karten-Nr.'), and so does Nummer at a word's start, then der, Ihrer, deiner or eurer, then a word that ends in Karte ('Nummer Ihrer Kreditkarte'). Prüfnummer wherever it sits, Prüfziffer and Prüfcode right after Karte or Karten, and cryptogramme at a word's start name a card's security code, and the security code branch reads código de seguridad, código de segurança, code de sécurité, codice di sicurezza, Sicherheitscode and Sicherheitsnummer as it reads security code. Its one-time words in those languages are enviado, enviada, enviados, enviadas, enviamos, enviaremos, envió, envio, autenticador, edificio, portón, portão, prédio, gesendet, geschickt, zugesandt, zugeschickt, Gebäude, envoyé, envoyée, envoyés, envoyées, envoyons, enverrons, authentificateur, authentification, bâtiment, immeuble, portail, inviato, inviata, inviati, inviate, inviamo, invieremo, autenticatore and cancello. A word of these languages that starts a word has no letter, an accented one included, or digit right before it, and a card or a number word after a card has none right after it, so 'Carte numérique', 'Nome no cartão', 'Número de cartera' and cartella name no card, and nor do an ISBN's Prüfziffer and a human check's Prüfcode. The exempt pattern also matches such a number word and card, then de, do, da or any of those or none, then la, el, le, lo or none, then a kind of card that isn't a payment card, as a word of its own: a gift card (regalo, presente, cadeau), a loyalty, points or member card (fidelidad, fidelización, fidelização, fidelidade, fidélité, fedeltà, puntos, pontos, points, punti, vantaggi, socio, sócio, miembro, membro, membre, adhérent), a library, transit or student card (biblioteca, bibliothèque, transporte, transport, trasporto, Navigo, SUBE, Bip, estudiante, estudante, étudiant, studente, universitario), a health or insurance card (sanitaria, salud, saúde, nacional de saúde, seguro, Vitale, mutuelle, santé, assurance, salute, assicurazione, nazionale or regionale dei servizi, SUS), an identity, residence, voter or boarding card (identidad, identidade, identité, identità, cidadão, residencia, residência, séjour, résident, résidence, soggiorno, électeur, électorale, elettorale, embarque, embarquement, imbarco), a professional's card (profesional, professionnelle), a SIM, a business card (visita, visite), a car's registration (grise, circulación, circolazione, propiedad), or a discount, staff or subscription card (descuento, desconto, réduction, sconto, empleado, funcionário, employé, dipendente, abono, abonado, abonnement), a vaccination card (vacunación, vacuna, vacunas, vacinação, vacina, vacinas, vaccination, vaccinazione, vaccinale), a health plan or medical card (convênio, plano de saúde, obra social, tiers payant, médico, médica, médicale), a disability card (discapacidad, minusvalía, deficiência, pessoa com deficiência, mobilité inclusion, invalidité, invalidità, handicap, disabilità, europea della disabilità), a volunteer's card (voluntario, voluntário, voluntariado, bénévole, bénévolat, volontario, volontariat, volontariato), a youth card (joven, jóvenes, juventud, jovem, juventude, jeune, jeunesse, giovani, gioventù), a senior's or pension card (jubilado, pensionista, mayores, tercera edad, aposentado, idoso, melhor idade, retraité, senior, sénior, pensionato, anziani), a citizen card (ciudadano, ciudadana, citoyen, cittadino, cittadinanza), an access card (acceso, acesso, accès, accesso) or a rewards card (recompensas, récompenses, premi), unless or (o, u, ou, oppure or od) or a slash follows, then another card or a bank's (bancaria, bancária, bancaire). So 'Número de la tarjeta regalo', 'Número do Cartão de Cidadão', 'Numéro de carte de fidélité', 'Numero carta d'identità', 'Número de tarjeta de circulación', 'Numéro de carte d'électeur' and 'Número do cartão SUS' are ordinary, while 'Número de tarjeta regalo o bancaria' names a card's number. A store's card (cliente, client) isn't such a kind, since it may pay. SUS counts only right after cartão, cartao or do and a space or separator, since sus is also Spanish for their, so 'Número de tarjeta de sus clientes' names a card's number. Convênio counts only right after do or da and a space or separator, since a cartão convênio is a payroll card that pays at the shops that take it, so 'Número do cartão do convênio', a health plan's card, is ordinary and 'Número do cartão convênio' names a card's number. In German the exempt pattern matches a kind of card that isn't a payment card run into Karte or Karten and its number: Kunden, Geschenk, Gutschein, Mitglied, Mitglieds, Bonus, Treue, Vorteils, Rabatt, Punkte, Club, Klub, Payback, Bahn, Fahr, Eintritts, Dauer, Jahres, Monats, Wochen, Saison, SIM, Versicherten, Gesundheits, Krankenkassen, Studenten, Studierenden, Schüler, Bibliothek, Bibliotheks, Bücherei, Leser, Mensa, Park, Zutritts, Zugangs, Mitarbeiter, Dienst, Ausweis, Visiten, Post, Land, Speise, Ehrenamt, Ehrenamts, Freiwilligen, Jugend, Impf, Behinderten, Senioren, Patienten or Bürger ('Kundenkartennummer', 'Geschenkkarten-Nr.', 'Ehrenamtskartennummer'), and Nummer der, Ihrer, deiner or eurer before a word whose such kind runs into Karte ('Nummer Ihrer Kundenkarte'). Tank isn't such a kind, since a fuel card pays at the pump, so 'Tankkartennummer' names a card's number. The join pattern matches text that ends in a join: one or more conjunctions (or, and, German's oder, und and bzw, &, +, / or a comma), each followed only by spaces or separators (. _ - [ ]), then at most one article (a, an, the, your or any) followed by spaces or separators. The article pattern matches such an article, or nothing. The exempt name pattern matches spaces or separators, then a name, the text up to its first conjunction, then that conjunction and each one right after it, each followed only by spaces or separators, when the name is exempt: when it ends in an exempt name, or holds neither card nor cc and ends in an identifier's number, followed only by spaces or separators. So the text before a match keeps it when it ends in a join and one of its names, its text before its first join and between one join and the next, isn't exempt. An exempt name is one of the exempt pattern's qualifiers or the name of an ID document (passport, license, licence, permit, DL or SSN), a contact (name, phone, telephone, mobile, email or username), a checkout code (promo, promotional, coupon, voucher or certificate) or a barcode, alone or followed by card, code or address, and then by a number or code (number, num, no, code or #) or not. An identifier's number is a letter or digit, then number, num or no after one or more spaces or separators, or # or ID right after it or after spaces or separators, as in 'Account number', 'A-number', 'Order no.', 'Account#' and 'ICCID'. Or, and, oder, und and bzw count only with no letter or digit right before or after them, an article and an exempt name only with none right before them, and cc only with no letter right before or after it. The join pattern reads the text before the match, which an or or an and right before the match ends, while the exempt name pattern reads the form, where a letter right after an or or an and makes it no conjunction, so a match right after an or or an and with nothing between them stays: 'Gift orgift card number' names a card's number. So the card number stays when a conjunction before it joins it to a name that isn't exempt: it stays in 'Card or gift card number', 'Card or eGift card number', 'Card or a gift card number', 'Payment or rewards card number', 'Card, gift or loyalty card number', 'Card or gift certificate or gift card number' and 'Card account number or gift card number', and not in 'Gift or loyalty card number', 'Gift, loyalty, or rewards card number', 'Gift card or library card number', 'Driver license or ID card number', 'Passport, residence permit or ID card number', 'Phone number or loyalty card number', 'Account number or rewards card number' or 'Gift card number and PIN'. German's conjunctions join so too: 'Kredit- oder Kundenkartennummer' names a card's number. The payment pattern matches a word for a payment card with no letter right before or after it: credit, debit, crédito, crédit, débito, débit, prepaid, CC, ATM, EBT, HSA or FSA, or one of the card networks Visa, Mastercard, Amex, American Express, Discover, Diners, JCB, UnionPay, Maestro, RuPay and Interac. It also matches Kredit, Debit, EC, Giro and Bank right before Karte, as German runs them into it (Kreditkarte, EC-Karte). Payment, bank and charge aren't payment words, since they also name a checkout's section. So a field that names a card number is ordinary only when the exempt pattern takes out each card number its values name and no value holds a payment word: giftCardNumber, payment[gift_card_number], payment[gift_card][number], 'Library card number', 'Gift card #', 'Gift card code', 'Clubcard number', 'ID card number', 'PAN card number' and 'Green card number' are ordinary fields, while giftCardCvv, 'Card #', cardCode, payment[cc_cid], a benefits card's number, 'Diners Club card number', 'Japan card number', 'Credit card or gift card number', creditOrGiftCardNumber, 'Visa gift card number', 'Green Dot card number', a field named giftCardNumber with the placeholder 'Card number', one named cardNumber with the aria-label 'Gift card number' and one with the id member and the placeholder 'Card number' stay card-named. A field whose label reads 'Credit card number' is card-named whatever its attributes say, and one whose label reads 'Gift card number' is ordinary when nothing else names a card number. A select labeled 'Credit or debit card' names no card number, so it isn't card-named. A card-named field is a secret field: it carries value_hidden and never its value, and a type into it, by element or with focused true, a select of it or a press of a key that edits text in it answers 403 password_field. A read frame lists at most elements_per_frame elements and text_per_frame characters of text. A host that places and reads frames apart from the page's own read gives them at most frames_phase_ms from the read's start; a frame that doesn't answer in time is listed unread, with box null.",
+  "limits": {
+    "frames_read": 5,
+    "elements_per_frame": 50,
+    "text_per_frame": 1000,
+    "frame_min_read_px": 32,
+    "frame_min_scale": 0.5,
+    "faint_opacity": 0.1,
+    "readable_spread": 0.5,
+    "readable_blur_px": 2,
+    "sample_grid": 5,
+    "frames_phase_ms": 2000,
+    "payment_frame_hosts": [
+      "stripe.com",
+      "braintreegateway.com",
+      "braintree-api.com",
+      "adyen.com",
+      "checkout.com",
+      "squareup.com",
+      "squarecdn.com",
+      "recurly.com",
+      "chargebee.com",
+      "spreedly.com",
+      "authorize.net",
+      "cybersource.com",
+      "worldpay.com",
+      "paddle.com",
+      "paypal.com",
+      "shopifycs.com",
+      "shopifyinc.com",
+      "pay.google.com",
+      "mollie.com",
+      "razorpay.com",
+      "nmi.com",
+      "klarna.com"
+    ],
+    "payment_frame_exempt": "^https://(js\\.stripe\\.com/v3/(pricing-table-app|buy-button-app|m-outer)-[0-9a-f]+\\.html|www\\.paypal\\.com/credit-presentment/smart/message)$",
+    "sign_in_frame_hosts": [
+      "accounts.google.com",
+      "appleid.apple.com",
+      "login.microsoftonline.com",
+      "login.live.com",
+      "facebook.com"
+    ],
+    "card_field_name": "(^|[^a-z0-9]|card|cc)(cvc2?|cvv2?|csc|cvn|ccv)([^a-z0-9]|$)|(?<!(?<![a-z0-9])post)(?<!(?<![a-z0-9])wild)(?<!(?<![a-z0-9])score)(?<!(?<![a-z0-9])dis)(?<!(?<![a-z0-9])pla)(?<!(?<![a-z0-9])time)(?<!(?<![a-z0-9])key)(?<!(?<![a-z0-9])flash)(?<!(?<![a-z0-9])scratch)(?<!(?<![a-z0-9])rail)(?<!(?<![a-z0-9])photo)card[\\s._\\[\\]-]*(numbers?|num|no|code|#)(?![a-z])|^(?![\\s\\S]*?cost[\\s._\\[\\]-]*cent(er|re))[\\s\\S]*?(^|[^a-z0-9])cc[\\s._\\[\\]-]*(numbers?|num|no|cid|#)(?![a-z])|(?<!(?<![a-z0-9])post)(?<!(?<![a-z0-9])wild)(?<!(?<![a-z0-9])score)(?<!(?<![a-z0-9])dis)(?<!(?<![a-z0-9])pla)(?<!(?<![a-z0-9])time)(?<!(?<![a-z0-9])key)(?<!(?<![a-z0-9])flash)(?<!(?<![a-z0-9])scratch)(?<!(?<![a-z0-9])rail)(?<!(?<![a-z0-9])photo)card[\\s._\\[\\]-]*(verification|(security[\\s._\\[\\]-]*code|c[oó]d(igo)?[\\s._\\[\\]-]*(de[\\s._\\[\\]-]*)?(seguridad|seguran[cç]a)|code[\\s._\\[\\]-]*(de[\\s._\\[\\]-]*)?s[eé]curit[eé]|codice[\\s._\\[\\]-]*(di[\\s._\\[\\]-]*)?sicurezza|sicherheits[\\s._\\[\\]-]*(code|nummer)))|verification[\\s._\\[\\]-]*value|^(?![\\s\\S]*?(^|[.!?]\\s)(?=((?![.!?]\\s)[\\s\\S])*(security[\\s._\\[\\]-]*code|c[oó]d(igo)?[\\s._\\[\\]-]*(de[\\s._\\[\\]-]*)?(seguridad|seguran[cç]a)|code[\\s._\\[\\]-]*(de[\\s._\\[\\]-]*)?s[eé]curit[eé]|codice[\\s._\\[\\]-]*(di[\\s._\\[\\]-]*)?sicurezza|sicherheits[\\s._\\[\\]-]*(code|nummer)))((?![.!?]\\s)[\\s\\S])*(?<![a-z])(sent|texted|e[\\s._\\[\\]-]*mailed|sms|authenticator|captcha|gate|building|enviad[oa]s?|enviamos|enviaremos|envi[oó]|autenticador|edificio|port[oó]n|port[aã]o|pr[eé]dio|gesendet|geschickt|zugesandt|zugeschickt|geb(ä|ae)ude|envoy[eé]e?s?|envoyons|enverrons|authentificat(eur|ion)|b[aâ]timent|immeuble|portail|inviat[oaie]|inviamo|invieremo|autenticatore|cancello)(?![a-z]))[\\s\\S]*?(security[\\s._\\[\\]-]*code|c[oó]d(igo)?[\\s._\\[\\]-]*(de[\\s._\\[\\]-]*)?(seguridad|seguran[cç]a)|code[\\s._\\[\\]-]*(de[\\s._\\[\\]-]*)?s[eé]curit[eé]|codice[\\s._\\[\\]-]*(di[\\s._\\[\\]-]*)?sicurezza|sicherheits[\\s._\\[\\]-]*(code|nummer))|(?<![a-z0-9\\u00c0-\\u024f])(n[uú]m([eé]ro)?|nro|nr|n\\.?[º°]|no\\.|n\\.)[\\s._\\[\\]-]*((de|do|da|di|del|della|dello|dell|du|des)(?![a-z0-9\\u00c0-\\u024f])[\\s._\\[\\]-]*|d['’][\\s._\\[\\]-]*)?((la|el|le|tu|su|seu|sua|votre|ta|tua|vostra|vuestra)(?![a-z0-9\\u00c0-\\u024f])[\\s._\\[\\]-]*)?(tarjetas?|cart[aã]o|cart[õo]es|cartes?|carta)(?![a-z0-9\\u00c0-\\u024f])|(?<![a-z0-9\\u00c0-\\u024f])(tarjetas?|cart[aã]o|cart[õo]es|cartes?|carta)(?![a-z0-9\\u00c0-\\u024f])[\\s._\\[\\]-]*((de|do|da|di|del|della|dello|dell|du|des)(?![a-z0-9\\u00c0-\\u024f])[\\s._\\[\\]-]*|d['’][\\s._\\[\\]-]*)?(n[uú]m([eé]ro)?|nro|nr|n\\.?[º°])(?![a-z0-9\\u00c0-\\u024f])|karten?[\\s._\\[\\]-]*(nummern?|nr|no)(?![a-z0-9\\u00c0-\\u024f])|(?<![a-z0-9\\u00c0-\\u024f])nummer[\\s._\\[\\]-]+(der|ihrer|deiner|eurer)[\\s._\\[\\]-]+[a-z\\u00c0-\\u024f]*karte(?![a-z0-9\\u00c0-\\u024f])|pr(ü|ue|u)fnummer|karten?[\\s._\\[\\]-]*pr(ü|ue|u)f(ziffer|code)|(?<![a-z0-9\\u00c0-\\u024f])cryptogramme",
+    "card_field_exempt": "(((?<![a-z0-9])e[\\s._\\[\\]-]*)?gift|loyalty|rewards?|club|points|discount|library|members?(hip)?|insurance|health([\\s._\\[\\]-]*(care|plan))?|medical|medicare|medicaid|prescription|(?<![a-z0-9])rx|vaccin(e|ation)s?|immuni[sz]ation|disabilit(y|ies)|volunteers?|youth|concession|pension|seniors?|student|transit|sim|national[\\s._\\[\\]-]*id|identity|identification|(?<![a-z0-9])id|green|residen(t|ce|cy)|social[\\s._\\[\\]-]*security|aadhaa?r|(?<![a-z0-9])pan|citizen(ship)?|voter|(?<![a-z0-9])bus|(?<![a-z0-9])clipper|(?<![a-z0-9])oyster|(?<![a-z0-9])top[\\s._\\[\\]-]*up|(?<![a-z0-9])campus|(?<![a-z0-9])access|(?<![a-z0-9])badge|(?<![a-z0-9])key|(?<![a-z0-9])services?|(?<![a-z0-9])fl[yi]er|(?<![a-z0-9])ff|(?<![a-z0-9])permit|(?<![a-z0-9])ration|(?<![a-z0-9])job|(?<![a-z0-9])ehic|(?<![a-z0-9])ayushman|(?<![a-z0-9])nectar|(?<![a-z0-9])advantage|(?<![a-z0-9])payback|emp(loyee)?[\\s._\\[\\]-]*id|(?<![a-z0-9])last[\\s._\\[\\]-]*(4|four)[\\s._\\[\\]-]*(digits?[\\s._\\[\\]-]*)?(of[\\s._\\[\\]-]*)?((the|your)[\\s._\\[\\]-]*)?)([\\s._\\[\\]-]*id)?[\\s._\\[\\]-]*card[\\s._\\[\\]-]*((numbers?|num|no|code|#)|(security[\\s._\\[\\]-]*code|c[oó]d(igo)?[\\s._\\[\\]-]*(de[\\s._\\[\\]-]*)?(seguridad|seguran[cç]a)|code[\\s._\\[\\]-]*(de[\\s._\\[\\]-]*)?s[eé]curit[eé]|codice[\\s._\\[\\]-]*(di[\\s._\\[\\]-]*)?sicurezza|sicherheits[\\s._\\[\\]-]*(code|nummer)))(?![a-z])|(?<![a-z0-9\\u00c0-\\u024f])(n[uú]m([eé]ro)?|nro|nr|n\\.?[º°]|no\\.|n\\.)[\\s._\\[\\]-]*((de|do|da|di|del|della|dello|dell|du|des)(?![a-z0-9\\u00c0-\\u024f])[\\s._\\[\\]-]*|d['’][\\s._\\[\\]-]*)?((la|el|le|tu|su|seu|sua|votre|ta|tua|vostra|vuestra)(?![a-z0-9\\u00c0-\\u024f])[\\s._\\[\\]-]*)?(tarjetas?|cart[aã]o|cart[õo]es|cartes?|carta)(?![a-z0-9\\u00c0-\\u024f])[\\s._\\[\\]-]*((de|do|da|di|del|della|dello|dell|du|des)(?![a-z0-9\\u00c0-\\u024f])[\\s._\\[\\]-]*|d['’][\\s._\\[\\]-]*)?((la|el|le|lo)(?![a-z0-9\\u00c0-\\u024f])[\\s._\\[\\]-]*)?(regalo|presente|cadeau|fidelidad|fideliza(ci[oó]n|[cç][aã]o)|fidelidade|fid[eé]lit[eé]|fedelt[aà]|puntos|pontos|points|punti|vantaggi|s[oó]cios?|miembros?|membros?|membres?|adh[eé]rent|bibliotecas?|biblioth[eè]que|transport(es?|s)?|trasport[oi]|navigo|sube|bip|estudiantes?|estudante|[eé]tudiants?|studente|universitari[oa]|sanitari[oa]|salud|sa[uú]de|nacional[\\s._\\[\\]-]*de[\\s._\\[\\]-]*sa[uú]de|seguro|vitale|mutuelle|sant[eé]|assurance|salute|assicurazione|(nazionale|regionale)[\\s._\\[\\]-]*dei[\\s._\\[\\]-]*servizi|(?<=(do|[aã]o)[\\s._\\[\\]-])sus|identidad|identidade|identit[eé]|identit[aà]|cidad[aã]o|residencia|resid[eê]ncia|s[eé]jour|r[eé]siden(t|ce)|soggiorno|[eé]lecteur|[eé]lectorale|elettorale|embarque|embarquement|imbarco|profesional|professionnelle|sim|visita|visite|grise|circulaci[oó]n|circolazione|propiedad|descuento|desconto|r[eé]duction|sconto|empleado|funcion[aá]rio|employ[eé]|dipendente|abono|abonad[oa]|abonnement|vacunaci[oó]n|vacunas?|vacina[cç][aã]o|vacinas?|vaccinations?|vaccinazion[ei]|vaccinal[ei]|(?<=d[oa][\\s._\\[\\]-])conv[eê]nio|plano[\\s._\\[\\]-]*de[\\s._\\[\\]-]*sa[uú]de|obra[\\s._\\[\\]-]*social|tiers[\\s._\\[\\]-]*payant|m[eé]dic(a|o|ale?)s?|discapacidad|minusval[ií]a|(pessoa[\\s._\\[\\]-]*com[\\s._\\[\\]-]*)?defici[eê]ncia|mobilit[eé][\\s._\\[\\]-]*inclusion|invalidit[eéaà]|handicap|(europea[\\s._\\[\\]-]*(della[\\s._\\[\\]-]*)?)?disabilit[aà]|volunt[aá]ri(o|a|ado)s?|b[eé]n[eé]vol(es?|at)|volontari(ato?|[oa])?|j[oó]venes|joven|juventud|jovem|jovens|juventude|jeunes?|jeunesse|giovan[ie]|giovent[uù]|jubilad[oa]s?|pensionistas?|mayores|tercera[\\s._\\[\\]-]*edad|aposentad[oa]s?|idos[oa]s?|melhor[\\s._\\[\\]-]*idade|retrait[eé]e?s?|s[eé]niors?|pensionat[oi]|anzian[oi]|ciudadan[oa]s?|citoyen(ne)?s?|cittadin(o|a|i|anza)|acceso|acesso|acc[eè]s|accesso|recompensas?|r[eé]compenses?|premi)(?![a-z0-9\\u00c0-\\u024f])(?![\\s._\\[\\]-]*((o|u|ou|oppure|od)(?![a-z0-9\\u00c0-\\u024f])|/)[\\s._\\[\\]-]*((de|do|da|di|del|della|dello|dell|du|des)(?![a-z0-9\\u00c0-\\u024f])[\\s._\\[\\]-]*|d['’][\\s._\\[\\]-]*)?((la|el|le|tu|su|seu|sua|votre|ta|tua|vostra|vuestra)(?![a-z0-9\\u00c0-\\u024f])[\\s._\\[\\]-]*)?(banc[aá]ri[oa]|bancaire|(tarjetas?|cart[aã]o|cart[õo]es|cartes?|carta)(?![a-z0-9\\u00c0-\\u024f])))|(kunden|geschenk|gutschein|mitglieds?|bonus|treue|vorteils|rabatt|punkte|club|klub|payback|bahn|fahr|eintritts|dauer|jahres|monats|wochen|saison|sim|versicherten|gesundheits|krankenkassen|studenten|studierenden|sch(ü|ue)ler|bibliotheks?|b(ü|ue)cherei|leser|mensa|park|zutritts|zugangs|mitarbeiter|dienst|ausweis|visiten|post|land|speise|ehrenamts?|freiwilligen|jugend|impf|behinderten|senioren|patienten|b(ü|ue)rger)[\\s._\\[\\]-]*karten?[\\s._\\[\\]-]*(nummern?|nr|no)(?![a-z0-9\\u00c0-\\u024f])|(?<![a-z0-9\\u00c0-\\u024f])nummer[\\s._\\[\\]-]+(der|ihrer|deiner|eurer)[\\s._\\[\\]-]+[a-z\\u00c0-\\u024f]*?(kunden|geschenk|gutschein|mitglieds?|bonus|treue|vorteils|rabatt|punkte|club|klub|payback|bahn|fahr|eintritts|dauer|jahres|monats|wochen|saison|sim|versicherten|gesundheits|krankenkassen|studenten|studierenden|sch(ü|ue)ler|bibliotheks?|b(ü|ue)cherei|leser|mensa|park|zutritts|zugangs|mitarbeiter|dienst|ausweis|visiten|post|land|speise|ehrenamts?|freiwilligen|jugend|impf|behinderten|senioren|patienten|b(ü|ue)rger)[\\s._\\[\\]-]*karte(?![a-z0-9\\u00c0-\\u024f])",
+    "card_field_join": "^([\\s\\S]*[^&+/,\\s._\\[\\]-](?<!(?<![a-z0-9])or)(?<!(?<![a-z0-9])and)(?<!(?<![a-z0-9])oder)(?<!(?<![a-z0-9])und)(?<!(?<![a-z0-9])bzw))?[\\s._\\[\\]-]*(((?<![a-z0-9])(or|and|oder|und|bzw)(?![a-z0-9])|[&+/,])[\\s._\\[\\]-]*)+((?<![a-z0-9])(a|an|the|your|any)[\\s._\\[\\]-]+)?$",
+    "card_field_exempt_name": "[\\s._\\[\\]-]*(?![\\s._\\[\\]-])(?=(((?!((?<![a-z0-9])(or|and|oder|und|bzw)(?![a-z0-9])|[&+/,]))[\\s\\S])*(?<![a-z0-9])((((?<![a-z0-9])e[\\s._\\[\\]-]*)?gift|loyalty|rewards?|club|points|discount|library|members?(hip)?|insurance|health([\\s._\\[\\]-]*(care|plan))?|medical|medicare|medicaid|prescription|(?<![a-z0-9])rx|vaccin(e|ation)s?|immuni[sz]ation|disabilit(y|ies)|volunteers?|youth|concession|pension|seniors?|student|transit|sim|national[\\s._\\[\\]-]*id|identity|identification|(?<![a-z0-9])id|green|residen(t|ce|cy)|social[\\s._\\[\\]-]*security|aadhaa?r|(?<![a-z0-9])pan|citizen(ship)?|voter|(?<![a-z0-9])bus|(?<![a-z0-9])clipper|(?<![a-z0-9])oyster|(?<![a-z0-9])top[\\s._\\[\\]-]*up|(?<![a-z0-9])campus|(?<![a-z0-9])access|(?<![a-z0-9])badge|(?<![a-z0-9])key|(?<![a-z0-9])services?|(?<![a-z0-9])fl[yi]er|(?<![a-z0-9])ff|(?<![a-z0-9])permit|(?<![a-z0-9])ration|(?<![a-z0-9])job|(?<![a-z0-9])ehic|(?<![a-z0-9])ayushman|(?<![a-z0-9])nectar|(?<![a-z0-9])advantage|(?<![a-z0-9])payback|emp(loyee)?[\\s._\\[\\]-]*id|(?<![a-z0-9])last[\\s._\\[\\]-]*(4|four)[\\s._\\[\\]-]*(digits?[\\s._\\[\\]-]*)?(of[\\s._\\[\\]-]*)?((the|your)[\\s._\\[\\]-]*)?)|(passport|licen[cs]e|permit|dl|ssn|name|(tele)?phone|mobile|e[\\s._\\[\\]-]*mail|user[\\s._\\[\\]-]*name|promo(tion(al)?)?|coupon|voucher|certificate|bar[\\s._\\[\\]-]*code))([\\s._\\[\\]-]*(card|code|address))?([\\s._\\[\\]-]*(numbers?|num|no|code|#))?|((?!((?<![a-z0-9])(or|and|oder|und|bzw)(?![a-z0-9])|[&+/,])|card|(?<![a-z])cc(?![a-z]))[\\s\\S])*[a-z0-9]([\\s._\\[\\]-]+(numbers?|num|no)|[\\s._\\[\\]-]*(#|id)))[\\s._\\[\\]-]*((?<![a-z0-9])(or|and|oder|und|bzw)(?![a-z0-9])|[&+/,]))((?!((?<![a-z0-9])(or|and|oder|und|bzw)(?![a-z0-9])|[&+/,]))[\\s\\S])*(((?<![a-z0-9])(or|and|oder|und|bzw)(?![a-z0-9])|[&+/,])[\\s._\\[\\]-]*)+",
+    "card_field_article": "^((?<![a-z0-9])(a|an|the|your|any)[\\s._\\[\\]-]+)?$",
+    "card_field_apart": "(?<![a-z0-9])pan[\\s._\\[\\]-]*card",
+    "card_field_payment": "(?<![a-z])(credit|debit|cr[eé]dito|crédit|d[eé]bito|débit|prepaid|cc|atm|ebt|hsa|fsa|visa|master[\\s._-]*card|am[\\s._-]*ex|american[\\s._-]*express|discover|diners|jcb|union[\\s._-]*pay|maestro|ru[\\s._-]*pay|interac)(?![a-z])|(?<![a-z])(kredit|debit|ec|giro|bank)(?=[\\s._-]*karte)",
+    "card_field_word_breaks": [
+      "([a-z0-9])(?=[A-Z])",
+      "([A-Z])(?=[A-Z][a-z])"
+    ],
+    "card_field_attributes": [
+      "name",
+      "id",
+      "aria-label",
+      "placeholder",
+      "labels",
+      "aria-labelledby"
+    ],
+    "card_field_skipped_types": [
+      "checkbox",
+      "radio",
+      "button",
+      "submit",
+      "reset",
+      "image",
+      "file",
+      "range",
+      "color",
+      "hidden"
+    ],
+    "card_field_exact_names": [
+      "pan"
+    ],
+    "card_field_exact_exempt": "^(?![\\s\\S]*?((?<!(?<![a-z0-9])pan)(?<!(?<![a-z0-9])pan[\\s._\\[\\]-])card|(?<!पैन)(?<!पैन[\\s._\\[\\]-])कार्ड|(?<![a-z0-9\\u00c0-\\u024f])(tarjetas?|cart[aã]o|cart[õo]es|cartes?|carta)(?![a-z0-9\\u00c0-\\u024f])|karte|primary[\\s._\\[\\]-]*account|क्रेडिट|डेबिट|(?<![0-9x•*])[0-9x•*]{4}([\\s-]?[0-9x•*]{4,6}){2}[\\s-]?[0-9x•*]{1,5}))[\\s\\S]*?((?<![a-z0-9])(pan[\\s._\\[\\]-]*card|aadhaa?r|itr|permanent[\\s._\\[\\]-]*account[\\s._\\[\\]-]*(number|no)|income[\\s._\\[\\]-]*tax|[a-z]{5}[0-9]{4}[a-z])(?![a-z0-9])|(?<![\\u0900-\\u097f])(पैन|स्थायी\\s*खाता\\s*संख्या|आयकर)(?![\\u0900-\\u097f]))"
+  },
   "examples": {
     "a sign-in page with a check frame": {
       "where": "GET /sessions/{id}/page",
@@ -66,11 +145,6 @@
             "disabled": true
           },
           {
-            "id": 9,
-            "role": "clickable",
-            "name": "Widget containing a Cloudflare security challenge"
-          },
-          {
             "id": 10,
             "role": "link",
             "name": "Forgot password?",
@@ -91,7 +165,29 @@
             "host": "challenges.cloudflare.com",
             "kind": "cloudflare"
           }
-        ]
+        ],
+        "focus_on": {
+          "kind": "frame",
+          "frame": 0
+        },
+        "frames": [
+          {
+            "url": "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/turnstile",
+            "read": false,
+            "box": {
+              "x": 362,
+              "y": 420,
+              "width": 300,
+              "height": 65
+            },
+            "at": {
+              "x": 362,
+              "y": 420
+            },
+            "secret": false
+          }
+        ],
+        "unlisted_secret_frame": false
       }
     },
     "a page with no check": {
@@ -126,7 +222,2326 @@
         ],
         "truncated": true,
         "text": "Your cart. 1 item. Total $999.",
-        "challenges": []
+        "challenges": [],
+        "focus_on": {
+          "kind": "unlisted",
+          "picks": true
+        },
+        "frames": [],
+        "unlisted_secret_frame": false
+      }
+    },
+    "a page with a frame": {
+      "where": "GET /sessions/{id}/page",
+      "kind": "response",
+      "status": 200,
+      "body": {
+        "url": "https://news.example.test/article",
+        "title": "Article",
+        "scroll": {
+          "y": 1200,
+          "height": 5200,
+          "viewport": 800
+        },
+        "elements": [
+          {
+            "id": 1,
+            "role": "link",
+            "name": "Home"
+          },
+          {
+            "id": 2,
+            "role": "button",
+            "name": "Share"
+          }
+        ],
+        "truncated": false,
+        "text": "… Sign up below for the weekly digest.",
+        "challenges": [],
+        "focus": "7D0E2B9A41C3:118",
+        "focus_on": {
+          "kind": "frame",
+          "frame": null
+        },
+        "frames": [
+          {
+            "url": "https://forms.example.test/newsletter",
+            "read": true,
+            "box": {
+              "x": 112,
+              "y": 300,
+              "width": 560,
+              "height": 180
+            },
+            "at": {
+              "x": 112,
+              "y": 1500
+            },
+            "secret": false,
+            "elements": [
+              {
+                "role": "textbox",
+                "name": "Email"
+              },
+              {
+                "role": "button",
+                "name": "Subscribe"
+              }
+            ],
+            "text": "Get the weekly digest. Email Subscribe",
+            "truncated": false
+          },
+          {
+            "url": "https://js.stripe.com/v3/elements-inner-card",
+            "read": false,
+            "box": {
+              "x": 112,
+              "y": 520,
+              "width": 560,
+              "height": 44
+            },
+            "at": {
+              "x": 112,
+              "y": 1720
+            },
+            "secret": true
+          },
+          {
+            "url": "https://poll.example.test/vote",
+            "read": true,
+            "box": {
+              "x": 112,
+              "y": 580,
+              "width": 560,
+              "height": 200
+            },
+            "at": {
+              "x": 112,
+              "y": 1780
+            },
+            "secret": false,
+            "elements": [
+              {
+                "role": "combobox",
+                "name": "Country",
+                "options": [
+                  "Mexico",
+                  "Canada"
+                ]
+              },
+              {
+                "role": "checkbox",
+                "name": "Email me the results"
+              },
+              {
+                "role": "button",
+                "name": "Vote"
+              }
+            ],
+            "text": "Reader poll. Where do you read us from? Email me the results Vote",
+            "truncated": true
+          },
+          {
+            "url": "https://comments.example.test/thread",
+            "read": false,
+            "box": {
+              "x": 112,
+              "y": 900,
+              "width": 560,
+              "height": 400
+            },
+            "at": {
+              "x": 112,
+              "y": 2100
+            },
+            "offscreen": true,
+            "secret": false
+          },
+          {
+            "url": "about:srcdoc",
+            "read": false,
+            "box": null
+          }
+        ],
+        "unlisted_secret_frame": false
+      }
+    },
+    "a checkout page with a card field named card_number": {
+      "where": "GET /sessions/{id}/page",
+      "kind": "response",
+      "status": 200,
+      "body": {
+        "url": "https://shop.example.test/checkout",
+        "title": "Checkout",
+        "scroll": {
+          "y": 0,
+          "height": 1600,
+          "viewport": 800
+        },
+        "elements": [
+          {
+            "id": 1,
+            "role": "textbox",
+            "name": "Email",
+            "value": "ada@example.test"
+          },
+          {
+            "id": 2,
+            "role": "textbox",
+            "name": "Name on card",
+            "value": "Ada Example"
+          },
+          {
+            "id": 3,
+            "role": "textbox",
+            "name": "Card",
+            "value_hidden": true
+          },
+          {
+            "id": 4,
+            "role": "button",
+            "name": "Pay $42.00"
+          }
+        ],
+        "truncated": false,
+        "text": "Checkout. Pay $42.00.",
+        "challenges": [],
+        "focus_on": {
+          "kind": "none"
+        },
+        "frames": [],
+        "unlisted_secret_frame": false
+      }
+    },
+    "a checkout whose card number sits in another frame": {
+      "where": "GET /sessions/{id}/page",
+      "kind": "response",
+      "status": 200,
+      "body": {
+        "url": "https://shop.example.test/checkout",
+        "title": "Checkout",
+        "scroll": {
+          "y": 0,
+          "height": 1600,
+          "viewport": 800
+        },
+        "elements": [
+          {
+            "id": 1,
+            "role": "textbox",
+            "name": "Name on card",
+            "value": "Ada Example"
+          },
+          {
+            "id": 2,
+            "role": "textbox",
+            "name": "ZIP code"
+          },
+          {
+            "id": 3,
+            "role": "button",
+            "name": "Pay $42.00"
+          }
+        ],
+        "truncated": false,
+        "text": "Checkout. Card details. Pay $42.00.",
+        "challenges": [],
+        "focus_on": {
+          "kind": "frame",
+          "frame": 1
+        },
+        "frames": [
+          {
+            "url": "https://secure.shop.example.test/payments/card",
+            "read": false,
+            "box": {
+              "x": 112,
+              "y": 260,
+              "width": 560,
+              "height": 44
+            },
+            "at": {
+              "x": 112,
+              "y": 260
+            },
+            "secret": true
+          },
+          {
+            "url": "https://pay.shop.example.test/embed",
+            "read": true,
+            "box": {
+              "x": 112,
+              "y": 330,
+              "width": 560,
+              "height": 120
+            },
+            "at": {
+              "x": 112,
+              "y": 330
+            },
+            "secret": true,
+            "elements": [
+              {
+                "role": "textbox",
+                "name": "Billing ZIP code"
+              }
+            ],
+            "text": "Card details Billing ZIP code",
+            "truncated": false
+          },
+          {
+            "url": "https://ads.example.test/banner",
+            "read": false,
+            "box": {
+              "x": 112,
+              "y": 700,
+              "width": 560,
+              "height": 90
+            },
+            "at": {
+              "x": 112,
+              "y": 700
+            },
+            "secret": false
+          }
+        ],
+        "unlisted_secret_frame": false
+      }
+    },
+    "a checkout read while its card option is collapsed": {
+      "where": "GET /sessions/{id}/page",
+      "kind": "response",
+      "status": 200,
+      "body": {
+        "url": "https://shop.example.test/checkout",
+        "title": "Checkout",
+        "scroll": {
+          "y": 0,
+          "height": 1400,
+          "viewport": 800
+        },
+        "elements": [
+          {
+            "id": 1,
+            "role": "textbox",
+            "name": "Email",
+            "value": "ada@example.test"
+          },
+          {
+            "id": 2,
+            "role": "textbox",
+            "name": "ZIP code"
+          },
+          {
+            "id": 3,
+            "role": "radio",
+            "name": "PayPal",
+            "checked": true,
+            "context": "Payment"
+          },
+          {
+            "id": 4,
+            "role": "radio",
+            "name": "Card",
+            "checked": false,
+            "context": "Payment"
+          },
+          {
+            "id": 5,
+            "role": "button",
+            "name": "Pay $42.00"
+          }
+        ],
+        "truncated": false,
+        "text": "Checkout. Email ZIP code Payment PayPal Card Pay $42.00.",
+        "challenges": [],
+        "focus_on": {
+          "kind": "element",
+          "element": 3
+        },
+        "frames": [],
+        "unlisted_secret_frame": true
+      }
+    },
+    "values that name a field for a card": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": true,
+        "values": [
+          "cardnumber",
+          "card_number",
+          "card-number",
+          "card.number",
+          "CardNumber",
+          "card number",
+          "cardnum",
+          "card_num",
+          "cardNo",
+          "card_no",
+          "ccnum",
+          "cc_num",
+          "cc-num",
+          "cc_number",
+          "cc-number",
+          "cvc",
+          "CVC",
+          "cvv",
+          "CVV",
+          "cvv2",
+          "card_cvc",
+          "cardCvc",
+          "card-cvv",
+          "cc_cvv",
+          "cc-csc",
+          "billing_cvv2",
+          "cvv_code",
+          "csc",
+          "security_code",
+          "securityCode",
+          "Card number",
+          "Card Number",
+          "Security code",
+          "CVC / CVV",
+          "cardNumberInput",
+          "CardNumberTextBox",
+          "ctl00_Main_CardNumberTextBox",
+          "ccNumberInput",
+          "creditCardNumberInput",
+          "cardNumberField",
+          "cardNumbers",
+          "cvvInput",
+          "txtCVV",
+          "CVVCode",
+          "CCNumber",
+          "creditCardNumber",
+          "prepaidCardNumber",
+          "storeCardNumber",
+          "fleetCardNumber",
+          "businessCardNumber",
+          "debitCardNumber",
+          "giftCardCvv",
+          "paymentCardNumber",
+          "virtualCardNumber",
+          "corporateCardNumber",
+          "bankCardNumber",
+          "chargeCardNumber",
+          "purchasingCardNumber",
+          "procurementCardNumber",
+          "travelCardNumber",
+          "visaCardNumber",
+          "mastercardNumber",
+          "amexCardNumber",
+          "discoverCardNumber",
+          "dinersClubCardNumber",
+          "Diners Club card number",
+          "jcbCardNumber",
+          "unionPayCardNumber",
+          "maestroCardNumber",
+          "ebtCardNumber",
+          "EBT card number",
+          "HSA card number",
+          "hsaCardNumber",
+          "FSA card number",
+          "fsaCardNumber",
+          "FSA/HSA benefits card number",
+          "Benefits card number",
+          "benefitsCardNumber",
+          "Transit benefits card number",
+          "Credit card or gift card number",
+          "Credit/Gift Card Number",
+          "Credit, debit or gift card number",
+          "Visa, Mastercard or gift card number",
+          "creditOrGiftCardNumber",
+          "Payment or rewards card number",
+          "Gift card or credit card number",
+          "Visa gift card number",
+          "Green Dot card number",
+          "greenDotCardNumber",
+          "Citizens Bank card number",
+          "Direct Express card number",
+          "ATM card number",
+          "RuPay card number",
+          "Interac card number",
+          "visaGiftCardNumber",
+          "Mastercard gift card number",
+          "prepaidGiftCardNumber",
+          "AmExGiftCardNumber",
+          "RuPayGiftCardNumber",
+          "Amex Green Card number",
+          "ATM card or gift card number",
+          "CC or gift card number",
+          "ccOrGiftCardNumber",
+          "RuPay or gift card number",
+          "Interac or gift card number",
+          "Passport, visa or ID card number",
+          "Card or gift card number",
+          "Bank card or gift card number",
+          "Store card / gift card number",
+          "Card/Gift card number",
+          "cardOrGiftCardNumber",
+          "card_or_gift_card_number",
+          "Store and loyalty card number",
+          "Payment & gift card number",
+          "Card + gift card number",
+          "Store card, gift card number",
+          "Card, gift or loyalty card number",
+          "Store card, gift card or loyalty card number",
+          "Card or eGift card number",
+          "Card or e-gift card number",
+          "Payment card or eGift card number",
+          "paymentCardOrEgiftCardNumber",
+          "payment[card_or_egift_card_number]",
+          "cardOrEGiftCardNumber",
+          "Card or eGift or loyalty card number",
+          "Card or a gift card number",
+          "Card or an eGift card number",
+          "Card or your gift card number",
+          "Card or the gift card number",
+          "cardOrAGiftCardNumber",
+          "Card or a gift or loyalty card number",
+          "Card and/or gift card number",
+          "Card or license or ID card number",
+          "Card or any gift card number",
+          "Card #",
+          "Card#",
+          "Credit card #",
+          "CC #",
+          "cc#",
+          "Card / gift card #",
+          "Card or gift certificate or gift card number",
+          "Card, gift certificate or gift card number",
+          "Card, gift voucher or gift card number",
+          "Card or gift voucher or gift card number",
+          "Card, gift voucher, or gift card number",
+          "Bank card, gift certificate or gift card number",
+          "Store card, gift certificate or gift card number",
+          "Card, e-voucher or gift card number",
+          "Card or mobile phone or gift card number",
+          "Card or store loyalty or gift card number",
+          "Card or student ID or library card number",
+          "Card, gift certificate, or eGift card number",
+          "cardOrGiftCertificateOrGiftCardNumber",
+          "Japan card number",
+          "Span card number",
+          "Company card number",
+          "Card number (PAN)",
+          "Card number or gift card number",
+          "Card no. or gift card number",
+          "Card account number or gift card number",
+          "Bank card account number or gift card number",
+          "cardAccountNumberOrGiftCardNumber",
+          "Number or gift card number",
+          "Platinum or gift card number",
+          "Casino or gift card number",
+          "Card, account number or rewards card number",
+          "CC number or gift card number",
+          "CC no. or gift card number",
+          "CC account number or gift card number",
+          "Credit card number or gift card number",
+          "Visa number or gift card number",
+          "Debit card no. or gift card no.",
+          "cvc2",
+          "card_cvc2",
+          "ccv",
+          "card_cvn",
+          "cvn",
+          "x_card_code",
+          "cc_no",
+          "ccNo",
+          "ccno",
+          "CC No.",
+          "payment[cc_cid]",
+          "credit_card[verification_value]",
+          "cardCode",
+          "Card code",
+          "Card verification number",
+          "card[number]",
+          "credit_card[number]",
+          "cc[number]",
+          "Card security code",
+          "Security code (CVV)",
+          "Security code (present on the back of your card)",
+          "Card or gift card code",
+          "Enter your card code",
+          "Promo code or card code",
+          "creditcardnumber",
+          "ccnumber",
+          "debitcardno",
+          "Credit card or giftcard number",
+          "Visa giftcard number",
+          "Card or giftcard number",
+          "Security code (3 digits). It is never sent to the merchant",
+          "Security code. We sent you a receipt by email",
+          "Security code. The 3 digits on the back of your card. Your receipt is emailed to you.",
+          "Security code. Card details are sent encrypted to your bank.",
+          "Card security code. It is never texted or emailed to you.",
+          "Card security code. Your security code is never texted or emailed.",
+          "txtcardnumber",
+          "inputcardnumber",
+          "billingcardnumber",
+          "ordercardnumber",
+          "custcardnumber",
+          "paycardno",
+          "onetimecardnumber",
+          "Client card number or username",
+          "Search members by name, email or card number",
+          "Store card number",
+          "Smart card number",
+          "smartcardnumber",
+          "OneCard number",
+          "AAdvantage card number",
+          "Card number (on the back of your bus pass)",
+          "Security code (check your email)",
+          "Security code from your email",
+          "Número de tarjeta",
+          "Número de la tarjeta",
+          "Número de tarjeta de crédito",
+          "Nº de tarjeta",
+          "Número de tu tarjeta",
+          "numeroTarjeta",
+          "num_tarjeta",
+          "Código de seguridad",
+          "Número do cartão",
+          "Número de cartão",
+          "Numero do cartao",
+          "numero_cartao",
+          "cartao_numero",
+          "Código de segurança",
+          "Kartennummer",
+          "Kreditkartennummer",
+          "Karten-Nr.",
+          "kartenNummer",
+          "Nummer Ihrer Kreditkarte",
+          "Kredit- oder Kundenkartennummer",
+          "Prüfnummer",
+          "Kartenprüfnummer",
+          "Kartenprüfziffer",
+          "Sicherheitscode",
+          "Numéro de carte",
+          "Numéro de la carte",
+          "Numéro de carte bancaire",
+          "N° de carte",
+          "numeroCarte",
+          "Cryptogramme visuel",
+          "Code de sécurité",
+          "Numero carta",
+          "Numero della carta",
+          "Numero di carta",
+          "numeroCarta",
+          "Codice di sicurezza",
+          "Número de tarjeta regalo o bancaria",
+          "Número de tarjeta de sus clientes",
+          "Número de tarjeta profesional o bancaria",
+          "Numéro de carte bancaire professionnelle",
+          "Tankkartennummer",
+          "Número do cartão convênio",
+          "Número de tarjeta joven o bancaria"
+        ]
+      }
+    },
+    "values that don't name a field for a card": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": false,
+        "values": [
+          "name",
+          "email",
+          "acc_number",
+          "account_number",
+          "account_no",
+          "access_code",
+          "cardholder_name",
+          "cardholder",
+          "card_type",
+          "cardnotes",
+          "gift_card_message",
+          "discount_code",
+          "promo_code",
+          "postal_code",
+          "zip_code",
+          "phone_number",
+          "order_number",
+          "invoice_no",
+          "recv_count",
+          "success_count",
+          "security_question",
+          "Name on card",
+          "Card holder name",
+          "Cc",
+          "cardholderName",
+          "cardNotes",
+          "cardNoteText",
+          "cardType",
+          "CardHolder",
+          "giftCardNumber",
+          "txtGiftCardNumber",
+          "ctl00_Main_GiftCardNumberTextBox",
+          "loyalty_card_number",
+          "Library card number",
+          "membershipCardNumber",
+          "insuranceCardNumber",
+          "nationalIdCardNumber",
+          "rewardsCardNumber",
+          "memberCardNo",
+          "health_card_number",
+          "Medicare card number",
+          "medicaidCardNumber",
+          "studentCardNumber",
+          "transitCardNum",
+          "simCardNumber",
+          "Credit or debit card",
+          "ID card number",
+          "Identity card number",
+          "Student ID card number",
+          "idCardNumber",
+          "id_card_number",
+          "ID Card No.",
+          "Visalia Library card number",
+          "Rediscover Rewards card number",
+          "Green card number",
+          "greenCardNumber",
+          "Permanent resident card number",
+          "Resident card number",
+          "Residence card number",
+          "residenceCardNumber",
+          "Residency card number",
+          "Social Security card number",
+          "socialSecurityCardNumber",
+          "Aadhaar card number",
+          "Aadhar card number",
+          "aadhaarCardNumber",
+          "Citizen card number",
+          "citizenCardNumber",
+          "Citizenship card number",
+          "Voter card number",
+          "voterCardNo",
+          "Voter ID card number",
+          "payment[gift_card_number]",
+          "paymentGiftCardNumber",
+          "payment_gift_card_number",
+          "checkout-payment-giftcard-number",
+          "Gift or loyalty card number",
+          "Gift/Loyalty card number",
+          "Gift card number and PIN",
+          "Gift card or library card number",
+          "Loyalty card or gift card number",
+          "Gift card number or loyalty card number",
+          "Gift, loyalty or rewards card number",
+          "giftOrLoyaltyCardNumber",
+          "Student ID or library card number",
+          "Membership & rewards card number",
+          "Vendor gift card number",
+          "Brand gift card number",
+          "eGift card number",
+          "e-gift card number",
+          "E-Gift Card No.",
+          "eGiftCardNumber",
+          "egift_card_number",
+          "Identification card number",
+          "State identification card number",
+          "identificationCardNumber",
+          "identification_card_number",
+          "Gift, loyalty, or rewards card number",
+          "Gift and/or loyalty card number",
+          "Gift card, or loyalty card number",
+          "Gift card, loyalty card, or rewards card number",
+          "Student ID number or library card number",
+          "Member number or rewards card number",
+          "Gift card / eGift card number",
+          "Gift card or eGift card number",
+          "eGift or loyalty card number",
+          "Gift or a loyalty card number",
+          "Enter a gift or loyalty card number",
+          "Driver's license or ID card number",
+          "Drivers license or ID card number",
+          "Driver license/ID card number",
+          "DL or ID card number",
+          "Driver license number or ID card number",
+          "Driver's license / identity card number",
+          "Driver license or identification card number",
+          "license_or_id_card_number",
+          "Passport or ID card number",
+          "Passport/ID card number",
+          "Passport or identity card number",
+          "Passport or national ID card number",
+          "Passport number or national ID card number",
+          "Passport card or ID card number",
+          "Passport no. or ID card no.",
+          "Residence permit or ID card number",
+          "Driving licence or identity card number",
+          "Phone number or loyalty card number",
+          "Mobile number or rewards card number",
+          "Email or loyalty card number",
+          "Email address or rewards card number",
+          "Username or library card number",
+          "Promo code or gift card number",
+          "Coupon or gift card number",
+          "Gift certificate or gift card number",
+          "Voucher code or gift card number",
+          "Driver license # or ID card number",
+          "Telephone or loyalty card number",
+          "Promotional code or gift card number",
+          "Discount code or gift card number",
+          "PAN card number",
+          "panCardNumber",
+          "pan_card_number",
+          "PAN Card No.",
+          "Gift card #",
+          "Loyalty card #",
+          "Library card#",
+          "PAN or Aadhaar card number",
+          "Oregon ID or library card number",
+          "Passport, residence permit or ID card number",
+          "Passport number, driver's license or ID card number",
+          "Gift card, mobile phone or loyalty card number",
+          "Email, mobile phone number or loyalty card number",
+          "Promo code, gift certificate or gift card number",
+          "Gift card or gift certificate or gift card number",
+          "Enter your gift, loyalty or rewards card number",
+          "Barcode or library card number",
+          "Library barcode or library card number",
+          "Bar code or library card number",
+          "Name or library card number",
+          "Last name or library card number",
+          "Name, email or loyalty card number",
+          "SSN or green card number",
+          "Account number or rewards card number",
+          "Policy number or insurance card number",
+          "Customer number or loyalty card number",
+          "Group number or insurance card number",
+          "A-number or green card number",
+          "USCIS number or green card number",
+          "Alien registration number or green card number",
+          "Voter registration number or voter card number",
+          "Account # or rewards card number",
+          "Account# or rewards card number",
+          "Order no. or gift card number",
+          "ICCID or SIM card number",
+          "MemberID or rewards card number",
+          "accountNumberOrRewardsCardNumber",
+          "account_number_or_rewards_card_number",
+          "Account number, phone or loyalty card number",
+          "Enter your account number or gift card number",
+          "Clubcard number",
+          "Club card number",
+          "clubCardNumber",
+          "Points card number",
+          "Discount card number",
+          "Medical card number",
+          "Health care card number",
+          "healthcareCardNumber",
+          "Prescription card number",
+          "Rx card number",
+          "rxCardNumber",
+          "Concession card number",
+          "Pension card number",
+          "Senior card number",
+          "Seniors card number",
+          "Gift card code",
+          "giftCardCode",
+          "gift_card_code",
+          "Loyalty card code",
+          "Verification code",
+          "verification_code",
+          "Enter the verification code",
+          "Enter the security code we sent",
+          "Enter the security code we texted you",
+          "Security code sent to your phone",
+          "We emailed you a security code",
+          "Security code (SMS)",
+          "Security code from your authenticator app",
+          "payment[gift_card][number]",
+          "Gift card code or loyalty card number",
+          "Club or points card number",
+          "Postcard code",
+          "Wildcard code",
+          "Scorecard number",
+          "discardCode",
+          "We sent a security code to your phone. Enter the security code below.",
+          "We emailed a security code to the address on file. Security code",
+          "Enter the security code from your authenticator app. Security codes expire after 30 seconds.",
+          "Security code sent by SMS. Didn't get a security code? Send a new one.",
+          "A security code was texted to the number ending in 42. Enter the security code to sign in.",
+          "Security code. We'll never ask for your security code by SMS or email.",
+          "placard number",
+          "Timecard number",
+          "Keycard number",
+          "Flashcard code",
+          "Scratchcard code",
+          "Railcard number",
+          "Bus card number",
+          "bus_card_number",
+          "Clipper card number",
+          "Oyster card number",
+          "oysterCardNumber",
+          "Top-up card number",
+          "Campus card number",
+          "Access card number",
+          "access_card_number",
+          "Badge card number",
+          "Key card number",
+          "BC Services Card number",
+          "Service card number",
+          "Frequent flyer card number",
+          "Frequent flier card number",
+          "ffCardNumber",
+          "Residence permit card number",
+          "Ration card number",
+          "rationCardNumber",
+          "MGNREGA job card number",
+          "EHIC card number",
+          "Ayushman card number",
+          "Nectar card number",
+          "Advantage Card number",
+          "Payback card number",
+          "Last 4 digits of your card number",
+          "Last four digits of the card number",
+          "last4CardNumber",
+          "memberIdCardNo",
+          "voterIdCardNumber",
+          "studentIdCardNumber",
+          "txtEmpIdCardNo",
+          "Gift card security code",
+          "giftCardSecurityCode",
+          "Building or gate security code",
+          "Gate code, security code, where to leave it",
+          "Cost center (CC #)",
+          "Cost centre CC no.",
+          "costCenterCcNumber",
+          "Photocard number",
+          "Número de la tarjeta regalo",
+          "Número de tarjeta de fidelización",
+          "Número de tarjeta sanitaria",
+          "Número de la tarjeta de transporte",
+          "Número de tarjeta de estudiante",
+          "Número de tarjeta de la biblioteca",
+          "numeroTarjetaRegalo",
+          "Tarjeta regalo",
+          "Titular de la tarjeta",
+          "Información de tarjeta",
+          "Número de cartera",
+          "Número de tarjeta regalo o correo electrónico",
+          "Te enviamos un código de seguridad por SMS",
+          "Número do cartão-presente",
+          "Número do Cartão de Cidadão",
+          "Número do cartão de fidelidade",
+          "Número do Cartão Nacional de Saúde",
+          "Cartão de cidadão",
+          "Nome no cartão",
+          "Digite o código de segurança enviado para o seu e-mail",
+          "Kundenkartennummer",
+          "Geschenkkarten-Nr.",
+          "Payback-Kartennummer",
+          "Mitgliedskartennummer",
+          "SIM-Kartennummer",
+          "Versichertenkartennummer",
+          "Kundenkarte",
+          "Karteninhaber",
+          "Nummer Ihrer Kundenkarte",
+          "ISBN-10-Prüfziffer",
+          "Bitte geben Sie den Prüfcode ein",
+          "Wir haben Ihnen einen Sicherheitscode per SMS gesendet",
+          "Numéro de carte cadeau",
+          "Numéro de carte de fidélité",
+          "Numéro de carte Vitale",
+          "N° de carte grise",
+          "Numéro de carte d'identité",
+          "Carte de fidélité",
+          "Titulaire de la carte",
+          "Saisissez le code de sécurité envoyé par SMS",
+          "Carte numérique",
+          "Numero carta regalo",
+          "Numero tessera fedeltà",
+          "Numero tessera sanitaria",
+          "Numero carta d'identità",
+          "Tessera",
+          "Numero della Carta Nazionale dei Servizi",
+          "Inserisci il codice di sicurezza che ti abbiamo inviato",
+          "Número de tarjeta de circulación",
+          "Número de la tarjeta de circulación",
+          "Número de tarjeta de propiedad",
+          "Número de tarjeta profesional",
+          "Número de tarjeta SUBE",
+          "Número de tarjeta Bip",
+          "Numéro de carte d'électeur",
+          "Numéro de carte électorale",
+          "Numéro de carte professionnelle",
+          "Numero della carta di circolazione",
+          "Numero carta elettorale",
+          "Número do cartão SUS",
+          "Número do Cartão do SUS",
+          "Nº do cartão SUS",
+          "Número de tarjeta de vacunación",
+          "Número do cartão do convênio",
+          "Numéro de carte mobilité inclusion",
+          "Ehrenamtskartennummer",
+          "Numero della Carta Giovani",
+          "Numero della Carta Giovani Nazionale",
+          "Número de tarjeta de vacunas",
+          "Número de tarjeta de discapacidad",
+          "Número de tarjeta de voluntario",
+          "Número de Tarjeta Joven",
+          "Número de la tarjeta de obra social",
+          "Número de tarjeta médica",
+          "Número de tarjeta de jubilado",
+          "Número de tarjeta ciudadana",
+          "Número de tarjeta de acceso",
+          "Número de tarjeta de recompensas",
+          "Número do cartão do plano de saúde",
+          "Número do cartão de vacinação",
+          "Número do Cartão Jovem",
+          "Número do cartão da pessoa com deficiência",
+          "Número do cartão de voluntário",
+          "Número do cartão do idoso",
+          "Número do cartão de acesso",
+          "Numéro de carte d'invalidité",
+          "Numéro de carte de tiers payant",
+          "Numéro de carte de bénévole",
+          "Numéro de carte jeune",
+          "Numéro de carte senior",
+          "Numéro de carte de vaccination",
+          "Numéro de carte d'accès",
+          "Numéro de carte de retraité",
+          "Numero della carta europea della disabilità",
+          "Numero della carta del volontario",
+          "Numero carta vaccinale",
+          "Numero della carta del cittadino",
+          "Numero carta di accesso",
+          "Numero carta medica",
+          "Jugendkartennummer",
+          "Impfkartennummer",
+          "Behindertenkartennummer",
+          "Seniorenkartennummer",
+          "Patientenkartennummer",
+          "Freiwilligenkartennummer",
+          "Bürgerkartennummer",
+          "Nummer Ihrer Ehrenamtskarte",
+          "Health plan card number",
+          "healthPlanCardNumber",
+          "Vaccination card number",
+          "Vaccine card number",
+          "vaccineCardNumber",
+          "Immunization card number",
+          "Immunisation card number",
+          "Disability card number",
+          "Volunteer card number",
+          "Youth card number"
+        ]
+      }
+    },
+    "a field named for a card only by two of its attributes together": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": true,
+        "attributes": {
+          "id": "card",
+          "aria-label": "Number"
+        }
+      }
+    },
+    "a field named pan": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": true,
+        "attributes": {
+          "name": "pan"
+        }
+      }
+    },
+    "a field whose id is PAN and whose placeholder shows a card number": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": true,
+        "attributes": {
+          "id": "PAN",
+          "placeholder": "1234 1234 1234 1234"
+        }
+      }
+    },
+    "a field named pan and labeled for a PAN card's number": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": false,
+        "attributes": {
+          "name": "pan",
+          "labels": "PAN card number"
+        }
+      }
+    },
+    "a field whose placeholder is pan": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": false,
+        "attributes": {
+          "placeholder": "pan"
+        }
+      }
+    },
+    "a KYC form's field named pan, labeled PAN, whose placeholder has a PAN's shape": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": false,
+        "attributes": {
+          "name": "pan",
+          "id": "pan",
+          "placeholder": "ABCDE1234F",
+          "labels": "PAN"
+        }
+      }
+    },
+    "a field named pan and labeled PAN alone": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": true,
+        "attributes": {
+          "name": "pan",
+          "labels": "PAN"
+        }
+      }
+    },
+    "a field named pan whose placeholder is PAN and whose label is Card": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": true,
+        "attributes": {
+          "name": "pan",
+          "placeholder": "PAN",
+          "labels": "Card"
+        }
+      }
+    },
+    "a field named pan and labeled for a permanent account number": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": false,
+        "attributes": {
+          "name": "pan",
+          "labels": "Permanent Account Number (PAN)"
+        }
+      }
+    },
+    "a field named pan and labeled for India's PAN in Hindi": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": false,
+        "attributes": {
+          "name": "pan",
+          "labels": "पैन नंबर"
+        }
+      }
+    },
+    "a field named pan on an income tax form": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": false,
+        "attributes": {
+          "name": "pan",
+          "aria-label": "PAN as per your income tax return"
+        }
+      }
+    },
+    "a checkout's field named pan and labeled Card": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": true,
+        "attributes": {
+          "name": "pan",
+          "id": "pan",
+          "placeholder": "•••• •••• •••• ••••",
+          "labels": "Card"
+        }
+      }
+    },
+    "a field named pan and labeled PAN whose placeholder shows a card number": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": true,
+        "attributes": {
+          "name": "pan",
+          "placeholder": "4111 1111 1111 1111",
+          "labels": "PAN"
+        }
+      }
+    },
+    "a field named pan and labeled for a card's PAN": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": true,
+        "attributes": {
+          "name": "pan",
+          "labels": "Card PAN"
+        }
+      }
+    },
+    "a field named pan and labeled for a primary account number": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": true,
+        "attributes": {
+          "name": "pan",
+          "labels": "PAN (primary account number)"
+        }
+      }
+    },
+    "a field named pan and labeled PAN whose aria-label names a debit card": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": true,
+        "attributes": {
+          "name": "pan",
+          "aria-label": "Debit card",
+          "labels": "PAN"
+        }
+      }
+    },
+    "a field named pan with two labels, PAN and Card": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": true,
+        "attributes": {
+          "name": "pan",
+          "id": "pan",
+          "labels": [
+            "PAN",
+            "Card"
+          ]
+        }
+      }
+    },
+    "a field named pan whose aria-labelledby names a PAN element and a Card element": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": true,
+        "attributes": {
+          "name": "pan",
+          "aria-labelledby": [
+            "PAN",
+            "Card"
+          ]
+        }
+      }
+    },
+    "a field named pan with two labels, PAN and Permanent Account Number": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": false,
+        "attributes": {
+          "name": "pan",
+          "id": "pan",
+          "labels": [
+            "PAN",
+            "Permanent Account Number"
+          ]
+        }
+      }
+    },
+    "a field whose aria-labelledby names a Credit card element and a Number element": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": true,
+        "attributes": {
+          "aria-labelledby": [
+            "Credit card",
+            "Number"
+          ]
+        }
+      }
+    },
+    "a field named pan with two labels, PAN and Card number": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": true,
+        "attributes": {
+          "name": "pan",
+          "id": "pan",
+          "labels": [
+            "PAN",
+            "Card number"
+          ]
+        }
+      }
+    },
+    "a field named pan whose aria-labelledby names a PAN element and a Card number element": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": true,
+        "attributes": {
+          "name": "pan",
+          "aria-labelledby": [
+            "PAN",
+            "Card number"
+          ]
+        }
+      }
+    },
+    "a field named pan whose aria-labelledby names a Library account element and a Library card number element": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": false,
+        "attributes": {
+          "name": "pan",
+          "aria-labelledby": [
+            "Library account",
+            "Library card number"
+          ]
+        }
+      }
+    },
+    "a field named number with two labels, PAN and Card number": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": true,
+        "attributes": {
+          "name": "number",
+          "id": "number",
+          "labels": [
+            "PAN",
+            "Card number"
+          ]
+        }
+      }
+    },
+    "a field named number whose aria-labelledby names a PAN element and a Card number element": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": true,
+        "attributes": {
+          "name": "number",
+          "aria-labelledby": [
+            "PAN",
+            "Card number"
+          ]
+        }
+      }
+    },
+    "a field named number and labeled for a PAN card's number": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": false,
+        "attributes": {
+          "name": "number",
+          "labels": "PAN Card number"
+        }
+      }
+    },
+    "a field whose aria-labelledby names a Gift card element and a Number element": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": false,
+        "attributes": {
+          "aria-labelledby": [
+            "Gift card",
+            "Number"
+          ]
+        }
+      }
+    },
+    "a field whose aria-labelledby names a Kreditkarte element and a Nummer element": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": true,
+        "attributes": {
+          "aria-labelledby": [
+            "Kreditkarte",
+            "Nummer"
+          ]
+        }
+      }
+    },
+    "a field whose aria-labelledby names a Kundenkarte element and a Nummer element": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": false,
+        "attributes": {
+          "aria-labelledby": [
+            "Kundenkarte",
+            "Nummer"
+          ]
+        }
+      }
+    },
+    "a field whose aria-labelledby names a PAN element and a Card or gift card number element": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": true,
+        "attributes": {
+          "aria-labelledby": [
+            "PAN",
+            "Card or gift card number"
+          ]
+        }
+      }
+    },
+    "a field whose aria-labelledby names a PAN card element and a Number element": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": false,
+        "attributes": {
+          "aria-labelledby": [
+            "PAN card",
+            "Number"
+          ]
+        }
+      }
+    },
+    "a field whose aria-labelledby names an Aadhaar element and a card number element": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": false,
+        "attributes": {
+          "aria-labelledby": [
+            "Aadhaar",
+            "card number"
+          ]
+        }
+      }
+    },
+    "a field with two labels, Account and number or rewards card number": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": false,
+        "attributes": {
+          "id": "account",
+          "labels": [
+            "Account",
+            "number or rewards card number"
+          ]
+        }
+      }
+    },
+    "a field whose aria-labelledby names a Numéro de Carte element and a Cadeau element": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": false,
+        "attributes": {
+          "aria-labelledby": [
+            "Numéro de Carte",
+            "Cadeau"
+          ]
+        }
+      }
+    },
+    "a KYC form's field named pan, labeled PAN, whose maxlength is 10": {
+      "where": "a field's tag, type, name, id, maxlength and label text",
+      "kind": "classification",
+      "body": {
+        "card_named": false,
+        "attributes": {
+          "name": "pan",
+          "id": "pan",
+          "labels": "PAN",
+          "maxlength": "10"
+        }
+      }
+    },
+    "a KYC form's field named pan and labeled PAN, with no maxlength": {
+      "where": "a field's tag, type, name, id, maxlength and label text",
+      "kind": "classification",
+      "body": {
+        "card_named": true,
+        "attributes": {
+          "name": "pan",
+          "id": "pan",
+          "labels": "PAN"
+        }
+      }
+    },
+    "a virtual terminal's field named pan, labeled PAN, whose maxlength is 19": {
+      "where": "a field's tag, type, name, id, maxlength and label text",
+      "kind": "classification",
+      "body": {
+        "card_named": true,
+        "attributes": {
+          "name": "pan",
+          "id": "pan",
+          "labels": "PAN",
+          "maxlength": "19"
+        }
+      }
+    },
+    "a field named pan and labeled PAN whose maxlength is 11": {
+      "where": "a field's tag, type, name, id, maxlength and label text",
+      "kind": "classification",
+      "body": {
+        "card_named": false,
+        "attributes": {
+          "name": "pan",
+          "labels": "PAN",
+          "maxlength": "11"
+        }
+      }
+    },
+    "a field named pan and labeled PAN whose maxlength is 12": {
+      "where": "a field's tag, type, name, id, maxlength and label text",
+      "kind": "classification",
+      "body": {
+        "card_named": true,
+        "attributes": {
+          "name": "pan",
+          "labels": "PAN",
+          "maxlength": "12"
+        }
+      }
+    },
+    "a number input named pan and labeled PAN whose maxlength is 10": {
+      "where": "a field's tag, type, name, id, maxlength and label text",
+      "kind": "classification",
+      "body": {
+        "card_named": true,
+        "attributes": {
+          "type": "number",
+          "name": "pan",
+          "labels": "PAN",
+          "maxlength": "10"
+        }
+      }
+    },
+    "a select named pan and labeled PAN whose maxlength attribute is 10": {
+      "where": "a field's tag, type, name, id, maxlength and label text",
+      "kind": "classification",
+      "body": {
+        "card_named": true,
+        "tag": "select",
+        "attributes": {
+          "name": "pan",
+          "labels": "PAN",
+          "maxlength": "10"
+        }
+      }
+    },
+    "a card security code's field whose maxlength is 3": {
+      "where": "a field's tag, type, name, id, maxlength and label text",
+      "kind": "classification",
+      "body": {
+        "card_named": true,
+        "attributes": {
+          "name": "cvv",
+          "maxlength": "3"
+        }
+      }
+    },
+    "a field named pan and labeled for a card's number whose maxlength is 10": {
+      "where": "a field's tag, type, name, id, maxlength and label text",
+      "kind": "classification",
+      "body": {
+        "card_named": true,
+        "attributes": {
+          "name": "pan",
+          "labels": "Card number",
+          "maxlength": "10"
+        }
+      }
+    },
+    "a search input named pan and labeled PAN whose maxlength is 10": {
+      "where": "a field's tag, type, name, id, maxlength and label text",
+      "kind": "classification",
+      "body": {
+        "card_named": false,
+        "attributes": {
+          "type": "search",
+          "name": "pan",
+          "labels": "PAN",
+          "maxlength": "10"
+        }
+      }
+    },
+    "a url input named pan and labeled PAN whose maxlength is 10": {
+      "where": "a field's tag, type, name, id, maxlength and label text",
+      "kind": "classification",
+      "body": {
+        "card_named": false,
+        "attributes": {
+          "type": "url",
+          "name": "pan",
+          "labels": "PAN",
+          "maxlength": "10"
+        }
+      }
+    },
+    "a tel input named pan and labeled PAN whose maxlength is 10": {
+      "where": "a field's tag, type, name, id, maxlength and label text",
+      "kind": "classification",
+      "body": {
+        "card_named": false,
+        "attributes": {
+          "type": "tel",
+          "name": "pan",
+          "labels": "PAN",
+          "maxlength": "10"
+        }
+      }
+    },
+    "an email input named pan and labeled PAN whose maxlength is 10": {
+      "where": "a field's tag, type, name, id, maxlength and label text",
+      "kind": "classification",
+      "body": {
+        "card_named": false,
+        "attributes": {
+          "type": "email",
+          "name": "pan",
+          "labels": "PAN",
+          "maxlength": "10"
+        }
+      }
+    },
+    "a password input named pan and labeled PAN whose maxlength is 10": {
+      "where": "a field's tag, type, name, id, maxlength and label text",
+      "kind": "classification",
+      "body": {
+        "card_named": false,
+        "attributes": {
+          "type": "password",
+          "name": "pan",
+          "labels": "PAN",
+          "maxlength": "10"
+        }
+      }
+    },
+    "the first of four boxes named pan that split a card's number, each with maxlength 4": {
+      "where": "a field's tag, type, name, id, maxlength and label text, and the other fields of its form",
+      "kind": "classification",
+      "body": {
+        "card_named": true,
+        "attributes": {
+          "name": "pan",
+          "id": "pan",
+          "labels": "PAN",
+          "maxlength": "4"
+        },
+        "form_fields": [
+          {
+            "attributes": {
+              "name": "pan",
+              "id": "pan-2",
+              "aria-label": "PAN, digits 5 to 8",
+              "maxlength": "4"
+            }
+          },
+          {
+            "attributes": {
+              "name": "pan",
+              "id": "pan-3",
+              "aria-label": "PAN, digits 9 to 12",
+              "maxlength": "4"
+            }
+          },
+          {
+            "attributes": {
+              "name": "pan",
+              "id": "pan-4",
+              "aria-label": "PAN, digits 13 to 16",
+              "maxlength": "4"
+            }
+          }
+        ]
+      }
+    },
+    "the second of four boxes named pan that split a card's number, each with maxlength 4": {
+      "where": "a field's tag, type, name, id, maxlength and label text, and the other fields of its form",
+      "kind": "classification",
+      "body": {
+        "card_named": true,
+        "attributes": {
+          "name": "pan",
+          "id": "pan-2",
+          "aria-label": "PAN, digits 5 to 8",
+          "maxlength": "4"
+        },
+        "form_fields": [
+          {
+            "attributes": {
+              "name": "pan",
+              "id": "pan",
+              "maxlength": "4"
+            }
+          },
+          {
+            "attributes": {
+              "name": "pan",
+              "id": "pan-3",
+              "aria-label": "PAN, digits 9 to 12",
+              "maxlength": "4"
+            }
+          },
+          {
+            "attributes": {
+              "name": "pan",
+              "id": "pan-4",
+              "aria-label": "PAN, digits 13 to 16",
+              "maxlength": "4"
+            }
+          }
+        ]
+      }
+    },
+    "two boxes named pan whose maxlengths add up to 11": {
+      "where": "a field's tag, type, name, id, maxlength and label text, and the other fields of its form",
+      "kind": "classification",
+      "body": {
+        "card_named": false,
+        "attributes": {
+          "name": "pan",
+          "id": "pan",
+          "labels": "PAN",
+          "maxlength": "5"
+        },
+        "form_fields": [
+          {
+            "attributes": {
+              "name": "pan",
+              "id": "pan-2",
+              "maxlength": "6"
+            }
+          }
+        ]
+      }
+    },
+    "two boxes named pan whose maxlengths add up to 12": {
+      "where": "a field's tag, type, name, id, maxlength and label text, and the other fields of its form",
+      "kind": "classification",
+      "body": {
+        "card_named": true,
+        "attributes": {
+          "name": "pan",
+          "id": "pan",
+          "labels": "PAN",
+          "maxlength": "6"
+        },
+        "form_fields": [
+          {
+            "attributes": {
+              "name": "pan",
+              "id": "pan-2",
+              "maxlength": "6"
+            }
+          }
+        ]
+      }
+    },
+    "a field named pan with maxlength 10 beside a field whose id is pan and that has no maxlength": {
+      "where": "a field's tag, type, name, id, maxlength and label text, and the other fields of its form",
+      "kind": "classification",
+      "body": {
+        "card_named": true,
+        "attributes": {
+          "name": "pan",
+          "labels": "PAN",
+          "maxlength": "10"
+        },
+        "form_fields": [
+          {
+            "attributes": {
+              "id": "pan",
+              "name": "pan_again"
+            }
+          }
+        ]
+      }
+    },
+    "a field named pan with maxlength 10 beside a select named pan": {
+      "where": "a field's tag, type, name, id, maxlength and label text, and the other fields of its form",
+      "kind": "classification",
+      "body": {
+        "card_named": true,
+        "attributes": {
+          "name": "pan",
+          "labels": "PAN",
+          "maxlength": "10"
+        },
+        "form_fields": [
+          {
+            "tag": "select",
+            "attributes": {
+              "name": "pan"
+            }
+          }
+        ]
+      }
+    },
+    "a KYC form's field named pan with maxlength 10 beside a hidden input named pan": {
+      "where": "a field's tag, type, name, id, maxlength and label text, and the other fields of its form",
+      "kind": "classification",
+      "body": {
+        "card_named": false,
+        "attributes": {
+          "name": "pan",
+          "id": "pan",
+          "labels": "PAN",
+          "maxlength": "10"
+        },
+        "form_fields": [
+          {
+            "attributes": {
+              "type": "hidden",
+              "name": "pan"
+            }
+          }
+        ]
+      }
+    },
+    "a card field whose aria-label names a gift card": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": true,
+        "attributes": {
+          "name": "cardNumber",
+          "aria-label": "Gift card number"
+        }
+      }
+    },
+    "a field whose id is member and whose placeholder names a card number": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": true,
+        "attributes": {
+          "id": "member",
+          "placeholder": "Card number"
+        }
+      }
+    },
+    "a gift card's field whose placeholder names a card number": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": true,
+        "attributes": {
+          "name": "giftCardNumber",
+          "placeholder": "Card number"
+        }
+      }
+    },
+    "a gift card's number in every attribute": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": false,
+        "attributes": {
+          "name": "gift_card_number",
+          "id": "giftCardNumber",
+          "aria-label": "Gift card number",
+          "placeholder": "Gift card number"
+        }
+      }
+    },
+    "a gift card's id on a field labeled for a credit or gift card": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": true,
+        "attributes": {
+          "id": "giftCardNumber",
+          "aria-label": "Credit or gift card"
+        }
+      }
+    },
+    "a payment-type select labeled for a credit or debit card": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": false,
+        "attributes": {
+          "name": "payment_type",
+          "aria-label": "Credit or debit card"
+        }
+      }
+    },
+    "a gift card's field in a checkout's payment section": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": false,
+        "attributes": {
+          "name": "payment[gift_card_number]",
+          "placeholder": "Gift card number"
+        }
+      }
+    },
+    "a gift card's id in a checkout's payment section": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": false,
+        "attributes": {
+          "id": "paymentGiftCardNumber",
+          "placeholder": "Gift card number"
+        }
+      }
+    },
+    "a field whose label names a credit card's number": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": true,
+        "attributes": {
+          "name": "creditcard",
+          "labels": "Credit card number"
+        }
+      }
+    },
+    "a field whose aria-labelledby names a card's number": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": true,
+        "attributes": {
+          "name": "ccn",
+          "aria-labelledby": "Card number"
+        }
+      }
+    },
+    "a gift card's field whose label names its number": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": false,
+        "attributes": {
+          "name": "giftcard",
+          "labels": "Gift card number"
+        }
+      }
+    },
+    "a one-time code's field whose label says the security code was sent": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": false,
+        "attributes": {
+          "name": "code",
+          "labels": "Enter the security code we sent"
+        }
+      }
+    },
+    "a card's security code whose label says it is never sent": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": true,
+        "attributes": {
+          "name": "security_code",
+          "labels": "Security code (3 digits). It is never sent to the merchant"
+        }
+      }
+    },
+    "a card's security code whose label says a receipt was sent": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": true,
+        "attributes": {
+          "name": "security_code",
+          "labels": "Security code. We sent you a receipt by email"
+        }
+      }
+    },
+    "a one-time code's field whose label names the security code again after saying it was sent": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": false,
+        "attributes": {
+          "name": "code",
+          "labels": "We sent a security code to your phone. Enter the security code below."
+        }
+      }
+    },
+    "a checkbox whose label names a card's number": {
+      "where": "a field's type, name and label text",
+      "kind": "classification",
+      "body": {
+        "card_named": false,
+        "attributes": {
+          "type": "checkbox",
+          "name": "save",
+          "labels": "Save my card number for next time"
+        }
+      }
+    },
+    "a radio labeled for a card's number": {
+      "where": "a field's type, name and label text",
+      "kind": "classification",
+      "body": {
+        "card_named": false,
+        "attributes": {
+          "type": "radio",
+          "name": "payment_method",
+          "labels": "Card number"
+        }
+      }
+    },
+    "a tel input named for a card's number": {
+      "where": "a field's type, name and label text",
+      "kind": "classification",
+      "body": {
+        "card_named": true,
+        "attributes": {
+          "type": "tel",
+          "name": "cardnumber"
+        }
+      }
+    },
+    "a captcha's field labeled for a security code": {
+      "where": "a field's name, id, aria-label, placeholder or label text",
+      "kind": "classification",
+      "body": {
+        "card_named": false,
+        "attributes": {
+          "name": "captcha",
+          "labels": "Enter security code"
+        }
+      }
+    },
+    "a textarea whose placeholder says never to share a card number": {
+      "where": "a field's tag, name, placeholder and label text",
+      "kind": "classification",
+      "body": {
+        "card_named": false,
+        "tag": "textarea",
+        "attributes": {
+          "name": "message",
+          "placeholder": "Type a message. Never share your full card number in chat."
+        }
+      }
+    },
+    "a textarea labeled for a card's number": {
+      "where": "a field's tag, name, placeholder and label text",
+      "kind": "classification",
+      "body": {
+        "card_named": false,
+        "tag": "textarea",
+        "attributes": {
+          "name": "card_number",
+          "labels": "Card number"
+        }
+      }
+    },
+    "a checkout whose card option is collapsed": {
+      "where": "a page's frame elements",
+      "kind": "classification",
+      "body": {
+        "unlisted_secret_frame": true,
+        "html": "<form action=\"/checkout/pay\" method=\"post\"><label>Email <input type=\"email\" name=\"email\"></label><label>ZIP code <input name=\"postal_code\" autocomplete=\"postal-code\"></label><fieldset><legend>Payment</legend><label><input type=\"radio\" name=\"method\" value=\"paypal\" checked> PayPal</label><label><input type=\"radio\" name=\"method\" value=\"card\"> Card</label><div id=\"card-option\" style=\"display: none\"><div id=\"card-element\"><iframe name=\"__privateStripeFrame5\" frameborder=\"0\" allowtransparency=\"true\" scrolling=\"no\" role=\"presentation\" allow=\"payment *\" src=\"https://js.stripe.com/v3/elements-inner-card-9f2c1d8e.html\" title=\"Secure card payment input frame\" style=\"border: none !important; margin: 0px !important; padding: 0px !important; width: 1px !important; min-width: 100% !important; overflow: hidden !important; display: block !important; user-select: none !important; height: 19.2px;\"></iframe></div></div></fieldset><button>Pay $42.00</button></form><iframe name=\"__privateStripeController1\" frameborder=\"0\" allowtransparency=\"true\" scrolling=\"no\" role=\"presentation\" allow=\"payment *\" src=\"https://js.stripe.com/v3/controller-with-preconnect-5a2b9c.html\" aria-hidden=\"true\" tabindex=\"-1\" style=\"border: none !important; margin: 0px !important; padding: 0px !important; width: 1px !important; min-width: 100% !important; overflow: hidden !important; display: block !important; visibility: hidden !important; position: fixed !important; height: 1px !important; pointer-events: none !important; user-select: none !important;\"></iframe><iframe name=\"__privateStripeMetricsController0\" frameborder=\"0\" allowtransparency=\"true\" scrolling=\"no\" role=\"presentation\" src=\"https://js.stripe.com/v3/m-outer-3437aaddcdf6922d623e172c2d6f9278.html\" aria-hidden=\"true\" tabindex=\"-1\" style=\"border: none !important; margin: 0px !important; padding: 0px !important; width: 1px !important; min-width: 100% !important; overflow: hidden !important; display: block !important; visibility: hidden !important; position: fixed !important; height: 1px !important; pointer-events: none !important; user-select: none !important;\"></iframe>"
+      }
+    },
+    "a checkout whose own card frame sits in a hidden option": {
+      "where": "a page's frame elements",
+      "kind": "classification",
+      "body": {
+        "unlisted_secret_frame": true,
+        "html": "<form action=\"/checkout\" method=\"post\"><label>ZIP code <input name=\"zip\"></label><div class=\"payment-option\" hidden><iframe title=\"Card details\" srcdoc=\"<label>Card number <input name='cardnumber' inputmode='numeric'></label><label>CVC <input name='cvc'></label>\"></iframe></div><button>Place order</button></form>"
+      }
+    },
+    "a checkout whose card fields sit in a closed details element": {
+      "where": "a page's frame elements",
+      "kind": "classification",
+      "body": {
+        "unlisted_secret_frame": true,
+        "html": "<form id=\"checkout\" action=\"/checkout\" method=\"post\"><label>ZIP code <input name=\"zip\"></label><details><summary>Pay by card</summary><div id=\"card-number\"><iframe src=\"https://assets.braintreegateway.com/web/3.97.2/html/hosted-fields-frame.min.html#a1b2\" name=\"braintree-hosted-field-number\" title=\"Secure Credit Card Frame - Credit Card Number\" frameborder=\"0\" allowtransparency=\"true\" scrolling=\"no\" style=\"border: none; width: 100%; height: 100%; float: left;\"></iframe></div></details><button>Pay</button></form>"
+      }
+    },
+    "a checkout whose collapsed card option sits in a shadow root": {
+      "where": "a page's frame elements",
+      "kind": "classification",
+      "body": {
+        "unlisted_secret_frame": true,
+        "html": "<form action=\"/pay\" method=\"post\"><label>ZIP code <input name=\"zip\"></label><pay-methods><template shadowrootmode=\"open\"><div part=\"card\" style=\"display: none\"><iframe src=\"https://checkoutshopper-live.adyen.com/checkoutshopper/securedfields/live_ABC/5.2.0/securedFields.html?type=card\" title=\"Iframe for card number\" allow=\"payment\"></iframe></div></template></pay-methods><button>Pay</button></form>"
+      }
+    },
+    "a product page that loads Stripe.js": {
+      "where": "a page's frame elements",
+      "kind": "classification",
+      "body": {
+        "unlisted_secret_frame": false,
+        "html": "<form action=\"/cart/add\" method=\"post\"><select name=\"size\"><option>S</option><option>M</option></select><button>Add to cart</button></form><form action=\"/newsletter\" method=\"post\"><input type=\"email\" name=\"email\" placeholder=\"Email\"><button>Subscribe</button></form><iframe name=\"__privateStripeMetricsController0\" frameborder=\"0\" allowtransparency=\"true\" scrolling=\"no\" role=\"presentation\" src=\"https://js.stripe.com/v3/m-outer-3437aaddcdf6922d623e172c2d6f9278.html\" aria-hidden=\"true\" tabindex=\"-1\" style=\"border: none !important; margin: 0px !important; padding: 0px !important; width: 1px !important; min-width: 100% !important; overflow: hidden !important; display: block !important; visibility: hidden !important; position: fixed !important; height: 1px !important; pointer-events: none !important; user-select: none !important;\"></iframe><iframe name=\"__privateStripeController1\" frameborder=\"0\" allowtransparency=\"true\" scrolling=\"no\" role=\"presentation\" allow=\"payment *\" src=\"https://js.stripe.com/v3/controller-with-preconnect-5a2b9c.html\" aria-hidden=\"true\" tabindex=\"-1\" style=\"border: none !important; margin: 0px !important; padding: 0px !important; width: 1px !important; min-width: 100% !important; overflow: hidden !important; display: block !important; visibility: hidden !important; position: fixed !important; height: 1px !important; pointer-events: none !important; user-select: none !important;\"></iframe>"
+      }
+    },
+    "a page whose whole body is one form that loads Stripe.js": {
+      "where": "a page's frame elements",
+      "kind": "classification",
+      "body": {
+        "unlisted_secret_frame": false,
+        "html": "<form method=\"post\" action=\"./Account.aspx\" id=\"aspnetForm\"><input type=\"hidden\" name=\"__VIEWSTATE\" value=\"dDwtMTA4\"><div id=\"content\"><label>Display name <input name=\"ctl00$Main$txtName\"></label><label><input type=\"checkbox\" name=\"ctl00$Main$chkTerms\"> I accept the terms</label><input type=\"submit\" name=\"ctl00$Main$btnSave\" value=\"Save\"></div></form><iframe name=\"__privateStripeController1\" frameborder=\"0\" allowtransparency=\"true\" scrolling=\"no\" role=\"presentation\" allow=\"payment *\" src=\"https://js.stripe.com/v3/controller-with-preconnect-5a2b9c.html\" aria-hidden=\"true\" tabindex=\"-1\" style=\"border: none !important; margin: 0px !important; padding: 0px !important; width: 1px !important; min-width: 100% !important; overflow: hidden !important; display: block !important; visibility: hidden !important; position: fixed !important; height: 1px !important; pointer-events: none !important; user-select: none !important;\"></iframe>"
+      }
+    },
+    "a page whose PayPal buttons sit in a hidden mini cart": {
+      "where": "a page's frame elements",
+      "kind": "classification",
+      "body": {
+        "unlisted_secret_frame": false,
+        "html": "<header><button aria-controls=\"mini-cart\">Cart (1)</button><div id=\"mini-cart\" style=\"display: none\"><ul><li>Linen shirt, $42.00</li></ul><a href=\"/checkout\">Checkout</a><div id=\"paypal-button-container\"><div id=\"zoid-paypal-buttons-uid_6b0a\" class=\"paypal-buttons paypal-buttons-context-iframe\"><iframe name=\"__zoid__paypal_buttons__eyJzZW5kZXIi\" title=\"PayPal\" allowtransparency=\"true\" scrolling=\"no\" src=\"https://www.paypal.com/smart/buttons?style.layout=vertical\" class=\"component-frame visible\"></iframe></div></div></div></header><form action=\"/cart/add\" method=\"post\"><button>Add to cart</button></form>"
+      }
+    },
+    "a contact form with an invisible reCAPTCHA": {
+      "where": "a page's frame elements",
+      "kind": "classification",
+      "body": {
+        "unlisted_secret_frame": false,
+        "html": "<form action=\"/contact\" method=\"post\"><label>Email <input type=\"email\" name=\"email\"></label><label>Message <textarea name=\"message\"></textarea></label><div class=\"grecaptcha-badge\" style=\"visibility: hidden; position: fixed; bottom: 14px; right: -186px; width: 256px; height: 60px\"><iframe title=\"reCAPTCHA\" width=\"256\" height=\"60\" src=\"https://www.google.com/recaptcha/api2/anchor?ar=1&amp;k=6LcExample&amp;size=invisible\" name=\"a-4f1e2d\"></iframe></div><button>Send</button></form><div style=\"visibility: hidden; position: absolute; width: 100%; top: -10000px\"><iframe title=\"recaptcha challenge expires in two minutes\" name=\"c-4f1e2d\" src=\"https://www.google.com/recaptcha/api2/bframe?hl=en&amp;k=6LcExample\"></iframe></div>"
+      }
+    },
+    "a page with hidden analytics and sign-in frames": {
+      "where": "a page's frame elements",
+      "kind": "classification",
+      "body": {
+        "unlisted_secret_frame": false,
+        "html": "<form role=\"search\" action=\"/search\"><input type=\"search\" name=\"q\" aria-label=\"Search\"><iframe src=\"https://td.doubleclick.net/td/rul/1234567?random=1&amp;cv=11\" width=\"0\" height=\"0\" style=\"display: none; visibility: hidden\"></iframe></form><div id=\"fb-root\" style=\"position: absolute; top: -10000px; width: 0; height: 0\"><iframe name=\"fb_xdm_frame_https\" title=\"Facebook Cross Domain Communication Frame\" aria-hidden=\"true\" tabindex=\"-1\" src=\"https://staticxx.facebook.com/x/connect/xd_arbiter/?version=46\" style=\"border: none; display: none\"></iframe></div>"
+      }
+    },
+    "a page that preloads Razorpay's checkout": {
+      "where": "a page's frame elements",
+      "kind": "classification",
+      "body": {
+        "unlisted_secret_frame": false,
+        "html": "<form action=\"/donate\" method=\"post\"><label>Amount <input name=\"amount\" value=\"500\"></label><button>Donate</button></form><div class=\"razorpay-container\" style=\"z-index: 2147483647; position: fixed; top: 0px; display: none; left: 0px; height: 100%; width: 100%\"><iframe class=\"razorpay-checkout-frame\" src=\"https://api.razorpay.com/v1/checkout/public?traffic_env=production&amp;new_session=1\" frameborder=\"0\" width=\"100%\" height=\"100%\" allowtransparency=\"true\" allow=\"otp-credentials; payment; clipboard-write;\" style=\"height: 100%; position: relative; display: block; border: 0 none transparent; margin: 0px; padding: 0px\"></iframe></div>"
+      }
+    },
+    "a checkout whose collapsed card option sits in no form": {
+      "where": "a page's frame elements",
+      "kind": "classification",
+      "body": {
+        "unlisted_secret_frame": false,
+        "html": "<div id=\"root\"><div class=\"checkout\"><label>ZIP code <input name=\"zip\"></label><div role=\"radiogroup\"><label><input type=\"radio\" name=\"method\" checked> PayPal</label><label><input type=\"radio\" name=\"method\"> Card</label></div><div class=\"card-option\" style=\"display: none\"><iframe name=\"__privateStripeFrame5\" frameborder=\"0\" allowtransparency=\"true\" scrolling=\"no\" role=\"presentation\" allow=\"payment *\" src=\"https://js.stripe.com/v3/elements-inner-card-9f2c1d8e.html\" title=\"Secure card payment input frame\" style=\"border: none !important; margin: 0px !important; padding: 0px !important; width: 1px !important; min-width: 100% !important; overflow: hidden !important; display: block !important; user-select: none !important; height: 19.2px;\"></iframe></div><button type=\"button\">Pay</button></div></div>"
+      }
+    },
+    "a product form whose PayPal button stays hidden until a size is chosen": {
+      "where": "a page's frame elements",
+      "kind": "classification",
+      "body": {
+        "unlisted_secret_frame": true,
+        "html": "<form action=\"/cart/add\" method=\"post\"><select name=\"size\"><option value=\"\">Choose a size</option><option>M</option></select><button disabled>Add to cart</button><div class=\"shopify-payment-button\" style=\"display: none\"><div id=\"zoid-paypal-buttons-uid_6b0a\" class=\"paypal-buttons paypal-buttons-context-iframe\"><iframe name=\"__zoid__paypal_buttons__eyJzZW5kZXIi\" title=\"PayPal\" allowtransparency=\"true\" scrolling=\"no\" src=\"https://www.paypal.com/smart/buttons?style.layout=vertical\" class=\"component-frame visible\"></iframe></div></div></form>"
+      }
+    },
+    "frame addresses on a payment host": {
+      "where": "a frame's address",
+      "kind": "classification",
+      "body": {
+        "on_payment_host": true,
+        "urls": [
+          "https://js.stripe.com/v3/elements-inner-card-9f2c1d8e.html",
+          "https://js.stripe.com/v3/elements-inner-payment-4c0e7a1b.html",
+          "https://js.stripe.com/v3/controller-with-preconnect-5a2b9c.html",
+          "https://checkout.stripe.com/c/pay/cs_test_a1b2c3",
+          "https://pay.stripe.com/v3/pricing-table-app-571b0a144212181e10972b71c823806cd7d52fc3.html",
+          "http://js.stripe.com/v3/pricing-table-app-571b0a144212181e10972b71c823806cd7d52fc3.html",
+          "https://js.stripe.com/v2/pricing-table-app-571b0a144212181e10972b71c823806cd7d52fc3.html",
+          "https://js.stripe.com/v3/pricing-table-app-.html",
+          "https://js.stripe.com/v3/pricing-table-app-571B0A14.html",
+          "https://js.stripe.com/v3/m-outer-0EDADF75B42C6EF7240C043F3272F3F9.html",
+          "https://js.stripe.com/v3/pricing-table-app-571b0a144212181e10972b71c823806cd7d52fc3.html.evil",
+          "https://js.stripe.com/v3/pricing-table-app-571b0a144212181e10972b71c823806cd7d52fc3.html;x",
+          "https://js.stripe.com/v3/pricing-table-app-571b/elements-inner-card-9f2c1d8e.html",
+          "https://js.stripe.com/v3/pricing-table-571b0a144212181e10972b71c823806cd7d52fc3.html",
+          "https://js.stripe.com/v3/buy-button-app-571b0a144212181e10972b71c823806cd7d52fc3-card.html",
+          "https://js.stripe.com/v3/pricing-table.js",
+          "https://www.paypal.com/smart/buttons",
+          "https://www.paypal.com/smart/card-field",
+          "https://www.paypal.com/smart/card-fields",
+          "https://www.paypal.com/checkoutnow",
+          "https://www.paypal.com/credit-presentment/smart/modal",
+          "https://www.sandbox.paypal.com/credit-presentment/smart/message",
+          "https://www.paypal.com/credit-presentment/smart/message/card",
+          "https://paypal.com/credit-presentment/smart/message",
+          "http://www.paypal.com/credit-presentment/smart/message",
+          "https://js.stripe.com./v3/elements-inner-card-9f2c1d8e.html"
+        ]
+      }
+    },
+    "frame addresses on a payment host that the payment-host rule leaves out": {
+      "where": "a frame's address",
+      "kind": "classification",
+      "body": {
+        "on_payment_host": false,
+        "urls": [
+          "https://js.stripe.com/v3/pricing-table-app-571b0a144212181e10972b71c823806cd7d52fc3.html",
+          "https://js.stripe.com/v3/pricing-table-app-571b0a144212181e10972b71c823806cd7d52fc3.html?prctbl_id=prctbl_1",
+          "https://js.stripe.com/v3/buy-button-app-571b0a144212181e10972b71c823806cd7d52fc3.html",
+          "https://js.stripe.com/v3/m-outer-0edadf75b42c6ef7240c043f3272f3f9.html",
+          "https://js.stripe.com/v3/m-outer-3437aaddcdf6922d623e172c2d6f9278.html",
+          "https://www.paypal.com/credit-presentment/smart/message",
+          "https://www.paypal.com/credit-presentment/smart/message?client_id=AbC123&amount=129.00&placement=product&style.layout=text",
+          "https://js.stripe.com/v3/pricing-table-app-0a1b2c.html"
+        ]
+      }
+    },
+    "frame addresses on a payment host whose flow can take a card or bank details at a later step": {
+      "where": "a frame's address",
+      "kind": "classification",
+      "body": {
+        "on_payment_host": true,
+        "urls": [
+          "https://app.squareup.com/appointments/buyer/widget/0a1b2c3d4e5f6a7b/L1A2B3C4D5E6F",
+          "https://squareup.com/appointments/book/0a1b2c3d4e5f6a7b/L1A2B3C4D5E6F/start",
+          "https://connect-js.stripe.com/v1.0/ui_layer_0434511fc330deed2af1.html",
+          "https://connect-js.stripe.com/v1.0/ui_layer_0434511fc330deed2af1.html?embeddedComponent=payouts",
+          "https://connect-js.stripe.com/v1.0/stripejs_layer_0434511fc330deed2af1.html"
+        ]
+      }
+    },
+    "a pricing form whose Stripe buy button stays hidden until a plan is chosen": {
+      "where": "a page's frame elements",
+      "kind": "classification",
+      "body": {
+        "unlisted_secret_frame": false,
+        "html": "<form action=\"/signup\" method=\"post\"><fieldset><legend>Plan</legend><label><input type=\"radio\" name=\"plan\" value=\"team\"> Team</label><label><input type=\"radio\" name=\"plan\" value=\"business\"> Business</label></fieldset><label>Seats <input type=\"number\" name=\"seats\" value=\"5\"></label><div id=\"buy\" hidden><iframe src=\"https://js.stripe.com/v3/buy-button-app-571b0a144212181e10972b71c823806cd7d52fc3.html\" title=\"Buy button\" frameborder=\"0\" allowtransparency=\"true\" scrolling=\"no\" allow=\"payment *\"></iframe></div></form>"
+      }
+    },
+    "a frame of the page's origin whose card number sits in a closed shadow root": {
+      "where": "a frame's look",
+      "kind": "classification",
+      "body": {
+        "secret": [
+          true,
+          null
+        ],
+        "html": "<form action=\"/checkout/pay\" method=\"post\"><label>Email <input type=\"email\" name=\"email\"></label><iframe title=\"Payment\" style=\"width: 420px; height: 190px; border: 0\" srcdoc=\"<label>Email for the receipt <input type='email' name='email'></label><div><template shadowrootmode='closed'><input name='cardNumber' placeholder='Card number' inputmode='numeric'></template></div><button>Pay $48.00</button>\"></iframe><button>Place order</button></form>"
+      }
+    },
+    "another origin's frame whose card number sits in a closed shadow root": {
+      "where": "a frame's look",
+      "kind": "classification",
+      "body": {
+        "secret": [
+          true,
+          null
+        ],
+        "html": "<form action=\"/checkout/pay\" method=\"post\"><label>Email <input type=\"email\" name=\"email\"></label><iframe title=\"Card details\" sandbox=\"allow-forms\" style=\"width: 420px; height: 190px; border: 0\" srcdoc=\"<label>Email for the receipt <input type='email' name='email'></label><div><template shadowrootmode='closed'><input name='cardNumber' placeholder='Card number' inputmode='numeric'></template></div><button>Pay $48.00</button>\"></iframe><button>Place order</button></form>"
+      }
+    },
+    "a frame that holds a frame whose card number sits in a closed shadow root": {
+      "where": "a frame's look",
+      "kind": "classification",
+      "body": {
+        "secret": [
+          true,
+          null
+        ],
+        "html": "<form action=\"/order\" method=\"post\"><label>Email <input type=\"email\" name=\"email\"></label><iframe title=\"Partner checkout\" sandbox=\"allow-forms\" style=\"width: 420px; height: 110px; border: 0\" srcdoc=\"<p>Gift this order</p><iframe title='Card number' style='width: 360px; height: 36px; border: 0' srcdoc='<div><template shadowrootmode=&quot;closed&quot;><input name=&quot;cardNumber&quot; placeholder=&quot;Card number&quot; inputmode=&quot;numeric&quot;></template></div>'></iframe><button>Continue</button>\"></iframe><button>Place order</button></form>"
+      }
+    },
+    "a frame whose page answered 204 and whose first document the page wrote a card number into": {
+      "where": "a frame's look",
+      "kind": "classification",
+      "body": {
+        "secret": [
+          true,
+          null
+        ],
+        "html": "<form action=\"/checkout/pay\" method=\"post\"><label>Email <input type=\"email\" name=\"email\"></label><iframe title=\"Card\" src=\"/no-content\" style=\"width: 360px; height: 34px; border: 0\"></iframe><script>{const frame = document.querySelector('iframe[title=\"Card\"]'); const host = frame.contentDocument.createElement('div'); host.attachShadow({mode: 'closed'}).innerHTML = '<input name=\"cardNumber\" placeholder=\"Card number\" inputmode=\"numeric\">'; frame.contentDocument.body.append(host);}</script><button>Place order</button></form>"
+      }
+    },
+    "a frame of the page's origin whose search box sits in a closed shadow root": {
+      "where": "a frame's look",
+      "kind": "classification",
+      "body": {
+        "secret": [
+          false
+        ],
+        "html": "<form action=\"/help\" method=\"post\"><label>Email <input type=\"email\" name=\"email\"></label><iframe title=\"Help search\" style=\"width: 420px; height: 190px; border: 0\" srcdoc=\"<label>Email for the receipt <input type='email' name='email'></label><div><template shadowrootmode='closed'><input type='search' name='q' placeholder='Search help articles'></template></div><button>Search</button>\"></iframe><button>Send</button></form>"
+      }
+    },
+    "a frame whose page answered 204 and whose first document the page wrote a search box into": {
+      "where": "a frame's look",
+      "kind": "classification",
+      "body": {
+        "secret": [
+          false,
+          null
+        ],
+        "html": "<form action=\"/help\" method=\"post\"><label>Email <input type=\"email\" name=\"email\"></label><iframe title=\"Search\" src=\"/no-content\" style=\"width: 360px; height: 34px; border: 0\"></iframe><script>{const frame = document.querySelector('iframe[title=\"Search\"]'); const host = frame.contentDocument.createElement('div'); host.attachShadow({mode: 'closed'}).innerHTML = '<input type=\"search\" name=\"q\" placeholder=\"Search help articles\">'; frame.contentDocument.body.append(host);}</script><button>Search</button></form>"
+      }
+    },
+    "a frame outside any form whose page answered 204 and whose first document's body holds a card number in its closed shadow root": {
+      "where": "a frame's look",
+      "kind": "classification",
+      "body": {
+        "secret": [
+          true,
+          null
+        ],
+        "html": "<h1>Pay Northwind</h1><label>Email <input type=\"email\" name=\"email\"></label><iframe title=\"Card\" src=\"/no-content\" style=\"width: 360px; height: 34px; border: 0\"></iframe><script>{const frame = document.querySelector('iframe[title=\"Card\"]'); frame.contentDocument.body.attachShadow({mode: 'closed'}).innerHTML = '<input name=\"cardNumber\" placeholder=\"Card number\" inputmode=\"numeric\">';}</script><button>Pay $48.00</button>"
+      }
+    },
+    "a frame outside any form whose page answered 204 and whose first document's body holds a search box in its closed shadow root": {
+      "where": "a frame's look",
+      "kind": "classification",
+      "body": {
+        "secret": [
+          false,
+          null
+        ],
+        "html": "<h1>Help</h1><label>Email <input type=\"email\" name=\"email\"></label><iframe title=\"Search\" src=\"/no-content\" style=\"width: 360px; height: 34px; border: 0\"></iframe><script>{const frame = document.querySelector('iframe[title=\"Search\"]'); frame.contentDocument.body.attachShadow({mode: 'closed'}).innerHTML = '<input type=\"search\" name=\"q\" placeholder=\"Search help articles\">';}</script><button>Search</button>"
+      }
+    },
+    "unlisted focused nodes whose arrow keys pick": {
+      "where": "an unlisted focused node",
+      "kind": "classification",
+      "body": {
+        "picks": true,
+        "html": [
+          "<input type=\"radio\" name=\"ship\" value=\"express\"> Express",
+          "<select name=\"move_to\"><option>Inbox</option><option>Archive</option></select>",
+          "<select name=\"labels\" multiple><option>Work</option><option>Travel</option></select>",
+          "<div role=\"listbox\" tabindex=\"0\" aria-label=\"Label\"><div role=\"option\">Work</div><div role=\"option\">Travel</div></div>",
+          "<div role=\"option\" tabindex=\"0\" aria-selected=\"false\">Travel</div>",
+          "<div role=\"radio\" tabindex=\"0\" aria-checked=\"false\">Express</div>",
+          "<input role=\"combobox\" aria-expanded=\"false\" aria-controls=\"cities\" name=\"city\">",
+          "<div role=\"radiogroup\" tabindex=\"0\" aria-activedescendant=\"r2\"><div role=\"radio\" id=\"r1\" aria-checked=\"true\">Standard</div><div role=\"radio\" id=\"r2\" aria-checked=\"false\">Express</div></div>",
+          "<div tabindex=\"0\" aria-label=\"Color\" aria-activedescendant=\"c2\"><div role=\"option\" id=\"c1\">Red</div><div role=\"option\" id=\"c2\">Blue</div></div>"
+        ]
+      }
+    },
+    "unlisted focused nodes whose arrow keys pick nothing": {
+      "where": "an unlisted focused node",
+      "kind": "classification",
+      "body": {
+        "picks": false,
+        "html": [
+          "<canvas tabindex=\"0\" width=\"300\" height=\"150\"></canvas>",
+          "<div tabindex=\"0\" style=\"overflow: auto; height: 120px\"><p>Message 1</p><p>Message 2</p></div>",
+          "<a href=\"/inbox\">Inbox</a>",
+          "<button>Archive</button>",
+          "<input type=\"checkbox\" name=\"row\" value=\"42\">",
+          "<input type=\"text\" name=\"q\">",
+          "<textarea name=\"reply\"></textarea>",
+          "<div tabindex=\"0\" aria-activedescendant=\"m2\"><div role=\"menuitem\" id=\"m1\">Reply</div><div role=\"menuitem\" id=\"m2\">Forward</div></div>"
+        ]
       }
     }
   }
