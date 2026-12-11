@@ -405,9 +405,21 @@ def _bash_executable() -> str:
     return "/bin/sh"
 
 
+# Toolchain variables (CARGO_HOME, JAVA_HOME, VIRTUAL_ENV) must pass, so this is a denylist, not the cell allowlist.
+_HIDDEN_ENV_PREFIXES = ("ANTON_", "COWORK_", "SCRATCHPAD_CONTROLLER_", "REDIS_", "LANGFUSE_", "POSTHOG_")
+_HIDDEN_ENV_NAMES = frozenset({"DATABASE_URI", "DATABASE_URL"})
+_SECRET_ENV_NAME_RE = re.compile(r"KEY|TOKEN|SECRET|PASSW|CREDENTIAL|_AUTH", re.IGNORECASE)
+
+
 def _bash_env() -> dict[str, str]:
-    """Container environment with real PATH preserved and internal ANTON_* vars removed."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith("ANTON_")}
+    """The container environment minus anton's own settings and anything named like a secret."""
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.upper().startswith(_HIDDEN_ENV_PREFIXES)
+        and k.upper() not in _HIDDEN_ENV_NAMES
+        and not _SECRET_ENV_NAME_RE.search(k)
+    }
     env.setdefault("PYTHONUNBUFFERED", "1")
     env.setdefault("DEBIAN_FRONTEND", "noninteractive")
     env["PAGER"] = "cat"

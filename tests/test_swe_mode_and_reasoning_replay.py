@@ -422,3 +422,16 @@ def test_swe_periodic_cot_pruning_keeps_last_8_and_tool_history():
 
     sess._turn_tool_rounds = 15
     assert not sess._maybe_prune_swe_reasoning(125_000)
+
+
+@pytest.mark.asyncio
+async def test_swe_bash_hides_secrets_but_keeps_toolchain_env(tmp_path, monkeypatch):
+    for name in ("OPENAI_API_KEY", "ANTON_OPENAI_API_KEY", "GITHUB_TOKEN", "DB_PASSWORD",
+                 "SCRATCHPAD_CONTROLLER__REDIS_URL", "DATABASE_URI"):
+        monkeypatch.setenv(name, "s3cr3t-value")
+    monkeypatch.setenv("CARGO_HOME", "/opt/cargo")
+    session = SimpleNamespace(_swe_bash_state=SweBashState(cwd=tmp_path, initial_cwd=tmp_path))
+    result = await handle_swe_bash(session, {"command": "env", "timeout_s": 15})
+    assert result.ok
+    assert "s3cr3t-value" not in result.content
+    assert "CARGO_HOME=/opt/cargo" in result.content
