@@ -435,3 +435,96 @@ async def test_swe_bash_hides_secrets_but_keeps_toolchain_env(tmp_path, monkeypa
     assert result.ok
     assert "s3cr3t-value" not in result.content
     assert "CARGO_HOME=/opt/cargo" in result.content
+
+
+def test_stop_check_reports_a_failed_test_once_per_turn(tmp_path):
+    st = SweBashState(cwd=tmp_path, initial_cwd=tmp_path)
+    st.reset_turn_pacing()
+    st.record_command("python -m pytest -q tests/", 1)
+    note = st.stop_check_note()
+    assert note and "exited 1" in note
+    assert st.stop_check_note() is None
+    st.reset_turn_pacing()
+    assert st.stop_check_note() is not None
+
+
+def test_stop_check_reports_changes_after_a_passing_test(tmp_path):
+    st = SweBashState(cwd=tmp_path, initial_cwd=tmp_path)
+    st.record_command("pytest -q", 0)
+    assert st.stop_check_note() is None
+    st.record_edit()
+    assert "not tested again" in st.stop_check_note()
+
+
+def test_stop_check_is_quiet_without_a_test_run(tmp_path):
+    st = SweBashState(cwd=tmp_path, initial_cwd=tmp_path)
+    st.record_command("cat > out.txt <<'EOF'\nhi\nEOF", 0)
+    st.record_edit()
+    assert st.stop_check_note() is None
+
+
+@pytest.mark.asyncio
+async def test_stop_check_reports_a_background_process_still_running(tmp_path):
+    import os
+    import signal
+
+    st = SweBashState(cwd=tmp_path, initial_cwd=tmp_path)
+    session = SimpleNamespace(_swe_bash_state=st)
+    result = await handle_swe_bash(session, {"command": "sleep 30 >/dev/null 2>&1 &", "timeout_s": 15})
+    assert result.ok
+    try:
+        note = st.stop_check_note()
+        assert note and "sleep 30" in note
+    finally:
+        for pgid in list(st.background_groups or {}):
+            os.killpg(pgid, signal.SIGKILL)
+
+
+@pytest.mark.asyncio
+async def test_swe_turn_sends_the_answer_back_once_on_a_failed_test(make_session):
+    from anton.core.llm.provider import LLMResponse
+    from tests.conftest import run_turn
+
+    session = make_session(swe_mode=True)
+    session._swe_bash_state.record_command("pytest -q", 1)
+    session._llm.plan = AsyncMock(
+        side_effect=[
+            LLMResponse(content="all done", stop_reason="end_turn"),
+            LLMResponse(content="fixed and re-ran", stop_reason="end_turn"),
+        ]
+    )
+    await run_turn(session, "fix the bug")
+    assert session._llm.plan.await_count == 2
+    notes = [m for m in session._history if m["role"] == "user" and "exited 1" in str(m["content"])]
+    assert len(notes) == 1
+    assert session._history[-1]["content"] == "fixed and re-ran"
+
+
+@pytest.mark.asyncio
+async def test_swe_turn_without_facts_ends_on_the_first_answer(make_session):
+    from anton.core.llm.provider import LLMResponse
+    from tests.conftest import run_turn
+
+    session = make_session(swe_mode=True)
+    session._swe_bash_state.record_command("pytest -q", 0)
+    session._llm.plan = AsyncMock(return_value=LLMResponse(content="all done", stop_reason="end_turn"))
+    await run_turn(session, "fix the bug")
+    assert session._llm.plan.await_count == 1
+
+
+@pytest.mark.parametrize(
+    ("command", "counts_as_write"),
+    [
+        ("ls -la 2>&1", False),
+        ("make build >/dev/null 2>&1", False),
+        ("grep -rn foo src | head", False),
+        ("echo hi > out.txt", True),
+        ("sed -i 's/a/b/' f.py", True),
+        ("cat <<'EOF' > f.py\nx\nEOF", True),
+        ("mv tmp.py f.py", True),
+    ],
+)
+def test_write_detection(tmp_path, command, counts_as_write):
+    st = SweBashState(cwd=tmp_path, initial_cwd=tmp_path)
+    st.record_command(command, 0)
+    assert (st.writes_since_test > 0) is counts_as_write

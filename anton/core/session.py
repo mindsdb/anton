@@ -9125,9 +9125,35 @@ class ChatSession:
             # An unattended task may ask for confirmation before using any
             # tools. Check that reply for WAITING without starting more work.
             short_reply = attempt_rounds < self._verify_min_tool_rounds
+            if getattr(self, "_swe_mode", False):
+                swe_state = getattr(self, "_swe_bash_state", None)
+                stop_note = (
+                    None
+                    if swe_state is None or _max_rounds_hit or _spend_ceiling_hit or _time_limit_hit
+                    else swe_state.stop_check_note()
+                )
+                if stop_note is None:
+                    break
+                # Facts, not a model's opinion: send the answer back once, then let it end.
+                self._append_history(
+                    self._assistant_text_history_entry(
+                        llm_response.content or "(finished)", llm_response.reasoning_content
+                    )
+                )
+                self._append_history({"role": "user", "content": f"{_CHECK_NOTE} {stop_note}"})
+                _reply_persisted = True
+                yield StreamTaskProgress(phase="continuation", message="Checking the work before finishing...")
+                response = None
+                async for event in self.plan_stream_with_recovery(system=system, tools=self._build_tools()):
+                    yield event
+                    if isinstance(event, StreamComplete):
+                        response = event
+                if response is None:
+                    return
+                llm_response = response.response
+                continue
             if (
-                getattr(self, "_swe_mode", False)
-                or (short_reply and (
+                (short_reply and (
                     not self._scheduled_run or self._verifier_latch.latched
                     or self._turn_continuations >= self._max_continuations
                 ))

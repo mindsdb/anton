@@ -72,6 +72,18 @@ _TAIL_BYTES = 65_536
 _REPEAT_LINE_COLLAPSE_THRESHOLD = 4
 _MAX_CONSECUTIVE_BLANK_LINES = 2
 
+# Commands that look like a test run, and commands that look like they change files.
+_TEST_COMMAND_RE = re.compile(
+    r"\b(pytest|py\.test|unittest|tox|nox|jest|vitest|mocha|bats|ctest|rspec|phpunit"
+    r"|go\s+test|cargo\s+test|(npm|yarn|pnpm)\s+(run\s+)?test|make\s+(test|check)"
+    r"|mvn\s+test|gradle\w*\s+test|run_tests?)\b"
+)
+_WRITE_COMMAND_RE = re.compile(
+    r"(?<![0-9&>])>{1,2}(?!&)\s*(?!/dev/null)[^\s|;&]"
+    r"|<<|\btee\b|\bsed\s+(-[a-zA-Z]*i|--in-place)|\bgit\s+(apply|checkout|restore|am)\b"
+    r"|\b(mv|cp|rm|patch|touch|ln)\s"
+)
+
 _ANSI_ESCAPE_RE = re.compile(
     r"\x1b\[[0-?]*[ -/]*[@-~]"            # CSI sequences (SGR colors, cursor, erase, private modes)
     r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)" # OSC sequences (window title, hyperlinks)
@@ -127,6 +139,12 @@ class SweBashState:
     consecutive_nonzero_exits: int = 0
     next_streak_trigger: int = NONZERO_EXIT_STREAK_TRIGGER
     streak_nudge_count: int = 0
+    # Facts for the stop check: the last test-like command, writes since it, live background groups.
+    last_test_command: str | None = None
+    last_test_rc: int | None = None
+    writes_since_test: int = 0
+    background_groups: dict[int, str] | None = None
+    stop_check_done: bool = False
 
     @classmethod
     def create(cls, initial_cwd: Path | str | None = None) -> "SweBashState":
@@ -150,6 +168,58 @@ class SweBashState:
         self.consecutive_nonzero_exits = 0
         self.next_streak_trigger = NONZERO_EXIT_STREAK_TRIGGER
         self.streak_nudge_count = 0
+        self.stop_check_done = False
+
+    def record_command(self, command: str, rc: int, *, pgid: int | None = None) -> None:
+        """Note a test run, a file change, or a background process left running."""
+        if _TEST_COMMAND_RE.search(command):
+            self.last_test_command = command
+            self.last_test_rc = rc
+            self.writes_since_test = 0
+        elif _WRITE_COMMAND_RE.search(command):
+            self.writes_since_test += 1
+        if pgid is not None and _group_alive(pgid):
+            if self.background_groups is None:
+                self.background_groups = {}
+            self.background_groups[pgid] = command
+
+    def record_edit(self) -> None:
+        self.writes_since_test += 1
+
+    def stop_check_note(self, now: float | None = None) -> str | None:
+        """Facts that argue against finishing now, once per turn; None when there are none."""
+        if self.stop_check_done:
+            return None
+        facts: list[str] = []
+        if self.last_test_command is not None and self.last_test_rc not in (0, None):
+            facts.append(
+                f"Your last test run exited {self.last_test_rc}: `{_clip(self.last_test_command)}`."
+            )
+        elif self.last_test_command is not None and self.writes_since_test:
+            facts.append(
+                f"Files changed after your last test run (`{_clip(self.last_test_command)}`) "
+                "and were not tested again."
+            )
+        live = {g: c for g, c in (self.background_groups or {}).items() if _group_alive(g)}
+        self.background_groups = live
+        for command in list(live.values())[:3]:
+            facts.append(
+                f"A process started by `{_clip(command)}` is still running; stop it unless the "
+                "task needs it running after you finish."
+            )
+        if not facts:
+            return None
+        self.stop_check_done = True
+        left = ""
+        budget_s = agent_timeout_seconds()
+        if budget_s > 0.0 and self.turn_started_monotonic is not None:
+            cur = time.monotonic() if now is None else now
+            left = f" About {_format_duration(max(0.0, budget_s - (cur - self.turn_started_monotonic)))} left."
+        return (
+            "Before you finish, these facts from this session need a look:\n"
+            + "\n".join(f"- {f}" for f in facts)
+            + f"\nFix what applies and re-run your checks, or say briefly why it is fine.{left}"
+        )
 
     def record_tool_outcome(self, ok: bool) -> None:
         if ok:
@@ -238,6 +308,19 @@ class SweBashState:
             )
 
         return notes
+
+
+def _group_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except (ProcessLookupError, PermissionError, OSError):
+        return False
+    return True
+
+
+def _clip(command: str, limit: int = 120) -> str:
+    one_line = " ".join(command.split())
+    return one_line if len(one_line) <= limit else one_line[: limit - 3] + "..."
 
 
 def append_pacing_notes_to_tool_results(tool_results: list[dict], notes: list[str]) -> bool:
@@ -469,8 +552,8 @@ def _run_bash_blocking(
     cwd: Path,
     timeout_s: int,
     cancel_event: threading.Event,
-) -> tuple[int, str, bool, bool]:
-    """Run bash in its own session/process group, returning (rc, output, timed_out, bg_open)."""
+) -> tuple[int, str, bool, bool, int]:
+    """Run bash in its own session/process group, returning (rc, output, timed_out, bg_open, pgid)."""
     proc = subprocess.Popen(
         [shell, "-c", wrapped],
         cwd=str(cwd),
@@ -549,7 +632,7 @@ def _run_bash_blocking(
             _kill_process_group_sync(proc)
 
     rc = proc.returncode if proc.returncode is not None else -1
-    return rc, collector.render(), timed_out, bg_open
+    return rc, collector.render(), timed_out, bg_open, proc.pid
 
 
 async def handle_swe_bash(session: "ChatSession", tc_input: dict) -> ToolOutcome:
@@ -583,7 +666,7 @@ async def handle_swe_bash(session: "ChatSession", tc_input: dict) -> ToolOutcome
 
     timed_out = False
     try:
-        rc, output, timed_out, bg_open = await asyncio.to_thread(
+        rc, output, timed_out, bg_open, pgid = await asyncio.to_thread(
             _run_bash_blocking,
             shell=shell,
             wrapped=wrapped,
@@ -622,10 +705,12 @@ async def handle_swe_bash(session: "ChatSession", tc_input: dict) -> ToolOutcome
 
     if timed_out:
         state.record_bash_exit(-1)
+        state.record_command(command, -1)
         header = f"exit_code: -1 (timed out after {timeout_s}s; process group terminated)"
         return ToolOutcome(content=f"{header}\n{output}", ok=False, reason="timeout")
 
     state.record_bash_exit(rc)
+    state.record_command(command, rc, pgid=pgid)
     header = f"exit_code: {rc}"
     if cwd_changed:
         header += f" | cwd: {state.cwd}"
@@ -1129,6 +1214,8 @@ async def handle_swe_edit_file(session: "ChatSession", tc_input: dict) -> ToolOu
         replace_all=replace_all,
     )
     state.record_tool_outcome(outcome.ok)
+    if outcome.ok:
+        state.record_edit()
     return outcome
 
 
