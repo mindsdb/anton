@@ -105,7 +105,8 @@ such as `'html'`); `map` supports `library: 'd3'` (default) or `'echarts'`, and 
 legitimate 0 triggers a `Figure check:` error, add a concise `zeroReason` in the page language on the lead, \
 metric, column, or section (for an empty view or all-zero rows).
 - Keep what already works: other views, tabs, charts, labels, data, readable text/control contrast on desktop \
-and phone, and the page's look, unless the user asked to change them. A fix changes the code that is wrong; it \
+and phone, and the page's look, unless the user asked to change them. For Earth maps/globes, preserve real \
+coastlines/geography (never replace with hand-drawn shapes or a blank sphere). A fix changes the code that is wrong; it \
 never deletes a view or an error report to quiet a failure.
 - Live data: a page never calls an outside data service from the browser (the preview and a published page \
 reach no host but jsDelivr) and never fakes updates. A static page or a deck shows the data it has, labelled \

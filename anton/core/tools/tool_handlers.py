@@ -2699,21 +2699,12 @@ async def handle_generate_artifact(session: "ChatSession", tc_input: dict):
     instructions = {**_STATUS_INSTRUCTIONS, **_STATUS_INSTRUCTIONS_PUBLISHED_APPS} if published_app else _STATUS_INSTRUCTIONS
     if instruction_key == "generated" and not published_app:
         parts = [
-            "Every file listed was statically verified by the generation pipeline, and "
-            "a browser loaded the page without finding a problem in the views "
-            "`browser_checked` names: the page as it opens, and the view behind each "
-            "tab or toggle it names. Do NOT re-read, re-parse or re-verify them, and "
-            "do not open them looking for problems — report the result to the user and "
-            "act only on problems the user actually reports. Say \"browser-verified\", "
-            "\"tested\" or \"works\" only of the views `browser_checked` names; a view "
-            "it does not name was not checked."
+            "Statically and browser-verified for `browser_checked` views only — Do NOT re-read or "
+            "re-verify files; report concisely to the user (call only `browser_checked` views tested/working)."
         ]
         if result.get("browser_unchecked"):
             parts.append(
-                "`browser_unchecked` lists the tabs and toggles the check found but "
-                "did not press: when it is non-empty, tell the user in one sentence "
-                "that the views behind them were not checked, and never call those "
-                "views verified, tested or working."
+                "Note in one sentence that `browser_unchecked` views were not checked (never call them verified)."
             )
         if result.get("url"):
             parts.append(_URL_REPORTING.strip())
@@ -2721,16 +2712,14 @@ async def handle_generate_artifact(session: "ChatSession", tc_input: dict):
             parts.append("Entry point: `<path>/<primary>`.")
         if result.get("checks_skipped") or result.get("warnings"):
             parts.append(
-                "`checks_skipped` / `warnings` are non-empty: tell the user in one "
-                "sentence what was not checked or flagged — never present a skipped "
-                "check as passed."
+                "Relay `checks_skipped`/`warnings` in one sentence — never present a skipped check as passed."
             )
         else:
-            parts.append("If any check was skipped, never present a skipped check as passed.")
+            parts.append("Never present a skipped check as passed.")
         if result.get("brief_shown"):
-            parts.append("The user already saw the brief (`brief_shown`): do not repeat it.")
+            parts.append("Brief already shown (`brief_shown`): do not repeat it.")
         elif result.get("brief_summary"):
-            parts.append("Sum up `brief_summary`'s assumptions in a sentence or two.")
+            parts.append("Sum up `brief_summary` assumptions briefly.")
         instruction = " ".join(parts)
     else:
         instruction = instructions.get(instruction_key, instructions["generated_unverified"])
@@ -3194,12 +3183,32 @@ async def handle_scratchpad(
             else {}
         )
 
-        cell = await pad.execute(
-            code,
-            description=description,
-            estimated_time=estimated_time,
-            estimated_seconds=estimated_seconds,
+        from anton.core.backends.tool_bridge import (
+            arm_tool_bridge,
+            current_tool_bridge,
+            disarm_tool_bridge,
         )
+
+        _local_bridge_token = None
+        if current_tool_bridge() is None:
+            ensure_bridge = getattr(session, "_ensure_tool_bridge", None)
+            if callable(ensure_bridge):
+                import inspect as _inspect
+                _maybe_bridge = ensure_bridge()
+                if _inspect.isawaitable(_maybe_bridge):
+                    _local_bridge = await _maybe_bridge
+                    if _local_bridge is not None:
+                        _local_bridge_token = arm_tool_bridge(_local_bridge)
+        try:
+            cell = await pad.execute(
+                code,
+                description=description,
+                estimated_time=estimated_time,
+                estimated_seconds=estimated_seconds,
+            )
+        finally:
+            if _local_bridge_token is not None:
+                disarm_tool_bridge(_local_bridge_token)
         if cell is not None:
             session._record_cell_explainability(
                 pad_name=name, description=description, cell=cell,

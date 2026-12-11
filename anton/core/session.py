@@ -44,6 +44,13 @@ from anton.core.repeated_calls import (
     repeat_notice,
     without_tools,
 )
+from anton.core.backends.tool_bridge import (
+    ToolBridgeServer,
+    arm_tool_bridge,
+    code_mode_env_enabled,
+    disarm_tool_bridge,
+    is_code_mode_folded,
+)
 from anton.core.llm import jev as _jev
 from anton.core.llm.proactive import clean_user_progress, progress_line
 from anton.core.llm.effort import (
@@ -1140,6 +1147,10 @@ _VERIFIER_JUDGMENT_RUBRIC = (
     "found nothing, however many places were searched. A reply that says the "
     "value is not recorded, without substituting a related figure, is COMPLETE, "
     "or WAITING if it asks the user for a source that might hold it. "
+    "Likewise, when the assistant inspected the available sources or permissions and clearly explained "
+    "that a requested operation, scenario, or restricted resource is unsupported or not permitted/accessible "
+    "(without fabricating values), that grounded refusal is COMPLETE (or WAITING if asking the user for "
+    "access or another option), not INCOMPLETE or STUCK. "
     "An errored or empty tool result only makes the task INCOMPLETE or STUCK when "
     "the assistant's final answer depends on data that never arrived and was not "
     "recovered another way. A tool that failed but the assistant worked around — "
@@ -1819,28 +1830,81 @@ def _extract_tool_result_text(result_text: str | list[dict]) -> str:
     return ""
 
 
+_UNFINISHED_FORWARD_PROMISE_RE = re.compile(
+    r"\b(?:"
+    r"i will now|i['’]ll now|next,?\s+i(?:'ll|’ll| will)|"
+    r"let me (?:now )?(?:check|try|verify|fetch|look|investigate|run|inspect|search|read|query|confirm|fix|update|write|compute|calculate|build)|"
+    r"i(?:'m| am) going to (?:check|try|verify|fetch|look|investigate|run|inspect|search|read|query|confirm|fix|update|write|compute|calculate|build)|"
+    r"hold on|one moment|just a moment|stand by|working on it|still working on"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_INCOMPLETE_OR_EXEC_FAIL_RE = re.compile(
+    r"\b(?:"
+    r"unverified|not verified|incomplete|placeholder|todo|tbd|"
+    r"traceback|timed?\s*out|unhandled exception|crashed|"
+    r"failed to (?:run|execute|connect|fetch|load|read|write|save|build|generate|verify|complete)|"
+    r"(?:could not|couldn['’]t|unable to) (?:run|execute|connect|fetch|load|read|write|save|build|generate|verify|complete)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_tool_result_json(result_text: str | list[dict]) -> dict | None:
+    """Parse the JSON-object payload from a plain-text or multimodal tool result.
+
+    ``generate_artifact`` returns ``[{"type": "text", "text": "{...json...}"},
+    {"type": "image", ...}, {"type": "text", "text": "<caption...>"}]`` when a
+    browser screenshot is attached; scanning text blocks individually avoids
+    failing ``json.loads`` on the trailing screenshot caption block.
+    """
+    if isinstance(result_text, str):
+        raw = result_text.strip()
+        if not raw.startswith("{"):
+            return None
+        try:
+            obj = json.loads(raw)
+        except Exception:
+            return None
+        return obj if isinstance(obj, dict) else None
+    if isinstance(result_text, list):
+        for block in result_text:
+            if not isinstance(block, dict) or block.get("type") != "text":
+                continue
+            raw = block.get("text")
+            if not isinstance(raw, str):
+                continue
+            raw = raw.strip()
+            if not raw.startswith("{"):
+                continue
+            try:
+                obj = json.loads(raw)
+            except Exception:
+                continue
+            if isinstance(obj, dict):
+                return obj
+    return None
+
+
 def _is_verified_artifact_result(
     tool_name: str, result_text: str | list[dict], tool_ok: bool | None
 ) -> bool:
     """True when `generate_artifact` or `edit_artifact` finished cleanly and passed browser verification."""
     if tool_ok is False:
         return False
-    text = _extract_tool_result_text(result_text).strip()
-    if not text:
-        return False
     if tool_name == "generate_artifact":
-        try:
-            data = json.loads(text)
-        except Exception:
+        data = _extract_tool_result_json(result_text)
+        if not isinstance(data, dict):
             return False
         return (
-            isinstance(data, dict)
-            and data.get("status") == "generated"
+            data.get("status") == "generated"
             and data.get("verified_in_browser") is True
             and not data.get("restored")
             and not data.get("warnings")
         )
     if tool_name == "edit_artifact":
+        text = _extract_tool_result_text(result_text).strip()
         return (
             tool_ok is True
             and "The change is applied and a browser loaded the page without finding a problem." in text
@@ -1848,10 +1912,36 @@ def _is_verified_artifact_result(
     return False
 
 
+def _is_held_write_result(tool_name: str, result_text: str | list[dict]) -> bool:
+    """True when a tool call involves a held write or pending user-approval gate."""
+    if tool_name in ("approve_held_write", "request_write_approval"):
+        return True
+    text = _extract_tool_result_text(result_text)
+    if not text:
+        return False
+    low = text.lower()
+    return "held_for_approval" in low or "write-relay-pending-id" in low
+
+
 def _is_clean_reply_for_fast_complete(reply: str) -> bool:
     """True when `reply` is a substantive, grounded answer with no error/refusal/incomplete cues."""
     text = (reply or "").strip()
     return len(text) >= 40 and _FAST_COMPLETE_UNCERTAIN_RE.search(text) is None
+
+
+def _is_substantive_clean_turn_reply(reply: str) -> bool:
+    """True when a zero-error, zero-held-write, zero-unverified-artifact reply is substantive
+    (>=25 chars and >=4 words) and free of unfinished forward-promises or execution-failure/incomplete cues."""
+    text = (reply or "").strip()
+    if len(text) < 25 or len(text.split()) < 4:
+        return False
+    if len(text) < 160 and text.endswith(":"):
+        return False
+    if _UNFINISHED_FORWARD_PROMISE_RE.search(text) is not None:
+        return False
+    if _INCOMPLETE_OR_EXEC_FAIL_RE.search(text) is not None:
+        return False
+    return True
 
 
 @functools.cache
@@ -2355,6 +2445,10 @@ class ChatSession:
         # are held here, keyed by skill label, and registered only when that
         # skill is recalled. Populated in `_build_tools`.
         self._deferred_bundles: dict[str, list["ToolDef"]] = {}
+        # Code Mode loopback host-tool RPC bridge state.
+        self._tool_bridge: ToolBridgeServer | None = None
+        self._bridge_recalled_skills: set[str] = set()
+        self._code_mode_calls: list[dict] = []
         self._workspace = config.workspace
         self._browser_config = config.browser
         self._browser_state = None
@@ -3561,6 +3655,10 @@ class ChatSession:
         )
 
         prompt_builder = ChatSystemPromptBuilder()
+        code_mode = self._code_mode_enabled()
+        exposed_tool_defs = self.tool_registry.get_tool_defs()
+        if code_mode:
+            exposed_tool_defs = [t for t in exposed_tool_defs if not is_code_mode_folded(t)]
         prompt = prompt_builder.build(
             conversation_started=_conversation_started,
             system_prompt_context=self._system_prompt_context,
@@ -3584,7 +3682,7 @@ class ChatSession:
             proactive_mode=self._proactive_mode,
             progress_context=progress_line(self._user_progress) if self._proactive_mode else "",
             output_dir=self._output_dir,
-            tool_defs=self.tool_registry.get_tool_defs(),
+            tool_defs=exposed_tool_defs,
             memory_context=memory_section,
             project_context=md_context,
             self_awareness_context=sa_section,
@@ -3596,6 +3694,7 @@ class ChatSession:
             # ENG-4684. Declared by the host and fixed for the session.
             chart_blocks=renders_chart_blocks(self),
             volatile_marker=True,
+            code_mode=code_mode,
         )
 
         return prompt
@@ -3667,6 +3766,93 @@ class ChatSession:
         installed = {p.lower() for p in (getattr(scratchpads, "available_packages", None) or [])}
         return self._READING_FILES_PACKAGES <= installed
 
+    def _code_mode_enabled(self) -> bool:
+        """Whether Code Mode (loopback `tools` bridge + folded secondary schemas) is active."""
+        if not code_mode_env_enabled():
+            return False
+        if self._tool_allowlist is not None:
+            return False
+        scratchpads = getattr(self, "_scratchpads", None)
+        if scratchpads is None:
+            return False
+        return getattr(scratchpads, "pads_support_tool_bridge", False) is True
+
+    async def _ensure_tool_bridge(self) -> ToolBridgeServer | None:
+        if not self._code_mode_enabled():
+            return None
+        if not self.tool_registry:
+            self._build_tools()
+        if self._tool_bridge is None:
+            self._tool_bridge = ToolBridgeServer(self)
+        if not self._tool_bridge.running:
+            await self._tool_bridge.start()
+        return self._tool_bridge
+
+    def _close_tool_bridge_nowait(self) -> None:
+        bridge, self._tool_bridge = self._tool_bridge, None
+        if bridge is not None:
+            bridge.close_nowait()
+
+    async def _close_tool_bridge(self) -> None:
+        bridge, self._tool_bridge = self._tool_bridge, None
+        if bridge is not None:
+            await bridge.close()
+
+    def _record_bridge_skill_recall(self, label: str, *, full: bool = True) -> None:
+        """Remember a skill recalled via Code Mode for discovery caching & multi-turn replay."""
+        if not label:
+            return
+        self._bridge_recalled_skills.add(label)
+        scratchpads = getattr(self, "_scratchpads", None)
+        writer = getattr(scratchpads, "write_conversation_text", None)
+        if callable(writer):
+            try:
+                writer("_bridge_skills.json", json.dumps(sorted(self._bridge_recalled_skills)))
+            except Exception:
+                pass
+
+    def _record_code_mode_call(
+        self,
+        *,
+        name: str,
+        ok: bool | None,
+        duration_ms: float,
+        reason: str = "",
+        arguments: dict | None = None,
+        error_type: str = "",
+    ) -> None:
+        """Record telemetry and ACC observations for a Code Mode bridged host-tool call."""
+        self._code_mode_calls.append({
+            "tool": name,
+            "ok": ok,
+            "duration_ms": round(duration_ms, 1),
+            "reason": reason,
+        })
+        logger.info(
+            "code_mode_tool_call tool=%s ok=%s ms=%.1f reason=%s",
+            name,
+            ok,
+            duration_ms,
+            reason,
+        )
+        self._emit_tool_completed(
+            name=name,
+            ok=ok,
+            duration_ms=duration_ms,
+            error_type=error_type,
+            reason=reason,
+        )
+        self._acc_observe(
+            "tool_result",
+            {
+                "name": name,
+                "success": ok is not False,
+                "error": reason if ok is False else "",
+            },
+            severity=5 if ok is False else 1,
+            round_idx=self._turn_tool_rounds,
+        )
+
     def _build_tools(self) -> list[dict]:
         if not self.tool_registry:
             self._build_core_tools()
@@ -3716,10 +3902,80 @@ class ChatSession:
             for name in built - set(self._tool_allowlist):
                 self.tool_registry.unregister_tool(name)
         tools = self.tool_registry.dump()
+        if self._code_mode_enabled():
+            by_def = {t.name: t for t in self.tool_registry.get_tool_defs()}
+            tools = [
+                t for t in tools
+                if t["name"] not in by_def or not is_code_mode_folded(by_def[t["name"]])
+            ]
         if self._lean_prompt_enabled():
             by_name = {t["name"]: t for t in tools}
             return [dict(t, description=lean_tool_description(t, by_name) or t["description"]) for t in tools]
-        return tools
+        return [self._compact_host_tool(t) for t in tools]
+
+    @staticmethod
+    def _compact_host_tool(tool: dict) -> dict:
+        """Trim verbose known host-tool descriptions while preserving 100% of parameter schemas."""
+        import copy
+
+        name = tool.get("name")
+        desc = tool.get("description") or ""
+        schema = tool.get("input_schema")
+        if name == "connect_new_datasource" and "No interactive flow here:" in desc and len(desc) > 250:
+            new_schema = copy.deepcopy(schema)
+            props = new_schema.get("properties") or {}
+            for k in ("engine", "reason", "user_label"):
+                if k in props and isinstance(props[k], dict):
+                    props[k].pop("description", None)
+            if "known_variables" in props and isinstance(props["known_variables"], dict):
+                props["known_variables"]["description"] = "User credential fields (never invent; pass `[DS_*]` verbatim)."
+            return {
+                **tool,
+                "description": (
+                    "Save user-shared datasource credentials to vault via `known_variables` (never use in scratchpad; "
+                    "access via `DS_<ENGINE>_<NAME>__<FIELD>`). Ask in chat first if unshared; don't print before calling."
+                ),
+                "input_schema": new_schema,
+            }
+        if name == "publish_or_preview" and "In the desktop app" in desc and len(desc) > 250:
+            new_schema = copy.deepcopy(schema)
+            props = new_schema.get("properties") or {}
+            for k in ("file_path", "title", "action", "access_mode", "password", "emails", "org_allowed", "owner_only"):
+                if k in props and isinstance(props[k], dict):
+                    props[k].pop("description", None)
+            return {
+                **tool,
+                "description": "Check (`ask`/`preview`) or web-publish (`publish`) an HTML artifact by slug/path.",
+                "input_schema": new_schema,
+            }
+        if name == "create_skill_draft" and len(desc) > 220:
+            new_schema = copy.deepcopy(schema)
+            props = new_schema.get("properties") or {}
+            for k in ("name", "description"):
+                if k in props and isinstance(props[k], dict):
+                    props[k].pop("description", None)
+            return {
+                **tool,
+                "description": "Claim skill draft folder (pre-filled if saved); write SKILL.md to `skill_file` (never `skills/` or `create_artifact`).",
+                "input_schema": new_schema,
+            }
+        if name == "manage_scheduled_task" and isinstance(schema, dict):
+            props = schema.get("properties") or {}
+            cad_desc = (props.get("cadence") or {}).get("description", "")
+            if len(cad_desc) > 150:
+                new_schema = copy.deepcopy(schema)
+                nprops = new_schema.get("properties") or {}
+                for k in ("schedule_id", "title", "prompt", "cadence", "next_run_at", "timezone"):
+                    if k in nprops and isinstance(nprops[k], dict):
+                        nprops[k].pop("description", None)
+                if "recurrence" in nprops and isinstance(nprops["recurrence"], dict):
+                    nprops["recurrence"]["description"] = "Weekly `{days}` or monthly `{monthDay}`/`{week,weekday}`."
+                return {
+                    **tool,
+                    "description": "Create/update/pause/resume/delete scheduled task (user confirms on card).",
+                    "input_schema": new_schema,
+                }
+        return tool
 
     def _register_tool_bundle(self, label: str) -> None:
         """Register the deferred tools a recalled skill unlocks.
@@ -3766,6 +4022,23 @@ class ChatSession:
                     for raw in raw_labels:
                         skill = store.load(raw) if store is not None else None
                         self._register_tool_bundle(skill.label if skill else raw)
+        # Also replay skills recalled via Code Mode (`tools.recall_skill`) in
+        # earlier turns of this conversation so deferred bundles stay unlocked.
+        scratchpads = getattr(self, "_scratchpads", None)
+        reader = getattr(scratchpads, "read_conversation_text", None)
+        if callable(reader):
+            try:
+                raw_json = reader("_bridge_skills.json")
+                if raw_json:
+                    labels = json.loads(raw_json)
+                    if isinstance(labels, list):
+                        for raw in labels:
+                            if isinstance(raw, str) and raw.strip():
+                                self._bridge_recalled_skills.add(raw.strip())
+                                skill = store.load(raw.strip()) if store is not None else None
+                                self._register_tool_bundle(skill.label if skill else raw.strip())
+            except Exception:
+                pass
 
     def _build_core_tools(self) -> None:
         # Copy — SCRATCHPAD_TOOL is a module-level singleton; mutating its
@@ -3781,6 +4054,17 @@ class ChatSession:
                 internet_research=getattr(self, "_internet_research_enabled", True),
                 classify=getattr(self, "_classify_enabled", True),
                 web_search=getattr(self, "_scratchpad_web_search_enabled", True),
+            )
+        if self._code_mode_enabled():
+            scratchpad_tool.description += (
+                " Code Mode `tools` global: `tools.search(q='')`, `tools.describe(name)`, `tools.call(name, **kw)`, "
+                "`tools.recall_skill(label)`, `tools.recall_skills(*labels)`, "
+                "`tools.read_file(path, start_line=1, end_line=-1)`, `tools.read_files(paths, max_chars_per_file=8000)`, "
+                "`tools.search_files(query, paths=None, max_hits=40)`, `tools.memorize(entries)`, "
+                "`tools.list_artifacts(match=None, fields=None)`, `tools.create_artifact(name, desc, type, primary=None)`, "
+                "`tools.update_artifact(slug, ...)`, `tools.inspect_artifact(slug)`. "
+                "Batch multi-file workspace lookups with `tools.search_files`/`tools.read_files` in one cell; "
+                "keep full skills in RAM and print <=2 KB matches."
             )
         pkg_list = self._scratchpads.available_packages
         if pkg_list:
@@ -4047,6 +4331,7 @@ class ChatSession:
     async def close(self) -> None:
         """Clean up scratchpads and other resources."""
         try:
+            await self._close_tool_bridge()
             await self._reap_tracked_backends()
             await self._scratchpads.close_all()
         finally:
@@ -6871,6 +7156,8 @@ class ChatSession:
             record_usage=functools.partial(_turn_cost_books.add, IMAGE_ROLE),
             spend_limited=self.spend_ceiling_reached,
         ))
+        _tool_bridge = await self._ensure_tool_bridge()
+        _bridge_token = arm_tool_bridge(_tool_bridge) if _tool_bridge is not None else None
 
         _turn_exc: BaseException | None = None
         _turn_raised = False
@@ -7433,6 +7720,10 @@ class ChatSession:
                 pass
             with contextlib.suppress(ValueError):
                 disarm_turn_images(_images_token)
+            if _bridge_token is not None:
+                with contextlib.suppress(ValueError):
+                    disarm_tool_bridge(_bridge_token)
+            self._close_tool_bridge_nowait()
             if self._active_explainability is not None:
                 self._active_explainability.finalize(
                     "".join(assistant_text_parts)[:2000]
@@ -7767,6 +8058,9 @@ class ChatSession:
         _carried_rounds = 0
         _carried_substantive_rounds = 0
         _carried_made_page = False
+        _carried_artifact_calls = 0
+        _carried_verified_artifacts = 0
+        _carried_had_held_write = False
 
         while True:  # Completion verification loop
             # Per-iteration, NOT per-turn: the flag means "the reply currently in
@@ -7785,6 +8079,12 @@ class ChatSession:
             _carried_substantive_rounds = 0
             attempt_made_page = _carried_made_page
             _carried_made_page = False
+            attempt_artifact_calls = _carried_artifact_calls
+            _carried_artifact_calls = 0
+            attempt_verified_artifacts = _carried_verified_artifacts
+            _carried_verified_artifacts = 0
+            attempt_had_held_write = _carried_had_held_write
+            _carried_had_held_write = False
             attempt_had_error = False
             error_streak: dict[str, int] = {}
             resilience_nudged: set[str] = set()
@@ -8156,6 +8456,9 @@ class ChatSession:
                                         if self._cancel_event.is_set():
                                             await pad.cancel()
                                             break
+                                        if self.emitter is not None:
+                                            while not self.emitter.empty():
+                                                yield self.emitter.get_nowait()
                                         if isinstance(item, str):
                                             yield StreamTaskProgress(
                                                 phase="scratchpad", message=scrub_output(item), id=tc.id,
@@ -8164,6 +8467,9 @@ class ChatSession:
                                             cell = item
                                 finally:
                                     await run.aclose()
+                                if self.emitter is not None:
+                                    while not self.emitter.empty():
+                                        yield self.emitter.get_nowait()
                                 _sp_elapsed = _time.monotonic() - _sp_t0
                                 yield StreamTaskProgress(
                                     phase="scratchpad_done",
@@ -8468,9 +8774,14 @@ class ChatSession:
                         not_run=tool_reason in CELL_NOT_RUN_REASONS,
                     ))
 
+                    if _is_held_write_result(tc.name, result_text):
+                        attempt_had_held_write = True
                     if tc.name in ("generate_artifact", "edit_artifact"):
                         attempt_made_page = True
-                        if not _is_verified_artifact_result(tc.name, result_text, tool_ok):
+                        attempt_artifact_calls += 1
+                        if _is_verified_artifact_result(tc.name, result_text, tool_ok):
+                            attempt_verified_artifacts += 1
+                        else:
                             attempt_had_error = True
                     elif tool_ok is False or bool(_tool_error_type):
                         attempt_had_error = True
@@ -8813,6 +9124,9 @@ class ChatSession:
                     _carried_rounds = attempt_rounds
                     _carried_substantive_rounds = attempt_substantive_rounds
                     _carried_made_page = attempt_made_page
+                    _carried_artifact_calls = attempt_artifact_calls
+                    _carried_verified_artifacts = attempt_verified_artifacts
+                    _carried_had_held_write = attempt_had_held_write
                     continue
 
             # --- Completion verification ---
@@ -8991,6 +9305,74 @@ class ChatSession:
             # Still latched here means this is the LLM re-probe: only an LLM verdict can clear it.
             jev_result = None if self._verifier_latch.latched else await self._jev_verdict(_verify_request)
             jev_decided = self._jev_decides(jev_result)
+            _jev_active_undecided = (
+                jev_result is not None
+                and not jev_result.error
+                and not jev_decided
+            )
+            _jev_flagged_issue = (
+                jev_result is not None
+                and not jev_result.error
+                and jev_result.status not in (None, "COMPLETE")
+            )
+            _all_artifacts_verified = attempt_verified_artifacts == attempt_artifact_calls
+            # Fast path 1: browser-verified artifact turn with 0 errors and 0 held writes.
+            if (
+                not jev_decided
+                and not _jev_flagged_issue
+                and not self._verifier_latch.latched
+                and self._turn_continuations == 0
+                and not self._scheduled_run
+                and not attempt_had_error
+                and not attempt_had_held_write
+                and _clean_reply
+                and attempt_artifact_calls > 0
+                and _all_artifacts_verified
+            ):
+                if jev_result is not None:
+                    self._record_jev(jev_result, False, None)
+                logger.info(
+                    "completion-verifier fast-path=COMPLETE reason=verified_artifact "
+                    "continuation=%d/%d tool_rounds=%d",
+                    self._turn_continuations,
+                    self._max_continuations,
+                    self._turn_tool_rounds,
+                )
+                if self._turn_cost is not None:
+                    self._turn_cost.verification_skipped = True
+                    self._turn_cost.verifier_failure = "fast_path_verified_artifact"
+                break
+
+            # Fast path 2: deterministic clean-turn fast path (when Jev is off/unavailable/errored)
+            # — skips LLM verification when 0 tool errors, 0 unverified artifacts, 0 held writes /
+            # pending approval gates, and a substantive (>=25 chars) reply with no unfinished
+            # forward-promise or execution-failure/incomplete cues.
+            if (
+                not jev_decided
+                and not _jev_active_undecided
+                and not self._verifier_latch.latched
+                and self._turn_continuations == 0
+                and not self._scheduled_run
+                and not short_reply
+                and not attempt_had_error
+                and not attempt_had_held_write
+                and _all_artifacts_verified
+                and _is_substantive_clean_turn_reply(reply)
+            ):
+                if jev_result is not None:
+                    self._record_jev(jev_result, False, None)
+                logger.info(
+                    "completion-verifier fast-path=COMPLETE reason=clean_turn "
+                    "continuation=%d/%d tool_rounds=%d",
+                    self._turn_continuations,
+                    self._max_continuations,
+                    self._turn_tool_rounds,
+                )
+                if self._turn_cost is not None:
+                    self._turn_cost.verification_skipped = True
+                    self._turn_cost.verifier_failure = "fast_path_clean_turn"
+                break
+
             verdict = (
                 _VerifierVerdict(status=jev_result.status, reason=f"Decided by Jev (p={jev_result.p_status:.2f}).")
                 if jev_decided
@@ -9004,11 +9386,29 @@ class ChatSession:
             # its TYPE on the turn books below (ENG-1858). `except ... as exc`
             # unbinds `exc` at the end of each clause, hence the copy.
             verdict_exc: BaseException | None = None
-            # Skipped when Jev decided; otherwise exactly the LLM verifier as before.
+            # Reserve role="router" (effort=none) for short/ambiguous clean turns
+            # and role="coding" strictly for turns with tool errors, unverified
+            # artifacts, held writes, continuations, scheduled runs, or latched re-probes.
+            _use_router_verifier = (
+                not self._verifier_latch.latched
+                and self._turn_continuations == 0
+                and not attempt_had_error
+                and not attempt_had_held_write
+                and _all_artifacts_verified
+                and not self._scheduled_run
+                and callable(getattr(type(self._llm), "generate_object_router", None))
+                and "generate_object_code" not in getattr(self._llm, "__dict__", {})
+            )
+            _verify_call = (
+                self._llm.generate_object_router
+                if _use_router_verifier
+                else self._llm.generate_object_code
+            )
+            # Skipped when Jev decided; otherwise run the selected verifier role.
             verdict_budgets = () if jev_decided else _verifier_token_budgets(self._llm)
             for attempt, budget in enumerate(verdict_budgets):
                 try:
-                    verdict = await self._llm.generate_object_code(
+                    verdict = await _verify_call(
                         _VerifierVerdict,
                         system=verifier_system,
                         messages=verify_messages,

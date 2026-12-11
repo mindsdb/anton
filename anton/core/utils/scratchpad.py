@@ -1354,29 +1354,73 @@ async def prepare_scratchpad_exec(session: ChatSession, tc_input: dict, *, origi
 
 
 _STRUCT_SEP_RE = re.compile(r"\}\s*,\s*\{|\]\s*,\s*\[")
+_COORD_KEY_RE = re.compile(r'"(?:lat|lon|lng|latitude|longitude|coords|coordinates)"\s*:', re.I)
+_COORD_PAIR_RE = re.compile(r"\[\s*-?\d{1,3}\.\d{2,}\s*,\s*-?\d{1,2}\.\d{2,}\s*\]")
+_TABULAR_LINE_RE = re.compile(r"(?:,|\t|\||\s{2,})")
 _LLM_LINE_COMPACT_MIN = 6_000
 _LLM_LINE_HEAD = 2_400
 _LLM_LINE_TAIL = 1_400
+_LLM_PLAIN_TABULAR_MIN = 6_000
+_LLM_PLAIN_HEAD = 3_500
+_LLM_PLAIN_TAIL = 2_000
+_LLM_TRUNC_HEAD = 4_800
+_LLM_TRUNC_TAIL = 2_600
+_LLM_TRUNC_TRIGGER = 8_500
 _LLM_LOGS_MAX = 1_200
 _LLM_STDERR_MAX = 2_500
+
+
+def _looks_like_json_or_coords(text: str) -> bool:
+    """True when `text` is valid JSON or contains coordinate arrays that must never be clipped."""
+    s = text.strip()
+    if not s:
+        return False
+    if _COORD_KEY_RE.search(s) or len(_COORD_PAIR_RE.findall(s)) >= 3:
+        return True
+    if (s.startswith("{") and s.endswith("}")) or (s.startswith("[") and s.endswith("]")):
+        import json as _json
+        try:
+            _json.loads(s)
+            return True
+        except Exception:
+            pass
+    return False
+
+
+def _looks_like_tabular_or_log_dump(text: str) -> bool:
+    """True for large plain-text tabular/CSV/TSV/log dumps (never narrative prose chapters)."""
+    non_empty = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if len(non_empty) < 40:
+        return False
+    lengths = sorted(len(ln) for ln in non_empty)
+    median_len = lengths[len(lengths) // 2]
+    if median_len > 115:
+        return False
+    delimited = sum(1 for ln in non_empty if _TABULAR_LINE_RE.search(ln))
+    prose_like = sum(1 for ln in non_empty if ln.endswith((".", "!", "?", '"', "”", "'")) and len(ln) > 75)
+    if prose_like / len(non_empty) >= 0.30:
+        return False
+    return (delimited / len(non_empty)) >= 0.55 or len(non_empty) >= 90
 
 
 def _compact_stdout_for_llm(
     stdout: str, *, max_output: int, truncation_prefix: str, note_fn
 ) -> str:
     """Compact oversized raw scratchpad stdout for LLM context while keeping
-    headers, exact computed summaries, 2-5 KB structured query results,
-    truncation notes, and cwd notes intact."""
+    headers, exact computed summaries, valid JSON/coordinate structures, prose
+    documents, truncation notes, and cwd notes intact."""
     orig_len = len(stdout)
     lines = stdout.splitlines(keepends=True)
     new_lines: list[str] = []
     changed = False
     trunc_marker = truncation_prefix.strip()
+    preserve_structured = _looks_like_json_or_coords(stdout)
     for ln in lines:
         body = ln.rstrip("\r\n")
         eol = ln[len(body):]
         if (
-            len(body) > _LLM_LINE_COMPACT_MIN
+            not preserve_structured
+            and len(body) > _LLM_LINE_COMPACT_MIN
             and trunc_marker not in body
             and len(_STRUCT_SEP_RE.findall(body)) >= 12
         ):
@@ -1391,6 +1435,29 @@ def _compact_stdout_for_llm(
                 continue
         new_lines.append(ln)
     out = "".join(new_lines) if changed else stdout
+
+    # Safe 6,000-char head+tail compaction ONLY for huge plain-text/tabular dumps
+    # (never clipping valid JSON, coordinate structures, or prose documents).
+    if (
+        len(out) > _LLM_PLAIN_TABULAR_MIN
+        and truncation_prefix not in out
+        and not _looks_like_json_or_coords(out)
+        and _looks_like_tabular_or_log_dump(out)
+    ):
+        head = out[:_LLM_PLAIN_HEAD]
+        last_nl = head.rfind("\n")
+        if last_nl > _LLM_PLAIN_HEAD // 2:
+            head = head[:last_nl]
+        tail = out[-_LLM_PLAIN_TAIL:]
+        first_nl = tail.find("\n")
+        if first_nl != -1 and len(tail) - first_nl > 200:
+            tail = tail[first_nl + 1:]
+        omitted = len(out) - len(head) - len(tail)
+        if omitted > 500:
+            return (
+                f"{head}\n... [{omitted:,} chars of repetitive tabular/text output omitted; "
+                f"filter or aggregate in Python if needed] ...\n{tail}"
+            )
 
     # Output the scratchpad already cut keeps its own cut and note; cutting again would misstate it.
     if len(out) > max_output and truncation_prefix not in out:

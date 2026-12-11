@@ -28,14 +28,19 @@ if TYPE_CHECKING:
 # ask_user, so a much smaller cap would cut off legitimate data-gathering.
 MAX_ROUNDS = 20
 _MAX_DISCOVERY_SCRATCHPAD_CHARS = 4500
+_MAX_DISCOVERY_SKILL_SCRATCHPAD_CHARS = 18000
 
 
-def _compact_discovery_scratchpad_content(content):
+def _compact_discovery_scratchpad_content(
+    content,
+    *,
+    max_chars: int = _MAX_DISCOVERY_SCRATCHPAD_CHARS,
+):
     """Keep discovery message history lean when a successful cell prints huge raw dumps."""
-    if not isinstance(content, str) or len(content) <= _MAX_DISCOVERY_SCRATCHPAD_CHARS:
+    if not isinstance(content, str) or len(content) <= max_chars:
         return content
-    head = 2800
-    tail = 1200
+    head = int(max_chars * 0.62)
+    tail = int(max_chars * 0.27)
     omitted = len(content) - head - tail
     return (
         f"{content[:head]}\n"
@@ -265,7 +270,9 @@ async def _run_gathering_rounds(
                 execution_input = {k: v for k, v in inp.items() if k != "complete_static_artifact"}
                 # The page builder only reads: the write gate refuses, with no
                 # card, a cell that would need one.
+                recalled_before = len(getattr(state.session, "_bridge_recalled_skills", ()) or ())
                 outcome = await handle_scratchpad(state.session, execution_input, origin="page_builder")
+                recalled_after = len(getattr(state.session, "_bridge_recalled_skills", ()) or ())
                 skipped = protocol.skipped_step(outcome=outcome, inp=inp)
                 if skipped is not None:
                     state.skipped_steps.append(skipped)
@@ -289,8 +296,19 @@ async def _run_gathering_rounds(
                         "code": inp.get("code"),
                         "output": protocol.result_text(content),
                     })
+                code_text = inp.get("code") if isinstance(inp, dict) else ""
+                skill_cell = (
+                    recalled_after > recalled_before
+                    or (isinstance(code_text, str) and "recall_skill" in code_text)
+                    or (isinstance(content, str) and "# Skill recalled:" in content)
+                )
+                max_discovery_chars = (
+                    _MAX_DISCOVERY_SKILL_SCRATCHPAD_CHARS
+                    if skill_cell
+                    else _MAX_DISCOVERY_SCRATCHPAD_CHARS
+                )
                 model_content = (
-                    _compact_discovery_scratchpad_content(content)
+                    _compact_discovery_scratchpad_content(content, max_chars=max_discovery_chars)
                     if scratchpad_action(inp) == "exec" and _exec_ran(outcome)
                     else content
                 )
