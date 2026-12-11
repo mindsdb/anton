@@ -18,7 +18,7 @@ from contextlib import aclosing
 from openai import AsyncAzureOpenAI
 
 from .effort import LONGEST_SILENCE_S
-from .provider import register_provider, safe_parse_tool_input, unregister_provider
+from .provider import register_provider, safe_parse_tool_input, swe_mode_enabled, unregister_provider
 from .provider import (
     ContextOverflowError,
     EndpointConfigurationError,
@@ -1766,12 +1766,11 @@ class OpenAIProvider(LLMProvider):
             self._client = openai.AsyncOpenAI(**kwargs, timeout=_SDK_TIMEOUT)
 
         # Gate Chat Completions session-affinity (`user` + `x-session-id` /
-        # `x-session-affinity`) to trusted/curated, local, or known affinity-aware
-        # inference endpoints (Fireworks, Baseten) — or explicit
-        # `ANTON_SESSION_AFFINITY=1` opt-in — so other third-party gateways
-        # (Gemini, Mistral, Azure, OpenRouter) never receive unsolicited headers
-        # or unknown fields.
-        from .endpoints import ENDPOINT_MINDSHUB, classify_base_url, supports_session_affinity
+        # `x-session-affinity`) to trusted/curated or local inference endpoints
+        # (or explicit `ANTON_SESSION_AFFINITY=1` opt-in) so third-party
+        # gateways (Gemini, Mistral, Azure, OpenRouter) never receive unsolicited
+        # headers or unknown fields.
+        from .endpoints import ENDPOINT_LOCAL, ENDPOINT_MINDSHUB, classify_base_url
 
         endpoint_class = classify_base_url(base_url or "")
         self._is_mindshub_endpoint = (
@@ -1780,9 +1779,11 @@ class OpenAIProvider(LLMProvider):
         )
         self._emit_session_affinity = (
             self._flavor == self.FLAVOR_MINDS_PASSTHROUGH
-            or supports_session_affinity(base_url or "")
+            or endpoint_class in (ENDPOINT_MINDSHUB, ENDPOINT_LOCAL)
             or os.environ.get("ANTON_SESSION_AFFINITY", "").strip().lower() in {"1", "true", "yes", "on"}
         )
+        # Reasoning capture/replay and the text-only image fallback are SWE-mode only.
+        self._swe_mode = swe_mode_enabled()
         # Set once a Chat Completions response from this provider carries
         # `reasoning_content` / `reasoning`, enabling replay for custom
         # non-OpenAI/non-Claude reasoning models too.
@@ -1991,7 +1992,7 @@ class OpenAIProvider(LLMProvider):
         endpoints, Claude models, and OpenAI GPT/o-series models so Cowork,
         Core Four, OpenAI, and Claude shapes remain 100% untouched.
         """
-        if self._flavor == self.FLAVOR_OPENAI:
+        if not self._swe_mode or self._flavor == self.FLAVOR_OPENAI:
             return False
         if (self._base_url or "", model) in _REASONING_CONTENT_REFUSED:
             return False
@@ -2057,7 +2058,7 @@ class OpenAIProvider(LLMProvider):
                 for m in kwargs["messages"]
             ]
             return {**kwargs, "messages": stripped}
-        if _has_oai_image_parts(kwargs.get("messages")) and _rejects_image_input(exc):
+        if self._swe_mode and _has_oai_image_parts(kwargs.get("messages")) and _rejects_image_input(exc):
             logger.warning(
                 "chat.completions image input refused for %s; continuing with text-only fallback",
                 model,
@@ -2185,7 +2186,7 @@ class OpenAIProvider(LLMProvider):
         message = choice.message
 
         content_text = message.content or ""
-        reasoning_text = _extract_reasoning_text(message)
+        reasoning_text = _extract_reasoning_text(message) if self._swe_mode else None
         if reasoning_text:
             self._observed_reasoning_content = True
         tool_calls: list[ToolCall] = []
@@ -2557,7 +2558,7 @@ class OpenAIProvider(LLMProvider):
                     session_backoff=False, model=model,
                 )
 
-        reasoning_text = "".join(reasoning_parts) or None
+        reasoning_text = ("".join(reasoning_parts) or None) if self._swe_mode else None
         if reasoning_text:
             self._observed_reasoning_content = True
 

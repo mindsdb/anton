@@ -6995,7 +6995,8 @@ class ChatSession:
         # Clear ephemeral reasoning blocks from earlier completed user turns
         # before opening a new turn (interleaved thinking stays intact across
         # all tool rounds of the active turn, preserving prefix caching).
-        self._drop_prior_thinking()
+        if getattr(self, "_swe_mode", False):
+            self._drop_prior_thinking()
         # Stamp the inbound user turn here, not in _append_history: tool_result
         # and synthetic user-role messages also flow through append and must
         # NOT be stamped.
@@ -8233,7 +8234,7 @@ class ChatSession:
                     if tc.name == "scratchpad" and isinstance(tc.input, dict):
                         fill_in_scratchpad_action(tc.input)
                 assistant_content: list[dict] = []
-                if llm_response.reasoning_content:
+                if getattr(self, "_swe_mode", False) and llm_response.reasoning_content:
                     assistant_content.append(
                         {"type": "thinking", "thinking": llm_response.reasoning_content}
                     )
@@ -9143,7 +9144,10 @@ class ChatSession:
             # on every hand-back turn (ENG-1155).
             reply = llm_response.content or ""
             self._append_history(
-                self._assistant_text_history_entry(reply, llm_response.reasoning_content)
+                self._assistant_text_history_entry(
+                    reply,
+                    llm_response.reasoning_content if getattr(self, "_swe_mode", False) else None,
+                )
             )
             _reply_persisted = True
 

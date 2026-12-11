@@ -29,6 +29,14 @@ def usage_log_enabled() -> bool:
     return os.environ.get(USAGE_LOG_ENV, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
+SWE_MODE_ENV = "ANTON_SWE_MODE"
+
+
+def swe_mode_enabled() -> bool:
+    """True iff the headless SWE benchmark mode is switched on for this process."""
+    return (os.environ.get(SWE_MODE_ENV) or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def log_usage_record(record: dict) -> None:
     # default=str: an odd value from a host or an SDK must not fail the call.
     _usage_logger.info("llm_usage %s", json.dumps(record, separators=(",", ":"), default=str))

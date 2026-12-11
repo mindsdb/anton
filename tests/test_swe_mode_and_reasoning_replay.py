@@ -12,7 +12,6 @@ import openai
 import pytest
 
 from anton.core.llm.anthropic import _strip_unsigned_thinking
-from anton.core.llm.endpoints import supports_session_affinity
 from anton.core.llm.openai import (
     _IMAGE_INPUT_REFUSED,
     _REASONING_CONTENT_REFUSED,
@@ -48,14 +47,22 @@ def test_context_window_slash_aware_frontier_models():
     assert context_window("unknown-tiny-model") == 128_000
 
 
-def test_session_affinity_hosts():
-    assert supports_session_affinity("https://api.fireworks.ai/inference/v1")
-    assert supports_session_affinity("https://inference.baseten.co/v1")
-    assert not supports_session_affinity("https://api.fireworks.ai.evil.example/v1")
-    assert not supports_session_affinity("https://api.openai.com/v1")
+def test_session_affinity_stays_off_for_third_party_hosts_without_opt_in(monkeypatch):
+    monkeypatch.delenv("ANTON_SESSION_AFFINITY", raising=False)
+    assert not OpenAIProvider(api_key="k", base_url="https://api.fireworks.ai/inference/v1")._emit_session_affinity
+    monkeypatch.setenv("ANTON_SESSION_AFFINITY", "1")
+    assert OpenAIProvider(api_key="k", base_url="https://api.fireworks.ai/inference/v1")._emit_session_affinity
 
 
-def test_reasoning_replay_gating_and_exclusion():
+def test_reasoning_replay_off_without_swe_mode(monkeypatch):
+    monkeypatch.delenv("ANTON_SWE_MODE", raising=False)
+    fw = OpenAIProvider(api_key="k", base_url="https://api.fireworks.ai/inference/v1")
+    fw._observed_reasoning_content = True
+    assert not fw._supports_reasoning_content_replay("accounts/fireworks/models/kimi-k3")
+
+
+def test_reasoning_replay_gating_and_exclusion(monkeypatch):
+    monkeypatch.setenv("ANTON_SWE_MODE", "1")
     fw = OpenAIProvider(api_key="k", base_url="https://api.fireworks.ai/inference/v1")
     assert fw._supports_reasoning_content_replay("accounts/fireworks/models/kimi-k3")
     assert fw._supports_reasoning_content_replay("zai-org/GLM-5.3")
@@ -115,8 +122,70 @@ def test_strip_unsigned_thinking_for_direct_anthropic():
     ]
 
 
+def _image_refusal() -> openai.BadRequestError:
+    req = httpx.Request("POST", "https://api.fireworks.ai/inference/v1/chat/completions")
+    resp_400 = httpx.Response(
+        400,
+        json={"error": {"message": "Model does not support image_url / multimodal input"}},
+        request=req,
+    )
+    return openai.BadRequestError("image_url not supported", response=resp_400, body=resp_400.json())
+
+
+def test_image_refusal_is_raised_without_swe_mode(monkeypatch):
+    monkeypatch.delenv("ANTON_SWE_MODE", raising=False)
+    prov = OpenAIProvider(api_key="k", base_url="https://api.fireworks.ai/inference/v1")
+    msgs = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}]
+    assert prov._chat_retry_kwargs({"model": "m", "messages": msgs}, _image_refusal(), "m", msgs) is None
+
+
 @pytest.mark.asyncio
-async def test_image_input_refusal_graceful_fallback():
+async def test_reasoning_not_captured_without_swe_mode(monkeypatch):
+    monkeypatch.delenv("ANTON_SWE_MODE", raising=False)
+    prov = OpenAIProvider(api_key="k", base_url="https://api.fireworks.ai/inference/v1")
+    message = SimpleNamespace(content="answer", tool_calls=None, reasoning_content="thought")
+    response = SimpleNamespace(
+        choices=[SimpleNamespace(message=message, finish_reason="stop")], usage=None, model="kimi-k3"
+    )
+    prov._client.chat.completions.create = AsyncMock(return_value=response)
+    res = await prov.complete(model="kimi-k3", system="s", messages=[{"role": "user", "content": "q"}])
+    assert res.content == "answer"
+    assert res.reasoning_content is None
+    assert not prov._observed_reasoning_content
+
+
+@pytest.mark.asyncio
+async def test_session_history_stores_no_thinking_without_swe_mode(make_session):
+    """A tool round's reasoning must not reach stored history outside SWE mode."""
+    from anton.core.llm.provider import LLMResponse, ToolCall
+    from tests.conftest import run_turn
+
+    session = make_session()
+    session._llm.plan = AsyncMock(
+        side_effect=[
+            LLMResponse(
+                content="checking",
+                tool_calls=[ToolCall(id="t1", name="no_such_tool", input={})],
+                stop_reason="tool_use",
+                reasoning_content="thought",
+            ),
+            LLMResponse(content="done", stop_reason="end_turn", reasoning_content="thought"),
+        ]
+    )
+    await run_turn(session, "hello")
+    blocks = [
+        b
+        for m in session._history
+        if m["role"] == "assistant" and isinstance(m["content"], list)
+        for b in m["content"]
+    ]
+    assert blocks, "the tool round should be stored as content blocks"
+    assert all(b.get("type") != "thinking" for b in blocks)
+
+
+@pytest.mark.asyncio
+async def test_image_input_refusal_graceful_fallback(monkeypatch):
+    monkeypatch.setenv("ANTON_SWE_MODE", "1")
     base_url = "https://api.fireworks.ai/inference/v1"
     model = "accounts/fireworks/models/glm-5p3-test-only"
     _IMAGE_INPUT_REFUSED.discard((base_url, model))

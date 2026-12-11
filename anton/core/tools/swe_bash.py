@@ -29,7 +29,7 @@ import threading
 import time
 from typing import TYPE_CHECKING
 
-from anton.core.llm.provider import usage_log_enabled
+from anton.core.llm.provider import swe_mode_enabled, usage_log_enabled
 from anton.core.tools.registry import ToolOutcome
 from anton.core.tools.tool_defs import ToolDef
 
@@ -38,7 +38,6 @@ if TYPE_CHECKING:
 
 _pacing_usage_logger = logging.getLogger("anton.usage")
 
-SWE_MODE_ENV = "ANTON_SWE_MODE"
 SWE_TOOL_ALLOWLIST = frozenset({"bash", "edit_file", "read_image"})
 SWE_COMPACTION_MAX_TOKENS = 400_000
 
@@ -84,12 +83,6 @@ _ANSI_ESCAPE_RE = re.compile(
 # without hanging forever if a background child kept stdout/stderr open.
 _POST_EXIT_DRAIN_S = 0.4
 _TERM_GRACE_S = 2.0
-
-
-def swe_mode_enabled() -> bool:
-    """Return True iff headless SWE mini-bash mode is explicitly enabled."""
-    raw = (os.environ.get(SWE_MODE_ENV) or "").strip().lower()
-    return raw in ("1", "true", "yes", "on")
 
 
 def agent_timeout_seconds() -> float:
