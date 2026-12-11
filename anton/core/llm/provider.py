@@ -777,7 +777,9 @@ def context_window(model: str) -> int:
     an error: a low guess only understates pressure, raising would break every
     turn on a newer model id.
     """
-    normalized = (model or "").strip().lower()
+    if not isinstance(model, str):
+        return _DEFAULT_CONTEXT_WINDOW
+    normalized = model.strip().lower()
     tail = normalized.rsplit("/", 1)[-1]
     for prefix, size in _CONTEXT_WINDOWS:
         if normalized.startswith(prefix) or tail.startswith(prefix):
