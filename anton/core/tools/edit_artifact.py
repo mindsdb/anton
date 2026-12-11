@@ -389,7 +389,8 @@ failed browser check), call `edit_artifact(slug, task)` directly (`slug` may be 
 name — no `list_artifacts` needed first); do not patch in scratchpad or rebuild with \
 `generate_artifact` unless asked. For figure-verification updates, ALWAYS call \
 `edit_artifact` to add a visible verification note on the page even if unchanged. \
-Registered artifacts only — never for plain project files (edit those in scratchpad)."""
+Registered artifacts only — never for plain project files (edit those in scratchpad). \
+To rename an artifact, call `update_artifact(slug, name=...)`; edit_artifact edits the page."""
 
 # An unverified full-stack edit where the user sees the app only through its
 # published preview, which shows the old version until the next publish.
@@ -408,7 +409,8 @@ def _tool():
         description=(
             "Edit an existing registered artifact in place (restyle, relabel, filter/sort/chart, "
             "verification notes, bug/browser-check fixes). Reads, patches, browser-checks, and "
-            "rolls back on failure. Registered artifacts only — never plain project files."
+            "rolls back on failure. Registered artifacts only — never plain project files. "
+            "To rename an artifact, call `update_artifact(slug, name=...)`; this tool edits the page."
         ),
         input_schema={
             "type": "object",
@@ -443,13 +445,15 @@ SECTION_ROUTES: tuple[tuple[str, str], ...] = (
     # Finding the artifact: edit_artifact takes its name, so no list_artifacts round first.
     (
         "Find the existing artifact with list_artifacts, using match when its slug or\nid is known.",
-        "If named, call `edit_artifact` with that name as `slug`; else find with `list_artifacts`.",
+        "If named, call `edit_artifact` with that name as `slug`; else find with `list_artifacts`. "
+        "To rename an artifact, call `update_artifact(slug, name=...)`.",
     ),
     (
         "4. EDITING an existing artifact: call `list_artifacts` to find it; if you have its id, pass the id in "
         "`match`.",
         "4. EDITING an existing artifact: if named, call `edit_artifact` with that name as `slug`; "
-        "else find with `list_artifacts` (pass id in `match` if known).",
+        "else find with `list_artifacts` (pass id in `match` if known). "
+        "To rename an artifact, call `update_artifact(slug, name=...)`.",
     ),
     # static_artifact_prompt.ARTIFACTS (the single-call generator's section)
     (
