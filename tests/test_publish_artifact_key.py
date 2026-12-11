@@ -74,3 +74,48 @@ def test_page_inside_an_artifact_subfolder_sends_no_key(tmp_path: Path):
     page = nested / "detail.html"
     page.write_text("<html>detail</html>", encoding="utf-8")
     assert "artifact_key" not in _capture(page)
+
+
+def test_publish_sends_a_title_only_when_given(tmp_path: Path):
+    primary, _ = _static_artifact(tmp_path)
+    assert "title" not in _capture(primary)
+    assert _capture(primary, title="Usage deck")["title"] == "Usage deck"
+
+
+def test_set_title_posts_to_the_artifact_title_route():
+    seen = {}
+
+    def fake_request(url, api_key, *, method="POST", payload=None, verify=True, timeout=30):
+        seen.update(url=url, method=method, body=json.loads(payload.decode()), timeout=timeout)
+        return 200, json.dumps({"report_id": "r1", "title": "New"}).encode()
+
+    with mock.patch.object(publisher, "minds_request_with_status", fake_request):
+        result = publisher.set_title(
+            "r1", "New", artifact_key="artifact/x", api_key="k", publish_url="https://api.example/", timeout=7,
+        )
+        publisher.set_title("a/../b", "New", artifact_key=None, api_key="k", publish_url="https://api.example")
+
+    assert result == {"report_id": "r1", "title": "New"}
+    # The id is one path segment, whatever a record holds.
+    assert seen["url"] == "https://api.example/a/a%2F..%2Fb/_title"
+    assert seen["method"] == "POST"
+    assert seen["body"] == {"title": "New", "artifact_key": None}
+
+
+def test_set_title_passes_its_timeout():
+    seen = {}
+
+    def fake_request(url, api_key, *, method="POST", payload=None, verify=True, timeout=30):
+        seen["timeout"] = timeout
+        return 200, b"{}"
+
+    with mock.patch.object(publisher, "minds_request_with_status", fake_request):
+        publisher.set_title("r1", "New", artifact_key=None, api_key="k", publish_url="https://api.example", timeout=7)
+    assert seen["timeout"] == 7
+
+
+def test_published_artifact_name_is_the_primary_pages_name(tmp_path: Path):
+    primary, _ = _static_artifact(tmp_path)
+    (primary.parent / "other.html").write_text("<html></html>", encoding="utf-8")
+    assert publisher.published_artifact_name(primary.parent, "index.html") == "Sales report"
+    assert publisher.published_artifact_name(primary.parent, "other.html") is None
