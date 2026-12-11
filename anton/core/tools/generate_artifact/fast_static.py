@@ -499,8 +499,16 @@ async def run(state):
     # previous build's: the edit binds none of it, and the writer builds the
     # page from the caller's rows.
     from_known_data = bool(state.known_data_verified)
-    replaced = from_known_data and bool(observed_data.previous_data(existing))
-    bound_data, contract = observed_data.collect(handoff, "" if from_known_data else existing)
+    # Data refreshed by the dashboard refresh skill sits under the page's old key;
+    # the unchanged hand-off vouches for it, so the rebuild keeps it.
+    trusted = None
+    if handoff is None:
+        try:
+            trusted = observed_data.read_handoff(state.artifact_path)
+        except (OSError, ValueError, RecursionError):
+            pass
+    replaced = from_known_data and bool(observed_data.previous_data(existing, trusted))
+    bound_data, contract = observed_data.collect(handoff, "" if from_known_data else existing, trusted)
     if bound_data or replaced:
         existing = observed_data.strip_binding(existing)
     if bound_data:
