@@ -347,3 +347,41 @@ def test_explicit_backend_setting_wins_over_project_and_server(monkeypatch):
         workspace_overlay={"REPORTING_URL": "project"},
     )
     assert env["REPORTING_URL"] == "launch"
+
+
+async def test_preview_directory_cannot_authorize_an_unrelated_folder(tmp_path):
+    directory = backend_launcher.BackendPreviewDirectory()
+    try:
+        with pytest.raises(ValueError, match="inside its allocated directory"):
+            await launch_artifact_backend(
+                slug="report", artifact_folder=tmp_path, scratchpad_pool=_PoolWithHostPython(),
+                tracked_backends={}, preview_directory=directory,
+            )
+    finally:
+        directory.cleanup()
+
+
+async def test_preview_requirements_and_log_stay_in_the_allocated_folder(tmp_path):
+    from anton.core.backends.seatbelt import SeatbeltSandbox
+
+    class Pad:
+        async def install_packages(self, packages):
+            assert packages == ["demo"]
+            return "Installed demo"
+
+    pool = _PoolWithHostPython(Pad())
+    pool.seatbelt_sandbox = SeatbeltSandbox(
+        project_dir=tmp_path / "project", private_dir=tmp_path / "cache",
+        denied_roots=(tmp_path / "state",),
+    )
+    directory = backend_launcher.BackendPreviewDirectory()
+    try:
+        folder = directory.root / "app"
+        folder.mkdir()
+        (folder / "requirements.txt").write_text("demo\n")
+        assert await backend_launcher._install_requirements(
+            "app", folder, pool, preview_directory=directory
+        ) is None
+        assert "Installed demo" in (folder / "backend.log").read_text()
+    finally:
+        directory.cleanup()
