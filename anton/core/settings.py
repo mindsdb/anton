@@ -32,6 +32,14 @@ class CoreSettings(BaseSettings):
     # ends at 1280 s with a read-timeout error instead. Must be a finite number.
     model_call_idle_timeout_s: float = Field(600.0, allow_inf_nan=False)
 
+    # How long each HTTP attempt of a streamed model call may wait for its
+    # response headers (ANTON_MODEL_RESPONSE_HEADERS_TIMEOUT_S). Providers send
+    # them before the model starts thinking, so an attempt with none after this
+    # long went into a dead connection: it is dropped and the SDK sends it
+    # again on a new one. Raise it for a gateway that holds its headers until
+    # the first token. 0 or less turns it off. Must be a finite number.
+    model_response_headers_timeout_s: float = Field(90.0, allow_inf_nan=False)
+
     # Session orchestration tuning. These and `max_turn_tokens` are safety limits
     # for a turn that never finishes, not budgets for normal work: 30 days of
     # production (2026-10-14) had no runaway turn, and the largest legitimate one
