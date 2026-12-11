@@ -232,8 +232,10 @@ def test_yes_no_question_and_its_result():
 
 
 def test_detach_conversation_moves_the_session_into_metadata():
-    headers = {"Langfuse-Session-Id": "conv", "Langfuse-Metadata": json.dumps({"turn": "1"}), "X": "y"}
+    headers = {"Langfuse-Session-Id": "conv", "X-Fusion-Session-Id": "conv",
+               "Langfuse-Metadata": json.dumps({"turn": "1"}), "X": "y"}
     out = jev.detach_conversation(headers)
     assert "Langfuse-Session-Id" not in out
+    assert "X-Fusion-Session-Id" not in out
     assert json.loads(out["Langfuse-Metadata"]) == {"turn": "1", "conversation_id": "conv"}
     assert headers["Langfuse-Session-Id"] == "conv"  # the caller's dict is untouched
