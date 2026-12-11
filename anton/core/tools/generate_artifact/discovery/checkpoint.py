@@ -26,7 +26,10 @@ import re
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
+from anton.core.artifacts.file_io import artifact_io_paths
 from anton.core.artifacts.internal_files import DISCOVERY_FILENAME
+from anton.core.backends.sandbox import ReadPolicy
+from anton.utils.nofollow import read_text_nofollow, replace_text_nofollow
 
 from ..state import DEFAULT_USER_LANGUAGE, language_name
 
@@ -139,7 +142,7 @@ class DiscoveryCheckpoint:
     skipped_steps: list[dict] = field(default_factory=list)
 
 
-def load(artifact_path: Path) -> DiscoveryCheckpoint | None:
+def load(artifact_path: Path, *, policy: ReadPolicy | None = None) -> DiscoveryCheckpoint | None:
     """Read the checkpoint, or None when there is nothing usable.
 
     Every failure mode degrades to None rather than raising: an artifact from
@@ -147,9 +150,9 @@ def load(artifact_path: Path) -> DiscoveryCheckpoint | None:
     not the whole call. Unknown keys are dropped so a file written by a newer
     build does not break an older one.
     """
-    path = artifact_path / DISCOVERY_FILENAME
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        root, folder = artifact_io_paths(artifact_path, policy)
+        raw = json.loads(read_text_nofollow(root, folder / DISCOVERY_FILENAME))
     except (OSError, ValueError):
         return None
     if not isinstance(raw, dict):
@@ -158,11 +161,9 @@ def load(artifact_path: Path) -> DiscoveryCheckpoint | None:
     return DiscoveryCheckpoint(**{k: v for k, v in raw.items() if k in known})
 
 
-def save(artifact_path: Path, checkpoint: DiscoveryCheckpoint) -> None:
-    (artifact_path / DISCOVERY_FILENAME).write_text(
-        json.dumps(asdict(checkpoint), ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+def save(artifact_path: Path, checkpoint: DiscoveryCheckpoint, *, policy: ReadPolicy | None = None) -> None:
+    root, folder = artifact_io_paths(artifact_path, policy)
+    replace_text_nofollow(root, folder / DISCOVERY_FILENAME, json.dumps(asdict(checkpoint), ensure_ascii=False, indent=2))
 
 
 def decide_entry(

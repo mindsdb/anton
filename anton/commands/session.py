@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from rich.console import Console
+from rich.markup import escape
 
 from anton.config.settings import AntonSettings
 from anton.utils.prompt import prompt_or_cancel
@@ -59,7 +60,7 @@ async def handle_resume(
     table.add_column("Preview")
 
     for i, s in enumerate(sessions, 1):
-        table.add_row(str(i), s["date"], str(s["turns"]), s["preview"])
+        table.add_row(str(i), s["date"], str(s["turns"]), escape(s["preview"]))
 
     console.print(table)
     console.print()

@@ -5,13 +5,20 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from anton.core.artifacts.geography_guidance import GEOGRAPHY_GUIDANCE
+from anton.core.artifacts.live_data_guidance import (
+    LIVE_DATA_AGENT,
+    LIVE_DATA_AGENT_PUBLISHED,
+    LIVE_DATA_AGENT_STATIC,
+)
 
 from .identity import DeploymentIdentity, build_runtime_identity_section
+from .proactive import PROACTIVE_NEXT_STEPS
 from .prompts import (
     ARTIFACTS_PROMPT,
     ARTIFACTS_PROMPT_PUBLISHED_APPS,
     BASE_VISUALIZATIONS_PROMPT,
     BACKEND_GENERATION_PROMPT,
+    BACKEND_GENERATION_PROMPT_PUBLISHED_APPS,
     CHAT_SYSTEM_PROMPT,
     CONVERSATION_DISCIPLINE_ACT_FIRST,
     CONVERSATION_DISCIPLINE_ASK_FIRST,
@@ -24,6 +31,8 @@ from .prompts import (
     NO_INTERNET_CHAT_SYSTEM_PROMPT,
     NO_INTERNET_DATA_SOURCES,
     NO_INTERNET_NO_CLASSIFY_CHAT_SYSTEM_PROMPT,
+    NO_WEB_SEARCH_CHAT_SYSTEM_PROMPT,
+    NO_WEB_SEARCH_NO_CLASSIFY_CHAT_SYSTEM_PROMPT,
     STATIC_ARTIFACTS_PROMPT,
     VISUALIZATIONS_MARKDOWN_OUTPUT_FORMAT_PROMPT,
     VISUALIZATIONS_HTML_OUTPUT_FORMAT_PROMPT,
@@ -41,6 +50,114 @@ if TYPE_CHECKING:
 # shared part with its own cache breakpoint, so it is cached across projects and
 # conversations; other transports send the prompt as one string.
 SESSION_CONTEXT_MARKER = "\n\n# SESSION CONTEXT (this project and conversation)\n"
+
+# Boundary between project-static / session-stable context (custom skills,
+# anton.md, connected data sources, static host suffix, UI locale) and volatile
+# per-conversation / per-turn context (per-workspace paths, attachments, memory,
+# live workspace listing). Keeping project-static sections ahead of this marker
+# lets MindsHub non-Claude models cache them cross-conversation inside
+# `instructions`, while Claude places its second cache breakpoint here.
+VOLATILE_CONTEXT_MARKER = "\n\n# CONVERSATION CONTEXT (current turn and workspace)\n"
+
+# Patterns for dynamic / per-workspace / per-conversation clauses inside a host
+# suffix (e.g. local project/artifact paths, attachments, working folders, live
+# app instances, picked Drive files). Extracting them into the volatile tail
+# keeps the static host instructions byte-identical across conversations while
+# preserving every word of the suffix verbatim.
+_VOLATILE_SUFFIX_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # Project label + local project/artifacts/skill-drafts paths sentence pair.
+    re.compile(
+        r"You are operating in the project [^\n]+?are the exceptions\)\.",
+    ),
+    # Local scratchpad working-directory path sentence.
+    re.compile(
+        r"Your scratchpad's working directory is [^\n]+?resolve from the project root\.",
+    ),
+    # Local artifacts directory path sentence (keeps following Workflow: static).
+    re.compile(
+        r"User-facing artifacts \([^)]*\) live under `[^`\n]+`\.",
+    ),
+    # Per-conversation attached file list (may be glued onto next sentence).
+    re.compile(
+        r"The user has attached the following files to THIS conversation\.[\s\S]+?"
+        r"(?=(?:\s*The user has also added these working folders|\s*User-facing artifacts|\s*Workflow:|\n\n|\Z))",
+    ),
+    # Per-conversation working folders block.
+    re.compile(
+        r"The user has also added these working folders to THIS conversation:[\s\S]+?"
+        r"never answer about a different file instead\.",
+    ),
+    # Per-turn live app status sentences (copies, running URLs, stopped notices).
+    re.compile(
+        r"Apps someone let the person duplicate, copied into this project and not launched yet: [^\n]+?\.",
+    ),
+    re.compile(
+        r"The person's live app `[^`]+` is running at `[^`]+`\.",
+    ),
+    re.compile(
+        r"The person's live app `[^`]+` stopped at [^\n]+?offer to relaunch it\.",
+    ),
+    # Per-conversation Google Picker granted Drive files block.
+    re.compile(
+        r"IMPORTANT — additional Google Drive files the user has explicitly granted[\s\S]+?(?=\n\n|\Z)",
+    ),
+)
+
+# Real absolute filesystem path (excludes illustrative prose placeholders ending
+# in `...` such as `/mnt/...`, `/Users/...`, `C:\Users\...`).
+_REAL_LOCAL_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9:._-])"
+    r"(?:/(?:tmp|var|home|Users|mnt|jfs|workspace|private|opt|srv|data|root)/[^\s`\"'(),;]*|"
+    r"[A-Za-z]:\\[^\s`\"'(),;]+)"
+)
+
+
+def _has_real_local_path(text: str) -> bool:
+    for match in _REAL_LOCAL_PATH_RE.finditer(text):
+        raw = match.group(0)
+        if "..." in raw or "\u2026" in raw or raw.endswith(".."):
+            continue
+        return True
+    return False
+
+
+def _split_suffix_for_cache(suffix: str) -> tuple[str, str]:
+    """Split a host-provided suffix into `(static_part, volatile_part)`.
+
+    Static instructions (turn style, UTC time rules, file-access rules, artifact
+    and skill workflows, cloud delivery rules) stay in `static_part` so they
+    cache across conversations; per-workspace filesystem paths, attachments,
+    working folders, live-app instances, and picked files move to `volatile_part`.
+    """
+    text = suffix.strip()
+    if not text:
+        return "", ""
+
+    volatile_chunks: list[str] = []
+    remaining = text
+    for pat in _VOLATILE_SUFFIX_PATTERNS:
+        def _extract(m: re.Match[str]) -> str:
+            chunk = m.group(0).strip()
+            if chunk:
+                volatile_chunks.append(chunk)
+            return "\n\n"
+        remaining = pat.sub(_extract, remaining)
+
+    # Generic fallback: move any remaining paragraph that still embeds a real
+    # local filesystem path (not an illustrative `...` example).
+    static_paragraphs: list[str] = []
+    for raw_para in re.split(r"\n{2,}", remaining):
+        para = raw_para.strip()
+        if not para:
+            continue
+        if _has_real_local_path(para):
+            volatile_chunks.append(para)
+        else:
+            static_paragraphs.append(para)
+
+    static_part = "\n\n".join(static_paragraphs).strip()
+    volatile_part = "\n\n".join(volatile_chunks).strip()
+    return static_part, volatile_part
 
 def renders_chart_blocks(session: object) -> bool:
     """Whether `session` is taught in-reply charts, inline pages and widgets.
@@ -187,21 +304,16 @@ class ChatSystemPromptBuilder:
                 builtin_labels = frozenset()
 
         instructions = (
-            "Reusable procedures for recurring tasks. When one or more apply, "
-            "recall all of them together in ONE round (parallel `recall_skill` "
-            "calls, or pass extra `labels`). For large reference skills marked "
-            "`supports query`, pass `query` with the specific topics, tables, "
-            "or fields you need so only the overview, syntax, and matching "
-            "entries load. If none apply, proceed normally."
+            "Reusable procedures. Recall all matching skills together in ONE round "
+            "(parallel `recall_skill` calls or extra `labels`); pass `query` with "
+            "topics/tables/fields on large skills marked `supports query`."
         )
         if direct_generation:
             instructions = (
-                "Reusable procedures. Recall all matching skills together in "
-                "one round via `recall_skill(label)` (pass `query` on large "
-                "reference skills marked `supports query`). For an HTML "
-                "artifact delegated to generate_artifact, pass what a recalled "
-                "source procedure says about access in known_data instead of "
-                "querying the same source beforehand."
+                "Reusable procedures. Recall matching skills together in one round via "
+                "`recall_skill(label)` (pass `query` on skills marked `supports query`). "
+                "For `generate_artifact`, pass recalled source access details in "
+                "`known_data` instead of pre-querying."
             )
         large_fn = getattr(skill_store, "list_queryable_large_skills", None)
         try:
@@ -312,6 +424,8 @@ class ChatSystemPromptBuilder:
         proactive_dashboards: bool,
         output_dir: str,
         act_first: bool = True,
+        proactive_mode: bool = False,
+        progress_context: str = "",
         tool_defs: list["ToolDef"] | None = None,
         memory_context: str = "",
         project_context: str = "",
@@ -326,11 +440,13 @@ class ChatSystemPromptBuilder:
         direct_reports: bool = True,
         internet_research: bool = True,
         classify: bool = True,
+        web_search: bool = True,
         reading_files_offered: bool = True,
         ui_locale_context: str = "",
         chart_blocks: bool = False,
         app_backends_reachable: bool = True,
         lean: bool = False,
+        volatile_marker: bool = False,
     ) -> str:
         """``fullstack_offered`` False (`live_app_slots.fullstack_offered`)
         leaves out the fullstack types, the backend section and the backend
@@ -339,13 +455,17 @@ class ChatSystemPromptBuilder:
         (`ChatSessionConfig.internet_research_enabled`) swaps the internet
         guidance for "use the connected data only" and leaves out the
         public-data-sources skill's line. ``classify`` False leaves out the
-        scratchpad's classify() and classify_yes_no(). ``ui_locale_context`` is
+        scratchpad's classify() and classify_yes_no(). ``web_search`` False
+        (zero data retention) leaves out the scratchpad's web_search(). ``ui_locale_context`` is
         the language line (`anton.core.llm.ui_locale.ui_locale_line`); empty
         adds nothing. ``chart_blocks`` True (`renders_chart_blocks` of the
         session's `inline_visuals`) teaches ```chartjs / ```mermaid blocks and inline
         artifacts, which only the Cowork chat draws.
         ``app_backends_reachable`` False (`ChatSessionConfig.app_backends_reachable`)
-        leaves out the instruction to hand out a running backend's URL."""
+        leaves out the instruction to hand out a running backend's URL.
+        ``proactive_mode`` (ENG-5349) adds the PROACTIVE NEXT STEPS rules to
+        the stable part; ``progress_context`` (`proactive.progress_line`) is
+        the per-turn WHERE THIS PERSON IS line, in the volatile tail."""
         direct_generation = any(getattr(tool, "name", "") == "generate_artifact"
                                 and "name" in tool.input_schema.get("properties", {})
                                 for tool in tool_defs or [])
@@ -377,6 +497,12 @@ class ChatSystemPromptBuilder:
             from anton.core.tools.edit_artifact import route_section_to_editor
 
             artifacts_section = route_section_to_editor(artifacts_section)
+        # What "live" can mean for a page here (ENG-5126), on the same
+        # deployment switch as the section itself.
+        if not fullstack_offered:
+            artifacts_section += "\n\n" + LIVE_DATA_AGENT_STATIC
+        else:
+            artifacts_section += "\n\n" + (LIVE_DATA_AGENT if app_backends_reachable else LIVE_DATA_AGENT_PUBLISHED)
 
         prompt = ""
 
@@ -415,8 +541,11 @@ class ChatSystemPromptBuilder:
                 prompt += "\n\n" + NO_INTERNET_DATA_SOURCES.strip()
             prompt += f"\n\n{artifacts_section}\n\n{visualizations_section}"
         else:
-            if internet_research:
+            if internet_research and web_search:
                 chat_prompt = CHAT_SYSTEM_PROMPT if classify else NO_CLASSIFY_CHAT_SYSTEM_PROMPT
+            elif internet_research:
+                chat_prompt = (NO_WEB_SEARCH_CHAT_SYSTEM_PROMPT if classify
+                               else NO_WEB_SEARCH_NO_CLASSIFY_CHAT_SYSTEM_PROMPT)
             else:
                 chat_prompt = (NO_INTERNET_CHAT_SYSTEM_PROMPT if classify
                                else NO_INTERNET_NO_CLASSIFY_CHAT_SYSTEM_PROMPT)
@@ -432,10 +561,15 @@ class ChatSystemPromptBuilder:
         # Geography must reach direct writes and repairs even without a skill store.
         prompt += "\n\n" + GEOGRAPHY_GUIDANCE
 
+        # Fixed for the session, so cache-stable like the discipline above.
+        if proactive_mode:
+            prompt += "\n\n" + PROACTIVE_NEXT_STEPS
+
         # Short pointer only — the full backend/fullstack contract lives in the
         # built-in `build-fullstack-backend` skill (recalled on demand).
         if fullstack_offered:
-            prompt += "\n\n" + BACKEND_GENERATION_PROMPT
+            prompt += "\n\n" + (BACKEND_GENERATION_PROMPT if app_backends_reachable
+                                else BACKEND_GENERATION_PROMPT_PUBLISHED_APPS)
 
         tool_prompts = self._build_tool_prompts_section(tool_defs)
         if tool_prompts:
@@ -451,8 +585,7 @@ class ChatSystemPromptBuilder:
         # whose bytes must match cowork-server's replayed history stamp.
         prompt += (
             "\n\n(Messages are prefixed with the time they were sent, in UTC, "
-            "not the user's local time; that bracketed timestamp is metadata, "
-            "not part of the message text.)"
+            "not the user's local time; treat as metadata.)"
         )
 
         # Built-in skills are identical across every project, so they stay in
@@ -466,41 +599,66 @@ class ChatSystemPromptBuilder:
         if procedural_memory:
             prompt += procedural_memory
 
-        # Everything below depends on the project or the conversation: stable
-        # per-session content first, the volatile tail last, so within a
-        # session the prefix still stays cache-stable across turns.
-        session = ""
+        # Project-static / session-stable sections stay ahead of
+        # VOLATILE_CONTEXT_MARKER so MindsHub non-Claude keeps them inside
+        # `instructions` (cross-conversation cache hit) while Claude marks
+        # universal and project-static separately (dual breakpoints).
+        project_stable = ""
         if custom_skills:
-            session += f"\n\n{custom_skills}"
+            project_stable += f"\n\n{custom_skills}"
         if project_context:
-            session += project_context
+            project_stable += project_context
         if self_awareness_context:
-            session += self_awareness_context
+            project_stable += self_awareness_context
         if datasource_context:
-            session += datasource_context
+            project_stable += datasource_context
 
         suffix = system_prompt_context.suffix.strip()
-        if suffix:
-            session += f"\n\n{suffix}"
+        if volatile_marker:
+            static_suffix, volatile_suffix = _split_suffix_for_cache(suffix) if suffix else ("", "")
+        else:
+            static_suffix, volatile_suffix = suffix, ""
+        if static_suffix:
+            project_stable += f"\n\n{static_suffix}"
 
         # The user's UI language (ENG-4149). Per user, so not in the shared
         # part; fixed for the session, so ahead of the volatile tail; last of
         # the stable lines, so switching language re-caches the least.
         if ui_locale_context:
-            session += f"\n\n{ui_locale_context}"
+            project_stable += f"\n\n{ui_locale_context}"
 
-        # Volatile tail — LAST so everything above can be cached. Only the
-        # relevance-filtered memory snapshot remains here; it changes every turn.
+        # Volatile / per-conversation tail — LAST so everything above caches
+        # across conversations in the same project. Only per-workspace paths,
+        # attachments, relevance-filtered memory, and live workspace discovery
+        # remain here.
+        volatile = ""
+        if volatile_suffix:
+            volatile += f"\n\n{volatile_suffix}"
         if memory_context:
-            session += memory_context
+            volatile += memory_context
         # Workspace discovery (ENG-578) is volatile too — pads and files
         # change between turns, so it must never sit in the cached prefix.
         if workspace_context:
-            session += workspace_context
+            volatile += workspace_context
+        # What the person has done so far (ENG-5349): changes between turns.
+        if progress_context:
+            volatile += progress_context
 
-        if session.strip():
-            prompt += SESSION_CONTEXT_MARKER + session.lstrip("\n")
+        if project_stable.strip() or volatile.strip():
+            prompt += SESSION_CONTEXT_MARKER
+            if volatile_marker:
+                if project_stable.strip():
+                    prompt += project_stable.lstrip("\n")
+                if volatile.strip():
+                    prompt += VOLATILE_CONTEXT_MARKER + volatile.lstrip("\n")
+            else:
+                prompt += (project_stable + volatile).lstrip("\n")
         return prompt
 
 
-__all__ = ["ChatSystemPromptBuilder", "SystemPromptContext", "SESSION_CONTEXT_MARKER"]
+__all__ = [
+    "ChatSystemPromptBuilder",
+    "SystemPromptContext",
+    "SESSION_CONTEXT_MARKER",
+    "VOLATILE_CONTEXT_MARKER",
+]

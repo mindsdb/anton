@@ -20,7 +20,7 @@ from anton.core.tools.generate_artifact.state import (
 from anton.utils.datasources import DATASOURCES_HEADER
 
 
-def _no_browser(entry, *, cell_sandbox, screenshot=True, previous_html=None):
+def _no_browser(entry, *, cell_sandbox, screenshot=True, previous_html=None, read_policy=None):
     """`verify_frontend_live` where no browser can load the page."""
     return BrowserCheck(
         status="unverified",
@@ -47,6 +47,7 @@ def _session() -> AsyncMock:
     """A mock chat session whose scratchpad pool carries no sandbox policy."""
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     return session
 
 
@@ -475,6 +476,7 @@ async def test_public_generate_delegates_to_run(tmp_path: Path, monkeypatch, dec
 
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     captured = {}
     async def fake_run(state, *, entry):
         captured["type"] = state.artifact_type
@@ -563,6 +565,7 @@ def test_known_connection_hints_give_ready_env_prefixes():
 
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     session._data_vault = _Vault()
     assert orchestrator._known_connection_hints(session) == [
         "hubspot-main → DS_HUBSPOT_MAIN__<FIELD>",
@@ -918,6 +921,7 @@ def test_public_data_sources_skill_is_loaded_from_the_store():
 
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     store = _Store()
     session._skill_store = store
 
@@ -947,6 +951,7 @@ def test_public_data_sources_skill_is_defensive():
 
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     session._skill_store = _MissingStore()
     assert orchestrator._public_data_sources_skill(session) == ""
 
@@ -1030,7 +1035,7 @@ _BROWSER_ERROR = (
 _SHOT = "iVBORw0KGgo="
 
 
-def _failed_in_a_browser(entry, *, cell_sandbox, screenshot=True, previous_html=None):
+def _failed_in_a_browser(entry, *, cell_sandbox, screenshot=True, previous_html=None, read_policy=None):
     """`verify_frontend_live` where a browser loaded the page, measured it as
     it opens and behind "Routes", and failed it."""
     from anton.core.artifacts.render_check import CheckedView, RenderScreenshot
@@ -1171,7 +1176,7 @@ async def test_frontend_browser_findings_trigger_a_regeneration_with_the_message
     ])
     monkeypatch.setattr(orchestrator.engine, "_run_loop", fake_loop)
     monkeypatch.setattr(
-        orchestrator.verifiers, "verify_frontend_live", lambda entry, *, cell_sandbox, screenshot=True, previous_html=None: _loaded(next(live_verdicts))
+        orchestrator.verifiers, "verify_frontend_live", lambda entry, *, cell_sandbox, screenshot=True, previous_html=None, read_policy=None: _loaded(next(live_verdicts))
     )
 
     err = await orchestrator._gen_verify_frontend(st)
@@ -1222,7 +1227,7 @@ async def test_frontend_browser_check_is_not_run_for_fullstack(tmp_path: Path, m
         )
         return {"files_written": ["static/index.html"], "rounds_used": 1, "summary": "s"}
 
-    def must_not_run(entry, *, cell_sandbox, screenshot=True, previous_html=None):
+    def must_not_run(entry, *, cell_sandbox, screenshot=True, previous_html=None, read_policy=None):
         raise AssertionError("the browser check must not run for a fullstack frontend")
 
     monkeypatch.setattr(orchestrator.engine, "_run_loop", fake_loop)
@@ -1245,7 +1250,7 @@ async def test_frontend_browser_check_waits_for_the_static_checks_to_pass(
         (tmp_path / "index.html").write_text(html)
         return {"files_written": ["index.html"], "rounds_used": 1, "summary": "s"}
 
-    def fake_live(entry, *, cell_sandbox, screenshot=True, previous_html=None):
+    def fake_live(entry, *, cell_sandbox, screenshot=True, previous_html=None, read_policy=None):
         calls["live"] += 1
         return _loaded(VerifyResult())
 
@@ -1270,7 +1275,7 @@ async def test_the_browser_check_asks_for_no_screenshot_once_the_model_refused_o
         (tmp_path / "index.html").write_text(_VALID_HTML)
         return {"files_written": ["index.html"], "rounds_used": 1, "summary": "s"}
 
-    def fake_live(entry, *, cell_sandbox, screenshot=True, previous_html=None):
+    def fake_live(entry, *, cell_sandbox, screenshot=True, previous_html=None, read_policy=None):
         asked.append(screenshot)
         return _loaded(VerifyResult())
 
@@ -1386,7 +1391,7 @@ async def test_gen_verify_frontend_hands_the_contract_paths_to_the_verifier(tmp_
         (tmp_path / "static" / "index.html").write_text(_VALID_PAGE)
         return {"files_written": ["static/index.html"], "rounds_used": 1, "summary": "s"}
 
-    def fake_verify(html, *, is_fullstack, api_paths=None, live_app=False, geography=None):
+    def fake_verify(html, *, is_fullstack, api_paths=None, live_app=False, geography=None, presentation=False):
         seen["api_paths"] = api_paths
         seen["live_app"] = live_app
         return VerifyResult(errors=[])
@@ -1445,12 +1450,12 @@ async def test_warnings_of_the_accepted_frontend_attempt_reach_the_result(tmp_pa
         (tmp_path / "index.html").write_text(_VALID_HTML)
         return {"files_written": ["index.html"], "rounds_used": 1, "summary": "s"}
 
-    def fake_verify(html, *, is_fullstack, api_paths=None, live_app=False, geography=None):
+    def fake_verify(html, *, is_fullstack, api_paths=None, live_app=False, geography=None, presentation=False):
         return VerifyResult(errors=[], warnings=["Significant blocks have no stable `id` attributes."])
 
     monkeypatch.setattr(orchestrator.engine, "_run_loop", fake_loop)
     monkeypatch.setattr(orchestrator.verifiers, "verify_frontend", fake_verify)
-    monkeypatch.setattr(orchestrator.verifiers, "verify_frontend_live", lambda entry, *, cell_sandbox, screenshot=True, previous_html=None: _loaded(VerifyResult()))
+    monkeypatch.setattr(orchestrator.verifiers, "verify_frontend_live", lambda entry, *, cell_sandbox, screenshot=True, previous_html=None, read_policy=None: _loaded(VerifyResult()))
 
     assert await orchestrator._gen_verify_frontend(st) is None
     assert st.verify_warnings == ["frontend: Significant blocks have no stable `id` attributes."]
@@ -2708,3 +2713,81 @@ async def test_a_reachable_backend_keeps_its_port_and_url(tmp_path: Path, monkey
     assert [r.detail for r in st.trace if r.node == "verify_fullstack"] == ["port 5000"]
     shell = orchestrator._result_shell(st)
     assert shell["url"] == "http://127.0.0.1:5000" and shell["port"] == 5000
+
+
+def test_a_failed_step_keeps_its_whole_detail_in_the_result(tmp_path: Path):
+    """A failed step's detail is often the agent's only clue for the repair."""
+    st = _state(tmp_path, artifact_type="html-app")
+    reason = "verify_frontend: " + "missing element #chart; " * 40
+    st.record("verify_frontend", "fail", reason)
+    st.record("build", "done", "wrote index.html")
+    st.record("is_possible_to_fetch", "yes", "the source has every column the page needs")
+
+    trace = {row["node"]: row for row in orchestrator._result_shell(st)["trace"]}
+
+    assert trace["verify_frontend"]["detail"] == reason
+    assert "detail" not in trace["build"]
+    assert "detail" not in trace["is_possible_to_fetch"]
+
+
+async def test_a_failed_fetch_keeps_its_whole_notes_in_the_trace(tmp_path: Path, monkeypatch):
+    """The notes of a failed fetch are the repair clue, so the trace keeps all of them."""
+    st = _state(tmp_path)
+    st.gathering_complete = False
+
+    def gen_obj(schema_class, **kw):
+        if schema_class is RequiredData:
+            return RequiredData(items=[RequiredDataItem(name="x", where="db", why="y")], reasoning="r")
+        return FetchVerdict(possible=True, reasoning="yes")
+
+    st.session._llm.generate_object = AsyncMock(
+        side_effect=lambda schema_class, **kw: gen_obj(schema_class, **kw)
+    )
+    notes = "query failed: " + "column orders.region does not exist; " * 20
+
+    async def fake_fetch(state, required_text=""):
+        return FetchOutcome(notes, False)
+    monkeypatch.setattr(orchestrator, "_fetch_data_sample", fake_fetch)
+
+    await orchestrator._data_phase(st)
+
+    fails = [s for s in orchestrator._result_shell(st)["trace"] if s["node"] == "fetch_data_sample"]
+    assert fails and all(s["detail"] == notes for s in fails)
+
+
+async def test_a_refused_fetch_keeps_its_whole_notes_in_the_trace(tmp_path: Path, monkeypatch):
+    """The notes of a refused fetch say which cells were refused, so the trace keeps all of them."""
+    st = _state(tmp_path)
+    st.gathering_complete = False
+
+    def gen_obj(schema_class, **kw):
+        if schema_class is RequiredData:
+            return RequiredData(items=[RequiredDataItem(name="x", where="db", why="y")], reasoning="r")
+        return FetchVerdict(possible=True, reasoning="yes")
+
+    st.session._llm.generate_object = AsyncMock(
+        side_effect=lambda schema_class, **kw: gen_obj(schema_class, **kw)
+    )
+    notes = "refused: needs approval to write to orders; " * 20
+
+    async def fake_fetch(state, required_text=""):
+        return FetchOutcome(notes, False, all_refused=True)
+    monkeypatch.setattr(orchestrator, "_fetch_data_sample", fake_fetch)
+
+    await orchestrator._data_phase(st)
+
+    refused = [s for s in orchestrator._result_shell(st)["trace"] if s["node"] == "fetch_data_sample"]
+    assert refused and all(s["detail"] == notes for s in refused)
+
+
+@pytest.mark.parametrize("outcome", [
+    "fail", "failed", "error", "no", "nothing_missing_rejected", "refused_read_only",
+    "stopped_over_budget", "truncated", "unconfirmed",
+])
+def test_every_failed_outcome_keeps_its_detail_in_the_result(tmp_path: Path, outcome):
+    st = _state(tmp_path, artifact_type="html-app")
+    st.record("some_step", outcome, "what went wrong " * 30)
+
+    trace = {row["node"]: row for row in orchestrator._result_shell(st)["trace"]}
+
+    assert trace["some_step"]["detail"] == "what went wrong " * 30

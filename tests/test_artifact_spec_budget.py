@@ -43,8 +43,10 @@ def _stream_mock(*responses):
 
 
 def _state(tmp_path, **kw):
+    session = AsyncMock()
+    session._scratchpads = None  # no sandbox: the host reads the spec files plainly
     base = dict(
-        session=AsyncMock(), artifact_type="html-app", artifact_path=tmp_path,
+        session=session, artifact_type="html-app", artifact_path=tmp_path,
         slug="a", brief="Show orders", is_fullstack=False,
     )
     base.update(kw)
@@ -389,6 +391,7 @@ async def test_the_api_spec_step_sees_the_spec_it_copies_its_paths_from(tmp_path
         "/api/rooms/{code}/action": {"post": {"responses": {"200": {}}}},
     }})
     session = AsyncMock()
+    session._scratchpads = None
     session._llm.plan_stream = _stream_mock(
         _response(spec, output_tokens=10), _response(api, output_tokens=10),
     )

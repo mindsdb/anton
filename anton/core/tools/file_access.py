@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from anton.core.backends.sandbox import CellSandbox
+    from anton.core.backends.sandbox import ReadPolicy
 
 REFUSED_OUTSIDE = "outside the project, the artifacts and the conversation's attachments"
 REFUSED_HIDDEN = "a dot-file or inside a dot-directory"
@@ -52,7 +52,7 @@ def read_refusal(
 
 
 def under_policy(
-    reason: str | None, resolved: Path, policy: "CellSandbox | None", *, outside: str
+    reason: str | None, resolved: Path, policy: "ReadPolicy | None", *, outside: str
 ) -> str | None:
     """`reason`, held to what the person's own cells may read when a policy is set.
 
@@ -64,9 +64,19 @@ def under_policy(
     """
     if policy is None:
         return reason
+    from anton.core.backends.sandbox import CellSandbox
+    from anton.core.backends.seatbelt import SeatbeltSandbox
+
     allowed = policy.allows_read(resolved)
-    if reason == outside and allowed:
-        return None
+    # A file the tool's own rules call outside is admitted only by a grant
+    # naming it: the Landlock policy's reads are the person's exact grants;
+    # the desktop's Seatbelt sandbox allows most of the disk, so only the
+    # turn's attachment folders count, wherever an account switch put them.
+    if reason == outside:
+        if isinstance(policy, CellSandbox) and allowed:
+            return None
+        if isinstance(policy, SeatbeltSandbox) and policy.admits_attachment(resolved):
+            return None
     if reason is None and not allowed:
         return outside
     return reason

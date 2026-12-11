@@ -45,8 +45,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol
 
+from anton.core.artifact_editor.workspace import WorkspaceError
+from anton.core.artifacts.live_data_guidance import data_service_in_page
+
 if TYPE_CHECKING:
     from anton.core.artifact_editor.workspace import ArtifactWorkspace
+    from anton.core.backends.sandbox import ReadPolicy
 
 __all__ = [
     "CheckResult",
@@ -127,18 +131,6 @@ def _ms(started: float) -> int:
     return int((time.monotonic() - started) * 1000)
 
 
-def _raw(ws: "ArtifactWorkspace", path: str) -> str | None:
-    """The file as it is on disk (unmasked): what a browser would load."""
-    target = Path(ws.folder) / path
-    try:
-        return target.read_text(encoding="utf-8", errors="replace")
-    except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
-        return None
-    except OSError as exc:
-        _log.debug("could not read %s for a check: %s", target, exc)
-        return None
-
-
 def _entry_page(ws: "ArtifactWorkspace", changed: Sequence[str]) -> str | None:
     pages = [p for p in changed if p.lower().endswith((".html", ".htm"))]
     if ws.primary and (ws.primary in pages or not pages):
@@ -204,21 +196,28 @@ class StaticChecker:
 
     channel = "static"
 
-    def __init__(self, *, node: str | None | Literal["auto"] = "auto", cell_sandbox=None) -> None:
+    def __init__(self, *, node: str | None | Literal["auto"] = "auto", cell_sandbox=None, read_policy=None) -> None:
         # Under a sandbox policy no process is started on the agent's files:
         # the JSON, Python and HTML checks still run in this process.
         if cell_sandbox is not None:
             node = None
+        self._read_policy = read_policy if read_policy is not None else cell_sandbox
         self._node = shutil.which("node") if node == "auto" else node
 
     async def check(self, ws: "ArtifactWorkspace", changed: list[str]) -> CheckResult:
         started = time.monotonic()
         findings: list[Finding] = []
         for path in changed:
-            text = _raw(ws, path)
+            lower = path.lower()
+            if not lower.endswith((".json", ".py", ".html", ".htm", ".js", ".mjs")):
+                continue
+            try:
+                text = ws.read_check_text(path, self._read_policy)
+            except WorkspaceError as exc:
+                findings.append(Finding("unreadable_file", str(exc), source=path))
+                continue
             if text is None:
                 continue
-            lower = path.lower()
             if lower.endswith(".json"):
                 try:
                     json.loads(text)
@@ -252,6 +251,17 @@ class StaticChecker:
         if opened != closed:
             findings.append(Finding(
                 "broken_page", f"{path} has {opened} <script> tags but {closed} </script>: a script is not closed",
+                source=path,
+            ))
+        # A page never calls a data service from the browser (ENG-5126): the
+        # preview and a published page block it, and the page shows nothing.
+        service = data_service_in_page(text)
+        if service:
+            findings.append(Finding(
+                "data_service",
+                f"{path} calls a data service from the browser ({service[:80]}): the preview and a "
+                "published page reach no host but jsDelivr. Show the data the page already has, "
+                "labelled with its time and source; only a fullstack app's own backend can fetch it live.",
                 source=path,
             ))
         for kind, body, line in _inline_scripts(text):
@@ -368,7 +378,6 @@ class PackageChecker:
     channel = "package"
 
     async def check(self, ws: "ArtifactWorkspace", changed: list[str]) -> CheckResult:
-        from anton.core.artifact_editor.workspace import WorkspaceError
 
         started = time.monotonic()
         packages: dict[str, list[str]] = {}
@@ -540,7 +549,8 @@ class ElectronChecker:
 
     channel = "electron"
 
-    def __init__(self, *, url: Callable[[], Awaitable[str | None]] | None = None) -> None:
+    def __init__(self, *, read_policy: ReadPolicy | None, url: Callable[[], Awaitable[str | None]] | None = None) -> None:
+        self.read_policy = read_policy
         self.url = url
 
     async def check(self, ws: "ArtifactWorkspace", changed: list[str]) -> CheckResult:
@@ -553,12 +563,12 @@ class ElectronChecker:
             address = await self.url()
             if not address:
                 return CheckResult("unverified", self.channel, note="the app is not running", ms=_ms(started))
-            found = await asyncio.to_thread(html_lint.lint_url, address, cell_sandbox=None)
+            found = await asyncio.to_thread(html_lint.lint_url, address, cell_sandbox=self.read_policy)
         else:
             page = _entry_page(ws, changed)
             if page is None:
                 return CheckResult("unverified", self.channel, note="the artifact has no page to load")
-            found = await asyncio.to_thread(html_lint.lint_html, Path(ws.folder) / page, cell_sandbox=None)
+            found = await asyncio.to_thread(html_lint.lint_html, Path(ws.folder) / page, cell_sandbox=self.read_policy)
         if found is None:
             return CheckResult("unverified", self.channel, note="the local browser check gave no answer",
                                ms=_ms(started))
@@ -569,6 +579,9 @@ class ElectronChecker:
 # ── the user's preview ────────────────────────────────────────────────
 
 PreviewCheckFn = Callable[[str, float], Awaitable["dict | None"]]
+
+
+STAGED_PREVIEW_NOTE = "new artifact, visible after the turn"
 
 
 class PreviewChecker:
@@ -582,13 +595,20 @@ class PreviewChecker:
 
     channel = "preview"
 
-    def __init__(self, preview_checker: PreviewCheckFn, *, slug: str, timeout_s: float = 20.0) -> None:
+    def __init__(
+        self, preview_checker: PreviewCheckFn, *, slug: str, timeout_s: float = 20.0, staged: bool = False,
+    ) -> None:
         self._ask = preview_checker
         self.slug = slug
         self.timeout_s = timeout_s
+        # A new artifact waits in the conversation's staging folder until the
+        # turn ends; the host cannot show it in a preview before then.
+        self.staged = staged
 
     async def check(self, ws: "ArtifactWorkspace", changed: list[str]) -> CheckResult:
         started = time.monotonic()
+        if self.staged:
+            return CheckResult("unverified", self.channel, note=STAGED_PREVIEW_NOTE, ms=_ms(started))
         try:
             answer = await asyncio.wait_for(self._ask(self.slug, self.timeout_s), self.timeout_s + 5)
         except TimeoutError:
@@ -671,7 +691,9 @@ def select_checker(
     previous_html: str | None = None,
     screenshot: bool = True,
     preview_checker: PreviewCheckFn | None = None,
+    read_policy=None,
     live_app_address: Callable[[], Awaitable[str | None]] | None = None,
+    preview_staged: bool = False,
 ) -> ChainChecker:
     """The checks this environment can run for an artifact of ``kind``.
 
@@ -682,22 +704,26 @@ def select_checker(
     * a fullstack app: the service's URL mode when it is configured and a
       live-app address is known, else Electron against the running app;
     * then the user's preview, when the host can ask it.
+
+    ``read_policy`` limits the page the render check reads in this process:
+    the Landlock ``cell_sandbox`` when there is one, else the desktop's
+    Seatbelt sandbox, which also limits files served to the local browser. ``cell_sandbox`` alone decides which checks run.
     """
     from anton.core.artifacts import html_lint, render_check
 
-    chain: list[Checker] = [PackageChecker(), StaticChecker(cell_sandbox=cell_sandbox)]
+    chain: list[Checker] = [PackageChecker(), StaticChecker(cell_sandbox=cell_sandbox, read_policy=read_policy)]
     service = render_check.configured_url() is not None
     if kind in FULLSTACK_KINDS:
         if service and live_app_address is not None:
             chain.append(RenderUrlChecker(live_app_address, screenshot=screenshot))
         elif live_app_address is not None and cell_sandbox is None and html_lint.discover_browser() is not None:
-            chain.append(ElectronChecker(url=live_app_address))
+            chain.append(ElectronChecker(read_policy=read_policy, url=live_app_address))
     elif kind == "html-app":
         if service:
             chain.append(RenderCheckChecker(previous_html=previous_html, screenshot=screenshot,
-                                            cell_sandbox=cell_sandbox))
+                                            cell_sandbox=read_policy if read_policy is not None else cell_sandbox))
         elif cell_sandbox is None and html_lint.discover_browser() is not None:
-            chain.append(ElectronChecker())
+            chain.append(ElectronChecker(read_policy=read_policy))
     if preview_checker is not None and slug:
-        chain.append(PreviewChecker(preview_checker, slug=slug))
+        chain.append(PreviewChecker(preview_checker, slug=slug, staged=preview_staged))
     return ChainChecker(chain)

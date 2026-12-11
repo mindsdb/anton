@@ -50,6 +50,7 @@ async def _drive(tmp_path: Path, *responses):
     it = iter(responses)
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     session._llm.plan_stream = Mock(side_effect=lambda **k: _one(next(it)))
     session._llm.code_stream = Mock(side_effect=lambda **k: _one(next(it)))
     result = await _run_loop(
