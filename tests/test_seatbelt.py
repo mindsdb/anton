@@ -20,6 +20,7 @@ import pytest
 from anton.core.backends.sandbox import cell_sandbox_of, read_policy_of
 from anton.core.backends.seatbelt import CACHE_ENV, SeatbeltSandbox, SeatbeltUnavailable, seatbelt_of
 
+from tests.windows.test_agent_code_spawn_env import private_index  # noqa: E402,F401  (fixture)
 
 darwin = pytest.mark.skipif(sys.platform != "darwin", reason="Seatbelt is macOS only")
 
@@ -468,6 +469,33 @@ def test_the_failure_tail_reads_without_pread(tmp_path, monkeypatch):
 
 
 @darwin
+async def test_a_sandboxed_install_reaches_a_private_index_through_the_proxy(layout, monkeypatch, private_index):  # noqa: F811 (the shared fixture)
+    """uv runs under the sandbox; the proxy runs in this process and holds the password."""
+    from anton.core.backends.local import LocalScratchpadRuntime
+
+    monkeypatch.setenv("UV_INDEX_URL", private_index.url)
+    monkeypatch.chdir(layout.project)
+    # The test package's build backend reports into the sandbox's private folder.
+    sandbox = SeatbeltSandbox(
+        project_dir=layout.project, private_dir=private_index.report.parent,
+        denied_roots=layout.sandbox.denied_roots,
+    )
+    pad = LocalScratchpadRuntime(
+        "private-index", coding_provider="openai", coding_model="", coding_api_key="", coding_base_url="",
+        workspace_path=layout.project, seatbelt_sandbox=sandbox,
+    )
+    await pad.start()
+    try:
+        result = await pad.install_packages(["planted-probe-pkg"])
+    finally:
+        await pad.close()
+
+    assert "fail" not in result.lower(), result
+    build_env = json.loads(private_index.report.read_text())
+    assert not any("s3cret-index-pass" in value for value in build_env.values())
+
+
+@darwin
 def test_a_tool_walking_up_from_the_project_finds_nothing_rather_than_an_error(layout):
     """uv and git look for config in the folders above the project. Under a
     denied root a missing file must read as missing; content stays refused."""
@@ -826,6 +854,20 @@ def test_a_seatbelt_pad_reads_venv_files_without_following_links(tmp_path):
     runtime._installed_packages = set()
     runtime._load_requirements()
     assert runtime._installed_packages == {"somepkg"}
+
+
+@darwin
+def test_installer_config_lookup_uses_the_pads_file_permissions(layout, monkeypatch):
+    from anton.core.backends.local import LocalScratchpadRuntime
+
+    runtime = object.__new__(LocalScratchpadRuntime)
+    runtime._seatbelt_sandbox = layout.sandbox
+    runtime._venv_dir = str(layout.project)
+    for directory, allowed in ((layout.project, True), (layout.home, False)):
+        config = directory / "selected.ini"
+        config.write_text("[install]\nproxy=http://fixture.example:3128\n")
+        monkeypatch.setattr(runtime, "_unsandboxed_check_env", lambda: {"PIP_CONFIG_FILE": str(config)})
+        assert (runtime._installer_pip_settings().get("PIP_PROXY") == "http://fixture.example:3128") is allowed
 
 
 # ── venv creation ────────────────────────────────────────────────────────────

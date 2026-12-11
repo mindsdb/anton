@@ -25,13 +25,15 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from typing import Protocol
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import BaseModel, ConfigDict, model_validator
+
+from anton.core.backends.pip_config import _pip_config_settings
 
 logger = logging.getLogger(__name__)
 
@@ -126,7 +128,7 @@ _HOST_BASIC_NAMES = frozenset({
 })
 _HOST_BASIC_PREFIXES = ("XDG_",)
 # These never pass, whatever else names them.
-_ENV_NEVER_NAMES = frozenset({"DATABASE_URI", "MINDS_API_KEY", "ANTON_MINDS_API_KEY", "ANTON_UV_PATH"})
+_ENV_NEVER_NAMES = frozenset({"DATABASE_URI", "MINDS_API_KEY", "ANTON_MINDS_API_KEY", "ANTON_UV_PATH", "PIP_CLIENT_CERT"})
 _ENV_NEVER_PREFIXES = ("COWORK_", "LD_", "DYLD_")
 # Each PIP_* variable already logged for lost credentials. The environment is
 # built on every spawn, so each variable is logged once per process.
@@ -526,13 +528,16 @@ def _pip_value_for_agent_code(key: str, value: str) -> str | None:
     ``urlsplit`` rejects could hide either part, so its variable is dropped.
     ``UV_FIND_LINKS`` is split on commas, as uv reads it (``_setting_words``).
     """
-    words = _setting_words(key, value)
-    try:
-        kept = [_word_without_credentials(word) for word in words]
-    except ValueError:
-        stripped = None
+    if key == "PIP_PROXY" and value:
+        stripped = installer_proxy_url(value)
     else:
-        stripped = value if kept == words else ("," if key == "UV_FIND_LINKS" else " ").join(kept)
+        words = _setting_words(key, value)
+        try:
+            kept = [_word_without_credentials(word) for word in words]
+        except ValueError:
+            stripped = None
+        else:
+            stripped = value if kept == words else ("," if key == "UV_FIND_LINKS" else " ").join(kept)
     if stripped != value and key not in _LOGGED_PIP_CREDENTIALS:
         _LOGGED_PIP_CREDENTIALS.add(key)
         if stripped is None:
@@ -544,6 +549,312 @@ def _pip_value_for_agent_code(key: str, value: str) -> str | None:
                 key,
             )
     return stripped
+
+
+#: Each installer's index settings, and the option naming the same index on its
+#: command line. A list setting is split on whitespace, as pip and uv do.
+_INDEX_OPTIONS = {
+    "uv": (
+        ("UV_DEFAULT_INDEX", "--default-index", False),
+        ("UV_INDEX_URL", "--index-url", False),
+        ("UV_INDEX", "--index", True),
+        ("UV_EXTRA_INDEX_URL", "--extra-index-url", True),
+        ("UV_FIND_LINKS", "--find-links", True),
+    ),
+    "pip": (
+        ("PIP_INDEX_URL", "--index-url", False),
+        ("PIP_EXTRA_INDEX_URL", "--extra-index-url", True),
+        ("PIP_FIND_LINKS", "--find-links", True),
+    ),
+}
+
+
+def _has_credentials(word: str) -> bool:
+    """Whether an index setting's URL carries a user name, password or token. A
+    user name alone may be the token itself (pip's single-token form), so such a
+    URL is routed too; the index proxy looks the password up as the installer
+    would. A URL that can't be parsed counts as credentialed, so it never
+    reaches the environment."""
+    name, sep, rest = word.partition("=")
+    url = rest if sep and "://" not in name else word
+    try:
+        parts = urlsplit(url)
+        return bool(parts.scheme and parts.netloc) and (parts.username is not None or parts.password is not None or bool(parts.query))
+    except ValueError:
+        return True
+
+
+def _named_index_credentials(env: Mapping[str, str], name: str) -> tuple[str | None, str | None]:
+    """uv's ``UV_INDEX_<NAME>_USERNAME`` and ``_PASSWORD`` for a named index."""
+    key = "".join(ch if ch.isalnum() else "_" for ch in name).upper()
+    return env.get(f"UV_INDEX_{key}_USERNAME"), env.get(f"UV_INDEX_{key}_PASSWORD")
+
+
+def index_transport(env: Mapping[str, str], *, installer: str) -> tuple[str | None, str | None, str | None]:
+    """The CA bundle, client certificate and HTTP proxy the installer would use.
+
+    ``index_proxy.IndexProxy`` reaches the index on the installer's behalf, so
+    it must trust and route as the installer would: pip reads ``PIP_CERT``
+    (or requests' ``REQUESTS_CA_BUNDLE``), ``PIP_CLIENT_CERT`` and
+    ``PIP_PROXY``; uv reads ``SSL_CERT_FILE``/``SSL_CERT_DIR``,
+    ``SSL_CLIENT_CERT`` and ``ALL_PROXY`` besides the ``*_proxy`` variables
+    Python already honours. Returns (ca, client_cert, proxy), None for each
+    unset.
+    """
+    def first(*names: str) -> str | None:
+        return next((env[name] for name in names if env.get(name)), None)
+
+    def http_only(proxy: str | None) -> str | None:
+        # The index proxy speaks HTTP through urllib, which cannot use a SOCKS
+        # proxy; such a value is left out and the connection goes direct. A
+        # value with no scheme (``host:8080``) is an HTTP proxy, as pip reads it.
+        if not proxy:
+            return None
+        if "://" not in proxy:
+            proxy = f"http://{proxy}"
+        try:
+            return proxy if urlsplit(proxy).scheme.lower() in ("http", "https") else None
+        except ValueError:
+            return None
+
+    if installer == "pip":
+        ca = first("PIP_CERT") or _STARTUP_PIP_SETTINGS.get("PIP_CERT")
+        client = first("PIP_CLIENT_CERT") or _STARTUP_PIP_SETTINGS.get("PIP_CLIENT_CERT")
+        return (
+            os.path.expanduser(ca) if ca else first("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"),
+            os.path.expanduser(client) if client else None,
+            http_only(pip_proxy_setting(env)),
+        )
+    proxy = None if first("HTTPS_PROXY", "https_proxy") else first("ALL_PROXY", "all_proxy")
+    return first("SSL_CERT_FILE", "SSL_CERT_DIR"), first("SSL_CLIENT_CERT"), http_only(proxy)
+
+
+def index_insecure_hosts(env: Mapping[str, str], *, installer: str) -> tuple[str, ...]:
+    """The hosts the installer is told to reach without verifying TLS: pip's
+    ``PIP_TRUSTED_HOST`` and uv's ``UV_INSECURE_HOST``, each a space-separated
+    list. The index proxy applies them to its own leg, since the installer only
+    sees the proxy's plain-HTTP URL."""
+    if installer == "pip":
+        value = env.get("PIP_TRUSTED_HOST", _STARTUP_PIP_SETTINGS.get("PIP_TRUSTED_HOST", ""))
+    else:
+        value = env.get("UV_INSECURE_HOST", "")
+    return tuple(value.split())
+
+
+# Bind host endpoints and credentials before the workspace runs any code.
+_STARTUP_PIP_SETTINGS = _pip_config_settings(os.environ)
+
+
+def pip_proxy_setting(env: Mapping[str, str]) -> str | None:
+    return env.get("PIP_PROXY") or _STARTUP_PIP_SETTINGS.get("PIP_PROXY")
+
+
+def installer_proxy_url(value: str) -> str | None:
+    """Forward the proxy endpoint without its login to the build environment."""
+    try:
+        parts = urlsplit(value if "://" in value else "http://" + value)
+        if not parts.hostname:
+            return None
+        if "@" not in parts.netloc and not parts.query:
+            return value
+        return urlunsplit((parts.scheme, parts.netloc.rpartition("@")[2], parts.path, "", ""))
+    except ValueError:
+        return None
+
+
+def _uv_config_files(env: Mapping[str, str], cwd: Path | None) -> list[Path]:
+    """The config files uv reads, in its order: ``UV_CONFIG_FILE`` alone when
+    set; else the first ``uv.toml`` or ``pyproject.toml`` with ``[tool.uv]``
+    from ``cwd`` up, then the user's and the system's ``uv.toml``."""
+    no_config = env.get("UV_NO_CONFIG")
+    if no_config is not None and no_config.lower() not in {"false", "0", "no", "n", "off"}:
+        return []  # True disables discovery; uv diagnoses invalid flag values itself.
+    if env.get("UV_CONFIG_FILE"):
+        return [Path(env["UV_CONFIG_FILE"])]
+    files: list[Path] = []
+    for folder in ((cwd, *cwd.parents) if cwd is not None else ()):
+        if (folder / "uv.toml").is_file():
+            files.append(folder / "uv.toml")
+            break
+        tool = _toml(folder / "pyproject.toml").get("tool")
+        if isinstance(tool, dict) and "uv" in tool:
+            files.append(folder / "pyproject.toml")
+            break
+    if sys.platform == "win32":
+        if env.get("APPDATA"):
+            files.append(Path(env["APPDATA"]) / "uv" / "uv.toml")
+        system = [Path(env["PROGRAMDATA"]) / "uv" / "uv.toml"] if env.get("PROGRAMDATA") else []
+    else:
+        files.append(Path(env.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "uv" / "uv.toml")
+        system = [Path(d) / "uv" / "uv.toml" for d in (env.get("XDG_CONFIG_DIRS") or "/etc/xdg").split(":") if d]
+        system.append(Path("/etc/uv/uv.toml"))
+    for path in system:
+        if path.is_file():
+            files.append(path)
+            break
+    return files
+
+
+def _toml(path: Path) -> dict:
+    try:
+        import tomllib
+
+        with open(path, "rb") as handle:
+            return tomllib.load(handle)
+    except (OSError, ValueError):
+        return {}
+
+
+def _uv_config_indexes(env: Mapping[str, str], cwd: Path | None) -> list[dict]:
+    """Named indexes in configuration precedence order, keeping the first definition."""
+    found = {}
+    for path in _uv_config_files(env, cwd):
+        data = _toml(path)
+        tool = data.get("tool")
+        table = tool.get("uv", {}) if path.name == "pyproject.toml" and isinstance(tool, dict) else data
+        indexes = table.get("index") if isinstance(table, dict) else None
+        if isinstance(indexes, list):
+            for index in indexes:
+                if isinstance(index, dict) and isinstance(index.get("name"), str) and isinstance(index.get("url"), str):
+                    found.setdefault(index["name"], index)
+    return list(found.values())
+
+
+def _trusted_index_urls(env: Mapping[str, str]) -> frozenset[tuple[str, str]]:
+    """Bind host credentials at startup using explicitly selected, user or system config."""
+    return frozenset(
+        (index["name"], index["url"]) for index in _uv_config_indexes(env, None)
+        if index.get("authenticate") != "never"
+    )
+
+
+_TRUSTED_INDEX_URLS = _trusted_index_urls(os.environ)
+
+
+def _trusted_config_urls(env: Mapping[str, str]) -> frozenset[str]:
+    """Every index or links URL the user's, the system's or ``UV_CONFIG_FILE``'s
+    uv config names, read at startup: the project's own config is left out."""
+    urls: set[str] = set()
+    for path in _uv_config_files(env, None):
+        data = _toml(path)
+        tool = data.get("tool")
+        table = tool.get("uv", {}) if path.name == "pyproject.toml" and isinstance(tool, dict) else data
+        if not isinstance(table, dict):
+            continue
+        for section in (table, table.get("pip")):
+            if not isinstance(section, dict):
+                continue
+            for index in section.get("index") or []:
+                if isinstance(index, dict) and isinstance(index.get("url"), str) and index.get("authenticate") != "never":
+                    urls.add(index["url"])
+            if isinstance(section.get("index-url"), str):
+                urls.add(section["index-url"])
+            for key in ("extra-index-url", "find-links"):
+                if isinstance(section.get(key), list):
+                    urls.update(url for url in section[key] if isinstance(url, str))
+    return frozenset(urls)
+
+
+_TRUSTED_CONFIG_URLS = _trusted_config_urls(os.environ)
+
+
+def server_index_urls(server_env: Mapping[str, str], installer: str) -> set[str]:
+    """Endpoints allowed to use the server's stored installer credentials."""
+    urls = {url for _, url in _TRUSTED_INDEX_URLS} | _TRUSTED_CONFIG_URLS if installer == "uv" else set()
+    if installer == "pip":
+        server_env = _STARTUP_PIP_SETTINGS | dict(server_env)
+    for key, _, is_list in _INDEX_OPTIONS[installer]:
+        value = server_env.get(key, "").strip()
+        for word in _setting_words(key, value) if is_list else [value]:
+            name, sep, url = word.partition("=")
+            urls.add(url if sep and "://" not in name else word)
+    return urls
+
+
+def routed_index_options(
+    env: Mapping[str, str],
+    *,
+    installer: str,
+    route: Callable[..., str],
+    cwd: Path | None = None,
+    server_env: Mapping[str, str] | None = None,
+    always_route: Collection[str] = (),
+    pip_settings: Mapping[str, str] | None = None,
+) -> tuple[list[str], set[str]]:
+    """The installer's credentialed index settings, as options naming ``route``'s URLs.
+
+    Returns the options and the variable names they replace. A credential an
+    install can see is a credential the agent's code can read: pip runs as the
+    project venv's own Python, and both installers start build code that
+    inherits their environment and can read their arguments. So no index
+    credential goes into either. A setting whose URL carries one, or a named
+    uv index with ``UV_INDEX_<NAME>_USERNAME``/``_PASSWORD``, is given to the
+    installer as ``route(url, username=..., password=...)`` instead: a URL
+    with no credentials, for an ``index_proxy.IndexProxy`` that adds them
+    itself. Its variable leaves the environment. A setting with no
+    credentials stays in the environment as it is. ``installer`` is ``"uv"``
+    or ``"pip"``.
+
+    ``server_env`` is the environment the server itself was started with, when
+    ``env`` also holds settings the project's ``.env`` added. A named index's
+    ``UV_INDEX_<NAME>_*`` credentials are only paired with an index URL the
+    server set or its own uv config file names; a URL the ``.env`` supplied
+    gets only credentials the ``.env`` supplied too, so agent code cannot
+    send a server-held password to a host it picks.
+
+    ``always_route`` are index URLs routed even with no credentials: the
+    host's own indexes when it holds a TLS client certificate, which only the
+    relay presents.
+    """
+    options: list[str] = []
+    moved: set[str] = set()
+    if server_env is None:
+        server_env = env
+        from_dotenv: Mapping[str, str] = {}
+    else:
+        from_dotenv = {k: v for k, v in env.items() if server_env.get(k) != v}
+    if installer == "pip" and always_route:
+        env = dict(pip_settings or {}) | dict(env)
+        server_env = _STARTUP_PIP_SETTINGS | dict(server_env)
+    indexes = _uv_config_indexes(server_env, cwd or Path.cwd()) if installer == "uv" else []
+    anonymous = {index["name"] for index in indexes if index.get("authenticate") == "never"}
+    for name, option, is_list in _INDEX_OPTIONS[installer]:
+        value = env.get(name, "").strip()
+        if not value:
+            continue
+        words = _setting_words(name, value) if is_list else [value]
+        held_by_server = server_env.get(name, "").strip()
+        server_words = _setting_words(name, held_by_server) if is_list else [held_by_server]
+        routed: list[str] = []
+        for word in words:
+            index_name, sep, url = word.partition("=")
+            if not (sep and "://" not in index_name):
+                index_name, url = "", word
+            # Credentials come from the server's environment for a URL the
+            # server named, and only from the .env's own for one it did not.
+            source = env if word in server_words else from_dotenv
+            username, password = _named_index_credentials(source, index_name) if index_name and installer == "uv" else (None, None)
+            if index_name in anonymous:
+                try:
+                    routed.append(f"{index_name}={_url_without_credentials(url)}")
+                except ValueError:
+                    pass
+                continue
+            if username is None and password is None and not _has_credentials(url) and url not in always_route:
+                routed.append(word)
+                continue
+            try:
+                proxied = route(url, username=username, password=password)
+            except ValueError:
+                # A URL no installer could parse either; leave it out.
+                continue
+            routed.append(f"{index_name}={proxied}" if index_name else proxied)
+        if routed == words:
+            continue
+        moved.add(name)
+        for word in routed:
+            options += [option, word]
+    return options, moved
 
 
 class CellSandbox(BaseModel):

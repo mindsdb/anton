@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import errno
 import json
 import logging
@@ -15,22 +16,28 @@ import sys
 import tempfile
 import threading
 import venv
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TextIO, TypeVar
 
 from anton.core.artifacts.staging import cloud_staging_root
 from anton.core.backends.base import ApiKeySupplier, Cell, ScratchpadRuntime, scrub_cell, stopped_line
+from anton.core.backends.index_proxy import IndexProxy, Transport
 from anton.core.backends.seatbelt import SeatbeltSandbox, SeatbeltUnavailable
 from anton.core.backends.sandbox import (
     CellSandbox,
     SandboxUnavailable,
     SandboxedSpawn,
     agent_env,
+    index_insecure_hosts,
+    server_index_urls,
+    index_transport,
+    routed_index_options,
     overlay_for_agent_code,
     parent_value_passes,
     validate_pad_name,
 )
+from anton.core.backends.uv_config import routed_uv_config
 from anton.core.backends.wire import (
     CELL_DELIM,
     CELL_IMAGES_MARKER,
@@ -680,6 +687,17 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         if self._inherit_server_env:
             return env
         return agent_env(env, overlay_keys=applied, ds_env=self._scratchpad_ds_env or {}, host_basics=True)
+
+    def _installer_pip_settings(self) -> dict[str, str]:
+        """Read pip files with the same filesystem permissions as the installer."""
+        import subprocess
+
+        # Use the host interpreter without site initialization or Python env
+        # overrides. The helper imports only the standard library.
+        argv = [sys.executable, "-I", "-S", str(Path(__file__).with_name("pip_config.py")), self._venv_dir]
+        argv, env = self._confined(argv, self._unsandboxed_check_env())
+        result = subprocess.run(argv, env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15)
+        return json.loads(result.stdout)
 
     def _unsandboxed_parent_env(self) -> tuple[dict[str, str], list[str]]:
         """The server's environment with the project .env laid over it, before the allowlist.
@@ -2369,63 +2387,182 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         await self._run_venv_work(self._ensure_venv)
 
         uv = self._uv()
-        if uv:
-            cmd = [uv, "pip", "install", "--python", self._venv_python, *needed]
-        else:
-            cmd = [self._venv_python, "-m", "pip", "install", "--no-input", *needed]
-
-        _install_timeout = CoreSettings().cell_install_timeout
         policy = self._cell_sandbox
-        launch: SandboxedSpawn | None = None
-        if policy is None:
-            # UTF-8 mode like the scratchpad process, so pip/uv output on a
-            # non-UTF-8 host locale doesn't come back as mojibake (ENG-824).
-            # The allowlist, because pip and the build backends it starts run
-            # code the agent can plant; under Seatbelt on a Mac, confined too.
-            install_argv, install_env = self._confined(cmd, self._unsandboxed_check_env())
-            proc = await asyncio.create_subprocess_exec(
-                *install_argv,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-                env=install_env,
+        # With no policy, an index that needs credentials is reached through an
+        # IndexProxy in this process, which holds them: the installer, and the
+        # build code it starts, see only a local URL (routed_index_options).
+        # Under a policy the credentials are stripped as before.
+        index_options: list[str] = []
+        pip_source_env: dict[str, str] = {}
+        moved: set[str] = set()
+        proxies = contextlib.ExitStack()
+        proxy: IndexProxy | None = None
+        installer_http_proxy: str | None = None
+        config_override: str | None = None
+        # The environment as the install will see it before the allowlist: a
+        # credentialed index the project .env sets is routed like one the
+        # server holds, not left to lose its credentials at the filter.
+        routing_env: Mapping[str, str] = os.environ
+        host_indexes: set[str] = set()
+        # The relay alone presents host certificates, including on indexes
+        # that have no password. Local wheel sources stay with the installer.
+        cert_indexes: set[str] = set()
+        installer = "uv" if uv else "pip"
+        if policy is None and not self._inherit_server_env:
+            routing_env, _ = self._unsandboxed_parent_env()
+            host_indexes = server_index_urls(os.environ, installer)
+            if index_transport(os.environ, installer=installer)[1]:
+                cert_indexes = {url for url in host_indexes if url.lower().startswith("https://")}
+
+        def route(url: str, *, username: str | None, password: str | None) -> str:
+            nonlocal proxy
+            if proxy is None:
+                # The proxy sends the server's credentials upstream, so it
+                # reaches the index as the server would: a proxy or client
+                # certificate the project .env names never joins that leg.
+                ca, client_cert, http_proxy = index_transport(os.environ, installer=installer)
+                transport = Transport(
+                    ca=ca,
+                    client_cert=client_cert,
+                    proxy=http_proxy,
+                    insecure_hosts=index_insecure_hosts(os.environ, installer=installer),
+                )
+                proxy = proxies.enter_context(IndexProxy(transport))
+            return proxy.route(url, username=username, password=password, host_index=url in host_indexes)
+
+        def build_routes() -> tuple[list[str], set[str], str | None]:
+            nonlocal installer_http_proxy
+            pip_settings = {}
+            if installer == "pip":
+                pip_settings = self._installer_pip_settings()
+                installer_http_proxy = self._unsandboxed_check_env().get("PIP_PROXY") or pip_settings.get("PIP_PROXY")
+            options, replaced = routed_index_options(
+                routing_env, installer="uv" if uv else "pip", route=route, server_env=os.environ,
+                always_route=cert_indexes, pip_settings=pip_settings,
             )
-        else:
-            # pip runs the venv's Python and any build backend it fetches, so
-            # it is agent code too.
-            launch = policy.launch(cmd, env=policy.child_env(self._sandboxed_check_env()))
+            if installer == "pip":
+                # pip appends CLI list options to its config-file list. An
+                # environment setting replaces that list with the routed URLs.
+                list_vars = {"--extra-index-url": "PIP_EXTRA_INDEX_URL", "--find-links": "PIP_FIND_LINKS"}
+                scalar_options = []
+                sources: dict[str, list[str]] = {}
+                for option, value in zip(options[::2], options[1::2]):
+                    if option in list_vars:
+                        sources.setdefault(list_vars[option], []).append(value)
+                    else:
+                        scalar_options.extend((option, value))
+                pip_source_env.update({name: " ".join(values) for name, values in sources.items()})
+                options = scalar_options
+            override = (
+                proxies.enter_context(routed_uv_config(routing_env, os.environ, route, always_route=cert_indexes))
+                if uv else None
+            )
+            return options, replaced, override
+
+        if policy is None and not self._inherit_server_env:
             try:
+                # Looking up a stored password may run the keyring command, so
+                # the routing stays off the event loop.
+                index_options, moved, config_override = await self._run_venv_work(build_routes)
+            except BaseException:
+                proxies.close()
+                raise
+        if uv:
+            cmd = [uv, "pip", "install", "--python", self._venv_python, *index_options, *needed]
+        else:
+            # An empty --proxy also clears the one a pip config file sets: with
+            # a proxy of its own pip ignores NO_PROXY and would send the local
+            # index URL to it (the index proxy uses that proxy itself).
+            cmd = [self._venv_python, "-m", "pip", "install", "--no-input"]
+            if not self._inherit_server_env:
+                # pip also reads client-cert from its config files.
+                cmd.extend(["--client-cert", ""])
+            if proxy is not None:
+                cmd.extend(["--proxy", ""])
+            cmd.extend([*index_options, *needed])
+
+        # The proxy serves until the install has finished.
+        with proxies:
+            _install_timeout = CoreSettings().cell_install_timeout
+            launch: SandboxedSpawn | None = None
+            if policy is None:
+                # UTF-8 mode, so pip/uv output on a non-UTF-8 host locale doesn't
+                # come back as mojibake (ENG-824).
+                install_env = {k: v for k, v in self._unsandboxed_check_env().items() if k not in moved}
+                install_env.update(pip_source_env)
+                if uv and not self._inherit_server_env:
+                    # The routing judged the config files these two variables
+                    # select, so uv reads the same ones: the server's own.
+                    for name in ("UV_CONFIG_FILE", "UV_NO_CONFIG"):
+                        install_env.pop(name, None)
+                        if name in os.environ:
+                            install_env[name] = os.environ[name]
+                    if config_override is not None:
+                        install_env["UV_CONFIG_FILE"] = config_override
+                if proxy is not None:
+                    # The installer reaches the index proxy on this computer
+                    # directly, never through a corporate HTTP proxy. pip
+                    # ignores NO_PROXY for its own PIP_PROXY, so that setting
+                    # becomes the plain proxy variables, which honour it; the
+                    # index proxy uses it for its own leg (index_transport).
+                    if not uv:
+                        install_env.pop("PIP_PROXY", None)
+                        pip_proxy = installer_http_proxy
+                        if pip_proxy:
+                            for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+                                install_env[name] = pip_proxy if "://" in pip_proxy else "http://" + pip_proxy
+                    # uv reads NO_PROXY before no_proxy and pip the other way
+                    # round, so both carry every host of either, once.
+                    bypass: list[str] = []
+                    for name in ("NO_PROXY", "no_proxy"):
+                        bypass += [h.strip() for h in install_env.get(name, "").split(",") if h.strip()]
+                    bypass.append("127.0.0.1")
+                    merged = ",".join(dict.fromkeys(bypass))
+                    install_env["NO_PROXY"] = install_env["no_proxy"] = merged
+                install_argv, install_env = self._confined(cmd, install_env)
                 proc = await asyncio.create_subprocess_exec(
-                    *launch.argv,
+                    *install_argv,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.STDOUT,
-                    env=launch.env,
-                    cwd=str(policy.project_dir),
-                    pass_fds=launch.pass_fds,
+                    env=install_env,
                 )
-            except BaseException:
-                launch.refusal()
-                raise
+            else:
+                # pip runs the venv's Python and any build backend it fetches, so
+                # it is agent code too.
+                launch = policy.launch(cmd, env=policy.child_env(self._sandboxed_check_env()))
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        *launch.argv,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.STDOUT,
+                        env=launch.env,
+                        cwd=str(policy.project_dir),
+                        pass_fds=launch.pass_fds,
+                    )
+                except BaseException:
+                    launch.refusal()
+                    raise
+                finally:
+                    launch.close()
+            try:
+                stdout, _ = await asyncio.wait_for(
+                    proc.communicate(), timeout=_install_timeout
+                )
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+                return f"Install timed out after {_install_timeout}s."
             finally:
-                launch.close()
-        try:
-            stdout, _ = await asyncio.wait_for(
-                proc.communicate(), timeout=_install_timeout
-            )
-        except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
-            return f"Install timed out after {_install_timeout}s."
-        finally:
-            if launch is not None:
-                # Closes the refusal pipe; the launcher's stderr line in the
-                # output already names a refusal.
-                launch.refusal()
-        output = stdout.decode("utf-8", errors="replace")
-        if proc.returncode != 0:
-            return f"Install failed (exit {proc.returncode}):\n{output}"
-        for p in needed:
-            self._installed_packages.add(p.lower())
-        return output
+                if launch is not None:
+                    # Closes the refusal pipe; the launcher's stderr line in the
+                    # output already names a refusal.
+                    launch.refusal()
+            output = stdout.decode("utf-8", errors="replace")
+            if proc.returncode != 0:
+                return f"Install failed (exit {proc.returncode}):\n{output}"
+            for p in needed:
+                self._installed_packages.add(p.lower())
+            return output
 
     async def _stop_process(self) -> None:
         if self._proc is not None and self._proc.returncode is None:
