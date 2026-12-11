@@ -343,15 +343,11 @@ def test_artifact_pipeline_steps_carry_their_subpipeline():
     def label(fn):
         return getattr(fn, "fusion_subpipeline", None)
 
-    for fn in (
-        discovery.run_discovery,
-        fast_static.prepare,
-        orchestrator._data_phase,
-        # The specs continue the gathering conversation: discovery's model and warm cache.
-        orchestrator._write_tech_spec,
-        orchestrator._make_api_spec,
-    ):
+    for fn in (discovery.run_discovery, fast_static.prepare):
         assert label(fn) == "artifact_discovery", fn.__name__
+    # Left to the router's prompt detection, which routed them before the headers existed.
+    for fn in (orchestrator._data_phase, orchestrator._write_tech_spec, orchestrator._make_api_spec):
+        assert label(fn) is None, fn.__name__
     for fn in (
         fast_static.run,
         orchestrator._gen_verify_backend,

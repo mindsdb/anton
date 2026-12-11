@@ -327,7 +327,7 @@ def _data_stop(*, state: GenState, reasoning: str, required: RequiredData | None
     return _not_enough_data(state=state, reasoning=reasoning, required=required)
 
 
-@in_subpipeline("artifact_discovery")
+# Unlabelled, like the specs below: the router reads each call's own prompt, as before.
 async def _data_phase(state: GenState) -> str | None:
     """The emergency data loop: define -> can-fetch -> fetch, bounded.
 
@@ -452,9 +452,9 @@ async def _data_phase(state: GenState) -> str | None:
     return state.error
 
 
-# Continues the gathering conversation, so it stays on discovery's model and warm cache:
-# every code generator follows this spec, and the writer slot is the cheaper model.
-@in_subpipeline("artifact_discovery")
+# Unlabelled on purpose: continuing the gathering conversation, the router detects its
+# prompt as discovery (same model, warm cache); on a cold start it stays main planning.
+# A writer label would move the spec every code generator follows to the cheaper model.
 async def _write_tech_spec(state: GenState) -> str | None:
     state.step_started("make_tech_spec")
     if state.messages:
@@ -550,8 +550,7 @@ def _spec_context(state: GenState) -> str:
     return "\n\n".join(parts)
 
 
-# Like the tech spec: part of the gathering conversation, on discovery's model.
-@in_subpipeline("artifact_discovery")
+# Unlabelled, like the tech spec.
 async def _make_api_spec(state: GenState) -> str | None:
     state.step_started("make_api_spec")
     stateless = state.artifact_type == "fullstack-stateless-app"

@@ -214,8 +214,8 @@ def call_subpipeline(name: str):
         _call_subpipeline.reset(token)
 
 
-#: The sub-pipelines MindsHub's smart router knows (smart-fusion's VALID_SUBPIPELINES);
-#: any other value is silently ignored there.
+#: The sub-pipelines MindsHub's smart router knows: smart-fusion's VALID_SUBPIPELINES as of
+#: v0.7.0 (mindshub_fusion/contract.py). Any other value is silently ignored there.
 FUSION_SUBPIPELINES = frozenset({
     "main_planning", "artifact_discovery", "artifact_writer", "artifact_editor",
     "completion_verifier", "router_aux", "coding_other", "subagent",
