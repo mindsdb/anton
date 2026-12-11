@@ -13,6 +13,7 @@ from anton.core.backends.wire import (
     CELL_FILENAME,
     CELL_IMAGES_MARKER,
     CELL_TOKEN_MARKER,
+    CELL_TOOL_BRIDGE_MARKER,
     CELL_TRACE_MARKER,
     CLASSIFY_ENV,
     ARTIFACTS_ROOT_ENV,
@@ -2089,6 +2090,726 @@ def _truncate_sample(text, max_chars):
 
 _inject_helper("sample", sample)
 
+_PDF_TEXT_CACHE = {}
+_PDF_CACHE_ORDER = []
+_PDF_CACHE_CHARS = 0
+_PDF_CACHE_MAX_FILES = 32
+_PDF_CACHE_MAX_CHARS = 32_000_000
+
+
+def _pdf_cache_put(key, pages_data):
+    global _PDF_CACHE_CHARS
+    if key in _PDF_TEXT_CACHE:
+        return
+    entry_chars = sum(len(raw) + len(norm) for _, raw, norm in pages_data)
+    if entry_chars > _PDF_CACHE_MAX_CHARS // 2:
+        return
+    while _PDF_CACHE_ORDER and (
+        len(_PDF_CACHE_ORDER) >= _PDF_CACHE_MAX_FILES
+        or _PDF_CACHE_CHARS + entry_chars > _PDF_CACHE_MAX_CHARS
+    ):
+        old_key = _PDF_CACHE_ORDER.pop(0)
+        old_pages = _PDF_TEXT_CACHE.pop(old_key, None)
+        if old_pages:
+            _PDF_CACHE_CHARS = max(0, _PDF_CACHE_CHARS - sum(len(r) + len(n) for _, r, n in old_pages))
+    _PDF_TEXT_CACHE[key] = pages_data
+    _PDF_CACHE_ORDER.append(key)
+    _PDF_CACHE_CHARS += entry_chars
+
+
+def search_pdfs(query, root=".", max_hits=30, max_pages_per_file=None, max_seconds=20.0):
+    """Fast cached, wall-clock-timed keyword/phrase search across workspace PDFs under ``root``.
+
+    Intended for workspace PDF document questions only (do not use as a fallback
+    for database/API queries or unsupported actions). Uses C++ ``pypdfium2`` when
+    installed; otherwise combines C-level ``zlib`` stream prefiltering with
+    selective ``pypdf`` extraction. Files whose names match the query and smaller
+    PDFs are scanned first, and extracted page text is cached in-process.
+
+    Args:
+        query: Search string or list/tuple of phrases/terms.
+        root: Directory or single PDF path to search (default ``"."``).
+        max_hits: Maximum number of hit dicts to return (default 30).
+        max_pages_per_file: Optional per-file page cap (default ``None``).
+        max_seconds: Wall-clock time budget in seconds (default ``20.0``; ``None`` disables).
+
+    Returns:
+        List of dicts ``{"file", "page", "score", "snippet"}`` sorted by relevance.
+    """
+    import io as _io
+    import re as _re
+    import time as _time
+    import zlib as _zlib
+    from pathlib import Path as _Path
+
+    deadline = (
+        _time.monotonic() + float(max_seconds)
+        if max_seconds is not None and float(max_seconds) > 0
+        else None
+    )
+
+    def _expired():
+        return deadline is not None and _time.monotonic() >= deadline
+
+    _STOP = frozenset({
+        "the", "of", "for", "in", "on", "to", "is", "are", "and", "or", "by",
+        "at", "with", "from", "an", "be", "that", "this", "what", "how",
+        "does", "do", "as", "it", "its", "their", "our", "your", "when",
+    })
+    _SKIP_DIRS = frozenset({".anton", ".git", "node_modules", "__pycache__", ".venv", "venv"})
+    _NORM_RE = _re.compile(r"[^a-z0-9]+")
+    _STREAM_RE = _re.compile(rb"stream\r?\n(.*?)\r?\n?endstream", _re.S)
+    _TJ_TIGHT_RE = _re.compile(rb"\)\s*-?(?:[0-7]?\d(?:\.\d+)?)\s*\(")
+    _TJ_WIDE_RE = _re.compile(rb"\)\s*-?\d+(?:\.\d+)?\s*\(")
+    _NON_ALNUM_B = _re.compile(rb"[^a-z0-9]+")
+    _COMPLEX_MARKERS = (b"/ToUnicode", b"/Identity-H", b"/Encrypt", b"/LZWDecode", b"/ASCII85Decode")
+
+    def _norm(text):
+        return _NORM_RE.sub(" ", text.lower()).strip()
+
+    def _norm_stream_bytes(raw_bytes):
+        s = _TJ_TIGHT_RE.sub(b"", raw_bytes)
+        s = _TJ_WIDE_RE.sub(b" ", s)
+        return _NON_ALNUM_B.sub(b" ", s.lower())
+
+    is_multi = isinstance(query, (list, tuple, set))
+    if is_multi:
+        phrases = [_norm(str(q)) for q in query if _norm(str(q))]
+        tokens = []
+        for ph in phrases:
+            for t in ph.split():
+                if t not in _STOP and t not in tokens:
+                    tokens.append(t)
+    else:
+        raw_q = _norm(str(query or ""))
+        phrases = [raw_q] if raw_q else []
+        raw_toks = raw_q.split()
+        tokens = []
+        for idx, t in enumerate(raw_toks):
+            if t in _STOP:
+                continue
+            if t == "a" and idx == 0:
+                continue
+            if t not in tokens:
+                tokens.append(t)
+        if not tokens and raw_toks:
+            tokens = raw_toks
+
+    if not phrases and not tokens:
+        return []
+
+    def _compile_matcher(term):
+        if len(term) <= 2:
+            return _re.compile(rf"(?:^| ){_re.escape(term)}(?: |$)")
+        return term
+
+    phrase_matchers = [(ph, _compile_matcher(ph)) for ph in phrases]
+    token_matchers = [(t, _compile_matcher(t)) for t in tokens]
+    token_b_matchers = [
+        (t, _re.compile(rb"(?:^| )" + _re.escape(t.encode("ascii", "ignore")) + rb"(?: |$)") if len(t) <= 2 else t.encode("ascii", "ignore"))
+        for t in tokens
+        if t.encode("ascii", "ignore")
+    ]
+    phrase_b_matchers = [
+        (ph, _re.compile(rb"(?:^| )" + _re.escape(ph.encode("ascii", "ignore")) + rb"(?: |$)") if len(ph) <= 2 else ph.encode("ascii", "ignore"))
+        for ph in phrases
+        if ph.encode("ascii", "ignore")
+    ]
+
+    def _has(matcher, text):
+        return bool(matcher.search(text)) if hasattr(matcher, "search") else (matcher in text)
+
+    def _score_norm_text(norm_text):
+        if is_multi:
+            matched = [ph for ph, m in phrase_matchers if _has(m, norm_text)]
+            if not matched:
+                return False, 0, ""
+            is_full = len(matched) == len(phrase_matchers)
+            return is_full, len(matched) * 10 + (5 if is_full else 0), matched[0]
+        if phrase_matchers and _has(phrase_matchers[0][1], norm_text):
+            return True, 100 + len(tokens) * 10, phrase_matchers[0][0]
+        matched_t = [t for t, m in token_matchers if _has(m, norm_text)]
+        if not matched_t:
+            return False, 0, ""
+        if len(matched_t) == len(token_matchers):
+            return True, 50 + len(matched_t) * 10, matched_t[0]
+        min_partial = max(1, (len(token_matchers) + 1) // 2)
+        if len(matched_t) >= min_partial:
+            return False, len(matched_t) * 5, matched_t[0]
+        return False, 0, ""
+
+    def _make_snippet(raw_text, anchor, width=380):
+        clean = " ".join(raw_text.split())
+        if len(clean) <= width:
+            return clean
+        low = clean.lower()
+        pos = -1
+        for candidate in ([anchor] + list(phrases) + list(tokens)):
+            if not candidate:
+                continue
+            p = low.find(candidate)
+            if p >= 0:
+                pos = p
+                break
+            pat = _re.compile(_re.escape(candidate).replace(r"\ ", r"[-_\s]+"), _re.I)
+            m = pat.search(clean)
+            if m:
+                pos = m.start()
+                break
+        if pos < 0:
+            return clean[:width] + "..."
+        start = max(0, pos - width // 3)
+        end = min(len(clean), start + width)
+        prefix = "..." if start > 0 else ""
+        suffix = "..." if end < len(clean) else ""
+        return prefix + clean[start:end] + suffix
+
+    root_path = _Path(root)
+    if root_path.is_file():
+        pdf_paths = [root_path] if root_path.suffix.lower() == ".pdf" else []
+        base_dir = root_path.parent
+    elif root_path.is_dir():
+        base_dir = root_path
+        pdf_paths = []
+        for dirpath, dirnames, filenames in os.walk(root_path):
+            dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS and not d.startswith(".")]
+            for fn in filenames:
+                if fn.lower().endswith(".pdf"):
+                    pdf_paths.append(_Path(dirpath) / fn)
+    else:
+        return []
+
+    if not pdf_paths:
+        return []
+
+    def _file_sort_key(p):
+        fname = _norm(p.stem)
+        fname_hits = sum(1 for t in tokens if len(t) >= 3 and t in fname)
+        try:
+            sz = p.stat().st_size
+        except OSError:
+            sz = 1 << 60
+        return (-fname_hits, sz, str(p))
+
+    pdf_paths.sort(key=_file_sort_key)
+
+    def _rel(p):
+        try:
+            return str(p.relative_to(base_dir))
+        except ValueError:
+            return str(p)
+
+    limit = max(1, int(max_hits)) if max_hits else 30
+
+    try:
+        import pypdfium2 as _pdfium
+    except ImportError:
+        _pdfium = None
+
+    full_hits = []
+    partial_hits = []
+
+    def _score_cached_pages(rel_name, sz, pages_data):
+        cap = int(max_pages_per_file) if max_pages_per_file else None
+        for page_num, txt, norm_txt in pages_data:
+            if cap is not None and page_num > cap:
+                break
+            if not norm_txt:
+                continue
+            is_full, sc, anchor = _score_norm_text(norm_txt)
+            if sc <= 0:
+                continue
+            rec = {"file": rel_name, "page": page_num, "score": sc, "snippet": _make_snippet(txt, anchor), "_sz": sz}
+            (full_hits if is_full else partial_hits).append(rec)
+
+    if _pdfium is not None:
+        for p in pdf_paths:
+            if _expired() or (not is_multi and len(full_hits) >= limit):
+                break
+            rel_name = _rel(p)
+            try:
+                st = p.stat()
+                sz = st.st_size
+                cache_key = (str(p.resolve()), st.st_mtime_ns, sz)
+            except OSError:
+                continue
+            cached = _PDF_TEXT_CACHE.get(cache_key)
+            if cached is not None:
+                _score_cached_pages(rel_name, sz, cached)
+                continue
+            try:
+                doc = _pdfium.PdfDocument(str(p))
+            except Exception:
+                continue
+            extracted = []
+            timed_out = False
+            try:
+                total_pages = len(doc)
+                n_pages = min(total_pages, int(max_pages_per_file)) if max_pages_per_file else total_pages
+                for idx in range(n_pages):
+                    if (idx & 7) == 0 and _expired():
+                        timed_out = True
+                        break
+                    try:
+                        page = doc[idx]
+                        tp = page.get_textpage()
+                        txt = tp.get_text_range() or ""
+                        tp.close()
+                        page.close()
+                    except Exception:
+                        continue
+                    if not txt:
+                        continue
+                    norm_txt = _norm(txt)
+                    extracted.append((idx + 1, txt, norm_txt))
+                    is_full, sc, anchor = _score_norm_text(norm_txt)
+                    if sc <= 0:
+                        continue
+                    rec = {"file": rel_name, "page": idx + 1, "score": sc, "snippet": _make_snippet(txt, anchor), "_sz": sz}
+                    (full_hits if is_full else partial_hits).append(rec)
+            finally:
+                try:
+                    doc.close()
+                except Exception:
+                    pass
+            if not timed_out and max_pages_per_file is None:
+                _pdf_cache_put(cache_key, extracted)
+    else:
+        from pypdf import PdfReader as _PdfReader
+
+        def _stream_bytes_match_count(norm_b):
+            if is_multi:
+                return sum(1 for _, m in phrase_b_matchers if _has(m, norm_b))
+            return sum(1 for _, m in token_b_matchers if _has(m, norm_b))
+
+        deferred_partial_files = []
+        full_target = len(phrase_b_matchers) if is_multi else len(token_b_matchers)
+        min_partial_target = 1 if is_multi else max(1, (len(token_b_matchers) + 1) // 2)
+
+        def _scan_with_pypdf(path_obj, data_bytes, use_page_prefilter, cache_key):
+            rel_name = _rel(path_obj)
+            sz = len(data_bytes)
+            try:
+                reader = _PdfReader(_io.BytesIO(data_bytes))
+            except Exception:
+                return
+            pages = reader.pages
+            total_pages = len(pages)
+            n_pages = min(total_pages, int(max_pages_per_file)) if max_pages_per_file else total_pages
+            extracted = []
+            timed_out = False
+            for idx in range(n_pages):
+                if (idx & 7) == 0 and _expired():
+                    timed_out = True
+                    break
+                page = pages[idx]
+                if use_page_prefilter:
+                    try:
+                        contents = page.get_contents()
+                        raw_c = contents.get_data() if contents is not None else b""
+                    except Exception:
+                        raw_c = None
+                    if raw_c is not None and b" Do" not in raw_c:
+                        norm_c = _norm_stream_bytes(raw_c)
+                        if _stream_bytes_match_count(norm_c) < min_partial_target:
+                            continue
+                try:
+                    txt = page.extract_text() or ""
+                except Exception:
+                    continue
+                if not txt:
+                    continue
+                norm_txt = _norm(txt)
+                if not use_page_prefilter:
+                    extracted.append((idx + 1, txt, norm_txt))
+                is_full, sc, anchor = _score_norm_text(norm_txt)
+                if sc <= 0:
+                    continue
+                rec = {"file": rel_name, "page": idx + 1, "score": sc, "snippet": _make_snippet(txt, anchor), "_sz": sz}
+                (full_hits if is_full else partial_hits).append(rec)
+            if not use_page_prefilter and not timed_out and max_pages_per_file is None and cache_key is not None:
+                _pdf_cache_put(cache_key, extracted)
+
+        for p in pdf_paths:
+            if _expired() or (not is_multi and len(full_hits) >= limit):
+                break
+            rel_name = _rel(p)
+            try:
+                st = p.stat()
+                sz = st.st_size
+                cache_key = (str(p.resolve()), st.st_mtime_ns, sz)
+            except OSError:
+                continue
+            cached = _PDF_TEXT_CACHE.get(cache_key)
+            if cached is not None:
+                _score_cached_pages(rel_name, sz, cached)
+                continue
+            try:
+                data = p.read_bytes()
+            except Exception:
+                continue
+            can_prefilter = (
+                bool(token_b_matchers or phrase_b_matchers)
+                and not any(mk in data for mk in _COMPLEX_MARKERS)
+            )
+            if not can_prefilter:
+                _scan_with_pypdf(p, data, use_page_prefilter=False, cache_key=cache_key)
+                continue
+
+            saw_text_op = False
+            matched_keys = set()
+            matchers_to_check = phrase_b_matchers if is_multi else token_b_matchers
+            stream_timed_out = False
+            for s_idx, sm in enumerate(_STREAM_RE.finditer(data)):
+                if (s_idx & 31) == 0 and _expired():
+                    stream_timed_out = True
+                    break
+                chunk = sm.group(1)
+                try:
+                    dec = _zlib.decompress(chunk)
+                except Exception:
+                    dec = chunk
+                if not saw_text_op and (b"Tj" in dec or b"TJ" in dec or b"BT" in dec):
+                    saw_text_op = True
+                if len(matched_keys) < len(matchers_to_check):
+                    norm_b = _norm_stream_bytes(dec)
+                    for key, m in matchers_to_check:
+                        if key not in matched_keys and _has(m, norm_b):
+                            matched_keys.add(key)
+
+            if stream_timed_out:
+                break
+            if not saw_text_op:
+                _scan_with_pypdf(p, data, use_page_prefilter=False, cache_key=cache_key)
+            elif len(matched_keys) >= full_target and full_target > 0:
+                _scan_with_pypdf(p, data, use_page_prefilter=True, cache_key=cache_key)
+            elif len(matched_keys) >= min_partial_target:
+                deferred_partial_files.append((len(matched_keys), p, data, cache_key))
+
+        if (not _expired()) and (not full_hits or (is_multi and len(full_hits) < limit)) and deferred_partial_files:
+            deferred_partial_files.sort(key=lambda item: (-item[0], len(item[2])))
+            for _, p, data, cache_key in deferred_partial_files:
+                if _expired():
+                    break
+                _scan_with_pypdf(p, data, use_page_prefilter=True, cache_key=cache_key)
+
+    chosen = (full_hits + partial_hits) if is_multi else (full_hits if full_hits else partial_hits)
+    chosen.sort(key=lambda h: (-h["score"], h["_sz"], h["file"], h["page"]))
+    out_limit = max(1, int(max_hits)) if max_hits else len(chosen)
+    return [
+        {"file": h["file"], "page": h["page"], "score": h["score"], "snippet": h["snippet"]}
+        for h in chosen[:out_limit]
+    ]
+
+
+_inject_helper("search_pdfs", search_pdfs)
+
+# --- Code Mode host-tool RPC bridge (`tools` namespace) ---
+# Per-cell endpoint and bearer token set from CELL_TOOL_BRIDGE_MARKER right
+# before exec() and cleared immediately afterwards so stale credentials never
+# survive past the cell or enter namespace snapshots.
+_cell_tool_bridge = {"url": None, "token": None}
+_cell_tool_bridge_lock = threading.Lock()
+
+
+class _HostToolsProxy:
+    """Typed proxy to host-registered Anton tools over the loopback RPC bridge."""
+
+    def _rpc(self, payload, *, timeout=180.0):
+        with _cell_tool_bridge_lock:
+            url = _cell_tool_bridge.get("url")
+            token = _cell_tool_bridge.get("token")
+        if not url or not token:
+            raise RuntimeError("Host tool bridge is not active in this scratchpad cell.")
+        import urllib.error as _urllib_error
+        import urllib.request as _urllib_request
+
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        req = _urllib_request.Request(
+            url,
+            data=data,
+            headers={
+                "Content-Type": "application/json; charset=utf-8",
+                "Authorization": f"Bearer {token}",
+            },
+            method="POST",
+        )
+        # Bypass HTTP(S)_PROXY environment variables for loopback RPC.
+        opener = _urllib_request.build_opener(_urllib_request.ProxyHandler({}))
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+        except _urllib_error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"Host tool bridge HTTP {exc.code}: {body}") from None
+        except Exception as exc:
+            raise RuntimeError(f"Host tool bridge error: {exc}") from None
+        return _json_loads(raw)
+
+    def search(self, query=""):
+        """List or search bridgeable host tools (`query=""` lists all)."""
+        res = self._rpc({"op": "search", "query": str(query or "")})
+        if not res.get("ok", True):
+            raise RuntimeError(res.get("error") or "tools.search failed")
+        return res.get("tools", [])
+
+    def describe(self, name):
+        """Return full description and input_schema for a host tool."""
+        res = self._rpc({"op": "describe", "name": str(name)})
+        if not res.get("ok", True):
+            raise RuntimeError(res.get("error") or f"Unknown host tool: {name}")
+        return res.get("tool", {})
+
+    def call(self, _tool_name, /, **kwargs):
+        """Call any bridgeable host tool by name and return its text result."""
+        res = self._rpc({"op": "call", "name": str(_tool_name), "arguments": kwargs})
+        if not res.get("ok", True) and "content" not in res:
+            raise RuntimeError(res.get("error") or f"Host tool '{_tool_name}' failed")
+        return res.get("content", "")
+
+    def recall_skill(self, label, query=None, *, full=None, labels=None):
+        """Load a skill into a Python string (keeps large skills in RAM)."""
+        args = {"label": label}
+        if labels:
+            args["labels"] = list(labels)
+        if query is not None:
+            args["query"] = query
+        if full is not None:
+            args["full"] = bool(full)
+        return self.call("recall_skill", **args)
+
+    def recall_skills(self, *labels):
+        """Load multiple skills in one Python expression as `{label: full_text}`."""
+        return {str(lbl): self.recall_skill(str(lbl)) for lbl in labels}
+
+    def read_file(self, path, start_line=1, end_line=-1, *, line_numbers=False):
+        """Read a UTF-8 text file via host read_text_file."""
+        return self.call(
+            "read_text_file",
+            path=path,
+            start_line=start_line,
+            end_line=end_line,
+            line_numbers=line_numbers,
+        )
+
+    read_text_file = read_file
+
+    def read_files(self, paths, max_chars_per_file=8000):
+        """Batch-read multiple UTF-8 text files via host `read_text_file` -> `{path: text}`."""
+        import glob as _glob
+        if isinstance(paths, (str, os.PathLike)):
+            s = str(paths)
+            matched = sorted(_glob.glob(s, recursive=True)) if any(c in s for c in "*?[") else [s]
+            path_list = matched
+        else:
+            path_list = []
+            for p in (paths or ()):
+                s = str(p)
+                if any(c in s for c in "*?["):
+                    path_list.extend(sorted(_glob.glob(s, recursive=True)))
+                else:
+                    path_list.append(s)
+        limit = int(max_chars_per_file) if max_chars_per_file else 0
+        out = {}
+        for p in path_list:
+            txt = self.read_file(p)
+            if limit > 0 and len(txt) > limit:
+                head_n = int(limit * 0.72)
+                tail_n = max(120, limit - head_n - 110)
+                omitted = max(0, len(txt) - head_n - tail_n)
+                txt = (
+                    f"{txt[:head_n]}\n... [{omitted:,} chars omitted; call "
+                    f"`tools.read_file({p!r}, start_line=..., end_line=...)` for full lines] ...\n"
+                    f"{txt[-tail_n:]}"
+                )
+            out[p] = txt
+        return out
+
+    def search_files(self, query, paths=None, max_hits=40, context_lines=0):
+        """Fast case-insensitive text/regex search across workspace text files.
+
+        Returns `[{"file", "line", "text"}]` up to `max_hits` (skipping dotfiles,
+        `.anton`, `.git`, binaries, and files >2 MB).
+        """
+        import glob as _glob
+        import re as _re
+        from pathlib import Path as _Path
+
+        _SKIP_DIRS = frozenset({".anton", ".git", "node_modules", "__pycache__", ".venv", "venv"})
+        _BIN_EXTS = frozenset({
+            ".pdf", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".svg",
+            ".zip", ".tar", ".gz", ".bz2", ".xz", ".7z", ".parquet", ".xlsx", ".xls",
+            ".docx", ".pptx", ".pyc", ".so", ".dylib", ".dll", ".exe", ".bin", ".db", ".sqlite",
+        })
+        root = _Path(".").resolve()
+
+        if isinstance(query, (list, tuple, set)):
+            terms = [str(t).strip() for t in query if str(t).strip()]
+            if not terms:
+                return []
+            pat = _re.compile("|".join(_re.escape(t) for t in terms), _re.IGNORECASE)
+        else:
+            q_str = str(query or "").strip()
+            if not q_str:
+                return []
+            try:
+                pat = _re.compile(q_str, _re.IGNORECASE)
+            except _re.error:
+                pat = _re.compile(_re.escape(q_str), _re.IGNORECASE)
+
+        candidates = []
+        if paths is None:
+            for dirpath, dirnames, filenames in os.walk(root):
+                dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS and not d.startswith("."))
+                for fn in sorted(filenames):
+                    if fn.startswith("."):
+                        continue
+                    fp = _Path(dirpath) / fn
+                    if fp.suffix.lower() in _BIN_EXTS:
+                        continue
+                    candidates.append(fp)
+        else:
+            raw_paths = [paths] if isinstance(paths, (str, os.PathLike)) else list(paths)
+            seen = set()
+            for item in raw_paths:
+                s = str(item)
+                expanded = sorted(_glob.glob(s, recursive=True)) if any(c in s for c in "*?[") else [s]
+                for ep in expanded:
+                    fp = _Path(ep).resolve()
+                    if not (fp == root or root in fp.parents):
+                        continue
+                    if fp.is_dir():
+                        for dirpath, dirnames, filenames in os.walk(fp):
+                            dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS and not d.startswith("."))
+                            for fn in sorted(filenames):
+                                if fn.startswith("."):
+                                    continue
+                                cf = _Path(dirpath) / fn
+                                if cf.suffix.lower() not in _BIN_EXTS and cf not in seen:
+                                    seen.add(cf)
+                                    candidates.append(cf)
+                    elif fp.is_file() and not fp.name.startswith(".") and fp.suffix.lower() not in _BIN_EXTS:
+                        if fp not in seen:
+                            seen.add(fp)
+                            candidates.append(fp)
+
+        hits = []
+        limit = max(1, int(max_hits)) if max_hits else 40
+        ctx = max(0, min(3, int(context_lines or 0)))
+        for fp in candidates:
+            try:
+                if fp.stat().st_size > 2 * 1024 * 1024:
+                    continue
+                raw = fp.read_bytes()
+                if b"\x00" in raw[:4096]:
+                    continue
+                lines = raw.decode("utf-8", errors="replace").splitlines()
+            except Exception:
+                continue
+            try:
+                rel = str(fp.relative_to(root))
+            except ValueError:
+                rel = str(fp)
+            for idx, ln in enumerate(lines):
+                if pat.search(ln):
+                    if ctx > 0:
+                        lo = max(0, idx - ctx)
+                        hi = min(len(lines), idx + ctx + 1)
+                        snippet = " | ".join(l.strip() for l in lines[lo:hi] if l.strip())
+                    else:
+                        snippet = ln.strip()
+                    if len(snippet) > 240:
+                        m_hit = pat.search(snippet)
+                        if m_hit:
+                            st = max(0, m_hit.start() - 80)
+                            en = min(len(snippet), st + 240)
+                            snippet = ("..." if st > 0 else "") + snippet[st:en] + ("..." if en < len(snippet) else "")
+                        else:
+                            snippet = snippet[:237] + "..."
+                    hits.append({"file": rel, "line": idx + 1, "text": snippet})
+                    if len(hits) >= limit:
+                        return hits
+        return hits
+
+    def memorize(self, entries=None, *, text=None, kind="lesson", scope="project", topic=""):
+        """Save durable rules/facts/profile or user-requested memories."""
+        if entries is None and text is not None:
+            entry = {"text": text, "kind": kind, "scope": scope}
+            if topic:
+                entry["topic"] = topic
+            entries = [entry]
+        elif isinstance(entries, dict):
+            entries = [entries]
+        elif isinstance(entries, str):
+            entry = {"text": entries, "kind": kind, "scope": scope}
+            if topic:
+                entry["topic"] = topic
+            entries = [entry]
+        return self.call("memorize", entries=entries or [])
+
+    def list_artifacts(self, match=None, fields=None):
+        """List workspace artifacts, newest first."""
+        args = {}
+        if match is not None:
+            args["match"] = [match] if isinstance(match, str) else list(match)
+        if fields is not None:
+            args["fields"] = list(fields)
+        return self.call("list_artifacts", **args)
+
+    def create_artifact(self, name, description, type="html-app", primary=None, display=None):
+        """Register a new artifact folder before writing non-generated files."""
+        args = {"name": name, "description": description, "type": type}
+        if primary is not None:
+            args["primary"] = primary
+        if display is not None:
+            args["display"] = display
+        return self.call("create_artifact", **args)
+
+    def update_artifact(self, slug, *, primary=None, port=None, datasources=None, display=None):
+        """Update mutable artifact metadata fields."""
+        args = {"slug": slug}
+        if primary is not None:
+            args["primary"] = primary
+        if port is not None:
+            args["port"] = port
+        if datasources is not None:
+            args["datasources"] = datasources
+        if display is not None:
+            args["display"] = display
+        return self.call("update_artifact", **args)
+
+    def inspect_artifact(self, slug):
+        """Read saved user state/controls of an inline/widget html-app."""
+        return self.call("inspect_artifact", slug=slug)
+
+    def create_skill_draft(self, name, description=None):
+        """Claim a skill staging folder for an agent-authored skill draft."""
+        args = {"name": name}
+        if description is not None:
+            args["description"] = description
+        return self.call("create_skill_draft", **args)
+
+    def __getattr__(self, name):
+        if name.startswith("_"):
+            raise AttributeError(name)
+
+        def _dynamic_call(**kwargs):
+            return self.call(name, **kwargs)
+
+        _dynamic_call.__name__ = name
+        return _dynamic_call
+
+    def __repr__(self):
+        return (
+            "<HostToolsProxy: search, describe, call, recall_skill, read_file, read_files, search_files, "
+            "memorize, list_artifacts, create_artifact, update_artifact, "
+            "inspect_artifact, create_skill_draft>"
+        )
+
+
+_host_tools_proxy = _HostToolsProxy()
+_inject_helper("tools", _host_tools_proxy)
+
 # --- Logging capture ---
 # Libraries like httpx, urllib3, etc. use Python logging. By default these
 # messages are silently dropped (no handler configured). We set up a handler
@@ -2185,11 +2906,22 @@ while True:
             _cell_token = _token
             lines.pop(0)
 
+    _cell_tool_bridge_cfg = None
+    if lines and lines[0].startswith(CELL_TOOL_BRIDGE_MARKER + " {"):
+        try:
+            _tb_line = _json_loads(lines.pop(0)[len(CELL_TOOL_BRIDGE_MARKER):])
+            _tb_url = _tb_line.get("url")
+            _tb_tok = _tb_line.get("token")
+            if isinstance(_tb_url, str) and _tb_url and isinstance(_tb_tok, str) and _tb_tok:
+                _cell_tool_bridge_cfg = (_tb_url, _tb_tok)
+        except (ValueError, AttributeError):
+            _cell_tool_bridge_cfg = None
+
     _cell_image_allowance = None
     _cell_spend_limit = False
     if lines and lines[0].startswith(CELL_IMAGES_MARKER + " {"):
         try:
-            _images_line = json.loads(lines.pop(0)[len(CELL_IMAGES_MARKER):])
+            _images_line = _json_loads(lines.pop(0)[len(CELL_IMAGES_MARKER):])
             _allowed = _images_line.get("allowed")
             _cell_spend_limit = _images_line.get("spend_limit") is True
         except (ValueError, AttributeError):
@@ -2245,6 +2977,19 @@ while True:
                     del namespace["generate_image"]
             else:
                 namespace.setdefault("generate_image", _image_helper)
+        with _cell_tool_bridge_lock:
+            if _cell_tool_bridge_cfg is not None:
+                _cell_tool_bridge["url"], _cell_tool_bridge["token"] = _cell_tool_bridge_cfg
+            else:
+                _cell_tool_bridge["url"] = None
+                _cell_tool_bridge["token"] = None
+        _tools_helper = _INJECTED_HELPERS.get("tools")
+        if _tools_helper is not None:
+            if _cell_tool_bridge_cfg is None:
+                if namespace.get("tools") is _tools_helper:
+                    del namespace["tools"]
+            else:
+                namespace.setdefault("tools", _tools_helper)
         error = None
         # The line of its own code the cell stopped at, read from the
         # traceback rather than from the error's text, which the cell shapes.
@@ -2272,6 +3017,9 @@ while True:
             error = traceback.format_exc()
             stopped_at = cell_stopped_at(_exc.__traceback__, compiled)
         finally:
+            with _cell_tool_bridge_lock:
+                _cell_tool_bridge["url"] = None
+                _cell_tool_bridge["token"] = None
             sys.stdout = _real_stdout
             sys.stderr = sys.__stderr__
             _cell_log_handler.buf = None

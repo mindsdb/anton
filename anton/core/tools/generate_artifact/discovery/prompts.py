@@ -73,7 +73,11 @@ def build_pipeline_system_prompt(state: PrdState) -> str:
         "current step. Calling one that is not available wastes a round and "
         "is answered with a refusal naming the step.\n\n"
         # Generated pages cut day-dated rows at the last week's start and lost that week.
-        "DATE WINDOWS. For a period counted in weeks or months, set the window "
+        "DATE WINDOWS. When querying a plan- or scenario-scoped endpoint/table, "
+        "omit upper date cutoffs (`to`, `end`, `end_date`) unless the user "
+        "explicitly requested a truncated window, and paginate every table to "
+        "completion so final-period records are never dropped (check if the final "
+        "period abruptly drops to 0). For a period counted in weeks or months, set the window "
         "end to the start of the period after the last one and filter with a "
         "strict `<`. Example: weeks starting 2026-10-05 ... 2026-10-26 -> "
         "end = 2026-11-02, filter `col < '2026-11-02'`. This works the same "
@@ -111,6 +115,41 @@ def build_pipeline_system_prompt(state: PrdState) -> str:
     state._pipeline_cached_skill_tool_ids = cached_skill_ids
     if recalled_skills:
         project_blocks.append(recalled_skills)
+    # In Code Mode, the outer session may delegate straight to generate_artifact
+    # without pre-recalling project skills. List un-recalled project/custom
+    # skills in the project-static prompt so gathering can load them via
+    # `tools.recall_skill(label)` inside its first scratchpad cell.
+    code_mode_fn = getattr(state.session, "_code_mode_enabled", None)
+    if callable(code_mode_fn) and code_mode_fn() is True:
+        store = getattr(state.session, "_skill_store", None)
+        if store is not None:
+            try:
+                from anton.core.tools.recall_skill import _hidden_labels
+
+                hidden = _hidden_labels(state.session)
+                builtin_fn = getattr(store, "builtin_labels", None)
+                builtins = frozenset(builtin_fn()) if callable(builtin_fn) else frozenset()
+                already = set(getattr(state.session, "_bridge_recalled_skills", ()) or ())
+                unrecalled_custom = []
+                for s in store.list_summaries():
+                    lbl = s.get("label", "")
+                    if not lbl or lbl in builtins or lbl in hidden or lbl in already:
+                        continue
+                    if recalled_skills and f"# Skill recalled: `{lbl}`" in recalled_skills:
+                        continue
+                    when = (s.get("description") or "").strip()
+                    unrecalled_custom.append(f"- `{lbl}` — {when}" if when else f"- `{lbl}`")
+                if unrecalled_custom:
+                    project_blocks.append(
+                        "## Project skills available in scratchpad\n"
+                        "Keep recalled skills in Python variables via `tools.recall_skill(label)` "
+                        "— extract/parse needed endpoints, credentials, and schemas in ONE cell "
+                        "and query immediately in the same cell; NEVER slice or print a skill "
+                        "across multiple cells:\n"
+                        + "\n".join(unrecalled_custom)
+                    )
+            except Exception:
+                pass
     if project_blocks:
         return static_prompt + SESSION_CONTEXT_MARKER + "\n\n".join(project_blocks)
     return static_prompt
@@ -316,8 +355,9 @@ def _gathering_instruction(
             "manifest. Do not print credentials. Batch independent queries in one cell when "
             "practical. A row count or summary does not substitute for records the page must "
             "display. Check for truncation; retrieve the remaining records or report the gap. "
-            + ("For a resolved static request, include complete_static_artifact in the scratchpad "
-               "exec; the host completes gathering after validating the fresh handoff. "
+            + ("For a resolved static request, fetch all needed tables, save observed-data.json, "
+               "and include complete_static_artifact in 1–2 cohesive scratchpad cells instead of "
+               "piecemeal chunks; the host completes gathering after validating the fresh handoff. "
                if static_completion else
                "Once the required data is observed, immediately call finish_gathering and declare the "
                "type and sources. ")

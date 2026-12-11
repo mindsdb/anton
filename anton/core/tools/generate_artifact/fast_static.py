@@ -47,6 +47,23 @@ _GEO_REQUEST_RE = re.compile(
 )
 
 
+_WEB_REQUEST_RE = re.compile(
+    r"https?://|\bwww\.|\b(?:website|webpage|web\s+page|article|url|online|internet|news|headlines|"
+    r"wikipedia|stock\s+price|crypto|bitcoin|weather|public\s+data|live\s+price|real-?time\s+price)\b",
+    re.I,
+)
+
+
+def _needs_web_tools_for_static(state) -> bool:
+    """Keep web tools when no connected datasource covers the workspace or the request asks for web content."""
+    catalog = getattr(state, "datasource_catalog", None)
+    has_datasources = bool(getattr(catalog, "connections", ()))
+    if not has_datasources:
+        return True
+    request_text = f"{state.user_request or ''} {state.agent_understanding or ''} {state.known_data or ''}"
+    return bool(_WEB_REQUEST_RE.search(request_text))
+
+
 def _needs_places_contract(state, existing: str) -> bool:
     from . import places
 
@@ -125,7 +142,8 @@ def recalled_static_skills(session) -> tuple[str, frozenset[str]]:
     if store is None or not callable(getattr(store, "load", None)):
         return "", frozenset()
     history = getattr(session, "history", None)
-    if not isinstance(history, list) or not history:
+    bridge_recalled = getattr(session, "_bridge_recalled_skills", None) or ()
+    if (not isinstance(history, list) or not history) and not bridge_recalled:
         return "", frozenset()
 
     from anton.core.llm.identity import DEPLOYMENT_PRODUCT_SKILL_PREFACE
@@ -141,7 +159,7 @@ def recalled_static_skills(session) -> tuple[str, frozenset[str]]:
     cached_tool_ids: set[str] = set()
     total_chars = 0
 
-    for message in history:
+    for message in (history if isinstance(history, list) else ()):
         content = message.get("content") if isinstance(message, dict) else None
         if not isinstance(content, list):
             continue
@@ -210,6 +228,33 @@ def recalled_static_skills(session) -> tuple[str, frozenset[str]]:
                         skills_by_label[label] = rendered
                         total_chars += len(rendered)
                 cached_tool_ids.add(tid)
+
+    # Also promote verified skills recalled via Code Mode (`tools.recall_skill`)
+    # into the project-static discovery prompt so cross-artifact caching stays intact.
+    for raw_label in sorted(set(bridge_recalled)):
+        if not isinstance(raw_label, str) or not raw_label or raw_label in hidden:
+            continue
+        if raw_label in skills_by_label:
+            continue
+        try:
+            skill = store.load(raw_label)
+        except Exception:
+            skill = None
+        if skill is None or skill.label in hidden or skill.label in skills_by_label:
+            continue
+        preface = (
+            DEPLOYMENT_PRODUCT_SKILL_PREFACE
+            if skill.label == "cowork-product"
+            and getattr(session, "_deployment_identity", None) is not None
+            else ""
+        )
+        rendered = scrub_output(_format_skill_response(skill, preface=preface)).strip()
+        if not rendered:
+            continue
+        if total_chars + len(rendered) > MAX_CACHED_SKILL_CHARS:
+            continue
+        skills_by_label[skill.label] = rendered
+        total_chars += len(rendered)
 
     if not skills_by_label:
         return "", frozenset()
@@ -354,8 +399,11 @@ async def prepare(state):
         "file directly and embeds the JSON)." + LIVE_DATA_GATHER + " Source documentation remains instructions for "
         "access, not evidence for invented rows."
     )
+    allowed_names = {"scratchpad", "ask_user", "finish_gathering"}
+    if _needs_web_tools_for_static(state):
+        allowed_names |= {"web_fetch", "web_search"}
     state._pipeline_tools = copy.deepcopy([tool for tool in state.pipeline_tools
-                                           if tool.get("name") in {"scratchpad", "web_fetch", "web_search", "ask_user", "finish_gathering"}])
+                                           if tool.get("name") in allowed_names])
     from . import static_gathering
     one_call = static_gathering.enabled(state)
     for tool in state._pipeline_tools:

@@ -30,98 +30,50 @@ class ToolDef:
     name: str
     description: str
     input_schema: dict
-    # async (session, tc_input) -> str | list[dict]. May instead be an async
-    # generator yielding ToolProgress markers followed by one final
-    # str | list[dict] — see anton/core/tools/progress.py and
-    # ToolRegistry.dispatch_tool_stream (anton/core/tools/registry.py).
     handler: Callable
-    prompt: Optional[str] = (
-        None  # Optional prompt relevant to the tool to be injected into the system prompt.
-    )
-    # If set, the tool is deferred: not registered up front, but
-    # unlocked when the model recalls the skill with this label. Lets hosts
-    # tag their own tools as on-demand without a separate config map.
+    prompt: Optional[str] = None
     unlock_skill: Optional[str] = None
 
 
 SCRATCHPAD_TOOL = ToolDef(
     name="scratchpad",
     description=(
-        "Run Python in a persistent scratchpad (variables/imports persist; reuse one name "
-        "per task). Actions: `exec`, `view`, `dump`, `install`, `reset`, `remove`. Use "
-        "`print()` (10,000-char cap; use `read_text_file` for text files). Cells are kept "
-        "alive automatically (sleeps/blocking calls safe); pass "
-        "`estimated_execution_time_seconds` (budget ~= 2x), `one_line_description`, and "
-        "`packages` for extra PyPI libs (persists across resets). After a kill (if session "
-        "persistence is on), it restarts and restores everything else automatically — you "
-        "do not need to reset. Call `progress(msg)` for status. Never print credentials or "
-        "token responses.\n"
-        "Globals (no import): get_llm(), agentic_loop(), "
-        "classify(texts, categories) / classify_yes_no(texts, question) (use instead of "
-        "get_llm() to label texts; re-check only borderline p<0.9), "
-        "web_search(query), sample(var), progress(msg)."
+        "Persistent Python pad (`exec`/`view`/`dump`/`install`/`reset`/`remove`; 10k `print()` cap; "
+        "kept alive automatically; after a kill it restarts and restores everything else automatically — "
+        "you do not need to reset; never print credentials). Globals: get_llm(), agentic_loop(), "
+        "classify(texts, categories) / classify_yes_no(texts, question), "
+        "web_search(query), sample(var), progress(msg), search_pdfs(query, root='.', max_hits=30, max_seconds=20) (PDF docs only)."
     ),
     input_schema={
         "type": "object",
         "properties": {
-            "action": {
-                "type": "string",
-                "enum": list(SCRATCHPAD_ACTIONS),
-                "description": "`exec` runs `code`; also `view`|`dump`|`install`|`reset`|`remove`.",
-            },
-            "name": {"type": "string", "description": "Scratchpad name."},
-            "code": {
-                "type": "string",
-                "description": "Python code (`exec`). Use `print()` for output.",
-            },
-            "packages": {
-                "type": "array",
-                "items": {"type": "string"},
-                "description": "PyPI packages (`exec`/`install`).",
-            },
-            "one_line_description": {
-                "type": "string",
-                "description": "Short summary (required for `exec`).",
-            },
-            "estimated_execution_time_seconds": {
-                "type": "integer",
-                "description": "Estimated runtime in seconds (~2x budget).",
-            },
-            "confirm_new_scratchpad": {
-                "type": "boolean",
-                "description": "True only to create a second isolated pad.",
-            },
+            "action": {"type": "string", "enum": list(SCRATCHPAD_ACTIONS)},
+            "name": {"type": "string"},
+            "code": {"type": "string"},
+            "packages": {"type": "array", "items": {"type": "string"}},
+            "one_line_description": {"type": "string"},
+            "estimated_execution_time_seconds": {"type": "integer"},
+            "confirm_new_scratchpad": {"type": "boolean"},
         },
         "required": ["action", "name"],
     },
     handler=handle_scratchpad,
 )
 
+
 def _without_web_search_description(text: str) -> str:
-    """``text`` (the scratchpad description) with web_search() left out."""
-    return cut_spans(
-        text,
-        ("web_search(query), ", "sample(var)", ""),
-    )
+    return cut_spans(text, ("web_search(query), ", "sample(var)", ""))
 
 
-# Without web_search() (zero data retention) the pad's helper only raises, so
-# the description doesn't offer it. Internet research stays on here.
 NO_WEB_SEARCH_SCRATCHPAD_TOOL = replace(
     SCRATCHPAD_TOOL, description=_without_web_search_description(SCRATCHPAD_TOOL.description)
 )
-
-# With internet research off the pad's web_search() only raises as well. This
-# is its own variant, so wording added for "no internet" never reaches a
-# zero-data-retention session, which still has internet access.
 NO_INTERNET_SCRATCHPAD_TOOL = replace(
     SCRATCHPAD_TOOL, description=_without_web_search_description(SCRATCHPAD_TOOL.description)
 )
 
 
-
 def _without_classify(tool: ToolDef) -> ToolDef:
-    """``tool`` with classify() and classify_yes_no() left out of its description."""
     text = tool.description
     start = text.index("classify(texts, categories)")
     end = text.index("), ", start) + 3
@@ -137,7 +89,6 @@ NO_INTERNET_NO_CLASSIFY_SCRATCHPAD_TOOL = _without_classify(NO_INTERNET_SCRATCHP
 def scratchpad_tool(
     *, internet_research: bool = True, classify: bool = True, web_search: bool = True
 ) -> ToolDef:
-    """The scratchpad tool for a session with or without internet research, classify() and web_search()."""
     if not internet_research:
         return NO_INTERNET_SCRATCHPAD_TOOL if classify else NO_INTERNET_NO_CLASSIFY_SCRATCHPAD_TOOL
     if not web_search:
@@ -145,13 +96,10 @@ def scratchpad_tool(
     return SCRATCHPAD_TOOL if classify else NO_CLASSIFY_SCRATCHPAD_TOOL
 
 
-# The lean prompt (`lean_prompt` setting): every tool and schema stays, with these
-# top-level descriptions in place of the long ones.
 LEAN_TOOL_DESCRIPTIONS = {
     "recall_skill": "Load a skill from Procedural memory and follow it.",
     "read_image": "View an image file (PNG/JPG/GIF/WEBP/BMP) by path.",
     "read_text_file": "Read a text file (default 1000 lines; end_line=-1 = EOF; one call/file).",
-    # select_path has two registered variants (see `lean_tool_description`); this is the pick-only one.
     "select_path": (
         "Resolve a project path via candidates/glob (1 glob auto-resolves; else confirm). "
         "Files outside the project can't be reached: ask user to attach them."
@@ -171,46 +119,39 @@ LEAN_TOOL_DESCRIPTIONS = {
 
 
 def lean_tool_description(tool: dict, tools: dict[str, dict]) -> str | None:
-    """The lean description for `tool`, a dumped tool among the session's `tools` by name; None keeps
-    its full text. The artifact tools' texts follow the variant registered, as their full texts do."""
     name, props = tool["name"], tool["input_schema"].get("properties", {})
     fullstack, editor = "launch_backend" in tools, "edit_artifact" in tools
     single = "name" in tools.get("generate_artifact", {}).get("input_schema", {}).get("properties", {})
     if name == "generate_artifact":
         kinds = "dashboard, report page or fullstack app" if fullstack else "dashboard or report page"
         if single:
-            text = (f"Build a NEW web artifact ({kinds}) end to end: pass name, user_request (the user's "
-                    "words verbatim), user_language and agent_understanding, and omit slug.")
+            text = (f"Build a NEW web artifact ({kinds}) end to end: pass name, user_request (verbatim), "
+                    "user_language and agent_understanding; omit slug.")
         else:
-            text = (f"Build a web artifact ({kinds}) registered with create_artifact end to end: pass its "
-                    "slug, user_request (the user's words verbatim), user_language and agent_understanding.")
-        text += (" It gathers the data itself, asks the user what is still unclear, writes and verifies the code"
-                 + (", and launches fullstack backends" if fullstack else "") + ". Do not fetch its data first"
-                 + (" or call create_artifact" if single else "") + ". Follow the instruction in its result.")
+            text = (f"Build a web artifact ({kinds}) registered with create_artifact end to end: pass slug, "
+                    "user_request (verbatim), user_language and agent_understanding.")
+        text += (" It gathers data, writes/verifies code"
+                 + (", and launches fullstack backends" if fullstack else "") + ". Do not fetch data first"
+                 + (" or call create_artifact" if single else "") + ". Follow its returned instruction.")
         if editor:
-            text += (" Pass an existing slug only to rebuild; for page edits use edit_artifact." if single
-                     else " For page edits to an existing artifact use edit_artifact.")
+            text += (" Pass existing slug only to rebuild; for page edits use edit_artifact." if single
+                     else " For page edits use edit_artifact.")
         return text
     if name == "create_artifact":
         direct = "fully specified" in tool["description"]
-        return ("Register an artifact folder before writing its files by hand: a document, dataset, image or "
-                "mixed output" + (", or a report the user fully specified" if direct else "") + "."
-                + (" For a new web page or app call generate_artifact directly instead." if single
-                   else " For a web page or app, register it here, then build it with generate_artifact.")
-                + " Before hand-editing generator-made code, recall build-html-dashboard"
+        return ("Register an artifact folder before writing files manually: document, dataset, image, mixed"
+                + (", or a fully specified report" if direct else "") + "."
+                + (" For a new web page/app call generate_artifact directly." if single
+                   else " For web pages/apps, register here then call generate_artifact.")
+                + " Before hand-editing generator code, recall build-html-dashboard"
                 + (" or build-fullstack-backend" if fullstack else "") + ".")
     if name == "update_artifact":
         if "port" in props:
-            return ("Change an artifact's metadata: its name (to rename it), primary file, backend port, or the "
-                    "datasources its backend reads (required for a fullstack app whose backend uses DS_ variables).")
-        return "Change an artifact's metadata: its name (to rename it), primary file, or the datasources it reads."
-    if name == "select_path" and "Two modes, chosen by what you pass" in tool["description"]:
-        return ("Show the user a file picker and get back an absolute path. Call with just `prompt` and "
-                "`kind` (BROWSE) when the location is unknown or vague, instead of asking the user to type a "
-                "path. To pick among matches you already found inside the project, pass `candidates` or a glob "
-                "`pattern` (optionally under `base_dir`): one pattern match resolves at once, and a single "
-                "guessed candidate needs the user's confirmation.")
-    # These two have a console variant here with an interactive mode the short text does not describe.
+            return "Update artifact metadata: name (to rename), primary file, backend port, or backend datasources."
+        return "Update artifact metadata: name (to rename), primary file, or datasources."
+    if name == "select_path" and "Two modes" in tool["description"]:
+        return ("Show user a file picker for an absolute path: BROWSE (`prompt`+`kind`) when location is unknown; "
+                "PICK (`candidates` or glob `pattern`) inside project (1 pattern match auto-resolves).")
     if name == "connect_new_datasource" and "(b) Interactive" in tool["description"]:
         return None
     if name == "publish_or_preview" and "prompts the user to preview/publish/skip" in tool["description"]:
@@ -220,7 +161,6 @@ def lean_tool_description(tool: dict, tools: dict[str, dict]) -> str | None:
 
 def lean_scratchpad_description(*, internet_research: bool = True, classify: bool = True,
                                 web_search: bool = True) -> str:
-    """The scratchpad's short description for the lean prompt; it offers only the helpers the session has."""
     helpers = ["get_llm() (system=, messages=)",
                "agentic_loop(system=, user_message=, tools=, handle_tool=)"]
     if classify:
@@ -236,17 +176,12 @@ def lean_scratchpad_description(*, internet_research: bool = True, classify: boo
         text += " Use classify() to label texts."
     return text + " Never print credentials."
 
+
 MEMORIZE_TOOL = ToolDef(
     name="memorize",
     description=(
-        "Save reusable rules, facts, or profile info to memory, and anything the user "
-        "asks you to remember. Kinds: `always`/`never`/`when` (rules), `lesson` (fact), "
-        "`profile` (who the user is). An instruction on how to answer or work is a rule, "
-        "not a profile entry. Scope: a rule in a project is 'project', even when it says "
-        "'always' ('Always show amounts in EUR' is 'project'). Choose 'global' only when "
-        "the user says it applies to all their projects, for universal knowledge, or "
-        "`profile`. Unless the user asks you to remember them, never store one-off "
-        "answers, specific numbers, or stale results."
+        "Save reusable rules (`always`/`never`/`when`), `lesson`, `profile` (who user is), or what user "
+        "asks to remember. Scope `'project'` unless all-projects/universal/`profile`."
     ),
     input_schema={
         "type": "object",
@@ -256,20 +191,10 @@ MEMORIZE_TOOL = ToolDef(
                 "items": {
                     "type": "object",
                     "properties": {
-                        "text": {"type": "string", "description": "Memory text."},
-                        "kind": {
-                            "type": "string",
-                            "enum": ["always", "never", "when", "lesson", "profile"],
-                        },
-                        "scope": {
-                            "type": "string",
-                            "enum": ["global", "project"],
-                            "description": "'project' unless the user says it applies to all projects, universal, or profile.",
-                        },
-                        "topic": {
-                            "type": "string",
-                            "description": "Topic slug for lessons.",
-                        },
+                        "text": {"type": "string"},
+                        "kind": {"type": "string", "enum": ["always", "never", "when", "lesson", "profile"]},
+                        "scope": {"type": "string", "enum": ["global", "project"]},
+                        "topic": {"type": "string"},
                     },
                     "required": ["text", "kind", "scope"],
                 },
@@ -284,30 +209,19 @@ MEMORIZE_TOOL = ToolDef(
 CREATE_ARTIFACT_TOOL = ToolDef(
     name="create_artifact",
     description=(
-        "Register a folder for a user-facing artifact (HTML page, document, dataset, "
-        "image, fullstack app, etc.) and write `metadata.json` + `README.md`.\n"
-        "Web artifacts (html-app, fullstack-stateless-app, fullstack-stateful-app): a "
-        "report the user has fully specified you build yourself (DIRECT REPORTS in the "
-        "ARTIFACTS section); anything else goes to `generate_artifact(...)`. For "
-        "`document`, `dataset`, `image`, `mixed`, write the files yourself. If building "
-        "a generator-made artifact BY HAND, call `recall_skill(\"build-html-dashboard\")` "
-        "for an html-app or `recall_skill(\"build-fullstack-backend\")` first.\n"
-        "Types: `html-app` (self-contained HTML; slide decks and presentations are web "
-        "presentations unless a file is asked), `document` (report; .pptx only when the "
-        "user asks for PowerPoint or .pptx; user-named project files go in the project "
-        "folder), `dataset` (CSV/JSON/parquet), `image`, `mixed`, "
-        "`fullstack-stateless-app` (default fullstack, external data), "
-        "`fullstack-stateful-app` (light app-owned STATE store).\n"
-        "Pass `display` (html-app only) for live chat: `widget` (user input; no Share, "
-        "not in Artifacts list) or `inline` (shareable); recall `inline-pages` + "
-        "`build-html-dashboard` and write yourself. "
-        "To MODIFY an existing artifact, find it via `list_artifacts`."
+        "Register artifact folder (`html-app` incl. slide decks and presentations; "
+        "`fullstack-stateless-app` default; `fullstack-stateful-app` light STATE): a report the user has "
+        "fully specified you build yourself (DIRECT REPORTS); else `generate_artifact(...)`. "
+        "For `document` (.pptx only when the user asks for PowerPoint or .pptx), `dataset`, `image`, "
+        "`mixed`, write the files yourself. "
+        "Pass `display` (`html-app` only: `widget` = input/no Share; `inline` = shareable). "
+        "To MODIFY an existing artifact, use `list_artifacts`."
     ),
     input_schema={
         "type": "object",
         "properties": {
-            "name": {"type": "string", "description": "Artifact name."},
-            "description": {"type": "string", "description": "Short description."},
+            "name": {"type": "string"},
+            "description": {"type": "string"},
             "type": {
                 "type": "string",
                 "enum": [
@@ -320,15 +234,8 @@ CREATE_ARTIFACT_TOOL = ToolDef(
                     "fullstack-stateful-app",
                 ],
             },
-            "primary": {
-                "type": "string",
-                "description": "Entry-point file path relative to folder (e.g. `index.html`, `static/index.html`, `report.pdf`).",
-            },
-            "display": {
-                "type": "string",
-                "enum": ["inline", "widget"],
-                "description": "Live chat display (`widget` = input, no Share; `inline` = shareable). Omit for card.",
-            },
+            "primary": {"type": "string", "description": "Entry file relative to folder."},
+            "display": {"type": "string", "enum": ["inline", "widget"]},
         },
         "required": ["name", "description", "type"],
     },
@@ -339,29 +246,19 @@ CREATE_ARTIFACT_TOOL = ToolDef(
 UPDATE_ARTIFACT_METADATA_TOOL = ToolDef(
     name="update_artifact",
     description=(
-        "Update artifact metadata (pass only changed fields): `name` (display name in the Artifacts "
-        "list and on shared links; the slug and link stay; to rename an artifact set this, editing "
-        "the page `<title>` does not rename it), `primary` ('' clears), "
-        "`port` (fullstack TCP port), `datasources` (full list of `DS_*` vault slugs; "
-        "`[]` clears), `display` (`inline`/`widget`/`card`; to keep or share a widget, set `inline`)."
+        "Update artifact metadata: `name` (display name — slug and link stay; set this to rename), "
+        "`primary` ('' clears), `port`, `datasources` (`[]` clears), "
+        "`display` (`inline`/`widget`/`card`; `inline` to keep or share a widget)."
     ),
     input_schema={
         "type": "object",
         "properties": {
-            "slug": {"type": "string", "description": "Artifact slug."},
+            "slug": {"type": "string"},
             "name": {"type": "string", "description": "New display name (slug and link stay)."},
-            "primary": {"type": "string", "description": "Entry-point path ('' clears)."},
-            "port": {"type": "integer", "description": "Backend port."},
-            "datasources": {
-                "type": "array",
-                "description": "Vault slugs read by backend (`[]` clears).",
-                "items": {"type": "string"},
-            },
-            "display": {
-                "type": "string",
-                "enum": ["inline", "widget", "card"],
-                "description": "Chat display mode.",
-            },
+            "primary": {"type": "string"},
+            "port": {"type": "integer"},
+            "datasources": {"type": "array", "items": {"type": "string"}},
+            "display": {"type": "string", "enum": ["inline", "widget", "card"]},
         },
         "required": ["slug"],
     },
@@ -371,46 +268,24 @@ UPDATE_ARTIFACT_METADATA_TOOL = ToolDef(
 
 LIST_ARTIFACTS_TOOL = ToolDef(
     name="list_artifacts",
-    description=(
-        "List workspace artifacts, newest first. Without `match`: summary (name, type, "
-        "updatedAt, description, primary, plus display and saved `state.json` for "
-        "inline/widget artifacts); with `match`: full record including id and files."
-    ),
+    description="List workspace artifacts, newest first (incl. `display`/`state.json` for inline/widget; `match` for full record).",
     input_schema={
         "type": "object",
         "properties": {
-            "fields": {
-                "type": "array",
-                "items": {"type": "string", "enum": list(ARTIFACT_LIST_FIELDS)},
-                "description": "Fields to return.",
-            },
-            "match": {
-                "type": "array",
-                "items": {"type": "string"},
-                "description": (
-                    "Slugs, ids or titles to filter (titles ignore case; a title names every artifact it "
-                    "could mean, so pick among them)."
-                ),
-            },
+            "fields": {"type": "array", "items": {"type": "string", "enum": list(ARTIFACT_LIST_FIELDS)}},
+            "match": {"type": "array", "items": {"type": "string"}, "description": "Slugs, ids, or titles."},
         },
     },
     handler=handle_list_artifacts,
 )
 
 
-# Cowork only (ENG-4684): the pages it reads exist only where the chat shows
-# inline artifacts, so the session registers it only with `inline_visuals` on.
 INSPECT_ARTIFACT_TOOL = ToolDef(
     name="inspect_artifact",
-    description=(
-        "Read user state/controls in an inline/widget html-app (`state.json` + "
-        "`snapshot.json`). Call before answering what the user picked/edited."
-    ),
+    description="Read user state/controls in an inline/widget html-app (`state.json`/`snapshot.json`).",
     input_schema={
         "type": "object",
-        "properties": {
-            "slug": {"type": "string", "description": "Artifact slug."},
-        },
+        "properties": {"slug": {"type": "string"}},
         "required": ["slug"],
     },
     handler=handle_inspect_artifact,
@@ -419,24 +294,15 @@ INSPECT_ARTIFACT_TOOL = ToolDef(
 
 LAUNCH_BACKEND_TOOL = ToolDef(
     name="launch_backend",
-    description=(
-        "Start/restart a hand-built or edited backend (`--port`, `/api/*`, `SECRETS`; "
-        "follow `recall_skill(\"build-fullstack-backend\")`). Not needed after "
-        "`generate_artifact`. Installs `requirements.txt`, inherits `DS_*`, logs to "
-        "`backend.log`, returns `external_url`/pid."
-    ),
+    description="Start/restart hand-built backend (`build-fullstack-backend`; not needed after `generate_artifact`).",
     input_schema={
         "type": "object",
         "properties": {
-            "slug": {"type": "string", "description": "Artifact slug."},
-            "path": {"type": "string", "description": "Script path (default 'backend.py')."},
-            "extra_args": {
-                "type": "array",
-                "items": {"type": "string"},
-                "description": "Extra CLI args.",
-            },
-            "health_path": {"type": "string", "description": "Health URL path (default '/')."},
-            "health_timeout": {"type": "number", "description": "Timeout seconds (default 10)."},
+            "slug": {"type": "string"},
+            "path": {"type": "string"},
+            "extra_args": {"type": "array", "items": {"type": "string"}},
+            "health_path": {"type": "string"},
+            "health_timeout": {"type": "number"},
         },
         "required": ["slug"],
     },
@@ -447,110 +313,37 @@ LAUNCH_BACKEND_TOOL = ToolDef(
 GENERATE_ARTIFACT_TOOL = ToolDef(
     name="generate_artifact",
     description=(
-        "Build a web artifact end to end: fullstack apps, and dashboards or reports "
-        "whose requirements still need agreeing (a report the user has fully specified "
-        "is built directly — see DIRECT REPORTS). Reads `type` (`html-app`, "
-        "`fullstack-stateless-app`, or `fullstack-stateful-app`) from metadata.\n"
-        "Runs discovery, brief/questions, PRD, spec, code, static/browser checks, and "
-        "for fullstack apps launches and health-checks `/api/health` (do NOT call "
-        "`launch_backend` afterwards). Use instead of hand-writing files.\n"
-        "Inputs: `user_language` = the language the user writes to you in; in "
-        "`agent_understanding`, Do NOT add features; in `user_preferences`, Never infer a "
-        "preference; in `known_data`, paste observed rows or values (a few hundred rows at "
-        "most — a description alone does not count), NAME THE SCRATCHPAD if fetched, and "
-        "Pass it on every call that needs it; `attachments` (optional) = user/image files.\n"
-        "Statuses: `generated` (report `files_written`, relay `warnings`/`checks_skipped`, "
-        "omit `internal_files`), `needs_confirmation` (show `brief_summary`; on agreement "
-        "call again with SAME `user_request` and `user_language`), `cancelled`, "
-        "`browser_check_failed`, `stopped_over_budget`. Follow every non-`generated` "
-        "`instruction`; never fall back to hand-building. The one exception is "
-        "`browser_check_failed`: repair that page in place, never rebuild it."
+        "Build web artifact (`html-app`, `fullstack-stateless-app`, `fullstack-stateful-app`) end to end "
+        "(a report the user has fully specified is built directly — DIRECT REPORTS): gathers data, writes/verifies "
+        "code, launches fullstack apps (do NOT pre-fetch data or call `launch_backend`). "
+        "Pass `user_language` (the language the user writes to you in), short `agent_understanding` (Do NOT add "
+        "features), `user_preferences` (Never infer a preference), optional `known_data` (recalled source notes or "
+        "observed rows; NAME THE SCRATCHPAD if fetched; Pass it on every call that needs it), `attachments` (optional). "
+        "Pass `known_data` only for rows or values already fetched (never pre-fetch) or recalled source notes. Relay `warnings`/`checks_skipped`; follow non-`generated` `instruction` (The one exception is `browser_check_failed`: repair that page in place)."
     ),
     input_schema={
         "type": "object",
         "properties": {
-            "slug": {
-                "type": "string",
-                "description": "Existing artifact slug.",
-            },
-            "user_request": {
-                "type": "string",
-                "description": "User's request verbatim (same resumes; different restarts).",
-            },
-            "user_language": {
-                "type": "string",
-                "maxLength": 40,
-                "description": (
-                    "English name of the language the user writes in (e.g. 'Russian'), "
-                    "judged from user messages only (not data/attachments/system text)."
-                ),
-            },
-            "agent_understanding": {
-                "type": "string",
-                "description": (
-                    "1-2 sentences covering only what they said or implied. Do not add "
-                    "features/styling (put brief corrections here with `user_request` unchanged)."
-                ),
-            },
-            "known_data": {
-                "type": "string",
-                "description": (
-                    "Paste observed rows or values (a few hundred rows at most; a "
-                    "description alone does not count) or recalled source access details; "
-                    "name the scratchpad/cell if fetched. A new request does not reuse "
-                    "it: pass it again."
-                ),
-            },
-            "user_preferences": {
-                "type": "string",
-                "description": (
-                    "Preferences the user stated themselves. Never infer a preference "
-                    "from an artifact you built before."
-                ),
-            },
-            "attachments": {
-                "type": "array",
-                "items": {"type": "string"},
-                "description": (
-                    "Only files the user actually provided (`.cowork/files/...`, "
-                    "`.anton/uploads/...`) or `generate_image` outputs; paths outside "
-                    "the workspace or under `.anton/` other than uploads/artifacts refused."
-                ),
-            },
+            "slug": {"type": "string"},
+            "user_request": {"type": "string", "description": "Verbatim request."},
+            "user_language": {"type": "string", "maxLength": 40, "description": "User's language (English name)."},
+            "agent_understanding": {"type": "string", "description": "1-2 sentences of intent (only what they said; Do not add features)."},
+            "known_data": {"type": "string", "description": "Optional: ONLY rows or values already fetched earlier (a few hundred rows at most; name the scratchpad; never pre-fetch; a new request does not inherit it) or recalled source notes."},
+            "user_preferences": {"type": "string", "description": "Only preferences the user stated themselves. Never infer a preference from an artifact you built before."},
+            "attachments": {"type": "array", "items": {"type": "string"}, "description": "Only files the user actually provided (never paths outside the workspace, `.anton/`, or images you generated)."},
         },
         "required": ["slug", "user_request", "user_language", "agent_understanding"],
     },
     handler=handle_generate_artifact,
-    prompt=(
-        "ARTIFACT GENERATION:\n"
-        "Use `generate_artifact` for fullstack apps and web artifacts whose requirements "
-        "still need agreeing instead of writing them in scratchpad; a report the user has "
-        "fully specified is built directly (DIRECT REPORTS).\n"
-        "1. `create_artifact` (html-app, fullstack-stateless-app, or fullstack-stateful-app).\n"
-        "2. `generate_artifact(slug, user_request, user_language, agent_understanding, ...)`; "
-        "reply in `user_language`, no pre-interview.\n"
-        "3. Follow `instruction` (`needs_confirmation`: show `brief_summary`, then call "
-        "again with SAME `user_request` and `user_language`; corrections in `agent_understanding`).\n"
-        "Do NOT call `launch_backend` after `generate_artifact`."
-    ),
+    prompt=None,
 )
 
 
-# `create_artifact`, `generate_artifact` and `update_artifact` where nothing
-# starts an app backend (`live_app_slots.fullstack_offered` is False): html-app
-# is the one web type, and no text offers a fullstack app or `launch_backend`.
 STATIC_CREATE_ARTIFACT_TOOL = replace(
     CREATE_ARTIFACT_TOOL,
     description=cut_spans(
         CREATE_ARTIFACT_TOOL.description,
-        (" image, fullstack app,", " etc.)", " image,"),
-        (" (html-app, fullstack-stateless-app,", ": a report the user", " (html-app)"),
-        (" for an html-app or `recall_skill(\"build-fullstack-backend\")`", " first", ""),
-        (
-            ", `fullstack-stateless-app`",
-            "\nPass `display`",
-            ". No fullstack type here: interactive apps/demos use `html-app`.",
-        ),
+        ("; `fullstack-stateless-app`", "): a report", ""),
     ),
     input_schema={
         **CREATE_ARTIFACT_TOOL.input_schema,
@@ -563,10 +356,6 @@ STATIC_CREATE_ARTIFACT_TOOL = replace(
                     if not t.startswith("fullstack-")
                 ],
             },
-            "primary": {
-                "type": "string",
-                "description": "Entry-point file path relative to folder (e.g. `index.html`, `report.pdf`).",
-            },
         },
     },
 )
@@ -575,23 +364,17 @@ STATIC_GENERATE_ARTIFACT_TOOL = replace(
     GENERATE_ARTIFACT_TOOL,
     description=cut_spans(
         GENERATE_ARTIFACT_TOOL.description,
-        (" fullstack apps, and dashboards", " or reports whose", " dashboards"),
-        (", `fullstack-stateless-app`, or", ")", ""),
-        (", and for fullstack apps launches and health-checks `/api/health` (do NOT call `launch_backend` afterwards)", ".", ""),
+        (", `fullstack-stateless-app`, `fullstack-stateful-app`", ") end to end", ""),
+        (", launches fullstack apps (do NOT pre-fetch data or call `launch_backend`)", ".", " (do NOT pre-fetch data)"),
     ),
-    prompt=cut_spans(
-        GENERATE_ARTIFACT_TOOL.prompt,
-        (" fullstack apps and web artifacts", " whose requirements", " web artifacts"),
-        (", fullstack-stateless-app, or fullstack-stateful-app)", ".", ")"),
-        ("\nDo NOT call `launch_backend`", None, ""),
-    ),
+    prompt=None,
 )
 
 STATIC_UPDATE_ARTIFACT_METADATA_TOOL = replace(
     UPDATE_ARTIFACT_METADATA_TOOL,
     description=cut_spans(
         UPDATE_ARTIFACT_METADATA_TOOL.description,
-        ("`port` (fullstack TCP port), ", "`datasources`", ""),
+        ("`port`, ", "`datasources`", ""),
     ),
     input_schema={
         **UPDATE_ARTIFACT_METADATA_TOOL.input_schema,
@@ -604,15 +387,14 @@ STATIC_UPDATE_ARTIFACT_METADATA_TOOL = replace(
 
 
 def _without_direct_reports(tool: ToolDef) -> ToolDef:
-    """`tool` with the DIRECT REPORTS routing dropped from its texts."""
     if tool.name == "create_artifact":
         return replace(tool, description=cut_spans(
             tool.description,
             (
                 ": a report the user has fully specified you build yourself "
-                "(DIRECT REPORTS in the ARTIFACTS section); anything else goes to",
+                "(DIRECT REPORTS); else",
                 " `generate_artifact(",
-                ": it goes to",
+                ": use",
             ),
         ))
     return replace(
@@ -620,16 +402,12 @@ def _without_direct_reports(tool: ToolDef) -> ToolDef:
         description=cut_spans(
             tool.description,
             (
-                " whose requirements still need agreeing (a report the user has fully "
-                "specified is built directly — see DIRECT REPORTS)",
-                ".",
+                " (a report the user has fully specified is built directly — DIRECT REPORTS)",
+                ":",
                 "",
             ),
         ),
-        prompt=cut_spans(
-            tool.prompt,
-            ("; a report the user has fully specified is built directly (DIRECT REPORTS)", ".\n", ""),
-        ),
+        prompt=None,
     )
 
 
@@ -639,34 +417,33 @@ GENERATE_ARTIFACT_TOOL_NO_DIRECT_REPORTS = _without_direct_reports(GENERATE_ARTI
 STATIC_GENERATE_ARTIFACT_TOOL_NO_DIRECT_REPORTS = _without_direct_reports(STATIC_GENERATE_ARTIFACT_TOOL)
 
 _single_call_instructions = (
-    "For a NEW web artifact, call generate_artifact(name, user_request, user_language, "
-    "agent_understanding) (verbatim `user_request`, omit `slug`) — registers, "
-    "discovers, builds, and verifies in one call (no `create_artifact`/pre-fetching). "
+    "NEW web artifact (page, dashboard, chart, map, globe, diagram): call `generate_artifact(name, user_request, user_language, agent_understanding)` "
+    "immediately (omit `slug`; no `create_artifact` and no prior scratchpad data-fetching or geocoding). "
     "For an EDIT, pass the existing slug instead of name so the existing artifact is updated."
 )
 
 
-# No top-level anyOf: providers reject it in tool schemas. The handler requires slug or name.
 def _single_call(tool: ToolDef) -> ToolDef:
     return replace(
         tool,
-        description=_single_call_instructions + "\n\n" + tool.description,
+        description=_single_call_instructions + " " + tool.description,
         input_schema={
             **tool.input_schema,
-            "properties": {**tool.input_schema["properties"],
-                           "name": {"type": "string", "description": "Name of a NEW artifact; omit when editing an existing slug."}},
+            "properties": {
+                **tool.input_schema["properties"],
+                "name": {"type": "string", "description": "New artifact name (omit if editing slug)."},
+            },
             "required": [key for key in tool.input_schema["required"] if key != "slug"],
         },
-        prompt="ARTIFACT GENERATION:\n" + _single_call_instructions +
-               "\n`user_language` is the user's language; talk to the user in that language. "
-               "On `needs_confirmation`, show `brief_summary`, then call again with SAME "
-               "`user_request` and `user_language`. Follow `instruction`.",
+        prompt=None,
     )
 
 
 def _registration_only(tool: ToolDef) -> ToolDef:
-    return replace(tool, description="Prefer `generate_artifact(name=...)` directly for new web pages; "
-                                     "use this only when writing files manually.\n\n" + tool.description)
+    return replace(
+        tool,
+        description="Prefer `generate_artifact(name=...)` for new web pages; use this for manual files. " + tool.description,
+    )
 
 
 GENERATE_ARTIFACT_TOOL = _single_call(GENERATE_ARTIFACT_TOOL)
@@ -689,9 +466,9 @@ def published_apps_generate_tool(tool: ToolDef) -> ToolDef:
         description=cut_spans(
             tool.description,
             (
-                " launches and health-checks `/api/health` (do NOT call `launch_backend` afterwards)",
+                ", launches fullstack apps (do NOT pre-fetch data or call `launch_backend`)",
                 ".",
-                " checks that the backend answers `/api/health`; the user opens the app in the "
+                ", checks that the backend answers `/api/health` (do NOT pre-fetch data); the user opens the app in the "
                 "artifact card's preview once it is published after the turn",
             ),
         ),
@@ -700,19 +477,14 @@ def published_apps_generate_tool(tool: ToolDef) -> ToolDef:
 
 
 def without_display(tool: ToolDef) -> ToolDef:
-    """`tool` with `display` (inline artifacts and widgets) left out (ENG-4684).
-
-    For a chat that does not draw pages inside a reply (the CLI, or a host
-    that did not declare `inline_visuals`), where `renders_chart_blocks` is False. Applies
-    to any variant of create_artifact, update_artifact and list_artifacts.
-    """
+    """`tool` with `display` (inline artifacts and widgets) left out (ENG-4684)."""
     if tool.name == "create_artifact":
-        description = cut_spans(tool.description, ("Pass `display` (html-app only)", "To MODIFY", ""))
+        description = cut_spans(tool.description, ("Pass `display` ", "To MODIFY", ""))
     elif tool.name == "update_artifact":
         description = cut_spans(tool.description, (", `display` ", None, "."))
     elif tool.name == "list_artifacts":
         return replace(tool, description=cut_spans(
-            tool.description, (", plus display and saved `state.json`", "); ", "")
+            tool.description, ("incl. `display`/`state.json` for inline/widget; ", "`match`", "")
         ))
     else:
         raise ValueError(f"{tool.name} has no `display` to leave out")
@@ -724,16 +496,13 @@ def without_display(tool: ToolDef) -> ToolDef:
 
 RECALL_TOOL = ToolDef(
     name="recall",
-    description=(
-        "Search past conversations (episodic memory). Use ONLY when the user explicitly "
-        "references a past conversation — NOT for workspace files/code/data."
-    ),
+    description="Search past conversations (episodic memory only — never for workspace files/data).",
     input_schema={
         "type": "object",
         "properties": {
-            "query": {"type": "string", "description": "Search query."},
-            "max_results": {"type": "integer", "description": "Max episodes (default 20)."},
-            "days_back": {"type": "integer", "description": "Limit to last N days."},
+            "query": {"type": "string"},
+            "max_results": {"type": "integer"},
+            "days_back": {"type": "integer"},
         },
         "required": ["query"],
     },
@@ -743,15 +512,10 @@ RECALL_TOOL = ToolDef(
 
 READ_IMAGE_TOOL = ToolDef(
     name="read_image",
-    description=(
-        "Load a disk image (PNG/JPG/GIF/WEBP/BMP) as vision input in the next turn. Do "
-        "not repeat for the same path in one turn."
-    ),
+    description="Load disk image (PNG/JPG/GIF/WEBP/BMP) for vision.",
     input_schema={
         "type": "object",
-        "properties": {
-            "file_path": {"type": "string", "description": "Image path."},
-        },
+        "properties": {"file_path": {"type": "string"}},
         "required": ["file_path"],
     },
     handler=handle_read_image,
@@ -759,93 +523,48 @@ READ_IMAGE_TOOL = ToolDef(
 
 
 _IMAGES_PROMPT_HEAD = (
-    "IMAGES:\n"
-    "- Use `generate_image` for photos, illustrations, banners, icons, logos (never fake "
-    "with code/SVG/CSS; charts/data diagrams still use code). Edit via `reference_images`.\n"
-    "- Standalone images auto-register (no `create_artifact`). For artifact images pass "
-    "`filename` in the artifact folder; pass `absolute_path` in `attachments` for "
-    "`generate_artifact`; embed as `data:` URI in hand-written HTML.\n"
+    "Generate/edit image (photos/illustrations/icons/logos; never fake with SVG; "
+    "auto-registers or saves to `filename`; pass `absolute_path` in `attachments`)."
 )
-# The scratchpad's generate_image(), offered only where it can work (see
-# GENERATE_IMAGE_TOOL_NO_PAD_HELPER).
-_IMAGES_PROMPT_PAD_HELPER = (
-    "- For multiple images (e.g. deck), call global `generate_image(prompt, size=None, "
-    "quality=None, reference_images=None, path=None)` in the scratchpad instead.\n"
-)
-_IMAGES_PROMPT_TAIL = (
-    "- Images cost money: generate only what was requested."
-)
+_IMAGES_PROMPT_PAD_HELPER = " For multiple images use scratchpad `generate_image()`."
+_IMAGES_PROMPT_TAIL = " Generate only requested; relay failures."
 
 
 GENERATE_IMAGE_TOOL = ToolDef(
     name="generate_image",
-    description=(
-        "Generate or edit one image (`reference_images` to edit). Write a detailed prompt. "
-        "Saves as `image` artifact or at `filename`; returns JSON metadata (no pixels). "
-        "Relay failures to the user."
-    ),
-    prompt=_IMAGES_PROMPT_HEAD + _IMAGES_PROMPT_PAD_HELPER + _IMAGES_PROMPT_TAIL,
+    description=_IMAGES_PROMPT_HEAD + _IMAGES_PROMPT_PAD_HELPER + _IMAGES_PROMPT_TAIL,
+    prompt=None,
     input_schema={
         "type": "object",
         "properties": {
-            "prompt": {
-                "type": "string",
-                "description": "Visual description (or edit changes to make/keep).",
-            },
-            "reference_images": {
-                "type": "array",
-                "items": {"type": "string"},
-                "description": "PNG/JPEG/WebP paths to edit/reference.",
-            },
-            "size": {
-                "type": "string",
-                "description": "1024x1024, 1536x1024, 1024x1536, or auto.",
-            },
-            "quality": {
-                "type": "string",
-                "enum": ["auto", "low", "medium", "high"],
-                "description": "Quality (default auto).",
-            },
-            "filename": {
-                "type": "string",
-                "description": "Output filename or project-relative path (.png/.jpg/.webp).",
-            },
+            "prompt": {"type": "string"},
+            "reference_images": {"type": "array", "items": {"type": "string"}},
+            "size": {"type": "string", "description": "1024x1024|1536x1024|1024x1536|auto."},
+            "quality": {"type": "string", "enum": ["auto", "low", "medium", "high"]},
+            "filename": {"type": "string"},
         },
         "required": ["prompt"],
     },
     handler=handle_generate_image,
 )
 
-# Where the scratchpad's model provider has no images API (an Anthropic coding
-# model), its generate_image() only raises, so the prompt does not offer it.
 GENERATE_IMAGE_TOOL_NO_PAD_HELPER = replace(
-    GENERATE_IMAGE_TOOL, prompt=_IMAGES_PROMPT_HEAD + _IMAGES_PROMPT_TAIL
+    GENERATE_IMAGE_TOOL, description=_IMAGES_PROMPT_HEAD + _IMAGES_PROMPT_TAIL, prompt=None
 )
 
 
 READ_TEXT_FILE_TOOL = ToolDef(
     name="read_text_file",
     description=(
-        f"Read UTF-8 text file (no dotfiles/binaries/outside paths). Default first "
-        f"{DEFAULT_LINE_COUNT} lines (`end_line=-1` = EOF; max {MAX_OUTPUT_CHARS:,} chars). "
-        "Batch independent files in parallel."
+        f"Read UTF-8 text file (default {DEFAULT_LINE_COUNT} lines; `end_line=-1` = EOF; max {MAX_OUTPUT_CHARS:,} chars; batch parallel)."
     ),
     input_schema={
         "type": "object",
         "properties": {
-            "path": {"type": "string", "description": "Absolute or project-relative path."},
-            "start_line": {
-                "type": "integer",
-                "description": "1-based start (negative from end; default 1).",
-            },
-            "end_line": {
-                "type": "integer",
-                "description": f"Inclusive end (-1 = EOF; default +{DEFAULT_LINE_COUNT - 1}).",
-            },
-            "line_numbers": {
-                "type": "boolean",
-                "description": "Prefix line numbers (default false).",
-            },
+            "path": {"type": "string"},
+            "start_line": {"type": "integer", "description": "1-based (neg from end)."},
+            "end_line": {"type": "integer", "description": "Inclusive (-1 = EOF)."},
+            "line_numbers": {"type": "boolean"},
         },
         "required": ["path"],
     },
@@ -856,45 +575,19 @@ READ_TEXT_FILE_TOOL = ToolDef(
 SELECT_PATH_TOOL = ToolDef(
     name="select_path",
     description=(
-        "Let the user choose a file/folder and return its absolute path. Two modes, "
-        "chosen by what you pass: BROWSE (`prompt` + `kind`, optional `start_dir`) for "
-        "unknown locations; PICK (`candidates` or glob `pattern` + optional `base_dir`, "
-        "one pattern match auto-resolves; single explicit candidate needs confirmation). "
-        "Statuses: `resolved` (use directly), `cancelled`, `no_matches`, `invalid`, "
-        "`needs_confirmation`, `picker_unavailable` (in PICK ask which; in BROWSE ask user to attach)."
+        "Resolve path via picker. Two modes: BROWSE (`prompt`+`kind`, opt `start_dir`) or PICK (`candidates`/glob "
+        "`pattern`; 1 pattern match auto-resolves; 1 candidate -> `needs_confirmation`). On `picker_unavailable`: ask or ask user to attach."
     ),
-    # Injected into the system prompt: bias the model toward the picker over a
-    # type-the-path request, which is the whole point of the tool.
-    prompt=(
-        "For unresolved file/folder paths, call `select_path` (Browse mode if unknown) "
-        "instead of guessing or asking the user to type a path."
-    ),
+    prompt=None,
     input_schema={
         "type": "object",
         "properties": {
-            "prompt": {"type": "string", "description": "Short pick prompt."},
-            "kind": {
-                "type": "string",
-                "enum": ["file", "folder", "any"],
-                "description": "Target kind (default 'any').",
-            },
-            "start_dir": {
-                "type": "string",
-                "description": "BROWSE start dir (default project root).",
-            },
-            "candidates": {
-                "type": "array",
-                "items": {"type": "string"},
-                "description": "PICK candidate paths in project.",
-            },
-            "pattern": {
-                "type": "string",
-                "description": "PICK glob pattern when `candidates` omitted.",
-            },
-            "base_dir": {
-                "type": "string",
-                "description": "PICK base dir for `pattern`.",
-            },
+            "prompt": {"type": "string"},
+            "kind": {"type": "string", "enum": ["file", "folder", "any"]},
+            "start_dir": {"type": "string"},
+            "candidates": {"type": "array", "items": {"type": "string"}},
+            "pattern": {"type": "string"},
+            "base_dir": {"type": "string"},
         },
         "required": ["prompt"],
     },
@@ -902,23 +595,14 @@ SELECT_PATH_TOOL = ToolDef(
 )
 
 
-# Variant registered when no elicitor on this host supports `kind="path"`
-# (cowork-server injects none, so this is every cowork session today).
 SELECT_PATH_TOOL_PICK_ONLY = replace(
     SELECT_PATH_TOOL,
     description=(
-        "Disambiguate project paths via `candidates` or glob `pattern` (one `pattern` "
-        "match auto-resolves; single candidate returns `needs_confirmation`; multiple "
-        "return `picker_unavailable`). No file browser here, so there is no BROWSE mode: "
-        "for files outside the project, ask the user to attach them (never substitute a "
-        "project path). Statuses: `resolved`, `no_matches`, `invalid`, `cancelled`, "
-        "`needs_confirmation`, `picker_unavailable`."
+        "Disambiguate project paths via `candidates`/glob `pattern` (1 pattern match auto-resolves; "
+        "1 candidate -> `needs_confirmation`; multiple -> `picker_unavailable`). No BROWSE mode: "
+        "for files outside project, ask user to attach (never substitute a project path)."
     ),
-    prompt=(
-        "For unresolved project paths, search first and use `select_path` to disambiguate. "
-        "No file browser here: if outside the project, ask the user to attach it (never "
-        "ask to type a path or substitute a project path)."
-    ),
+    prompt=None,
     input_schema={
         **SELECT_PATH_TOOL.input_schema,
         "properties": {
@@ -933,20 +617,13 @@ SELECT_PATH_TOOL_PICK_ONLY = replace(
 ASK_USER_TOOL = ToolDef(
     name="ask_user",
     description=(
-        "Ask one question with 2-10 options (`select='many'` for multi-select) and get "
-        "the answer in the same turn. Returns `answered` (`values`/`text`), `cancelled`, "
-        "`timeout`, or `error`. On cancelled/timeout, do not re-ask or assume: end your "
-        "turn and note it is open. On error, ask in text and end your turn."
+        "Ask one closed-option question (2–10 options) in the SAME turn. On cancelled/timeout/error, end turn (on error, ask in text)."
     ),
-    prompt=(
-        "HOW to ask: use `ask_user` for short closed option sets so the answer returns in "
-        "the SAME turn; ask open-ended questions in text and stop. One question at a time. "
-        "On cancelled/timeout/error, do not re-ask or assume — end your turn."
-    ),
+    prompt=None,
     input_schema={
         "type": "object",
         "properties": {
-            "question": {"type": "string", "description": "Short question."},
+            "question": {"type": "string"},
             "options": {
                 "type": "array",
                 "minItems": 2,
@@ -954,23 +631,15 @@ ASK_USER_TOOL = ToolDef(
                 "items": {
                     "type": "object",
                     "properties": {
-                        "value": {"type": "string", "description": "Returned value."},
-                        "label": {"type": "string", "description": "Shown label (default `value`)."},
-                        "detail": {"type": "string", "description": "Optional detail."},
+                        "value": {"type": "string"},
+                        "label": {"type": "string"},
+                        "detail": {"type": "string"},
                     },
                     "required": ["value"],
                 },
-                "description": "2-10 choices.",
             },
-            "select": {
-                "type": "string",
-                "enum": ["one", "many"],
-                "description": "'one' (default) or 'many'.",
-            },
-            "allow_custom": {
-                "type": "boolean",
-                "description": "Allow free-form answer (default true).",
-            },
+            "select": {"type": "string", "enum": ["one", "many"]},
+            "allow_custom": {"type": "boolean"},
         },
         "required": ["question", "options"],
     },
@@ -978,45 +647,28 @@ ASK_USER_TOOL = ToolDef(
 )
 
 
-# Under act_first, "use this whenever the answers form a short closed set" reads as
-# a licence to ask, so the card defers WHETHER to ask to the conversation discipline
-# and carries the agent's default. Ask-first sessions keep the card as it was.
 ASK_USER_ACT_FIRST_DESCRIPTION = (
-    "Conversation discipline governs whether to ask — short options alone don't warrant a card."
+    "Conversation discipline governs whether to ask — act on a stated default first; when warranted, put your default first."
 )
-ASK_USER_ACT_FIRST_PROMPT = (
-    "WHETHER to ask comes before HOW: act on a stated default rather than showing a "
-    "blocking card. When asking is warranted (deleting/spending/sending/account actions), "
-    "put your labelled default first and state what it will do."
-)
+ASK_USER_ACT_FIRST_PROMPT = ""
 
 
 def ask_user_tool(act_first: bool) -> ToolDef:
-    """`ASK_USER_TOOL` as a session with this "Act first, ask later" setting gets it."""
     if not act_first:
         return ASK_USER_TOOL
     return replace(
         ASK_USER_TOOL,
-        description=ASK_USER_TOOL.description + "\n\n" + ASK_USER_ACT_FIRST_DESCRIPTION,
-        prompt=ASK_USER_ACT_FIRST_PROMPT + "\n\n" + ASK_USER_TOOL.prompt,
+        description=ASK_USER_TOOL.description + " " + ASK_USER_ACT_FIRST_DESCRIPTION,
+        prompt=None,
     )
 
 
 APPROVE_HELD_WRITE_TOOL = ToolDef(
     name="approve_held_write",
-    description=(
-        "Request user approval for an HTTP 428 `held_for_approval` write (get `pending_id` "
-        "from body/`Write-Relay-Pending-Id`/status — nothing was written; only user Approve "
-        "sends the request). Call once per `pending_id`; never retry, alter, or bypass the hold."
-    ),
+    description="Request approval for HTTP 428 `held_for_approval` write (call once per `pending_id`; never retry/bypass).",
     input_schema={
         "type": "object",
-        "properties": {
-            "pending_id": {
-                "type": "string",
-                "description": "32-char hex `pending_id` from 428 reply.",
-            },
-        },
+        "properties": {"pending_id": {"type": "string"}},
         "required": ["pending_id"],
     },
     handler=handle_approve_held_write,

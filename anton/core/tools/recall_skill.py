@@ -29,44 +29,29 @@ if TYPE_CHECKING:
 
 
 _DESCRIPTION = (
-    "Load procedural skills from '## Procedural memory'. Batch multiple in ONE round via "
-    "parallel calls or extra `labels`. For >8 KB reference skills, pass `query` (topics/"
-    "tables/fields) for TOC + overview + matching entries; omitting `query` auto-filters "
-    "from the request. Pass `full: true` to load the complete procedure of a >8 KB skill."
+    "Load skills from Procedural memory (batch multiple in one round). For >8 KB skills, "
+    "pass `query` (topics/tables/fields) for matching entries + full entry directory; omit `query` to auto-filter."
 )
 
 
 _INPUT_SCHEMA = {
     "type": "object",
     "properties": {
-        "label": {
-            "type": "string",
-            "description": "Skill label.",
-        },
-        "labels": {
-            "type": "array",
-            "items": {"type": "string"},
-            "description": "Extra skill labels (prefer parallel calls for distinct `query` filters).",
-        },
-        "query": {
-            "type": "string",
-            "description": "Comma-separated topic/table/field filter for >8 KB skills (auto-filtered if omitted).",
-        },
-        "full": {
-            "type": "boolean",
-            "description": "Load the complete skill instead of a filtered excerpt (>8 KB skills; use when an excerpt omits needed steps).",
-        },
+        "label": {"type": "string"},
+        "labels": {"type": "array", "items": {"type": "string"}},
+        "query": {"type": "string", "description": "Topic/table/field filter for >8 KB skills."},
     },
     "required": ["label"],
 }
 
 
 _LARGE_SKILL_CHARS = 8192
+_MAX_FULL_SKILL_CHARS = 32768
 _COMPACT_SECTION_CHARS = 2200
 _GLOBAL_RULE_SECTION_CHARS = 3200
-_MAX_PRIMARY_CATALOG_MATCHES = 14
-_MAX_SUB_CATALOG_MATCHES = 20
-_MAX_FILTERED_SECTION_CHARS = 5500
+_MAX_PRIMARY_CATALOG_MATCHES = 18
+_MAX_SUB_CATALOG_MATCHES = 24
+_MAX_FILTERED_SECTION_CHARS = 7000
 _MAX_AUTO_QUERY_CHARS = 800
 
 _GLOBAL_HEADING_KEYWORDS = frozenset({
@@ -95,6 +80,7 @@ _STOPWORDS = frozenset({
 _INTERNAL_NOTE_PREFIXES = ("SYSTEM:", "[Automatic completion check", "[Anton")
 
 _CAMEL_RE = re.compile(r"([a-z0-9])([A-Z])|([A-Z]+)([A-Z][a-z])")
+_IDENT_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9]*(?:[A-Z][a-z0-9]+|_[A-Za-z0-9]+)+\b")
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _BULLET_KEY_RE = re.compile(r"^\s*[-*]\s+`([^`]+)`\s*:(.*)$")
 _PLAIN_BULLET_RE = re.compile(r"^\s*[-*]\s+(.*)$")
@@ -311,10 +297,12 @@ def _filter_catalog_section(
         reverse=True,
     )
     top_full = full_ranked[0][0] if full_ranked else 0.0
-    for rank, (sc, idx) in enumerate(full_ranked[:10]):
+    # Cap reference score so one exact-key +30 bonus does not starve other topical matches.
+    top_full_ref = min(top_full, 20.0)
+    for rank, (sc, idx) in enumerate(full_ranked[:14]):
         if sc <= 0:
             break
-        if rank >= 4 and sc < 0.25 * top_full:
+        if rank >= 5 and sc < 0.25 * top_full_ref:
             break
         selected_scores[idx] = max(selected_scores.get(idx, 0.0), sc)
 
@@ -330,12 +318,12 @@ def _filter_catalog_section(
         for rank, (sc, idx) in enumerate(c_ranked[:3]):
             if sc <= 0:
                 break
-            if rank >= 1 and sc < 0.35 * c_top:
+            if rank >= 1 and sc < 0.35 * min(c_top, 20.0):
                 break
             selected_scores[idx] = max(selected_scores.get(idx, 0.0), sc)
 
     if len(clauses) == 1 and len(full_q_toks) >= 3:
-        rare_toks = sorted(full_q_toks, key=lambda t: kd_idf(t), reverse=True)[:5]
+        rare_toks = sorted(full_q_toks, key=lambda t: kd_idf(t), reverse=True)[:8]
         for tok in rare_toks:
             t_set = {tok}
             t_ranked = sorted(
@@ -345,6 +333,24 @@ def _filter_catalog_section(
             for sc, idx in t_ranked[:1]:
                 if sc > 3.0:
                     selected_scores[idx] = max(selected_scores.get(idx, 0.0), sc)
+
+    # Identify explicitly named CamelCase/snake_case identifiers absent from the catalog
+    # so the caller knows immediately instead of retrying or demanding a full dump.
+    all_key_norms = {doc_zones[i][3] for i in range(n_docs)}
+    all_key_collapsed = {"".join(doc_zones[i][3].split()) for i in range(n_docs)}
+    missing_idents: list[str] = []
+    seen_missing: set[str] = set()
+    for ident in _IDENT_RE.findall(query):
+        id_norm = _normalize_for_phrase(ident)
+        id_coll = "".join(id_norm.split())
+        if (
+            id_norm
+            and id_norm not in all_key_norms
+            and id_coll not in all_key_collapsed
+            and ident not in seen_missing
+        ):
+            seen_missing.add(ident)
+            missing_idents.append(ident)
 
     if not selected_scores:
         if not include_directory:
@@ -390,6 +396,14 @@ def _filter_catalog_section(
     lines_out.append(
         f"*(Showing {len(chosen_ordered)} of {n_docs} matching entries for query `{query}`)*"
     )
+    if missing_idents:
+        shown_missing = ", ".join(missing_idents[:8])
+        where_list = "below" if include_directory else "in the earlier excerpt above"
+        lines_out.append(
+            f"*(Note: no catalog entry matches exact name(s): {shown_missing}. "
+            f"All {n_docs} entry names in this section are listed {where_list} — "
+            "if a name is absent, it is not defined in this skill.)*"
+        )
     lines_out.append("")
     for idx in chosen_ordered:
         lines_out.append(primary[idx][2])
@@ -504,8 +518,15 @@ def _filter_skill_markdown(
     clauses = [c.strip() for c in re.split(split_pat, query) if c.strip()]
     if not clauses:
         clauses = [query.strip()]
-    if auto_filtered and len(clauses) > 8:
-        clauses = clauses[:8]
+    # Expand space-separated CamelCase/snake_case identifier lists into clauses so
+    # queries like "TableA TableB TableC" score each identifier independently.
+    existing_clauses = {c.lower() for c in clauses}
+    for ident in _IDENT_RE.findall(query):
+        if ident.lower() not in existing_clauses:
+            clauses.append(ident)
+            existing_clauses.add(ident.lower())
+    if auto_filtered and len(clauses) > 12:
+        clauses = clauses[:12]
 
     rendered: list[str] = []
     if auto_filtered and not follow_up:
@@ -840,7 +861,11 @@ def _recall_one(
     if callable(register_bundle):
         register_bundle(skill.label)
 
-    if _already_in_history(session, skill.label):
+    from anton.core.backends.tool_bridge import in_code_mode_bridge
+
+    via_bridge = in_code_mode_bridge()
+
+    if not via_bridge and _already_in_history(session, skill.label):
         return (
             True,
             f"Skill '{skill.label}' was already recalled in this conversation "
@@ -853,10 +878,14 @@ def _recall_one(
 
     norm_query = " ".join(query.strip().lower().split()) if query else ""
     filtered_body: str | None = None
-    if not full:
-        is_large = len(skill.declarative_md.strip()) > _LARGE_SKILL_CHARS
+    skill_len = len(skill.declarative_md.strip())
+    is_large = skill_len > _LARGE_SKILL_CHARS
+    # Code Mode (`via_bridge`) keeps full skills in scratchpad Python RAM rather than
+    # LLM chat history; direct calls cap blind full=True dumps on >32 KB catalogs.
+    allow_full = full and (via_bridge or skill_len <= _MAX_FULL_SKILL_CHARS)
+    if not allow_full:
         if norm_query:
-            follow_up = _any_excerpt_in_history(session, skill.label)
+            follow_up = False if via_bridge else _any_excerpt_in_history(session, skill.label)
             filtered_body = _filter_skill_markdown(
                 skill.declarative_md, query, follow_up=follow_up,
             )
@@ -864,7 +893,7 @@ def _recall_one(
             auto_query = _derive_auto_query(session)
             if auto_query:
                 norm_query = "auto:" + " ".join(auto_query.lower().split())[:120]
-                follow_up = _any_excerpt_in_history(session, skill.label)
+                follow_up = False if via_bridge else _any_excerpt_in_history(session, skill.label)
                 filtered_body = _filter_skill_markdown(
                     skill.declarative_md,
                     auto_query,
@@ -872,7 +901,11 @@ def _recall_one(
                     follow_up=follow_up,
                 )
 
-    if filtered_body is not None and _excerpt_already_in_history(session, skill.label, norm_query):
+    if (
+        not via_bridge
+        and filtered_body is not None
+        and _excerpt_already_in_history(session, skill.label, norm_query)
+    ):
         return (
             True,
             f"Skill '{skill.label}' excerpt for query '{query.strip() or 'current request'}' is already "
@@ -881,6 +914,11 @@ def _recall_one(
         )
 
     store.increment_recommended(skill.label, stage=1)
+
+    if via_bridge:
+        recorder = getattr(session, "_record_bridge_skill_recall", None)
+        if callable(recorder):
+            recorder(skill.label, full=(filtered_body is None))
 
     preface = (
         DEPLOYMENT_PRODUCT_SKILL_PREFACE

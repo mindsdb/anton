@@ -29,7 +29,7 @@ text = soup.get_text("\n", strip=True)
 A page that comes back nearly empty is usually built by JavaScript. Say so and try another source rather than parsing it again.
 
 PDF
-Prefer C++-backed `pypdfium2` (`page.get_textpage().get_text_range()`) for text extraction and keyword search across PDFs — it is 50–100x faster than pure-Python `pdfplumber`/`pypdf`, which can time out on large multi-hundred-page manuals. When searching several workspace PDFs, scan all candidate PDFs with `pypdfium2` in a single scratchpad cell and print matching page numbers and compact excerpts. Only open `pdfplumber` on short PDFs (<= 50 pages) or specific target page indices where you need structured `page.extract_tables()`.
+When the user asks about workspace PDF documents/manuals/policies, call the built-in global `search_pdfs(query, root=".", max_hits=30, max_seconds=20)` (no import needed — cached and wall-clock-timed, returns `[{"file", "page", "snippet"}]`, scanning matching filenames and smaller PDFs first via C++ `pypdfium2` or fast zlib stream prefiltering, 50–100x faster than looping `pypdf.PdfReader`). Do NOT call `search_pdfs` as a fallback for non-document database/API queries or unsupported actions. For full-document extraction or custom parsing, prefer C++-backed `pypdfium2` (`page.get_textpage().get_text_range()`) over slow pure-Python `pdfplumber`/`pypdf`. Only open `pdfplumber` on short PDFs (<= 50 pages) or specific target page indices where you need structured `page.extract_tables()`.
 ```python
 import pypdfium2 as pdfium
 import pdfplumber

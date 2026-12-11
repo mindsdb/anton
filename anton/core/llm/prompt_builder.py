@@ -4,7 +4,7 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from anton.core.artifacts.geography_guidance import GEOGRAPHY_GUIDANCE
+from anton.core.artifacts.geography_guidance import GEOGRAPHY_MAIN_CHAT_RULE
 from anton.core.artifacts.live_data_guidance import (
     LIVE_DATA_AGENT,
     LIVE_DATA_AGENT_PUBLISHED,
@@ -245,6 +245,34 @@ class ChatSystemPromptBuilder:
     Build Anton's chat system prompt from core components.
     """
 
+    @staticmethod
+    def _distill_tool_prompt(tool_name: str, prompt_text: str) -> str:
+        """Distill verbose known host tool prompts while preserving every safety rule."""
+        if (
+            tool_name == "publish_or_preview"
+            and "CONTENT SHARING POLICY" in prompt_text
+            and "ACCESS MODE:" in prompt_text
+        ):
+            return (
+                "PUBLISHING (`publish_or_preview` only; never upload/share via scratchpad): "
+                "publish/share -> `action='publish'` directly (reuses `report_id`/URL); check live -> `ask`/`preview`. "
+                "ACCESS MODE required before `publish`: if unspecified, ASK in chat (public, password, emails/org, or private) "
+                "and wait — never default public or invent a password. Private = `restricted` + `owner_only=true` + no `emails`. "
+                "Re-publish with same access: omit access fields. Don't bypass a cancelled fullstack credential card."
+            )
+        if tool_name == "manage_scheduled_task" and "SCHEDULED TASKS:" in prompt_text:
+            tz_match = re.search(r"This device's timezone is ([^:.\s]+)", prompt_text)
+            tz = tz_match.group(1) if tz_match else "Etc/UTC"
+            return (
+                "SCHEDULED TASKS (`list_scheduled_tasks`, `manage_scheduled_task`; never guess `schedule_id`; "
+                "connector exclusions change only on Scheduled Tasks page): user confirms on card, so call directly "
+                "unless missing what/cadence/when. Each run is a fresh chat: write a self-contained `prompt` (exact "
+                "sources/tables/files/filters/recipients/outputs, relative dates, no chat back-refs). "
+                f"`next_run_at`: future ISO 8601 + UTC offset; `timezone`: IANA (default `{tz}`; convert UTC clock first; "
+                "ask time of day if missing for daily/weekly/monthly)."
+            )
+        return prompt_text
+
     def _build_tool_prompts_section(self, tool_defs: list["ToolDef"] | None) -> str:
         """Build an optional system-prompt section from `ToolDef.prompt`."""
         if not tool_defs:
@@ -261,7 +289,8 @@ class ChatSystemPromptBuilder:
             if not prompt_text:
                 continue
 
-            chunks.append(prompt_text)
+            name = str(getattr(tool, "name", "") or "")
+            chunks.append(self._distill_tool_prompt(name, prompt_text))
 
         if not chunks:
             return ""
@@ -278,6 +307,7 @@ class ChatSystemPromptBuilder:
         internet_research: bool = True,
         reading_files_offered: bool = True,
         chart_blocks: bool = False,
+        code_mode: bool = False,
     ) -> tuple[str, str]:
         """Build static (built-in) and session-specific (custom/project) skill sections.
 
@@ -303,17 +333,21 @@ class ChatSystemPromptBuilder:
             except Exception:
                 builtin_labels = frozenset()
 
-        instructions = (
-            "Reusable procedures. Recall all matching skills together in ONE round "
-            "(parallel `recall_skill` calls or extra `labels`); pass `query` with "
-            "topics/tables/fields on large skills marked `supports query`."
-        )
-        if direct_generation:
+        if code_mode:
             instructions = (
-                "Reusable procedures. Recall matching skills together in one round via "
-                "`recall_skill(label)` (pass `query` on skills marked `supports query`). "
-                "For `generate_artifact`, pass recalled source access details in "
-                "`known_data` instead of pre-querying."
+                "Load matching skills in `scratchpad` via `tools.recall_skill(label)` "
+                "(keep recalled skills in Python variables — extract/parse needed endpoints, "
+                "credentials, and schemas in ONE cell and query immediately in the same cell; "
+                "NEVER slice or print a skill across multiple cells)."
+            )
+        elif direct_generation:
+            instructions = (
+                "Recall matching skills together in one round (`recall_skill`; pass `query` on `supports query` skills); "
+                "pass recalled source access details to `generate_artifact(known_data=...)` instead of pre-querying."
+            )
+        else:
+            instructions = (
+                "Recall matching skills together in one round (`recall_skill`; pass `query` on `supports query` skills)."
             )
         large_fn = getattr(skill_store, "list_queryable_large_skills", None)
         try:
@@ -337,7 +371,15 @@ class ChatSystemPromptBuilder:
             if not chart_blocks and label == INLINE_PAGES_SKILL:
                 continue
             size_chars = large_skills.get(label, 0)
-            size_note = f" (~{max(1, round(size_chars / 1024))} KB, supports `query`)" if size_chars else ""
+            if size_chars:
+                kb = max(1, round(size_chars / 1024))
+                size_note = (
+                    f" (~{kb} KB, filter in Python)"
+                    if code_mode
+                    else f" (~{kb} KB, supports `query`)"
+                )
+            else:
+                size_note = ""
             bullet = f"- `{label}`{size_note} — {when}" if when else f"- `{label}`{size_note}"
             if label in builtin_labels:
                 builtin_bullets.append(bullet)
@@ -354,11 +396,16 @@ class ChatSystemPromptBuilder:
 
         custom_section = ""
         if custom_bullets:
+            custom_lead = (
+                "Authoritative project procedures — load in `scratchpad` via `tools.recall_skill(label)` "
+                "(keep large >8 KB skills in Python RAM, filter in code; for `generate_artifact`, call it directly on turn 1 without pre-fetching):"
+                if code_mode
+                else "Authoritative project procedures — call `recall_skill(label)` before acting (batch in one round; pass `query` on `supports query` skills):"
+            )
             custom_section = "\n".join([
                 "## Project and custom skills",
                 "",
-                "Authoritative project procedures — call `recall_skill(label)` when relevant before acting "
-                "(recall multiple together in one round; pass `query` on skills marked `supports query`):",
+                custom_lead,
                 "",
                 *custom_bullets,
             ])
@@ -447,6 +494,7 @@ class ChatSystemPromptBuilder:
         app_backends_reachable: bool = True,
         lean: bool = False,
         volatile_marker: bool = False,
+        code_mode: bool = False,
     ) -> str:
         """``fullstack_offered`` False (`live_app_slots.fullstack_offered`)
         leaves out the fullstack types, the backend section and the backend
@@ -558,8 +606,8 @@ class ChatSystemPromptBuilder:
                 conversation_started=conversation_started,
             )
 
-        # Geography must reach direct writes and repairs even without a skill store.
-        prompt += "\n\n" + GEOGRAPHY_GUIDANCE
+        # Concise Earth geography rule (full CDN/script recipe stays inside HTML writers and build-html-dashboard).
+        prompt += "\n\n" + GEOGRAPHY_MAIN_CHAT_RULE
 
         # Fixed for the session, so cache-stable like the discipline above.
         if proactive_mode:
@@ -574,6 +622,23 @@ class ChatSystemPromptBuilder:
         tool_prompts = self._build_tool_prompts_section(tool_defs)
         if tool_prompts:
             prompt += "\n\n" + tool_prompts
+
+        if code_mode:
+            prompt += (
+                "\n\nCODE MODE (`tools` inside `scratchpad`):\n"
+                "- Secondary host tools (`recall_skill`, `read_text_file`, `memorize`, `list_artifacts`, "
+                "`create_artifact`, `update_artifact`, `inspect_artifact`, `create_skill_draft`, "
+                "docs/scheduling/publish) run inside `scratchpad` via pre-injected `tools` (`tools.search()`, "
+                "`tools.describe(name)`, `tools.call(name, **kwargs)`).\n"
+                "- Batch multi-file workspace lookups via `tools.search_files(query)` and `tools.read_files(paths)` "
+                "together with skill loading, queries, math, edits, and `tools.memorize(...)` in ONE cohesive cell "
+                "instead of serial per-file read cells.\n"
+                "- Keep recalled skills in Python variables (`tools.recall_skill(label)` loads full text into RAM) — "
+                "extract/parse needed endpoints, credentials, and schemas in ONE cell and query immediately in the "
+                "same cell; NEVER slice or print a skill across multiple cells (print full text only for workspace prose you edit).\n"
+                "- For a new web dashboard, chart, map, or app, call top-level `generate_artifact` directly on turn 1 "
+                "— NEVER pre-fetch data or geocode in outer `scratchpad` first; for edits to existing web artifacts, call `edit_artifact`."
+            )
 
         # Static note (cache-stable): the current time is no longer in the
         # system prompt — each message carries its send time as a bracketed
@@ -595,6 +660,7 @@ class ChatSystemPromptBuilder:
             skill_store, direct_generation=direct_generation, fullstack_offered=fullstack_offered,
             direct_reports=direct_reports, internet_research=internet_research,
             reading_files_offered=reading_files_offered, chart_blocks=chart_blocks,
+            code_mode=code_mode,
         )
         if procedural_memory:
             prompt += procedural_memory
@@ -604,6 +670,23 @@ class ChatSystemPromptBuilder:
         # `instructions` (cross-conversation cache hit) while Claude marks
         # universal and project-static separately (dual breakpoints).
         project_stable = ""
+        suffix = system_prompt_context.suffix.strip()
+        if volatile_marker:
+            static_suffix, volatile_suffix = _split_suffix_for_cache(suffix) if suffix else ("", "")
+        else:
+            static_suffix, volatile_suffix = suffix, ""
+        # Lineage J host-static main prefix ordering: place host-static instructions
+        # FIRST right after SESSION_CONTEXT_MARKER (ahead of project-specific blocks)
+        # so switching projects on the same host still hits prefix cache through
+        # `static_suffix`, while same-project calls cache all project-static context
+        # before VOLATILE_CONTEXT_MARKER.
+        if static_suffix:
+            project_stable += f"\n\n{static_suffix}"
+            if code_mode:
+                project_stable += (
+                    "\n\n(Code Mode: call non-top-level host tools named above inside `scratchpad` "
+                    "via `tools.<method>(...)` or `tools.call(name, **kwargs)`.)"
+                )
         if custom_skills:
             project_stable += f"\n\n{custom_skills}"
         if project_context:
@@ -612,14 +695,6 @@ class ChatSystemPromptBuilder:
             project_stable += self_awareness_context
         if datasource_context:
             project_stable += datasource_context
-
-        suffix = system_prompt_context.suffix.strip()
-        if volatile_marker:
-            static_suffix, volatile_suffix = _split_suffix_for_cache(suffix) if suffix else ("", "")
-        else:
-            static_suffix, volatile_suffix = suffix, ""
-        if static_suffix:
-            project_stable += f"\n\n{static_suffix}"
 
         # The user's UI language (ENG-4149). Per user, so not in the shared
         # part; fixed for the session, so ahead of the volatile tail; last of

@@ -401,13 +401,7 @@ DATA_REFRESH_RULE = (
 RENAME_HINT = "To rename an artifact, call `update_artifact(slug, name=...)`"
 
 EDIT_ARTIFACT_PROMPT = f"""EDITING AN EXISTING ARTIFACT:
-For page edits to a registered artifact (style, label, chart, filter, sort, bug fix, or \
-failed browser check), call `edit_artifact(slug, task)` directly (`slug` may be its \
-name — no `list_artifacts` needed first); do not patch in scratchpad or rebuild with \
-`generate_artifact` unless asked. For figure-verification updates, ALWAYS call \
-`edit_artifact` to add a visible verification note on the page even if unchanged. \
-Registered artifacts only — never for plain project files (edit those in scratchpad). \
-{RENAME_HINT}; edit_artifact edits the page.
+Call `edit_artifact(slug, task)` directly (`slug` or name — no `list_artifacts` needed first) instead of scratchpad or `generate_artifact` (unless rebuilding). For figure-verification updates, always call `edit_artifact` to add a visible verification note even if unchanged. Registered artifacts only — never for plain project files. {RENAME_HINT}; edit_artifact edits the page.
 {DATA_REFRESH_RULE}"""
 
 # An unverified full-stack edit where the user sees the app only through its
@@ -425,22 +419,21 @@ def _tool():
     return ToolDef(
         name="edit_artifact",
         description=(
-            "Change a registered artifact’s layout or behavior (restyle, relabel, filter/sort/chart, "
-            "verification notes, bug/browser-check fixes). Reads, patches, browser-checks, and "
-            "rolls back on failure. Registered artifacts only — never plain project files. "
-            f"{RENAME_HINT}; this tool edits the page. Cannot fetch or change its data: use the "
+            "Edit a registered artifact in place (`slug` or name — no `list_artifacts` needed; rolls back on failure). "
+            "For figure-verification updates, always add a visible verification note even if unchanged. "
+            f"Never plain project files. {RENAME_HINT}; this tool edits the page. Cannot fetch or change its data: use the "
             "`refresh-artifact-data` skill."
         ),
         input_schema={
             "type": "object",
             "properties": {
-                "slug": {"type": "string", "description": "Artifact slug or name."},
-                "task": {"type": "string", "description": "Concrete requested changes."},
+                "slug": {"type": "string"},
+                "task": {"type": "string"},
             },
             "required": ["slug", "task"],
         },
         handler=handle_edit_artifact,
-        prompt=EDIT_ARTIFACT_PROMPT,
+        prompt=None,
     )
 
 
@@ -468,8 +461,7 @@ SECTION_ROUTES: tuple[tuple[str, str], ...] = (
         f"{RENAME_HINT}.",
     ),
     (
-        "4. EDITING an existing artifact: call `list_artifacts` to find it; if you have its id, pass the id in "
-        "`match`.",
+        "4. EDITING an existing artifact: call `list_artifacts` to find it (pass id in `match` if known).",
         "4. EDITING an existing artifact: if named, call `edit_artifact` with that name as `slug`; "
         "else find with `list_artifacts` (pass id in `match` if known). "
         f"{RENAME_HINT}.",
