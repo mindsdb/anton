@@ -149,14 +149,16 @@ def named(store, key: str):
         return re.findall(r"[^\W_]+", text)
 
     title = folded(key)
-    if not title or not store.root.is_dir():
+    if not title:
         return [], []
     wanted = words(title)
+    try:
+        folders = sorted(store.iter_folders(), key=lambda item: item[0])
+    except OSError:
+        return [], []
     titles, exact, loose, everything = [], [], [], []
-    for child in sorted(store.root.iterdir()):
-        if not child.is_dir() or child.name.startswith("."):
-            continue
-        meta = store.read_metadata(child.name)
+    for folder_name, _folder in folders:
+        meta = store.read_metadata(folder_name)
         if meta is None:
             continue
         everything.append(meta)
@@ -167,7 +169,7 @@ def named(store, key: str):
         if not wanted:
             continue
         name = words(name_title)
-        base = words(folded(child.name.rsplit("-", 1)[0]))
+        base = words(folded(folder_name.rsplit("-", 1)[0]))
         if wanted in (name, base):
             exact.append(meta)
         elif name and (set(name) <= set(wanted) or set(wanted) <= set(name)):
@@ -193,6 +195,7 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
         _track_artifact,
         capture_turn_pages,
         images_refused,
+        read_only_refusal,
         record_page_checks,
         render_screenshots_refused,
         resolve_artifact_store,
@@ -228,6 +231,10 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
         yield ToolOutcome(text, ok=False, reason="artifact_not_found")
         return
     slug = artifact.slug
+    refusal = read_only_refusal(store, artifact, tool="edit_artifact")
+    if refusal is not None:
+        yield refusal
+        return
     spent = getattr(session, "_out_of_repairs", None)
     out_of_repairs = sorted(key.page for key in spent if key.slug == slug) if isinstance(spent, set) else []
     if out_of_repairs:
@@ -269,7 +276,7 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
         kind, slug=slug, cell_sandbox=sandbox, previous_html=previous_html, screenshot=screenshots,
         read_policy=read_policy,
         preview_checker=None if published_only else getattr(session, "_preview_checker", None),
-        live_app_address=live_address,
+        live_app_address=live_address, preview_staged=store.is_staged(slug),
     )
     settings = getattr(session, "_settings", None)
     queue: asyncio.Queue = asyncio.Queue()

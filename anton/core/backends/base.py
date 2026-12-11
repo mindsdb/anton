@@ -437,4 +437,7 @@ class ScratchpadRuntimeFactory(Protocol):
         # The model the pad's generate_image() asks for. The manager passes it
         # only when one is configured; without it the pad resolves its own.
         image_model: str | None = None,
+        # The session's staging folder for new artifacts. The manager passes
+        # it only when there is one; without it the pad reads the environment.
+        artifact_staging_root: Path | None = None,
     ) -> ScratchpadRuntime: ...

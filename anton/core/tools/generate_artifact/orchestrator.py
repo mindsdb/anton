@@ -33,6 +33,7 @@ from anton.utils.datasources import scrub_output
 from anton.utils.nofollow import read_text_nofollow, relative_parts, write_text_nofollow
 
 from anton.core.artifacts.presentation_guidance import is_presentation_request
+from anton.core.artifacts.staging import owned_artifact_roots
 from . import attachments, engine, prompts, verifiers
 from .discovery import checkpoint as cp
 from .discovery.orchestrator import CANCELLED, run_discovery
@@ -1740,12 +1741,11 @@ def _stage_attachments(state: GenState) -> None:
     """
     if not state.attachments:
         return
-    artifacts_root = getattr(getattr(state.session, "_workspace", None), "artifacts_dir", None)
     written = attachments.stage_assets(
         state.attachments,
         state.artifact_path,
         static=bool(state.is_fullstack),
-        owned_roots=(artifacts_root,) if isinstance(artifacts_root, Path) else (),
+        owned_roots=owned_artifact_roots(state.session),
         policy=read_policy_of(getattr(state.session, "_scratchpads", None)),
     )
     for rel in written:
