@@ -155,6 +155,10 @@ _SENTINEL_REASONS = {
     # (cloud turns): the agent's own argument, and the message says why.
     "port_not_allowed": (TIER_SELF, "invalid_argument"),
     "invalid_display": (TIER_SELF, "invalid_argument"),
+    # `update_artifact`: a doc renames through its own rename_doc op, and a
+    # blank or too long name is the agent's own argument.
+    "doc_rename": (TIER_SELF, "invalid_argument"),
+    "invalid_name": (TIER_SELF, "invalid_argument"),
     "invalid_health_timeout": (TIER_SELF, "invalid_argument"),
     "invalid_datasources": (TIER_SELF, "invalid_argument"),
     # A refused package spec (flag/URL/path-shaped entry) is the agent's own

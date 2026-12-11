@@ -149,6 +149,21 @@ _ID_SUFFIX_LEN = ARTIFACT_ID_SLUG_PREFIX_LEN + 1
 
 _UNSET = object()
 
+#: Longest artifact name a rename accepts; publishing cuts a longer one instead.
+ARTIFACT_NAME_MAX_CHARS = 200
+
+
+def normalize_artifact_name(value: str) -> str:
+    """`value` on one line; raises ValueError when it is not a string, blank or too long."""
+    if not isinstance(value, str):
+        raise ValueError("`name` must be a string.")
+    name = " ".join(value.split())
+    if not name:
+        raise ValueError("`name` must not be empty.")
+    if len(name) > ARTIFACT_NAME_MAX_CHARS:
+        raise ValueError(f"`name` must be at most {ARTIFACT_NAME_MAX_CHARS} characters.")
+    return name
+
 
 def _sanitize_slug(value: str, max_len: int = _NAME_MAX_LEN) -> str:
     """Map any name to a folder-safe slug.
@@ -437,6 +452,7 @@ class ArtifactStore:
         self,
         slug: str,
         *,
+        name: str = _UNSET,  # type: ignore[assignment]
         primary: str | None = _UNSET,  # type: ignore[assignment]
         port: int | None = _UNSET,  # type: ignore[assignment]
         datasources: list[DatasourceRef] | None = _UNSET,  # type: ignore[assignment]
@@ -446,7 +462,8 @@ class ArtifactStore:
         """Update mutable agent-supplied fields on an existing artifact.
 
         Only fields explicitly passed are modified; omitted fields are
-        left unchanged. Pass `primary=None` or `primary=""` to clear
+        left unchanged. Pass `name` to rename: the slug and folder stay.
+        Pass `primary=None` or `primary=""` to clear
         the entry-point pointer. Pass `port=None` to clear the port.
         Pass `datasources=[]` to clear the datasource list. Pass
         `display=None` to go back to the usual card. Turning a "widget" into
@@ -476,6 +493,8 @@ class ArtifactStore:
             raise ValueError(
                 f"`display` must be one of {ARTIFACT_DISPLAYS} or None. Got: {display!r}."
             )
+        if name is not _UNSET:
+            artifact.name = normalize_artifact_name(name)
         if primary is not _UNSET:
             artifact.primary = (
                 primary.strip() if isinstance(primary, str) and primary.strip() else None
