@@ -25,6 +25,7 @@ from .provider import (
     TransientProviderError,
 )
 from .tracing import call_role
+from .transport import stream_headers_deadline
 
 if TYPE_CHECKING:
     from anton.config.settings import AntonSettings
@@ -188,6 +189,7 @@ class LLMClient:
         router_model: str | None = None,
         max_tokens: int = 8192,
         model_call_idle_timeout_s: float = 600.0,
+        model_response_headers_timeout_s: float = 90.0,
         image_model: str | None = None,
     ) -> None:
         self._planning_provider = planning_provider
@@ -235,6 +237,11 @@ class LLMClient:
         # attribute so the session can apply its own settings to a client the
         # host built.
         self.model_call_idle_timeout_s = model_call_idle_timeout_s
+        # How long each HTTP attempt of a streamed call may wait for its
+        # response headers before the attempt is dropped and the SDK sends it
+        # again on a new connection (see `transport`). 0 or less turns it off.
+        # A plain attribute for the same reason as the deadline above.
+        self.model_response_headers_timeout_s = model_response_headers_timeout_s
         # Image role (ENG-4024): the model `generate_image` asks for. None
         # resolves per call (`resolve_image_model`). A plain attribute for the
         # same reason as the deadline above: the session applies its
@@ -360,6 +367,27 @@ class LLMClient:
             tracker.record_expiry(exc=exc)
         return exc
 
+    def _stalled(self, *, role: str, model: str, idle_s: float) -> TransientProviderError:
+        """The error for a stream that went quiet after it had started.
+
+        Its connection was alive when the response began, so a whole deadline
+        of silence after that is far more likely a connection that died
+        without an error than a model that is still working (ENG-4884). It is
+        raised as a dropped stream, which the session retries, and it is not
+        latched: the retry gets a full deadline of its own.
+        """
+        logging.getLogger(__name__).warning(
+            "model call stalled mid-response: role=%s model=%s sent no output for %.1fs; retrying",
+            role, model, idle_s,
+        )
+        return TransientProviderError(
+            "The model provider stopped responding partway through — trying again.",
+            provider="The model provider",
+            code="connection_error",
+            session_backoff=True,
+            model=model,
+        )
+
     async def _guarded_call(
         self,
         *,
@@ -422,43 +450,55 @@ class LLMClient:
         tracker only while it waits on the provider. A turn whose deadline
         already latched fails on the first event, before the provider is
         reached.
+
+        Two silences are not a slow model, and neither ends the turn
+        (ENG-4884). Each HTTP attempt gets ``model_response_headers_timeout_s``
+        for its response headers, which every provider sends before the model
+        starts thinking; an attempt over it is sent again on a new connection.
+        And a deadline that runs out after the stream has sent events is
+        raised as a dropped stream, which the session retries.
         """
         tracker = self.call_tracker
         if tracker is not None:
             tracker.raise_if_expired()
         idle_s = self._idle_timeout_for(max_tokens=max_tokens)
+        headers_s = self.model_response_headers_timeout_s
         call = (
             tracker.open(role=role, idle_timeout_s=idle_s, note=note) if tracker is not None else None
         )
         stream = None
+        produced = False
         try:
             stream = aiter(make_stream())
             while True:
                 if call is not None:
                     call.awaiting = True
                 try:
-                    # Set around each wait, never across the yield, so the
-                    # role cannot leak into the consumer's own calls.
+                    # Set around each wait, never across the yield, so neither
+                    # can leak into the consumer's own calls.
                     if idle_s is None:
-                        with call_role(role):
+                        with call_role(role), stream_headers_deadline(headers_s):
                             event = await anext(stream)
                     else:
                         scope = asyncio.timeout(idle_s)
                         try:
                             async with scope:
-                                with call_role(role):
+                                with call_role(role), stream_headers_deadline(headers_s):
                                     event = await anext(stream)
                         except TimeoutError:
-                            if scope.expired():
-                                raise self._timed_out(
-                                    role=role, model=model, idle_s=idle_s, tracker=tracker
-                                ) from None
-                            raise
+                            if not scope.expired():
+                                raise
+                            if produced:
+                                raise self._stalled(role=role, model=model, idle_s=idle_s) from None
+                            raise self._timed_out(
+                                role=role, model=model, idle_s=idle_s, tracker=tracker
+                            ) from None
                 except StopAsyncIteration:
                     return
                 finally:
                     if call is not None:
                         call.awaiting = False
+                produced = True
                 if call is not None:
                     tracker.output(call=call)
                 yield event
@@ -1199,5 +1239,8 @@ class LLMClient:
             router_model=getattr(settings, "router_model", None),
             max_tokens=getattr(settings, "max_tokens", 8192),
             model_call_idle_timeout_s=getattr(settings, "model_call_idle_timeout_s", 600.0),
+            model_response_headers_timeout_s=getattr(
+                settings, "model_response_headers_timeout_s", 90.0
+            ),
             image_model=getattr(settings, "image_model", None),
         )
