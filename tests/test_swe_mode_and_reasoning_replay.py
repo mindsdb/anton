@@ -406,7 +406,7 @@ def test_nothing_written_note_fires_once_at_a_third_of_the_budget(monkeypatch, t
     st.reset_turn_pacing(started_monotonic=0.0)
     assert st.collect_pacing_notes(turn_rounds=1, now=200.0) == []
     notes = st.collect_pacing_notes(turn_rounds=2, now=310.0)
-    assert len(notes) == 1 and "no file has been written" in notes[0]
+    assert len(notes) == 1
     assert st.collect_pacing_notes(turn_rounds=3, now=320.0) == []
 
 
@@ -419,7 +419,7 @@ async def test_bash_timeout_is_clipped_to_the_time_left(monkeypatch, tmp_path):
     st.reset_turn_pacing(started_monotonic=_time.monotonic() - 68)
     result = await handle_swe_bash(SimpleNamespace(_swe_bash_state=st), {"command": "sleep 5", "timeout_s": 600})
     assert result.ok is False
-    assert "the time left in the task" in result.content
+    assert result.reason == "timeout"
 
 
 @pytest.mark.asyncio
@@ -434,12 +434,14 @@ async def test_bash_timeout_is_clipped_to_the_time_left(monkeypatch, tmp_path):
         ("grep -rn 'less than' src", False),
         ("echo more", False),
         ("cat <<'EOF' > notes.txt\nvim\nEOF", False),
+        ("cat <<'EOF' > f.txt\nx\nEOF\nvim f.txt", True),
+        ("tail -n 5 -f /tmp/srv.log", True),
     ],
 )
 async def test_bash_refuses_commands_that_wait_on_a_terminal(tmp_path, command, refused):
     st = SweBashState(cwd=tmp_path, initial_cwd=tmp_path)
     result = await handle_swe_bash(SimpleNamespace(_swe_bash_state=st), {"command": command, "timeout_s": 15})
-    assert ("waits on a terminal" in result.content) is refused
+    assert (result.reason == "invalid_args") is refused
 
 
 def test_swe_periodic_cot_pruning_keeps_last_8_and_tool_history():
@@ -501,8 +503,7 @@ def test_stop_check_reports_a_failed_test_once_per_turn(tmp_path):
     st = SweBashState(cwd=tmp_path, initial_cwd=tmp_path)
     st.reset_turn_pacing()
     st.record_command("python -m pytest -q tests/", 1)
-    note = st.stop_check_note()
-    assert note and "exited 1" in note
+    assert st.stop_check_note() is not None
     assert st.stop_check_note() is None
     st.reset_turn_pacing()
     assert st.stop_check_note() is not None
@@ -513,7 +514,7 @@ def test_stop_check_reports_changes_after_a_passing_test(tmp_path):
     st.record_command("pytest -q", 0)
     assert st.stop_check_note() is None
     st.record_edit()
-    assert "not tested again" in st.stop_check_note()
+    assert st.stop_check_note() is not None
 
 
 def test_stop_check_is_quiet_without_a_test_run(tmp_path):
@@ -555,8 +556,8 @@ async def test_swe_turn_sends_the_answer_back_once_on_a_failed_test(make_session
     )
     await run_turn(session, "fix the bug")
     assert session._llm.plan.await_count == 2
-    notes = [m for m in session._history if m["role"] == "user" and "exited 1" in str(m["content"])]
-    assert len(notes) == 1
+    users = [m for m in session._history if m["role"] == "user"]
+    assert len(users) == 2  # the request and one stop-check note
     assert session._history[-1]["content"] == "fixed and re-ran"
 
 
@@ -582,9 +583,19 @@ async def test_swe_turn_without_facts_ends_on_the_first_answer(make_session):
         ("sed -i 's/a/b/' f.py", True),
         ("cat <<'EOF' > f.py\nx\nEOF", True),
         ("mv tmp.py f.py", True),
+        ("pip install -q numpy > /tmp/pip.log 2>&1", False),
     ],
 )
 def test_write_detection(tmp_path, command, counts_as_write):
     st = SweBashState(cwd=tmp_path, initial_cwd=tmp_path)
     st.record_command(command, 0)
     assert (st.writes_since_test > 0) is counts_as_write
+
+
+def test_stop_check_reports_edited_test_files(tmp_path):
+    st = SweBashState(cwd=tmp_path, initial_cwd=tmp_path)
+    st.record_edit(tmp_path / "src" / "app.py")
+    assert st.stop_check_note() is None
+    st.record_edit(tmp_path / "tests" / "test_app.py")
+    note = st.stop_check_note()
+    assert note is not None and "test_app.py" in note

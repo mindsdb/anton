@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 import contextlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import difflib
 import errno
 import json
@@ -78,9 +78,13 @@ _MAX_CONSECUTIVE_BLANK_LINES = 2
 # Programs that wait on a terminal or never end; with no TTY they only burn the clock.
 _INTERACTIVE_RE = re.compile(
     r"(?:^|[;&|(]|&&|\|\|)\s*(?:sudo\s+)?(?:vim?|nvim|nano|emacs|less|more|top|htop|watch|man"
-    r"|tail\s+(?:-\w*\s+)*-[a-zA-Z]*[fF]\b)(?:\s|$)",
+    r"|tail\b[^\n;&|]*\s-[a-zA-Z]*[fF]\b)(?:\s|$)",
     re.MULTILINE,
 )
+# A heredoc body is data, not commands; dropped before the check above.
+_HEREDOC_BODY_RE = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n.*?^\s*\2\s*$", re.DOTALL | re.MULTILINE)
+# Test files the agent edits with edit_file (which only edits existing files).
+_TEST_PATH_RE = re.compile(r"(^|/)(tests?|spec)/|(^|/)test_[^/]*$|_test\.[a-z]+$|\.(test|spec)\.[a-z]+$")
 
 # Commands that look like a test run, and commands that look like they change files.
 _TEST_COMMAND_RE = re.compile(
@@ -89,7 +93,7 @@ _TEST_COMMAND_RE = re.compile(
     r"|mvn\s+test|gradle\w*\s+test|run_tests?)\b"
 )
 _WRITE_COMMAND_RE = re.compile(
-    r"(?<![0-9&>])>{1,2}(?!&)\s*(?!/dev/null)[^\s|;&]"
+    r"(?<![0-9&>])>{1,2}(?!&)\s*(?!/dev/|/tmp/)[^\s|;&]"
     r"|<<|\btee\b|\bsed\s+(-[a-zA-Z]*i|--in-place)|\bgit\s+(apply|checkout|restore|am)\b"
     r"|\b(mv|cp|rm|patch|touch|ln)\s"
 )
@@ -155,7 +159,8 @@ class SweBashState:
     writes_since_test: int = 0
     writes_this_turn: int = 0
     nothing_written_emitted: bool = False
-    background_groups: dict[int, str] | None = None
+    background_groups: dict[int, str] = field(default_factory=dict)
+    edited_test_files: list[str] = field(default_factory=list)
     stop_check_done: bool = False
 
     @classmethod
@@ -202,13 +207,13 @@ class SweBashState:
             self.writes_since_test += 1
             self.writes_this_turn += 1
         if pgid is not None and _group_alive(pgid):
-            if self.background_groups is None:
-                self.background_groups = {}
             self.background_groups[pgid] = command
 
-    def record_edit(self) -> None:
+    def record_edit(self, path: Path | str | None = None) -> None:
         self.writes_since_test += 1
         self.writes_this_turn += 1
+        if path is not None and _TEST_PATH_RE.search(str(path)) and str(path) not in self.edited_test_files:
+            self.edited_test_files.append(str(path))
 
     def stop_check_note(self, now: float | None = None) -> str | None:
         """Facts that argue against finishing now, once per turn; None when there are none."""
@@ -224,7 +229,13 @@ class SweBashState:
                 f"Files changed after your last test run (`{_clip(self.last_test_command)}`) "
                 "and were not tested again."
             )
-        live = {g: c for g, c in (self.background_groups or {}).items() if _group_alive(g)}
+        if self.edited_test_files:
+            shown = ", ".join(f"`{p}`" for p in self.edited_test_files[:3])
+            facts.append(
+                f"You edited test files ({shown}). If the task supplied them, put them back: "
+                "the grader runs its own copy, and weakening a test does not make the code pass."
+            )
+        live = {g: c for g, c in self.background_groups.items() if _group_alive(g)}
         self.background_groups = live
         for command in list(live.values())[:3]:
             facts.append(
@@ -347,7 +358,9 @@ class SweBashState:
 def _group_alive(pgid: int) -> bool:
     try:
         os.killpg(pgid, 0)
-    except (ProcessLookupError, PermissionError, OSError):
+    except PermissionError:
+        return True  # the group exists, it just isn't ours to signal
+    except OSError:
         return False
     return True
 
@@ -675,7 +688,7 @@ async def handle_swe_bash(session: "ChatSession", tc_input: dict) -> ToolOutcome
             reason="missing_command",
         )
 
-    if "<<" not in command and _INTERACTIVE_RE.search(command):
+    if _INTERACTIVE_RE.search(_HEREDOC_BODY_RE.sub("<<", command)):
         return ToolOutcome(
             content=(
                 "Error: this command waits on a terminal or never ends (an editor, pager, `top`, "
@@ -1262,7 +1275,7 @@ async def handle_swe_edit_file(session: "ChatSession", tc_input: dict) -> ToolOu
     )
     state.record_tool_outcome(outcome.ok)
     if outcome.ok:
-        state.record_edit()
+        state.record_edit(target)
     return outcome
 
 
