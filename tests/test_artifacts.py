@@ -13,6 +13,8 @@ import json
 from pathlib import Path
 from uuid import UUID
 
+import sys
+
 import pytest
 
 from anton.core.artifacts import (
@@ -63,6 +65,30 @@ def test_create_writes_metadata_and_readme(store: ArtifactStore):
     assert folder.is_dir()
     assert (folder / "metadata.json").is_file()
     assert (folder / "README.md").is_file()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the Seatbelt store's no-follow writes are macOS and Linux only")
+def test_confined_store_creates_its_root_and_updates_housekeeping_files(tmp_path):
+    from types import SimpleNamespace
+
+    from anton.core.backends.seatbelt import SeatbeltSandbox
+    from anton.core.tools.tool_handlers import resolve_artifact_store
+
+    project = tmp_path / "project"
+    project.mkdir()
+    policy = SeatbeltSandbox(project_dir=project, private_dir=tmp_path / "private", denied_roots=(tmp_path / "denied",))
+    workspace = SimpleNamespace(artifacts_dir=project / ".anton" / "artifacts")
+    session = SimpleNamespace(_workspace=workspace, _scratchpads=SimpleNamespace(seatbelt_sandbox=policy))
+    store = resolve_artifact_store(session)
+    artifact = store.create(name="Notes", description="first", type="document")
+    store.update(artifact.slug, primary="index.md")
+    folder = store.folder_for(artifact.slug)
+    assert json.loads((folder / "metadata.json").read_text())["primary"] == "index.md"
+    assert store.render_readme(artifact.slug) == (folder / "README.md").read_text()
+    workspace.artifacts_dir = tmp_path / "outside"
+    with pytest.raises(PermissionError):
+        resolve_artifact_store(session).create(name="Notes", description="first", type="document")
+    assert not workspace.artifacts_dir.exists()
 
 
 def test_create_validates_type(store: ArtifactStore):
@@ -788,6 +814,37 @@ def test_update_primary(store: ArtifactStore):
     # Persisted: re-loading the same slug returns the new value.
     reloaded = store.open(artifact.slug)
     assert reloaded.primary == "main.html"
+
+
+def test_update_renames_without_moving_the_folder(store: ArtifactStore):
+    artifact = store.create(name="Usage — Sample Opening Slide", description="x", type="html-app")
+    updated = store.update(artifact.slug, name="  Product Usage\n Overview  ")
+    assert updated is not None
+    assert updated.name == "Product Usage Overview"
+    assert updated.slug == artifact.slug
+    assert store.folder_for(artifact.slug).is_dir()
+    assert store.open(artifact.slug).name == "Product Usage Overview"
+    assert "Product Usage Overview" in store.readme_path(artifact.slug).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("name", ["", "   ", "x" * 201])
+def test_update_refuses_a_blank_or_long_name_before_writing(store: ArtifactStore, name):
+    artifact = store.create(name="Keep", description="x", type="html-app")
+    with pytest.raises(ValueError):
+        store.update(artifact.slug, name=name)
+    assert store.open(artifact.slug).name == "Keep"
+
+
+@pytest.mark.parametrize("name", [None, 42, ["x"]])
+def test_update_refuses_a_name_that_is_not_a_string(store: ArtifactStore, name):
+    artifact = store.create(name="Keep", description="x", type="html-app")
+    with pytest.raises(ValueError, match="must be a string"):
+        store.update(artifact.slug, name=name)
+    assert store.open(artifact.slug).name == "Keep"
+
+
+def test_update_of_a_missing_slug_with_a_bad_name_is_none(store: ArtifactStore):
+    assert store.update("nope", name="") is None
 
 
 def test_update_primary_clears_with_none(store: ArtifactStore):

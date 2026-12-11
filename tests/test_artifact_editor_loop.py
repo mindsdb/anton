@@ -586,6 +586,20 @@ async def test_preview_checker_times_out_to_unverified(app):
     assert result.status == "unverified"
 
 
+async def test_preview_checker_for_a_staged_artifact_is_unverified_without_asking(app):
+    ws = ArtifactWorkspace(app, kind="html-app")
+    asked = []
+
+    async def ask(slug, timeout):
+        asked.append(slug)
+        return {"status": "passed", "errors": [], "ms": 1}
+
+    result = await PreviewChecker(ask, slug="sales", staged=True).check(ws, ["index.html"])
+
+    assert (result.status, result.channel, result.note) == ("unverified", "preview", "new artifact, visible after the turn")
+    assert asked == []
+
+
 async def test_static_only_chain_is_unverified_never_passed(app):
     ws = ArtifactWorkspace(app, kind="html-app")
     result = await ChainChecker([StaticChecker(node=None)]).check(ws, ["index.html"])
@@ -623,6 +637,19 @@ async def test_static_checker_finds_json_python_and_script_errors(tmp_path):
         assert any("inline script" in f.message for f in result.findings)
 
 
+async def test_static_checker_honors_file_read_policy(app):
+    class Policy:
+        def allows_read(self, path):
+            return path.name != "backend.py"
+
+    (app / "backend.py").write_text("invalid syntax here!")
+    ws = ArtifactWorkspace(app, kind="html-app")
+    result = await StaticChecker(node=None, read_policy=Policy()).check(ws, ["backend.py"])
+    assert result.status == "failed"
+    assert [finding.kind for finding in result.findings] == ["unreadable_file"]
+    assert "invalid syntax" not in result.describe()
+
+
 async def test_static_checker_passes_a_good_page(app):
     ws = ArtifactWorkspace(app, kind="html-app")
     assert (await StaticChecker().check(ws, ["index.html"])).status == "passed"
@@ -640,6 +667,16 @@ async def test_static_checker_fails_an_edit_that_calls_a_data_service(app):
     result = await StaticChecker().check(ws, ["index.html"])
     assert result.status == "failed"
     assert any(f.kind == "data_service" and "api.coingecko.com" in f.line() for f in result.findings)
+
+
+async def test_static_checker_passes_a_page_whose_bound_data_names_an_api_source(app):
+    """The editor reads the file with the host's data block in it; a source URL there is no browser call."""
+    from anton.core.tools.generate_artifact import observed_data
+
+    page = app / "index.html"
+    page.write_text(observed_data.bind(page.read_text(), {"source": "https://api.coingecko.com/api/v3/simple/price"}))
+    ws = ArtifactWorkspace(app, kind="html-app")
+    assert (await StaticChecker().check(ws, ["index.html"])).status == "passed"
 
 
 async def test_static_failures_do_not_spend_the_browser_check_budget(app):

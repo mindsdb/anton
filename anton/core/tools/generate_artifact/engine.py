@@ -26,7 +26,8 @@ from typing import TYPE_CHECKING
 
 from anton.core.artifacts.internal_files import API_SPEC_FILENAME, PRD_FILENAME
 from anton.core.artifacts.models import GENERATOR_ARTIFACT_TYPES
-from anton.core.backends.sandbox import cell_sandbox_of
+from anton.core.artifacts.staging import owned_artifact_roots
+from anton.core.backends.sandbox import read_policy_of
 from anton.utils.datasources import scrub_credentials
 from anton.core.llm.client import asked_model, routed_model
 from anton.core.llm.effort import WRITE_BUDGET_BY_EFFORT, client_stream_budget
@@ -36,7 +37,10 @@ from anton.core.utils.scratchpad import CELL_NOT_RUN_REASONS, scratchpad_action
 from . import sub_tools
 from .debug_trace import NullTrace
 from .spend import WIND_DOWN_ROUNDS
-from .state import GEN_WRITE_MAX_TOKENS, SPEC_MAX_TOKENS, SPEC_MAX_TOKENS_RETRY, BrowserCheckFailed, SkippedStep
+from .state import (
+    GEN_WRITE_MAX_TOKENS, SPEC_MAX_TOKENS, SPEC_MAX_TOKENS_RETRY, BrowserCheckFailed, SkippedStep,
+    scratchpad_switches,
+)
 from .streaming import _call_with_stream_retry, _drain_stream
 from .verifiers import normalise_api_path
 from .prompts import (
@@ -346,12 +350,14 @@ def _load_prd(state) -> None:
     modes ran is recorded, so a wrong-looking artifact can be traced back to
     the requirements it was actually built from.
     """
-    path = state.artifact_path / PRD_FILENAME
+    from anton.core.artifacts.backend_launcher import read_artifact_text
+
     try:
-        if not path.is_file():
+        text = read_artifact_text(state.artifact_path, PRD_FILENAME, getattr(state.session, "_scratchpads", None))
+        if text is None:
             state.record("read_prd", "skipped", f"no {PRD_FILENAME} in the artifact folder")
             return
-        body = path.read_text(encoding="utf-8").strip()
+        body = text.strip()
     except OSError as exc:
         state.record("read_prd", "error", f"{PRD_FILENAME} could not be read: {exc}")
         return
@@ -373,12 +379,14 @@ def _load_api_spec(state) -> None:
     recorded and the run goes on with what it has — the file's absence at
     this entry is itself the thing worth seeing in the trace.
     """
-    path = state.artifact_path / API_SPEC_FILENAME
+    from anton.core.artifacts.backend_launcher import read_artifact_text
+
     try:
-        if not path.is_file():
+        text = read_artifact_text(state.artifact_path, API_SPEC_FILENAME, getattr(state.session, "_scratchpads", None))
+        if text is None:
             state.record("read_api_spec", "skipped", f"no {API_SPEC_FILENAME} in the artifact folder")
             return
-        body = path.read_text(encoding="utf-8").strip()
+        body = text.strip()
     except OSError as exc:
         state.record("read_api_spec", "error", f"{API_SPEC_FILENAME} could not be read: {exc}")
         return
@@ -493,14 +501,13 @@ async def generate(
     # supposed to be inside of; a session without one (bench, some tests)
     # gets the strict reading, not a permissive one.
     ws_base = getattr(getattr(session, "_workspace", None), "base", None)
-    # The artifacts root is anton's own, so an image `generate_image` saved
-    # there can go into the page.
-    artifacts_root = getattr(getattr(session, "_workspace", None), "artifacts_dir", None)
+    # The artifacts root and the staging folder are anton's own, so an image
+    # `generate_image` saved in either can go into the page.
     kept, dropped = resolve_attachments(
         attachments,
         workspace=ws_base if isinstance(ws_base, Path) else None,
-        policy=cell_sandbox_of(getattr(session, "_scratchpads", None)),
-        owned_roots=(artifacts_root,) if isinstance(artifacts_root, Path) else (),
+        policy=read_policy_of(getattr(session, "_scratchpads", None)),
+        owned_roots=owned_artifact_roots(session),
     )
     state.attachments = kept
     if kept or dropped:
@@ -509,7 +516,7 @@ async def generate(
             "; ".join([*(f"{a.name} ({a.kind})" for a in kept), *dropped]),
         )
 
-    stored = cp.load(artifact_path)
+    stored = cp.load(artifact_path, policy=read_policy_of(getattr(session, "_scratchpads", None)))
     entry = cp.decide_entry(
         stored, request_fp=cp.request_fingerprint(user_request)
     )
@@ -991,7 +998,7 @@ async def _run_loop(
     drop, so this happens at most once per loop; a second refusal raises.
     """
     trace = trace or NullTrace()
-    tools = sub_tools.tool_schemas()
+    tools = sub_tools.tool_schemas(**scratchpad_switches(session))
     default_cap = _output_token_cap(session)
     messages: list[dict] = [{"role": "user", "content": kickoff}]
 
@@ -1150,6 +1157,7 @@ async def _run_loop(
                     inp.get("path", ""),
                     inp["content"],
                     mode=inp.get("mode", "w"),
+                    policy=read_policy_of(getattr(session, "_scratchpads", None)),
                 )
                 msg = res["message"]
                 if not res.get("ok"):

@@ -785,8 +785,7 @@ anton/core/memory/                 LONG-TERM MEMORY (brain-mapped modules)
 anton/memory/                      LEGACY / ORTHOGONAL (not the brain-mapped memory system)
 ├── reconsolidator.py   needs_reconsolidation() + reconsolidate() — one-time format migration
 ├── manage.py           MemoryManage class — handlers for /memory and /setup > Memory, MEMORY_MODES dict
-├── history_store.py    HistoryStore — chat session persistence (transcripts on disk)
-├── store.py            SessionStore — session list / metadata (different from history_store)
+├── history_store.py    HistoryStore — chat session persistence (transcripts on disk), session list for /resume and `anton sessions`
 └── learnings.py        [legacy] LearningStore — pre-Hippocampus format, kept only for migration
 
 anton/core/llm/

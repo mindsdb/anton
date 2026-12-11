@@ -354,6 +354,21 @@ async def test_failures_come_back_as_messages_to_relay(status, body, headers, co
     assert phrase in str(caught.value)
 
 
+@pytest.mark.parametrize("detail, phrase", [
+    ("model_restricted", "restricted the model"),
+    ("zdr_restricted", "Zero data retention"),
+])
+async def test_a_gateway_model_rule_keeps_its_own_code(detail, phrase):
+    """An admin's rule and zero data retention each keep their code, and neither is retried."""
+    body = {"error": {"code": "permission_denied", "message": "refused", "deny_detail": detail}}
+    gateway = Gateway(status=403, body=body, headers={"X-MindsHub-Deny-Detail": detail})
+    with pytest.raises(images.ImageGenerationError) as caught:
+        await _client(gateway).generate_image(prompt="x")
+    assert caught.value.code == detail
+    assert phrase in str(caught.value)
+    assert th._IMAGE_FAILURE_REASONS[detail] == "image_unavailable"
+
+
 async def test_a_credits_refusal_tells_the_model_to_give_the_billing_link():
     """An image request never recalls the product skill, so the tool's message
     is all the model sees. Without these words, replies dropped the link and
@@ -722,13 +737,23 @@ def test_every_image_failure_reason_has_a_tier():
         assert th._IMAGE_FAILURE_REASONS[code] == "image_unavailable"
 
 
-def test_a_reference_image_over_20_mib_is_refused_unread(tmp_path, monkeypatch):
+@pytest.mark.parametrize("nofollow", [False, True])
+def test_a_reference_image_over_20_mib_is_refused_unread(tmp_path, monkeypatch, nofollow):
     big = tmp_path / "big.png"
     with big.open("wb") as handle:
         handle.truncate(20 * 1024 * 1024 + 1)
     monkeypatch.setattr(Path, "read_bytes", lambda self: pytest.fail("read"))
     with pytest.raises(ValueError, match="larger than 20 MiB"):
-        images.load_reference_image(big)
+        images.load_reference_image(big.resolve(), nofollow=nofollow)
+
+
+def test_confined_reference_read_uses_the_already_approved_path(tmp_path, monkeypatch):
+    path = (tmp_path / "reference.png").resolve()
+    data = b"\x89PNG\r\n\x1a\n" + bytes(24)
+    path.write_bytes(data)
+    with monkeypatch.context() as patch:
+        patch.setattr(images.os.path, "realpath", lambda *args, **kwargs: pytest.fail("resolved twice"))
+        assert images.load_reference_image(path, nofollow=True).data == data
 
 
 async def test_a_too_large_reference_uses_no_turn_image(tmp_path):

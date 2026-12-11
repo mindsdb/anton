@@ -477,6 +477,22 @@ def test_an_admin_model_restriction_names_itself_on_the_wire():
     )
 
 
+def test_a_zdr_restriction_names_itself_on_the_wire():
+    """As the admin rule: the host keys the ZDR card on the `TypeName:` prefix."""
+    body = {
+        "message": "Zero data retention is on, so the model 'latest:sonnet' is unavailable.",
+        "type": "permission_error",
+        "code": "permission_denied",
+        "deny_detail": "zdr_restricted",
+    }
+    events = _drive(_FakeSession(raise_on_stream=_mapped_denial(status=403, body=body)))
+    assert events[0]["kind"] == "turn_failed"
+    assert events[0]["error"] == (
+        "ZdrRestrictedError: Zero data retention is on for your organization, so the model "
+        "'latest:sonnet' isn't available. Choose another model in Settings."
+    )
+
+
 _RESET_AT = "2026-09-26T00:00:00Z"
 _RESET_AT_NORMALIZED = "2026-09-26T00:00:00+00:00"
 
@@ -574,6 +590,34 @@ def test_a_model_tier_stop_carries_its_required_tier_on_the_wire():
     assert events[0]["error"].startswith(
         "ModelNotInTierError: Server returned 403: your MindsHub plan does not cover this model; it needs Pro."
     )
+
+
+@pytest.mark.parametrize("status,body", [
+    pytest.param(429, {"code": "window_allowance_exhausted", "window": "5h"}, id="window"),
+    pytest.param(403, {"code": "model_not_in_tier", "required_tier": "pro"}, id="tier"),
+])
+def test_a_plan_stop_with_balance_use_off_carries_it_on_the_wire(status, body):
+    """cowork-server reads `balance_use` beside `error` to point the card at the setting."""
+    events = _drive(_FakeSession(raise_on_stream=_mapped_denial(
+        status=status, body={**body, "balance_use": "off"},
+    )))
+    assert events[0]["kind"] == "turn_failed"
+    assert events[0]["balance_use"] == "off"
+    assert "turn on balance use at" in events[0]["error"].lower()
+
+
+def test_a_constructed_plan_stop_with_balance_use_off_carries_it_on_the_wire():
+    stop = ModelNotInTierError(
+        "denied", reason="model_not_in_tier", status_code=403,
+        required_tier="pro", balance_use="off",
+    )
+    events = _drive(_FakeSession(raise_on_stream=stop))
+    assert events == [{
+        "kind": "turn_failed",
+        "error": "ModelNotInTierError: denied",
+        "required_tier": "pro",
+        "balance_use": "off",
+    }]
 
 
 @pytest.mark.parametrize("stop", [
