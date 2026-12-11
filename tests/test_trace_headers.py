@@ -252,3 +252,34 @@ def test_fusion_headers_emit_explicit_subpipeline_datasources_and_turn():
 
     # Round-trip serialization preserves has_datasources
     assert trace_context_from_json(trace_context_to_json(ctx)) == ctx
+
+
+def test_coding_role_maps_to_coding_other_and_unknown_datasources_are_omitted():
+    hdrs = None
+    tok = set_trace_context(TraceContext(session_id="s", turn_id=2))
+    try:
+        with call_role("coding"):
+            hdrs = _provider()._build_trace_headers()
+    finally:
+        reset_trace_context(tok)
+    assert hdrs["X-Fusion-Subpipeline"] == "coding_other"
+    assert "X-Fusion-Has-Datasources" not in hdrs
+
+
+def test_vault_has_connections_is_none_when_unknown():
+    from anton.core.session import _vault_has_connections
+
+    class _Vault:
+        def __init__(self, conns=None, exc=None):
+            self.conns, self.exc = conns, exc
+
+        def list_connections(self):
+            if self.exc:
+                raise self.exc
+            return self.conns
+
+    assert _vault_has_connections(None) is None
+    assert _vault_has_connections(_Vault(exc=OSError("unreadable"))) is None
+    assert _vault_has_connections(_Vault(conns=[])) is False
+    assert _vault_has_connections(_Vault(conns=[{"name": "pg"}])) is True
+

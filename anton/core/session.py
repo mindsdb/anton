@@ -2180,6 +2180,16 @@ class ChatSessionConfig:
     artifact_staging_root: "Path | None" = None
 
 
+def _vault_has_connections(vault) -> bool | None:
+    """Whether the vault holds a connection; None when there is no vault or it can't be read."""
+    if vault is None:
+        return None
+    try:
+        return bool(vault.list_connections())
+    except Exception:
+        return None
+
+
 class ChatSession:
     """Manages a multi-turn conversation with tool-call delegation."""
 
@@ -6834,12 +6844,6 @@ class ChatSession:
         # inside this turn via tools / scratchpad) to the right session.
         # Tasks spawned during the turn inherit it. The end-of-turn memory
         # tasks start after it is reset, so they get it from `_background_context`.
-        _has_ds = False
-        if self._data_vault is not None:
-            try:
-                _has_ds = bool(self._data_vault.list_connections())
-            except Exception:
-                _has_ds = False
         _turn_trace = TraceContext(
             session_id=self._session_id,
             turn_id=turn_id if turn_id is not None else self._turn_count + 1,
@@ -6847,7 +6851,7 @@ class ChatSession:
             surface=self._surface,
             tags=tuple(trace_tags or ()),
             metadata=trace_metadata or None,
-            has_datasources=_has_ds,
+            has_datasources=_vault_has_connections(self._data_vault),
         )
         _trace_token = set_trace_context(_turn_trace)
 
