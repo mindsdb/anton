@@ -383,9 +383,7 @@ class ArtifactStore:
                 f"`display` must be one of {ARTIFACT_DISPLAYS} or None. Got: {display!r}."
             )
         if name is not _UNSET:
-            name = normalize_artifact_name(name)
-        if name is not _UNSET:
-            artifact.name = name
+            artifact.name = normalize_artifact_name(name)
         if primary is not _UNSET:
             artifact.primary = (
                 primary.strip() if isinstance(primary, str) and primary.strip() else None

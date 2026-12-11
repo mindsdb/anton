@@ -739,11 +739,11 @@ def publish(
                   {"mode": "website"} (+ "confirmed_by_owner": True).
                   When omitted, a bare `password=` is mapped to password mode.
                   See `build_access_payload` for the outbound shape.
-        title: The name the shared page shows instead of its `<title>`.
         access_version: Monotonic version bumped whenever the restricted list/
                   org flag changes, invalidating previously issued grants.
         artifact_key: Stable ``artifact/<uuid>`` identity shared by the draft,
                   every published version, and its comment threads.
+        title: The name the shared page shows instead of its `<title>`.
         vault: Credential store to resolve datasource secrets from. Defaults
                   to anton's local vault (`~/.anton/data_vault`); cowork-server
                   passes its own vault so published secrets match where the

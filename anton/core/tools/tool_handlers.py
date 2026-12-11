@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Callable, NamedTuple
 
 from anton.core.artifacts.geography import GeographyRequirement
 from anton.core.artifacts import geography_pages
+from anton.core.artifacts.store import normalize_artifact_name
 from anton.core.artifacts.page_copies import FULLSTACK_TYPES as _FULLSTACK_TYPES
 from anton.core.artifacts.page_copies import display_name as _display_name
 from anton.core.backends.base import Cell
@@ -1612,13 +1613,13 @@ async def handle_update_artifact_metadata(session: "ChatSession", tc_input: dict
             return SideEffectResult.failed(
                 "This is a doc: rename it with the doc tools' rename_doc op.", reason="doc_rename"
             )
-        kwargs["name"] = tc_input["name"]
+        try:
+            kwargs["name"] = normalize_artifact_name(tc_input["name"])
+        except ValueError as exc:
+            return SideEffectResult.failed(f"Error: {exc}", reason="invalid_name")
 
     earlier = store.open(slug) if "datasources" in kwargs else None
-    try:
-        artifact = store.update(slug, **kwargs)
-    except ValueError as exc:
-        return SideEffectResult.failed(f"Error: {exc}", reason="invalid_name")
+    artifact = store.update(slug, **kwargs)
     if artifact is None:
         return SideEffectResult.failed(
             f"Error: no artifact found for slug `{slug}`.", reason="artifact_not_found"

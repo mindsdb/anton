@@ -64,13 +64,15 @@ def _settings(root, workspace=None):
     )
 
 
-def _run(tmp_path, side_effects):
+def _run(tmp_path, side_effects, titles=None):
     f = _artifact(tmp_path)
     calls = []
     console_buf = io.StringIO()
 
     def fake_publish(path, **kw):
         calls.append(kw.get("report_id"))
+        if titles is not None:
+            titles.append(kw.get("title"))
         eff = side_effects[len(calls) - 1]
         if isinstance(eff, Exception):
             raise eff
@@ -90,6 +92,13 @@ def test_404_retries_without_report_id(tmp_path):
     out, calls, _ = _run(tmp_path, [err, {"report_id": "new-id", "view_url": "https://v/new"}])
     assert calls == ["old-id", None]
     assert "https://v/new" in out
+
+
+def test_publish_passes_the_artifact_name_as_title_on_both_attempts(tmp_path):
+    err = urllib.error.HTTPError("u", 404, "nf", {}, io.BytesIO(b"{}"))
+    titles: list = []
+    _run(tmp_path, [err, {"report_id": "new-id", "view_url": "https://v/new"}], titles=titles)
+    assert titles == ["Sales", "Sales"]
 
 
 def test_job_failed_404_does_not_retry(tmp_path):

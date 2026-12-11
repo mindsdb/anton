@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from unittest import mock
 from types import SimpleNamespace
 
 import pytest
@@ -674,7 +675,22 @@ async def test_update_artifact_refuses_a_blank_name(tmp_path):
     outcome = await handle_update_artifact_metadata(session, {"slug": slug, "name": "  "})
 
     assert outcome.ok is False
+    assert outcome.reason == "invalid_name"
     assert _metadata(tmp_path)["name"] == "Keep"
+
+
+async def test_update_artifact_does_not_report_other_value_errors_as_invalid_name(tmp_path):
+    session = _session(tmp_path)
+    await handle_create_artifact(session, {"name": "Keep", "description": "d", "type": "html-app"})
+    slug = next(tmp_path.iterdir()).name
+
+    with mock.patch.object(ArtifactStore, "update", side_effect=ValueError("boom")):
+        try:
+            outcome = await handle_update_artifact_metadata(session, {"slug": slug, "name": "Valid name"})
+        except ValueError:
+            return  # propagating is acceptable; mapping to invalid_name is not
+
+    assert outcome.reason != "invalid_name"
 
 
 @pytest.mark.parametrize("doc_by", ["primary", "file"])
@@ -690,6 +706,7 @@ async def test_update_artifact_does_not_rename_a_doc(tmp_path, doc_by):
     outcome = await handle_update_artifact_metadata(session, {"slug": folder.name, "name": "Renamed"})
 
     assert outcome.ok is False
+    assert outcome.reason == "doc_rename"
     assert "rename_doc" in outcome.content
     assert _metadata(tmp_path)["name"] == "Notes"
 

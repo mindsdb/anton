@@ -73,6 +73,29 @@ async def test_publish_passes_password_access(tmp_path):
     assert published["report.html"]["access_password"] == "hunter2"
 
 
+async def _publish_new(root, tmp_path, fake_publish):
+    async def fake_prompt_access(*a, **k):
+        return {"mode": "public"}
+
+    with mock.patch("anton.publisher.publish", fake_publish), \
+         mock.patch("anton.publish_access.prompt_access", side_effect=fake_prompt_access), \
+         mock.patch("webbrowser.open"):
+        await chat._handle_publish(Console(), _settings(root, tmp_path), file_arg="sales/report.html")
+
+
+@pytest.mark.asyncio
+async def test_publish_passes_the_artifact_name_as_title(tmp_path):
+    root = _make_artifact(tmp_path)
+    fake_publish = mock.Mock(return_value={
+        "view_url": "https://view.test/r/abc", "report_id": "abc", "md5": "m", "version": 1,
+    })
+
+    await _publish_new(root, tmp_path, fake_publish)
+
+    _, kwargs = fake_publish.call_args
+    assert kwargs["title"] == "Sales"
+
+
 # ---------------------------------------------------------------------------
 # Password hash kept owner-side, and the 409 for another owner
 # ---------------------------------------------------------------------------
