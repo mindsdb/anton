@@ -327,6 +327,8 @@ class ArtifactEditor:
 
     # ── the run ──────────────────────────────────────────────────────
 
+    # Unlabelled: the router already spots the quick-edit bar's diff calls by their tools,
+    # and the edit_artifact tool's calls stay on the session's model, as before.
     async def edit(self, task: str) -> Outcome:
         """Make the change ``task`` asks for. Never raises except on cancellation.
 

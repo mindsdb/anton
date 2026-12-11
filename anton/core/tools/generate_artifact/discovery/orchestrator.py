@@ -12,6 +12,8 @@ because two fields describing one thing drift apart silently.
 
 from __future__ import annotations
 
+from anton.core.llm.tracing import in_subpipeline
+
 from . import checkpoint as cp
 from . import engine
 from .brief import announce_brief, classify_feedback, draft_brief, redraw_brief, show_and_confirm
@@ -166,6 +168,7 @@ async def _run_act_first(state: PrdState, *, entry: str) -> str:
     )
 
 
+@in_subpipeline("artifact_discovery")
 async def run_discovery(state: PrdState, *, entry: str) -> str:
     """Phases A-C. Returns the pipeline stage reached, or `CANCELLED`.
 
