@@ -442,6 +442,7 @@ class ArtifactStore:
         datasources: list[DatasourceRef] | None = _UNSET,  # type: ignore[assignment]
         type: ArtifactType | None = _UNSET,  # type: ignore[assignment]  # noqa: A002 (shadows builtin `type` — matches `create()`'s existing param name below)
         display: ArtifactDisplay | None = _UNSET,  # type: ignore[assignment]
+        presentation: bool = _UNSET,  # type: ignore[assignment]
     ) -> Artifact | None:
         """Update mutable agent-supplied fields on an existing artifact.
 
@@ -488,6 +489,8 @@ class ArtifactStore:
             artifact.type = type
         if display is not _UNSET:
             artifact.display = display
+        if presentation is not _UNSET:
+            artifact.presentation = bool(presentation)
         artifact.updatedAt = _utc_now()
         self._save(artifact)
         return artifact

@@ -2791,3 +2791,61 @@ def test_every_failed_outcome_keeps_its_detail_in_the_result(tmp_path: Path, out
     trace = {row["node"]: row for row in orchestrator._result_shell(st)["trace"]}
 
     assert trace["some_step"]["detail"] == "what went wrong " * 30
+
+
+@pytest.mark.parametrize(
+    ("request_text", "is_fullstack", "deck"),
+    [
+        ("Make a 6-slide presentation on remote retrospectives", False, True),
+        ("A dashboard of last week's orders", False, False),
+        ("Make a presentation app with a backend", True, False),
+    ],
+)
+def test_finish_records_whether_the_build_was_a_deck(
+    tmp_path: Path, monkeypatch, request_text: str, is_fullstack: bool, deck: bool
+):
+    """A viewer offers deck exports only for an artifact metadata marks as a deck."""
+    from anton.core.tools import tool_handlers
+
+    store = ArtifactStore(tmp_path / "artifacts")
+    slug = store.create(name="Retro", description="d", type="html-app").slug
+    monkeypatch.setattr(tool_handlers, "resolve_artifact_store", lambda session: store)
+    st = _state(tmp_path, slug=slug, user_request=request_text, is_fullstack=is_fullstack)
+    orchestrator._finish(st)
+    assert store.read_metadata(slug).presentation is deck
+
+
+def test_finish_clears_the_deck_mark_when_a_deck_is_rebuilt_as_something_else(tmp_path: Path, monkeypatch):
+    from anton.core.tools import tool_handlers
+
+    store = ArtifactStore(tmp_path / "artifacts")
+    slug = store.create(name="Retro", description="d", type="html-app").slug
+    store.update(slug, presentation=True)
+    monkeypatch.setattr(tool_handlers, "resolve_artifact_store", lambda session: store)
+    orchestrator._finish(_state(tmp_path, slug=slug, user_request="Turn it into a sortable table"))
+    assert store.read_metadata(slug).presentation is False
+
+
+def test_an_edit_keeps_the_deck_mark(tmp_path: Path):
+    """edit_artifact changes files and records the turn; the mark survives both writes."""
+    store = ArtifactStore(tmp_path / "artifacts")
+    slug = store.create(name="Retro", description="d", type="html-app").slug
+    store.update(slug, presentation=True)
+    store.record_turn(
+        slug, conversation_id="c1", conversation_title="t", turn_index=2,
+        summary="Made the title bigger", files_touched=["index.html"],
+    )
+    store.update(slug, primary="index.html")
+    assert store.read_metadata(slug).presentation is True
+
+
+def test_metadata_written_before_the_deck_mark_loads_as_not_a_deck(tmp_path: Path):
+    import json
+
+    store = ArtifactStore(tmp_path / "artifacts")
+    slug = store.create(name="Old", description="d", type="html-app").slug
+    meta = store.folder_for(slug) / "metadata.json"
+    raw = json.loads(meta.read_text())
+    raw.pop("presentation", None)
+    meta.write_text(json.dumps(raw))
+    assert store.read_metadata(slug).presentation is False

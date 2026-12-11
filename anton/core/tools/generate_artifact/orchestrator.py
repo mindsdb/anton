@@ -1989,7 +1989,28 @@ def _brief_fields(state: GenState) -> dict:
     return {}
 
 
+def _mark_presentation(state: GenState) -> None:
+    """Record in metadata whether this build was a slide deck.
+
+    The same test that gave the build the deck rules and the deck check, so
+    the flag names what was built. Written on every successful build, so a
+    deck later rebuilt as something else loses it.
+    """
+    from anton.core.tools.tool_handlers import resolve_artifact_store
+
+    deck = not state.is_fullstack and is_presentation_request(
+        state.user_request, state.agent_understanding
+    )
+    store = resolve_artifact_store(state.session)
+    if store is None:
+        return
+    current = store.read_metadata(state.slug)
+    if current is not None and current.presentation != deck:
+        store.update(state.slug, presentation=deck)
+
+
 def _finish(state: GenState) -> dict:
+    _mark_presentation(state)
     _save_checkpoint(state, cp.STAGE_GENERATED)
     return {"status": "generated", **_result_shell(state, built=True), **_brief_fields(state)}
 
