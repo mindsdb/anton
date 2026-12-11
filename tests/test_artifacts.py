@@ -816,6 +816,37 @@ def test_update_primary(store: ArtifactStore):
     assert reloaded.primary == "main.html"
 
 
+def test_update_renames_without_moving_the_folder(store: ArtifactStore):
+    artifact = store.create(name="Usage — Sample Opening Slide", description="x", type="html-app")
+    updated = store.update(artifact.slug, name="  Product Usage\n Overview  ")
+    assert updated is not None
+    assert updated.name == "Product Usage Overview"
+    assert updated.slug == artifact.slug
+    assert store.folder_for(artifact.slug).is_dir()
+    assert store.open(artifact.slug).name == "Product Usage Overview"
+    assert "Product Usage Overview" in store.readme_path(artifact.slug).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("name", ["", "   ", "x" * 201])
+def test_update_refuses_a_blank_or_long_name_before_writing(store: ArtifactStore, name):
+    artifact = store.create(name="Keep", description="x", type="html-app")
+    with pytest.raises(ValueError):
+        store.update(artifact.slug, name=name)
+    assert store.open(artifact.slug).name == "Keep"
+
+
+@pytest.mark.parametrize("name", [None, 42, ["x"]])
+def test_update_refuses_a_name_that_is_not_a_string(store: ArtifactStore, name):
+    artifact = store.create(name="Keep", description="x", type="html-app")
+    with pytest.raises(ValueError, match="must be a string"):
+        store.update(artifact.slug, name=name)
+    assert store.open(artifact.slug).name == "Keep"
+
+
+def test_update_of_a_missing_slug_with_a_bad_name_is_none(store: ArtifactStore):
+    assert store.update("nope", name="") is None
+
+
 def test_update_primary_clears_with_none(store: ArtifactStore):
     artifact = store.create(
         name="X", description="x", type="html-app",

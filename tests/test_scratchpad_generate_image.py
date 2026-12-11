@@ -136,7 +136,7 @@ def host_env(monkeypatch):
     its own for the pad (the pad gets the coding credential the runtime sets)."""
     for name in ("ANTON_MINDS_API_KEY", "ANTON_MINDS_URL", "OPENAI_API_KEY", "OPENAI_BASE_URL",
                  "ANTON_OPENAI_API_KEY", "ANTON_OPENAI_BASE_URL", "ANTON_IMAGE_MODEL",
-                 "ANTON_SCRATCHPAD_IMAGE_MODEL", "ANTON_CLOUD_ARTIFACTS_ROOT"):
+                 "ANTON_SCRATCHPAD_IMAGE_MODEL", "ANTON_CLOUD_ARTIFACTS_ROOT", "ANTON_CLOUD_WORKSPACE_PATH"):
         monkeypatch.delenv(name, raising=False)
     return monkeypatch
 
@@ -261,6 +261,38 @@ async def test_on_a_cloud_pod_artifact_paths_go_to_the_mounted_artifacts_folder(
     assert not (workspace / ".anton" / "artifacts").exists()
     # Unset everywhere, endpoint not MindsHub: the built-in default.
     assert json.loads(gateway.requests[0][2])["model"] == "gpt-image-2.6-flare"
+
+
+async def test_on_a_read_only_mount_new_image_artifacts_go_to_the_staging_folder(tmp_path, host_env):
+    from tests._read_only_helpers import deny_writes
+
+    mount = tmp_path / "project-artifacts"
+    mount.mkdir()
+    workspace = tmp_path / "conversation"
+    workspace.mkdir()
+    host_env.setenv("ANTON_CLOUD_ARTIFACTS_ROOT", str(mount))
+    host_env.setenv("ANTON_CLOUD_WORKSPACE_PATH", str(workspace))
+    # The host decides staging from the mount; the pad itself writes for real.
+    deny_writes(host_env, mount)
+    staging = workspace.resolve() / ".anton" / "artifact-staging"
+    with _serving() as gateway, _turn():
+        pad = _pad(gateway, workspace, image_model=None)
+        await pad.start()
+        try:
+            cell = await pad.execute(
+                "import os\n"
+                "first = generate_image('a fox')\n"
+                "print(first)\n"
+                "slug = os.path.basename(os.path.dirname(first))\n"
+                "print(generate_image('a fox, framed', path=f'.anton/artifacts/{slug}/hero.png'))\n"
+            )
+        finally:
+            await pad.close()
+    assert cell.error is None, cell.error
+    default, hero = (Path(line) for line in cell.stdout.split())
+    assert default.parent.parent == staging
+    assert hero == default.parent / "hero.png"
+    assert list(mount.iterdir()) == []
 
 
 async def test_threads_racing_in_one_cell_cannot_pass_the_cap_together(tmp_path, host_env):

@@ -135,8 +135,8 @@ def check_pages(
         if requirement is None or not page.edited or page.size > size_limit:
             continue
         try:
-            html = read_bytes_nofollow(store.root / page.slug, page.path, limit=size_limit).decode("utf-8", errors="replace")
-        except OSError:
+            html = read_bytes_nofollow(store.folder_for(page.slug), page.path, limit=size_limit).decode("utf-8", errors="replace")
+        except (OSError, ValueError):
             continue
         findings[key] = check_geography(html, requirement)
     return findings

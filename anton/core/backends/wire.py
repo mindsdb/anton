@@ -52,6 +52,9 @@ IMAGE_MARKER = "__ANTON_IMAGE__"
 # The project's artifacts folder when it is not <workspace>/.anton/artifacts
 # (a cloud pod's mount), where generate_image() saves an image by default.
 ARTIFACTS_ROOT_ENV = "ANTON_SCRATCHPAD_ARTIFACTS_ROOT"
+# The conversation's staging folder when a cloud turn creates new artifacts
+# there: `.anton/artifacts/<slug>` of a slug staged there maps into it.
+ARTIFACTS_STAGING_ENV = "ANTON_SCRATCHPAD_ARTIFACTS_STAGING"
 # A cell's stdout limit, and how much more the worker sends for the parent to
 # scrub before it cuts, so a secret across the limit can still match whole.
 MAX_OUTPUT = 10_000

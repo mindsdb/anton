@@ -337,3 +337,56 @@ async def test_a_published_only_html_edit_still_asks_the_preview(tmp_path, monke
 
     assert asked == [slug]
     assert "The app's preview shows its published version" not in outcome.content
+
+
+def test_the_editor_sends_a_rename_to_update_artifact():
+    from anton.core.tools.edit_artifact import EDIT_ARTIFACT_PROMPT, EDIT_ARTIFACT_TOOL, RENAME_HINT
+    from anton.core.tools.tool_defs import LEAN_TOOL_DESCRIPTIONS
+
+    assert RENAME_HINT in EDIT_ARTIFACT_TOOL.description
+    assert RENAME_HINT in EDIT_ARTIFACT_PROMPT
+    assert "update_artifact" in LEAN_TOOL_DESCRIPTIONS["edit_artifact"]
+
+
+def test_every_artifacts_section_with_the_editor_names_the_rename():
+    from anton.core.llm import prompts
+    from anton.core.tools.edit_artifact import RENAME_HINT
+    from anton.core.llm.static_artifact_prompt import ARTIFACTS, ARTIFACTS_PUBLISHED_APPS, STATIC_ARTIFACTS
+
+    sections = [ARTIFACTS, STATIC_ARTIFACTS, prompts.ARTIFACTS_PROMPT, prompts.NO_DIRECT_REPORTS_ARTIFACTS_PROMPT,
+                prompts.STATIC_ARTIFACTS_PROMPT, prompts.NO_DIRECT_REPORTS_STATIC_ARTIFACTS_PROMPT,
+                ARTIFACTS_PUBLISHED_APPS, prompts.ARTIFACTS_PROMPT_PUBLISHED_APPS,
+                prompts.NO_DIRECT_REPORTS_ARTIFACTS_PROMPT_PUBLISHED_APPS]
+    for section in sections:
+        assert RENAME_HINT in route_section_to_editor(section)
+
+
+async def test_an_edit_of_a_staged_artifact_does_not_ask_the_preview(tmp_path, monkeypatch):
+    monkeypatch.delenv("ANTON_HTML_LINT_BROWSER", raising=False)
+    staging = tmp_path / "ws" / ".anton" / "artifact-staging"
+    store = ArtifactStore(tmp_path / "artifacts", staging_root=staging)
+    slug = store.create(name="Sales", description="sales page", type="html-app", primary="index.html").slug
+    (store.folder_for(slug) / "index.html").write_text(PAGE)
+    asked = []
+    session = _session(tmp_path, ScriptedLLM([reply(diff(COLOR_PATCH))]),
+                       _preview_checker=_recording_preview(asked), _artifact_staging_root=staging)
+
+    _, outcome = await _drive(session, {"slug": slug, "task": "make the heading navy"})
+
+    assert asked == []
+    assert isinstance(outcome, ToolOutcome) and outcome.ok is True
+    assert "color: navy" in (staging / slug / "index.html").read_text()
+
+
+async def test_an_edit_of_a_shared_artifact_still_asks_the_preview_in_a_staging_turn(tmp_path, monkeypatch):
+    monkeypatch.delenv("ANTON_HTML_LINT_BROWSER", raising=False)
+    store, slug = _artifact(tmp_path)
+    asked = []
+    session = _session(tmp_path, ScriptedLLM([reply(diff(COLOR_PATCH))]),
+                       _preview_checker=_recording_preview(asked),
+                       _artifact_staging_root=tmp_path / "ws" / ".anton" / "artifact-staging")
+
+    _, outcome = await _drive(session, {"slug": slug, "task": "make the heading navy"})
+
+    assert asked == [slug]
+    assert outcome.ok is True

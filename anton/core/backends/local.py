@@ -19,6 +19,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TextIO, TypeVar
 
+from anton.core.artifacts.staging import cloud_staging_root
 from anton.core.backends.base import ApiKeySupplier, Cell, ScratchpadRuntime, scrub_cell, stopped_line
 from anton.core.backends.seatbelt import SeatbeltSandbox, SeatbeltUnavailable
 from anton.core.backends.sandbox import (
@@ -36,6 +37,7 @@ from anton.core.backends.wire import (
     CELL_TOKEN_MARKER,
     CELL_TRACE_MARKER,
     ARTIFACTS_ROOT_ENV,
+    ARTIFACTS_STAGING_ENV,
     HEARTBEAT_MARKER,
     IMAGE_MARKER,
     IMAGE_MODEL_ENV,
@@ -542,6 +544,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         image_model: str | None = None,
         inherit_server_env: bool = False,
         seatbelt_sandbox: SeatbeltSandbox | None = None,
+        artifact_staging_root: Path | None = None,
         _venvs_base: Path | None = None,
     ) -> None:
         # The name becomes a folder the host deletes and recreates, so one that
@@ -589,6 +592,8 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         # The model the pad's generate_image() asks for; None lets the boot
         # script resolve it (`anton.core.llm.images.resolve_image_model`).
         self._image_model: str | None = image_model
+        # The session's staging folder; None reads it from this process's environment.
+        self._artifact_staging_root: Path | None = artifact_staging_root
         self._credential_path: Path | None = None
         self._credential_written: str | None = None
         # The Landlock policy every spawn of agent code runs under; None runs
@@ -1392,6 +1397,13 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
             env[ARTIFACTS_ROOT_ENV] = cloud_artifacts
         else:
             env.pop(ARTIFACTS_ROOT_ENV, None)
+        # From this process's environment, as the session decides it, so a
+        # project .env cannot point new artifacts elsewhere.
+        staging_root = self._artifact_staging_root or cloud_staging_root()
+        if staging_root is not None:
+            env[ARTIFACTS_STAGING_ENV] = str(staging_root)
+        else:
+            env.pop(ARTIFACTS_STAGING_ENV, None)
         # Set or cleared here, after the workspace overlay, so neither an
         # inherited value nor a project .env decides it.
         if self._internet_research_enabled:
@@ -2479,6 +2491,7 @@ def local_scratchpad_runtime_factory(
     image_model: str | None = None,
     inherit_server_env: bool = False,
     seatbelt_sandbox: SeatbeltSandbox | None = None,
+    artifact_staging_root: Path | None = None,
 ) -> ScratchpadRuntime:
     """Build a local pad; every keyword is ``LocalScratchpadRuntime``'s own."""
     return LocalScratchpadRuntime(
@@ -2502,4 +2515,5 @@ def local_scratchpad_runtime_factory(
         image_model=image_model,
         inherit_server_env=inherit_server_env,
         seatbelt_sandbox=seatbelt_sandbox,
+        artifact_staging_root=artifact_staging_root,
     )

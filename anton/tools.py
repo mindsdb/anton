@@ -598,7 +598,11 @@ async def handle_publish_or_preview(session: ChatSession, tc_input: dict) -> str
         ArtifactOwnedByOtherUserError,
         ArtifactShareOrgRequiredError,
         publish,
+        published_artifact_name,
     )
+
+    # The artifact's own page goes out under its name.
+    link_title = published_artifact_name(published_dir, published_key, [artifacts_root])
 
     if not settings.minds_api_key:
         console.print()
@@ -701,6 +705,7 @@ async def handle_publish_or_preview(session: ChatSession, tc_input: dict) -> str
                 pwd_version=pwd_version,
                 access_version=access_version,
                 previous_access=prev,
+                title=link_title,
             )
         except ArtifactOwnedByOtherUserError as e:
             console.print(f"  [anton.error]{e}[/]")
@@ -729,6 +734,7 @@ async def handle_publish_or_preview(session: ChatSession, tc_input: dict) -> str
                         access=eff_access,
                         pwd_version=pwd_version,
                         access_version=access_version,
+                        title=link_title,
                     )
                 except ArtifactShareOrgRequiredError as e2:
                     return _share_org_refused(console, e2)
