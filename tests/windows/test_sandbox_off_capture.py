@@ -270,7 +270,7 @@ async def test_the_verifier_checks_get_the_agent_code_environment(tmp_path, monk
         scratchpad_pool=_VerifierPool("/venv/bin/python", cli=cli), slug="x", artifact_path=artifact
     )
 
-    pythonpath = str(Path(tempfile.gettempdir()) / "anton_state_pp")
+    pythonpath = str(backend_launcher._private_state_root())
     assert calls == [
         (
             ("/venv/bin/python", "-I", "-B", "-X", "utf8", "-c", verifiers._SYNTAX_CHECK_SCRIPT),
@@ -328,7 +328,7 @@ async def test_the_backend_launch_gets_the_agent_code_environment(tmp_path, monk
     env.update(
         FROM_DOTENV="1",
         DS_PG_MAIN__PASSWORD="artifact-ds",
-        PYTHONPATH=str(Path(tempfile.gettempdir()) / "anton_state_pp"),
+        PYTHONPATH=str(backend_launcher._private_state_root()),
         PYTHONDONTWRITEBYTECODE="1",
     )
     assert set(kwargs) == {"cwd", "stdout", "stderr", "stdin", "preexec_fn", "env"}

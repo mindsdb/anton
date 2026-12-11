@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import urllib.error
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -269,10 +270,27 @@ class LocalDataVault:
             # Stable order so the on-disk JSON diffs cleanly across
             # updates that don't change the secret-set membership.
             data["secure_keys"] = sorted(set(secure_keys))
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        tmp.chmod(0o600)
-        tmp.replace(path)
+        # Create a unique temp file with 0o600 permissions BEFORE writing
+        # secret bytes so concurrent saves never collide and secrets are never
+        # exposed with default umask permissions.
+        tmp = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        payload = json.dumps(data, indent=2)
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(payload)
+                    f.flush()
+            except BaseException:
+                raise
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
         return path
 
     def load(self, engine: str, name: str) -> dict[str, str] | None:
@@ -327,7 +345,7 @@ class LocalDataVault:
             return []
         results: list[dict[str, str]] = []
         for path in sorted(self._dir.iterdir()):
-            if not path.is_file():
+            if not path.is_file() or path.name.startswith(".") or path.suffix == ".tmp":
                 continue
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
@@ -460,6 +478,11 @@ class TurnKeyDataVault:
         # (e.g. system-prompt building) — one token fetch per connection,
         # not one per call.
         self._cache: dict[tuple[str, str], dict[str, str] | None] = {}
+        self._last_failure_transient = False
+        # Connections whose last fetch failed transiently (5xx/timeout/network).
+        # Held unavailable until retry_transient_failures() so credentials only
+        # ever appear where the turn's scrub map is rebuilt from them.
+        self._transient_failed: set[tuple[str, str]] = set()
 
     def list_connections(self) -> list[dict[str, str]]:
         """Return [{engine, name, created_at}] — created_at is unknown here,
@@ -528,13 +551,37 @@ class TurnKeyDataVault:
         pre-clear credentials."""
         _sweep_ds_env_vars()
         self._cache.clear()
+        self._transient_failed.clear()
+
+    def retry_transient_failures(self) -> None:
+        """Allow connections that failed transiently to be fetched again.
+
+        Called when the turn's DS registries and scrub map are rebuilt, so a
+        credential fetched after an auth outage is registered for scrubbing in
+        the same step that first reads it."""
+        self._transient_failed.clear()
 
     def _fetch(self, engine: str, name: str) -> dict[str, str] | None:
         cache_key = (engine, name)
         if cache_key in self._cache:
             return self._cache[cache_key]
+        if cache_key in self._transient_failed:
+            return None
+        self._last_failure_transient = False
         fields = self._fetch_uncached(engine, name)
-        self._cache[cache_key] = fields
+        if fields is not None:
+            self._cache[cache_key] = fields
+        elif self._last_failure_transient:
+            # Transient 5xx/timeout/network error: not cached as a permanent
+            # miss, but not retried on every call either (a hung auth service
+            # would stall each lookup for the full timeout). It is retried when
+            # the turn's registries are rebuilt, which also rebuilds the scrub
+            # map from whatever the retry returns; retrying anywhere else could
+            # hand a credential to a pad that output scrubbing never learned.
+            self._transient_failed.add(cache_key)
+        else:
+            # Stable failure (401/403, not listed, malformed response).
+            self._cache[cache_key] = None
         return fields
 
     def _fetch_uncached(self, engine: str, name: str) -> dict[str, str] | None:
@@ -564,9 +611,11 @@ class TurnKeyDataVault:
                 logger.info("connector %s/%s needs reconnecting (auth returned HTTP %s)", engine, name, e.code)
             else:
                 logger.warning("turn-key token fetch failed for %s/%s: HTTP %s", engine, name, e.code)
+                self._last_failure_transient = e.code >= 500 or e.code in (408, 429)
             return None
         except Exception:
             logger.warning("turn-key token fetch failed for %s/%s", engine, name, exc_info=True)
+            self._last_failure_transient = True
             return None
 
         try:

@@ -297,3 +297,16 @@ def test_a_non_mcp_connection_keeps_its_token_in_the_env(vault: LocalDataVault) 
         secure_keys=["access_token"],
     )
     assert vault.env_for("hubspot", "acme") == {"DS_HUBSPOT_ACME__ACCESS_TOKEN": "pat-na1-x"}
+
+
+def test_local_data_vault_ignores_tmp_and_uses_0600_unique_temp(tmp_path) -> None:
+    import sys
+
+    vault = LocalDataVault(tmp_path / "vault")
+    p = vault.save("postgres", "prod", {"password": "s3cr3t"})
+    if sys.platform != "win32":
+        assert (p.stat().st_mode & 0o777) == 0o600
+    (tmp_path / "vault" / ".stray.tmp").write_text('{"engine":"x","name":"y"}', encoding="utf-8")
+    (tmp_path / "vault" / "other.tmp").write_text('{"engine":"x","name":"z"}', encoding="utf-8")
+    conns = vault.list_connections()
+    assert [(c["engine"], c["name"]) for c in conns] == [("postgres", "prod")]
