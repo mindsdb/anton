@@ -29,6 +29,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import warnings
 import uuid
 import xml.etree.ElementTree as ET
 from typing import TYPE_CHECKING, Any
@@ -85,6 +86,7 @@ MEM_CHECKPOINT_MAX_ELAPSED_FRACTION = 0.75
 NO_PROGRESS_SPIN_TRIGGER = 14
 NO_PROGRESS_SPIN_COOLDOWN = 8
 NO_PROGRESS_SPIN_MAX_NUDGES = 2
+NO_PROGRESS_HARD_FINALIZE_TRIGGER = 28
 CYCLIC_LOOP_MAX_NUDGES = 2
 
 # Legitimately 0-byte manifest/sentinel files exempted from empty_deliverable holds.
@@ -105,7 +107,8 @@ _ALLOWED_EMPTY_FILENAMES = frozenset({
 QA_BASE_DIR = Path("/tmp/.anton_qa_base")
 QA_SNAP_DIR = Path("/tmp/.anton_qa_snap")
 QA_TEST_PREFIX = ".anton_qa_test"
-QA_MIN_TOOL_ROUNDS = 6
+QA_MIN_TOOL_ROUNDS = 28
+QA_MIN_PEAK_PROMPT_TOKENS = 35_000
 QA_MAX_ELAPSED_FRACTION = 0.70
 QA_MIN_REMAINING_S = 180.0
 QA_MIN_BUDGET_S = 15.0
@@ -730,6 +733,7 @@ class SweBashState:
     rounds_since_progress: int = 0
     no_progress_nudge_count: int = 0
     last_no_progress_round: int = -100
+    force_text_exit: bool = False
     # Working-memory checkpoints (R35/R65 under 75% clock)
     mem_checkpoints_emitted: set[int] = field(default_factory=set)
     # Fact-gate & prepare_finish trackers
@@ -775,6 +779,7 @@ class SweBashState:
         self.rounds_since_progress = 0
         self.no_progress_nudge_count = 0
         self.last_no_progress_round = -100
+        self.force_text_exit = False
         self.mem_checkpoints_emitted.clear()
         self.last_bash_rc = None
         self.last_bash_command = ""
@@ -812,7 +817,23 @@ class SweBashState:
         if not ok:
             return
 
+    def _is_tmp_scratch_path(self, path: str) -> bool:
+        p = (path or "").strip()
+        if not p:
+            return False
+        try:
+            resolved = Path(p).resolve()
+            ws = self.initial_cwd.resolve()
+            if resolved == ws or ws in resolved.parents:
+                return False
+        except OSError:
+            pass
+        return p == "/tmp" or p.startswith("/tmp/") or p.startswith("/var/tmp/")
+
     def record_file_edit(self, path: str) -> None:
+        if self._is_tmp_scratch_path(path):
+            self.rounds_since_progress += 1
+            return
         self.has_unverified_edit = True
         self.rounds_since_progress = 0
         if path and path not in self.unverified_edit_paths:
@@ -848,13 +869,19 @@ class SweBashState:
             if not readonly:
                 self.consecutive_nonzero_exits = 0
                 self.next_streak_trigger = NONZERO_EXIT_STREAK_TRIGGER
-            if pure_write:
+            _tmp_only_write = bool(
+                re.search(r"(?:>>?\s*['\"]?/tmp/|\btee\s+(?:-a\s+)?['\"]?/tmp/)", command)
+                and not re.search(r"(?:>>?\s*['\"]?(?!/tmp/|/dev/null)[A-Za-z0-9_./~-])", command)
+            )
+            if pure_write and not _tmp_only_write:
                 self.has_unverified_edit = True
                 self.rounds_since_progress = 0
+            elif pure_write and _tmp_only_write:
+                self.rounds_since_progress += 1
             else:
                 self.has_unverified_edit = False
                 self.unverified_edit_paths.clear()
-                if readonly or seen_before:
+                if readonly or seen_before or _tmp_only_write:
                     self.rounds_since_progress += 1
                 elif ">" in command or "<<" in command or any(
                     tok in command
@@ -1029,6 +1056,22 @@ class SweBashState:
                     )
                     _log_pacing_event("cyclic_loop", round=turn_rounds, cycle_len=cycle_k)
                 elif (
+                    self.rounds_since_progress >= NO_PROGRESS_HARD_FINALIZE_TRIGGER
+                    and self.no_progress_nudge_count >= NO_PROGRESS_SPIN_MAX_NUDGES
+                    and not self.force_text_exit
+                ):
+                    self.force_text_exit = True
+                    notes.append(
+                        f"[FINALIZE: {self.rounds_since_progress} consecutive tool calls occurred without "
+                        "any workspace file edit or build update. Tool calling is now closed; reply directly "
+                        "in plain text with your concise final summary of what is verified on disk.]"
+                    )
+                    _log_pacing_event(
+                        "spin_force_finalize",
+                        round=turn_rounds,
+                        spin_rounds=self.rounds_since_progress,
+                    )
+                elif (
                     self.rounds_since_progress >= NO_PROGRESS_SPIN_TRIGGER
                     and self.no_progress_nudge_count < NO_PROGRESS_SPIN_MAX_NUDGES
                     and (turn_rounds - self.last_no_progress_round) >= NO_PROGRESS_SPIN_COOLDOWN
@@ -1036,10 +1079,11 @@ class SweBashState:
                     self.no_progress_nudge_count += 1
                     self.last_no_progress_round = turn_rounds
                     notes.append(
-                        f"[Loop breaker: {self.rounds_since_progress} consecutive bash calls without "
+                        f"[Loop breaker: {self.rounds_since_progress} consecutive tool calls without "
                         "saving any workspace file edit or build update. Stop spinning on repeated "
-                        "checks: write a concrete fix to the deliverable file(s), verify end-to-end, "
-                        "and call `prepare_finish`.]"
+                        "checks: either apply a concrete fix to the deliverable file(s) and verify it, "
+                        "or if all requirements are already verified, stop calling tools and reply "
+                        "directly in plain text with your final summary.]"
                     )
                     _log_pacing_event(
                         "no_progress_spin",
@@ -3197,16 +3241,72 @@ def extract_required_deliverable_paths(instruction: str, workspace: Path) -> lis
     return found
 
 
+def _find_git_root(path: Path) -> Path | None:
+    cur = path.parent if path.is_file() else path
+    for _ in range(12):
+        if (cur / ".git").exists():
+            return cur
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return None
+
+
+def _git_dirty_paths(repo_root: Path) -> set[Path] | None:
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(repo_root), "status", "--porcelain", "-z", "-uall"],
+            capture_output=True,
+            timeout=3,
+        )
+        if res.returncode != 0:
+            return None
+        dirty: set[Path] = set()
+        raw_items = res.stdout.split(b"\x00")
+        i = 0
+        while i < len(raw_items):
+            entry = raw_items[i]
+            i += 1
+            if len(entry) < 4:
+                continue
+            code = entry[:2]
+            rel = entry[3:].decode("utf-8", errors="surrogateescape")
+            if rel:
+                dirty.add((repo_root / rel).resolve())
+            if code[:1] in (b"R", b"C") and i < len(raw_items):
+                i += 1
+        return dirty
+    except Exception:
+        return None
+
+
 def check_modified_file_syntax(paths: list[Path]) -> list[str]:
-    """Validate syntax of modified/added `.py`, `.json`, `.xml`, and `.sh` files."""
+    """Validate syntax of agent-authored/dirty `.py`, `.json`, `.xml`, and `.sh` files."""
     errors: list[str] = []
     bash_exe = _bash_executable()
+    git_dirty_cache: dict[Path, set[Path] | None] = {}
+    candidates: list[Path] = []
     for p in paths:
         if not p.is_file() or p.is_symlink():
             continue
         ext = p.suffix.lower()
         if ext not in (".py", ".json", ".xml", ".sh"):
             continue
+        resolved = p.resolve()
+        git_root = _find_git_root(resolved)
+        if git_root is not None:
+            if git_root not in git_dirty_cache:
+                git_dirty_cache[git_root] = _git_dirty_paths(git_root)
+            dirty = git_dirty_cache[git_root]
+            if dirty is not None and resolved not in dirty:
+                continue
+        candidates.append(p)
+
+    if len(candidates) > 25:
+        return errors
+
+    for p in candidates:
+        ext = p.suffix.lower()
         try:
             st = p.stat()
             if st.st_size == 0 or st.st_size > _MAX_SYNTAX_CHECK_BYTES:
@@ -3217,7 +3317,9 @@ def check_modified_file_syntax(paths: list[Path]) -> list[str]:
         if ext == ".py":
             try:
                 text = raw.decode("utf-8")
-                compile(text, str(p), "exec")
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", SyntaxWarning)
+                    compile(text, str(p), "exec")
             except (UnicodeDecodeError, SyntaxError, ValueError) as exc:
                 errors.append(f"Python syntax error in {p}: {exc}")
         elif ext == ".json":
@@ -3371,13 +3473,16 @@ def should_run_swe_qa_breaker(
     budget_s: float,
     has_prompt: bool,
     has_modified_files: bool = False,
+    peak_prompt_tokens: int = 0,
 ) -> tuple[bool, str]:
     if qa_runs >= QA_MAX_RUNS:
         return False, "already_ran"
     if not has_prompt:
         return False, "missing_prompt"
-    if turn_rounds < QA_MIN_TOOL_ROUNDS and not (has_modified_files and turn_rounds >= 1):
-        return False, "below_min_rounds"
+    if not has_modified_files:
+        return False, "no_modified_files"
+    if turn_rounds < QA_MIN_TOOL_ROUNDS and peak_prompt_tokens < QA_MIN_PEAK_PROMPT_TOKENS:
+        return False, "below_min_complexity"
     if budget_s > 0.0 and elapsed_s is not None:
         if elapsed_s >= QA_MAX_ELAPSED_FRACTION * budget_s:
             return False, "elapsed_over_70pct"
@@ -3590,7 +3695,7 @@ def build_swe_system_prompt(working_dir: Path | str) -> str:
         "streaming/line-by-line processing, compiled/vectorized code, and parallel builds (`-j$(nproc)`). "
         "Validate on small cases, benchmark realistic sizes, and poll actively instead of long blind sleeps.\n"
         "5. Non-interactive discipline: Never run interactive TTY commands (`vim`, `less`, `top`, bare REPLs). "
-        "Use `edit_file`, quoted heredocs (`cat <<'EOF' > path`), or batch Ex mode (`-Es`) if required. "
+        "Use `edit_file` or quoted heredocs (`cat <<'EOF' > path`). "
         "For daemons/servers, redirect stdio "
         "(`cmd >/tmp/srv.log 2>&1 </dev/null &`), verify readiness, and stop temporary test servers before "
         "finishing unless required to stay up.\n"
@@ -3600,6 +3705,7 @@ def build_swe_system_prompt(working_dir: Path | str) -> str:
         "fresh invocation (paths, exit codes, schemas, precision/tolerances, edge cases, permissions) "
         "and remove temporary workspace scratch files.\n\n"
         "RESPONSE\n"
-        "Once all requirements are implemented and verified, call `prepare_finish(verify_command, summary)` "
-        "to verify deliverables on disk and conclude immediately with your concise summary."
+        "Once all requirements are implemented and verified, either call `prepare_finish(verify_command, summary)` "
+        "to verify deliverables and conclude immediately, or reply directly in plain text with a concise final "
+        "summary. Never run placeholder `echo`/`true` commands to trigger completion."
     )

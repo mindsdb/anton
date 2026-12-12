@@ -2179,6 +2179,8 @@ class ChatSessionConfig:
     # Strictly gated headless SWE mini-bash mode (ANTON_SWE_MODE=1): replaces
     # the Cowork prompt, scratchpad/artifact tools, and completion verifier with
     # native bash + read_image and a concise SWE prompt. Off by default.
+    scheduled_run: bool = field(default=False, kw_only=True)
+    seatbelt_sandbox: Any = None
     swe_mode: bool = False
 
 
@@ -2348,6 +2350,7 @@ class ChatSession:
         self._mcp_sessions = list(config.mcp_sessions)
         self._extra_tools = config.tools
         self._tool_allowlist = config.tool_allowlist
+        self._scheduled_run = bool(config.scheduled_run)
         self._swe_mode = bool(config.swe_mode)
         if self._swe_mode:
             from anton.core.tools.swe_bash import SWE_COMPACTION_MAX_TOKENS, SweBashState
@@ -3626,6 +3629,7 @@ class ChatSession:
             budget_s=budget_s,
             has_prompt=bool(orig_prompt.strip()),
             has_modified_files=has_mod,
+            peak_prompt_tokens=peak_pt,
         )
         if not should_run:
             log_swe_qa_event(
@@ -9480,6 +9484,12 @@ class ChatSession:
                     tools = without_scratchpad(tools)
                 if repeated_tools:
                     tools = without_tools(tools, repeated_tools)
+                if (
+                    getattr(self, "_swe_mode", False)
+                    and self._swe_bash_state is not None
+                    and getattr(self._swe_bash_state, "force_text_exit", False)
+                ):
+                    tools = []
 
                 # Signal that tools are done and LLM is now reasoning
                 _reasoning_t0 = _time.monotonic()

@@ -198,3 +198,84 @@ def test_anton_common_model_id_preserves_org_namespaces():
     assert ac.model_id(empty, "meta-models/muse-spark-open") == "meta-models/muse-spark-open"
     assert ac.model_id(empty, "accounts/fireworks/models/kimi-k3") == "accounts/fireworks/models/kimi-k3"
     assert ac.model_id(lambda k: "custom-override" if k == "ANTON_FH_MODEL" else None, "openai/kimi-k3") == "custom-override"
+
+
+def test_v31_spin_force_finalize_and_tmp_edit_exemption(tmp_path):
+    from anton.core.tools.swe_bash import SweBashState
+
+    st = SweBashState(cwd=tmp_path, initial_cwd=tmp_path)
+    st.reset_turn_pacing(started_monotonic=0.0)
+    # Editing /tmp scratch scripts and echoing placeholders must NOT reset progress
+    for r in range(1, 35):
+        if r % 5 == 0:
+            st.record_file_edit("/tmp/verify_final.sh")
+        else:
+            st.record_bash_execution(f'echo "ready {r}"', 0, f"ready {r}")
+        notes = st.collect_pacing_notes(turn_rounds=r, now=float(r), started_monotonic=0.0)
+        if st.force_text_exit:
+            assert any("FINALIZE" in n for n in notes)
+            assert r <= 30, f"Expected hard finalize by round 30, got {r}"
+            break
+    assert st.force_text_exit is True
+    # A real workspace edit resets rounds_since_progress
+    st.reset_turn_pacing(started_monotonic=0.0)
+    for r in range(1, 10):
+        st.record_bash_execution(f'echo "check {r}"', 0, f"check {r}")
+    assert st.rounds_since_progress == 9
+    st.record_file_edit(str(tmp_path / "solution.py"))
+    assert st.rounds_since_progress == 0
+    assert st.has_unverified_edit is True
+
+
+def test_v31_syntax_check_skips_untouched_cloned_git_files(tmp_path):
+    import subprocess
+    from anton.core.tools.swe_bash import check_modified_file_syntax
+
+    repo = tmp_path / "upstream_repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "t@e.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "t"], cwd=repo, check=True)
+    py2 = repo / "legacy_py2.py"
+    py2.write_text("print 'hello py2'\n", encoding="utf-8")
+    subprocess.run(["git", "add", "legacy_py2.py"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+
+    # Untouched tracked py2 file must be skipped (e.g. after git checkout)
+    assert check_modified_file_syntax([py2]) == []
+
+    # Agent-created broken .py file inside the same repo MUST still be caught
+    agent_py = repo / "agent_script.py"
+    agent_py.write_text("def broken(:\n    pass\n", encoding="utf-8")
+    errs = check_modified_file_syntax([py2, agent_py])
+    assert len(errs) == 1 and "agent_script.py" in errs[0]
+
+
+def test_v31_qa_breaker_gates_out_trivial_lite_runs():
+    from anton.core.tools.swe_bash import should_run_swe_qa_breaker
+
+    # Short/Lite runs (<28 rounds and <35K peak prompt) skip Blind QA cleanly
+    ok, reason = should_run_swe_qa_breaker(
+        qa_runs=0, turn_rounds=18, elapsed_s=120.0, budget_s=900.0,
+        has_prompt=True, has_modified_files=True, peak_prompt_tokens=15_000,
+    )
+    assert (ok, reason) == (False, "below_min_complexity")
+
+    # Deep runs (>=28 rounds OR >=35K peak prompt) with modified files trigger Blind QA
+    ok2, reason2 = should_run_swe_qa_breaker(
+        qa_runs=0, turn_rounds=28, elapsed_s=300.0, budget_s=1800.0,
+        has_prompt=True, has_modified_files=True, peak_prompt_tokens=20_000,
+    )
+    assert (ok2, reason2) == (True, "")
+
+    ok3, reason3 = should_run_swe_qa_breaker(
+        qa_runs=0, turn_rounds=16, elapsed_s=300.0, budget_s=1800.0,
+        has_prompt=True, has_modified_files=True, peak_prompt_tokens=40_000,
+    )
+    assert (ok3, reason3) == (True, "")
+
+
+def test_v31_cowork_scheduled_run_and_lazy_import_compat():
+    import anton.core.session as s
+    assert "scheduled_run" in s.ChatSessionConfig.__dataclass_fields__
+    assert "seatbelt_sandbox" in s.ChatSessionConfig.__dataclass_fields__
