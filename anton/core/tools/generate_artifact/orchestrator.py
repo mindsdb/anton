@@ -420,13 +420,13 @@ async def _data_phase(state: GenState) -> str | None:
             # Every cell the fetch tried would have needed the user's
             # approval, and the page builder only reads: the next fetch
             # would be refused the same way.
-            state.record("fetch_data_sample", "refused_read_only", fetched.notes[:200])
+            state.record("fetch_data_sample", "refused_read_only", fetched.notes)
             state.error = _read_only_stop(state=state, reasoning=last_reasoning, required=last_required)
             return state.error
         if not fetched.ok:
             # The sources stay unverified; the next iteration reads the
             # failure in the notes.
-            state.record("fetch_data_sample", "fail", fetched.notes[:200])
+            state.record("fetch_data_sample", "fail", fetched.notes)
             continue
         state.record("fetch_data_sample", "done", fetched.notes[:200])
         fetched_ok = True
@@ -1846,6 +1846,13 @@ def with_skipped_steps(
     return result
 
 
+# Outcomes where a step went wrong; only their detail goes back to the agent, for the repair.
+_STEP_FAILURES = frozenset({
+    "fail", "failed", "error", "no", "nothing_missing_rejected", "refused_read_only",
+    "stopped_over_budget", "truncated", "unconfirmed",
+})
+
+
 def _result_shell(state: GenState, *, built: bool = False) -> dict:
     """The fields a generated, not-launched or budget-stopped result
     carries. `built` is true only for a result that built a page
@@ -1871,8 +1878,8 @@ def _result_shell(state: GenState, *, built: bool = False) -> dict:
                 "node": s.node,
                 "outcome": s.outcome,
                 **(
-                    {"detail": s.detail[:200]}
-                    if s.detail and s.outcome not in ("done", "ok", "skipped")
+                    {"detail": s.detail}
+                    if s.detail and s.outcome in _STEP_FAILURES
                     else {}
                 ),
             }

@@ -19,3 +19,14 @@ def test_output_already_cut_keeps_its_note_after_scrubbing_shortened_it():
     assert result.count(TRUNCATION_PREFIX) == 1
     assert "30000 chars total" in result
     assert "(cwd is the project folder)" in result
+
+
+def test_output_already_cut_reaches_the_model_whole():
+    """The backend's cut and its note stand; nothing is cut a second time."""
+    body = "".join(f"row {i}: value {i * 7}\n" for i in range(500))[:9_900]
+    stdout = body + truncation_note(30_000)
+
+    result = format_cell_result(Cell(code="x", stdout=stdout, stderr="", error=None))
+
+    assert body in result
+    assert result.count(TRUNCATION_PREFIX) == 1

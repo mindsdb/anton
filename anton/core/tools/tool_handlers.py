@@ -2815,7 +2815,19 @@ async def handle_list_artifacts(
         fields = [name for name in requested if name != "slug"]
 
     if keys:
+        from anton.core.tools.edit_artifact import named
+
         artifacts, unmatched = store.find(keys)
+        # Agents search by the title they were given, so a key that names no slug or id is tried as a
+        # name, the way edit_artifact resolves it. Every candidate is returned for the agent to choose.
+        by_slug = {artifact.slug: artifact for artifact in artifacts}
+        for key in list(unmatched):
+            hits, _ = named(store, key)
+            if hits:
+                unmatched.remove(key)
+            for hit in hits:
+                by_slug.setdefault(hit.slug, store.open(hit.slug))
+        artifacts = sorted(by_slug.values(), key=lambda a: a.updatedAt, reverse=True)
     else:
         artifacts, unmatched = store.list(), []
     root = Path(store.root).absolute()
@@ -3411,6 +3423,7 @@ _IMAGE_FAILURE_REASONS = {
     "unsupported_model_kind": "image_unavailable",
     "model_not_found": "image_unavailable",
     "model_restricted": "image_unavailable",
+    "zdr_restricted": "image_unavailable",
     "model_access_denied": "image_unavailable",
     "model_disabled": "image_unavailable",
     "wallet_empty": "image_unavailable",

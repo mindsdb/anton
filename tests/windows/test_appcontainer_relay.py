@@ -181,6 +181,11 @@ def test_killing_the_launcher_ends_the_backend_and_closes_the_port(sandbox):
     launcher.kill()
     launcher.wait()
 
+    # Windows can still accept on the port for a moment while the killed
+    # backend's sockets are torn down, so give it the same grace as the process.
+    deadline = time.time() + 10
+    while accepts(public) and time.time() < deadline:
+        time.sleep(0.2)
     assert not accepts(public)
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     k32.OpenProcess.restype = ctypes.c_void_p

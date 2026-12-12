@@ -167,10 +167,16 @@ rendered as an agent message; the pod sends it only when the request set
 `tool_messages`.
 A request with `inline_visuals` set to true teaches the agent chart blocks,
 inline artifacts and widgets, which the cowork UI draws in the reply.
+A request with `proactive_mode` set to true adds the PROACTIVE NEXT STEPS rules
+(ENG-5349); its optional `user_progress` object (artifacts_total,
+artifacts_in_conversation, schedules_total, connectors_total, first_conversation,
+plan) tells the agent what the person has done so far.
 A request with `jev_decisions` set to false never asks Jev, MindsHub's
 decision model, whether the agent finished: the organization opted out.
 A request with `jev_classify` set to false gives the agent no scratchpad
 classify() or classify_yes_no(), which label texts with Jev.
+A request with `web_search` set to false gives the agent no scratchpad
+web_search(): the organization has zero data retention.
 A request with `ui_locale` (a tag in `anton.core.llm.ui_locale.UI_LOCALE_NAMES`:
 en, es, pt-BR, de, fr, it, ja, ko, zh-CN) tells the agent which
 language the user's app is set to (ENG-4149); absent or unsupported adds nothing.
@@ -990,6 +996,12 @@ class TurnRequestV1:
     #: it the session teaches none of them. Anything but a JSON `true` reads
     #: as False.
     inline_visuals: bool = False
+    #: Proactive mode (ENG-5349): one short next-step offer after real work.
+    #: Anything but a JSON `true` reads as False.
+    proactive_mode: bool = False
+    #: What the person has done so far, from cowork-server's records; read
+    #: only with `proactive_mode`. Malformed fields are dropped in the session.
+    user_progress: dict | None = None
     #: Whether the turn may ask Jev, MindsHub's decision model, whether the
     #: agent finished. A missing field or a JSON `true` keeps it on, so a
     #: controller that does not forward the field changes nothing; anything
@@ -998,6 +1010,9 @@ class TurnRequestV1:
     #: Whether the agent's scratchpad may label texts with Jev through
     #: classify() and classify_yes_no(). Read like `jev_decisions`.
     jev_classify: bool = True
+    #: Whether the agent's scratchpad offers web_search(); false under zero data
+    #: retention. Read like `jev_decisions`.
+    web_search: bool = True
     #: The language the user's app is set to, a tag in
     #: `anton.core.llm.ui_locale.UI_LOCALE_NAMES` (en, es, pt-BR, de, fr, it,
     #: ja, ko, zh-CN), which cowork-server read from the app's
@@ -1082,8 +1097,11 @@ class TurnRequestV1:
             interactive=d.get("interactive") is True,
             tool_messages=d.get("tool_messages") is True,
             inline_visuals=d.get("inline_visuals") is True,
+            proactive_mode=d.get("proactive_mode") is True,
+            user_progress=d.get("user_progress") if isinstance(d.get("user_progress"), dict) else None,
             jev_decisions=d.get("jev_decisions", True) is True,
             jev_classify=d.get("jev_classify", True) is True,
+            web_search=d.get("web_search", True) is True,
             ui_locale=d.get("ui_locale") if isinstance(d.get("ui_locale"), str) else None,
             preview_checks=d.get("preview_checks") is True,
             # Same defensive isinstance check as oauth/trace.

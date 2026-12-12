@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING
 from anton.core.llm.identity import DEPLOYMENT_PRODUCT_SKILL_PREFACE
 from anton.core.tools.registry import ToolOutcome
 from anton.core.tools.tool_defs import ToolDef
+from anton.memory.history_store import strip_user_stamp
 
 if TYPE_CHECKING:
     from anton.core.session import ChatSession
@@ -90,7 +91,6 @@ _STOPWORDS = frozenset({
     "will", "with", "would", "you", "your",
 })
 
-_USER_STAMP_RE = re.compile(r"^\[\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}\]\s*")
 _INTERNAL_NOTE_PREFIXES = ("SYSTEM:", "[Automatic completion check", "[Anton")
 
 _CAMEL_RE = re.compile(r"([a-z0-9])([A-Z])|([A-Z]+)([A-Z][a-z])")
@@ -746,7 +746,7 @@ def _derive_auto_query(session) -> str:
         if isinstance(content, str):
             raw = content.strip()
             if raw and not raw.startswith(_INTERNAL_NOTE_PREFIXES):
-                text = _USER_STAMP_RE.sub("", raw).strip()
+                text = strip_user_stamp(raw).strip()
         elif isinstance(content, list):
             parts: list[str] = []
             for block in content:
@@ -755,7 +755,7 @@ def _derive_auto_query(session) -> str:
                 raw = (block.get("text") or "").strip()
                 if not raw or raw.startswith(_INTERNAL_NOTE_PREFIXES):
                     continue
-                cleaned = _USER_STAMP_RE.sub("", raw).strip()
+                cleaned = strip_user_stamp(raw).strip()
                 if cleaned:
                     parts.append(cleaned)
             if parts:
