@@ -396,6 +396,69 @@ def _scrubbed_log_tail(log_fd: int) -> str:
     return scrub_output(data.decode("utf-8", errors="replace"))[-2000:]
 
 
+class WorktreeBackends(dict[str, dict]):
+    """Backend handles owned by a chat whose worktree can pass to another agent.
+
+    The slug lookup still serves the normal launcher. Keep each spawned process
+    separately: another session can replace a slug, and a cancelled launch may
+    never finish its readiness check or acquire an entry in that lookup.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self._starting: set[asyncio.Task] = set()
+        self._owned: dict[asyncio.subprocess.Process, set[psutil.Process]] = {}
+        self._closing = False
+
+    async def spawn(self, *args, **kwargs) -> asyncio.subprocess.Process:
+        if self._closing:
+            raise RuntimeError("The worktree turn is closing.")
+
+        async def start():
+            proc = await asyncio.create_subprocess_exec(*args, **kwargs)
+            self._owned[proc] = set()
+            return proc
+
+        task = asyncio.create_task(start())
+        self._starting.add(task)
+        # The caller still owns the open log descriptors needed for this spawn.
+        # Finish acquiring the process handle before even a repeated Stop returns.
+        cancelled = None
+        try:
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError as error:
+                    cancelled = error
+            proc = task.result()
+            if cancelled is not None:
+                raise cancelled
+            return proc
+        finally:
+            self._starting.discard(task)
+
+    async def close(self) -> None:
+        self._closing = True
+        if self._starting:
+            await asyncio.wait(tuple(self._starting))
+        for proc, remaining in tuple(self._owned.items()):
+            if proc.returncode is None:
+                try:
+                    process = psutil.Process(proc.pid)
+                    # Keep descendant identities across an incomplete close, even
+                    # when the root has already exited by the time of the retry.
+                    remaining.add(process)
+                    remaining.update(await asyncio.to_thread(process.children, recursive=True))
+                except psutil.NoSuchProcess:
+                    pass
+            for process in tuple(remaining):
+                if process.is_running() and not await asyncio.to_thread(backend_record.stop_process_tree, process):
+                    raise RuntimeError("A worktree backend is still running.")
+                remaining.discard(process)
+            await proc.wait()
+            self._owned.pop(proc)
+
+
 def _folder_lock(folder: Path) -> asyncio.Lock:
     # A lock that was waited on keeps a reference to its loop, so the weak key
     # alone never drops a closed loop's table.
@@ -725,7 +788,8 @@ async def _relaunch_locked(
             preexec_fn = _set_pdeathsig
 
         try:
-            proc = await asyncio.create_subprocess_exec(
+            spawn = tracked_backends.spawn if isinstance(tracked_backends, WorktreeBackends) else asyncio.create_subprocess_exec
+            proc = await spawn(
                 *cmd,
                 cwd=str(folder),
                 stdout=log_fd,

@@ -2725,6 +2725,10 @@ class ChatSession:
         # plus its port. Reaped in close() so backend processes don't
         # outlive the chat session.
         self._tracked_backends: dict[str, dict] = {}
+        if config.cell_working_directory is not None:
+            from anton.core.artifacts.backend_launcher import WorktreeBackends
+
+            self._tracked_backends = WorktreeBackends()
 
         # Resolve web tool routing once per session. ``_native_web_tools`` is
         # the set the planning provider will execute server-side (passed
@@ -4073,12 +4077,20 @@ class ChatSession:
         if self.emitter is not None:
             await self.emitter.emit(event)
 
+    async def close_worktree_backends(self) -> None:
+        """Stop the backends this turn started before its host releases the checkout."""
+        from anton.core.artifacts.backend_launcher import WorktreeBackends
+
+        if isinstance(self._tracked_backends, WorktreeBackends):
+            await self._tracked_backends.close()
+
     async def _reap_tracked_backends(self) -> None:
         """Terminate every backend launched via launch_backend.
 
         SIGTERM first, then SIGKILL after a short grace period. Errors
         are swallowed — close() must not raise on shutdown.
         """
+        await self.close_worktree_backends()
         for info in list(self._tracked_backends.values()):
             proc = info.get("proc")
             if proc is None or proc.returncode is not None:

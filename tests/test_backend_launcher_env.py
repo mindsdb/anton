@@ -256,6 +256,73 @@ class _PoolWithHostPython:
         return self.pad
 
 
+@pytest.mark.parametrize("interrupt_at", ["spawn", "readiness"])
+async def test_cancelled_worktree_backend_belongs_to_its_turn_before_it_is_ready(tmp_path, monkeypatch, interrupt_at):
+    import asyncio
+
+    from anton.core.artifacts import backend_record
+    from anton.core.session import ChatSession, ChatSessionConfig
+    from anton.workspace import Workspace
+    from tests.conftest import make_mock_llm
+
+    (tmp_path / "backend.py").write_text("import time\ntime.sleep(60)")
+    admitted = asyncio.Event()
+    continue_spawn = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    start = asyncio.create_subprocess_exec
+    children = []
+    unrelated = await start(sys.executable, "-c", "import time; time.sleep(60)")
+
+    async def delayed_start(*args, **kwargs):
+        proc = await start(*args, **kwargs)
+        children.append(proc)
+        if interrupt_at == "spawn":
+            admitted.set()
+            await continue_spawn.wait()
+        return proc
+
+    write_record = backend_record.write_record
+
+    def signal_readiness(*args, **kwargs):
+        write_record(*args, **kwargs)
+        if interrupt_at == "readiness":
+            loop.call_soon_threadsafe(admitted.set)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", delayed_start)
+    monkeypatch.setattr(backend_record, "write_record", signal_readiness)
+    session = ChatSession(ChatSessionConfig(
+        llm_client=make_mock_llm(), workspace=Workspace(tmp_path), cell_working_directory=tmp_path,
+    ))
+    tracked = session._tracked_backends
+    launch = asyncio.create_task(launch_artifact_backend(
+        slug="app", artifact_folder=tmp_path, scratchpad_pool=_PoolWithHostPython(), tracked_backends=tracked,
+    ))
+    try:
+        await asyncio.wait_for(admitted.wait(), 10)
+        launch.cancel()
+        if interrupt_at == "spawn":
+            await asyncio.sleep(0)
+            launch.cancel()
+        continue_spawn.set()
+        with pytest.raises(asyncio.CancelledError):
+            await launch
+        assert "app" not in tracked
+        assert len(children) == 1 and children[0].returncode is None
+        await asyncio.wait_for(session.close_worktree_backends(), 10)
+        assert children[0].returncode is not None
+        assert unrelated.returncode is None
+    finally:
+        continue_spawn.set()
+        if not launch.done():
+            launch.cancel()
+            await asyncio.gather(launch, return_exceptions=True)
+        for proc in [*children, unrelated]:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+        await session.close()
+
+
 async def test_a_launched_backend_leaves_no_bytecode_in_the_artifact_folder(tmp_path, monkeypatch):
     """`backend.py` runs with the artifact folder on sys.path, so its local
     imports would otherwise leave `__pycache__` next to them."""
