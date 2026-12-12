@@ -251,8 +251,18 @@ def discover_mcp_tools(
     `build_cloud_chat_session`, which already runs inside
     `run_in_executor` (see `cloud_turn/__main__.py`). Never call this from
     inside a running event loop; call `discover_mcp_tools_async` directly
-    there instead (cowork-server's desktop harness, already `async def`)."""
-    return asyncio.run(discover_mcp_tools_async(vault, connections))
+    there instead (cowork-server's desktop harness, already `async def`).
+
+    Closes each session's temporary-loop transport before `asyncio.run` tears
+    that loop down and marks it to reopen lazily on the caller's live loop.
+    """
+    async def _run_and_detach() -> tuple[list["ToolDef"], list[McpSession]]:
+        tool_defs, sessions = await discover_mcp_tools_async(vault, connections)
+        for sess in sessions:
+            await sess.detach_loop()
+        return tool_defs, sessions
+
+    return asyncio.run(_run_and_detach())
 
 
 async def close_mcp_sessions(sessions: list[McpSession]) -> None:
