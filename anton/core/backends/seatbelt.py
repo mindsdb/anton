@@ -21,8 +21,8 @@ What the profile allows, measured on macOS 15 (ENG-4907):
   denied root looking for ``uv.toml`` or ``.git`` gets "not found" instead of
   an error. A cell can learn the size of a file whose name it knows, never
   its content;
-- read, write and execute in ``project_dir`` and ``private_dir`` (the
-  person's temp folder and package caches);
+- read, write and execute in the project and private folders, plus any
+  worktrees the host assigned to this session;
 - read only in ``attachment_dirs`` (the turn's attachments) and
   ``read_only_dirs`` (skills, and the folders the server's own runtime and
   uv live in). Only ``attachment_dirs`` let a host tool take in a file its
@@ -146,6 +146,8 @@ class SeatbeltSandbox:
     denied_roots: tuple[Path, ...]
     read_only_dirs: tuple[Path, ...] = ()
     attachment_dirs: tuple[Path, ...] = ()
+    # The host supplies only the worktrees and Git storage prepared for this session.
+    worktree_dirs: tuple[Path, ...] = ()
     _writable: tuple[Path, ...] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -154,7 +156,10 @@ class SeatbeltSandbox:
         object.__setattr__(self, "denied_roots", tuple(_real(p) for p in self.denied_roots))
         object.__setattr__(self, "read_only_dirs", tuple(_real(p) for p in self.read_only_dirs))
         object.__setattr__(self, "attachment_dirs", tuple(_real(p) for p in self.attachment_dirs))
-        object.__setattr__(self, "_writable", (self.project_dir, self.private_dir))
+        for path in self.worktree_dirs:
+            if _real(path) != path or not path.is_dir():
+                raise ValueError(f"worktree grant must be an existing canonical directory: {path}")
+        object.__setattr__(self, "_writable", (self.project_dir, self.private_dir, *self.worktree_dirs))
         if not self.denied_roots:
             raise ValueError("a Seatbelt sandbox needs at least one denied root")
         # A grant that holds a denied root would allow it back: the profile's

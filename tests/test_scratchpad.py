@@ -2147,6 +2147,84 @@ def _write_and_import_helper(module: str = "campaign_engine") -> str:
     )
 
 
+async def test_cells_use_the_worktree_and_persist_in_the_project(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from anton.core.backends.wire import ARTIFACTS_ROOT_ENV
+    from anton.core.session import ChatSession, ChatSessionConfig
+    from anton.core.utils.scratchpad import WriteGate, workspace_discovery_names
+    from anton.core.utils.write_check import find_cell_writes
+    from anton.workspace import Workspace
+    from tests.conftest import make_mock_llm
+
+    monkeypatch.setenv("ANTON_SCRATCHPAD_PERSIST_SESSION", "true")
+    workspace = Workspace(tmp_path / "project")
+    workspace.initialize()
+    (workspace.base / "project.txt").touch()
+    first, second = tmp_path / "first", tmp_path / "second"
+    for tree in (first, second):
+        tree.mkdir()
+        (tree / "tree.txt").touch()
+
+    def session(tree):
+        return ChatSession(ChatSessionConfig(
+            llm_client=make_mock_llm(), workspace=workspace, cell_working_directory=tree,
+            session_id=tree.name,
+        ))
+
+    for tree in (first, second):
+        chat = session(tree)
+        try:
+            manager = chat._scratchpads
+            assert manager.workspace_path == workspace.base
+            assert workspace_discovery_names(manager)["root"] == ["tree.txt"]
+            gate = WriteGate()
+            await gate.begin_turn(manager=manager)
+            assert gate.snapshots[0].root == tree
+            assert "tree.txt" in gate.snapshots[0].files
+            relative = find_cell_writes(code="open('project.txt', 'w').write('new')",
+                                        earlier=(), snapshots=gate.snapshots)
+            assert not any(change.held for change in relative.files)
+            absolute = find_cell_writes(code=f"open({str(workspace.base / 'project.txt')!r}, 'w').write('edit')",
+                                        earlier=(), snapshots=gate.snapshots)
+            assert any(change.held for change in absolute.files)
+            pad = await manager.get_or_create("work")
+            cwd = await pad.execute("import os; print(os.getcwd())")
+            assert Path(cwd.stdout.strip()) == tree.resolve()
+            artifacts = await pad.execute(f"print(os.environ[{ARTIFACTS_ROOT_ENV!r}])")
+            assert Path(artifacts.stdout.strip()) == workspace.artifacts_dir.resolve()
+            saved = await pad.execute(_write_and_import_helper())
+            assert saved.error is None
+        finally:
+            await chat.close()
+        assert (tree / "campaign_engine.py").is_file()
+        assert not (tree / ".anton").exists()
+
+    reopened = session(first)
+    try:
+        pad = await reopened._scratchpads.get_or_create("work")
+        restored = await pad.execute("print(c.send(), rates)")
+        assert restored.error is None
+        assert restored.stdout.strip() == "sent august 0.458"
+    finally:
+        await reopened.close()
+    assert not (workspace.base / "campaign_engine.py").exists()
+    assert (workspace.base / ".anton" / "scratchpad-venvs").is_dir()
+
+
+def test_an_unsupported_runtime_or_relative_cell_working_directory_is_refused(tmp_path):
+    from pathlib import Path
+
+    def legacy_factory(**kwargs):
+        raise AssertionError("incompatible runtime should never start")
+
+    with pytest.raises(TypeError, match="does not support cell_working_directory"):
+        make_manager(runtime_factory=legacy_factory, cell_working_directory=tmp_path)
+    with pytest.raises(ValueError, match="must be an absolute path"):
+        make_manager(cell_working_directory=Path("relative"))
+    assert make_manager(runtime_factory=legacy_factory, workspace_path=tmp_path).cell_working_directory == tmp_path
+
+
 class TestAgentAuthoredModuleSnapshots:
     """ENG-1366 — a namespace holding objects from an agent-written .py file.
 

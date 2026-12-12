@@ -89,6 +89,8 @@ class ScratchpadManager:
         classify_enabled: bool = True,
         scratchpad_web_search_enabled: bool = True,
         image_model: str | None = None,
+        *,
+        cell_working_directory: Path | None = None,
     ) -> None:
         self._pads: dict[str, ScratchpadRuntime] = {}
         self._runtime_factory = runtime_factory
@@ -100,6 +102,12 @@ class ScratchpadManager:
         self._coding_flavor = coding_flavor
         self._cells = cells
         self._workspace_path = workspace_path
+        if cell_working_directory is not None:
+            if not cell_working_directory.is_absolute():
+                raise ValueError("cell_working_directory must be an absolute path")
+            if not self._factory_names_kwarg(runtime_factory, "cell_working_directory"):
+                raise TypeError("this scratchpad runtime factory does not support cell_working_directory")
+        self._cell_working_directory = cell_working_directory
         # Conversation id, forwarded to each runtime so its namespace snapshot is
         # scoped per conversation (ENG-1124).
         self._session_id = session_id
@@ -206,8 +214,13 @@ class ScratchpadManager:
 
     @property
     def workspace_path(self) -> Path | None:
-        """Project root this manager serves — discovery needs it for listings."""
+        """The project root where Anton keeps scratchpad state."""
         return self._workspace_path
+
+    @property
+    def cell_working_directory(self) -> Path | None:
+        """Where cells resolve relative paths, including after a restart."""
+        return self._cell_working_directory or self._workspace_path
 
     @property
     def cell_sandbox(self) -> CellSandbox | None:
@@ -405,6 +418,8 @@ class ScratchpadManager:
                 coding_api_key=self._coding_api_key,
                 coding_base_url=self._coding_base_url,
                 workspace_path=self._workspace_path,
+                **({"cell_working_directory": self._cell_working_directory}
+                   if self._cell_working_directory is not None else {}),
                 **({"session_id": self._session_id} if self._factory_takes_session_id else {}),
                 **(
                     {"scratchpad_ds_env": self._derive_ds_env()}

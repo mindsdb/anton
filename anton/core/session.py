@@ -12,6 +12,7 @@ from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
+from pathlib import Path
 import json
 import logging
 import re
@@ -1985,6 +1986,8 @@ class ChatSessionConfig:
     episodic: EpisodicMemory | None = None
     system_prompt_context: SystemPromptContext = field(default_factory=SystemPromptContext)
     workspace: Workspace | None = None
+    # A host-prepared worktree for local cells. Workspace still owns project storage.
+    cell_working_directory: Path | None = field(default=None, kw_only=True)
     data_vault: DataVault | None = None
     # Agent-facing usage notes per connector engine (engine -> markdown),
     # rendered by build_datasource_context for connected engines only. None
@@ -2538,6 +2541,7 @@ class ChatSession:
             coding_flavor=coding_conn.flavor,
             cells=config.cells,
             workspace_path=config.workspace.base if config.workspace else None,
+            cell_working_directory=config.cell_working_directory,
             session_id=config.session_id,
             data_vault=config.data_vault,
             workspace_env_overlay=config.workspace_env_overlay,

@@ -820,6 +820,7 @@ def snapshot_project_files(
     label: Literal["project", "shared"],
     taken_at: float,
     cap: int = _SNAPSHOT_CAP,
+    stores_workspace: bool = False,
 ) -> ProjectSnapshot:
     """Record the files and folders under `root`.
 
@@ -847,7 +848,7 @@ def snapshot_project_files(
         for dirpath, dirnames, filenames in os.walk(real, onerror=_on_error):
             rel_dir = os.path.relpath(dirpath, real)
             rel_dir = "" if rel_dir == "." else rel_dir.replace(os.sep, "/")
-            hosts = label == "project" and rel_dir == ".anton"
+            hosts = (label == "project" or stores_workspace) and rel_dir == ".anton"
             walk = []
             for name in dirnames:
                 rel = posixpath.join(rel_dir, name) if rel_dir else name

@@ -404,6 +404,8 @@ class ScratchpadRuntimeFactory(Protocol):
         coding_api_key: str,
         coding_base_url: str,
         workspace_path: Path | None,
+        # Directory for cell I/O. Workspace still owns virtual environments and snapshots.
+        cell_working_directory: Path | None = None,
         # Conversation/session identifier, when the host supplies one. Scopes the
         # namespace snapshot so two conversations in one workspace can reuse the same
         # pad name without reading each other's state (ENG-1124). Optional so hosts

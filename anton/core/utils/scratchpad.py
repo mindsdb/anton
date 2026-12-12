@@ -253,14 +253,19 @@ class WriteGate:
         self.unanswered = False
         taken_at = time.time()
         roots: list[tuple[Literal["project", "shared"], Path]] = []
-        if manager.workspace_path is not None:
-            roots.append(("project", manager.workspace_path))
+        if manager.cell_working_directory is not None:
+            roots.append(("project", manager.cell_working_directory))
+        if manager.workspace_path is not None and manager.workspace_path != manager.cell_working_directory:
+            # Only the cell cwd matches a relative filename. The shared
+            # checkout still matters when a cell writes to its absolute path.
+            roots.append(("shared", manager.workspace_path))
         policy = cell_sandbox_of(manager)
         if policy is not None and policy.shared_dir is not None:
             roots.append(("shared", policy.shared_dir))
         self.snapshots = tuple([
             await asyncio.to_thread(
-                snapshot_project_files, root=root, label=label, taken_at=taken_at
+                snapshot_project_files, root=root, label=label, taken_at=taken_at,
+                stores_workspace=root == manager.workspace_path,
             )
             for label, root in roots
         ])
@@ -1078,7 +1083,7 @@ def workspace_discovery_names(manager) -> dict:
         pads = []
     root_names: list[str] = []
     try:
-        root = manager.workspace_path
+        root = manager.cell_working_directory
         if root is not None:
             # Hidden entries are excluded deliberately: this block ships to
             # the model, and filenames hinting at secret locations (.env,

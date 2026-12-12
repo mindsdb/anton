@@ -285,8 +285,12 @@ PROJECTS_DIR = "projects"
 VENV_HOOK = "_anton_appcontainer_hook"
 
 
-def _project_key(project_dir: Path) -> str:
-    return hashlib.sha256(os.path.normcase(str(project_dir)).encode("utf-8")).hexdigest()[:16]
+def _project_key(project_dir: Path, worktree_dirs: tuple[Path, ...]) -> str:
+    # ACLs stay on a SID. Sessions with different worktrees need different SIDs,
+    # including the ordinary chat whose only grant is the original checkout.
+    paths = [os.path.normcase(str(project_dir))]
+    paths.extend(sorted({os.path.normcase(str(path)) for path in worktree_dirs}))
+    return hashlib.sha256("\0".join(paths).encode("utf-8")).hexdigest()[:16]
 
 
 class AppContainerSandbox(SeatbeltSandbox):
@@ -297,11 +301,11 @@ class AppContainerSandbox(SeatbeltSandbox):
         # Grants stay on a container's SID for good, so one shared by two
         # projects would let each reach the other's folders and attachments.
         # The container and its writable private folder are the project's own.
-        key = _project_key(self.project_dir)
+        key = _project_key(self.project_dir, self.worktree_dirs)
         if (self.private_dir.name, self.private_dir.parent.name) != (key, PROJECTS_DIR):
             private = self.private_dir / PROJECTS_DIR / key
             object.__setattr__(self, "private_dir", private)
-            object.__setattr__(self, "_writable", (self.project_dir, private))
+            object.__setattr__(self, "_writable", (self.project_dir, private, *self.worktree_dirs))
 
     def profile(self) -> str:
         raise NotImplementedError("an AppContainer has no profile text; its grants are ACLs")
@@ -345,7 +349,8 @@ class AppContainerSandbox(SeatbeltSandbox):
         (startup / INNER_RELAY_NAME).write_text(INNER_RELAY, encoding="utf-8")
         if sys.platform != "win32":
             raise SeatbeltUnavailable("AppContainer confinement needs Windows, so agent code was not started")
-        grants = [(self.project_dir, FULL), (self.private_dir, FULL), (startup, READ)]
+        grants = [(path, FULL) for path in self._writable]
+        grants.append((startup, READ))
         grants += [(path, READ) for path in (*self.read_only_dirs, *self.attachment_dirs)]
         for path, rights in grants:
             _grant(path, rights, self.container_name)
@@ -360,8 +365,7 @@ class AppContainerSandbox(SeatbeltSandbox):
             raise ValueError("the sandboxed program must be an absolute path")
         if sys.platform != "win32":
             raise SeatbeltUnavailable("AppContainer confinement needs Windows, so agent code was not started")
-        writable = (self.project_dir, self.private_dir)
-        for folder in _program_dirs(Path(target[0]), writable):
+        for folder in _program_dirs(Path(target[0]), self._writable):
             _grant(folder, READ, self.container_name)
         # Importing anton lists the folder that holds the package. In a source
         # install that is the checkout, so the container may list it, this

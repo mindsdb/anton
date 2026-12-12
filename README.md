@@ -150,6 +150,9 @@ For the full architecture of Anton, and the developer guide, see **[anton/README
 ---
 
 ## Workspace layout
+
+Hosts can run a chat's local scratchpad cells in a separate worktree by setting `ChatSessionConfig.cell_working_directory` to its absolute path. Relative paths and restored cell modules use that worktree. Anton keeps its memory, artifacts, virtual environments, and conversation snapshots in the original workspace. By default, cells run in the workspace. On a confined desktop, the host grants the session its worktrees through `worktree_dirs`.
+
 When you run `anton` in a directory:
 
 - `.anton/` — workspace folder containing scratchpad state, episodic memory, and local secrets.

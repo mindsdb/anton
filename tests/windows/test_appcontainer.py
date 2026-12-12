@@ -146,6 +146,25 @@ def test_a_venv_agent_code_can_write_never_names_a_grant(layout):
                     Path(appcontainer.__file__).resolve().parents[2]]
 
 
+def test_worktrees_in_one_project_use_distinct_container_grants(tmp_path):
+    project = tmp_path / "project"
+    first, second = tmp_path / "one", tmp_path / "two"
+    first.mkdir()
+    second.mkdir()
+    project.mkdir()
+
+    def sandbox(*worktrees):
+        return AppContainerSandbox(project_dir=project, private_dir=tmp_path / "private",
+                                   denied_roots=(tmp_path / "protected",), worktree_dirs=worktrees)
+
+    ordinary, one, two = sandbox(), sandbox(first), sandbox(second)
+    assert len({ordinary.container_name, one.container_name, two.container_name}) == 3
+    assert one.container_name == sandbox(first).container_name
+    assert one.allows_read(first / "change.txt")
+    assert not one.allows_read(second / "change.txt")
+    assert not ordinary.allows_read(first / "change.txt")
+
+
 def test_each_project_has_a_container_of_its_own(tmp_path):
     """A container's grants stay on its SID, so a shared one would let projects reach each other."""
     def sandbox(account, project):

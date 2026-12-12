@@ -54,6 +54,56 @@ def test_a_grant_that_holds_a_denied_root_is_refused(tmp_path):
         SeatbeltSandbox(project_dir=tmp_path, private_dir=tmp_path / "p", denied_roots=(tmp_path / "home",))
 
 
+def test_grants_only_the_assigned_worktree_inside_a_denied_home(layout):
+    from dataclasses import replace
+
+    tree = layout.home / "worktrees" / "assigned"
+    tree.mkdir(parents=True)
+    policy = replace(layout.sandbox, worktree_dirs=(tree,))
+    assert policy.allows_read(tree / "change.py")
+    assert tree in policy._writable
+    assert not policy.allows_read(tree.parent / "sibling" / "change.py")
+    assert not policy.allows_read(layout.home / ".master_key")
+    with pytest.raises(ValueError, match="holds the denied root"):
+        replace(policy, worktree_dirs=(layout.home,))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="creating directory symlinks needs privileges")
+def test_worktree_symlinks_cannot_expand_the_grant(layout):
+    from dataclasses import replace
+
+    alias = layout.home / "alias"
+    alias.symlink_to(layout.project, target_is_directory=True)
+    with pytest.raises(ValueError, match="canonical directory"):
+        replace(layout.sandbox, worktree_dirs=(alias,))
+
+
+@darwin
+def test_seatbelt_executes_in_the_assigned_worktree_and_denies_its_sibling(layout):
+    from dataclasses import replace
+
+    trees = layout.home / "worktrees"
+    assigned, sibling = trees / "assigned", trees / "sibling"
+    assigned.mkdir(parents=True)
+    sibling.mkdir()
+    policy = replace(layout.sandbox, worktree_dirs=(assigned,))
+    code = (
+        "import pathlib, sys\n"
+        "pathlib.Path('change.txt').write_text('one')\n"
+        "try:\n"
+        "    pathlib.Path(sys.argv[1]).write_text('two')\n"
+        "except PermissionError:\n"
+        "    pass\n"
+        "else:\n"
+        "    sys.exit('sibling was writable')\n"
+    )
+    run = subprocess.run(policy.wrap([sys.executable, "-c", code, str(sibling / "change.txt")]),
+                         cwd=assigned, capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr
+    assert (assigned / "change.txt").read_text() == "one"
+    assert not (sibling / "change.txt").exists()
+
+
 def test_reads_follow_the_grants_inside_a_denied_root(layout):
     sandbox = layout.sandbox
     assert not sandbox.allows_read(layout.home / ".master_key")

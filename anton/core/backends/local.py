@@ -543,6 +543,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         inherit_server_env: bool = False,
         seatbelt_sandbox: SeatbeltSandbox | None = None,
         _venvs_base: Path | None = None,
+        cell_working_directory: Path | None = None,
     ) -> None:
         # The name becomes a folder the host deletes and recreates, so one that
         # leads outside the venvs base is refused in every mode.
@@ -556,14 +557,10 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
             cells=cells,
             workspace_path=workspace_path,
         )
-        # `_workspace_path` on the base class falls back to
-        # `~/.anton` when no path was passed. We need the explicit
-        # arg (None when omitted) to decide whether to pin the
-        # subprocess cwd to a real project root vs. inheriting the
-        # parent's cwd. Don't conflate the two — the base attribute
-        # is a "where to put scratchpad venvs" hint; the explicit
-        # arg is "the agent's project, when known".
+        # An unbound workspace inherits the parent's cwd. The base class's
+        # ~/.anton fallback is for storage only.
         self._explicit_workspace_path: Path | None = workspace_path
+        self._cell_working_directory = cell_working_directory or workspace_path
         # Conversation id when the host supplies one (cowork-server passes the
         # conversation's UUID as `session_id`). Only used to scope the namespace
         # snapshot — see `_session_snapshot_path`.
@@ -1390,6 +1387,8 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         cloud_artifacts = env.get("ANTON_CLOUD_ARTIFACTS_ROOT", "").strip()
         if cloud_artifacts and os.path.isabs(cloud_artifacts):
             env[ARTIFACTS_ROOT_ENV] = cloud_artifacts
+        elif self._cell_working_directory != self._explicit_workspace_path and self._explicit_workspace_path is not None:
+            env[ARTIFACTS_ROOT_ENV] = str((self._explicit_workspace_path / ".anton" / "artifacts").resolve())
         else:
             env.pop(ARTIFACTS_ROOT_ENV, None)
         # Set or cleared here, after the workspace overlay, so neither an
@@ -1509,10 +1508,8 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         # Persistence is process-global (`ANTON_SCRATCHPAD_PERSIST_SESSION`), so the
         # loader is reachable from contexts that never opted in — the credential probe
         # among them — and this keeps it inert for all of them.
-        if self._explicit_workspace_path is not None:
-            env["ANTON_SCRATCHPAD_WORKSPACE_PATH"] = str(
-                Path(self._explicit_workspace_path).resolve()
-            )
+        if self._cell_working_directory is not None:
+            env["ANTON_SCRATCHPAD_WORKSPACE_PATH"] = str(Path(self._cell_working_directory).resolve())
         else:
             env.pop("ANTON_SCRATCHPAD_WORKSPACE_PATH", None)
 
@@ -1523,23 +1520,9 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                 os.pathsep + python_path if python_path else ""
             )
 
-        # Pin the subprocess cwd to the workspace root so bare-relative
-        # paths in scratchpad code (`open("data.csv")`, `os.listdir(".")`,
-        # `subprocess.run(["git", "status"])`) operate on the project,
-        # not whatever directory the parent server happened to launch
-        # from. Falls back to inheriting the parent's cwd when no
-        # workspace is bound (older CLI flows + tests that pass
-        # `workspace_path=None`) — we use the EXPLICIT constructor
-        # arg here, not `_workspace_path`, because the latter has a
-        # `~/.anton` fallback that we never want to cd into. Env
-        # vars and absolute-path APIs (data vault, get_llm,
-        # create_artifact-returned paths) are cwd-independent, so
-        # this only changes the relative-IO surface.
-        proc_cwd = (
-            str(self._explicit_workspace_path)
-            if self._explicit_workspace_path is not None
-            else None
-        )
+        # An unbound session inherits the parent's cwd. Passing a deleted worktree
+        # to the spawn raises instead of running the cell in the project checkout.
+        proc_cwd = str(self._cell_working_directory) if self._cell_working_directory is not None else None
 
         # Only the keys the .env set are judged as .env keys. A held key the
         # filter keeps stays the server's, so naming it in the .env must not
@@ -2479,6 +2462,7 @@ def local_scratchpad_runtime_factory(
     image_model: str | None = None,
     inherit_server_env: bool = False,
     seatbelt_sandbox: SeatbeltSandbox | None = None,
+    cell_working_directory: Path | None = None,
 ) -> ScratchpadRuntime:
     """Build a local pad; every keyword is ``LocalScratchpadRuntime``'s own."""
     return LocalScratchpadRuntime(
@@ -2489,6 +2473,7 @@ def local_scratchpad_runtime_factory(
         coding_base_url=coding_base_url,
         cells=cells,
         workspace_path=workspace_path,
+        cell_working_directory=cell_working_directory,
         session_id=session_id,
         scratchpad_ds_env=scratchpad_ds_env,
         workspace_env_overlay=workspace_env_overlay,
