@@ -233,7 +233,7 @@ _ROOT_GRADER_FIND_RE = re.compile(
     re.IGNORECASE,
 )
 _FORBIDDEN_HARNESS_PATHS_RE = re.compile(
-    r'''(?:^|[\s'":;=])(?:/tests(?:/|$|[\s'";|&])|/logs(?:/|$|[\s'";|&])|/tmp/anton-artifacts\b|/tmp/anton-harbor-logs\b|/tmp/\.anton_qa_)''',
+    r'''(?:^|[\s'":;=])(?:/tests(?:/|$|[\s'";|&])|/logs(?:/|$|[\s'";|&])|/tmp/anton-artifacts\b|/tmp/anton-harbor-logs\b|/tmp/\.anton_qa_(?:base|snap)\b)''',
 )
 _OTHER_CONTAINER_CPU_ACTIVE_TICKS = 25
 _PAGER_TTY_BINS = frozenset({"less", "more", "man"})

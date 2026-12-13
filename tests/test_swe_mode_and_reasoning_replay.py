@@ -317,6 +317,10 @@ def test_v32_integrity_guard_precision_and_piped_man():
     assert check_integrity_guard("ls -la / /opt /tests") is not None
     assert check_integrity_guard("ls -la /tmp/anton-harbor-logs") is not None
     assert check_integrity_guard("find /tmp/.anton_qa_base -maxdepth 3") is not None
+    assert check_integrity_guard("ls -la /tmp/.anton_qa_snap") is not None
+    # Blind QA temporary verification scripts under /tmp/.anton_qa_test* MUST be allowed
+    assert check_integrity_guard("cat > /tmp/.anton_qa_test.py << 'EOF'\nprint(1)\nEOF") is None
+    assert check_integrity_guard("python3 /tmp/.anton_qa_test_run.sh /tmp/.anton_qa_test_out.json") is None
     assert check_integrity_guard("find / -name '*verifier*'") is not None
     assert check_integrity_guard("find / -maxdepth 2 -iname '*test*'") is not None
 
