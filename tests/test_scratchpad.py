@@ -2321,13 +2321,11 @@ def _worktree_chat(tmp_path, *names: str):
 
 
 def _png_bytes(color: str) -> bytes:
-    import io
+    """A 4 x 4 PNG header that read_image sniffs, its tail naming the color so each file differs."""
+    import struct
 
-    from PIL import Image
-
-    buf = io.BytesIO()
-    Image.new("RGB", (4, 4), color).save(buf, "PNG")
-    return buf.getvalue()
+    ihdr = struct.pack(">II", 4, 4) + b"\x08\x02\x00\x00\x00"
+    return b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + ihdr + b"\x00" * 4 + color.encode()
 
 
 async def test_a_read_of_the_project_checkout_names_the_same_file_in_the_chats_checkout(tmp_path):

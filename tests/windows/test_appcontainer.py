@@ -471,7 +471,8 @@ def test_a_retired_worktree_removes_its_sid_from_the_checkout(layout, tmp_path):
     def saved_acl():
         export = tmp_path / "acl.txt"
         subprocess.run(["icacls", str(checkout), "/save", str(export), "/Q"], check=True)
-        return export.read_text(encoding="utf-16")
+        # icacls /save writes UTF-16 LE with no byte order mark.
+        return export.read_text(encoding="utf-16-le")
 
     try:
         assert sid in saved_acl()
