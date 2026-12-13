@@ -6735,7 +6735,12 @@ class ChatSession:
             content = (
                 user_input if isinstance(user_input, str) else str(user_input)[:2000]
             )
-            self._episodic.log_turn(self._turn_count + 1, "user", content)
+            if isinstance(user_input, str):
+                self._episodic.log_turn(self._turn_count + 1, "user", content, input_kind="text")
+            else:
+                first_text = next((b.get("text", "") for b in user_input if b.get("type") == "text"), "")
+                self._episodic.log_turn(self._turn_count + 1, "user", content,
+                                        input_kind="blocks", input_preview=first_text[:1000])
 
         user_msg_str = (
             user_input
@@ -8801,7 +8806,7 @@ class ChatSession:
             # hard stop, or after an unanswered question.
             # An unattended task may ask for confirmation before using any
             # tools. Check that reply for WAITING without starting more work.
-            short_reply = attempt_rounds < self._verify_min_tool_rounds
+            short_reply = attempt_rounds < self._verify_min_tool_rounds and not attempt_made_page
             if (
                 (short_reply and (
                     not self._scheduled_run or self._verifier_latch.latched
