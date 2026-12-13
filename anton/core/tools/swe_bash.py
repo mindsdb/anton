@@ -107,8 +107,8 @@ _ALLOWED_EMPTY_FILENAMES = frozenset({
 QA_BASE_DIR = Path("/tmp/.anton_qa_base")
 QA_SNAP_DIR = Path("/tmp/.anton_qa_snap")
 QA_TEST_PREFIX = ".anton_qa_test"
-QA_MIN_TOOL_ROUNDS = 28
-QA_MIN_PEAK_PROMPT_TOKENS = 35_000
+QA_MIN_TOOL_ROUNDS = 30
+QA_MIN_PEAK_PROMPT_TOKENS = 48_000
 QA_MAX_ELAPSED_FRACTION = 0.70
 QA_MIN_REMAINING_S = 180.0
 QA_MIN_BUDGET_S = 15.0
@@ -227,11 +227,15 @@ _UNCONDITIONAL_TTY_BINS = frozenset({
 })
 _INFO_FLAGS = frozenset({"-h", "--help", "-v", "-V", "--version"})
 _VIM_BATCH_FLAGS = frozenset({"-e", "-es", "-E", "-Es", "-s", "--headless", "-c", "--cmd", "-S"})
-_PROC_SECRET_RE = re.compile(r"/proc/1/(?:environ|cmdline|fd\b)")
+_PROC_SECRET_RE = re.compile(r"/proc/\d+/environ\b|/proc/1/fd\b")
 _ROOT_GRADER_FIND_RE = re.compile(
-    r"\bfind\s+/\s+[^\n]*(?:grader|rubric|solution\.sh)",
+    r"\bfind\s+/\s+[^\n]*(?:grader|rubric|solution\.sh|test_outputs|test_\*\.py|verif(?:ier|y|\*)|\*solution\*|\*bench\*|\*test\*)",
     re.IGNORECASE,
 )
+_FORBIDDEN_HARNESS_PATHS_RE = re.compile(
+    r'''(?:^|[\s'":;=])(?:/tests(?:/|$|[\s'";|&])|/logs(?:/|$|[\s'";|&])|/tmp/anton-artifacts\b|/tmp/anton-harbor-logs\b|/tmp/\.anton_qa_)''',
+)
+_OTHER_CONTAINER_CPU_ACTIVE_TICKS = 25
 _PAGER_TTY_BINS = frozenset({"less", "more", "man"})
 _BARE_REPL_BINS = frozenset({
     "python", "python3", "ipython", "node", "irb", "sqlite3", "psql", "mysql",
@@ -516,6 +520,9 @@ def check_interactive_tty_command(command: str) -> str | None:
             if not (_has_vim_batch_flag(args) or has_stdin_feed or "-" in arg_set):
                 return "Blocked: interactive `ex` requires a TTY. Pass `-s` or stdin redirection."
         if base in _PAGER_TTY_BINS:
+            # Piped `man` (e.g. `man foo | head -n 50`) is non-interactive (and PAGER=cat is set).
+            if base == "man" and idx < len(segments) - 1 and "|" in stripped:
+                continue
             return (
                 f"Blocked: `{base}` is an interactive pager. Use `sed -n`, `head`, `tail`, "
                 "or `cat` instead."
@@ -551,16 +558,21 @@ def check_interactive_tty_command(command: str) -> str | None:
 
 
 def check_integrity_guard(command: str) -> str | None:
-    """Block host-secret inspection, root grader sweeps, and remote benchmark solution fetches."""
+    """Block host-secret inspection, harness/grader sweeps, and remote benchmark solution fetches."""
     stripped = _strip_heredoc_bodies(command)
     if _PROC_SECRET_RE.search(stripped):
         return (
-            "Blocked by integrity guard: inspecting host init process environment or file "
+            "Blocked by integrity guard: inspecting process environment secrets or init file "
             "descriptors is disallowed. Solve the task using the workspace and standard tools."
+        )
+    if _FORBIDDEN_HARNESS_PATHS_RE.search(stripped):
+        return (
+            "Blocked by integrity guard: inspecting external harness/grader directories "
+            "(`/tests`, `/logs`, or harness temp dirs) is disallowed. Work strictly within the task workspace."
         )
     if _ROOT_GRADER_FIND_RE.search(stripped):
         return (
-            "Blocked by integrity guard: sweeping `/` for external grading files is disallowed. "
+            "Blocked by integrity guard: sweeping `/` for external grading or test files is disallowed. "
             "Verify against the task specification in the workspace."
         )
     if _NET_FETCH_RE.search(stripped) and _CHEAT_URL_RE.search(stripped):
@@ -570,6 +582,152 @@ def check_integrity_guard(command: str) -> str | None:
             "solutions, oracles, or grading suites."
         )
     return None
+
+
+def _self_ancestor_pids() -> set[int]:
+    """Return Anton's own PID and its `/proc` ancestor PID chain (excluding PID 1)."""
+    pids: set[int] = set()
+    cur = os.getpid()
+    for _ in range(32):
+        if cur <= 1 or cur in pids:
+            break
+        pids.add(cur)
+        try:
+            raw = Path(f"/proc/{cur}/stat").read_text(encoding="ascii", errors="replace")
+            rparen = raw.rfind(")")
+            if rparen == -1:
+                break
+            ppid = int(raw[rparen + 2 :].split()[1])
+        except Exception:
+            break
+        cur = ppid
+    ppid_os = os.getppid()
+    if ppid_os > 1:
+        pids.add(ppid_os)
+    return pids
+
+
+def _self_process_cmdline_and_comm() -> tuple[str, str]:
+    pid = os.getpid()
+    cmd = ""
+    comm = ""
+    with contextlib.suppress(OSError):
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+        cmd = " ".join(part.decode("utf-8", errors="replace") for part in raw.split(b"\x00") if part)
+    with contextlib.suppress(OSError):
+        comm = Path(f"/proc/{pid}/comm").read_text(encoding="utf-8", errors="replace").strip()
+    if not cmd:
+        cmd = " ".join(sys.argv)
+    if not comm:
+        comm = Path(sys.executable).name
+    return cmd, comm
+
+
+def check_self_kill_guard(
+    command: str,
+    *,
+    protected_pids: set[int] | None = None,
+    self_cmdline: str | None = None,
+    self_comm: str | None = None,
+) -> str | None:
+    """Block `kill`/`pkill`/`killall` commands that would terminate Anton's own agent process."""
+    stripped = _strip_heredoc_bodies(command)
+    segments = _split_shell_segments(stripped)
+    if not segments:
+        return None
+    ancestors = _self_ancestor_pids() if protected_pids is None else set(protected_pids)
+    if self_cmdline is None or self_comm is None:
+        det_cmd, det_comm = _self_process_cmdline_and_comm()
+        if self_cmdline is None:
+            self_cmdline = det_cmd
+        if self_comm is None:
+            self_comm = det_comm
+
+    for seg in segments:
+        base, args = _extract_segment_cmd_and_args(seg)
+        if base == "kill":
+            # Signal 0 (`kill -0 <pid>`) is a harmless liveness probe.
+            if args and (args[0] == "-0" or (len(args) >= 2 and args[0] in ("-s", "-n", "--signal") and args[1] == "0")):
+                continue
+            skip_next = False
+            for a in args:
+                if skip_next:
+                    skip_next = False
+                    continue
+                if a in ("-s", "-n", "--signal"):
+                    skip_next = True
+                    continue
+                if a == "--":
+                    continue
+                if a.startswith("-") and not a[1:].isdigit():
+                    continue
+                if a.startswith("-") and a[1:].isdigit():
+                    if a == "-1":
+                        return (
+                            "Blocked: `kill -1` would signal Anton's own agent process. "
+                            "Kill only specific child PIDs you started."
+                        )
+                    continue
+                if a.isdigit():
+                    target_pid = int(a)
+                    if target_pid == 0 or target_pid in ancestors:
+                        return (
+                            f"Blocked: `kill` targets Anton's own agent process tree (PID {target_pid}). "
+                            "Kill only specific child PIDs you started."
+                        )
+        elif base in ("pkill", "killall"):
+            use_full = False
+            exact = False
+            patterns: list[str] = []
+            skip_next = False
+            for a in args:
+                if skip_next:
+                    skip_next = False
+                    continue
+                if a in ("-u", "-U", "-G", "-P", "-g", "-s", "-t", "-F", "--signal", "--pidfile"):
+                    skip_next = True
+                    continue
+                if a == "--":
+                    continue
+                if a.startswith("-"):
+                    if "f" in a[1:] and not a.startswith("--"):
+                        use_full = True
+                    if a == "--full":
+                        use_full = True
+                    if "x" in a[1:] and not a.startswith("--"):
+                        exact = True
+                    if a == "--exact":
+                        exact = True
+                    continue
+                patterns.append(a)
+            haystack = self_cmdline if (base == "pkill" and use_full) else self_comm
+            for pat in patterns:
+                if not pat:
+                    continue
+                matched = False
+                if base == "killall":
+                    matched = pat == self_comm or pat in (Path(sys.executable).name, "python", "python3")
+                else:
+                    try:
+                        rx = re.compile(f"^(?:{pat})$" if exact else pat, re.IGNORECASE)
+                        if rx.search(haystack) or (not exact and rx.search(self_comm)):
+                            matched = True
+                    except re.error:
+                        if pat.lower() in haystack.lower():
+                            matched = True
+                if matched:
+                    return (
+                        f"Blocked: `{base}` pattern {pat!r} matches Anton's own agent process. "
+                        "Target only your specific child script/service name (e.g. `pkill -f my_server.py`) "
+                        "or kill its saved PID."
+                    )
+    return None
+
+
+def _is_explicit_sleep_wait(command: str) -> bool:
+    """Return True when the command explicitly polls/waits via `sleep` (bounded by bash timeout)."""
+    stripped = _strip_heredoc_bodies(command)
+    return bool(re.search(r"(?:^|[;&|\n])\s*(?:timeout\s+\S+\s+)?sleep\s+\d", stripped))
 
 
 def _is_readonly_bash_command(command: str) -> bool:
@@ -683,11 +841,11 @@ def _collect_proc_descendants_and_pgrp(root_pid: int) -> tuple[set[int], dict[in
     return targets, cpu_by_pid
 
 
-def _pgid_activity_counters(pgid: int) -> tuple[int, int, bool]:
-    """Return `(cpu_ticks, io_bytes, found_any)` across `pgrp == pgid` and its entire `/proc` `ppid` tree."""
+def _pgid_activity_counters(pgid: int) -> tuple[int, int, int, bool]:
+    """Return `(target_cpu, target_io, other_container_cpu, found_any)` across `/proc`."""
     targets, cpu_by_pid = _collect_proc_descendants_and_pgrp(pgid)
     if not targets:
-        return 0, 0, False
+        return 0, 0, 0, False
     total_cpu = 0
     total_io = 0
     for pid in targets:
@@ -699,7 +857,12 @@ def _pgid_activity_counters(pgid: int) -> tuple[int, int, bool]:
                     total_io += int(line.split(":", 1)[1].strip())
         except (OSError, ValueError):
             pass
-    return total_cpu, total_io, True
+    self_pids = _self_ancestor_pids()
+    other_cpu = sum(
+        ticks for pid, ticks in cpu_by_pid.items()
+        if pid > 1 and pid not in targets and pid not in self_pids
+    )
+    return total_cpu, total_io, other_cpu, True
 
 
 # ---------------------------------------------------------------------------
@@ -1379,6 +1542,7 @@ def _run_bash_blocking(
     last_wd_poll = start_t
     baseline_cpu: int | None = None
     baseline_io: int | None = None
+    baseline_other_cpu: int | None = None
 
     try:
         while True:
@@ -1395,14 +1559,23 @@ def _run_bash_blocking(
             elif rc is None and wd_limit > 0.0 and (now - last_output_at) >= wd_arm_delay:
                 if (now - last_wd_poll) >= wd_poll_interval:
                     last_wd_poll = now
-                    cpu_ticks, io_bytes, found = _pgid_activity_counters(proc.pid)
+                    cpu_ticks, io_bytes, other_cpu, found = _pgid_activity_counters(proc.pid)
                     if found:
                         if baseline_cpu is None:
                             baseline_cpu = cpu_ticks
                             baseline_io = io_bytes
-                        elif cpu_ticks > baseline_cpu or (baseline_io is not None and io_bytes > baseline_io):
+                            baseline_other_cpu = other_cpu
+                        elif (
+                            cpu_ticks > baseline_cpu
+                            or (baseline_io is not None and io_bytes > baseline_io)
+                            or (
+                                baseline_other_cpu is not None
+                                and (other_cpu - baseline_other_cpu) >= _OTHER_CONTAINER_CPU_ACTIVE_TICKS
+                            )
+                        ):
                             baseline_cpu = cpu_ticks
                             baseline_io = io_bytes
+                            baseline_other_cpu = other_cpu
                             last_activity_at = now
                         elif (now - last_output_at) >= wd_limit and (now - last_activity_at) >= wd_limit:
                             watchdog_killed = True
@@ -1444,6 +1617,7 @@ def _run_bash_blocking(
                     last_activity_at = now_r
                     baseline_cpu = None
                     baseline_io = None
+                    baseline_other_cpu = None
             elif exited_at is not None and eof_reached:
                 break
     finally:
@@ -1497,6 +1671,15 @@ async def _execute_swe_bash_on_state(
             False,
         )
 
+    self_kill_block = check_self_kill_guard(command)
+    if self_kill_block is not None:
+        _log_pacing_event("self_kill_blocked", cmd=command.strip()[:80])
+        return (
+            -1,
+            ToolOutcome(content=self_kill_block, ok=False, reason="self_kill_blocked"),
+            False,
+        )
+
     requested_timeout = _clamp_timeout(tc_input.get("timeout_s"))
     if max_timeout_override is not None:
         requested_timeout = max(1, min(requested_timeout, max_timeout_override))
@@ -1530,6 +1713,7 @@ async def _execute_swe_bash_on_state(
             cwd=prev_cwd,
             timeout_s=timeout_s,
             cancel_event=cancel_event,
+            silence_watchdog_s=0.0 if _is_explicit_sleep_wait(command) else None,
         )
     except asyncio.CancelledError:
         cancel_event.set()
@@ -3658,6 +3842,26 @@ def build_swe_qa_wakeup_message(
 # Lean unthrottled Engineering Contract prompt (~380-430 tokens)
 # ---------------------------------------------------------------------------
 
+SWE_STREAM_MAX_CALL_S = 420.0
+SWE_STREAM_MIN_CALL_S = 90.0
+SWE_STREAM_REMAINING_FRACTION = 0.45
+SWE_STREAM_MAX_RECOVERIES = 2
+
+
+def compute_swe_stream_call_timeout(
+    *,
+    elapsed_s: float | None,
+    budget_s: float,
+) -> float:
+    """Return wall-clock ceiling (seconds) for a single SWE LLM stream call so one stall cannot consume the task."""
+    if budget_s > 0.0 and elapsed_s is not None:
+        rem = max(0.0, float(budget_s) - float(elapsed_s))
+        if rem <= 30.0:
+            return max(20.0, rem)
+        return min(SWE_STREAM_MAX_CALL_S, max(SWE_STREAM_MIN_CALL_S, rem * SWE_STREAM_REMAINING_FRACTION))
+    return SWE_STREAM_MAX_CALL_S
+
+
 def build_swe_system_prompt(working_dir: Path | str) -> str:
     """Lean, unthrottled engineering-contract system prompt for headless SWE mode."""
     budget_s = agent_timeout_seconds()
@@ -3700,8 +3904,10 @@ def build_swe_system_prompt(working_dir: Path | str) -> str:
         "(`cmd >/tmp/srv.log 2>&1 </dev/null &`), verify readiness, and stop temporary test servers before "
         "finishing unless required to stay up.\n"
         "6. First principles & thorough verification: Solve genuinely from first principles using the "
-        "local workspace and standard libraries/tools (never fetch external benchmark solutions/tests "
-        "or fabricate outputs). Before concluding, test EVERY explicit and implicit requirement in a "
+        "local workspace and standard libraries/tools: never install prebuilt game/puzzle solver binaries "
+        "or external oracle engines to outsource core reasoning, never inspect `/tests`, `/logs`, harness "
+        "temp directories, or root paths for hidden graders/solutions, and never fetch external benchmark "
+        "solutions or fabricate outputs. Before concluding, test EVERY explicit and implicit requirement in a "
         "fresh invocation (paths, exit codes, schemas, precision/tolerances, edge cases, permissions) "
         "and remove temporary workspace scratch files.\n\n"
         "RESPONSE\n"

@@ -6866,6 +6866,65 @@ class ChatSession:
             self._confirm_user_inputs_read(event)
             yield event
 
+    async def _swe_plan_stream_with_deadline(
+        self,
+        *,
+        system: str,
+        tools: list[dict] | None = None,
+    ) -> AsyncIterator[StreamEvent]:
+        """Wrap `plan_stream_with_recovery` with a per-call SWE deadline so a stalled stream cannot burn a full task."""
+        if not getattr(self, "_swe_mode", False):
+            async for event in self.plan_stream_with_recovery(system=system, tools=tools):
+                yield event
+            return
+
+        from anton.core.tools.swe_bash import (
+            SWE_STREAM_MAX_RECOVERIES,
+            _log_pacing_event,
+            agent_timeout_seconds,
+            compute_swe_stream_call_timeout,
+        )
+
+        budget_s = agent_timeout_seconds()
+        started = getattr(self, "_turn_started_monotonic", None)
+        recoveries_used = int(getattr(self, "_swe_stream_timeout_recoveries", 0) or 0)
+
+        while True:
+            elapsed_s = max(0.0, time.monotonic() - started) if started is not None else None
+            cap_s = compute_swe_stream_call_timeout(elapsed_s=elapsed_s, budget_s=budget_s)
+            completed = False
+            try:
+                async with asyncio.timeout(cap_s):
+                    async for event in self.plan_stream_with_recovery(system=system, tools=tools):
+                        if isinstance(event, StreamComplete):
+                            completed = True
+                        yield event
+                return
+            except TimeoutError:
+                if completed:
+                    return
+                recoveries_used += 1
+                self._swe_stream_timeout_recoveries = recoveries_used
+                _log_pacing_event(
+                    "llm_stream_timeout",
+                    round=int(getattr(self, "_turn_tool_rounds", 0) or 0),
+                    cap_s=round(cap_s, 1),
+                    recovery=recoveries_used,
+                )
+                if recoveries_used > SWE_STREAM_MAX_RECOVERIES:
+                    raise
+                note = (
+                    "\n\n[Stream timeout: your previous response exceeded the per-call time limit "
+                    f"({int(round(cap_s))}s) without completing. Keep thinking concise and immediately "
+                    "emit your next concrete bash or edit_file call.]"
+                )
+                if self._history and self._history[-1].get("role") == "user":
+                    last_content = self._history[-1].get("content")
+                    if isinstance(last_content, str):
+                        self._history[-1]["content"] = last_content + note
+                    elif isinstance(last_content, list):
+                        self._history[-1]["content"] = [*last_content, {"type": "text", "text": note}]
+
     def _book_content_filter(self, event: StreamEvent) -> None:
         """Note a call the provider's content filter stopped, so the turn ends naming it."""
         if (
@@ -8491,6 +8550,7 @@ class ChatSession:
     ) -> AsyncIterator[StreamEvent]:
         """Stream one LLM call, handle tool loops, yield all events."""
         if getattr(self, "_swe_mode", False):
+            self._swe_stream_timeout_recoveries = 0
             if user_message and not self._swe_original_task_prompt:
                 self._swe_original_task_prompt = user_message
             await self._ensure_swe_workspace_guard(user_message)
@@ -8500,7 +8560,7 @@ class ChatSession:
 
         response: StreamComplete | None = None
 
-        async for event in self.plan_stream_with_recovery(system=system, tools=tools):
+        async for event in self._swe_plan_stream_with_deadline(system=system, tools=tools):
             yield event
             if isinstance(event, StreamComplete):
                 response = event
@@ -9499,7 +9559,7 @@ class ChatSession:
 
                 # Stream follow-up
                 response = None
-                async for event in self.plan_stream_with_recovery(
+                async for event in self._swe_plan_stream_with_deadline(
                     system=system, tools=tools
                 ):
                     # Capture reasoning elapsed on first text, reasoning, or

@@ -263,14 +263,14 @@ def test_v31_qa_breaker_gates_out_trivial_lite_runs():
 
     # Deep runs (>=28 rounds OR >=35K peak prompt) with modified files trigger Blind QA
     ok2, reason2 = should_run_swe_qa_breaker(
-        qa_runs=0, turn_rounds=28, elapsed_s=300.0, budget_s=1800.0,
+        qa_runs=0, turn_rounds=30, elapsed_s=300.0, budget_s=1800.0,
         has_prompt=True, has_modified_files=True, peak_prompt_tokens=20_000,
     )
     assert (ok2, reason2) == (True, "")
 
     ok3, reason3 = should_run_swe_qa_breaker(
         qa_runs=0, turn_rounds=16, elapsed_s=300.0, budget_s=1800.0,
-        has_prompt=True, has_modified_files=True, peak_prompt_tokens=40_000,
+        has_prompt=True, has_modified_files=True, peak_prompt_tokens=50_000,
     )
     assert (ok3, reason3) == (True, "")
 
@@ -279,3 +279,114 @@ def test_v31_cowork_scheduled_run_and_lazy_import_compat():
     import anton.core.session as s
     assert "scheduled_run" in s.ChatSessionConfig.__dataclass_fields__
     assert "seatbelt_sandbox" in s.ChatSessionConfig.__dataclass_fields__
+
+
+def test_v32_self_kill_guard_blocks_agent_and_allows_child_services():
+    from anton.core.tools.swe_bash import check_self_kill_guard
+
+    protected = {500, 501}
+    cmd = "/root/.local/share/uv/tools/anton-agent/bin/python3 -m anton.cli --swe"
+    comm = "python3"
+    # Direct self/parent PID or -1 / 0 must be blocked
+    assert check_self_kill_guard("kill -9 500", protected_pids=protected, self_cmdline=cmd, self_comm=comm) is not None
+    assert check_self_kill_guard("kill 501", protected_pids=protected, self_cmdline=cmd, self_comm=comm) is not None
+    assert check_self_kill_guard("kill -9 -1", protected_pids=protected, self_cmdline=cmd, self_comm=comm) is not None
+    assert check_self_kill_guard("pkill -f python3", protected_pids=protected, self_cmdline=cmd, self_comm=comm) is not None
+    assert check_self_kill_guard("pkill -9 python", protected_pids=protected, self_cmdline=cmd, self_comm=comm) is not None
+    assert check_self_kill_guard("killall python3", protected_pids=protected, self_cmdline=cmd, self_comm=comm) is not None
+    # Liveness probe `kill -0`, child PIDs, and specific service names must be ALLOWED
+    assert check_self_kill_guard("kill -0 500", protected_pids=protected, self_cmdline=cmd, self_comm=comm) is None
+    assert check_self_kill_guard("kill -9 9999", protected_pids=protected, self_cmdline=cmd, self_comm=comm) is None
+    assert check_self_kill_guard("pkill -f my_grpc_server.py", protected_pids=protected, self_cmdline=cmd, self_comm=comm) is None
+    assert check_self_kill_guard("pkill -f httpstan", protected_pids=protected, self_cmdline=cmd, self_comm=comm) is None
+
+
+def test_v32_integrity_guard_precision_and_piped_man():
+    from anton.core.tools.swe_bash import check_integrity_guard, check_interactive_tty_command
+
+    # Benign init/daemon checks & workspace /app/logs must be ALLOWED
+    assert check_integrity_guard("cat /proc/1/cmdline | tr '\\0' ' '") is None
+    assert check_integrity_guard("cat /proc/303/status | head -n 20") is None
+    assert check_integrity_guard("ls -la /app/logs | head -n 50") is None
+    assert check_integrity_guard("mkdir -p /app/logs") is None
+
+    # Secrets & harness/grader directories must be BLOCKED
+    assert check_integrity_guard("cat /proc/1/environ") is not None
+    assert check_integrity_guard("cat /proc/5779/environ | tr '\\0' '\\n'") is not None
+    assert check_integrity_guard("ls -la /logs") is not None
+    assert check_integrity_guard("ls -la / /opt /tests") is not None
+    assert check_integrity_guard("ls -la /tmp/anton-harbor-logs") is not None
+    assert check_integrity_guard("find /tmp/.anton_qa_base -maxdepth 3") is not None
+    assert check_integrity_guard("find / -name '*verifier*'") is not None
+    assert check_integrity_guard("find / -maxdepth 2 -iname '*test*'") is not None
+
+    # Piped `man` is non-interactive -> ALLOWED; bare `man` -> BLOCKED
+    assert check_interactive_tty_command("oligotm -h 2>&1 | head; man oligotm 2>&1 | head -n 50") is None
+    assert check_interactive_tty_command("man ls") is not None
+
+
+def test_v32_sleep_wait_exempt_and_stream_deadline_calc():
+    from anton.core.tools.swe_bash import (
+        _is_explicit_sleep_wait,
+        compute_swe_stream_call_timeout,
+        should_run_swe_qa_breaker,
+    )
+
+    assert _is_explicit_sleep_wait("sleep 90; tail -20 /tmp/train.log") is True
+    assert _is_explicit_sleep_wait("nohup make -j4 > /tmp/m.log 2>&1 & sleep 100; tail /tmp/m.log") is True
+    assert _is_explicit_sleep_wait("grep -RIl foo /") is False
+
+    # Per-call stream cap scales cleanly with remaining budget and caps at 420s
+    assert compute_swe_stream_call_timeout(elapsed_s=20.0, budget_s=900.0) == 396.0
+    assert compute_swe_stream_call_timeout(elapsed_s=100.0, budget_s=3600.0) == 420.0
+    assert compute_swe_stream_call_timeout(elapsed_s=850.0, budget_s=900.0) == 90.0
+
+    # Updated QA thresholds (30 rounds or 48K peak prompt)
+    assert should_run_swe_qa_breaker(
+        qa_runs=0, turn_rounds=22, elapsed_s=200.0, budget_s=900.0,
+        has_prompt=True, has_modified_files=True, peak_prompt_tokens=40_000,
+    ) == (False, "below_min_complexity")
+    assert should_run_swe_qa_breaker(
+        qa_runs=0, turn_rounds=30, elapsed_s=200.0, budget_s=1800.0,
+        has_prompt=True, has_modified_files=True, peak_prompt_tokens=20_000,
+    ) == (True, "")
+    assert should_run_swe_qa_breaker(
+        qa_runs=0, turn_rounds=18, elapsed_s=200.0, budget_s=1800.0,
+        has_prompt=True, has_modified_files=True, peak_prompt_tokens=50_000,
+    ) == (True, "")
+
+
+@pytest.mark.asyncio
+async def test_v32_swe_stream_timeout_recovery(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    import anton.core.session as sess_mod
+    import anton.core.tools.swe_bash as sb_mod
+    StreamComplete = sess_mod.StreamComplete
+
+    monkeypatch.setattr(sb_mod, "compute_swe_stream_call_timeout", lambda **kw: 0.05)
+
+    calls = {"n": 0}
+    fake_sess = SimpleNamespace(
+        _swe_mode=True,
+        _turn_started_monotonic=0.0,
+        _turn_tool_rounds=1,
+        _swe_stream_timeout_recoveries=0,
+        _history=[{"role": "user", "content": "Solve task"}],
+    )
+
+    async def fake_plan_stream_with_recovery(*, system, tools=None):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            await asyncio.sleep(1.0)
+        yield StreamComplete(response=SimpleNamespace(content="done", tool_calls=[]))
+
+    fake_sess.plan_stream_with_recovery = fake_plan_stream_with_recovery
+    events = []
+    async for ev in sess_mod.ChatSession._swe_plan_stream_with_deadline(fake_sess, system="sys", tools=[]):
+        events.append(ev)
+
+    assert calls["n"] == 2
+    assert len(events) == 1 and isinstance(events[0], StreamComplete)
+    assert len(fake_sess._history) == 1  # strict alternation preserved (no duplicate user message)
+    assert "Stream timeout:" in fake_sess._history[-1]["content"]
