@@ -323,6 +323,30 @@ async def test_cancelled_worktree_backend_belongs_to_its_turn_before_it_is_ready
         await session.close()
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
+async def test_worktree_worker_drains_after_its_launcher_exits():
+    import asyncio
+    import psutil
+    from anton.core.artifacts.backend_launcher import WorktreeBackends
+
+    workers = WorktreeBackends()
+    child = None
+    try:
+        launcher = await workers.spawn(sys.executable, "-c", (
+            "import subprocess,sys; print(subprocess.Popen([sys.executable, '-c', "
+            "'import time; time.sleep(60)'], stdout=subprocess.DEVNULL).pid, flush=True)"
+        ), stdout=asyncio.subprocess.PIPE, env={})
+        output, _ = await launcher.communicate()
+        child = psutil.Process(int(output))
+        assert child.is_running()
+        await workers.close()
+        assert not child.is_running() or child.status() == psutil.STATUS_ZOMBIE
+    finally:
+        if child is not None and child.is_running():
+            child.kill()
+        await workers.close()
+
+
 async def test_a_launched_backend_leaves_no_bytecode_in_the_artifact_folder(tmp_path, monkeypatch):
     """`backend.py` runs with the artifact folder on sys.path, so its local
     imports would otherwise leave `__pycache__` next to them."""

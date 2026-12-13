@@ -2823,10 +2823,13 @@ async def handle_list_artifacts(
         by_slug = {artifact.slug: artifact for artifact in artifacts}
         for key in list(unmatched):
             hits, _ = named(store, key)
-            if hits:
-                unmatched.remove(key)
             for hit in hits:
-                by_slug.setdefault(hit.slug, store.open(hit.slug))
+                if hit.slug not in by_slug:
+                    artifact = store.open(hit.slug)
+                    if artifact is not None:
+                        by_slug[hit.slug] = artifact
+            if any(hit.slug in by_slug for hit in hits):
+                unmatched.remove(key)
         artifacts = sorted(by_slug.values(), key=lambda a: a.updatedAt, reverse=True)
     else:
         artifacts, unmatched = store.list(), []
@@ -3215,18 +3218,14 @@ async def handle_read_image(
     try:
         path = _expand_home(file_path, policy)
         if not path.is_absolute():
-            # Resolve relative paths against the project workspace (where
-            # artifacts/decks live), not the process cwd. Under the desktop
-            # app the agent's cwd is NOT the project, so a project-relative
-            # image path would otherwise land in the wrong directory and
-            # come back "file not found". Mirrors publish_or_preview. Falls
-            # back to cwd for the CLI, where cwd already is the project.
-            base = getattr(getattr(session, "_workspace", None), "base", None)
-            root = Path(base) if base else Path.cwd()
-            path = (root / path).resolve()
-        restricted = policy is None and getattr(session, "_tool_allowlist", None) is not None
+            base, _ = _read_roots(session)
+            path = _relative_read_path(session, base, path).resolve()
+        assigned = bool(_assigned_worktrees(session))
+        restricted = assigned or (policy is None and getattr(session, "_tool_allowlist", None) is not None)
         if policy is not None or restricted:
             path = path.resolve()
+    except PermissionError as exc:
+        return ToolOutcome(content=f"Error: access denied: {exc}", ok=False, reason="access_denied")
     except (OSError, RuntimeError, ValueError) as exc:
         # Tier 2: the model supplied a path that will not parse.
         return ToolOutcome(
@@ -3257,7 +3256,10 @@ async def handle_read_image(
         from anton.core.tools import file_access
 
         base, owned_roots = _read_roots(session)
-        if file_access.read_refusal(path, workspace=base, owned_roots=owned_roots) is not None:
+        reason = file_access.read_refusal(path, workspace=base, owned_roots=owned_roots)
+        if assigned:
+            reason = file_access.under_policy(reason, path, reader, outside=file_access.REFUSED_OUTSIDE)
+        if reason is not None:
             return ToolOutcome(
                 content=(
                     f"Error: access denied: {file_path} is outside the project, the "
@@ -3801,7 +3803,53 @@ def _read_roots(session: "ChatSession") -> "tuple[Path, tuple[Path, ...]]":
     # Both hosts stage skill drafts here; the desktop host keeps its own draft
     # tool and does not pass `_skill_drafts_root`.
     owned.append(base / ".anton" / "skill_drafts")
+    worktrees = _assigned_worktrees(session)
+    if worktrees:
+        owned.append(base / ".anton" / "uploads")
+        owned = [root for root in owned if _project_input_root(base, root)]
+        owned.extend(worktrees[1:])
+        base = worktrees[0]
     return base, tuple(owned)
+
+
+def _assigned_worktrees(session: "ChatSession") -> tuple[Path, ...]:
+    roots = getattr(getattr(session, "_scratchpads", None), "worktree_dirs", ())
+    return roots if isinstance(roots, tuple) and all(isinstance(root, Path) for root in roots) else ()
+
+
+def _project_input_root(project: Path, root: Path) -> bool:
+    # The host may supply an external artifacts directory. For a root inside
+    # the Project, a replaced .anton subfolder must not grant another directory.
+    if not root.is_relative_to(project):
+        return True
+    try:
+        return root.resolve() == project.resolve() / root.relative_to(project)
+    except (OSError, RuntimeError):
+        return False
+
+
+def _relative_read_path(session: "ChatSession", base: Path, path: Path) -> Path:
+    if not _assigned_worktrees(session) or path.parts[:1] != (".anton",):
+        return base / path
+
+    # Only the named Project-owned file inputs accept Project-relative names.
+    # Other .anton data, including memory, stays private to its own tools.
+    project, artifacts = _image_roots(session)
+    directories = {
+        (".anton", "artifacts"): artifacts,
+        (".anton", "skill_drafts"): project / ".anton" / "skill_drafts",
+        (".anton", "uploads"): project / ".anton" / "uploads",
+    }
+    target = project / path
+    root = directories.get(path.parts[:2])
+    if root is not None:
+        target = root.joinpath(*path.parts[2:])
+    elif artifacts is not None and target.is_relative_to(artifacts):
+        root = artifacts
+    if root is not None and ".." not in path.parts and _project_input_root(project, root):
+        if target.resolve().is_relative_to(root.resolve()):
+            return target
+    raise PermissionError("This path is outside the Project's readable artifacts, drafts and uploads.")
 
 
 def _line_arg(value) -> "int | None":
@@ -3874,8 +3922,10 @@ def _read_text_file(
     try:
         path = _expand_home(raw, policy)
         if not path.is_absolute():
-            path = base / path
+            path = _relative_read_path(session, base, path)
         resolved = path.resolve()
+    except PermissionError as exc:
+        return ToolOutcome(content=f"Error: access denied: {exc}", ok=False, reason="access_denied")
     except (ValueError, RuntimeError, OSError) as exc:
         return ToolOutcome(
             content=f"Error: invalid path {raw!r}: {exc}", ok=False, reason="invalid_path"
@@ -3970,9 +4020,9 @@ _SELECTION_SCAN_LIMIT = 5000
 
 
 def _selection_root(session: "ChatSession") -> "Path":
-    """The directory candidates are confined to: the project root (or cwd)."""
-    workspace = getattr(session, "_workspace", None)
-    return (workspace.base if workspace is not None else Path.cwd()).resolve()
+    """The default directory when searching the session's assigned checkouts."""
+    base, _ = _read_roots(session)
+    return base.resolve()
 
 
 def _is_within(root: "Path", candidate: "Path") -> bool:
@@ -3984,7 +4034,7 @@ def _is_within(root: "Path", candidate: "Path") -> bool:
         return False
 
 
-def _collect_selection_candidates(tc_input: dict, root: "Path", kind: str) -> "list[Path]":
+def _collect_selection_candidates(tc_input: dict, root: Path, kind: str, *, other_roots: tuple[Path, ...] = ()) -> list[Path]:
     """Resolve candidate paths: confined to *root*, deduped, kind-filtered, capped.
 
     Prefers the model's explicit ``candidates`` list; otherwise globs
@@ -3993,15 +4043,17 @@ def _collect_selection_candidates(tc_input: dict, root: "Path", kind: str) -> "l
     """
     seen: set[Path] = set()
     found: list[Path] = []
+    allowed_roots = (root, *(p.resolve() for p in other_roots))
 
     def consider(path: Path) -> bool:
         """Add *path* if it qualifies. Returns False once the cap is hit."""
         if len(found) >= _SELECTION_MAX_CANDIDATES:
             return False
         resolved = path.resolve()
-        if resolved in seen or not _is_within(root, resolved) or not resolved.exists():
+        owner = next((r for r in allowed_roots if _is_within(r, resolved)), None)
+        if resolved in seen or owner is None or not resolved.exists():
             return True
-        if ".anton" in resolved.relative_to(root).parts:
+        if ".anton" in resolved.relative_to(owner).parts:
             return True
         if (kind == "file" and not resolved.is_file()) or (kind == "folder" and not resolved.is_dir()):
             return True
@@ -4027,7 +4079,7 @@ def _collect_selection_candidates(tc_input: dict, root: "Path", kind: str) -> "l
             if base_dir:
                 rel = Path(base_dir).expanduser()
                 search_root = (rel if rel.is_absolute() else root / rel).resolve()
-            if _is_within(root, search_root):
+            if any(_is_within(r, search_root) for r in allowed_roots):
                 for scanned, match in enumerate(search_root.glob(pattern)):
                     if scanned >= _SELECTION_SCAN_LIMIT or not consider(match):
                         break
@@ -4301,7 +4353,7 @@ async def handle_select_path(session: "ChatSession", tc_input: dict) -> str:
         return _finalize_browse_choice(_chosen_path(answer), kind, browse_root)
 
     # ── pick — disambiguate concrete candidates within the project ───────
-    candidates = _collect_selection_candidates(tc_input, root, kind)
+    candidates = _collect_selection_candidates(tc_input, root, kind, other_roots=_assigned_worktrees(session))
     if not candidates:
         # The browse suggestion is only honest where browse can actually run —
         # on a host without a path elicitor it leads straight to

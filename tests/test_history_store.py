@@ -320,8 +320,10 @@ def test_compacted_session_that_started_with_an_image_has_no_task(
     assert store.get_session("20260301_100000")["first_message"] == ""
 
 
-def test_typed_json_array_stays_text(store: HistoryStore, episodes_dir: Path) -> None:
-    typed = '[{"id": 1, "name": "a"}]'
+@pytest.mark.parametrize("typed", [
+    '[{"id": 1, "name": "a"}]', "[{'type': 'text', 'text': 'literal'}]", "[2026-03-01 10:01] typed",
+])
+def test_typed_opening_stays_text(store: HistoryStore, episodes_dir: Path, typed: str) -> None:
     store.save("20260301_100000", [{"role": "user", "content": f"[2026-03-01 10:00] {typed}"}])
     _log_user_inputs(episodes_dir, "20260301_100000", [typed])
 

@@ -2212,6 +2212,61 @@ async def test_cells_use_the_worktree_and_persist_in_the_project(tmp_path, monke
     assert (workspace.base / ".anton" / "scratchpad-venvs").is_dir()
 
 
+async def test_file_tools_and_write_approval_use_all_assigned_worktrees(tmp_path):
+    import json
+    from anton.core.session import ChatSession, ChatSessionConfig
+    from anton.core.tools.tool_handlers import handle_read_text_file, handle_select_path
+    from anton.core.utils.scratchpad import WriteGate
+    from anton.core.utils.write_check import find_cell_writes
+    from anton.workspace import Workspace
+    from tests.conftest import make_mock_llm
+
+    project, primary, secondary = (tmp_path / name for name in ("project", "first", "second"))
+    for root in (project, primary, secondary):
+        root.mkdir()
+        (root / "README.md").write_text(root.name)
+    ws = Workspace(project)
+    ws.initialize()
+    (ws.artifacts_dir / "saved.txt").write_text("saved in Project")
+    chat = ChatSession(ChatSessionConfig(llm_client=make_mock_llm(), workspace=ws,
+                       cell_working_directory=primary, worktree_dirs=(primary, secondary, secondary)))
+    try:
+        for path, marker in [("README.md", primary.name), (str(secondary / "README.md"), secondary.name),
+                             (str((ws.artifacts_dir / "saved.txt").relative_to(project)), "saved in Project")]:
+            result = await handle_read_text_file(chat, {"path": path})
+            assert result.ok and marker in result.content
+        private = await handle_read_text_file(chat, {"path": ".anton/anton.md"})
+        assert not private.ok and private.reason == "access_denied"
+        outside = tmp_path / "outside.md"
+        outside.write_text("outside")
+        assert not (await handle_read_text_file(chat, {"path": str(outside)})).ok
+        for folder in (primary, secondary):
+            query = {"pattern": "README.md"}
+            if folder == secondary:
+                query["base_dir"] = str(folder)
+            chosen = json.loads(await handle_select_path(chat, query))
+            assert chosen["path"] == str(folder / "README.md")
+        gate = WriteGate()
+        await gate.begin_turn(manager=chat._scratchpads)
+        assert {snapshot.root for snapshot in gate.snapshots} == {primary, secondary, project}
+        assert len(gate.snapshots) == 3
+        file = str(secondary / "README.md")
+        writes = find_cell_writes(code=f"open({file!r}, 'w').close()", earlier=(), snapshots=gate.snapshots)
+        assert any(change.held and file in change.paths for change in writes.files)
+    finally:
+        await chat.close()
+
+    ordinary = ChatSession(ChatSessionConfig(llm_client=make_mock_llm(), workspace=ws))
+    try:
+        result = await handle_read_text_file(ordinary, {"path": "README.md"})
+        assert result.ok and result.content.rstrip().endswith("project")
+        gate = WriteGate()
+        await gate.begin_turn(manager=ordinary._scratchpads)
+        assert [(snapshot.root, snapshot.label) for snapshot in gate.snapshots] == [(project, "project")]
+    finally:
+        await ordinary.close()
+
+
 def test_an_unsupported_runtime_or_relative_cell_working_directory_is_refused(tmp_path):
     from pathlib import Path
 
@@ -2222,7 +2277,8 @@ def test_an_unsupported_runtime_or_relative_cell_working_directory_is_refused(tm
         make_manager(runtime_factory=legacy_factory, cell_working_directory=tmp_path)
     with pytest.raises(ValueError, match="must be an absolute path"):
         make_manager(cell_working_directory=Path("relative"))
-    assert make_manager(runtime_factory=legacy_factory, workspace_path=tmp_path).cell_working_directory == tmp_path
+    manager = make_manager(runtime_factory=legacy_factory, workspace_path=tmp_path)
+    assert manager.cell_working_directory == tmp_path and manager.worktree_dirs == ()
 
 
 class TestAgentAuthoredModuleSnapshots:

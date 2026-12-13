@@ -23,8 +23,10 @@ import re
 import shutil
 import signal
 import socket
+import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 import weakref
@@ -396,6 +398,18 @@ def _scrubbed_log_tail(log_fd: int) -> str:
     return scrub_output(data.decode("utf-8", errors="replace"))[-2000:]
 
 
+async def _spawn_backend(*cmd, env: dict[str, str], seatbelt=None, public_port=None, backend_port=None,
+                         **kwargs) -> asyncio.subprocess.Process:
+    if seatbelt is not None:
+        seatbelt.prepare()
+        if isinstance(seatbelt, AppContainerSandbox):
+            cmd = seatbelt.wrap_server(cmd, public_port=public_port, inner_port=backend_port)
+        else:
+            cmd = seatbelt.wrap(cmd)
+        env = seatbelt.child_env(env)
+    return await asyncio.create_subprocess_exec(*cmd, env=env, **kwargs)
+
+
 class WorktreeBackends(dict[str, dict]):
     """Backend handles owned by a chat whose worktree can pass to another agent.
 
@@ -409,13 +423,79 @@ class WorktreeBackends(dict[str, dict]):
         self._starting: set[asyncio.Task] = set()
         self._owned: dict[asyncio.subprocess.Process, set[psutil.Process]] = {}
         self._closing = False
+        self._group = None
+        self._drain_task: asyncio.Task | None = None
+        self._group_signaled = False
+        self._group_lock = asyncio.Lock()
+
+    async def _group_id(self) -> int:
+        # A live leader reserves its PGID even when a backend's launcher exits.
+        # The pipe closes on host exit. No backend inherits its write end.
+        async with self._group_lock:
+            if self._group is None:
+                # If the host exits without teardown, EOF also stops the group.
+                guardian = "import os, signal, sys; sys.stdin.buffer.read(); os.killpg(0, signal.SIGKILL)"
+                self._group = await asyncio.to_thread(
+                    subprocess.Popen, [sys.executable, "-I", "-S", "-c", guardian],
+                    process_group=0, env={}, cwd="/", stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+            # Keep our direct child unreaped (including on an early exit).
+            # That reserves its numeric PID until our last signal to its group.
+            return self._group.pid
+
+    def _stop_group(self) -> None:
+        group = self._group
+        if group is None:
+            return
+        if not self._group_signaled:
+            try:
+                os.killpg(group.pid, signal.SIGTERM)
+                time.sleep(0.25)
+                os.killpg(group.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                # Darwin returns EPERM when every member has exited but a
+                # zombie still pins the group. Reap our guardian and require
+                # the kernel to confirm the entire group is gone below.
+                if sys.platform != "darwin":
+                    raise
+            self._group_signaled = True
+            group.stdin.close()
+        group.wait(timeout=3)
+        # Only probe after reaping the leader. Retries never signal a reused
+        # process group. The kernel checks membership without inspecting other
+        # users' processes or scanning the desktop's whole process table.
+        deadline = time.monotonic() + 3
+        while True:
+            try:
+                os.killpg(group.pid, 0)
+            except ProcessLookupError:
+                self._group = None
+                return
+            except PermissionError:
+                # A still-unreaped orphan on Darwin also produces EPERM for
+                # signal zero. Keep the lease until ESRCH or proven PID reuse.
+                if sys.platform != "darwin":
+                    raise
+            # The kernel can reuse the leader's PID only after the original
+            # group has disappeared. A busy host may already have reused it.
+            if psutil.pid_exists(group.pid):
+                self._group = None
+                return
+            if time.monotonic() >= deadline:
+                raise RuntimeError("A worktree backend is still running.")
+            time.sleep(0.05)
 
     async def spawn(self, *args, **kwargs) -> asyncio.subprocess.Process:
         if self._closing:
             raise RuntimeError("The worktree turn is closing.")
 
         async def start():
-            proc = await asyncio.create_subprocess_exec(*args, **kwargs)
+            if os.name == "posix":
+                kwargs["process_group"] = await self._group_id()
+            proc = await _spawn_backend(*args, **kwargs)
             self._owned[proc] = set()
             return proc
 
@@ -439,6 +519,11 @@ class WorktreeBackends(dict[str, dict]):
 
     async def close(self) -> None:
         self._closing = True
+        if self._drain_task is None or self._drain_task.done():
+            self._drain_task = asyncio.create_task(self._drain())
+        await asyncio.shield(self._drain_task)
+
+    async def _drain(self) -> None:
         if self._starting:
             await asyncio.wait(tuple(self._starting))
         for proc, remaining in tuple(self._owned.items()):
@@ -451,6 +536,8 @@ class WorktreeBackends(dict[str, dict]):
                     remaining.update(await asyncio.to_thread(process.children, recursive=True))
                 except psutil.NoSuchProcess:
                     pass
+        await asyncio.to_thread(self._stop_group)
+        for proc, remaining in tuple(self._owned.items()):
             for process in tuple(remaining):
                 if process.is_running() and not await asyncio.to_thread(backend_record.stop_process_tree, process):
                     raise RuntimeError("A worktree backend is still running.")
@@ -754,14 +841,6 @@ async def _relaunch_locked(
         inherit_server_env=inherit_server_env,
         workspace_overlay=workspace_overlay,
     )
-    if seatbelt is not None:
-        # On a desktop the backend runs under the session's sandbox.
-        seatbelt.prepare()
-        if relayed:
-            cmd = seatbelt.wrap_server(cmd, public_port=port, inner_port=backend_port)
-        else:
-            cmd = seatbelt.wrap(cmd)
-        env = seatbelt.child_env(env)
     log_path = folder / BACKEND_LOG_FILENAME
     try:
         log_fd = _open_backend_log(folder, trusted_root=_trusted_root(scratchpad_pool))
@@ -788,9 +867,10 @@ async def _relaunch_locked(
             preexec_fn = _set_pdeathsig
 
         try:
-            spawn = tracked_backends.spawn if isinstance(tracked_backends, WorktreeBackends) else asyncio.create_subprocess_exec
+            spawn = tracked_backends.spawn if isinstance(tracked_backends, WorktreeBackends) else _spawn_backend
             proc = await spawn(
                 *cmd,
+                seatbelt=seatbelt, public_port=port, backend_port=backend_port,
                 cwd=str(folder),
                 stdout=log_fd,
                 stderr=log_fd,
@@ -822,8 +902,7 @@ async def _relaunch_locked(
         last_err: str | None = None
         while loop.time() < deadline:
             if proc.returncode is not None:
-                # Children it started are no longer its children, so nothing here
-                # can find or stop them.
+                # Worktree teardown retains ownership of the backend's process group.
                 backend_record.remove_record(folder)
                 tail = ""
                 try:

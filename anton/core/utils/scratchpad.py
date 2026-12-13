@@ -252,7 +252,7 @@ class WriteGate:
     async def begin_turn(self, *, manager: ScratchpadManager) -> None:
         self.unanswered = False
         taken_at = time.time()
-        roots: list[tuple[Literal["project", "shared"], Path]] = []
+        roots: list[tuple[Literal["project", "shared", "worktree"], Path]] = []
         if manager.cell_working_directory is not None:
             roots.append(("project", manager.cell_working_directory))
         if manager.workspace_path is not None and manager.workspace_path != manager.cell_working_directory:
@@ -262,13 +262,22 @@ class WriteGate:
         policy = cell_sandbox_of(manager)
         if policy is not None and policy.shared_dir is not None:
             roots.append(("shared", policy.shared_dir))
-        self.snapshots = tuple([
-            await asyncio.to_thread(
-                snapshot_project_files, root=root, label=label, taken_at=taken_at,
-                stores_workspace=root == manager.workspace_path,
+
+        def take_snapshots():
+            # Preserve the Project/shared labels ordinary chats already use.
+            # Extra checkouts come from the host's canonical worktree paths.
+            seen = {root for _, root in roots}
+            for tree in getattr(manager, "worktree_dirs", ()):
+                if tree not in seen:
+                    roots.append(("worktree", tree))
+                    seen.add(tree)
+            return tuple(
+                snapshot_project_files(root=root, label=label, taken_at=taken_at,
+                                       stores_workspace=root == manager.workspace_path)
+                for label, root in roots
             )
-            for label, root in roots
-        ])
+
+        self.snapshots = await asyncio.to_thread(take_snapshots)
 
 
 class WriteApprovalDecision(BaseModel):

@@ -160,9 +160,39 @@ def test_worktrees_in_one_project_use_distinct_container_grants(tmp_path):
     ordinary, one, two = sandbox(), sandbox(first), sandbox(second)
     assert len({ordinary.container_name, one.container_name, two.container_name}) == 3
     assert one.container_name == sandbox(first).container_name
+    assert one.private_dir.parent.name == appcontainer.WORKTREE_PROFILES_DIR
+    assert ordinary.private_dir.parent.name == appcontainer.PROJECTS_DIR
+    from dataclasses import replace
+    copied = replace(ordinary, worktree_dirs=(first,))
+    assert copied.private_dir == one.private_dir and copied.ledger_dir == one.ledger_dir
     assert one.allows_read(first / "change.txt")
     assert not one.allows_read(second / "change.txt")
     assert not ordinary.allows_read(first / "change.txt")
+
+
+def test_worktree_profile_reclaims_previous_grants_only_after_last_user(tmp_path):
+    from anton.core.backends.appcontainer_profiles import ProfileLease, sweep
+
+    directory, private = tmp_path / "leases", tmp_path / "private"
+    first = ProfileLease(directory, "scope", private)
+    second = ProfileLease(directory, "scope", private)
+    first.record([tmp_path / "first"])
+    second.record([tmp_path / "second"])
+    retired = []
+
+    def retire(name, folder, paths):
+        retired.append((name, folder, set(paths)))
+
+    first.release(retire)
+    assert not retired
+    sweep(directory, retire)
+    assert not retired
+    # Windows closes the handle even if this sidecar exits before release.
+    second.handle.close()
+    sweep(directory, retire)
+    assert retired == [("scope", private, {tmp_path / "first", tmp_path / "second"})]
+    sweep(directory, retire)
+    assert len(retired) == 1
 
 
 def test_each_project_has_a_container_of_its_own(tmp_path):
@@ -243,6 +273,30 @@ def test_a_cell_cannot_list_the_person_s_home(layout):
             print("refused")
     """)
     assert result.stdout.strip() == "refused", result.stderr
+
+
+@windows
+def test_a_retired_worktree_removes_its_sid_from_the_checkout(layout, tmp_path):
+    _, project, private, denied = layout
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    policy = AppContainerSandbox(project_dir=project, private_dir=private, denied_roots=(denied,),
+                                 worktree_dirs=(checkout,))
+    policy.prepare()
+    sid = appcontainer.container_sid(policy.container_name)
+
+    def saved_acl():
+        export = tmp_path / "acl.txt"
+        subprocess.run(["icacls", str(checkout), "/save", str(export), "/Q"], check=True)
+        return export.read_text(encoding="utf-16")
+
+    try:
+        assert sid in saved_acl()
+    finally:
+        policy.release_worktree_profile()
+    assert sid not in saved_acl()
+    assert not policy.private_dir.exists()
+    assert checkout.is_dir()
 
 
 @windows

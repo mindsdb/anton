@@ -1988,6 +1988,8 @@ class ChatSessionConfig:
     workspace: Workspace | None = None
     # A host-prepared worktree for local cells. Workspace still owns project storage.
     cell_working_directory: Path | None = field(default=None, kw_only=True)
+    # Every checkout assigned by the host. The first remains the cell cwd.
+    worktree_dirs: tuple[Path, ...] = field(default=(), kw_only=True)
     data_vault: DataVault | None = None
     # Agent-facing usage notes per connector engine (engine -> markdown),
     # rendered by build_datasource_context for connected engines only. None
@@ -2542,6 +2544,7 @@ class ChatSession:
             cells=config.cells,
             workspace_path=config.workspace.base if config.workspace else None,
             cell_working_directory=config.cell_working_directory,
+            worktree_dirs=config.worktree_dirs,
             session_id=config.session_id,
             data_vault=config.data_vault,
             workspace_env_overlay=config.workspace_env_overlay,
@@ -4039,6 +4042,7 @@ class ChatSession:
         try:
             await self._reap_tracked_backends()
             await self._scratchpads.close_all()
+            await self._release_worktree_profile()
         finally:
             # Guaranteed even if either step above raises — ScratchpadManager
             # has no internal try/except around each pad's own close(), so
@@ -4083,6 +4087,15 @@ class ChatSession:
 
         if isinstance(self._tracked_backends, WorktreeBackends):
             await self._tracked_backends.close()
+            if not self._scratchpads.pads:
+                await self._release_worktree_profile()
+
+    async def _release_worktree_profile(self) -> None:
+        from anton.core.backends.appcontainer import AppContainerSandbox
+
+        policy = getattr(self._scratchpads, "seatbelt_sandbox", None)
+        if isinstance(policy, AppContainerSandbox) and policy.worktree_dirs:
+            await asyncio.to_thread(policy.release_worktree_profile)
 
     async def _reap_tracked_backends(self) -> None:
         """Terminate every backend launched via launch_backend.
@@ -6751,7 +6764,12 @@ class ChatSession:
             content = (
                 user_input if isinstance(user_input, str) else str(user_input)[:2000]
             )
-            self._episodic.log_turn(self._turn_count + 1, "user", content)
+            if isinstance(user_input, str):
+                self._episodic.log_turn(self._turn_count + 1, "user", content, input_kind="text")
+            else:
+                first_text = next((b.get("text", "") for b in user_input if b.get("type") == "text"), "")
+                self._episodic.log_turn(self._turn_count + 1, "user", content,
+                                        input_kind="blocks", input_preview=first_text[:1000])
 
         user_msg_str = (
             user_input
@@ -8817,7 +8835,7 @@ class ChatSession:
             # hard stop, or after an unanswered question.
             # An unattended task may ask for confirmation before using any
             # tools. Check that reply for WAITING without starting more work.
-            short_reply = attempt_rounds < self._verify_min_tool_rounds
+            short_reply = attempt_rounds < self._verify_min_tool_rounds and not attempt_made_page
             if (
                 (short_reply and (
                     not self._scheduled_run or self._verifier_latch.latched

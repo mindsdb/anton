@@ -557,7 +557,7 @@ class ProjectSnapshot(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     root: Path
-    label: Literal["project", "shared"]
+    label: Literal["project", "shared", "worktree"]
     files: frozenset[str] = frozenset()
     dirs: frozenset[str] = frozenset()
     unwalked: frozenset[str] = frozenset()
@@ -817,7 +817,7 @@ def _folds_case(folder: Path) -> bool:
 def snapshot_project_files(
     *,
     root: Path,
-    label: Literal["project", "shared"],
+    label: Literal["project", "shared", "worktree"],
     taken_at: float,
     cap: int = _SNAPSHOT_CAP,
     stores_workspace: bool = False,
@@ -9066,7 +9066,10 @@ def _locate(
                     continue
                 if rel == "" or _above(rel):
                     if not existing_files:
-                        whole.add(snap.label)
+                        if snap.label == "worktree":
+                            hits.append(str(snap.root))
+                        else:
+                            whole.add(snap.label)
                 elif any(ch in rel for ch in "*?["):
                     hits += _card_paths(snap, snap.matching(pattern=rel, made=made, disk=disk),
                                         files_only=files_only, existing_files=existing_files, made=made)
@@ -9089,7 +9092,7 @@ def _card_paths(
     """Snapshot paths as a card names them, the shared folder's prefixed.
     With `existing_files`, only the files the turn began with, `made` read
     as `ProjectSnapshot.file_at_start` reads it."""
-    prefix = "" if snap.label == "project" else "shared folder: "
+    prefix = {"project": "", "shared": "shared folder: ", "worktree": f"{snap.root}/"}[snap.label]
     if existing_files:
         found = [f for f in (snap.file_at_start(rel=p, made=made) for p in found) if f is not None]
     return [prefix + p for p in found if not (files_only and snap.is_dir(rel=p))]

@@ -91,6 +91,7 @@ class ScratchpadManager:
         image_model: str | None = None,
         *,
         cell_working_directory: Path | None = None,
+        worktree_dirs: tuple[Path, ...] = (),
     ) -> None:
         self._pads: dict[str, ScratchpadRuntime] = {}
         self._runtime_factory = runtime_factory
@@ -108,6 +109,11 @@ class ScratchpadManager:
             if not self._factory_names_kwarg(runtime_factory, "cell_working_directory"):
                 raise TypeError("this scratchpad runtime factory does not support cell_working_directory")
         self._cell_working_directory = cell_working_directory
+        if worktree_dirs and cell_working_directory is None:
+            raise ValueError("worktree_dirs requires cell_working_directory")
+        if any(not path.is_absolute() for path in worktree_dirs):
+            raise ValueError("worktree_dirs must contain absolute paths")
+        self.worktree_dirs = tuple(dict.fromkeys((cell_working_directory, *worktree_dirs))) if cell_working_directory else ()
         # Conversation id, forwarded to each runtime so its namespace snapshot is
         # scoped per conversation (ENG-1124).
         self._session_id = session_id
@@ -181,6 +187,14 @@ class ScratchpadManager:
                 "this scratchpad runtime factory does not name a seatbelt_sandbox parameter, so it "
                 "cannot be trusted to run agent code under the desktop sandbox"
             )
+        if cell_working_directory is not None and seatbelt_sandbox is not None:
+            from dataclasses import replace
+            from anton.core.backends.appcontainer import AppContainerSandbox
+
+            if isinstance(seatbelt_sandbox, AppContainerSandbox):
+                # The immutable configuration may be shared by sessions. Each
+                # session holds its own lifetime marker for the shared SID.
+                seatbelt_sandbox = replace(seatbelt_sandbox, private_dir=seatbelt_sandbox.account_dir)
         self._seatbelt_sandbox = seatbelt_sandbox
         self._available_packages: list[str] = self.probe_packages()
 

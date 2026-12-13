@@ -12,7 +12,7 @@ What a process in the container reaches, measured on windows-latest (ENG-4908):
   execute in ``read_only_dirs``, ``attachment_dirs`` and the server's own
   Python. Each is granted to the container's SID once per server
   (``prepare``/``wrap``). The grant is an inheritable ACE on the folder, and
-  it stays there after the server exits. Each project has a container of its
+  worktree profiles revoke these ACEs when the last turn closes. Each project has a container of its
   own, and a private folder of its own below the account's, so the grants one
   project's code holds never reach another project's or another account's;
 - what Windows grants every AppContainer: the system folders, Program Files,
@@ -42,12 +42,14 @@ from __future__ import annotations
 
 import os
 import hashlib
+import shutil
 import subprocess
 import sys
 import threading
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
+from anton.core.backends import appcontainer_profiles
 from anton.core.backends.appcontainer_relay import INNER_RELAY, INNER_RELAY_NAME
 from anton.core.backends.seatbelt import SeatbeltSandbox, SeatbeltUnavailable, _inside
 
@@ -67,6 +69,8 @@ FULL, READ = "F", "RX"
 ANTON_PACKAGE = Path(__file__).resolve().parents[2]
 _granted: set[tuple[str, str, str]] = set()
 _grant_lock = threading.Lock()
+_lifecycle_lock = threading.Lock()
+_swept_accounts: set[Path] = set()
 _sids: dict[str, str] = {}
 
 
@@ -280,9 +284,23 @@ STARTUP_DIR = "python-startup"
 
 #: Each project's private folder, below the account's.
 PROJECTS_DIR = "projects"
+# Worktree profiles in this namespace always participate in lease tracking.
+# An older sidecar can still be using its untracked SID in PROJECTS_DIR.
+WORKTREE_PROFILES_DIR = "worktree-projects"
 
 #: The hook's name in a venv, where the hook puts a copy of itself.
 VENV_HOOK = "_anton_appcontainer_hook"
+
+
+def _container_name(private: Path) -> str:
+    key = os.path.normcase(os.path.abspath(private))
+    return f"{CONTAINER_NAME}.{hashlib.sha256(key.encode('utf-8')).hexdigest()[:16]}"
+
+
+def _forget_grants(name: str) -> None:
+    with _grant_lock:
+        _granted.difference_update([key for key in _granted if key[2] == name])
+        _sids.pop(name, None)
 
 
 def _project_key(project_dir: Path, worktree_dirs: tuple[Path, ...]) -> str:
@@ -302,10 +320,74 @@ class AppContainerSandbox(SeatbeltSandbox):
         # projects would let each reach the other's folders and attachments.
         # The container and its writable private folder are the project's own.
         key = _project_key(self.project_dir, self.worktree_dirs)
-        if (self.private_dir.name, self.private_dir.parent.name) != (key, PROJECTS_DIR):
-            private = self.private_dir / PROJECTS_DIR / key
-            object.__setattr__(self, "private_dir", private)
-            object.__setattr__(self, "_writable", (self.project_dir, private, *self.worktree_dirs))
+        namespace = WORKTREE_PROFILES_DIR if self.worktree_dirs else PROJECTS_DIR
+        account = self.private_dir
+        # Hosts may copy a normalized policy, including one from an earlier
+        # release. Its sandbox-writable private directory cannot own our ledger.
+        if (account.parent.name in (PROJECTS_DIR, WORKTREE_PROFILES_DIR)
+                and len(account.name) == 16 and all(ch in "0123456789abcdef" for ch in account.name)):
+            account = account.parents[1]
+        object.__setattr__(self, "private_dir", account / namespace / key)
+        object.__setattr__(self, "_writable", (self.project_dir, self.private_dir, *self.worktree_dirs))
+
+        if self.worktree_dirs and self.private_dir.resolve() != self.private_dir:
+            raise ValueError("the AppContainer private directory must be canonical")
+        object.__setattr__(self, "_lease", None)
+        managed = (self.ledger_dir, self.account_dir / WORKTREE_PROFILES_DIR)
+        if any(_inside(area, grant) or _inside(grant, area)
+               for area in managed for grant in (self.project_dir, *self.worktree_dirs)):
+            raise ValueError("the checkout overlaps the host's AppContainer profile storage")
+
+    @property
+    def ledger_dir(self) -> Path:
+        return self.account_dir / "worktree-profiles"
+
+    def _remember_grants(self, paths: Sequence[Path]) -> None:
+        with _lifecycle_lock:
+            if self.ledger_dir not in _swept_accounts or (self.worktree_dirs and self._lease is None):
+                appcontainer_profiles.sweep(self.ledger_dir, self._retire_profile)
+                _swept_accounts.add(self.ledger_dir)
+            if not self.worktree_dirs:
+                return
+            if self._lease is None:
+                lease = appcontainer_profiles.ProfileLease(self.ledger_dir, self.container_name, self.private_dir)
+                object.__setattr__(self, "_lease", lease)
+                # Another sidecar may have retired this SID since our last turn.
+                _forget_grants(self.container_name)
+            self._lease.record(paths)
+
+    def release_worktree_profile(self) -> None:
+        with _lifecycle_lock:
+            if self._lease is not None:
+                self._lease.release(self._retire_profile)
+                object.__setattr__(self, "_lease", None)
+
+    def _retire_profile(self, name: str, private: Path, paths: Sequence[Path]) -> None:
+        if (private.parent != self.account_dir / WORKTREE_PROFILES_DIR or len(private.name) != 16
+                or any(ch not in "0123456789abcdef" for ch in private.name)
+                or name != _container_name(private) or private.resolve() != private):
+            raise SeatbeltUnavailable("invalid private directory for a retired AppContainer")
+        sid = container_sid(name)
+        for path in paths:
+            if not path.anchor or not Path(path.anchor).is_dir():
+                raise SeatbeltUnavailable("an AppContainer grant is on an unavailable drive")
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                continue
+            result = subprocess.run(
+                ["icacls", str(path), "/remove:g", f"*{sid}", "/L", "/Q"], capture_output=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if result.returncode:
+                raise SeatbeltUnavailable(f"could not retire a worktree grant on {path}")
+        if private.exists():
+            shutil.rmtree(private)
+        _, _, _, _, userenv = _api()
+        hr = userenv.DeleteAppContainerProfile(name)
+        if hr != 0 and hr & 0xffffffff not in (0x80070002, 0x80070490):
+            raise SeatbeltUnavailable(f"could not retire AppContainer {name} (0x{hr & 0xffffffff:08x})")
+        _forget_grants(name)
 
     def profile(self) -> str:
         raise NotImplementedError("an AppContainer has no profile text; its grants are ACLs")
@@ -322,8 +404,7 @@ class AppContainerSandbox(SeatbeltSandbox):
     @property
     def container_name(self) -> str:
         """This project's container, in this account: one per project private folder."""
-        key = os.path.normcase(os.path.abspath(self.private_dir))
-        return f"{CONTAINER_NAME}.{hashlib.sha256(key.encode('utf-8')).hexdigest()[:16]}"
+        return _container_name(self.private_dir)
 
     def allows_read(self, path: Path | str) -> bool:
         """Only what the container itself can read: a host tool reading for a
@@ -342,6 +423,8 @@ class AppContainerSandbox(SeatbeltSandbox):
         return child
 
     def prepare(self) -> None:
+        if sys.platform == "win32":
+            self._remember_grants([*self._writable, self.startup_dir, *self.read_only_dirs, *self.attachment_dirs])
         super().prepare()
         startup = self.startup_dir
         startup.mkdir(exist_ok=True)
@@ -353,7 +436,7 @@ class AppContainerSandbox(SeatbeltSandbox):
         grants.append((startup, READ))
         grants += [(path, READ) for path in (*self.read_only_dirs, *self.attachment_dirs)]
         for path, rights in grants:
-            _grant(path, rights, self.container_name)
+            _grant(path, rights, self.container_name, **({"lease": self._lease} if self._lease else {}))
 
     def wrap(self, argv: Sequence[str]) -> list[str]:
         """``argv`` started in the container, through this module's launcher.
@@ -365,8 +448,10 @@ class AppContainerSandbox(SeatbeltSandbox):
             raise ValueError("the sandboxed program must be an absolute path")
         if sys.platform != "win32":
             raise SeatbeltUnavailable("AppContainer confinement needs Windows, so agent code was not started")
-        for folder in _program_dirs(Path(target[0]), self._writable):
-            _grant(folder, READ, self.container_name)
+        folders = _program_dirs(Path(target[0]), self._writable)
+        self._remember_grants([*folders, ANTON_PACKAGE.parent])
+        for folder in folders:
+            _grant(folder, READ, self.container_name, **({"lease": self._lease} if self._lease else {}))
         # Importing anton lists the folder that holds the package. In a source
         # install that is the checkout, so the container may list it, this
         # folder only, and read nothing in it beyond the package.
@@ -415,7 +500,7 @@ def _program_dirs(program: Path, writable: Sequence[Path]) -> list[Path]:
     return dirs
 
 
-def _grant(path: Path, rights: str, name: str) -> None:
+def _grant(path: Path, rights: str, name: str, *, lease=None) -> None:
     """Give the container ``rights`` on ``path`` and on the folder a link there leads to.
 
     A grant on a link or junction stays on the link, and uv names each managed
@@ -423,6 +508,8 @@ def _grant(path: Path, rights: str, name: str) -> None:
     """
     real = Path(os.path.realpath(path))
     folders = [Path(path)] if os.path.normcase(str(real)) == os.path.normcase(str(path)) else [Path(path), real]
+    if lease is not None:
+        lease.record(folders)
     for folder in folders:
         _grant_one(folder, f"(OI)(CI){rights}", name)
 
@@ -439,7 +526,7 @@ def _grant_one(path: Path, ace: str, name: str) -> None:
             return
         sid = container_sid(name)
         result = subprocess.run(
-            ["icacls", str(path), "/grant", f"*{sid}:{ace}", "/Q"],
+            ["icacls", str(path), "/grant", f"*{sid}:{ace}", "/L", "/Q"],
             capture_output=True,
             text=True,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -482,11 +569,17 @@ def _sid_pointer(name: str):
 def container_sid(name: str) -> str:
     """The SID of the container ``name`` as a string, creating its profile the first time."""
     if name not in _sids:
-        ctypes, wt, _, adv, _ = _api()
+        ctypes, wt, kernel, adv, _ = _api()
         text = wt.LPWSTR()
-        if not adv.ConvertSidToStringSidW(_sid_pointer(name), ctypes.byref(text)):
-            raise SeatbeltUnavailable("could not read the agent code's AppContainer SID")
-        _sids[name] = text.value
+        sid = _sid_pointer(name)
+        try:
+            if not adv.ConvertSidToStringSidW(sid, ctypes.byref(text)):
+                raise SeatbeltUnavailable("could not read the agent code's AppContainer SID")
+            _sids[name] = text.value
+        finally:
+            if text:
+                kernel.LocalFree(ctypes.cast(text, ctypes.c_void_p))
+            adv.FreeSid(sid)
     return _sids[name]
 
 
