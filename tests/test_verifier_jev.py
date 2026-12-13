@@ -450,11 +450,10 @@ async def test_a_clean_reply_still_needs_jev_to_clear_the_configured_threshold(w
     assert (event["jev_checks"], event["jev_decided"]) == ("1", "0")
 
 
-async def test_a_turn_whose_page_verified_still_gets_its_completion_check(workspace, monkeypatch):
+async def test_a_turn_whose_page_verified_still_gets_its_completion_check(workspace):
     """A verified page does not prove the rest of the request was done, so the check still runs."""
     from anton.core.tools.registry import ToolOutcome
 
-    monkeypatch.delenv("ANTON_VERIFY_MIN_TOOL_ROUNDS")
     session, llm = _session(workspace)
     page = json.dumps({"status": "generated", "verified_in_browser": True})
     session.tool_registry.dispatch_tool = AsyncMock(return_value=ToolOutcome(content=page, ok=True))

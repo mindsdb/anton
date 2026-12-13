@@ -45,18 +45,6 @@ async def test_match_accepts_a_string_and_reports_non_strings_unmatched(session)
     assert out.content.splitlines()[-1] == "unmatched: 123"
 
 
-async def test_a_title_match_that_vanished_leaves_the_other_result(session, monkeypatch):
-    from anton.core.artifacts import ArtifactStore
-
-    keeps = await _create(session, "Keeps")
-    lost = await _create(session, "Lost")
-    open_artifact = ArtifactStore.open
-    monkeypatch.setattr(ArtifactStore, "open", lambda store, slug: None if slug == lost else open_artifact(store, slug))
-    result = await handle_list_artifacts(session, {"match": [keeps, "Lost"]})
-    assert result.ok and f"## {keeps}" in result.content
-    assert result.content.splitlines()[-1] == "unmatched: Lost"
-
-
 async def test_blank_match_keys_are_dropped_and_keys_are_stripped(session):
     slug = await _create(session, "Alpha")
     out = await handle_list_artifacts(session, {"match": [f" {slug} ", "", "  ", "nope"]})

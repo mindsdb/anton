@@ -93,7 +93,7 @@ ALLOWLIST = (
      "node's syntax-only compile of an inline script, which runs nothing; fast_static passes the policy and it returns first"),
     ("core/tools/generate_artifact/verifiers.py", "_node_parses_modern_js", "subprocess.run", REFUSED,
      "node compiling a fixed one-line sample, no page text; only check_inline_js_syntax calls it, after its policy return"),
-    ("core/artifacts/backend_launcher.py", "WorktreeBackends._group_id", "subprocess.Popen", HOST,
+    ("core/artifacts/backend_launcher.py", "WorktreeBackendOwner._group_id", "subprocess.Popen", HOST,
      "the fixed isolated interpreter holding the turn's process group and stopping it on host exit"),
     ("core/artifacts/backend_launcher.py", "_spawn_backend", "asyncio.create_subprocess_exec", REFUSED,
      "app backends; launch_artifact_backend returns BACKENDS_OFF_MESSAGE under a policy before it calls _relaunch_locked"),

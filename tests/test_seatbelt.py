@@ -722,6 +722,60 @@ def test_staging_copies_an_allowed_asset_under_the_policy(layout):
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows follows links")
+async def test_a_worktree_chats_assets_are_kept_and_staged_from_every_checkout_under_the_policy(layout, monkeypatch):
+    """Under the desktop sandbox an attachment in an assigned checkout, which
+    sits outside the project grant, is kept and copied into the page; one in
+    the Project checkout is not."""
+    from dataclasses import replace
+
+    from anton.core.tools.generate_artifact import engine, orchestrator
+    from anton.core.tools.generate_artifact.attachments import REFUSED_OUTSIDE
+
+    trees = (layout.home / "worktrees" / "first", layout.home / "worktrees" / "second")
+    logos = []
+    for tree in trees:
+        tree.mkdir(parents=True)
+        logos.append(tree / "assets" / f"{tree.name}.png")
+        logos[-1].parent.mkdir()
+        logos[-1].write_bytes(b"PNG-" + tree.name.encode())
+    secret = layout.project / "secret.png"
+    secret.write_bytes(b"PNG-project")
+    policy = replace(layout.sandbox, worktree_dirs=trees)
+    session = SimpleNamespace(
+        act_first=False,
+        _workspace=SimpleNamespace(base=layout.project, artifacts_dir=layout.project / ".anton" / "artifacts"),
+        _scratchpads=SimpleNamespace(worktree_dirs=trees, cell_sandbox=None, seatbelt_sandbox=policy),
+    )
+    folder = layout.project / ".anton" / "artifacts" / "app"
+    folder.mkdir(parents=True)
+    seen = {}
+
+    async def fake_run(state, *, entry):
+        state.artifact_path = folder
+        orchestrator._stage_attachments(state)
+        seen["state"] = state
+        return {"status": "generated", "files_written": [], "internal_files": [], "trace": []}
+
+    from anton.core.tools.generate_artifact import fast_static
+
+    monkeypatch.setattr(fast_static, "prepare", lambda state: _coroutine(False))
+    monkeypatch.setattr(orchestrator, "run", fake_run)
+    monkeypatch.setattr(engine, "_scratchpads_context", lambda session: "")
+    monkeypatch.setattr(orchestrator, "_datasource_catalog", lambda session: None)
+    await engine.generate(
+        session=session, slug="app", artifact_path=folder, artifact_type="html-app",
+        user_request="r", agent_understanding="u", attachments=[*map(str, logos), str(secret)],
+    )
+    state = seen["state"]
+    assert [a.name for a in state.attachments] == ["first.png", "second.png"]
+    assert all(a.staged and not a.skipped for a in state.attachments), [a.skipped for a in state.attachments]
+    assert (folder / "first.png").read_bytes() == b"PNG-first"
+    assert (folder / "second.png").read_bytes() == b"PNG-second"
+    rec = [r for r in state.trace if r.node == "attachments"][0]
+    assert f"{secret}: {REFUSED_OUTSIDE}" in rec.detail
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows follows links")
 def test_staging_never_writes_through_a_link_at_the_destination(layout):
     """The host copies; a link the cell planted at the name must not take the bytes."""
     from anton.core.tools.generate_artifact.attachments import KIND_ASSET, Attachment, stage_assets

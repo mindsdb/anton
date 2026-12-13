@@ -26,6 +26,7 @@ from anton.core.utils.write_check import (
     HttpWrite,
     HttpWriteRule,
     ProjectSnapshot,
+    SnapshotLabel,
     SqlWrite,
     UncheckedCause,
     find_cell_writes,
@@ -252,13 +253,13 @@ class WriteGate:
     async def begin_turn(self, *, manager: ScratchpadManager) -> None:
         self.unanswered = False
         taken_at = time.time()
-        roots: list[tuple[Literal["project", "shared", "worktree"], Path]] = []
+        roots: list[tuple[SnapshotLabel, Path]] = []
         if manager.cell_working_directory is not None:
             roots.append(("project", manager.cell_working_directory))
         if manager.workspace_path is not None and manager.workspace_path != manager.cell_working_directory:
-            # Only the cell cwd matches a relative filename. The shared
+            # Only the cell cwd matches a relative filename. The Project
             # checkout still matters when a cell writes to its absolute path.
-            roots.append(("shared", manager.workspace_path))
+            roots.append(("checkout", manager.workspace_path))
         policy = cell_sandbox_of(manager)
         if policy is not None and policy.shared_dir is not None:
             roots.append(("shared", policy.shared_dir))
@@ -354,6 +355,8 @@ def _wholes(change: FileChange) -> str:
     wholes = []
     if change.whole_project:
         wholes.append("the whole project folder")
+    if change.whole_worktree:
+        wholes.append("this agent's worktree")
     if change.whole_shared:
         wholes.append("the whole shared folder")
     return " and ".join(wholes)

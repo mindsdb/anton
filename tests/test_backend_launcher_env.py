@@ -296,6 +296,7 @@ async def test_cancelled_worktree_backend_belongs_to_its_turn_before_it_is_ready
     tracked = session._tracked_backends
     launch = asyncio.create_task(launch_artifact_backend(
         slug="app", artifact_folder=tmp_path, scratchpad_pool=_PoolWithHostPython(), tracked_backends=tracked,
+        backend_owner=session._backend_owner,
     ))
     try:
         await asyncio.wait_for(admitted.wait(), 10)
@@ -323,19 +324,20 @@ async def test_cancelled_worktree_backend_belongs_to_its_turn_before_it_is_ready
         await session.close()
 
 
-@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
 async def test_worktree_worker_drains_after_its_launcher_exits():
+    """A grandchild whose parent exited has left psutil's tree: on POSIX the
+    process group holds it, on Windows with no sandbox the owner's job."""
     import asyncio
     import psutil
-    from anton.core.artifacts.backend_launcher import WorktreeBackends
+    from anton.core.artifacts.backend_launcher import WorktreeBackendOwner
 
-    workers = WorktreeBackends()
+    workers = WorktreeBackendOwner()
     child = None
     try:
         launcher = await workers.spawn(sys.executable, "-c", (
             "import subprocess,sys; print(subprocess.Popen([sys.executable, '-c', "
             "'import time; time.sleep(60)'], stdout=subprocess.DEVNULL).pid, flush=True)"
-        ), stdout=asyncio.subprocess.PIPE, env={})
+        ), stdout=asyncio.subprocess.PIPE, env={k: v for k, v in os.environ.items() if k.upper() == "SYSTEMROOT"})
         output, _ = await launcher.communicate()
         child = psutil.Process(int(output))
         assert child.is_running()
@@ -345,6 +347,296 @@ async def test_worktree_worker_drains_after_its_launcher_exits():
         if child is not None and child.is_running():
             child.kill()
         await workers.close()
+
+
+async def test_the_launcher_starts_a_backend_through_the_owner_it_is_given(tmp_path):
+    """Any owner the caller passes starts the process; nothing asks its type."""
+    from anton.core.artifacts.backend_launcher import BackendOwner
+
+    (tmp_path / "backend.py").write_text("raise SystemExit(3)\n")
+    spawned = []
+
+    class Recording(BackendOwner):
+        async def spawn(self, *cmd, **kwargs):
+            proc = await super().spawn(*cmd, **kwargs)
+            spawned.append(proc)
+            return proc
+
+    result = await launch_artifact_backend(
+        slug="app", artifact_folder=tmp_path, scratchpad_pool=_PoolWithHostPython(), tracked_backends={},
+        backend_owner=Recording(),
+    )
+
+    assert isinstance(result, str) and "exited early (rc=3)" in result
+    assert [proc.returncode for proc in spawned] == [3]
+
+
+def test_a_tracked_backend_reads_back_the_entry_hosts_hold():
+    from anton.core.artifacts.backend_launcher import TrackedBackend
+
+    backend = TrackedBackend(proc=None, port=5000, pid=42, log_path="backend.log")
+    # cowork-server reads this dict as its LaunchedBackend.
+    assert backend.as_entry() == {"proc": None, "port": 5000, "pid": 42, "log_path": "backend.log"}
+    assert TrackedBackend.from_entry(entry=backend.as_entry()) == backend
+    # The table is the caller's, so a stray value reads as no process.
+    assert TrackedBackend.from_entry(entry="stray") == TrackedBackend(proc=None, port=None)
+
+
+def test_a_session_double_s_backends_start_through_the_plain_owner():
+    from unittest.mock import MagicMock
+
+    from anton.core.artifacts.backend_launcher import (
+        PLAIN_BACKEND_OWNER,
+        WorktreeBackendOwner,
+        backend_owner_of,
+    )
+
+    # A mock's attribute is a mock, which can't start a process.
+    assert backend_owner_of(session=MagicMock()) is PLAIN_BACKEND_OWNER
+    assert backend_owner_of(session=object()) is PLAIN_BACKEND_OWNER
+    owner = WorktreeBackendOwner()
+    assert backend_owner_of(session=MagicMock(_backend_owner=owner)) is owner
+
+
+async def test_a_stop_during_a_failing_worktree_spawn_still_stops_the_caller(monkeypatch):
+    """The spawn finishes under a shield; when it then fails, the Stop that
+    came meanwhile is what the caller gets, not the spawn's error."""
+    import asyncio
+    from anton.core.artifacts.backend_launcher import WorktreeBackendOwner
+
+    entered, fail = asyncio.Event(), asyncio.Event()
+
+    async def failing_spawn(*cmd, **kwargs):
+        entered.set()
+        await fail.wait()
+        raise OSError("the venv's python is gone")
+
+    monkeypatch.setattr(backend_launcher, "_spawn_backend", failing_spawn)
+    owner = WorktreeBackendOwner()
+    call = asyncio.create_task(owner.spawn(sys.executable, env={}))
+    try:
+        await asyncio.wait_for(entered.wait(), 10)
+        call.cancel()
+        await asyncio.sleep(0)
+        fail.set()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+    finally:
+        fail.set()
+        await owner.close()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX signals; Windows has no SIGTERM handler to wait for")
+async def test_a_stopping_worktree_backend_gets_time_to_flush_its_state(tmp_path):
+    """Between SIGTERM and SIGKILL a worktree backend gets the grace a tracked
+    backend gets, so one that saves its state on SIGTERM finishes the save."""
+    import asyncio
+    from anton.core.artifacts.backend_launcher import WorktreeBackendOwner
+
+    saved = tmp_path / "state.json"
+    code = (
+        "import signal, sys, time\n"
+        "def stop(*_):\n"
+        "    time.sleep(0.8)\n"
+        f"    open({str(saved)!r}, 'w').write('saved')\n"
+        "    sys.exit(0)\n"
+        "signal.signal(signal.SIGTERM, stop)\n"
+        "print('ready', flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    owner = WorktreeBackendOwner()
+    proc = await owner.spawn(sys.executable, "-c", code, stdout=asyncio.subprocess.PIPE, env={})
+    try:
+        assert await asyncio.wait_for(proc.stdout.readline(), 10) == b"ready\n"
+        await asyncio.wait_for(owner.close(), 10)
+        assert saved.read_text() == "saved"
+        assert proc.returncode == 0
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX signals and process groups")
+async def test_a_group_member_whose_launcher_exited_gets_the_floor_to_flush(tmp_path):
+    """The drain can't name a process whose own launcher already exited, so the
+    group's SIGTERM still gives it the floor before SIGKILL."""
+    import asyncio
+    import time
+    from anton.core.artifacts.backend_launcher import WorktreeBackendOwner
+
+    saved, ready = tmp_path / "state.json", tmp_path / "ready"
+    child = (
+        "import signal, sys, time\n"
+        "def stop(*_):\n"
+        f"    open({str(saved)!r}, 'w').write('saved')\n"
+        "    sys.exit(0)\n"
+        "signal.signal(signal.SIGTERM, stop)\n"
+        f"open({str(ready)!r}, 'w').close()\n"
+        "time.sleep(60)\n"
+    )
+    launcher_code = (
+        "import subprocess, sys; "
+        f"subprocess.Popen([sys.executable, '-c', {child!r}], stdout=subprocess.DEVNULL)"
+    )
+    owner = WorktreeBackendOwner()
+    launcher = await owner.spawn(sys.executable, "-c", launcher_code, env={})
+    try:
+        await asyncio.wait_for(launcher.wait(), 10)
+        deadline = time.monotonic() + 10
+        while not ready.exists():
+            assert time.monotonic() < deadline, "the backend's child never started"
+            await asyncio.sleep(0.02)
+        await asyncio.wait_for(owner.close(), 10)
+        assert saved.read_text() == "saved"
+    finally:
+        await owner.close()
+
+
+class _FakeJob:
+    """A kill-on-close job that records its calls and ends its members by pid."""
+
+    instances: list["_FakeJob"] = []
+
+    def __init__(self, *, empties: bool = True, refuses: bool = False) -> None:
+        self.pids: list[int] = []
+        self.stops: list[float] = []
+        self.closed = False
+        self.empties, self.refuses = empties, refuses
+        _FakeJob.instances.append(self)
+
+    def add(self, *, pid: int) -> None:
+        if self.refuses:
+            raise OSError("AssignProcessToJobObject")
+        self.pids.append(pid)
+
+    def stop(self, *, timeout: float) -> bool:
+        import psutil
+
+        self.stops.append(timeout)
+        for pid in self.pids:
+            try:
+                psutil.Process(pid).kill()
+            except psutil.NoSuchProcess:
+                pass
+        return self.empties
+
+    def close(self) -> None:
+        self.closed = True
+
+
+@pytest.fixture
+def windows_without_a_sandbox(monkeypatch):
+    """The owner's Windows branch, with a fake job and a spawn that ignores the sandbox."""
+    _FakeJob.instances = []
+    start = backend_launcher._spawn_backend
+
+    async def spawn_ignoring_the_sandbox(*cmd, seatbelt=None, **kwargs):
+        return await start(*cmd, **kwargs)
+
+    monkeypatch.setattr(backend_launcher, "_WINDOWS", True)
+    monkeypatch.setattr(backend_launcher, "_spawn_backend", spawn_ignoring_the_sandbox)
+    return monkeypatch
+
+
+async def test_on_windows_a_worktree_backend_with_no_sandbox_joins_the_owner_s_job(windows_without_a_sandbox):
+    """The drain ends the job, which holds what a backend started even after its
+    own child exited. Under the sandbox the launcher's own job holds that."""
+    from anton.core.artifacts.backend_launcher import WorktreeBackendOwner
+
+    windows_without_a_sandbox.setattr(backend_launcher, "KillOnCloseJob", _FakeJob)
+    owner = WorktreeBackendOwner()
+    sleep = [sys.executable, "-c", "import time; time.sleep(60)"]
+    plain = await owner.spawn(*sleep, env={})
+    sandboxed = await owner.spawn(*sleep, env={}, seatbelt=object())
+    try:
+        [job] = _FakeJob.instances
+        assert job.pids == [plain.pid]
+        await owner.close()
+        assert job.stops == [backend_launcher._TERM_GRACE] and job.closed
+        assert plain.returncode is not None and sandboxed.returncode is not None
+    finally:
+        for proc in (plain, sandboxed):
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+
+
+async def test_on_windows_a_job_that_will_not_empty_fails_the_drain(windows_without_a_sandbox):
+    from anton.core.artifacts.backend_launcher import WorktreeBackendOwner
+
+    windows_without_a_sandbox.setattr(backend_launcher, "KillOnCloseJob", lambda: _FakeJob(empties=False))
+    owner = WorktreeBackendOwner()
+    proc = await owner.spawn(sys.executable, "-c", "import time; time.sleep(60)", env={})
+    try:
+        with pytest.raises(RuntimeError, match="still running"):
+            await owner.close()
+        assert not _FakeJob.instances[0].closed
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+
+
+async def test_on_windows_a_backend_the_job_refuses_is_stopped_and_not_started(windows_without_a_sandbox):
+    """Without the job the drain could miss what the backend starts, so the
+    launch fails closed rather than run it uncontained."""
+    import asyncio
+    from anton.core.artifacts.backend_launcher import WorktreeBackendOwner
+
+    windows_without_a_sandbox.setattr(backend_launcher, "KillOnCloseJob", lambda: _FakeJob(refuses=True))
+    started = []
+    spawn = backend_launcher._spawn_backend
+
+    async def recording(*cmd, **kwargs):
+        started.append(await spawn(*cmd, **kwargs))
+        return started[-1]
+
+    windows_without_a_sandbox.setattr(backend_launcher, "_spawn_backend", recording)
+    owner = WorktreeBackendOwner()
+    with pytest.raises(OSError, match="AssignProcessToJobObject"):
+        await owner.spawn(sys.executable, "-c", "import time; time.sleep(60)", env={})
+    [proc] = started
+    assert await asyncio.wait_for(proc.wait(), 10) is not None
+    await owner.close()
+
+
+async def test_close_closes_the_pads_and_the_profile_when_a_worktree_backend_will_not_stop(tmp_path, monkeypatch):
+    """The drain's failure still reaches the host, after everything else closed."""
+    import asyncio
+    from anton.core.artifacts.backend_launcher import TrackedBackend
+    from anton.core.session import ChatSession, ChatSessionConfig
+    from anton.workspace import Workspace
+    from tests.conftest import make_mock_llm
+
+    session = ChatSession(ChatSessionConfig(
+        llm_client=make_mock_llm(), workspace=Workspace(tmp_path), cell_working_directory=tmp_path,
+    ))
+    closed = []
+
+    async def stuck():
+        raise RuntimeError("A worktree backend is still running.")
+
+    async def close_pads():
+        closed.append("pads")
+
+    async def release_profile():
+        closed.append("profile")
+
+    monkeypatch.setattr(session._backend_owner, "close", stuck)
+    monkeypatch.setattr(session._scratchpads, "close_all", close_pads)
+    monkeypatch.setattr(session, "_release_worktree_profile", release_profile)
+    other = await asyncio.create_subprocess_exec(sys.executable, "-c", "import time; time.sleep(60)")
+    session._tracked_backends["other"] = TrackedBackend(proc=other, port=1, pid=other.pid).as_entry()
+    try:
+        with pytest.raises(RuntimeError, match="still running"):
+            await session.close()
+        assert closed == ["pads", "profile"]
+        assert other.returncode is not None and session._tracked_backends == {}
+    finally:
+        if other.returncode is None:
+            other.kill()
+            await other.wait()
 
 
 async def test_a_launched_backend_leaves_no_bytecode_in_the_artifact_folder(tmp_path, monkeypatch):

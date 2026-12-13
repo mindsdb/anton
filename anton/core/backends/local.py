@@ -49,6 +49,7 @@ from anton.core.backends.wire import (
     TAIL_OUTPUT,
     truncation_note,
     NOTHING_KEPT,
+    OUTPUT_DIR_ENV,
     PROGRESS_MARKER,
     STDOUT_CHUNK_MARKER,
     STDOUT_SCRUB_MARGIN,
@@ -544,6 +545,8 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         seatbelt_sandbox: SeatbeltSandbox | None = None,
         _venvs_base: Path | None = None,
         cell_working_directory: Path | None = None,
+        artifacts_dir: Path | None = None,
+        output_dir: Path | None = None,
     ) -> None:
         # The name becomes a folder the host deletes and recreates, so one that
         # leads outside the venvs base is refused in every mode.
@@ -561,6 +564,17 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         # ~/.anton fallback is for storage only.
         self._explicit_workspace_path: Path | None = workspace_path
         self._cell_working_directory = cell_working_directory or workspace_path
+        # Cells that run in a checkout of their own find the Workspace's artifacts
+        # folder through ARTIFACTS_ROOT_ENV and the session's output folder
+        # through OUTPUT_DIR_ENV, since `.anton` there is the checkout's.
+        self._in_worktree = workspace_path is not None and self._cell_working_directory != workspace_path
+        if self._in_worktree and (artifacts_dir is None or output_dir is None or not output_dir.is_absolute()):
+            raise ValueError(
+                "a pad whose cells run outside the workspace needs the workspace's artifacts_dir "
+                "and an absolute output_dir"
+            )
+        self._artifacts_dir = artifacts_dir
+        self._output_dir = output_dir
         # Conversation id when the host supplies one (cowork-server passes the
         # conversation's UUID as `session_id`). Only used to scope the namespace
         # snapshot — see `_session_snapshot_path`.
@@ -1382,15 +1396,25 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         else:
             env.pop(IMAGE_MODEL_ENV, None)
         # A cloud pod mounts the project's artifacts folder outside the
-        # workspace (anton.cloud_turn.session._ARTIFACTS_ROOT_ENV); elsewhere
-        # the pad finds it under the workspace.
+        # workspace (anton.cloud_turn.session._ARTIFACTS_ROOT_ENV), and a pad
+        # whose cells run in a worktree gets the Workspace's artifacts_dir;
+        # elsewhere the pad finds it under the workspace.
         cloud_artifacts = env.get("ANTON_CLOUD_ARTIFACTS_ROOT", "").strip()
         if cloud_artifacts and os.path.isabs(cloud_artifacts):
             env[ARTIFACTS_ROOT_ENV] = cloud_artifacts
-        elif self._cell_working_directory != self._explicit_workspace_path and self._explicit_workspace_path is not None:
-            env[ARTIFACTS_ROOT_ENV] = str((self._explicit_workspace_path / ".anton" / "artifacts").resolve())
+        elif self._in_worktree:
+            env[ARTIFACTS_ROOT_ENV] = str(self._artifacts_dir.resolve())
         else:
             env.pop(ARTIFACTS_ROOT_ENV, None)
+        # Where Anton's own output goes (the reading-files skill's extracted
+        # text): the session's output folder, in the Project unless the host
+        # set another, when the cells run in a checkout of their own, so none
+        # of it lands in that checkout. Without it the skill writes
+        # `.anton/output` under the cell's folder.
+        if self._in_worktree:
+            env[OUTPUT_DIR_ENV] = str(self._output_dir.resolve())
+        else:
+            env.pop(OUTPUT_DIR_ENV, None)
         # Set or cleared here, after the workspace overlay, so neither an
         # inherited value nor a project .env decides it.
         if self._internet_research_enabled:
@@ -2463,6 +2487,8 @@ def local_scratchpad_runtime_factory(
     inherit_server_env: bool = False,
     seatbelt_sandbox: SeatbeltSandbox | None = None,
     cell_working_directory: Path | None = None,
+    artifacts_dir: Path | None = None,
+    output_dir: Path | None = None,
 ) -> ScratchpadRuntime:
     """Build a local pad; every keyword is ``LocalScratchpadRuntime``'s own."""
     return LocalScratchpadRuntime(
@@ -2474,6 +2500,8 @@ def local_scratchpad_runtime_factory(
         cells=cells,
         workspace_path=workspace_path,
         cell_working_directory=cell_working_directory,
+        artifacts_dir=artifacts_dir,
+        output_dir=output_dir,
         session_id=session_id,
         scratchpad_ds_env=scratchpad_ds_env,
         workspace_env_overlay=workspace_env_overlay,

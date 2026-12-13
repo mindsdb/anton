@@ -146,7 +146,9 @@ class SeatbeltSandbox:
     denied_roots: tuple[Path, ...]
     read_only_dirs: tuple[Path, ...] = ()
     attachment_dirs: tuple[Path, ...] = ()
-    # The host supplies only the worktrees and Git storage prepared for this session.
+    # The host supplies only the worktrees prepared for this session. Their Git storage
+    # must sit inside project_dir, which cowork-server's branch_worktrees._check_git_storage
+    # enforces, so it needs no grant of its own.
     worktree_dirs: tuple[Path, ...] = ()
     _writable: tuple[Path, ...] = field(init=False, repr=False, compare=False)
 

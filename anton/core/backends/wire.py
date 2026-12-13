@@ -52,6 +52,9 @@ IMAGE_MARKER = "__ANTON_IMAGE__"
 # The project's artifacts folder when it is not <workspace>/.anton/artifacts
 # (a cloud pod's mount), where generate_image() saves an image by default.
 ARTIFACTS_ROOT_ENV = "ANTON_SCRATCHPAD_ARTIFACTS_ROOT"
+# The project's .anton/output folder when the cells run outside the project
+# (a checkout the host assigned), where the reading-files skill saves text.
+OUTPUT_DIR_ENV = "ANTON_SCRATCHPAD_OUTPUT_DIR"
 # A cell's stdout limit, and how much more the worker sends for the parent to
 # scrub before it cuts, so a secret across the limit can still match whole.
 MAX_OUTPUT = 10_000

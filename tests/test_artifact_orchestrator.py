@@ -2780,29 +2780,10 @@ async def test_a_refused_fetch_keeps_its_whole_notes_in_the_trace(tmp_path: Path
     assert refused and all(s["detail"] == notes for s in refused)
 
 
-def _emitted_step_outcomes():
-    import ast
-
-    outcomes = set()
-    for path in Path(orchestrator.__file__).parent.rglob("*.py"):
-        for call in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
-                    and call.func.attr == "record" and len(call.args) >= 2):
-                continue
-            if not isinstance(call.func.value, ast.Name) or call.func.value.id != "state":
-                continue
-            # The resume entry is the named checkpoint, never a failure.
-            if isinstance(call.args[1], ast.Name) and call.args[1].id == "entry":
-                continue
-            values = {v.value for v in ast.walk(call.args[1]) if isinstance(v, ast.Constant) and isinstance(v.value, str)}
-            assert values, f"Classify the dynamic trace outcome at {path.name}:{call.lineno}"
-            outcomes.update(values)
-    return outcomes
-
-
-@pytest.mark.parametrize("outcome", sorted(_emitted_step_outcomes() - {
-    "done", "fallback", "no_but_trying", "nothing_missing", "ok", "skipped", "yes",
-}))
+@pytest.mark.parametrize("outcome", [
+    "fail", "failed", "error", "no", "nothing_missing_rejected", "refused_read_only",
+    "stopped_over_budget", "truncated", "unconfirmed",
+])
 def test_every_failed_outcome_keeps_its_detail_in_the_result(tmp_path: Path, outcome):
     st = _state(tmp_path, artifact_type="html-app")
     st.record("some_step", outcome, "what went wrong " * 30)

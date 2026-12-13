@@ -92,6 +92,8 @@ class ScratchpadManager:
         *,
         cell_working_directory: Path | None = None,
         worktree_dirs: tuple[Path, ...] = (),
+        artifacts_dir: Path | None = None,
+        output_dir: Path | None = None,
     ) -> None:
         self._pads: dict[str, ScratchpadRuntime] = {}
         self._runtime_factory = runtime_factory
@@ -106,14 +108,21 @@ class ScratchpadManager:
         if cell_working_directory is not None:
             if not cell_working_directory.is_absolute():
                 raise ValueError("cell_working_directory must be an absolute path")
-            if not self._factory_names_kwarg(runtime_factory, "cell_working_directory"):
+            if not all(
+                self._factory_names_kwarg(runtime_factory, kwarg)
+                for kwarg in ("cell_working_directory", "artifacts_dir", "output_dir")
+            ):
                 raise TypeError("this scratchpad runtime factory does not support cell_working_directory")
         self._cell_working_directory = cell_working_directory
+        self._artifacts_dir = artifacts_dir
+        self._output_dir = output_dir
         if worktree_dirs and cell_working_directory is None:
             raise ValueError("worktree_dirs requires cell_working_directory")
         if any(not path.is_absolute() for path in worktree_dirs):
             raise ValueError("worktree_dirs must contain absolute paths")
-        self.worktree_dirs = tuple(dict.fromkeys((cell_working_directory, *worktree_dirs))) if cell_working_directory else ()
+        self._worktree_dirs = (
+            tuple(dict.fromkeys((cell_working_directory, *worktree_dirs))) if cell_working_directory else ()
+        )
         # Conversation id, forwarded to each runtime so its namespace snapshot is
         # scoped per conversation (ENG-1124).
         self._session_id = session_id
@@ -235,6 +244,11 @@ class ScratchpadManager:
     def cell_working_directory(self) -> Path | None:
         """Where cells resolve relative paths, including after a restart."""
         return self._cell_working_directory or self._workspace_path
+
+    @property
+    def worktree_dirs(self) -> tuple[Path, ...]:
+        """Every checkout the host assigned, ``cell_working_directory`` first; empty without one."""
+        return self._worktree_dirs
 
     @property
     def cell_sandbox(self) -> CellSandbox | None:
@@ -432,7 +446,8 @@ class ScratchpadManager:
                 coding_api_key=self._coding_api_key,
                 coding_base_url=self._coding_base_url,
                 workspace_path=self._workspace_path,
-                **({"cell_working_directory": self._cell_working_directory}
+                **({"cell_working_directory": self._cell_working_directory, "artifacts_dir": self._artifacts_dir,
+                    "output_dir": self._output_dir}
                    if self._cell_working_directory is not None else {}),
                 **({"session_id": self._session_id} if self._factory_takes_session_id else {}),
                 **(

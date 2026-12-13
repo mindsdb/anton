@@ -446,7 +446,7 @@ async def generate(
     ``abandoned`` are shared with the tool handler, which puts the page back
     for a run the turn gave up on (`GenState.page_lock`).
     """
-    from .attachments import KIND_DATA, resolve_attachments
+    from .attachments import KIND_DATA, attachment_roots, resolve_attachments
     from .discovery import checkpoint as cp
     from .orchestrator import (
         _artifact_skills, _datasource_catalog, _project_rules, _skipped_steps_list, run, with_skipped_steps,
@@ -496,18 +496,16 @@ async def generate(
         state.page_lock = page_lock
     if abandoned is not None:
         state.abandoned = abandoned
-    # The fence in `resolve_attachments` needs the workspace the paths are
-    # supposed to be inside of; a session without one (bench, some tests)
-    # gets the strict reading, not a permissive one.
-    ws_base = getattr(getattr(session, "_workspace", None), "base", None)
-    # The artifacts root is anton's own, so an image `generate_image` saved
-    # there can go into the page.
-    artifacts_root = getattr(getattr(session, "_workspace", None), "artifacts_dir", None)
+    # The fence in `resolve_attachments` takes the folders the read tools
+    # read (`attachment_roots`): this turn's checkout, and anton's own folders
+    # such as the artifacts root, so an image `generate_image` saved there can
+    # go into the page.
+    roots = attachment_roots(session=session)
     kept, dropped = resolve_attachments(
         attachments,
-        workspace=ws_base if isinstance(ws_base, Path) else None,
+        workspace=roots.base if roots is not None else None,
         policy=read_policy_of(getattr(session, "_scratchpads", None)),
-        owned_roots=(artifacts_root,) if isinstance(artifacts_root, Path) else (),
+        owned_roots=roots.owned if roots is not None else (),
     )
     state.attachments = kept
     if kept or dropped:

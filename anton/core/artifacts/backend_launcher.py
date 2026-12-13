@@ -30,6 +30,7 @@ import time
 import urllib.error
 import urllib.request
 import weakref
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -38,7 +39,7 @@ import psutil
 from anton.core.artifacts import backend_record
 from anton.core.artifacts.file_io import artifact_io_paths
 from anton.core.artifacts.store import BACKEND_LOG_FILENAME
-from anton.core.backends.appcontainer import AppContainerSandbox
+from anton.core.backends.appcontainer import AppContainerSandbox, KillOnCloseJob
 from anton.core.backends.seatbelt import seatbelt_of
 from anton.core.backends.sandbox import (
     BACKENDS_OFF_MESSAGE,
@@ -54,6 +55,18 @@ from anton.utils.nofollow import open_append_nofollow, read_bytes_nofollow, rela
 
 
 _log = logging.getLogger(__name__)
+
+_WINDOWS = sys.platform == "win32"
+
+#: How long a stopping backend has between SIGTERM and SIGKILL, to flush its
+#: state: the grace ``backend_record.stop_process_tree`` and a session's own
+#: reap give it too.
+_TERM_GRACE = 3.0
+
+#: The least time a worktree process group gets between SIGTERM and SIGKILL,
+#: for its members the drain doesn't know: what a backend started after its
+#: own launcher exited.
+_GROUP_TERM_FLOOR = 0.25
 
 # Told to the agent about a full-stack app that declares saved connections,
 # where the app reaches the user only once published: the publisher sends a
@@ -410,20 +423,76 @@ async def _spawn_backend(*cmd, env: dict[str, str], seatbelt=None, public_port=N
     return await asyncio.create_subprocess_exec(*cmd, env=env, **kwargs)
 
 
-class WorktreeBackends(dict[str, dict]):
-    """Backend handles owned by a chat whose worktree can pass to another agent.
+@dataclass(frozen=True)
+class TrackedBackend:
+    """One backend in a caller's ``tracked_backends`` table, keyed by slug.
 
-    The slug lookup still serves the normal launcher. Keep each spawned process
-    separately: another session can replace a slug, and a cancelled launch may
-    never finish its readiness check or acquire an entry in that lookup.
+    The table holds it as ``as_entry()``'s dict, the shape hosts read:
+    cowork-server reads its own table's entries as its ``LaunchedBackend``.
     """
 
-    def __init__(self):
-        super().__init__()
+    proc: asyncio.subprocess.Process | None
+    port: int | None
+    pid: int | None = None
+    log_path: str = ""
+
+    @classmethod
+    def from_entry(cls, *, entry: object) -> TrackedBackend:
+        # The table is the caller's, so an entry may not be one this module wrote.
+        if not isinstance(entry, dict):
+            return cls(proc=None, port=None)
+        return cls(proc=entry.get("proc"), port=entry.get("port"), pid=entry.get("pid"),
+                   log_path=entry.get("log_path") or "")
+
+    def as_entry(self) -> dict:
+        return {"proc": self.proc, "port": self.port, "pid": self.pid, "log_path": self.log_path}
+
+
+class BackendOwner:
+    """Starts a chat's app backends, and stops them when its host asks.
+
+    This plain owner starts each one with ``_spawn_backend`` and stops none
+    itself: the holder of the ``tracked_backends`` table reaps them (the
+    session's ``close``, or a host's own shutdown).
+    """
+
+    async def spawn(self, *cmd: str, **kwargs: Any) -> asyncio.subprocess.Process:
+        return await _spawn_backend(*cmd, **kwargs)
+
+    async def close(self) -> None:
+        """Stop every backend this owner started."""
+
+
+#: The owner of the backends a caller starts without one of its own.
+PLAIN_BACKEND_OWNER = BackendOwner()
+
+
+def backend_owner_of(*, session: object) -> BackendOwner:
+    """The owner of the backends ``session`` starts (``ChatSession._backend_owner``).
+    A session object without one (a test double, whose attribute may be a
+    mock) gets the plain owner."""
+    owner = getattr(session, "_backend_owner", None)
+    return owner if isinstance(owner, BackendOwner) else PLAIN_BACKEND_OWNER
+
+
+class WorktreeBackendOwner(BackendOwner):
+    """The backends of a chat whose worktree can pass to another agent.
+
+    It keeps each process it spawns apart from the slug table: another session
+    can replace a slug, and a cancelled launch may never finish its readiness
+    check or reach that table. ``close`` stops them all, with what they
+    started, before the host hands the worktree on. On POSIX they share one
+    process group. On Windows with no sandbox they share a kill-on-close job,
+    which holds a grandchild whose parent already exited; under the
+    AppContainer sandbox the launcher's own job holds each one's tree.
+    """
+
+    def __init__(self) -> None:
         self._starting: set[asyncio.Task] = set()
         self._owned: dict[asyncio.subprocess.Process, set[psutil.Process]] = {}
         self._closing = False
         self._group = None
+        self._job: KillOnCloseJob | None = None
         self._drain_task: asyncio.Task | None = None
         self._group_signaled = False
         self._group_lock = asyncio.Lock()
@@ -444,14 +513,19 @@ class WorktreeBackends(dict[str, dict]):
             # That reserves its numeric PID until our last signal to its group.
             return self._group.pid
 
-    def _stop_group(self) -> None:
+    def _stop_group(self, members: list[psutil.Process]) -> None:
         group = self._group
         if group is None:
             return
         if not self._group_signaled:
             try:
+                floor = time.monotonic() + _GROUP_TERM_FLOOR
                 os.killpg(group.pid, signal.SIGTERM)
-                time.sleep(0.25)
+                # A backend's SIGTERM handler may flush its state; the members
+                # known by now get the grace a tracked backend gets, and the
+                # group's other members at least the floor.
+                backend_record.wait_exited(processes=members, timeout=_TERM_GRACE)
+                time.sleep(max(0.0, floor - time.monotonic()))
                 os.killpg(group.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
@@ -488,15 +562,34 @@ class WorktreeBackends(dict[str, dict]):
                 raise RuntimeError("A worktree backend is still running.")
             time.sleep(0.05)
 
+    def _stop_job(self) -> None:
+        job = self._job
+        if job is None:
+            return
+        if not job.stop(timeout=_TERM_GRACE):
+            raise RuntimeError("A worktree backend is still running.")
+        job.close()
+        self._job = None
+
     async def spawn(self, *args, **kwargs) -> asyncio.subprocess.Process:
         if self._closing:
             raise RuntimeError("The worktree turn is closing.")
 
         async def start():
-            if os.name == "posix":
+            if not _WINDOWS:
                 kwargs["process_group"] = await self._group_id()
             proc = await _spawn_backend(*args, **kwargs)
             self._owned[proc] = set()
+            if _WINDOWS and kwargs.get("seatbelt") is None:
+                # Python starts its interpreter before any backend code runs,
+                # so the backend joins the job before it can start a child.
+                try:
+                    if self._job is None:
+                        self._job = KillOnCloseJob()
+                    self._job.add(pid=proc.pid)
+                except OSError:
+                    proc.kill()
+                    raise
             return proc
 
         task = asyncio.create_task(start())
@@ -511,11 +604,16 @@ class WorktreeBackends(dict[str, dict]):
                 except asyncio.CancelledError as error:
                     cancelled = error
             proc = task.result()
+        except Exception as error:
+            # A Stop that came while the spawn failed still stops the caller.
             if cancelled is not None:
-                raise cancelled
-            return proc
+                raise cancelled from error
+            raise
         finally:
             self._starting.discard(task)
+        if cancelled is not None:
+            raise cancelled
+        return proc
 
     async def close(self) -> None:
         self._closing = True
@@ -536,7 +634,9 @@ class WorktreeBackends(dict[str, dict]):
                     remaining.update(await asyncio.to_thread(process.children, recursive=True))
                 except psutil.NoSuchProcess:
                     pass
-        await asyncio.to_thread(self._stop_group)
+        members = [process for remaining in self._owned.values() for process in remaining]
+        await asyncio.to_thread(self._stop_group, members)
+        await asyncio.to_thread(self._stop_job)
         for proc, remaining in tuple(self._owned.items()):
             for process in tuple(remaining):
                 if process.is_running() and not await asyncio.to_thread(backend_record.stop_process_tree, process):
@@ -559,15 +659,14 @@ async def _stop_previous(slug: str, folder: Path, tracked_backends: dict[str, di
     """Stop the folder's previous backend: the one this caller tracks, and the
     one the folder's record names, which another session may have started."""
     # The dict is the caller's, so its entry may not hold a real process.
-    prev = tracked_backends.pop(slug, None)
-    prev = prev if isinstance(prev, dict) else {}
-    prev_proc = prev.get("proc")
+    prev = TrackedBackend.from_entry(entry=tracked_backends.pop(slug, None))
+    prev_proc = prev.proc
     targets: list[tuple[psutil.Process, int | None]] = []
     # asyncio has not reaped a process whose returncode is still None, so its
     # pid cannot belong to anything else yet.
     if prev_proc is not None and getattr(prev_proc, "returncode", 0) is None:
         try:
-            targets.append((psutil.Process(prev_proc.pid), prev.get("port")))
+            targets.append((psutil.Process(prev_proc.pid), prev.port))
         except psutil.NoSuchProcess:
             pass
         except (psutil.Error, TypeError, ValueError) as exc:
@@ -636,6 +735,7 @@ async def launch_artifact_backend(
     health_path: str = "/",
     health_timeout: float = 10.0,
     reuse_running: bool = False,
+    backend_owner: BackendOwner = PLAIN_BACKEND_OWNER,
 ) -> dict | str:
     """Launch the artifact's backend script in its scratchpad venv.
 
@@ -658,7 +758,11 @@ async def launch_artifact_backend(
     previously-tracked process for the same slug before spawning. The
     folder's backend record is checked as well, so a backend started by
     another caller or session is stopped too. The caller is responsible for
-    cleaning the dict on shutdown.
+    cleaning the dict on shutdown. Each entry is a `TrackedBackend.as_entry()`.
+
+    `backend_owner` starts the process. A chat's own owner
+    (`backend_owner_of(session=session)`) can stop what it started before its host
+    hands a worktree on; the plain one leaves stopping to the dict's holder.
 
     `extra_env` is merged over the inherited `os.environ` for the spawned
     process only (e.g. datasource `DS_*` secrets) — it never mutates the
@@ -727,6 +831,7 @@ async def launch_artifact_backend(
             health_path=health_path,
             health_timeout=health_timeout,
             tracked_backends=tracked_backends,
+            backend_owner=backend_owner,
             scratchpad_pool=scratchpad_pool,
             inherit_server_env=inherits_server_env(pad),
             workspace_overlay=workspace_overlay,
@@ -815,6 +920,7 @@ async def _relaunch_locked(
     health_path: str,
     health_timeout: float,
     tracked_backends: dict[str, dict],
+    backend_owner: BackendOwner,
     scratchpad_pool: ScratchpadPoolLike,
     inherit_server_env: bool,
     workspace_overlay: dict[str, str] | None,
@@ -867,8 +973,7 @@ async def _relaunch_locked(
             preexec_fn = _set_pdeathsig
 
         try:
-            spawn = tracked_backends.spawn if isinstance(tracked_backends, WorktreeBackends) else _spawn_backend
-            proc = await spawn(
+            proc = await backend_owner.spawn(
                 *cmd,
                 seatbelt=seatbelt, public_port=port, backend_port=backend_port,
                 cwd=str(folder),
@@ -952,12 +1057,9 @@ async def _relaunch_locked(
                 f"{health_timeout}s (last error: {last_err}).\nLog tail:\n{tail}"
             )
 
-        tracked_backends[slug] = {
-            "proc": proc,
-            "port": port,
-            "pid": proc.pid,
-            "log_path": str(log_path),
-        }
+        tracked_backends[slug] = TrackedBackend(
+            proc=proc, port=port, pid=proc.pid, log_path=str(log_path),
+        ).as_entry()
 
         return {
             "slug": slug,

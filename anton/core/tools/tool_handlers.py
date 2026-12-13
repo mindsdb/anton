@@ -17,6 +17,7 @@ from anton.core.artifacts.page_copies import FULLSTACK_TYPES as _FULLSTACK_TYPES
 from anton.core.artifacts.page_copies import display_name as _display_name
 from anton.core.backends.base import Cell
 from anton.core.backends.sandbox import CellSandbox, ReadPolicy, cell_sandbox_of, read_policy_of
+from anton.core.tools import file_access
 from anton.core.tools.registry import ToolOutcome
 from anton.core.tools.side_effect import SideEffectResult, now_iso
 from anton.utils.nofollow import read_bytes_nofollow
@@ -1684,7 +1685,7 @@ async def handle_launch_backend(session: "ChatSession", tc_input: dict) -> ToolO
     # A subprocess, so its credentials go in its own env — and only for the
     # datasources the artifact declared. Shared with the generator's own launch
     # (generate_artifact/orchestrator.py), which never reaches this handler.
-    from anton.core.artifacts.backend_launcher import build_datasource_env
+    from anton.core.artifacts.backend_launcher import backend_owner_of, build_datasource_env
 
     ds_env = build_datasource_env(
         getattr(session, "_data_vault", None), artifact.datasources, slug=slug
@@ -1701,6 +1702,7 @@ async def handle_launch_backend(session: "ChatSession", tc_input: dict) -> ToolO
         artifact_folder=store.folder_for(slug),
         scratchpad_pool=session._scratchpads,
         tracked_backends=tracked,
+        backend_owner=backend_owner_of(session=session),
         path=rel_path,
         extra_args=extra_args,
         extra_env=extra_env,
@@ -2823,13 +2825,10 @@ async def handle_list_artifacts(
         by_slug = {artifact.slug: artifact for artifact in artifacts}
         for key in list(unmatched):
             hits, _ = named(store, key)
-            for hit in hits:
-                if hit.slug not in by_slug:
-                    artifact = store.open(hit.slug)
-                    if artifact is not None:
-                        by_slug[hit.slug] = artifact
-            if any(hit.slug in by_slug for hit in hits):
+            if hits:
                 unmatched.remove(key)
+            for hit in hits:
+                by_slug.setdefault(hit.slug, store.open(hit.slug))
         artifacts = sorted(by_slug.values(), key=lambda a: a.updatedAt, reverse=True)
     else:
         artifacts, unmatched = store.list(), []
@@ -3215,14 +3214,13 @@ async def handle_read_image(
     # Set only by a multi-person host (Cowork with the Landlock sandbox).
     # The desktop, the CLI and the cloud pod carry none and read as before.
     policy = cell_sandbox_of(getattr(session, "_scratchpads", None))
+    narrowed = _narrowed_host(session, policy)
     try:
+        roots = file_access.read_roots(session=session)
         path = _expand_home(file_path, policy)
         if not path.is_absolute():
-            base, _ = _read_roots(session)
-            path = _relative_read_path(session, base, path).resolve()
-        assigned = bool(_assigned_worktrees(session))
-        restricted = assigned or (policy is None and getattr(session, "_tool_allowlist", None) is not None)
-        if policy is not None or restricted:
+            path = _checkout_path(session=session, path=path).resolve()
+        if policy is not None or narrowed or roots.project is not None:
             path = path.resolve()
     except PermissionError as exc:
         return ToolOutcome(content=f"Error: access denied: {exc}", ok=False, reason="access_denied")
@@ -3250,24 +3248,23 @@ async def handle_read_image(
             ok=False, reason="access_denied",
         )
 
-    # A host that narrows the tool set (the cloud pod) keeps image reads to what
-    # read_text_file may read there; the desktop passes no allowlist and reads as before.
-    if restricted:
-        from anton.core.tools import file_access
-
-        base, owned_roots = _read_roots(session)
-        reason = file_access.read_refusal(path, workspace=base, owned_roots=owned_roots)
-        if assigned:
-            reason = file_access.under_policy(reason, path, reader, outside=file_access.REFUSED_OUTSIDE)
-        if reason is not None:
-            return ToolOutcome(
-                content=(
-                    f"Error: access denied: {file_path} is outside the project, the "
-                    "artifacts and the conversation's attachments. If the user wants "
-                    "you to see this image, ask them to attach it to the conversation."
-                ),
-                ok=False, reason="access_denied",
-            )
+    reason = _image_refusal(path, roots=roots, reader=reader, narrowed=narrowed)
+    if reason == file_access.REFUSED_CHECKOUT:
+        return ToolOutcome(
+            content=f"Error: {file_access.checkout_instead(resolved=path, roots=roots)}",
+            ok=False, reason="access_denied",
+        )
+    if reason is not None and narrowed:
+        # The narrowed host's answer names everything it reads, whatever the reason.
+        return ToolOutcome(
+            content=(
+                f"Error: access denied: {file_path} is {roots.outside}. If the user wants "
+                "you to see this image, ask them to attach it to the conversation."
+            ),
+            ok=False, reason="access_denied",
+        )
+    if reason is not None:
+        return ToolOutcome(content=f"Error: access denied: {file_path} is {reason}.", ok=False, reason="access_denied")
 
     if not path.is_file():
         # Tier 2: the file is genuinely absent. Unlike `recall_skill`'s NO
@@ -3456,17 +3453,11 @@ def _image_roots(session: "ChatSession") -> "tuple[Path, Path | None]":
 
 def _image_path(session: "ChatSession", text: str, policy: "CellSandbox | None") -> Path:
     """`text` as an absolute path, unresolved: as given when absolute (or
-    `~`), under the artifacts root when it starts `.anton/artifacts/` (true on
-    a cloud pod, whose artifacts sit outside its workspace), else under the
-    workspace."""
+    `~`), else in this turn's checkout (`_checkout_path`)."""
     path = _expand_home(text, policy)
     if path.is_absolute():
         return path
-    base, artifacts = _image_roots(session)
-    parts = Path(text.replace("\\", "/")).parts
-    if artifacts is not None and parts[: len(_PROJECT_ARTIFACTS)] == _PROJECT_ARTIFACTS:
-        return artifacts.joinpath(*parts[len(_PROJECT_ARTIFACTS):])
-    return base / path
+    return _checkout_path(session=session, path=path)
 
 
 def _project_path(session: "ChatSession", saved: Path) -> str:
@@ -3511,22 +3502,33 @@ def _image_destination(session: "ChatSession", store, filename: str | None) -> "
 
     A bare name (or none) makes a new image artifact. A path writes there: in
     an existing artifact's folder (`.anton/artifacts/<slug>/...`, so the
-    artifact can use the image) or elsewhere in the project. Never in a
-    dot-folder otherwise, never outside the project, never through `..`.
+    artifact can use the image) or elsewhere in the project, or in a chat the
+    host gave checkouts of its own, in one of them and never in the Project
+    checkout. Never in a dot-folder otherwise, never outside those, never
+    through `..`.
     """
     if filename is None or ("/" not in filename and "\\" not in filename):
         return _ImageDestination(None, None, None, None)
     if ".." in Path(filename.replace("\\", "/")).parts:
         return f"filename may not climb out of a folder with '..': {filename}"
+    dot_folder = (
+        f"filename may not be a dot-file or in a dot-folder, except an artifact's "
+        f"folder under .anton/artifacts/: {filename}"
+    )
     policy = cell_sandbox_of(getattr(session, "_scratchpads", None))
     try:
         target = Path(os.path.normpath(_image_path(session, filename, policy)))
+    except PermissionError:
+        # A `.anton` path other than the artifacts, drafts, uploads and output folder.
+        return dot_folder
     except (OSError, RuntimeError, ValueError) as exc:
         return f"invalid filename '{filename}': {exc}"
-    base, artifacts = _image_roots(session)
+    _, artifacts = _image_roots(session)
+    roots = file_access.read_roots(session=session)
+    checkouts = (roots.base,) if roots.project is None else file_access.assigned_worktrees(session=session)
     if not target.name or not target.stem:
         return f"filename must end in a file name: {filename}"
-    for root, is_artifacts in ((artifacts, True), (base, False)):
+    for root, is_artifacts in ((artifacts, True), *((checkout, False) for checkout in checkouts)):
         if root is None:
             continue
         rel = _relative_inside(target, root)
@@ -3545,20 +3547,52 @@ def _image_destination(session: "ChatSession", store, filename: str | None) -> "
                 )
             return _ImageDestination(directory, root, target.stem, rel.parts[0])
         if any(part.startswith(".") for part in rel.parts):
-            return (
-                f"filename may not be a dot-file or in a dot-folder, except an artifact's "
-                f"folder under .anton/artifacts/: {filename}"
-            )
+            return dot_folder
         return _ImageDestination(directory, root, target.stem, None)
-    return f"filename must be inside the project: {filename}"
+    if roots.project is None:
+        return f"filename must be inside the project: {filename}"
+    rel = _relative_inside(target, roots.project)
+    if rel is not None and rel.parts:
+        if any(part.startswith(".") for part in rel.parts):
+            return dot_folder
+        return f"This chat works in {roots.base}; write {roots.base / rel} instead."
+    named = ", ".join(str(checkout) for checkout in checkouts)
+    return f"filename must be inside this chat's checkouts ({named}): {filename}"
+
+
+def _narrowed_host(session: "ChatSession", policy: "CellSandbox | None") -> bool:
+    """Whether a host narrowed this session's tool set (the cloud pod), which
+    holds the image tools' reads to what `read_text_file` may read there.
+
+    The desktop passes no allowlist, and under a Landlock policy the person's
+    own grants hold those reads instead.
+    """
+    return policy is None and getattr(session, "_tool_allowlist", None) is not None
+
+
+def _image_refusal(
+    path: Path, *, roots: file_access.ReadRoots, reader: "ReadPolicy | None", narrowed: bool
+) -> "str | None":
+    """Why `read_image` or a reference image may not read `path`, resolved, or None.
+
+    On a narrowed host (`_narrowed_host`), what `read_text_file` refuses.
+    Elsewhere these tools read any file the person's cells may read, as in an
+    ordinary desktop chat, and a chat with checkouts of its own refuses only
+    the Project checkout's files (`file_access.project_refusal`).
+    """
+    if not narrowed:
+        return file_access.project_refusal(path, roots=roots)
+    reason = file_access.read_refusal(path, workspace=roots.base, owned_roots=roots.owned, project=roots.project)
+    return file_access.under_policy(reason, path, reader, outside=roots.outside)
 
 
 def _image_references(session: "ChatSession", raw: object) -> "tuple[list, str | None]":
     """The `reference_images` argument read into `ReferenceImage`s, or an error.
 
-    Resolved like `read_image` resolves its path: relative to the project
-    (`.anton/artifacts/...` under the artifacts root), `~` as the person's
-    cells see it, and under a sandbox policy only what their cells may read.
+    Resolved like `read_image` resolves its path: in this turn's checkout
+    (`_checkout_path`), `~` as the person's cells see it, under a sandbox
+    policy only what their cells may read, and in a chat the host gave
+    checkouts of its own, what `_image_refusal` admits.
     """
     from anton.core.llm.images import MAX_REFERENCE_IMAGES, load_reference_image
 
@@ -3572,18 +3606,28 @@ def _image_references(session: "ChatSession", raw: object) -> "tuple[list, str |
     if len(texts) > MAX_REFERENCE_IMAGES:
         return [], f"at most {MAX_REFERENCE_IMAGES} reference images can be passed, not {len(texts)}."
     policy = cell_sandbox_of(getattr(session, "_scratchpads", None))
+    reader = read_policy_of(getattr(session, "_scratchpads", None))
+    narrowed = _narrowed_host(session, policy)
+    roots = file_access.read_roots(session=session)
     refs = []
     for text in texts:
         try:
             path = _image_path(session, text, policy).resolve()
+        except PermissionError as exc:
+            return [], f"access denied: {exc}"
         except (OSError, RuntimeError, ValueError) as exc:
             return [], f"invalid path '{text}': {exc}"
-        reader = read_policy_of(getattr(session, "_scratchpads", None))
         if reader is not None and not reader.allows_read(path):
             return [], (
                 f"access denied: {text} is outside the files this conversation may read. "
                 "If the user wants it edited, ask them to attach it to the conversation."
             )
+        if roots.project is not None:
+            reason = _image_refusal(path, roots=roots, reader=reader, narrowed=narrowed)
+            if reason == file_access.REFUSED_CHECKOUT:
+                return [], file_access.checkout_instead(resolved=path, roots=roots)
+            if reason is not None:
+                return [], f"access denied: {text} is {reason}."
         try:
             refs.append(load_reference_image(path, nofollow=reader is not None))
         except ValueError as exc:
@@ -3762,6 +3806,8 @@ async def handle_generate_image(session: "ChatSession", tc_input: dict):
             f"Saved in the folder of artifact `{slug}`: reference it from that artifact by its "
             f"path inside the folder ({saved.relative_to(store.folder_for(slug)).as_posix()})."
         )
+    elif file_access.read_roots(session=session).project is not None:
+        where = f"Saved in this chat's checkout, {root}."
     else:
         where = "Saved in the project."
     payload["note"] = (
@@ -3784,72 +3830,46 @@ def _expand_home(file_path: str, policy: "CellSandbox | None") -> Path:
     return Path(file_path).expanduser()
 
 
-def _read_roots(session: "ChatSession") -> "tuple[Path, tuple[Path, ...]]":
-    """The base for relative paths, and the folders anton manages that may be read.
+def _checkout_path(*, session: "ChatSession", path: Path) -> Path:
+    """`path`, a relative path, as an absolute path in this turn's checkout, unresolved.
 
-    Hosts and tests pass partial sessions; anything that is not a real path is
-    ignored rather than trusted.
+    The checkout is the Project, or in a chat the host gave checkouts of its
+    own, the first of them. `.anton/artifacts/...` names the artifacts root
+    wherever it is (a cloud pod mounts it outside its workspace). In a chat
+    with checkouts of its own, `.anton/skill_drafts/...`, `.anton/uploads/...`
+    and, when the cells' output folder is there (`file_access.read_roots`),
+    `.anton/output/...` name the Project's folders too. Any other `.anton`
+    path there, a `..` in one of these, or a link out of its folder raises
+    PermissionError, so other `.anton` data, memory among it, stays private
+    to its own tools.
     """
-    workspace = getattr(session, "_workspace", None)
-    base = getattr(workspace, "base", None)
-    base = Path(base) if isinstance(base, (str, Path)) else Path.cwd()
-    owned: list[Path] = []
-    artifacts_dir = getattr(workspace, "artifacts_dir", None)
-    if isinstance(artifacts_dir, (str, Path)):
-        owned.append(Path(artifacts_dir))
-    drafts_root = getattr(session, "_skill_drafts_root", None)
-    if isinstance(drafts_root, (str, Path)):
-        owned.append(Path(drafts_root))
-    # Both hosts stage skill drafts here; the desktop host keeps its own draft
-    # tool and does not pass `_skill_drafts_root`.
-    owned.append(base / ".anton" / "skill_drafts")
-    worktrees = _assigned_worktrees(session)
-    if worktrees:
-        owned.append(base / ".anton" / "uploads")
-        owned = [root for root in owned if _project_input_root(base, root)]
-        owned.extend(worktrees[1:])
-        base = worktrees[0]
-    return base, tuple(owned)
-
-
-def _assigned_worktrees(session: "ChatSession") -> tuple[Path, ...]:
-    roots = getattr(getattr(session, "_scratchpads", None), "worktree_dirs", ())
-    return roots if isinstance(roots, tuple) and all(isinstance(root, Path) for root in roots) else ()
-
-
-def _project_input_root(project: Path, root: Path) -> bool:
-    # The host may supply an external artifacts directory. For a root inside
-    # the Project, a replaced .anton subfolder must not grant another directory.
-    if not root.is_relative_to(project):
-        return True
-    try:
-        return root.resolve() == project.resolve() / root.relative_to(project)
-    except (OSError, RuntimeError):
-        return False
-
-
-def _relative_read_path(session: "ChatSession", base: Path, path: Path) -> Path:
-    if not _assigned_worktrees(session) or path.parts[:1] != (".anton",):
-        return base / path
-
-    # Only the named Project-owned file inputs accept Project-relative names.
-    # Other .anton data, including memory, stays private to its own tools.
-    project, artifacts = _image_roots(session)
+    roots = file_access.read_roots(session=session)
+    _, artifacts = _image_roots(session)
+    parts = Path(str(path).replace("\\", "/")).parts
+    if roots.project is None:
+        if artifacts is not None and parts[: len(_PROJECT_ARTIFACTS)] == _PROJECT_ARTIFACTS:
+            return artifacts.joinpath(*parts[len(_PROJECT_ARTIFACTS):])
+        return roots.base / path
+    if parts[:1] != (".anton",):
+        return roots.base / path
+    project = roots.project
+    output = project / ".anton" / "output"
     directories = {
-        (".anton", "artifacts"): artifacts,
+        _PROJECT_ARTIFACTS: artifacts,
         (".anton", "skill_drafts"): project / ".anton" / "skill_drafts",
         (".anton", "uploads"): project / ".anton" / "uploads",
+        (".anton", "output"): output if output in roots.owned else None,
     }
-    target = project / path
-    root = directories.get(path.parts[:2])
+    target = project.joinpath(*parts)
+    root = directories.get(parts[:2])
     if root is not None:
-        target = root.joinpath(*path.parts[2:])
+        target = root.joinpath(*parts[2:])
     elif artifacts is not None and target.is_relative_to(artifacts):
         root = artifacts
-    if root is not None and ".." not in path.parts and _project_input_root(project, root):
+    if root is not None and ".." not in parts and file_access.project_input_root(project=project, root=root):
         if target.resolve().is_relative_to(root.resolve()):
             return target
-    raise PermissionError("This path is outside the Project's readable artifacts, drafts and uploads.")
+    raise PermissionError("This path is outside the Project's readable artifacts, drafts, uploads and output folder.")
 
 
 def _line_arg(value) -> "int | None":
@@ -3914,15 +3934,15 @@ def _read_text_file(
 ) -> ToolOutcome:
     import stat
 
-    from anton.core.tools import file_access, text_file
+    from anton.core.tools import text_file
 
-    base, owned_roots = _read_roots(session)
+    roots = file_access.read_roots(session=session)
     policy = cell_sandbox_of(getattr(session, "_scratchpads", None))
     reader = read_policy_of(getattr(session, "_scratchpads", None))
     try:
         path = _expand_home(raw, policy)
         if not path.is_absolute():
-            path = _relative_read_path(session, base, path)
+            path = _checkout_path(session=session, path=path)
         resolved = path.resolve()
     except PermissionError as exc:
         return ToolOutcome(content=f"Error: access denied: {exc}", ok=False, reason="access_denied")
@@ -3933,9 +3953,15 @@ def _read_text_file(
     shown = _shown_path(path, display_root)
 
     refusal = file_access.under_policy(
-        file_access.read_refusal(resolved, workspace=base, owned_roots=owned_roots),
-        resolved, reader, outside=file_access.REFUSED_OUTSIDE,
+        file_access.read_refusal(resolved, workspace=roots.base, owned_roots=roots.owned, project=roots.project),
+        resolved, reader, outside=roots.outside,
     )
+    if refusal == file_access.REFUSED_CHECKOUT:
+        _log.debug("read_text_file refused %s: %s", resolved, refusal)
+        return ToolOutcome(
+            content=f"Error: {file_access.checkout_instead(resolved=resolved, roots=roots)}",
+            ok=False, reason="access_denied",
+        )
     if refusal is not None:
         _log.debug("read_text_file refused %s: %s", resolved, refusal)
         resolved_shown = _shown_path(resolved, display_root)
@@ -3944,7 +3970,7 @@ def _read_text_file(
         same = resolved_shown == shown or policy is not None
         where = shown if same else f"{shown} (it resolves to {resolved_shown})"
         message = f"Error: access denied: {where} is {refusal}."
-        if refusal == file_access.REFUSED_OUTSIDE:
+        if refusal == roots.outside:
             message += (
                 " If the user wants you to use this file, ask them to attach it"
                 " to the conversation."
@@ -4021,8 +4047,7 @@ _SELECTION_SCAN_LIMIT = 5000
 
 def _selection_root(session: "ChatSession") -> "Path":
     """The default directory when searching the session's assigned checkouts."""
-    base, _ = _read_roots(session)
-    return base.resolve()
+    return file_access.read_roots(session=session).base.resolve()
 
 
 def _is_within(root: "Path", candidate: "Path") -> bool:
@@ -4353,7 +4378,9 @@ async def handle_select_path(session: "ChatSession", tc_input: dict) -> str:
         return _finalize_browse_choice(_chosen_path(answer), kind, browse_root)
 
     # ── pick — disambiguate concrete candidates within the project ───────
-    candidates = _collect_selection_candidates(tc_input, root, kind, other_roots=_assigned_worktrees(session))
+    candidates = _collect_selection_candidates(
+        tc_input, root, kind, other_roots=file_access.assigned_worktrees(session=session),
+    )
     if not candidates:
         # The browse suggestion is only honest where browse can actually run —
         # on a host without a path elicitor it leads straight to
