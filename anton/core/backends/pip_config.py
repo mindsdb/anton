@@ -31,12 +31,19 @@ def _pip_config_settings(
         files = [Path(d) / "pip/pip.conf" for d in (env.get("XDG_CONFIG_DIRS") or "/etc/xdg").split(":") if d]
         files.append(Path("/etc/pip.conf"))
     if installer and not (explicit and Path(explicit).exists()):
-        home = Path.home()
         if sys.platform == "win32":
-            files.append(home / "pip/pip.ini")
+            # A minimal installer environment may lack both USERPROFILE and
+            # HOMEPATH. Only the legacy per-user file needs a home directory.
+            try:
+                home = Path.home()
+            except RuntimeError:
+                pass
+            else:
+                files.append(home / "pip/pip.ini")
             if env.get("APPDATA"):
                 files.append(Path(env["APPDATA"]) / "pip/pip.ini")
         else:
+            home = Path.home()
             files.append(home / ".pip/pip.conf")
             support = home / "Library/Application Support/pip"
             if sys.platform == "darwin":

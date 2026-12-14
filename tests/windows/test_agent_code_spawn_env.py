@@ -643,7 +643,7 @@ def test_the_proxy_trusts_the_installers_ca_bundle(tmp_path):
         server.shutdown()
 
 
-def test_the_index_transport_follows_each_installers_settings():
+def test_the_index_transport_follows_each_installers_settings(monkeypatch):
     from anton.core.backends.sandbox import index_transport
 
     env = {
@@ -651,8 +651,11 @@ def test_the_index_transport_follows_each_installers_settings():
         "SSL_CERT_FILE": "/ca/system.pem", "SSL_CLIENT_CERT": "/ca/uv-client.pem", "ALL_PROXY": "http://all:3128",
     }
     assert index_transport(env, installer="pip") == ("/ca/pip.pem", "/ca/client.pem", "http://proxy:3128")
+    monkeypatch.setenv("USERPROFILE", str(Path.home()))
     home_paths = {"PIP_CERT": "~/ca.pem", "PIP_CLIENT_CERT": "~/client.pem"}
-    assert index_transport(home_paths, installer="pip")[:2] == (str(Path.home() / "ca.pem"), str(Path.home() / "client.pem"))
+    ca, client, _ = index_transport(home_paths, installer="pip")
+    assert Path(ca) == Path.home() / "ca.pem"
+    assert Path(client) == Path.home() / "client.pem"
     assert index_transport(env, installer="uv") == ("/ca/system.pem", "/ca/uv-client.pem", "http://all:3128")
     assert index_transport({**env, "HTTPS_PROXY": "http://https:3128"}, installer="uv")[2] is None
 
@@ -1319,6 +1322,7 @@ async def test_only_host_https_sources_use_the_installers_certificate(tmp_path, 
     if from_config:
         from anton.core.backends import sandbox
 
+        monkeypatch.setenv("USERPROFILE", str(Path.home()))
         config = tmp_path / "pip.conf"
         config.write_text(f"[global]\nindex_url={index}\nextra_index_url=https://extra.example/simple\n--client_cert=~/host.pem\ncert=~/corp-ca.pem\ntrusted-host=mirror.example\nproxy=http://user:pw@cfg.example:3128\n")
         monkeypatch.setattr(sandbox, "_STARTUP_PIP_SETTINGS", sandbox._pip_config_settings({"PIP_CONFIG_FILE": str(config)}))
@@ -1333,10 +1337,12 @@ async def test_only_host_https_sources_use_the_installers_certificate(tmp_path, 
 
     class Relay:
         def __init__(self, transport):
-            assert transport.client_cert == (str(Path.home() / "host.pem") if from_config else "host.pem")
             if from_config:
-                assert transport.ca == str(Path.home() / "corp-ca.pem")
+                assert Path(transport.client_cert) == Path.home() / "host.pem"
+                assert Path(transport.ca) == Path.home() / "corp-ca.pem"
                 assert transport.insecure_hosts == ("mirror.example",)
+            else:
+                assert transport.client_cert == "host.pem"
 
         def __enter__(self):
             return self
@@ -1468,3 +1474,17 @@ def test_pip_environment_overrides_private_config_index():
         route=lambda *args, **kwargs: pytest.fail("the overridden index must not be routed"),
     )
     assert (options, moved) == ([], set())
+
+
+def test_windows_pip_settings_without_a_user_profile(tmp_path, monkeypatch):
+    from anton.core.backends import pip_config
+
+    def missing_home(cls):
+        raise RuntimeError("Could not determine home directory")
+
+    monkeypatch.setattr(pip_config.sys, "platform", "win32")
+    monkeypatch.setattr(Path, "home", classmethod(missing_home))
+    site = tmp_path / "pip.ini"
+    site.write_text("[global]\nindex-url=https://site.example/simple\n")
+    settings = pip_config._pip_config_settings({}, installer=True, site_file=site)
+    assert settings == {"PIP_INDEX_URL": "https://site.example/simple"}
