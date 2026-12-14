@@ -18,6 +18,7 @@ from anton.core.browser.config import BrowserConfig, DecisionsProxy, DecisionsTa
 from anton.core.browser.models import Page
 from anton.core.browser.page import (
     PAGE_TEXT_HEADING,
+    format_diff,
     format_page,
     human_check,
     shortlist,
@@ -422,6 +423,84 @@ def test_format_page_does_not_take_a_dialog_listed_first_for_an_untiered_host():
     assert '[1] button "Search"' in text
     assert "Footer" not in text and '"27"' not in text
     assert "2 more elements not visible" in text
+
+
+HOTELS = {
+    "url": "https://hotels.example/results",
+    "title": "Results",
+    "elements": [
+        {"id": 1, "role": "searchbox", "name": "Destination", "value": "Lisbon"},
+        {"id": 2, "role": "link", "name": "Hotel Sol"},
+        {"id": 3, "role": "link", "name": "Hotel Mar"},
+        {"id": 4, "role": "button", "name": "Sort: price"},
+        {"id": 5, "role": "link", "name": "Hotel Rio", "offscreen": True},
+        {"id": 6, "role": "button", "name": "Next page", "offscreen": True},
+    ],
+    "text": "4 hotels in Lisbon",
+    "scroll": {"y": 0, "height": 2400, "viewport": 800},
+}
+
+
+def hotels(*changes: dict, **fields) -> dict:
+    """HOTELS with some elements replaced by id, and other top-level fields."""
+    by_id = {c["id"]: c for c in changes}
+    return {**HOTELS, **fields, "elements": [by_id.get(e["id"], e) for e in HOTELS["elements"]]}
+
+
+def test_format_diff_lists_only_what_changed_and_leads_with_the_url_count_and_scroll():
+    after = hotels({"id": 4, "role": "button", "name": "Sort: rating"}, scroll={"y": 0, "height": 2600, "viewport": 800})
+    text = format_diff(model(HOTELS), model(after))
+    assert text.startswith("URL: https://hotels.example/results\nTitle: Results\n2 more elements not visible")
+    assert "Scrolled to screen 1 of 4; scroll for more." in text
+    assert 'Changed:\n[4] button "Sort: rating" (was "Sort: price")' in text
+    assert "Hotel Sol" not in text and "Destination" not in text
+    # The text didn't change, so it isn't sent again.
+    assert PAGE_TEXT_HEADING not in text
+    value = format_diff(model(HOTELS), model(hotels({"id": 1, "role": "searchbox", "name": "Destination", "value": "Porto"})))
+    assert '[1] searchbox "Destination" value="Porto" (was value="Lisbon")' in value
+    retitled = format_diff(model(HOTELS), model(hotels(text="3 hotels in Lisbon")))
+    assert "No element changed." in retitled
+    assert f"{PAGE_TEXT_HEADING}\n3 hotels in Lisbon" in retitled
+
+
+def test_format_diff_tells_a_scroll_from_a_removal():
+    # On screen first, as a host lists them.
+    by_id = {e["id"]: e for e in HOTELS["elements"]}
+    scrolled = {**HOTELS, "scroll": {"y": 300, "height": 2400, "viewport": 800}, "elements": [
+        by_id[2], by_id[3], by_id[4], {**by_id[5], "offscreen": False}, {**by_id[1], "offscreen": True}, by_id[6],
+    ]}
+    text = format_diff(model(HOTELS), model(scrolled))
+    assert 'New on screen:\n[5] link "Hotel Rio"' in text
+    assert 'Left the screen (still on the page):\n[1] searchbox "Destination"' in text
+    assert "Removed" not in text and "No longer listed" not in text
+    dropped = {**HOTELS, "elements": [e for e in HOTELS["elements"] if e["id"] != 3]}
+    assert 'Removed:\n[3] link "Hotel Mar"' in format_diff(model(HOTELS), model(dropped))
+    cut = format_diff(model(HOTELS), model({**dropped, "truncated": True}))
+    assert 'No longer listed:\n[3] link "Hotel Mar"' in cut and "Removed" not in cut
+
+
+def test_format_diff_gives_way_to_the_full_page_when_most_of_it_changed():
+    big = hotels(
+        {"id": 2, "role": "link", "name": "Hotel Lua"},
+        {"id": 3, "role": "link", "name": "Hotel Ceu"},
+        {"id": 4, "role": "button", "name": "Sort: rating"},
+    )
+    assert format_diff(model(HOTELS), model(big)) is None
+    # The same address with another document in it: every number is new.
+    renumbered = {**HOTELS, "elements": [{**e, "id": e["id"] + 10} for e in HOTELS["elements"]]}
+    assert format_diff(model(HOTELS), model(renumbered)) is None
+    nothing_seen = {**HOTELS, "elements": [{**e, "offscreen": True} for e in HOTELS["elements"]]}
+    assert format_diff(model(nothing_seen), model(HOTELS)) is None
+
+
+def test_format_diff_keeps_a_secret_field_marked_and_its_value_out():
+    before = {**CHECKOUT, "url": "https://shop.example/checkout"}
+    after = {**before, "elements": [
+        {**e, "name": "Enter your password"} if e["id"] == 6 else e for e in CHECKOUT["elements"]
+    ]}
+    text = format_diff(model(before), model(after))
+    assert '[6] textbox "Enter your password" (password) (was "Password")' in text
+    assert "value=" not in text.split("Changed:")[1]
 
 
 def test_the_prompt_makes_the_browser_the_last_resort_after_connectors():
@@ -2799,3 +2878,95 @@ async def test_an_approvals_only_elicitor_gets_no_hand_over_card():
     result = await browser_tool.handle_browser(session, {"action": "hand_to_user", "reason": "Sign in"})
     assert result.content.startswith("No one can answer in this conversation right now.")
     assert elicitor.question_ids == [] and _cards(session) == []
+
+
+# ── page diffs ─────────────────────────────────────────────────────────────
+
+
+def _diffed(result) -> bool:
+    return "Changes since the last full page" in result.content
+
+
+async def test_a_step_on_the_same_document_answers_with_its_changes():
+    sorted_page = hotels({"id": 4, "role": "button", "name": "Sort: rating"})
+    host = FakeHost(pages=[HOTELS, HOTELS, sorted_page])
+    session = make_session(host)
+    first = await browser_tool.handle_browser(session, {"action": "page"})
+    assert not _diffed(first) and '[2] link "Hotel Sol"' in first.content
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "click", "element": 4}})
+    assert _diffed(result)
+    assert '[4] button "Sort: rating" (was "Sort: price")' in result.content
+    assert "Hotel Sol" not in result.content
+    # The tool still holds the whole page, for the next step's checks.
+    assert session._browser_state.page.elements[1].name == "Hotel Sol"
+    again = await browser_tool.handle_browser(session, {"action": "page"})
+    assert not _diffed(again) and '[2] link "Hotel Sol"' in again.content
+
+
+@pytest.mark.parametrize("step", [{"action": "reload"}, {"action": "back"}, {"action": "navigate", "url": HOTELS["url"]}])
+async def test_a_step_that_loads_a_document_answers_with_the_full_page(step):
+    host = FakeHost(pages=[HOTELS, HOTELS, hotels({"id": 4, "role": "button", "name": "Sort: rating"})])
+    session = make_session(host)
+    await browser_tool.handle_browser(session, {"action": "page"})
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": step})
+    assert not _diffed(result) and '[2] link "Hotel Sol"' in result.content
+
+
+async def test_a_page_at_another_address_comes_in_full():
+    host = FakeHost(pages=[HOTELS, HOTELS, hotels(url="https://hotels.example/results?page=2")])
+    session = make_session(host)
+    await browser_tool.handle_browser(session, {"action": "page"})
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "click", "element": 6}})
+    assert not _diffed(result) and '[2] link "Hotel Sol"' in result.content
+
+
+async def test_a_tab_switch_shows_the_full_page():
+    host = FakeHost(pages=[HOTELS])
+    host.tabs.append({"id": "t2", "url": HOTELS["url"], "title": "Results", "active": False})
+    session = make_session(host)
+    await browser_tool.handle_browser(session, {"action": "page"})
+    result = await browser_tool.handle_browser(session, {"action": "switch_tab", "tab": "t2"})
+    assert not _diffed(result) and '[2] link "Hotel Sol"' in result.content
+
+
+async def test_a_page_whose_full_read_left_the_history_comes_in_full():
+    host = FakeHost(pages=[HOTELS, HOTELS, hotels({"id": 4, "role": "button", "name": "Sort: rating"})])
+    session = make_session(host)
+    await browser_tool.handle_browser(session, {"action": "page"})
+    # Compaction swapped the history: the full page the model read is gone.
+    session.history_generation = 1
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "click", "element": 4}})
+    assert not _diffed(result) and '[2] link "Hotel Sol"' in result.content
+
+
+async def test_a_run_answers_with_changes_since_the_last_full_page(fake_jev):
+    sorted_page = hotels({"id": 4, "role": "button", "name": "Sort: rating"})
+    host = FakeHost(pages=[HOTELS, HOTELS, sorted_page])
+    session = make_session(host)
+    await browser_tool.handle_browser(session, {"action": "page"})
+    fake_jev.queue += [jev_answers("click", target="e4"), jev_answers("done")]
+    result = await browser_tool.handle_browser(session, {"action": "run", "goal": "sort by rating"})
+    assert "Jev reports the goal is done" in result.content
+    assert _diffed(result) and '[4] button "Sort: rating" (was "Sort: price")' in result.content
+
+
+async def test_a_run_that_goes_back_answers_with_the_full_page(fake_jev):
+    host = FakeHost(pages=[HOTELS, HOTELS, hotels({"id": 4, "role": "button", "name": "Sort: rating"})])
+    session = make_session(host)
+    await browser_tool.handle_browser(session, {"action": "page"})
+    fake_jev.queue += [jev_answers("back"), jev_answers("done")]
+    result = await browser_tool.handle_browser(session, {"action": "run", "goal": "go back to the results"})
+    assert host.posted("/action") == [{"action": "back", "include_page": True}]
+    assert not _diffed(result) and '[2] link "Hotel Sol"' in result.content
+
+
+
+async def test_the_page_after_a_hand_over_comes_in_full(fake_jev, done_in_the_browser):
+    host = FakeHost(pages=[HOTELS])
+    host.done_after_hand_over = True
+    session = make_session(host, elicitor=FakeElicitor())
+    await browser_tool.handle_browser(session, {"action": "page"})
+    fake_jev.queue.append(jev_answers("", signed_in=0.1))
+    result = await browser_tool.handle_browser(session, {"action": "hand_to_user", "reason": "Pick your dates"})
+    assert "The user finished in the browser." in result.content
+    assert not _diffed(result) and '[2] link "Hotel Sol"' in result.content

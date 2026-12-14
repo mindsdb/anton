@@ -52,7 +52,7 @@ from anton.core.browser.client import (
     cut_reason,
 )
 from anton.core.browser.models import ActionResult, Element, HeldStep, Page, SavedTab, Site, StepKey, Tab, WaitFor
-from anton.core.browser.page import CAPTCHA_NAME, format_page, human_check, signature
+from anton.core.browser.page import CAPTCHA_NAME, format_diff, format_page, human_check, signature
 from anton.core.browser.policy import (
     StepDecision,
     parse_step,
@@ -87,6 +87,8 @@ ACTIONS = (
     "tabs", "new_tab", "switch_tab", "close_tab", "save_tab", "saved_tabs", "close",
 )
 STEP_ACTIONS = ("click", "type", "press", "select", "scroll", "hover", "drag", "back", "forward", "reload", "wait", "navigate")
+#: Steps that put another document in the tab, or the same one anew.
+_NEW_DOCUMENT_STEPS = frozenset({"navigate", "back", "forward", "reload"})
 
 #: A click on an element named with one of these words commits something on
 #: the user's behalf, so it waits for Approve. Authorize and grant finish an
@@ -316,6 +318,15 @@ class _BrowserState:
     #: The latest page the tool returned to the model: the page its element
     #: numbers come from.
     page: Page | None = None
+    #: The last page sent to the model in full, and the history generation it
+    #: went out under: a later page of the same document goes as a diff of it.
+    baseline: Page | None = None
+    baseline_generation: int = 0
+    #: The session's history generation, read as each browser call starts.
+    history_generation: int = 0
+    #: A step or a tab change may have put another document in the tab: the
+    #: next page goes in full.
+    new_document: bool = False
     #: Steps taken so far, without typed text: Jev reads them.
     steps: list[str] = field(default_factory=list)
     #: The page address where the user approved clicks by position. Approval
@@ -598,6 +609,8 @@ async def _ensure_open(session: "ChatSession", url: str | None = None) -> None:
     only: the desktop app shows its own browser, and the web app mints a
     viewer link with the person's own credential."""
     state = _state(session)
+    if url:
+        state.new_document = True
     if state.opened:
         # The host relaunches the browser on the same profile by itself if it
         # was reaped for idleness, so only a new URL needs a call here.
@@ -611,14 +624,29 @@ async def _ensure_open(session: "ChatSession", url: str | None = None) -> None:
     await session.emit(StreamBrowserSession(session_id=state.session_id))
 
 
-def _show(state: _BrowserState, page: Page) -> str:
-    """``page`` as the model reads it. It becomes the page the model's element
+def _page_diff(state: _BrowserState, page: Page) -> str | None:
+    """``page`` as changes since the last full page, when it is the same
+    document, and that page is still in the model's history."""
+    base = state.baseline
+    if base is None or state.new_document or base.url != page.url or state.baseline_generation != state.history_generation:
+        return None
+    return format_diff(base, page)
+
+
+def _show(state: _BrowserState, page: Page, *, full: bool = False) -> str:
+    """``page`` as the model reads it, as a diff when that reads better
+    (``full`` sends it whole). It becomes the page the model's element
     numbers come from."""
     state.page = page
     # A position approval lasts until the page goes to another address.
     if state.position_url is not None and state.position_url != page.url:
         state.position_url = None
-    text = format_page(page)
+    text = None if full else _page_diff(state, page)
+    if text is None:
+        text = format_page(page)
+        state.baseline = page
+        state.baseline_generation = state.history_generation
+        state.new_document = False
     kind = human_check(page)
     if kind and page.url in state.checked_urls:
         text = (
@@ -657,14 +685,14 @@ async def _do_open(session: "ChatSession", tc_input: dict) -> str:
     checked = await _unless_human_check(session, page)
     if checked is not None:
         return f"{lead}\n\n{checked}"
-    return f"{lead}\n\n{_show(state, page)}"
+    return f"{lead}\n\n{_show(state, page, full=True)}"
 
 
 async def _do_page(session: "ChatSession", tc_input: dict) -> str:
     state = _state(session)
     await _ensure_open(session)
     page = await state.client.page(session_id=state.session_id)
-    return await _unless_human_check(session, page) or _show(state, page)
+    return await _unless_human_check(session, page) or _show(state, page, full=True)
 
 
 def _is_id(value: object) -> bool:
@@ -1147,6 +1175,8 @@ async def _act_once(state: _BrowserState, body: dict) -> ActionResult | ToolOutc
     """Send one step. A step whose answer doesn't say whether it ran comes back
     as what to tell the model, so nothing sends it again blindly; any other
     refusal raises."""
+    if body.get("action") in _NEW_DOCUMENT_STEPS:
+        state.new_document = True
     try:
         result = await state.client.act(session_id=state.session_id, step=body)
     except BrowserError as exc:
@@ -1438,6 +1468,8 @@ async def _after_hand_over(
     if answer != "done":
         ended = _ENDED_WITHOUT_DONE.get(answer, f"The hand-over card closed ({answer}).")
         return f"{ended} {_STAYS} End your turn and wait for them."
+    # The person may have gone anywhere while they held the browser.
+    state.new_document = True
     page = await state.client.page(session_id=state.session_id)
     lines = [lead]
     shows = _waited_for(waited, page)
@@ -1756,6 +1788,7 @@ def _tab_id(tc_input: dict, action: str) -> str:
 async def _after_tab_change(session: "ChatSession", lead: str) -> str:
     """The active tab's page after a tab change, the same way act returns one."""
     state = _state(session)
+    state.new_document = True
     page = await state.client.page(session_id=state.session_id)
     checked = await _unless_human_check(session, page)
     return f"{lead}\n\n{checked or _show(state, page)}"
@@ -2000,8 +2033,10 @@ async def handle_browser(session: "ChatSession", tc_input: dict):
     handler = _HANDLERS.get(action)
     if handler is None:
         return ToolOutcome(content=f"Unknown action {action!r}; use one of {', '.join(ACTIONS)}.", ok=False, reason="browser_bad_input")
+    state = _state(session)
     # The turn used the browser: its end may tidy it.
-    _state(session).used = True
+    state.used = True
+    state.history_generation = getattr(session, "history_generation", 0)
     try:
         result = await handler(session, tc_input)
     except ValueError as exc:
@@ -2144,6 +2179,7 @@ BROWSER: you and the user share a real browser. The user sees it beside this cha
 - Otherwise start with action=run, a goal, and every value it will need in `inputs` (dates as YYYY-MM-DD). run takes the steps it is sure of quickly, keeps what pages on its way show that the goal needs, and hands back with them and the page when it isn't sure; then continue with action=act.
 - To act yourself, use action=act with a step: {"action":"click","element":17}, {"action":"type","element":4,"text":"…","submit":true}, {"action":"select","element":9,"value":"Blue"}, {"action":"scroll","direction":"down"}, {"action":"press","element":4,"key":"Enter"}, {"action":"back"}, {"action":"navigate","url":"…"}. Element numbers come from the latest page.
 - The page lists only the elements the user can see now, then counts the rest. Reach those by scrolling the page, by {"action":"scroll","element":N,"direction":"down"} on a visible element inside a panel that scrolls (a list, a results pane), or by closing what covers them.
+- After a step, a page of the same document may come as its changes since the last full page; the element numbers of that full page stay valid until another full page replaces them. Use action=page to read the page in full.
 - Where the page list has nothing to point at (a canvas, a drawing, a map), use pixels from your latest screenshot: {"action":"click","x":412,"y":230}. Clicks also take "button":"right" and "clicks":2. Drag with {"action":"drag","from":{"element":5} or {"x":…,"y":…},"to":{…}}; that's how shapes get drawn, sliders moved and items reordered.
 - Never ask for, read out, or type a password, one-time code, or card number; the tool refuses to type into a secret field. For sign-ins, CAPTCHAs, two-factor codes and payments, call action=hand_to_user with a short reason and let the user do it in the browser.
 - Never tick, agree to or affirm a policy, consent, terms or "I've read and understood" box for the user, and never make a choice only they can make; those are theirs, through hand_to_user too. A cookie banner is the one exception: close or reject it when it offers that, and accept it only when accepting is the only way past and the banner covers cookies alone. A banner that also asks to agree to terms, a policy or anything beyond cookies is the user's.

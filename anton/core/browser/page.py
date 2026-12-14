@@ -128,15 +128,17 @@ def _scroll_line(scroll: Scroll | None) -> str:
     return f"Scrolled to screen {screen} of {screens}; scroll for more."
 
 
-def format_page(page: Page, *, max_text: int = 3000) -> str:
-    """The plain-text page the model reads: one ``[17] button "Add to Cart"``
-    per line for what is on screen, a count of the rest, and where the page
-    is scrolled."""
-    lines = [f"URL: {page.url}", f"Title: {page.title}", ""]
-    shown = page.elements
+def listed(page: Page) -> list[Element]:
+    """The elements the model reads of ``page``: the on-screen ones, or every
+    one from a host that cuts its list in page order."""
     if _on_screen_first(page.elements):
-        shown = [el for el in page.elements if not el.offscreen]
-    lines += [element_line(el) for el in shown]
+        return [el for el in page.elements if not el.offscreen]
+    return page.elements
+
+
+def _rest_lines(page: Page, shown: list[Element]) -> list[str]:
+    """What the list leaves out, and where the page is scrolled."""
+    lines = []
     hidden = len(page.elements) - len(shown)
     if hidden:
         noun = "element" if hidden == 1 else "elements"
@@ -146,8 +148,66 @@ def format_page(page: Page, *, max_text: int = 3000) -> str:
     scroll = _scroll_line(page.scroll)
     if scroll:
         lines.append(scroll)
+    return lines
+
+
+def format_page(page: Page, *, max_text: int = 3000) -> str:
+    """The plain-text page the model reads: one ``[17] button "Add to Cart"``
+    per line for what is on screen, a count of the rest, and where the page
+    is scrolled."""
+    shown = listed(page)
+    lines = [f"URL: {page.url}", f"Title: {page.title}", ""]
+    lines += [element_line(el) for el in shown]
+    lines += _rest_lines(page, shown)
     text = page.text[:max_text]
     if text:
+        lines += ["", PAGE_TEXT_HEADING, text]
+    return "\n".join(lines)
+
+
+def _changed_line(old: Element, new: Element) -> str:
+    """``new``'s line with what it showed before: ``[313] listbox "B" (was "A")``."""
+    line = element_line(new)
+    if old.name != new.name:
+        return f"{line} (was {json.dumps(old.name, ensure_ascii=False)})"
+    if (old.value or "") != (new.value or ""):
+        return f"{line} (was value={json.dumps(old.value or '', ensure_ascii=False)})"
+    return line
+
+
+def format_diff(before: Page, page: Page, *, max_text: int = 3000) -> str | None:
+    """What changed on ``page`` since ``before``, the last page the model read
+    in full, over the elements the model saw there. None when the full page
+    is the better read: ``before`` listed nothing, or more than half of what
+    it listed left the screen, went or changed."""
+    seen = {el.id: el for el in listed(before)}
+    if not seen:
+        return None
+    shown = listed(page)
+    now = {el.id: el for el in shown}
+    present = {el.id for el in page.elements}
+    left = [el for el in seen.values() if el.id not in now and el.id in present]
+    gone = [el for el in seen.values() if el.id not in present]
+    changed = [(seen[el.id], el) for el in shown if el.id in seen and element_line(seen[el.id]) != element_line(el)]
+    if 2 * (len(left) + len(gone) + len(changed)) > len(seen):
+        return None
+    added = [el for el in shown if el.id not in seen]
+    lines = [f"URL: {page.url}", f"Title: {page.title}", *_rest_lines(page, shown), ""]
+    lines.append("Changes since the last full page (its element numbers stay valid):")
+    if added:
+        lines += ["New on screen:", *(element_line(el) for el in added)]
+    if left:
+        lines += ["Left the screen (still on the page):", *(element_line(el) for el in left)]
+    if gone:
+        # A cut list may have dropped an element that is still on the page.
+        heading = "No longer listed:" if before.truncated or page.truncated else "Removed:"
+        lines += [heading, *(element_line(el) for el in gone)]
+    if changed:
+        lines += ["Changed:", *(_changed_line(old, new) for old, new in changed)]
+    if not (added or left or gone or changed):
+        lines.append("No element changed.")
+    text = page.text[:max_text]
+    if text and text != before.text[:max_text]:
         lines += ["", PAGE_TEXT_HEADING, text]
     return "\n".join(lines)
 
