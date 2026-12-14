@@ -408,12 +408,31 @@ factory sets `inherit_server_env=True` (`sandbox.inherits_server_env`).
 `tests/test_sandbox_spawn_sites_static.py` fails when one of these spawns
 passes no `env=` or builds it straight from `os.environ`.
 
-Index settings reach installs the way they reach a cell: `PIP_*` and uv's
-index variables (`UV_DEFAULT_INDEX`, `UV_INDEX`, `UV_INDEX_URL`,
-`UV_EXTRA_INDEX_URL`, `UV_FIND_LINKS`) pass with any user name, password or
-token removed from their URLs. An install from an index that needs
-credentials in its URL fails rather than hand them to the build code the
-installer starts.
+For an unlocked install with the allowlist, Anton can authenticate to a
+private package index on the installer's behalf. The installer gets a
+loopback URL with a password valid for that install. The upstream index
+password stays in the server. For a named uv index, configure its URL in the
+server environment or in a user, system or explicitly selected uv config
+before the server starts. Restart the server after changing a trusted index
+URL or the transport settings in pip's config. For pip, the relay also
+reads host index URLs, CA and client certificates, and trusted hosts from
+the host-selected `PIP_CONFIG_FILE` at startup. On macOS and Linux it also reads
+system pip configuration. On Windows, explicitly select a protected pip.ini
+when its settings should authorize host credentials.
+Choose a configuration file that workspace code cannot edit. The relay ignores
+implicit per-user pip configuration for its own connections. The installer
+reads its index and proxy settings for each install. The installer can use a proxy login from a configuration file it can read.
+Proxy credentials supplied in the server environment stay with the relay. Restart
+Anton after changing the relay’s trusted configuration. The relay presents a client certificate
+only for host-configured HTTPS indexes. Filesystem wheel sources stay local.
+When an explicit CA bundle is configured, include every root the relay needs.
+Landlock pads run pip without a host credential relay. Package sources for
+those pads must be reachable without the host’s TLS client identity.
+
+Repeated installs against the same private index can reuse downloaded and
+built wheels while the server is running. Restarting the server, changing
+the index credentials or losing the previous loopback port gives the
+installer a new cache identity.
 
 The real-Landlock tests carry the `landlock` mark. `tests/conftest.py` skips
 them where the kernel has no Landlock ABI 3, fails them instead on Linux

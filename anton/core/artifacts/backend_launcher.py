@@ -28,6 +28,7 @@ import tempfile
 import urllib.error
 import urllib.request
 import weakref
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -472,6 +473,22 @@ async def _discard_failed(slug: str, folder: Path, proc: asyncio.subprocess.Proc
         _log.warning("failed backend of %s is still running (pid %s, port %s)", slug, proc.pid, port)
 
 
+class BackendPreviewDirectory(tempfile.TemporaryDirectory):
+    """Private storage allocated by the host for a validated artifact copy.
+
+    Keep this object alive while its preview is mounted. Only this launch's
+    child receives read access. The host writes its log and process record.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(prefix="anton-backend-preview-")
+        self.root = Path(self.name).resolve()
+
+    def check_folder(self, folder: Path) -> None:
+        if folder == self.root or not folder.is_relative_to(self.root) or folder.resolve(strict=True) != folder:
+            raise ValueError("The preview artifact must be inside its allocated directory")
+
+
 async def launch_artifact_backend(
     *,
     slug: str,
@@ -486,6 +503,7 @@ async def launch_artifact_backend(
     health_path: str = "/",
     health_timeout: float = 10.0,
     reuse_running: bool = False,
+    preview_directory: BackendPreviewDirectory | None = None,
 ) -> dict | str:
     """Launch the artifact's backend script in its scratchpad venv.
 
@@ -534,6 +552,12 @@ async def launch_artifact_backend(
         return SLOT_ONLY_MESSAGE if live_apps_enabled() else BACKENDS_OFF_MESSAGE
     extra_args = list(extra_args or [])
     folder = artifact_folder
+    if preview_directory is not None:
+        preview_directory.check_folder(folder)
+        desktop = seatbelt_of(scratchpad_pool)
+        if desktop and any(preview_directory.root.is_relative_to(grant)
+                           for grant in (desktop.project_dir, desktop.private_dir)):
+            raise ValueError("Preview storage must be outside agent-writable folders")
 
     script = (folder / path).resolve()
     try:
@@ -563,7 +587,9 @@ async def launch_artifact_backend(
             running = await _running_recorded_backend(slug, folder)
             if running is not None:
                 return running
-        install_error = await _install_requirements(slug, folder, scratchpad_pool)
+        install_error = await _install_requirements(
+            slug, folder, scratchpad_pool, preview_directory=preview_directory
+        )
         if install_error is not None:
             return install_error
         return await _relaunch_locked(
@@ -578,6 +604,7 @@ async def launch_artifact_backend(
             health_timeout=health_timeout,
             tracked_backends=tracked_backends,
             scratchpad_pool=scratchpad_pool,
+            preview_directory=preview_directory,
             inherit_server_env=inherits_server_env(pad),
             workspace_overlay=workspace_overlay,
         )
@@ -621,11 +648,20 @@ def _port_accepts(port: int) -> bool:
 
 
 async def _install_requirements(
-    slug: str, folder: Path, scratchpad_pool: ScratchpadPoolLike
+    slug: str, folder: Path, scratchpad_pool: ScratchpadPoolLike,
+    *, preview_directory: BackendPreviewDirectory | None = None,
 ) -> str | None:
     """Install the folder's requirements.txt into the venv; the error to return, if any."""
     try:
-        req_text = read_artifact_text(folder, "requirements.txt", scratchpad_pool)
+        if preview_directory is None:
+            req_text = read_artifact_text(folder, "requirements.txt", scratchpad_pool)
+        else:
+            try:
+                req_text = read_bytes_nofollow(
+                    preview_directory.root, folder / "requirements.txt", limit=_ARTIFACT_FILE_LIMIT
+                ).decode("utf-8")
+            except FileNotFoundError:
+                return None
     except OSError as exc:
         return f"Error: could not read `requirements.txt`: {exc}"
     if req_text is None:
@@ -642,7 +678,8 @@ async def _install_requirements(
         f"({datetime.now(timezone.utc).isoformat(timespec='seconds')}) ===\n"
     )
     try:
-        with _open_backend_log(folder, trusted_root=_trusted_root(scratchpad_pool)) as install_log:
+        log_root = preview_directory.root if preview_directory else _trusted_root(scratchpad_pool)
+        with _open_backend_log(folder, trusted_root=log_root) as install_log:
             install_log.write(banner.encode("utf-8"))
             install_log.write(install_result.encode("utf-8"))
             install_log.write(b"\n")
@@ -668,6 +705,7 @@ async def _relaunch_locked(
     scratchpad_pool: ScratchpadPoolLike,
     inherit_server_env: bool,
     workspace_overlay: dict[str, str] | None,
+    preview_directory: BackendPreviewDirectory | None = None,
 ) -> dict | str:
     """Stop the previous backend, spawn, record and health-check the new one.
 
@@ -693,6 +731,8 @@ async def _relaunch_locked(
     )
     if seatbelt is not None:
         # On a desktop the backend runs under the session's sandbox.
+        if preview_directory is not None:
+            seatbelt = replace(seatbelt, read_only_dirs=(*seatbelt.read_only_dirs, preview_directory.root))
         seatbelt.prepare()
         if relayed:
             cmd = seatbelt.wrap_server(cmd, public_port=port, inner_port=backend_port)
@@ -701,7 +741,8 @@ async def _relaunch_locked(
         env = seatbelt.child_env(env)
     log_path = folder / BACKEND_LOG_FILENAME
     try:
-        log_fd = _open_backend_log(folder, trusted_root=_trusted_root(scratchpad_pool))
+        log_root = preview_directory.root if preview_directory else _trusted_root(scratchpad_pool)
+        log_fd = _open_backend_log(folder, trusted_root=log_root)
     except OSError as exc:
         return f"Error: could not open the backend log: {exc}"
     # The failure tail is read from this validated file, not reopened by name.
