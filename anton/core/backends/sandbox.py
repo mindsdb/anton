@@ -813,7 +813,9 @@ def routed_index_options(
         from_dotenv: Mapping[str, str] = {}
     else:
         from_dotenv = {k: v for k, v in env.items() if server_env.get(k) != v}
-    if installer == "pip" and always_route:
+    # pip reads config even without a client certificate. Environment
+    # overrides win, and only host settings can authorize stored credentials.
+    if installer == "pip":
         env = dict(pip_settings or {}) | dict(env)
         server_env = _STARTUP_PIP_SETTINGS | dict(server_env)
     indexes = _uv_config_indexes(server_env, cwd or Path.cwd()) if installer == "uv" else []

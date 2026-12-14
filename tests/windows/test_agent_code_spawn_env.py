@@ -1418,3 +1418,53 @@ def test_workspace_pip_config_overrides_the_venv_without_granting_transport(tmp_
     kwargs = dict(installer=True, site_file=site)
     assert sandbox._pip_config_settings({"PIP_CONFIG_FILE": os.devnull}, **kwargs) == {}
     assert sandbox._pip_config_settings({"PIP_CONFIG_FILE": str(linked)}, **kwargs)["PIP_INDEX_URL"] == "https://project.example/simple"
+
+
+async def test_pip_routes_config_credentials_without_a_client_certificate(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+
+    from anton.core.backends import local, sandbox
+
+    primary = "https://reader:fixture-password@packages.example/simple"
+    extra = "https://mirror.example/simple?token=fixture-token"
+    public = "https://public.example/simple"
+    config = tmp_path / "pip.conf"
+    config.write_text(f"[global]\nindex-url={primary}\nextra-index-url={public} {extra}\n")
+    monkeypatch.setenv("PIP_CONFIG_FILE", str(config))
+    for key in ("PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL", "PIP_FIND_LINKS", "PIP_CLIENT_CERT"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(sandbox, "_STARTUP_PIP_SETTINGS", {})
+    pad = await _started_pad(tmp_path)
+    relay = MagicMock()
+    relay.route.side_effect = ["http://127.0.0.1/primary", "http://127.0.0.1/extra"]
+    proxy = MagicMock()
+    proxy.return_value.__enter__.return_value = relay
+    process = SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(b"ok", None)))
+    spawn = AsyncMock(return_value=process)
+    try:
+        monkeypatch.setattr(pad, "_uv", lambda: None)
+        monkeypatch.setattr(local, "IndexProxy", proxy)
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+        assert await pad.install_packages(["example-test-package"]) == "ok"
+        assert [call.args[0] for call in relay.route.call_args_list] == [primary, extra]
+        assert all(not call.kwargs["host_index"] for call in relay.route.call_args_list)
+        argv = spawn.call_args.args
+        env = spawn.call_args.kwargs["env"]
+        assert argv[argv.index("--index-url") + 1] == "http://127.0.0.1/primary"
+        assert env["PIP_EXTRA_INDEX_URL"] == f"{public} http://127.0.0.1/extra"
+        assert "fixture-password" not in str((argv, env))
+        assert "fixture-token" not in str((argv, env))
+    finally:
+        await pad.close()
+
+
+def test_pip_environment_overrides_private_config_index():
+    from anton.core.backends.sandbox import routed_index_options
+
+    options, moved = routed_index_options(
+        {"PIP_INDEX_URL": "https://public.example/simple"},
+        installer="pip",
+        pip_settings={"PIP_INDEX_URL": "https://reader:fixture-password@packages.example/simple"},
+        route=lambda *args, **kwargs: pytest.fail("the overridden index must not be routed"),
+    )
+    assert (options, moved) == ([], set())
