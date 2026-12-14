@@ -617,9 +617,11 @@ def test_signature_changes_with_values():
     assert signature(model(PAGE)) != signature(model(changed))
 
 
-def test_signature_does_not_change_when_elements_only_cross_the_viewport():
-    moved = {**PAGE, "elements": [{**PAGE["elements"][2], "offscreen": False}, {**PAGE["elements"][0], "offscreen": True}, PAGE["elements"][1], PAGE["elements"][3]]}
-    assert signature(model(PAGE)) == signature(model(moved))
+def test_signature_changes_when_elements_cross_the_viewport_but_not_when_only_reordered():
+    reordered = {**PAGE, "elements": [PAGE["elements"][2], PAGE["elements"][0], PAGE["elements"][1], PAGE["elements"][3]]}
+    assert signature(model(PAGE)) == signature(model(reordered))
+    scrolled = {**PAGE, "elements": [{**PAGE["elements"][2], "offscreen": False}, {**PAGE["elements"][0], "offscreen": True}, PAGE["elements"][1], PAGE["elements"][3]]}
+    assert signature(model(PAGE)) != signature(model(scrolled))
 
 
 def test_step_request_asks_four_questions_plus_inputs():
@@ -1498,6 +1500,22 @@ async def test_run_stops_when_steps_change_nothing(fake_jev):
     fake_jev.queue += [jev_answers("scroll_down")] * 3
     result = await browser_tool.handle_browser(session, {"action": "run", "goal": "find the footer"})
     assert "changed nothing" in result.content
+
+
+async def test_run_keeps_going_while_scrolls_bring_new_elements_on_screen(fake_jev):
+    links = [{"id": n, "role": "link", "name": f"Hotel {n}"} for n in range(1, 31)]
+
+    def screen(first: int) -> dict:
+        on = [{**el, "offscreen": False} for el in links if first <= el["id"] < first + 10]
+        off = [{**el, "offscreen": True} for el in links if not first <= el["id"] < first + 10]
+        return {"url": "https://hotels.example/results", "title": "Results", "elements": on + off}
+
+    host = FakeHost(pages=[screen(1), screen(11), screen(21)])
+    session = make_session(host)
+    fake_jev.queue += [jev_answers("scroll_down"), jev_answers("scroll_down"), jev_answers("done")]
+    result = await browser_tool.handle_browser(session, {"action": "run", "goal": "find Hotel 25"})
+    assert "Jev reports the goal is done" in result.content
+    assert len(host.posted("/action")) == 2
 
 
 async def test_run_clamps_max_steps(fake_jev):
