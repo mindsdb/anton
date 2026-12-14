@@ -163,3 +163,12 @@ def test_a_host_index_that_needs_the_client_certificate_is_routed_without_other_
     assert "http://relay/idx.corp/simple" in text and project in text
     with routed_uv_config(server_env, server_env, route, cwd=tmp_path) as override:
         assert override is None
+
+
+def test_a_config_index_url_no_parser_accepts_is_left_for_uv_to_report(tmp_path):
+    config = tmp_path / "uv.toml"
+    config.write_text('[[index]]\nname = "broken"\nurl = "http://user:pw@[bad/simple"\n')
+    env = {"UV_CONFIG_FILE": str(config)}
+    with IndexProxy() as proxy:
+        with routed_uv_config(env, env, lambda url, **credentials: proxy.route(url, **credentials)) as override:
+            assert override is None

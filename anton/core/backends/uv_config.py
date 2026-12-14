@@ -80,6 +80,12 @@ def _config(env: Mapping[str, str], cwd: Path) -> dict | None:
                     if not isinstance(section[key], list) or not all(isinstance(url, str) for url in section[key]):
                         return None
                     section[key] = [_absolute_url(url, root) for url in section[key]]
+            try:
+                for url in (*(index["url"] for index in indexes), section.get("index-url", ""),
+                            *section.get("extra-index-url", []), *section.get("find-links", [])):
+                    urlsplit(url)
+            except ValueError:
+                return None  # No parser accepts this URL, so it cannot be routed.
         merged = _merge(merged, table)
     return merged
 

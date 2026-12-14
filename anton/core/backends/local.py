@@ -687,8 +687,15 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         # overrides. The helper imports only the standard library.
         argv = [sys.executable, "-I", "-S", str(Path(__file__).with_name("pip_config.py")), self._venv_dir]
         argv, env = self._confined(argv, self._unsandboxed_check_env())
-        result = subprocess.run(argv, env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15)
-        return json.loads(result.stdout)
+        # A reader that fails leaves pip with the settings it reads for itself:
+        # the install runs unrouted rather than raising out of the install call.
+        try:
+            result = subprocess.run(argv, env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15)
+            settings = json.loads(result.stdout)
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            logger.warning("Could not read pip configuration for index routing: %s", type(exc).__name__)
+            return {}
+        return settings if isinstance(settings, dict) else {}
 
     def _unsandboxed_parent_env(self) -> tuple[dict[str, str], list[str]]:
         """The server's environment with the project .env laid over it, before the allowlist.

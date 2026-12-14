@@ -1131,3 +1131,12 @@ def test_a_venv_folder_that_resolves_outside_the_venvs_is_never_deleted(project,
     with pytest.raises(ValueError, match="outside"):
         pad._ensure_venv()
     assert _unchanged(victim)
+
+
+def test_a_pip_config_reader_that_fails_leaves_the_install_unrouted(monkeypatch):
+    runtime = object.__new__(local.LocalScratchpadRuntime)
+    runtime._venv_dir = "unused"
+    monkeypatch.setattr(runtime, "_unsandboxed_check_env", lambda: {})
+    for script in ("raise SystemExit(1)", "print('not json')", "print('[]')"):
+        monkeypatch.setattr(runtime, "_confined", lambda argv, env, script=script: ([sys.executable, "-c", script], env))
+        assert runtime._installer_pip_settings() == {}
