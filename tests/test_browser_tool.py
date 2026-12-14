@@ -617,6 +617,11 @@ def test_signature_changes_with_values():
     assert signature(model(PAGE)) != signature(model(changed))
 
 
+def test_signature_does_not_change_when_elements_only_cross_the_viewport():
+    moved = {**PAGE, "elements": [{**PAGE["elements"][2], "offscreen": False}, {**PAGE["elements"][0], "offscreen": True}, PAGE["elements"][1], PAGE["elements"][3]]}
+    assert signature(model(PAGE)) == signature(model(moved))
+
+
 def test_step_request_asks_four_questions_plus_inputs():
     request = step_request(goal="search for macbook", page=model(PAGE), inputs={"search": "MacBook Air"}, history=[])
     questions = request.questions

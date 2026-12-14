@@ -214,11 +214,13 @@ def format_diff(before: Page, page: Page, *, max_text: int = 3000) -> str | None
 
 
 def signature(page: Page) -> str:
-    """Changes when the page does: URL plus every element's id, name and value."""
+    """Changes when the page does: URL plus every element's id, name and value.
+    Not their order: a host lists on-screen elements first, so it changes as
+    elements cross the viewport."""
     parts = [page.url]
     parts += [
         f"{el.id}:{el.name}:{el.value or ''}:{'' if el.checked is None else el.checked}"
-        for el in page.elements
+        for el in sorted(page.elements, key=lambda el: el.id)
     ]
     return "|".join(parts)
 
