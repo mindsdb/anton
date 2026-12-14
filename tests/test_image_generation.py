@@ -617,10 +617,14 @@ async def test_on_a_cloud_pod_artifact_paths_are_still_project_paths(tmp_path):
 
 
 def _worktree_session(tmp_path: Path, gateway: Gateway) -> tuple[SimpleNamespace, Path, Path, Path]:
-    """A session whose host assigned it two checkouts, the cells' own first."""
+    """A session whose host assigned it two checkouts, the cells' own first, a
+    linked worktree of the Project's repository."""
+    from tests.conftest import link_worktree
+
     project, tree, other = tmp_path / "project", tmp_path / "tree", tmp_path / "other"
-    for folder in (project, tree, other):
+    for folder in (project, other):
         folder.mkdir()
+    link_worktree(project, tree)
     session = _session(project, gateway)
     session._scratchpads = SimpleNamespace(worktree_dirs=(tree, other), cell_sandbox=None, seatbelt_sandbox=None)
     return session, project, tree, other
@@ -660,6 +664,45 @@ async def test_a_worktree_chat_never_saves_in_the_project_checkout(tmp_path):
         assert phrase in outcome.content, outcome.content
     assert gateway.requests == []
     assert not (project / "docs").exists()
+
+
+async def test_a_project_holding_its_repositories_names_the_copy_in_each_repositorys_checkout(tmp_path):
+    """A Project folder that holds its repositories in subfolders: a filename
+    or reference image there maps through the repository that holds it, and
+    one that no checkout's repository holds is outside this chat's checkouts."""
+    from tests.conftest import link_worktree
+
+    gateway = Gateway()
+    project, first, second = tmp_path / "project", tmp_path / "first", tmp_path / "second"
+    project.mkdir()
+    link_worktree(project / "alpha", first)
+    link_worktree(project / "beta", second)
+    (project / "alpha" / "docs").mkdir(parents=True)
+    (project / "beta" / "docs").mkdir(parents=True)
+    (project / "beta" / "docs" / "logo.png").write_bytes(PNG)
+    (project / "cover.png").write_bytes(PNG)
+    session = _session(project, gateway)
+    session._scratchpads = SimpleNamespace(worktree_dirs=(first, second), cell_sandbox=None, seatbelt_sandbox=None)
+    refusals = {
+        str(project / "alpha" / "docs" / "n.png"): f"Error: This chat works in {first}; write {first / 'docs' / 'n.png'} instead.",
+        str(project / "beta" / "n.png"): f"Error: This chat works in {second}; write {second / 'n.png'} instead.",
+        str(project / "cover.png"): f"Error: filename must be inside this chat's checkouts ({first}, {second}): {project / 'cover.png'}",
+    }
+    for filename, refusal in refusals.items():
+        _, outcome = await _run(session, {"prompt": "x", "filename": filename})
+        assert (outcome.ok, outcome.reason, outcome.content) == (False, "invalid_path", refusal), filename
+    references = {
+        project / "beta" / "docs" / "logo.png": f"Error: This chat works in {second}; read {second / 'docs' / 'logo.png'} instead.",
+        project / "cover.png": (
+            f"Error: access denied: {project / 'cover.png'} is outside this chat's checkouts, the artifacts "
+            "and the conversation's attachments."
+        ),
+    }
+    for reference, refusal in references.items():
+        _, outcome = await _run(session, {"prompt": "x", "reference_images": [str(reference)]})
+        assert (outcome.ok, outcome.content) == (False, refusal), reference
+    assert gateway.requests == []
+    assert not (project / "alpha" / "docs" / "n.png").exists()
 
 
 async def test_a_worktree_chat_still_saves_into_an_artifact_folder(tmp_path):

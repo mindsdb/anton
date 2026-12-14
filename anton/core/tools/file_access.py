@@ -9,6 +9,8 @@ also holds it to what the person's own cells may read.
 
 from __future__ import annotations
 
+import os
+import stat
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
@@ -22,7 +24,9 @@ REFUSED_OUTSIDE = "outside the project, the artifacts and the conversation's att
 REFUSED_OUTSIDE_CHECKOUTS = "outside this chat's checkouts, the artifacts and the conversation's attachments"
 REFUSED_HIDDEN = "a dot-file or inside a dot-directory"
 # A file in the Project checkout, read in a chat the host gave checkouts of
-# its own: the tools answer with the same file's path in the chat's checkout.
+# its own: the tools answer with the same file's path in the chat's checkout
+# of its repository (`checkout_instead`), or as outside the chat's checkouts
+# when no checkout is of that repository.
 REFUSED_CHECKOUT = "in the Project checkout, which this chat does not work in"
 
 
@@ -196,13 +200,134 @@ def project_refusal(resolved: Path, *, roots: ReadRoots) -> str | None:
     return read_refusal(resolved, workspace=roots.base, owned_roots=roots.owned, project=roots.project)
 
 
-def checkout_instead(*, resolved: Path, roots: ReadRoots) -> str:
-    """The answer to a read `read_refusal` refused as `REFUSED_CHECKOUT`: the
-    same file's path in the chat's own checkout."""
-    rel = None if roots.project is None else inside_folder(resolved, folder=roots.project)
-    if rel is None:
-        raise ValueError("this file is not in a Project this chat reads through checkouts of its own")
-    return f"This chat works in {roots.base}; read {roots.base / rel} instead."
+# Git reads a `.git` file only when it is a regular file of at most this
+# many bytes (`read_gitfile_gently`).
+GIT_FILE_MAX_BYTES = 1 << 20
+
+
+def _git_file_line(path: Path) -> str | None:
+    """The path a Git pointer file holds, without its trailing line ends, or None.
+
+    Read as Git reads a `.git` file: only a regular file of at most
+    `GIT_FILE_MAX_BYTES`. The file is opened without blocking and checked
+    on the open descriptor, so a FIFO or a device in its place, even one
+    swapped in after a check, reads as None and never stalls the tool.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except (OSError, ValueError):
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > GIT_FILE_MAX_BYTES:
+            return None
+        with os.fdopen(fd, "rb", closefd=False) as file:
+            data = file.read(GIT_FILE_MAX_BYTES + 1)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    if len(data) > GIT_FILE_MAX_BYTES:
+        return None
+    return os.fsdecode(data.rstrip(b"\r\n"))
+
+
+def git_common_folder(top: Path) -> Path | None:
+    """The common Git folder of the repository whose working tree is `top`, or None.
+
+    Read from Git's own files as Git reads them. `top/.git` is the Git
+    folder, or a file that says `gitdir: <folder>`, relative to `top`
+    unless absolute (`_git_file_line`). A `commondir` file in the Git folder
+    names the common one, relative to the Git folder unless absolute, as a
+    linked worktree's names its repository's. Without one, the Git folder is
+    the common one, as for a repository's own `.git`, a submodule or a clone
+    made with `--separate-git-dir`. Resolved; it must exist.
+    """
+    dotgit = top / ".git"
+    try:
+        if dotgit.is_dir():
+            gitdir = dotgit
+        else:
+            line = _git_file_line(dotgit)
+            if line is None or not line.startswith("gitdir: ") or line == "gitdir: ":
+                return None
+            gitdir = top / line.removeprefix("gitdir: ")
+        if (gitdir / "commondir").exists():
+            line = _git_file_line(gitdir / "commondir")
+            if not line:
+                return None
+            gitdir = gitdir / line
+        return gitdir.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def repository_top(path: Path) -> Path | None:
+    """The innermost folder at or above `path` that holds a `.git` folder or
+    regular file, where Git finds the repository `path` is in, or None."""
+    for folder in (path, *path.parents):
+        try:
+            mode = (folder / ".git").stat().st_mode
+        except (OSError, ValueError):
+            continue
+        if stat.S_ISDIR(mode) or stat.S_ISREG(mode):
+            return folder
+    return None
+
+
+def _identity(folder: Path | None) -> tuple[int, int] | None:
+    """`folder`'s device and inode, which match however its path is spelled
+    (`inside_folder`), or None."""
+    if folder is None:
+        return None
+    try:
+        found = folder.stat()
+    except OSError:
+        return None
+    return found.st_dev, found.st_ino
+
+
+class CheckoutCopy(NamedTuple):
+    """Where a Project file lies in one of the chat's checkouts."""
+
+    checkout: Path
+    path: Path
+
+
+def checkout_copy(resolved: Path, *, roots: ReadRoots) -> CheckoutCopy | None:
+    """`resolved`, a Project file, in the chat's checkout of the repository
+    that holds it, or None when no checkout is of that repository.
+
+    The repository is the innermost one at or above the file
+    (`repository_top`): the Project, one of the repositories the Project
+    folder holds, or one the Project lies in. A checkout is of it when both
+    name the same common Git folder (`git_common_folder`), which also holds
+    when the Project is itself a linked worktree. Among checkouts of one
+    repository, the first wins.
+    """
+    top = repository_top(resolved)
+    common = None if top is None else _identity(git_common_folder(top))
+    if common is None:
+        return None
+    for checkout in roots.checkouts:
+        if _identity(git_common_folder(checkout)) == common:
+            return CheckoutCopy(checkout, checkout / resolved.relative_to(top))
+    return None
+
+
+def checkout_instead(*, resolved: Path, roots: ReadRoots, verb: str = "read") -> str | None:
+    """The answer to a path refused as `REFUSED_CHECKOUT`: the same file's
+    path in the chat's checkout of the repository that holds it
+    (`checkout_copy`). That checkout may still lack the file, such as one
+    Git ignores or one only on the Project's branch.
+
+    None when no checkout is of that repository. The caller then refuses the
+    path as `roots.outside`.
+    """
+    copy = checkout_copy(resolved, roots=roots)
+    if copy is None:
+        return None
+    return f"This chat works in {copy.checkout}; {verb} {copy.path} instead."
 
 
 def under_policy(

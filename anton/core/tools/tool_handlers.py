@@ -3250,10 +3250,10 @@ async def handle_read_image(
 
     reason = _image_refusal(path, roots=roots, reader=reader, narrowed=narrowed)
     if reason == file_access.REFUSED_CHECKOUT:
-        return ToolOutcome(
-            content=f"Error: {file_access.checkout_instead(resolved=path, roots=roots)}",
-            ok=False, reason="access_denied",
-        )
+        instead = file_access.checkout_instead(resolved=path, roots=roots)
+        if instead is not None:
+            return ToolOutcome(content=f"Error: {instead}", ok=False, reason="access_denied")
+        reason = roots.outside
     if reason is not None and narrowed:
         # The narrowed host's answer names everything it reads, whatever the reason.
         return ToolOutcome(
@@ -3555,7 +3555,9 @@ def _image_destination(session: "ChatSession", store, filename: str | None) -> "
     if rel is not None and rel.parts:
         if any(part.startswith(".") for part in rel.parts):
             return dot_folder
-        return f"This chat works in {roots.base}; write {roots.base / rel} instead."
+        instead = file_access.checkout_instead(resolved=roots.project.resolve() / rel, roots=roots, verb="write")
+        if instead is not None:
+            return instead
     named = ", ".join(str(checkout) for checkout in checkouts)
     return f"filename must be inside this chat's checkouts ({named}): {filename}"
 
@@ -3625,7 +3627,10 @@ def _image_references(session: "ChatSession", raw: object) -> "tuple[list, str |
         if roots.project is not None:
             reason = _image_refusal(path, roots=roots, reader=reader, narrowed=narrowed)
             if reason == file_access.REFUSED_CHECKOUT:
-                return [], file_access.checkout_instead(resolved=path, roots=roots)
+                instead = file_access.checkout_instead(resolved=path, roots=roots)
+                if instead is not None:
+                    return [], instead
+                reason = roots.outside
             if reason is not None:
                 return [], f"access denied: {text} is {reason}."
         try:
@@ -3958,10 +3963,10 @@ def _read_text_file(
     )
     if refusal == file_access.REFUSED_CHECKOUT:
         _log.debug("read_text_file refused %s: %s", resolved, refusal)
-        return ToolOutcome(
-            content=f"Error: {file_access.checkout_instead(resolved=resolved, roots=roots)}",
-            ok=False, reason="access_denied",
-        )
+        instead = file_access.checkout_instead(resolved=resolved, roots=roots)
+        if instead is not None:
+            return ToolOutcome(content=f"Error: {instead}", ok=False, reason="access_denied")
+        refusal = roots.outside
     if refusal is not None:
         _log.debug("read_text_file refused %s: %s", resolved, refusal)
         resolved_shown = _shown_path(resolved, display_root)

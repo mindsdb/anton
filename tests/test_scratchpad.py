@@ -2304,16 +2304,15 @@ async def test_file_tools_and_write_approval_use_all_assigned_worktrees(tmp_path
 
 def _worktree_chat(tmp_path, *names: str):
     """A Project with an initialized workspace, and a chat whose host assigned
-    it the checkouts `names` (the cells' own first)."""
+    it the checkouts `names` (the cells' own first), each a linked worktree of
+    the Project's repository."""
     from anton.core.session import ChatSession, ChatSessionConfig
     from anton.workspace import Workspace
-    from tests.conftest import make_mock_llm
+    from tests.conftest import link_worktree, make_mock_llm
 
     ws = Workspace(tmp_path / "project")
     ws.initialize()
-    trees = tuple(tmp_path / name for name in names)
-    for tree in trees:
-        tree.mkdir()
+    trees = tuple(link_worktree(ws.base, tmp_path / name) for name in names)
     chat = ChatSession(ChatSessionConfig(
         llm_client=make_mock_llm(), workspace=ws, cell_working_directory=trees[0], worktree_dirs=trees,
     ))
@@ -2378,6 +2377,59 @@ async def test_read_text_file_in_a_worktree_chat_refuses_a_file_outside_its_fold
         assert text.content == (
             f"Error: access denied: {notes} is {outside}. "
             "If the user wants you to use this file, ask them to attach it to the conversation."
+        )
+    finally:
+        await chat.close()
+
+
+async def test_a_project_holding_its_repositories_names_each_files_copy_in_its_repositorys_checkout(tmp_path):
+    """A Project folder may hold its repositories in subfolders, the chat a
+    checkout of each: a Project file maps through the repository that holds
+    it, and a Project file no checkout's repository holds is outside this
+    chat's checkouts, with no path named that isn't there."""
+    from anton.core.session import ChatSession, ChatSessionConfig
+    from anton.core.tools.tool_handlers import _image_references, handle_read_image, handle_read_text_file
+    from anton.workspace import Workspace
+    from tests.conftest import link_worktree, make_mock_llm
+
+    ws = Workspace(tmp_path / "project")
+    ws.initialize()
+    project = ws.base
+    alpha, beta = project / "alpha", project / "beta"
+    first, second = link_worktree(alpha, tmp_path / "first"), link_worktree(beta, tmp_path / "second")
+    for root in (alpha, beta, first, second):
+        (root / "src").mkdir(parents=True)
+        (root / "src" / "main.py").write_text(f"main in {root.name}")
+        (root / "docs").mkdir()
+        (root / "docs" / "arch.png").write_bytes(_png_bytes(root.name))
+    (project / "notes.md").write_text("the Project's own notes")
+    (project / "cover.png").write_bytes(_png_bytes("black"))
+    chat = ChatSession(ChatSessionConfig(
+        llm_client=make_mock_llm(), workspace=ws, cell_working_directory=first, worktree_dirs=(first, second),
+    ))
+    outside = "outside this chat's checkouts, the artifacts and the conversation's attachments"
+    try:
+        for repository, checkout in ((alpha, first), (beta, second)):
+            text = await handle_read_text_file(chat, {"path": str(repository / "src" / "main.py")})
+            assert (text.ok, text.reason) == (False, "access_denied")
+            assert text.content == f"Error: This chat works in {checkout}; read {checkout / 'src' / 'main.py'} instead."
+            image = await handle_read_image(chat, {"file_path": str(repository / "docs" / "arch.png")})
+            assert (image.ok, image.reason) == (False, "access_denied")
+            assert image.content == f"Error: This chat works in {checkout}; read {checkout / 'docs' / 'arch.png'} instead."
+            assert _image_references(chat, [str(repository / "docs" / "arch.png")]) == (
+                [], f"This chat works in {checkout}; read {checkout / 'docs' / 'arch.png'} instead.",
+            )
+        notes = await handle_read_text_file(chat, {"path": str(project / "notes.md")})
+        assert (notes.ok, notes.reason) == (False, "access_denied")
+        assert notes.content == (
+            f"Error: access denied: {project / 'notes.md'} is {outside}. "
+            "If the user wants you to use this file, ask them to attach it to the conversation."
+        )
+        cover = await handle_read_image(chat, {"file_path": str(project / "cover.png")})
+        assert (cover.ok, cover.reason) == (False, "access_denied")
+        assert cover.content == f"Error: access denied: {project / 'cover.png'} is {outside}."
+        assert _image_references(chat, [str(project / "cover.png")]) == (
+            [], f"access denied: {project / 'cover.png'} is {outside}.",
         )
     finally:
         await chat.close()
@@ -2459,12 +2511,12 @@ async def test_read_image_in_a_worktree_chat_under_the_desktop_sandbox_reads_the
     from anton.core.backends.seatbelt import SeatbeltSandbox
     from anton.core.tools.tool_handlers import handle_read_image
     from anton.workspace import Workspace
+    from tests.conftest import link_worktree
 
     home = tmp_path / "cowork-home"
     ws = Workspace(home / "projects" / "p")
     ws.initialize()
-    tree = home / "worktrees" / "tree"
-    tree.mkdir(parents=True)
+    tree = link_worktree(ws.base, home / "worktrees" / "tree")
     (home / "secret.png").write_bytes(_png_bytes("black"))
     sandbox = SeatbeltSandbox(
         project_dir=ws.base, private_dir=tmp_path / "private", denied_roots=(home,), worktree_dirs=(tree,),

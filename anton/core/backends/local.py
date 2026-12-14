@@ -1632,10 +1632,17 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                 raise SandboxUnavailable(f"could not start the sandbox launcher: {exc}") from exc
             return
 
+        def folder_missing() -> bool:
+            # A deleted cells' folder, such as a removed worktree, fails the
+            # spawn as a missing file too, and says nothing about the venv.
+            return proc_cwd is not None and not os.path.isdir(proc_cwd)
+
         try:
             try:
                 self._proc = await spawn()
             except FileNotFoundError:
+                if folder_missing():
+                    raise
                 # Pads with this name in this workspace share the venv, and a
                 # healthy check holds no lock. Another pad's cleanup() can
                 # delete the venv between that check and this spawn, so check
@@ -1643,6 +1650,11 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                 await self._run_venv_work(self._ensure_venv)
                 self._proc = await spawn()
         except (FileNotFoundError, PermissionError, OSError) as exc:
+            if folder_missing():
+                where = "this chat's checkout" if self._in_worktree else "the project folder"
+                raise RuntimeError(
+                    f"Failed to start scratchpad: {where} {proc_cwd} no longer exists, so no cell can run there."
+                ) from exc
             await self._run_venv_work(self._nuke_venv)
             raise RuntimeError(
                 f"Failed to start scratchpad: {exc}. "
