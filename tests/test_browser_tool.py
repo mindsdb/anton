@@ -358,6 +358,72 @@ def test_format_page_is_one_line_per_element_under_an_untrusted_heading():
     assert '[6] textbox "Password" (password)' in checkout and '[8] textbox "Card number" (secret field)' in checkout
 
 
+def test_format_page_lists_what_is_on_screen_and_counts_the_rest():
+    page = {
+        "url": "https://shop.example/results",
+        "title": "Results",
+        "elements": [
+            {"id": 1, "role": "button", "name": "Close map"},
+            {"id": 2, "role": "link", "name": "Hotel Sol"},
+            {"id": 3, "role": "link", "name": "Hotel Mar", "offscreen": True},
+            {"id": 4, "role": "button", "name": "Next page", "offscreen": True},
+        ],
+        "scroll": {"y": 800, "height": 4000, "viewport": 800},
+    }
+    text = format_page(model(page))
+    assert '[1] button "Close map"' in text and '[2] link "Hotel Sol"' in text
+    assert "Hotel Mar" not in text and "Next page" not in text
+    assert "2 more elements not visible (off screen, covered, or scrolled out of a panel)" in text
+    assert "Scrolled to screen 2 of 5; scroll for more." in text
+    one = format_page(model({**page, "elements": page["elements"][:3]}))
+    assert "1 more element not visible" in one
+
+
+def test_format_page_says_where_the_page_is_scrolled_only_when_it_scrolls():
+    base = {"url": "https://a.example/", "title": "A", "elements": [{"id": 1, "role": "link", "name": "Below", "offscreen": True}]}
+    for scroll in (None, {"y": 0, "height": 900, "viewport": 0}, {"y": 0, "height": 800, "viewport": 800}):
+        text = format_page(model({**base, "scroll": scroll}))
+        assert "Scrolled to" not in text
+        assert "1 more element not visible" in text
+    bottom = format_page(model({**base, "scroll": {"y": 3200, "height": 4000, "viewport": 800}}))
+    assert "Scrolled to screen 5 of 5, the bottom." in bottom
+
+
+def test_format_page_counts_every_element_when_none_is_on_screen():
+    page = {
+        "url": "https://a.example/",
+        "title": "A",
+        "elements": [{"id": n, "role": "link", "name": f"Link {n}", "offscreen": True} for n in (1, 2, 3)],
+    }
+    text = format_page(model(page))
+    assert "[1]" not in text and "Link" not in text
+    assert "3 more elements not visible" in text
+
+
+def test_format_page_lists_every_element_from_a_host_that_cuts_its_list_in_page_order():
+    # An offscreen element before an on-screen one: an older desktop app.
+    text = format_page(model(PAGE))
+    assert "[3] link \"Today's deals\" (offscreen)" in text
+    assert '[4] button "Disabled thing" (disabled)' in text
+    assert "not visible" not in text
+
+
+def test_format_page_does_not_take_a_dialog_listed_first_for_an_untiered_host():
+    page = {
+        "url": "https://a.example/",
+        "title": "A",
+        "elements": [
+            {"id": 9, "role": "button", "name": "27", "in_dialog": True, "offscreen": True},
+            {"id": 1, "role": "button", "name": "Search"},
+            {"id": 2, "role": "link", "name": "Footer", "offscreen": True},
+        ],
+    }
+    text = format_page(model(page))
+    assert '[1] button "Search"' in text
+    assert "Footer" not in text and '"27"' not in text
+    assert "2 more elements not visible" in text
+
+
 def test_the_prompt_makes_the_browser_the_last_resort_after_connectors():
     prompt = browser_tool.BROWSER_TOOL_PROMPT
     assert "The browser is the last resort." in prompt

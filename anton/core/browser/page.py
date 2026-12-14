@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import datetime
 import json
+import math
 import re
 
-from anton.core.browser.models import Element, Page
+from anton.core.browser.models import Element, Page, Scroll
 
 #: Jev picks a target from at most this many elements: a choice over hundreds
 #: of options is past what one question should carry.
@@ -101,12 +102,50 @@ def element_line(el: Element, *, values: bool = True) -> str:
     return line
 
 
+def _on_screen_first(elements: list[Element]) -> bool:
+    """Whether the host listed what is on screen before the rest, dialog
+    elements aside. A host that doesn't (an older desktop app) cut its list in
+    page order, so hiding its offscreen elements could hide all that matters."""
+    past_screen = False
+    for el in elements:
+        if el.in_dialog:
+            continue
+        if el.offscreen:
+            past_screen = True
+        elif past_screen:
+            return False
+    return True
+
+
+def _scroll_line(scroll: Scroll | None) -> str:
+    """Where the page is scrolled, or "" for a page that doesn't scroll."""
+    if scroll is None or scroll.viewport <= 0 or scroll.height <= scroll.viewport:
+        return ""
+    screens = math.ceil(scroll.height / scroll.viewport)
+    if scroll.y + scroll.viewport >= scroll.height:
+        return f"Scrolled to screen {screens} of {screens}, the bottom."
+    screen = min(scroll.y // scroll.viewport + 1, screens)
+    return f"Scrolled to screen {screen} of {screens}; scroll for more."
+
+
 def format_page(page: Page, *, max_text: int = 3000) -> str:
-    """The plain-text page the model reads: one ``[17] button "Add to Cart"`` per line."""
+    """The plain-text page the model reads: one ``[17] button "Add to Cart"``
+    per line for what is on screen, a count of the rest, and where the page
+    is scrolled."""
     lines = [f"URL: {page.url}", f"Title: {page.title}", ""]
-    lines += [element_line(el) for el in page.elements]
+    shown = page.elements
+    if _on_screen_first(page.elements):
+        shown = [el for el in page.elements if not el.offscreen]
+    lines += [element_line(el) for el in shown]
+    hidden = len(page.elements) - len(shown)
+    if hidden:
+        noun = "element" if hidden == 1 else "elements"
+        lines.append(f"{hidden} more {noun} not visible (off screen, covered, or scrolled out of a panel)")
     if page.truncated:
         lines.append("… more elements not shown")
+    scroll = _scroll_line(page.scroll)
+    if scroll:
+        lines.append(scroll)
     text = page.text[:max_text]
     if text:
         lines += ["", PAGE_TEXT_HEADING, text]

@@ -143,6 +143,9 @@ def test_the_page_fixture_reads_as_the_model_sees_it():
     assert '[4] textbox "One-time code" (secret field)' in text
     assert '[2] textbox "Email" value="ada@example.test"' in text
     assert PAGE_TEXT_HEADING in text
+    assert "Forgot password?" not in text
+    assert "1 more element not visible" in text
+    assert "Scrolled to screen 1 of 3; scroll for more." in text
     assert [el.id for el in signin.elements if el.secret] == [3, 4]
     assert "… more elements not shown" in format_page(cart)
 
