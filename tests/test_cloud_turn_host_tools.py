@@ -346,6 +346,14 @@ async def test_scheduled_connector_reporting_needs_no_bridge_and_checks_the_save
     assert not interactive.tools
 
 
+@pytest.mark.parametrize(("scheduled", "interactive", "expected"), [
+    (True, False, True), (True, True, False), (False, False, False),
+])
+def test_only_scheduled_turns_report_waiting(tmp_path, monkeypatch, scheduled, interactive, expected):
+    cfg = _config(tmp_path, monkeypatch, bridge=None, scheduled=scheduled, interactive=interactive)
+    assert cfg.scheduled_run is expected
+
+
 def test_a_request_without_host_tools_builds_as_before(tmp_path, monkeypatch):
     cfg = _config(tmp_path, monkeypatch, bridge=CloudHostTools(lambda e: None))
     assert cfg.tools == []

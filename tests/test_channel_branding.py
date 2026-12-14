@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from io import StringIO
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 from rich.console import Console
 
@@ -70,9 +70,8 @@ class TestRenderDashboard:
         mock_settings.memory_enabled = False
         mock_settings.coding_model = "claude-opus-4-6"
 
-        with patch("anton.config.settings.AntonSettings", return_value=mock_settings):
-            console = _make_console()
-            render_dashboard(console)
-            output = _strip_ansi(console.file.getvalue())
-            assert "Commands" in output
-            assert "Status" in output
+        console = _make_console()
+        render_dashboard(console, mock_settings)
+        output = _strip_ansi(console.file.getvalue())
+        assert "Commands" in output
+        assert "Status" in output

@@ -821,7 +821,8 @@ class MindsHubBillingStop(TokenLimitExceeded):
     NAME, as the ``"TypeName: message"`` string ``_scrub`` puts in ``error``,
     ``reset_at``, as its own key when the gateway sent one, a budget stop's
     ``budget_scope`` and ``budget_period``, a plan-window stop's ``window`` and
-    a model-tier stop's ``required_tier``, likewise.
+    a model-tier stop's ``required_tier``, likewise, and either plan stop's
+    ``balance_use``.
 
     ``reason`` is the gate's code, ``status_code`` the HTTP status (``None`` for
     a denial inside an open stream, which has no error status), and
@@ -872,12 +873,17 @@ class WindowAllowanceExhaustedError(MindsHubBillingStop):
     ``X-MindsHub-Reset-At`` header and ``x-should-retry: false``, and it fires
     only when the wallet cannot pay either. ``window`` is which window is spent,
     ``5h`` or ``7d``, from the body's top-level field, or ``None`` when the
-    gateway named none. Adding credit lifts it at once.
+    gateway named none. Adding credit lifts it at once. ``balance_use`` is
+    ``"off"`` when the subscriber turned off paying beyond the plan, else ``None``.
     """
 
-    def __init__(self, message: str, *, window: str | None = None, **kwargs: Any) -> None:
+    def __init__(
+        self, message: str, *, window: str | None = None, balance_use: str | None = None,
+        **kwargs: Any,
+    ) -> None:
         super().__init__(message, **kwargs)
         self.window = window
+        self.balance_use = balance_use
 
 
 class ModelNotInTierError(MindsHubBillingStop):
@@ -888,12 +894,17 @@ class ModelNotInTierError(MindsHubBillingStop):
     model, which is what tells it apart from :class:`ModelRestrictedError`.
     ``required_tier`` is the tier whose allowance covers the model (``plus`` or
     ``pro``), from the body's top-level field, or ``None`` when the gateway
-    named none. The gateway sends no ``reset_at``.
+    named none. The gateway sends no ``reset_at``. ``balance_use`` is as on
+    :class:`WindowAllowanceExhaustedError`.
     """
 
-    def __init__(self, message: str, *, required_tier: str | None = None, **kwargs: Any) -> None:
+    def __init__(
+        self, message: str, *, required_tier: str | None = None,
+        balance_use: str | None = None, **kwargs: Any,
+    ) -> None:
         super().__init__(message, **kwargs)
         self.required_tier = required_tier
+        self.balance_use = balance_use
 
 
 class FreeServingPausedError(MindsHubBillingStop):
@@ -1145,6 +1156,16 @@ _MINDSHUB_WINDOW_CTA = (
 _MINDSHUB_TIER_CTA = (
     f"Upgrade your plan or add credits at {_MINDSHUB_BILLING_URL} to continue."
 )
+# With balance use off, credit alone does not help: the setting has to be on.
+# The body does not say whether the wallet is empty, so both name funds as a maybe.
+_MINDSHUB_BALANCE_USE_URL = f"{_MINDSHUB_BILLING_URL}?highlight=balance-use"
+# Kept short: the cloud turn cuts error text at 300 characters.
+_MINDSHUB_WINDOW_BALANCE_USE_CTA = (
+    f"Turn on balance use at {_MINDSHUB_BALANCE_USE_URL} (and add credits if empty), or wait for it to reset."
+)
+_MINDSHUB_TIER_BALANCE_USE_CTA = (
+    f"Upgrade, or turn on balance use at {_MINDSHUB_BALANCE_USE_URL} (and add credits if empty)."
+)
 
 
 class _BillingStopKind(NamedTuple):
@@ -1370,6 +1391,7 @@ class ErrorBodyFields:
     budget_model: object = None
     window: object = None
     required_tier: object = None
+    balance_use: object = None
     status: object = None
 
     @classmethod
@@ -1386,6 +1408,7 @@ class ErrorBodyFields:
             budget_model=fields.get("budget_model"),
             window=fields.get("window"),
             required_tier=fields.get("required_tier"),
+            balance_use=fields.get("balance_use"),
             status=fields.get("status"),
         )
 
@@ -1501,7 +1524,7 @@ def mindshub_billing_stop(
     A plan-window stop carries the body's ``window`` and a model-tier stop its
     ``required_tier``, read from ``body`` and then from the response's own JSON
     (:func:`_response_body`); each is ``None`` when the gateway named none that
-    this reads.
+    this reads. Either plan stop also carries ``balance_use``, only ever ``"off"``.
     """
     if origin_is_known_third_party(exc):
         return None
@@ -1526,6 +1549,9 @@ def mindshub_billing_stop(
         sent = ProviderErrorBody.parse(body)
         wire = _response_body(exc)
         levels = (sent.top, sent.envelope, wire.top, wire.envelope)
+        # Only the exact "off" counts; anything else keeps the credit copy.
+        if any(f.balance_use == "off" for f in levels):
+            extra["balance_use"] = "off"
     if kind.error_type is WindowAllowanceExhaustedError:
         window = next(
             (f.window for f in levels if isinstance(f.window, str) and f.window in _PLAN_WINDOW_WORDS),
@@ -1534,6 +1560,8 @@ def mindshub_billing_stop(
         if window is not None:
             what = f"your MindsHub plan's {_PLAN_WINDOW_WORDS[window]} allowance is used up."
         extra["window"] = window
+        if extra.get("balance_use"):
+            cta = _MINDSHUB_WINDOW_BALANCE_USE_CTA
     if kind.error_type is ModelNotInTierError:
         tier = next(
             (f.required_tier for f in levels
@@ -1544,6 +1572,8 @@ def mindshub_billing_stop(
         if name is not None:
             what = f"your MindsHub plan does not cover this model; it needs {name}."
         extra["required_tier"] = tier
+        if extra.get("balance_use"):
+            cta = _MINDSHUB_TIER_BALANCE_USE_CTA
     if kind.error_type is BudgetExceededError:
         scope = _budget_scope(exc, body)
         period = _budget_period(exc, body)
@@ -1571,7 +1601,7 @@ def _response_body(exc: BaseException) -> ProviderErrorBody:
     """The response's own JSON, parsed like ``exc.body``; empty when there is none or it is unreadable.
 
     The OpenAI SDK keeps only the ``error`` envelope as ``exc.body``, which drops the
-    top-level ``window`` and ``required_tier``. Never raises.
+    top-level ``window``, ``required_tier`` and ``balance_use``. Never raises.
     """
     resp = getattr(exc, "response", None)
     try:
@@ -1628,8 +1658,11 @@ def _budget_what(scope: str | None, period: str | None, model: str | None = None
 
 def mindshub_model_restriction(
     *, exc: BaseException, body: Any, status_code: int, model: str,
-) -> ModelRestrictedError | None:
+) -> ModelRestrictedError | ZdrRestrictedError | None:
     """The typed error for a gateway 403 caused by an org admin's model rule, or ``None``.
+
+    A ``zdr_restricted`` detail (zero data retention rules the model out) gets
+    :class:`ZdrRestrictedError` the same way.
 
     Shared by both provider mappers, so the carriers, the copy and the origin
     gate are decided in one place. The caller raises the result ``from exc``.
@@ -1657,6 +1690,12 @@ def mindshub_model_restriction(
         parsed.top.deny_detail,
         parsed.envelope.deny_detail,
     )
+    if _ZDR_RESTRICTED in carriers:
+        return ZdrRestrictedError(
+            f"Zero data retention is on for your organization, so the model '{model}' "
+            "isn't available. Choose another model in Settings.",
+            model=model,
+        )
     if _MODEL_RESTRICTED not in carriers:
         return None
     return ModelRestrictedError(
@@ -1897,6 +1936,21 @@ class ModelRestrictedError(ModelUnavailableError):
 
     def __init__(self, message: str, *, model: str) -> None:
         super().__init__(message, code=_MODEL_RESTRICTED, model=model)
+
+
+# The gateway's deny detail when zero data retention rules the model out.
+_ZDR_RESTRICTED = "zdr_restricted"
+
+
+class ZdrRestrictedError(ModelUnavailableError):
+    """403 with the ``zdr_restricted`` deny detail: the org's zero data retention rules the model out.
+
+    Raised beside :class:`ModelRestrictedError` and for the same reasons; its
+    class NAME is what a hosted turn's ``_scrub`` carries to cowork-server.
+    """
+
+    def __init__(self, message: str, *, model: str) -> None:
+        super().__init__(message, code=_ZDR_RESTRICTED, model=model)
 
 
 class ContentValidationError(ConnectionError):
@@ -2515,6 +2569,7 @@ CURATED_PROVIDER_ERRORS: tuple[type[BaseException], ...] = (
     # Subclass of ModelUnavailableError, listed by name for the same reason as
     # ContentTooLargeError below.
     ModelRestrictedError,
+    ZdrRestrictedError,
     ContentValidationError,
     # Subclass of ContentValidationError, so isinstance() already covered
     # it — listed anyway because the triage test compares NAMES, which is

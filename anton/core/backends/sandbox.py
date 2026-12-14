@@ -26,6 +26,7 @@ import sys
 import sysconfig
 import tempfile
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import Protocol
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from urllib.parse import urlsplit, urlunsplit
@@ -98,12 +99,16 @@ _DEVICE_RULES = (
 )
 
 # The child environment is an allowlist. These names pass from the parent.
+_UV_INDEX_NAMES = ("UV_DEFAULT_INDEX", "UV_INDEX", "UV_INDEX_URL", "UV_EXTRA_INDEX_URL", "UV_FIND_LINKS")
 _ENV_NAMES = frozenset({
     "OPENAI_API_KEY", "OPENAI_BASE_URL", "ANTHROPIC_API_KEY", "ANTON_LANGFUSE_HEADERS",
     "ANTON_MINDS_SSL_VERIFY", "ANTON_CELL_INSTALL_TIMEOUT", "PYTHONPATH", "PYTHONUTF8", "PATH",
     "LANG", "LC_ALL", "LC_CTYPE", "TZ", "NO_PROXY", "no_proxy", "HTTP_PROXY", "http_proxy",
     "HTTPS_PROXY", "https_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
     "CURL_CA_BUNDLE", "PIP_CERT",
+    # uv's index settings, judged like PIP_*: a URL keeps no credentials.
+    *_UV_INDEX_NAMES,
+    "UV_INDEX_STRATEGY",
     # The pod image sets PYTHONNOUSERSITE so cell code can't plant a .pth in
     # the user site of a venv made with --system-site-packages.
     "PYTHONNOUSERSITE", "PYTHONDONTWRITEBYTECODE", "PYTHONUNBUFFERED",
@@ -399,6 +404,19 @@ def overlay_key_allowed(key: str) -> bool:
     return key not in _OVERLAY_DENIED_NAMES and not key.startswith(_OVERLAY_DENIED_PREFIXES)
 
 
+def overlay_for_agent_code(overlay: Mapping[str, str], *, windows: bool) -> dict[str, str]:
+    """The workspace ``.env`` keys agent code may get, before they are laid over the env.
+
+    A key that could repoint the interpreter, the loader or the folders of
+    agent code is dropped (``overlay_key_allowed``). On Windows, where
+    ``os.environ`` names are uppercase, keys are uppercased first, because
+    every later rule compares names exactly.
+    """
+    if windows:
+        overlay = {key.upper(): value for key, value in overlay.items()}
+    return {key: value for key, value in overlay.items() if overlay_key_allowed(key)}
+
+
 def parent_value_passes(key: str, *, host_basics: bool) -> bool:
     """Whether ``agent_env`` keeps the value the parent itself holds for ``key``."""
     return _env_key_allowed(key, frozenset(), host_basics=host_basics)
@@ -454,7 +472,7 @@ def _add_passable(child: dict[str, str], key: str, value: str) -> None:
     if not key or "=" in key or "\0" in key or "\0" in value:
         logger.warning("sandbox: dropped the environment entry %r, which execve refuses", key)
         return
-    if key.startswith("PIP_"):
+    if key.startswith("PIP_") or key in _UV_INDEX_NAMES:
         stripped = _pip_value_for_agent_code(key, value)
         if stripped is None:
             return
@@ -477,6 +495,24 @@ def _url_without_credentials(word: str) -> str:
     return urlunsplit((parts.scheme, host, parts.path, "", parts.fragment))
 
 
+def _word_without_credentials(word: str) -> str:
+    """``word`` without credentials in its URL. uv's ``UV_INDEX`` entries may be
+    ``name=url``, so the URL after a name is judged on its own."""
+    name, sep, rest = word.partition("=")
+    if sep and "://" not in name:
+        return f"{name}={_url_without_credentials(rest)}"
+    return _url_without_credentials(word)
+
+
+def _setting_words(name: str, value: str) -> list[str]:
+    """The entries of an index setting, split as its installer splits it: uv
+    reads ``UV_FIND_LINKS`` as a comma-separated list and every other list
+    setting, uv's and pip's, on whitespace."""
+    if name == "UV_FIND_LINKS":
+        return [word.strip() for word in value.split(",") if word.strip()]
+    return value.split()
+
+
 def _pip_value_for_agent_code(key: str, value: str) -> str | None:
     """A PIP_* value with no password or token in any URL, or None to drop the variable.
 
@@ -488,14 +524,15 @@ def _pip_value_for_agent_code(key: str, value: str) -> str | None:
     setting such as PIP_EXTRA_INDEX_URL on whitespace, so each word is judged
     alone; a value with nothing to remove comes back as it was. A URL
     ``urlsplit`` rejects could hide either part, so its variable is dropped.
+    ``UV_FIND_LINKS`` is split on commas, as uv reads it (``_setting_words``).
     """
-    words = value.split()
+    words = _setting_words(key, value)
     try:
-        kept = [_url_without_credentials(word) for word in words]
+        kept = [_word_without_credentials(word) for word in words]
     except ValueError:
         stripped = None
     else:
-        stripped = value if kept == words else " ".join(kept)
+        stripped = value if kept == words else ("," if key == "UV_FIND_LINKS" else " ").join(kept)
     if stripped != value and key not in _LOGGED_PIP_CREDENTIALS:
         _LOGGED_PIP_CREDENTIALS.add(key)
         if stripped is None:
@@ -777,6 +814,37 @@ def cell_sandbox_of(pool: object) -> CellSandbox | None:
     if policy is None or isinstance(policy, CellSandbox):
         return policy
     raise TypeError(f"cell_sandbox is {type(policy).__name__}, not a CellSandbox")
+
+
+class ReadPolicy(Protocol):
+    """What limits the files anton's own process reads for a cell."""
+
+    @property
+    def project_dir(self) -> Path: ...
+
+    def allows_read(self, path: Path | str) -> bool: ...
+
+
+def read_policy_of(pool: object) -> ReadPolicy | None:
+    """The policy a helper reading files for this pool's agent code must hold to.
+
+    The Landlock policy where there is one, else the desktop's Seatbelt
+    sandbox. Only the reads go through this: the features anton turns off on
+    a shared Landlock server stay keyed on ``cell_sandbox_of`` alone.
+    """
+    from anton.core.backends.seatbelt import seatbelt_of
+
+    return cell_sandbox_of(pool) or seatbelt_of(pool)
+
+
+def inherits_server_env(pad: object) -> bool:
+    """Whether ``pad``'s host keeps the server's environment for its agent code.
+
+    Only the CLI does (``inherit_server_env=True``). A pad that doesn't say,
+    or says anything but True, gets the allowlist, so a new runtime or a
+    host's own pool wrapper can't hand the server's secrets on by omission.
+    """
+    return getattr(pad, "inherit_server_env", False) is True
 
 
 def _require_normal_absolute(path: Path) -> None:

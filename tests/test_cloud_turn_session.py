@@ -385,6 +385,15 @@ def test_jev_classify_sets_the_scratchpad_classify(tmp_path, monkeypatch, jev_cl
     assert cfg.settings.classify_jev == classify_jev
 
 
+@pytest.mark.parametrize(("web_search", "scratchpad_web_search"), [(False, "off"), (True, "on")])
+def test_web_search_sets_the_scratchpad_web_search(tmp_path, monkeypatch, web_search, scratchpad_web_search):
+    monkeypatch.delenv("ANTON_SCRATCHPAD_WEB_SEARCH", raising=False)
+    _, cfg = _build(tmp_path, monkeypatch, web_search=web_search)
+    assert cfg.settings.scratchpad_web_search == scratchpad_web_search
+    # The pod's native web tools stay as they were; only the scratchpad helper follows the flag.
+    assert cfg.web_search_enabled is False
+
+
 @pytest.mark.parametrize("ui_locale", ["es", None])
 def test_ui_locale_reaches_the_session(tmp_path, monkeypatch, ui_locale):
     """ENG-4149: the request's UI language is the session's."""
@@ -827,6 +836,8 @@ async def test_a_cloud_turn_builds_artifacts_with_the_pipeline_and_no_backend_ur
     assert "call generate_artifact(name, user_request" in prompt
     assert "use the running backend URL" not in prompt
     assert "the entry point is the `url`" not in prompt
+    assert "launch_backend" not in prompt
+    assert not [name for name, tool in tools.items() if "launch_backend" in tool.description]
 
 
 def test_a_cloud_turn_with_the_editor_off_builds_without_it(tmp_path, monkeypatch):
@@ -2001,3 +2012,29 @@ def test_the_contract_reads_inline_visuals_only_as_a_json_true():
     for value in (False, "true", 1, None):
         assert parse(inline_visuals=value) is False
     assert parse() is False
+
+
+# ── ENG-5349: proactive mode and the person's progress from the request ──────
+
+def test_the_contract_reads_proactive_mode_only_as_a_json_true():
+    base = dict(protocol_version=1, conversation_id="c", input="hi")
+
+    def parse(**extra):
+        return TurnRequestV1.from_json(json.dumps({**base, **extra}))
+
+    assert parse(proactive_mode=True).proactive_mode is True
+    for value in (False, "true", 1, None):
+        assert parse(proactive_mode=value).proactive_mode is False
+    assert parse(user_progress={"schedules_total": 1}).user_progress == {"schedules_total": 1}
+    assert parse(user_progress="nope").user_progress is None
+
+
+@pytest.mark.asyncio
+async def test_a_proactive_turn_tells_the_agent_where_the_person_is(tmp_path, monkeypatch):
+    session = _real_cloud_session(
+        tmp_path, monkeypatch, proactive_mode=True,
+        user_progress={"artifacts_total": 0, "schedules_total": 0, "plan": "free"},
+    )
+    prompt = await session._build_system_prompt("hi")
+    assert "PROACTIVE NEXT STEPS" in prompt
+    assert "NEW PERSON rule applies" in prompt

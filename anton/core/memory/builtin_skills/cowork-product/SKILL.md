@@ -1,10 +1,8 @@
 ---
 name: cowork-product
-description: 'MANDATORY reading before answering ANY question about Cowork itself:
-  product identity, download URL, macOS/Windows/Linux install & uninstall, settings,
-  pricing/free allowance, models, images/video/audio capabilities, local file/computer
-  access, and desktop-vs-web differences. Never answer Cowork product questions from
-  general knowledge — recall this skill.'
+description: 'MANDATORY before answering ANY question about Cowork: identity,
+  download/install/uninstall, settings, pricing/free tier, models, media
+  capabilities, local file access, desktop vs web.'
 metadata:
   display_name: Cowork product facts (identity, install, surfaces, plans, limits)
   provenance: builtin

@@ -286,6 +286,16 @@ def language_name(user_language: str | None) -> str:
     return " ".join((user_language or "").split()) or DEFAULT_USER_LANGUAGE
 
 
+def scratchpad_switches(session: "ChatSession | Any") -> dict[str, bool]:
+    """The session's scratchpad switches, as `scratchpad_tool` kwargs. A session
+    object without an attribute (a test double) keeps that helper."""
+    return {
+        "internet_research": getattr(session, "_internet_research_enabled", True) is not False,
+        "classify": getattr(session, "_classify_enabled", True) is not False,
+        "web_search": getattr(session, "_scratchpad_web_search_enabled", True) is not False,
+    }
+
+
 def settled_artifact_type(state) -> str:
     """The type gathering settled on, or the registered one before it ran."""
     return state.final_artifact_type or state.artifact_type
@@ -524,6 +534,7 @@ class GenState:
     _pipeline_system: str = ""
     _pipeline_tools: "list[dict] | None" = None
     _pipeline_kickoff_evidence: str = ""
+    _pipeline_cached_skill_tool_ids: frozenset[str] = field(default_factory=frozenset)
 
     @property
     def datasource_context(self) -> str:
@@ -548,7 +559,7 @@ class GenState:
             self._pipeline_tools = pipeline_tool_schemas(
                 self.buildable_types, internet_research=self.internet_research,
                 web_tools=self.web_tools,
-                classify=self.classify,
+                classify=self.classify, web_search=self.web_search,
             )
         return self._pipeline_tools
 
@@ -558,7 +569,7 @@ class GenState:
         (`ChatSessionConfig.internet_research_enabled`): no web tools and no
         public-data-sources catalog in this run. A session object without the
         attribute (a test double) keeps them."""
-        return getattr(self.session, "_internet_research_enabled", True) is not False
+        return scratchpad_switches(self.session)["internet_research"]
 
     @property
     def web_tools(self) -> frozenset[str]:
@@ -575,7 +586,12 @@ class GenState:
     @property
     def classify(self) -> bool:
         """False when the session's scratchpad has no classify() to offer."""
-        return getattr(self.session, "_classify_enabled", True) is not False
+        return scratchpad_switches(self.session)["classify"]
+
+    @property
+    def web_search(self) -> bool:
+        """False when the session's scratchpad has no web_search() to offer."""
+        return scratchpad_switches(self.session)["web_search"]
 
     @property
     def buildable_types(self) -> tuple[str, ...]:

@@ -226,10 +226,47 @@ def double_counts(data):
     return [item for value, item in found.items() if value not in legitimate][:MAX_DOUBLE_COUNTS]
 
 
-def runtime_contract(value, path, depth=0, *, compact=False, _seen_schemas=None):
+def _preview_sample(value, max_str=100, depth=0):
+    """Trim long string fields inside descriptive example elements without mutating source data."""
+    if depth > 4:
+        return value
+    if isinstance(value, str) and len(value) > max_str:
+        return value[: max_str - 3] + "..."
+    if isinstance(value, dict):
+        return {k: _preview_sample(v, max_str=max_str, depth=depth + 1) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_preview_sample(v, max_str=max_str, depth=depth + 1) for v in value[:4]]
+    return value
+
+
+def _pick_representative_records(rows, record_keys):
+    """Pick 1 crisp representative row (2 only when tiny or needed to show missing keys)."""
+    best = max(rows[:8], key=lambda r: (sum(1 for v in r.values() if v is not None), len(r)))
+    preview1 = _preview_sample(best)
+    if len(rows) == 1:
+        return [preview1]
+    missing = [k for k in record_keys if k not in best]
+    second = None
+    if missing:
+        for r in rows[:16]:
+            if r is not best and any(k in r for k in missing):
+                second = r
+                break
+    if second is None:
+        second = next((r for r in rows[:4] if r is not best), None)
+    if second is not None:
+        pair = [preview1, _preview_sample(second)]
+        if missing or len(json.dumps(pair, ensure_ascii=False, separators=(",", ":"))) <= 260:
+            return pair
+    return [preview1]
+
+
+def runtime_contract(value, path, depth=0, *, compact=False, _seen_schemas=None, _seen_enums=None):
     """Describe actual access expressions without making arrays look like wrapper objects."""
     if _seen_schemas is None:
         _seen_schemas = {}
+    if _seen_enums is None:
+        _seen_enums = {}
     if depth > 6:
         return [f"{path}: {type(value).__name__}; nested value retained in full."]
     if isinstance(value, dict):
@@ -244,39 +281,52 @@ def runtime_contract(value, path, depth=0, *, compact=False, _seen_schemas=None)
                     return any(has_structured_array(v) for v in item.values())
                 return False
 
-            rendered = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-            if len(rendered) <= 4000 and not has_structured_array(value):
-                return [f"{path} is an OBJECT with these exact observed values: {rendered}"]
-            # Guard against large keyed lookup dicts (e.g. 100+ items keyed by ID)
-            # exploding into one verbose line per key.
-            if len(value) > 12 and not has_structured_array(value):
+            if not has_structured_array(value):
+                rendered = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+                if len(rendered) <= 1200:
+                    return [f"{path} is an OBJECT with these exact observed values: {rendered}"]
                 vals = list(value.values())
                 keys = list(value)
-                if all(isinstance(v, dict) for v in vals):
-                    sample_items = {k: value[k] for k in keys[:2]}
-                    sample_json = json.dumps(sample_items, ensure_ascii=False, separators=(",", ":"))
+                # Uniform keyed lookup dicts (e.g. weekly_kpis by date or items by ID) >1200 chars:
+                # describe keys + 1 sample entry + inner fields instead of dumping every row verbatim.
+                if len(value) >= 6 and all(isinstance(v, dict) for v in vals):
                     inner_keys = list(dict.fromkeys(k for v in vals for k in v))
-                    key_preview = json.dumps(keys[:12], ensure_ascii=False, separators=(",", ":"))
-                    return [
-                        f"{path} is an object map with {len(value)} keys (first keys: {key_preview}); "
+                    map_sig = ("map", tuple(inner_keys))
+                    key_preview = json.dumps(keys if len(keys) <= 16 else keys[:12], ensure_ascii=False, separators=(",", ":"))
+                    key_label = "keys" if len(keys) <= 16 else "first keys"
+                    if map_sig in _seen_schemas:
+                        first_path, _ = _seen_schemas[map_sig]
+                        return [
+                            f"{path} is an object map with {len(value)} keys ({key_label}: {key_preview}; "
+                            f"same entry fields as {first_path}); iterate Object.entries/Object.values directly."
+                        ]
+                    _seen_schemas[map_sig] = (path, {})
+                    sample_items = {keys[0]: _preview_sample(value[keys[0]])}
+                    sample_json = json.dumps(sample_items, ensure_ascii=False, separators=(",", ":"))
+                    lines = [
+                        f"{path} is an object map with {len(value)} keys ({key_label}: {key_preview}); "
                         f"iterate Object.entries/Object.values directly. "
-                        f"Example entries (descriptive only): {sample_json[:1200]}"
-                        + (" [example excerpt truncated]" if len(sample_json) > 1200 else ""),
-                        "Each entry value has fields " + json.dumps(inner_keys, ensure_ascii=False, separators=(",", ":")) + ".",
+                        f"Sample: {sample_json[:600]}"
+                        + (" [truncated]" if len(sample_json) > 600 else "")
                     ]
+                    if len(sample_json) > 600 or set(value[keys[0]].keys()) != set(inner_keys):
+                        lines.append("Entry fields: " + json.dumps(inner_keys, ensure_ascii=False, separators=(",", ":")) + ".")
+                    return lines
+                if len(rendered) <= 3200:
+                    return [f"{path} is an OBJECT with these exact observed values: {rendered}"]
                 if len(value) > 24 and all(not isinstance(v, (dict, list)) for v in vals):
-                    sample_items = {k: value[k] for k in keys[:12]}
+                    sample_items = {k: _preview_sample(value[k]) for k in keys[:8]}
                     sample_json = json.dumps(sample_items, ensure_ascii=False, separators=(",", ":"))
                     return [
                         f"{path} is an object map with {len(value)} scalar entries; "
-                        f"Example entries (descriptive only): {sample_json[:1200]}"
-                        + (" [example excerpt truncated]" if len(sample_json) > 1200 else ""),
+                        f"Sample: {sample_json[:600]}"
+                        + (" [truncated]" if len(sample_json) > 600 else ""),
                     ]
         lines = [f"{path} is an object with keys {json.dumps(list(value), ensure_ascii=False, separators=(',', ':'))}."]
         for key, item in value.items():
             lines.extend(runtime_contract(
                 item, path + "[" + json.dumps(key, ensure_ascii=False) + "]", depth + 1,
-                compact=compact, _seen_schemas=_seen_schemas,
+                compact=compact, _seen_schemas=_seen_schemas, _seen_enums=_seen_enums,
             ))
         return lines
     if isinstance(value, list):
@@ -287,27 +337,45 @@ def runtime_contract(value, path, depth=0, *, compact=False, _seen_schemas=None)
             record_keys = list(dict.fromkeys(k for v in value for k in v))
             enums = _categorical_distinct(value, record_keys)
             schema_sig = tuple(record_keys)
-            if compact and len(value) > 2 and schema_sig in _seen_schemas:
+            if compact and schema_sig in _seen_schemas:
                 first_path, first_enums = _seen_schemas[schema_sig]
                 lines = [f"{path} is an ARRAY with {len(value)} elements (same fields as {first_path}); iterate this array directly."]
-                diff_enums = {k: v for k, v in enums.items() if first_enums.get(k) != v}
+                diff_enums = {
+                    k: v for k, v in enums.items()
+                    if first_enums.get(k) != v and _seen_enums.get((k, tuple(v))) is None
+                }
                 if diff_enums:
-                    lines.append("Observed low-cardinality field values (differing): "
+                    for k, v in diff_enums.items():
+                        _seen_enums[(k, tuple(v))] = path
+                    lines.append("Distinct values (differing): "
                                  + json.dumps(diff_enums, ensure_ascii=False, separators=(",", ":")))
             else:
-                if compact and len(value) > 2:
+                if compact:
                     _seen_schemas[schema_sig] = (path, enums)
-                ex2 = json.dumps(value[:2], ensure_ascii=False, separators=(",", ":"))
-                example = value[:2] if len(ex2) <= 700 else value[:1]
+                example = _pick_representative_records(value, record_keys) if compact else (
+                    value[:2] if len(json.dumps(value[:2], ensure_ascii=False, separators=(",", ":"))) <= 700 else value[:1]
+                )
                 rendered = json.dumps(example, ensure_ascii=False, separators=(",", ":"))
+                limit = 600 if compact else 1200
+                truncated = len(rendered) > limit
                 lines = [f"{path} is an ARRAY with {len(value)} elements; iterate this array directly. "
-                         f"Example elements (descriptive only): {rendered[:1200]}" +
-                         (" [example excerpt truncated]" if len(rendered) > 1200 else "")]
-                lines.append("Each object element has source fields "
-                             + json.dumps(record_keys, ensure_ascii=False, separators=(",", ":")) + ".")
+                         f"Sample: {rendered[:limit]}" +
+                         (" [truncated]" if truncated else "")]
+                shown_keys = set().union(*(r.keys() for r in example if isinstance(r, dict)))
+                if not compact or truncated or shown_keys != set(record_keys):
+                    lines.append("Fields: "
+                                 + json.dumps(record_keys, ensure_ascii=False, separators=(",", ":")) + ".")
                 if enums:
-                    lines.append("Observed low-cardinality field values: "
-                                 + json.dumps(enums, ensure_ascii=False, separators=(",", ":")))
+                    if compact:
+                        fresh_enums = {k: v for k, v in enums.items() if (k, tuple(v)) not in _seen_enums}
+                        for k, v in fresh_enums.items():
+                            _seen_enums[(k, tuple(v))] = path
+                        if fresh_enums:
+                            lines.append("Distinct values: "
+                                         + json.dumps(fresh_enums, ensure_ascii=False, separators=(",", ":")))
+                    else:
+                        lines.append("Distinct values: "
+                                     + json.dumps(enums, ensure_ascii=False, separators=(",", ":")))
             for marker in total_rows(value):
                 group = " with the same " + ", ".join(marker["by"]) if marker["by"] else ""
                 lines.append(f"TOTAL ROWS: elements where {json.dumps(marker['field'], ensure_ascii=False)} = "
@@ -315,12 +383,13 @@ def runtime_contract(value, path, depth=0, *, compact=False, _seen_schemas=None)
                              f"for {', '.join(marker['measures'])}. Count each row once: sum the other elements, or use only these.")
             return lines
         example = value if len(value) <= 8 else value[:2]
-        rendered = json.dumps(example, ensure_ascii=False, separators=(",", ":"))
+        rendered = json.dumps(_preview_sample(example) if compact else example, ensure_ascii=False, separators=(",", ":"))
+        limit = 400 if compact else 800
         return [f"{path} is an ARRAY with {len(value)} elements; iterate this array directly. "
-                f"Example elements (descriptive only): {rendered[:800]}" +
-                (" [example excerpt truncated]" if len(rendered) > 800 else "")]
+                f"Sample: {rendered[:limit]}" +
+                (" [truncated]" if len(rendered) > limit else "")]
     rendered = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-    return [f"{path} = {rendered[:600]}" + (" [value excerpt truncated]" if len(rendered) > 600 else "")]
+    return [f"{path} = {rendered[:400 if compact else 600]}" + (" [truncated]" if len(rendered) > (400 if compact else 600) else "")]
 
 
 def strip_binding(html):
@@ -330,22 +399,30 @@ def strip_binding(html):
     return re.sub(r'<meta\b(?=[^>]*\bdata-cowork-observed\b)[^>]*>', "", html, flags=re.I)
 
 
-def previous_data(html):
+def previous_data(html, trusted=None):
+    """Keep entries authenticated by their key or by the canonical observed-data.json.
+
+    A data-only refresh preserves the key that page code already reads.
+    """
+    trusted_identity = identity(trusted) if trusted is not None else None
     match = re.search(r'<script\b(?=[^>]*\bid=["\']cowork-observed-json["\'])[^>]*>(.*?)</script\b[^>]*>',
                       html, re.S | re.I)
     if match:
         try:
             value = json.loads(match.group(1), parse_constant=_invalid_constant)
             if isinstance(value, dict):
-                return {key: item for key, item in value.items() if key == identity(item) and not credential_bearing(item)}
+                return {
+                    key: item for key, item in value.items()
+                    if identity(item) in (key, trusted_identity) and not credential_bearing(item)
+                }
         except (ValueError, RecursionError):
             pass
     return {}
 
 
-def collect(handoff, existing=""):
+def collect(handoff, existing="", trusted=None):
     """Bind a fresh handoff; an edit without one keeps only the page's previous data."""
-    data = {identity(handoff): handoff} if handoff is not None else previous_data(existing)
+    data = {identity(handoff): handoff} if handoff is not None else previous_data(existing, trusted)
     schemas = []
     for key, value in data.items():
         schemas.extend(runtime_contract(value, "window.ARTIFACT_DATA[" + json.dumps(key) + "]", compact=True))

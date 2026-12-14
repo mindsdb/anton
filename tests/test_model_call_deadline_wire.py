@@ -50,6 +50,17 @@ async def _drain(client: LLMClient) -> list:
     ]
 
 
+async def _warm(client: LLMClient) -> None:
+    """One call with the deadline off. The SDK's first request imports its
+    chat resources and opens the connection, which on a loaded runner can eat
+    the whole 0.5 s window before the first delta is sent."""
+    client.model_call_idle_timeout_s = 0
+    try:
+        await _drain(client)
+    finally:
+        client.model_call_idle_timeout_s = DEADLINE_S
+
+
 async def test_a_hold_with_keepalives_ends_at_the_deadline(stub):
     # A first call with the deadline off warms the SDK. Its first request
     # imports the chat resources and opens the connection, which on a loaded
@@ -90,9 +101,10 @@ async def test_a_hold_with_keepalives_ends_at_the_deadline(stub):
 
 
 async def test_a_trickling_stream_is_not_cut(stub):
-    stub.script(streamed=["trickle:1.2:0.1"], keepalive_s=0)
+    stub.script(streamed=["text:ok", "trickle:1.2:0.1"], keepalive_s=0)
     client = _client(stub)
     try:
+        await _warm(client)
         events = await _drain(client)
     finally:
         await client.aclose()
@@ -107,9 +119,10 @@ async def test_thinking_that_keeps_streaming_is_not_cut(stub, field):
     """OpenRouter and Ollama stream thinking as `delta.reasoning`, DeepSeek
     and vLLM as `delta.reasoning_content`. Either is the model writing, so a
     long think must restart the deadline like text does."""
-    stub.script(streamed=[f"trickle:1.2:0.1:{field}"], keepalive_s=0)
+    stub.script(streamed=["text:ok", f"trickle:1.2:0.1:{field}"], keepalive_s=0)
     client = _client(stub)
     try:
+        await _warm(client)
         events = await _drain(client)
     finally:
         await client.aclose()

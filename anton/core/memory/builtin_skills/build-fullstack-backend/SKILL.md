@@ -1,9 +1,8 @@
 ---
 name: build-fullstack-backend
-description: 'ONLY for writing backend or fullstack code BY HAND. NOT needed on the
-  normal path (generate_artifact writes, verifies, and launches it). Recall only for
-  manual edits or fallback: FastAPI+Mangum backend.py template, SECRETS, /api/*
-  routes, static/ layout, requirements.txt, and launch contract.'
+description: 'ONLY for writing backend/fullstack code BY HAND. NOT needed with
+  generate_artifact. FastAPI+Mangum template, SECRETS, /api/*, static/,
+  requirements.txt, launch contract.'
 metadata:
   display_name: Backend & fullstack app generation
   provenance: builtin

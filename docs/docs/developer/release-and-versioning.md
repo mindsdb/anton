@@ -128,14 +128,14 @@ resolvers ignore pre-releases unless a specifier names one, and PyPI's
 ### Out-of-band releases
 
 If you genuinely need to release outside the normal flow (an admin hotfix),
-coordinate with `@mindsdb/devops` to bypass the tag ruleset. The e2e workflow's
-version-match guard still verifies the release tag matches `anton.__version__`
-and fails loudly on mismatch.
+coordinate with `@mindsdb/infrastructure` to bypass the tag ruleset. The e2e
+workflow's version-match guard still verifies the release tag matches
+`anton.__version__` and fails loudly on mismatch.
 
-## CODEOWNERS
+## Review of CI changes
 
-Everything under `.github/` is owned by `@mindsdb/devops` via
-`.github/CODEOWNERS`. PRs touching workflows, actions, or release configuration
+Everything under `.github/` is owned by `@mindsdb/infrastructure` through an
+organization ruleset. PRs touching workflows, actions, or release configuration
 require their review before merge.
 
 For the contribution workflow itself (forks, PRs, review), see

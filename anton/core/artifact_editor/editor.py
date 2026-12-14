@@ -294,7 +294,9 @@ class ArtifactEditor:
         # failures by MAX_CHECK_FAILURES). A number: at most that many failed
         # checks of any channel go back for repair; the next one gives up.
         self.max_fix_rounds = max_fix_rounds
-        self.system = prompts.INSTRUCTIONS + (prompts.QUICK_EDIT_INSTRUCTIONS if escalation else "")
+        self._base_system = prompts.INSTRUCTIONS + (prompts.QUICK_EDIT_INSTRUCTIONS if escalation else "")
+        self.system = self._base_system
+        self._has_cowork_page = False
         self.tools = [*prompts.TOOLS, prompts.HAND_TO_AGENT_TOOL] if escalation else prompts.TOOLS
         self._reset()
 
@@ -320,6 +322,8 @@ class ArtifactEditor:
         self._snapshots: list[Snapshot] = []
         self._snapshotted: set[str] = set()
         self._restored = False
+        self.system = self._base_system
+        self._has_cowork_page = False
 
     # ── the run ──────────────────────────────────────────────────────
 
@@ -403,15 +407,20 @@ class ArtifactEditor:
         intro = prompts.intro(kind=self.ws.kind, slug=self.slug, name=self.name, primary=self.ws.primary,
                               file_list=file_list)
         shapes = []
+        has_cowork_page = False
         for entry in entries:
             if entry.path.lower().endswith((".html", ".htm")):
                 try:
                     raw = (self.ws.folder / entry.path).read_text(encoding="utf-8", errors="replace")
                 except OSError:
                     continue
+                if self.ws.is_component_html(raw):
+                    has_cowork_page = True
                 shape = observed_data_shape(raw)
                 if shape:
                     shapes.append(f"{entry.path}: window.ARTIFACT_DATA = {shape}")
+        self._has_cowork_page = has_cowork_page
+        self.system = self._base_system + (prompts.COWORK_PAGE_API if has_cowork_page else "")
         if shapes:
             intro += ("\n\nEMBEDDED DATA (shown in the page as an anton:keep line; its shape, with the first item "
                       "of each list):\n" + "\n".join(shapes))
@@ -1023,8 +1032,11 @@ class ArtifactEditor:
             started = time.monotonic()
             prompt = (f"TASK:\n{task}\n\nFILE TO REWRITE:\n{path}\n\nITS CURRENT CONTENTS:\n{current}\n\n"
                       f"WHY THE DIFF FAILED:\n{evidence}")
+            rewrite_system = prompts.REWRITE_INSTRUCTIONS + (
+                prompts.COWORK_PAGE_API if self._has_cowork_page else ""
+            )
             response, used_budget = await self._create(
-                system=prompts.REWRITE_INSTRUCTIONS, tools=None, max_tokens=budget,
+                system=rewrite_system, tools=None, max_tokens=budget,
                 messages=[{"role": "user", "content": prompt}],
             )
             if self._cut_off(response, used_budget):

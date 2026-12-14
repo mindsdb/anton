@@ -24,6 +24,7 @@ def _unsandboxed_session() -> AsyncMock:
     """A mock session whose scratchpads carry no sandbox policy, as on the desktop."""
     session = AsyncMock()
     session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     return session
 
 def _state(tmp_path, **kw):

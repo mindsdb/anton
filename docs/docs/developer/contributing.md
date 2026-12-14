@@ -91,7 +91,8 @@ feedback or questions, respond so the review can move forward.
 Two ownership notes from the repo's dev guidelines:
 
 - Anything under `.github/` (workflows, actions, release configuration) is
-  owned by `@mindsdb/devops` via CODEOWNERS and needs their review.
+  owned by `@mindsdb/infrastructure` through an organization ruleset and
+  needs their review.
 - Version bumps (`__version__` in `anton/__init__.py`) only happen in
   dedicated bump PRs as part of the release flow — don't include them in
   feature PRs. See [Release & versioning](/developer/release-and-versioning).

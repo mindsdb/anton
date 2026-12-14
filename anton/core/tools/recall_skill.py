@@ -14,6 +14,7 @@ relying on the LLM to emit a marker or follow any convention.
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import re
 from typing import TYPE_CHECKING
@@ -21,18 +22,17 @@ from typing import TYPE_CHECKING
 from anton.core.llm.identity import DEPLOYMENT_PRODUCT_SKILL_PREFACE
 from anton.core.tools.registry import ToolOutcome
 from anton.core.tools.tool_defs import ToolDef
+from anton.memory.history_store import strip_user_stamp
 
 if TYPE_CHECKING:
     from anton.core.session import ChatSession
 
 
 _DESCRIPTION = (
-    "Load one or more procedural skills listed under '## Procedural memory' into context. "
-    "When multiple skills apply, recall all in ONE round via parallel calls (preferred when "
-    "passing distinct `query` filters) or extra `labels`. For large (>8 KB) markdown reference "
-    "skills, pass `query` with needed topics/tables/fields to load only TOC, overview, and "
-    "matching entries; omit `query` for the full procedure. Unknown labels return the closest "
-    "match or available labels."
+    "Load procedural skills from '## Procedural memory'. Batch multiple in ONE round via "
+    "parallel calls or extra `labels`. For >8 KB reference skills, pass `query` (topics/"
+    "tables/fields) for TOC + overview + matching entries; omitting `query` auto-filters "
+    "from the request. Pass `full: true` to load the complete procedure of a >8 KB skill."
 )
 
 
@@ -41,23 +41,20 @@ _INPUT_SCHEMA = {
     "properties": {
         "label": {
             "type": "string",
-            "description": "Skill label from the procedural memory list (e.g. 'csv-summary').",
+            "description": "Skill label.",
         },
         "labels": {
             "type": "array",
             "items": {"type": "string"},
-            "description": (
-                "Optional extra skill labels to recall in the same call. Prefer parallel "
-                "calls in one turn when using different `query` filters."
-            ),
+            "description": "Extra skill labels (prefer parallel calls for distinct `query` filters).",
         },
         "query": {
             "type": "string",
-            "description": (
-                "Optional search filter for large (>8 KB) markdown reference skills "
-                "(comma-separated topics, tables, or fields). Ignored on small skills; "
-                "omit for full body."
-            ),
+            "description": "Comma-separated topic/table/field filter for >8 KB skills (auto-filtered if omitted).",
+        },
+        "full": {
+            "type": "boolean",
+            "description": "Load the complete skill instead of a filtered excerpt (>8 KB skills; use when an excerpt omits needed steps).",
         },
     },
     "required": ["label"],
@@ -66,15 +63,36 @@ _INPUT_SCHEMA = {
 
 _LARGE_SKILL_CHARS = 8192
 _COMPACT_SECTION_CHARS = 2200
+_GLOBAL_RULE_SECTION_CHARS = 3200
 _MAX_PRIMARY_CATALOG_MATCHES = 14
 _MAX_SUB_CATALOG_MATCHES = 20
 _MAX_FILTERED_SECTION_CHARS = 5500
+_MAX_AUTO_QUERY_CHARS = 800
+
+_GLOBAL_HEADING_KEYWORDS = frozenset({
+    "auth", "authentication", "constraint", "constraints", "convention", "conventions",
+    "endpoint", "endpoints", "error", "errors", "format", "general", "guideline",
+    "guidelines", "important", "limit", "limits", "note", "notes", "overview",
+    "pagination", "policy", "quickstart", "request", "rule", "rules", "scope",
+    "scopes", "setup", "usage", "warning", "warnings",
+})
 
 _STOPWORDS = frozenset({
-    "a", "an", "and", "are", "as", "at", "be", "by", "do", "for", "from",
-    "get", "how", "in", "into", "is", "it", "of", "on", "or", "per", "that",
-    "the", "their", "them", "this", "to", "use", "with",
+    "a", "about", "after", "all", "also", "an", "and", "any", "are", "as", "at",
+    "be", "because", "been", "before", "being", "between", "both", "but", "by",
+    "can", "could", "did", "do", "does", "doing", "down", "during", "each", "few",
+    "for", "from", "get", "give", "had", "has", "have", "having", "here", "how",
+    "if", "in", "into", "is", "it", "its", "just", "list", "may", "me", "might",
+    "more", "most", "must", "my", "need", "no", "nor", "not", "now", "of", "off",
+    "on", "only", "or", "other", "our", "out", "over", "per", "please", "same",
+    "should", "show", "so", "some", "such", "tell", "than", "that", "the", "their",
+    "them", "then", "there", "these", "they", "this", "those", "through", "to",
+    "under", "until", "up", "us", "use", "using", "very", "want", "was", "we",
+    "were", "what", "when", "where", "which", "while", "who", "whom", "why",
+    "will", "with", "would", "you", "your",
 })
+
+_INTERNAL_NOTE_PREFIXES = ("SYSTEM:", "[Automatic completion check", "[Anton")
 
 _CAMEL_RE = re.compile(r"([a-z0-9])([A-Z])|([A-Z]+)([A-Z][a-z])")
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
@@ -207,6 +225,8 @@ def _filter_catalog_section(
     body: str,
     query: str,
     clauses: list[str],
+    *,
+    include_directory: bool = True,
 ) -> tuple[str, int]:
     """Filter a large bulleted catalog section using IDF + zone-weighted matching."""
     parsed = _parse_catalog_section(body)
@@ -327,6 +347,13 @@ def _filter_catalog_section(
                     selected_scores[idx] = max(selected_scores.get(idx, 0.0), sc)
 
     if not selected_scores:
+        if not include_directory:
+            return (
+                f"{heading}\n\n*(No entries matched query `{query}` out of {n_docs} entries. "
+                "Pass exact entry names from the directory in your earlier excerpt above in "
+                "`query`.)*",
+                0,
+            )
         other_names = [key for key, _, _ in primary[:200]]
         lines_out = [heading, ""]
         if lead_lines:
@@ -334,7 +361,7 @@ def _filter_catalog_section(
             lines_out.append("")
         lines_out.append(
             f"*(No entries matched query `{query}` out of {n_docs} entries. "
-            f"Pass specific entry names in `query`, or omit `query` for the full skill.)*"
+            f"Pass specific entry names from the list below in `query`.)*"
         )
         lines_out.append(f"Available entries ({n_docs}): {', '.join(other_names)}")
         return "\n".join(lines_out), 0
@@ -357,7 +384,7 @@ def _filter_catalog_section(
     chosen_set = set(chosen_ordered)
 
     lines_out = [heading, ""]
-    if lead_lines:
+    if include_directory and lead_lines:
         lines_out.extend(lead_lines)
         lines_out.append("")
     lines_out.append(
@@ -383,17 +410,18 @@ def _filter_catalog_section(
             lines_out.append("")
             lines_out.extend(kept_subs)
 
-    unmatched_names = [
-        primary[i][0] for i in range(n_docs) if i not in chosen_set
-    ]
-    if unmatched_names:
-        shown_other = unmatched_names[:200]
-        suffix = f", ... (+{len(unmatched_names) - 200} more)" if len(unmatched_names) > 200 else ""
-        lines_out.append("")
-        lines_out.append(
-            f"Other entries in this section (pass name in `query` to load fields): "
-            f"{', '.join(shown_other)}{suffix}"
-        )
+    if include_directory:
+        unmatched_names = [
+            primary[i][0] for i in range(n_docs) if i not in chosen_set
+        ]
+        if unmatched_names:
+            shown_other = unmatched_names[:200]
+            suffix = f", ... (+{len(unmatched_names) - 200} more)" if len(unmatched_names) > 200 else ""
+            lines_out.append("")
+            lines_out.append(
+                f"Other entries in this section (pass name in `query` to load fields): "
+                f"{', '.join(shown_other)}{suffix}"
+            )
 
     return "\n".join(lines_out), len(chosen_ordered)
 
@@ -424,7 +452,7 @@ def _filter_prose_section(heading: str, body: str, query: str) -> tuple[str, int
         if hits > 0:
             content = "\n\n".join(matched_blocks)
             if len(content) > _MAX_FILTERED_SECTION_CHARS:
-                content = content[:_MAX_FILTERED_SECTION_CHARS] + "\n\n*(truncated — narrow `query` or omit `query` for full section)*"
+                content = content[:_MAX_FILTERED_SECTION_CHARS] + "\n\n*(truncated — narrow `query` for specific subsections)*"
             return f"{heading}\n\n{content}", hits
 
     paragraphs = [p.strip() for p in re.split(r"\n\s*\n", body) if p.strip()]
@@ -451,57 +479,108 @@ def _filter_prose_section(heading: str, body: str, query: str) -> tuple[str, int
     return f"{heading}\n\n*(Showing {len(kept)} of {len(paragraphs)} matching paragraphs)*\n\n{text}", len(kept)
 
 
-def _filter_skill_markdown(md: str, query: str) -> str | None:
+def _is_global_constraint_heading(heading: str) -> bool:
+    """True when a section heading looks like overview/rules/auth/pagination/limits."""
+    return bool(set(_tokenize(heading)) & _GLOBAL_HEADING_KEYWORDS)
+
+
+def _filter_skill_markdown(
+    md: str,
+    query: str,
+    *,
+    auto_filtered: bool = False,
+    follow_up: bool = False,
+) -> str | None:
     """Filter a large (>8 KB) markdown skill to TOC + compact sections + matching entries."""
     md_stripped = md.strip()
     if len(md_stripped) <= _LARGE_SKILL_CHARS or not query.strip():
         return None
 
     preamble, sections = _split_markdown_sections(md_stripped, level=2)
-    if len(sections) < 2:
+    if not sections:
         return None
 
-    clauses = [c.strip() for c in re.split(r"[,;|\n]+", query) if c.strip()]
+    split_pat = r"[.!?,;|\n]+" if auto_filtered else r"[,;|\n]+"
+    clauses = [c.strip() for c in re.split(split_pat, query) if c.strip()]
     if not clauses:
         clauses = [query.strip()]
-
-    toc_lines = ["### Table of contents"]
-    for h, b in sections:
-        kb = max(0.1, (len(h) + len(b)) / 1024.0)
-        toc_lines.append(f"- {h.lstrip('# ').strip()} (~{kb:.1f} KB)")
+    if auto_filtered and len(clauses) > 8:
+        clauses = clauses[:8]
 
     rendered: list[str] = []
-    if preamble:
-        rendered.append(preamble)
-    rendered.append("\n".join(toc_lines))
+    if auto_filtered and not follow_up:
+        kb_total = len(md_stripped) / 1024.0
+        rendered.append(
+            f"*(Auto-filtered ~{kb_total:.1f} KB reference skill using the current request. "
+            "Pass specific entry names or heading terms in `query` for other sections.)*"
+        )
+    elif follow_up:
+        rendered.append(
+            "*(Follow-up excerpt — overview, table of contents, compact sections, and entry "
+            "directory were included in the earlier excerpt above.)*"
+        )
+
+    if not follow_up:
+        toc_lines = ["### Table of contents"]
+        for h, b in sections:
+            kb = max(0.1, (len(h) + len(b)) / 1024.0)
+            toc_lines.append(f"- {h.lstrip('# ').strip()} (~{kb:.1f} KB)")
+        if preamble:
+            rendered.append(preamble)
+        rendered.append("\n".join(toc_lines))
 
     q_toks = set(_tokenize(query))
+    matched_any_section = False
+    skipped_compact: list[tuple[str, str]] = []
     for h, b in sections:
         sec_len = len(h) + len(b)
-        if sec_len <= _COMPACT_SECTION_CHARS:
-            rendered.append(f"{h}\n\n{b}" if b else h)
+        compact_cap = (
+            _GLOBAL_RULE_SECTION_CHARS
+            if _is_global_constraint_heading(h)
+            else _COMPACT_SECTION_CHARS
+        )
+        if sec_len <= compact_cap:
+            if not follow_up:
+                rendered.append(f"{h}\n\n{b}" if b else h)
+            elif q_toks & set(_tokenize(h)):
+                rendered.append(f"{h}\n\n{b}" if b else h)
+                matched_any_section = True
+            else:
+                skipped_compact.append((h, b))
             continue
 
-        cat_out, _ = _filter_catalog_section(h, b, query, clauses)
+        cat_out, cat_hits = _filter_catalog_section(
+            h, b, query, clauses, include_directory=not follow_up,
+        )
         if cat_out:
             rendered.append(cat_out)
+            if cat_hits > 0:
+                matched_any_section = True
             continue
 
         prose_out, prose_hits = _filter_prose_section(h, b, query)
         if prose_hits > 0:
             rendered.append(prose_out)
+            matched_any_section = True
             continue
 
         if q_toks & set(_tokenize(h)):
             snippet = b[:_MAX_FILTERED_SECTION_CHARS]
             if len(b) > _MAX_FILTERED_SECTION_CHARS:
-                snippet += "\n\n*(truncated — pass a narrower `query` or omit `query` for the full section)*"
+                snippet += "\n\n*(truncated — pass a narrower `query` for specific subsections)*"
             rendered.append(f"{h}\n\n{snippet}")
-        else:
+            matched_any_section = True
+        elif not follow_up:
             rendered.append(
                 f"{h}\n\n*(Omitted ~{sec_len / 1024:.1f} KB section — did not match `{query}`; "
-                f"pass terms from this heading in `query` or omit `query` to read in full.)*"
+                "pass terms from this heading in `query` to read it.)*"
             )
+
+    if follow_up and not matched_any_section:
+        for h, b in skipped_compact:
+            if q_toks & set(_tokenize(b)):
+                rendered.append(f"{h}\n\n{b}" if b else h)
+                matched_any_section = True
 
     filtered = "\n\n".join(rendered).strip()
     if len(filtered) >= int(len(md_stripped) * 0.85):
@@ -632,12 +711,95 @@ def _excerpt_already_in_history(session, label: str, norm_query: str) -> bool:
         return False
 
 
+def _any_excerpt_in_history(session, label: str) -> bool:
+    """True if any prior filtered excerpt of `label` is still visible in history."""
+    history = getattr(session, "history", None)
+    if not isinstance(history, list):
+        return False
+    prefix = f"# Skill excerpt: `{label}` ("
+    try:
+        import json as _json
+
+        for m in history:
+            text = (
+                m
+                if isinstance(m, str)
+                else _json.dumps(m, default=str, ensure_ascii=False)
+            )
+            if prefix in text and _EXCERPT_HEADER in text:
+                return True
+        return False
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _derive_auto_query(session) -> str:
+    """Extract a fallback search query from the latest real user message(s) in history."""
+    history = getattr(session, "history", None)
+    if not isinstance(history, list):
+        return ""
+    user_texts: list[str] = []
+    for msg in reversed(history):
+        if not isinstance(msg, dict) or msg.get("role") != "user":
+            continue
+        content = msg.get("content")
+        text = ""
+        if isinstance(content, str):
+            raw = content.strip()
+            if raw and not raw.startswith(_INTERNAL_NOTE_PREFIXES):
+                text = strip_user_stamp(raw).strip()
+        elif isinstance(content, list):
+            parts: list[str] = []
+            for block in content:
+                if not isinstance(block, dict) or block.get("type") != "text":
+                    continue
+                raw = (block.get("text") or "").strip()
+                if not raw or raw.startswith(_INTERNAL_NOTE_PREFIXES):
+                    continue
+                cleaned = strip_user_stamp(raw).strip()
+                if cleaned:
+                    parts.append(cleaned)
+            if parts:
+                text = " ".join(parts)
+        if text:
+            user_texts.append(text)
+            if len(" ".join(user_texts)) >= 80 or len(user_texts) >= 2:
+                break
+    if not user_texts:
+        return ""
+    combined = " ".join(user_texts)
+    return " ".join(combined.split())[:_MAX_AUTO_QUERY_CHARS]
+
+
+def _for_surface(session: "ChatSession", skill):
+    """(`skill` as this session should read it, preface). Where the user cannot
+    open a backend the session starts, the backend skill loses its
+    `launch_backend` steps; a customized copy the cut no longer fits keeps its
+    text and gets a preface saying the same."""
+    from anton.core.artifacts.backend_launcher import app_backends_reachable
+    from anton.core.tools.published_apps_skill import (
+        BACKEND_SKILL_LABEL,
+        PUBLISHED_APPS_BACKEND_PREFACE,
+        published_apps_backend_skill,
+    )
+
+    if skill.label != BACKEND_SKILL_LABEL or app_backends_reachable(session):
+        return skill, ""
+    try:
+        body = published_apps_backend_skill(skill.declarative_md)
+    except ValueError:
+        return skill, PUBLISHED_APPS_BACKEND_PREFACE
+    return dataclasses.replace(skill, declarative_md=body), ""
+
+
 def _recall_one(
     session: "ChatSession",
     store,
     hidden: frozenset[str],
     label_in: str,
     query: str,
+    *,
+    full: bool = False,
 ) -> tuple[bool, str]:
     """Resolve and render one skill label. Returns (served_ok, text)."""
     from anton.core.memory.skills import slugify
@@ -687,14 +849,35 @@ def _recall_one(
             "re-sending the body.",
         )
 
+    skill, surface_preface = _for_surface(session, skill)
+
     norm_query = " ".join(query.strip().lower().split()) if query else ""
-    filtered_body = _filter_skill_markdown(skill.declarative_md, query) if norm_query else None
+    filtered_body: str | None = None
+    if not full:
+        is_large = len(skill.declarative_md.strip()) > _LARGE_SKILL_CHARS
+        if norm_query:
+            follow_up = _any_excerpt_in_history(session, skill.label)
+            filtered_body = _filter_skill_markdown(
+                skill.declarative_md, query, follow_up=follow_up,
+            )
+        elif is_large:
+            auto_query = _derive_auto_query(session)
+            if auto_query:
+                norm_query = "auto:" + " ".join(auto_query.lower().split())[:120]
+                follow_up = _any_excerpt_in_history(session, skill.label)
+                filtered_body = _filter_skill_markdown(
+                    skill.declarative_md,
+                    auto_query,
+                    auto_filtered=True,
+                    follow_up=follow_up,
+                )
+
     if filtered_body is not None and _excerpt_already_in_history(session, skill.label, norm_query):
         return (
             True,
-            f"Skill '{skill.label}' excerpt for query '{query.strip()}' is already "
-            "in your context above. Pass a different `query` for other sections or "
-            "omit `query` for the full procedure.",
+            f"Skill '{skill.label}' excerpt for query '{query.strip() or 'current request'}' is already "
+            "in your context above. Pass a different `query` with specific entry names or heading "
+            "terms for other sections.",
         )
 
     store.increment_recommended(skill.label, stage=1)
@@ -703,7 +886,7 @@ def _recall_one(
         DEPLOYMENT_PRODUCT_SKILL_PREFACE
         if skill.label == "cowork-product"
         and getattr(session, "_deployment_identity", None) is not None
-        else ""
+        else surface_preface
     )
 
     return (
@@ -766,16 +949,17 @@ async def handle_recall_skill(
 
     query = tc_input.get("query")
     query_str = query.strip() if isinstance(query, str) else ""
+    full = bool(tc_input.get("full", False))
     hidden = _hidden_labels(session)
 
     if len(requested) == 1:
-        served, text = _recall_one(session, store, hidden, requested[0], query_str)
+        served, text = _recall_one(session, store, hidden, requested[0], query_str, full=full)
         return ToolOutcome(content=text, ok=True) if served else text
 
     served_any = False
     chunks: list[str] = []
     for req in requested:
-        served, text = _recall_one(session, store, hidden, req, query_str)
+        served, text = _recall_one(session, store, hidden, req, query_str, full=full)
         served_any = served_any or served
         chunks.append(text)
     combined = "\n\n---\n\n".join(chunks)

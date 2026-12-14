@@ -235,11 +235,11 @@ A static verifier checks each of these after `finish`; a violation fails the
 step and costs a regeneration, unless the item says it is only a warning:
 - A complete HTML document with an explicit `<body>`...`</body>`.
 - `<meta name="viewport" content="width=device-width, initial-scale=1.0">`.
-- No absolute URL in any `fetch()` call except a data file from
-  `https://cdn.jsdelivr.net/npm/`, and no data service in any script: no
-  `ws://`/`wss://` address and no URL of an `api.` host or with an `/api/` or
-  `/v1/`-style path on another host (a data service is called from the
-  browser otherwise).
+- No absolute URL in any `fetch()` or `new EventSource()` call, quoted or in
+  a template literal, except a data file from `https://cdn.jsdelivr.net/npm/`,
+  and no data service in any script: no `ws://`/`wss://` address and no URL
+  of an `api.` host or with an `/api/` or `/v1/`-style path on another host
+  (a data service is called from the browser otherwise).
 - No root-relative path in `src`, `href`, `fetch()` or `new EventSource()`
   (a value that starts with a single `/`, `/api/...` included): the page is
   served under a path prefix, in the app preview and once published, and

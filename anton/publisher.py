@@ -16,6 +16,7 @@ import urllib.error
 import zipfile
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
+from urllib.parse import quote
 
 from pydantic import BaseModel, ValidationError
 
@@ -29,8 +30,14 @@ from anton.core.artifacts.internal_files import (
 )
 from anton.core.artifacts.models import Artifact, artifact_key as artifact_key_for
 from anton.core.datasources.data_vault import DataVault, LocalDataVault, withheld_fields
-from anton.minds_client import minds_request, minds_request_with_status
-from anton.publish_access import WEBSITE_MODE, access_from_owner_side, website_access
+from anton.minds_client import DEFAULT_REQUEST_TIMEOUT_S, minds_request, minds_request_with_status
+from anton.publish_access import (
+    WEBSITE_MODE,
+    _artifact_root_for,
+    access_from_owner_side,
+    resolve_publish_target,
+    website_access,
+)
 from anton.utils.datasources import scrub_credentials
 
 # LLM API key env vars whose values must be stripped from published files.
@@ -709,6 +716,7 @@ def publish(
     access: dict | None = None,
     access_version: int = 1,
     artifact_key: str | None = None,
+    title: str | None = None,
     vault: DataVault | None = None,
     previous_access: dict | None = None,
     job_budget_s: float = PUBLISH_JOB_BUDGET_S,
@@ -741,6 +749,7 @@ def publish(
                   org flag changes, invalidating previously issued grants.
         artifact_key: Stable ``artifact/<uuid>`` identity shared by the draft,
                   every published version, and its comment threads.
+        title: The name the shared page shows instead of its `<title>`.
         vault: Credential store to resolve datasource secrets from. Defaults
                   to anton's local vault (`~/.anton/data_vault`); cowork-server
                   passes its own vault so published secrets match where the
@@ -830,6 +839,8 @@ def publish(
         payload_dict["report_id"] = report_id
     if artifact_key:
         payload_dict["artifact_key"] = artifact_key
+    if title:
+        payload_dict["title"] = title
     # Access control: send the hash (never the plaintext) and, for restricted
     # mode, the normalized email list + org flag (auth is the source of truth;
     # neither the list nor the password plaintext enters the zip bundle). A
@@ -945,3 +956,54 @@ def activate_version(
     payload = json.dumps({"md5": md5}).encode()
     raw = minds_request(url, api_key, method="POST", payload=payload, verify=ssl_verify)
     return json.loads(raw)
+
+
+_REPORT_ID_RE = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def set_title(
+    report_id: str,
+    title: str,
+    *,
+    artifact_key: str | None,
+    api_key: str,
+    publish_url: str = DEFAULT_PUBLISH_URL,
+    ssl_verify: bool = True,
+    timeout: int = DEFAULT_REQUEST_TIMEOUT_S,
+) -> dict:
+    """Set the title a published artifact's page shows, without republishing.
+
+    `artifact_key` must match the report's: the service refuses a report_id
+    that belongs to another artifact. Returns dict with keys: report_id, title.
+    """
+    # The id may come from a record the agent can write: only the service's
+    # id alphabet, so it stays one path segment and is never `.` or `..`.
+    if not isinstance(report_id, str) or not _REPORT_ID_RE.fullmatch(report_id):
+        raise ValueError(f"Invalid report id: {report_id!r}")
+    url = f"{publish_url.rstrip('/')}/a/{quote(report_id, safe='')}/_title"
+    payload = json.dumps({"title": title, "artifact_key": artifact_key}).encode()
+    _status, raw = minds_request_with_status(
+        url, api_key, method="POST", payload=payload, verify=ssl_verify, timeout=timeout,
+    )
+    return json.loads(raw)
+
+
+def published_artifact_name(
+    published_dir: Path, published_key: str, container_dirs: list[Path]
+) -> str | None:
+    """The artifact's name when (`published_dir`, `published_key`) is its own
+    page, else None.
+
+    The artifact is the nearest folder with a metadata.json, climbing no higher
+    than `container_dirs`. Its own page is the one resolve_publish_target picks
+    for that folder (the primary, which may sit in a subfolder, else its first
+    page); another page in it, or a loose file, keeps its page title.
+    """
+    root = _artifact_root_for(published_dir / published_key, container_dirs)
+    artifact = _load_artifact_metadata(root)
+    if artifact is None or not artifact.name:
+        return None
+    _target, own_dir, own_key, _fullstack = resolve_publish_target(root, [])
+    if own_key != published_key or os.path.realpath(own_dir) != os.path.realpath(published_dir):
+        return None
+    return artifact.name
