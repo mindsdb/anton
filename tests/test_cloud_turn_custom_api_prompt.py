@@ -112,6 +112,28 @@ async def test_the_connections_are_listed_with_how_to_call_them(
     assert [kw.arg for kw in call.keywords] == ["query"]
 
 
+async def test_a_name_not_listed_is_reported_not_connected_and_never_checked_through_another(
+    tmp_path, monkeypatch, skills_tmp
+):
+    """A failed connector is never saved, so it is absent from the list; asked
+    about it by a name sharing a word with a listed one, the agent once checked
+    that other connection and reported its success as the named one's."""
+    block = _configured_block(await _system_prompt(tmp_path, monkeypatch, _request()))
+
+    match_rule = _bullet_with(block, "all the custom API connections this turn has")
+    for words in ("ignoring case, spaces, hyphens and underscores", "is not a match"):
+        assert words in match_rule, words
+    unlisted_rule = _bullet_with(block, "matches none of them")
+    for words in (
+        "not connected in this chat",
+        "without calling any connection",
+        "Connect Apps and Data",
+        "ask which one",
+        "never evidence about another",
+    ):
+        assert words in unlisted_rule, words
+
+
 async def test_the_error_result_is_described_truly_for_codes_after_the_call_was_sent(
     tmp_path, monkeypatch, skills_tmp
 ):
