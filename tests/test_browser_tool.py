@@ -508,6 +508,13 @@ def test_format_diff_keeps_a_secret_field_marked_and_its_value_out():
     hidden = format_diff(model(shown), model(before))
     assert '[6] textbox "Password" (password)' in hidden
     assert "hunter2" not in hidden
+    # Hidden again and scrolled away: it left the screen, its value still stays out.
+    away = {**before, "elements": [
+        *(e for e in CHECKOUT["elements"] if e["id"] != 6), {**CHECKOUT["elements"][1], "offscreen": True},
+    ]}
+    left = format_diff(model(shown), model(away))
+    assert 'Left the screen (still on the page):\n[6] textbox "Password" (password) (offscreen)' in left
+    assert "hunter2" not in left
 
 
 def test_the_prompt_makes_the_browser_the_last_resort_after_connectors():

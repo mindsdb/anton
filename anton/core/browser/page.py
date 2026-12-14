@@ -186,8 +186,9 @@ def format_diff(before: Page, page: Page, *, max_text: int = 3000) -> str | None
         return None
     shown = listed(page)
     now = {el.id: el for el in shown}
-    present = {el.id for el in page.elements}
-    left = [el for el in seen.values() if el.id not in now and el.id in present]
+    present = {el.id: el for el in page.elements}
+    # As the page has them now: a field may have turned secret since.
+    left = [present[el.id] for el in seen.values() if el.id not in now and el.id in present]
     gone = [el for el in seen.values() if el.id not in present]
     changed = [(seen[el.id], el) for el in shown if el.id in seen and element_line(seen[el.id]) != element_line(el)]
     if 2 * (len(left) + len(gone) + len(changed)) > len(seen):
