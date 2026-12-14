@@ -170,7 +170,8 @@ def _changed_line(old: Element, new: Element) -> str:
     line = element_line(new)
     if old.name != new.name:
         return f"{line} (was {json.dumps(old.name, ensure_ascii=False)})"
-    if (old.value or "") != (new.value or ""):
+    # A field that turned secret keeps its old value out of the answer too.
+    if (old.value or "") != (new.value or "") and not (old.secret or new.secret):
         return f"{line} (was value={json.dumps(old.value or '', ensure_ascii=False)})"
     return line
 

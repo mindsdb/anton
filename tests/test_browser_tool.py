@@ -501,6 +501,13 @@ def test_format_diff_keeps_a_secret_field_marked_and_its_value_out():
     text = format_diff(model(before), model(after))
     assert '[6] textbox "Enter your password" (password) (was "Password")' in text
     assert "value=" not in text.split("Changed:")[1]
+    # A password the person showed, then hid again: its old value stays out.
+    shown = {**before, "elements": [
+        {"id": 6, "role": "textbox", "name": "Password", "value": "hunter2"} if e["id"] == 6 else e for e in CHECKOUT["elements"]
+    ]}
+    hidden = format_diff(model(shown), model(before))
+    assert '[6] textbox "Password" (password)' in hidden
+    assert "hunter2" not in hidden
 
 
 def test_the_prompt_makes_the_browser_the_last_resort_after_connectors():
