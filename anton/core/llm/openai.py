@@ -1416,9 +1416,11 @@ def _split_cached_input(usage) -> tuple[int, int, int]:
         return 0, 0, 0
 
     total = getattr(usage, "prompt_tokens", None)
-    if total is None:
+    if valid_count(total):
+        details = getattr(usage, "prompt_tokens_details", None)
+    else:
         total = getattr(usage, "input_tokens", None)
-    details = getattr(usage, "prompt_tokens_details", None) or getattr(usage, "input_tokens_details", None)
+        details = getattr(usage, "input_tokens_details", None)
     read = _reported_count(details, "cached_tokens")
     write = _reported_count(details, "cache_write_tokens")
     if not valid_count(total):
