@@ -18,7 +18,14 @@ from types import SimpleNamespace
 import pytest
 
 from anton.core.backends.sandbox import cell_sandbox_of, read_policy_of
-from anton.core.backends.seatbelt import CACHE_ENV, SeatbeltSandbox, SeatbeltUnavailable, seatbelt_of
+from anton.core.backends.seatbelt import (
+    CACHE_ENV,
+    READ_REFUSED_NOTE,
+    WRITE_REFUSED_NOTE,
+    SeatbeltSandbox,
+    SeatbeltUnavailable,
+    seatbelt_of,
+)
 
 from tests.windows.test_agent_code_spawn_env import private_index  # noqa: E402,F401  (fixture)
 
@@ -156,6 +163,80 @@ def test_a_pad_runs_under_one_sandbox_not_both(layout, tmp_path):
             "p", coding_provider="", coding_model="", coding_api_key="", coding_base_url="",
             cell_sandbox=landlock, seatbelt_sandbox=layout.sandbox,
         )
+
+
+# ── what the agent is told about a refusal ──────────────────────────────────
+
+
+def _errno1(path: object) -> str:
+    return f"PermissionError: [Errno 1] Operation not permitted: {str(path)!r}"
+
+
+def test_a_file_in_another_project_gets_the_read_note(layout):
+    other_project = layout.home / "projects" / "q" / "contacts.csv"
+    note = layout.sandbox.refusal_note(_errno1(other_project))
+    assert note == READ_REFUSED_NOTE.format(path=str(other_project))
+    assert "open a chat in that project" in note and "attach the file" in note
+
+
+def test_a_file_in_another_denied_root_gets_the_same_advice(tmp_path, layout):
+    keychains = tmp_path / "Keychains"
+    sandbox = SeatbeltSandbox(
+        project_dir=layout.project, private_dir=tmp_path / "private", denied_roots=(layout.home, keychains),
+    )
+    secret = keychains / "login.keychain-db"
+    assert sandbox.refusal_note(_errno1(secret)) == READ_REFUSED_NOTE.format(path=str(secret))
+
+
+def test_a_readable_file_outside_the_project_gets_the_write_note_read_case_first(layout):
+    target = layout.other / "out.csv"
+    note = layout.sandbox.refusal_note(_errno1(target))
+    assert note == WRITE_REFUSED_NOTE.format(path=str(target), project=layout.sandbox.project_dir)
+    assert note.index("not blocked by Cowork") < note.index("doesn't let code in this chat write")
+
+
+def test_a_file_in_the_project_gets_no_note(layout):
+    assert layout.sandbox.refusal_note(_errno1(layout.project / "data.csv")) is None
+    assert layout.sandbox.refusal_note(_errno1(layout.sandbox.private_dir / "tmp" / "x")) is None
+
+
+@pytest.mark.parametrize("written", ["contacts.csv", "../q/contacts.csv", "..", "q/contacts.csv"])
+def test_a_relative_path_gets_no_note(layout, written):
+    """The cell may have changed folders, so a relative path can't be placed."""
+    assert layout.sandbox.refusal_note(_errno1(written)) is None
+
+
+def test_no_path_or_another_error_gets_no_note(layout):
+    assert layout.sandbox.refusal_note("PermissionError: [Errno 1] Operation not permitted") is None
+    assert layout.sandbox.refusal_note(f"FileNotFoundError: [Errno 2] No such file or directory: "
+                                       f"{str(layout.home / 'x')!r}") is None
+    assert layout.sandbox.refusal_note("", "") is None
+
+
+def test_the_first_path_the_sandbox_refused_is_named_past_one_in_the_project(layout):
+    refused = layout.home / "projects" / "q" / "a.csv"
+    text = _errno1(layout.project / "data.csv") + "\n" + _errno1(refused)
+    assert layout.sandbox.refusal_note(text) == READ_REFUSED_NOTE.format(path=str(refused))
+
+
+def test_a_caught_error_printed_to_output_is_read_too(layout):
+    refused = layout.home / "projects" / "q" / "a.csv"
+    note = layout.sandbox.refusal_note(None, "", f"caught: [Errno 1] Operation not permitted: {str(refused)!r}")
+    assert note == READ_REFUSED_NOTE.format(path=str(refused))
+
+
+def test_errno_13_and_a_command_line_tool_s_message_are_read(layout):
+    refused = layout.home / "projects" / "q" / "a.csv"
+    assert layout.sandbox.refusal_note(f"[Errno 13] Permission denied: {str(refused)!r}") is not None
+    assert layout.sandbox.refusal_note(f"cat: {refused}: Operation not permitted") == READ_REFUSED_NOTE.format(
+        path=str(refused)
+    )
+
+
+def test_a_quoted_path_keeps_its_quotes_and_spaces(layout):
+    folder = layout.home / "projects" / "it's mine"
+    refused = folder / "a b.csv"
+    assert layout.sandbox.refusal_note(_errno1(refused)) == READ_REFUSED_NOTE.format(path=str(refused))
 
 
 # ── real runs on macOS ───────────────────────────────────────────────────────
@@ -923,3 +1004,39 @@ def test_a_redirected_venv_create_cannot_clear_a_folder_outside_the_sandbox(layo
     with pytest.raises(RuntimeError):
         pad._create_venv()
     assert (victim / "keep.txt").read_text() == "MARKER-keep"
+
+
+_REFUSALS = """
+import os, sys
+other, outside = sys.argv[1], sys.argv[2]
+try:
+    open(other).read()
+except OSError as error:
+    print("caught:", error)
+open(outside, "w").write("x")
+"""
+
+
+@darwin
+async def test_a_real_refusal_names_the_file_and_what_works(layout):
+    """Under the real profile, both refusals a cell meets come back as notes."""
+    from anton.core.backends.local import LocalScratchpadRuntime
+
+    other_project = layout.home / "projects" / "q"
+    other_project.mkdir(parents=True)
+    (other_project / "contacts.csv").write_text("name\nx\n")
+    pad = LocalScratchpadRuntime(
+        "seatbelt-note", coding_provider="openai", coding_model="", coding_api_key="", coding_base_url="",
+        workspace_path=layout.project, seatbelt_sandbox=layout.sandbox,
+    )
+    await pad.start()
+    try:
+        args = [str(other_project / "contacts.csv"), str(layout.other / "out.csv")]
+        cell = await pad.execute(f"import sys; sys.argv = ['x', *{args!r}]\n{_REFUSALS}")
+        assert "Operation not permitted" in cell.stdout and cell.error
+        assert layout.sandbox.refusal_note(cell.stdout) == READ_REFUSED_NOTE.format(path=args[0])
+        assert layout.sandbox.refusal_note(cell.error, cell.stderr) == WRITE_REFUSED_NOTE.format(
+            path=args[1], project=layout.sandbox.project_dir
+        )
+    finally:
+        await pad.close()

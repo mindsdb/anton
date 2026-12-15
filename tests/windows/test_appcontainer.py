@@ -20,7 +20,12 @@ import pytest
 
 from anton.core.backends import appcontainer
 from anton.core.backends.appcontainer import AppContainerSandbox
-from anton.core.backends.seatbelt import SeatbeltSandbox, SeatbeltUnavailable, seatbelt_of
+from anton.core.backends.seatbelt import (
+    READ_REFUSED_NOTE,
+    SeatbeltSandbox,
+    SeatbeltUnavailable,
+    seatbelt_of,
+)
 
 windows = pytest.mark.skipif(sys.platform != "win32", reason="AppContainer is Windows only")
 
@@ -174,6 +179,45 @@ def test_a_host_tool_reads_only_what_the_container_can(layout, tmp_path):
     assert sandbox.allows_read(project / "data.csv")
     assert not sandbox.allows_read(pictures / "me.png")
     assert not sandbox.allows_read(denied / ".master_key")
+
+
+@pytest.fixture
+def desktop_layout(tmp_path):
+    """Folders as cowork-server's build_seatbelt_sandbox lays them out on Windows."""
+    home = tmp_path / "cowork-home"
+    project, sibling = home / "projects" / "a", home / "projects" / "b"
+    documents = tmp_path / "Documents"
+    for folder in (project, sibling, documents):
+        folder.mkdir(parents=True)
+    (sibling / "contacts.csv").write_text("name\nx\n")
+    (documents / "notes.txt").write_text("mine")
+    sandbox = AppContainerSandbox(
+        project_dir=project, private_dir=home / "desktop-sandbox", denied_roots=(home,),
+    )
+    return sandbox, project, sibling, documents
+
+
+def _refused(path) -> str:
+    return f"PermissionError: [WinError 5] Access is denied: {str(path)!r}"
+
+
+def test_a_file_in_another_project_gets_the_same_note_as_on_a_mac(desktop_layout):
+    sandbox, _, sibling, _ = desktop_layout
+    target = sibling / "contacts.csv"
+    assert sandbox.refusal_note(_refused(target)) == READ_REFUSED_NOTE.format(path=str(target))
+
+
+def test_a_file_outside_the_grants_gets_the_read_note_on_windows(desktop_layout):
+    """The container reads only its grants, so Documents is the sandbox's refusal too."""
+    sandbox, _, _, documents = desktop_layout
+    target = documents / "notes.txt"
+    assert sandbox.refusal_note(_refused(target)) == READ_REFUSED_NOTE.format(path=str(target))
+
+
+def test_a_file_in_the_project_or_its_private_folder_gets_no_note(desktop_layout):
+    sandbox, project, _, _ = desktop_layout
+    assert sandbox.refusal_note(_refused(project / "data.csv")) is None
+    assert sandbox.refusal_note(_refused(sandbox.private_dir / "tmp" / "x")) is None
 
 
 def test_the_launcher_refuses_an_empty_command(capsys):
@@ -703,3 +747,18 @@ def test_a_failed_hook_rolls_back_and_can_retry(monkeypatch, older, failure_at):
         exec(code, namespace)
         assert state() == completed
     assert getattr(os, "_anton_container", missing) is host_marker
+
+
+@windows
+def test_a_real_refusal_in_the_container_gets_the_note(desktop_layout):
+    """The real Windows error text, printed by a cell that caught it, yields the note."""
+    sandbox, _, sibling, _ = desktop_layout
+    target = sibling / "contacts.csv"
+    result = run_cell(sandbox, f"""
+        try:
+            open({str(target)!r}).read()
+        except OSError as error:
+            print("caught:", error)
+    """)
+    assert "caught:" in result.stdout, result.stdout + result.stderr
+    assert sandbox.refusal_note(result.stdout) == READ_REFUSED_NOTE.format(path=str(target)), result.stdout

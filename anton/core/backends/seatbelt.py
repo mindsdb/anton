@@ -42,9 +42,11 @@ rest of anton.
 
 from __future__ import annotations
 
+import ast
 import os
+import re
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -89,6 +91,45 @@ CACHE_ENV = {
     "XDG_CACHE_HOME": "cache",
     "MPLCONFIGDIR": "matplotlib",
 }
+
+
+#: A permission error that names its file: Python's OSError text (macOS
+#: ``Errno 1``, POSIX ``Errno 13``, Windows ``WinError 5``) with the path as a
+#: quoted literal, or a command-line tool's ``<path>: Operation not permitted``.
+_PERMISSION_ERROR = re.compile(
+    r"\[(?:Errno (?:1|13)|WinError 5)\] [^:\n]*: (?P<literal>'(?:[^'\\\n]|\\.)*'|\"(?:[^\"\\\n]|\\.)*\")"
+    r"|(?:^|: )(?P<bare>/[^:\n]+): (?:Operation not permitted|Permission denied)$",
+    re.MULTILINE,
+)
+
+#: What the agent reads when the sandbox refused to let its code read a file.
+READ_REFUSED_NOTE = (
+    "Cowork sandbox: Cowork's sandbox doesn't let code in this chat read `{path}`. "
+    "If the file belongs to another Cowork project, open a chat in that project. "
+    "Otherwise attach the file to this chat. No system privacy setting changes this."
+)
+#: What the agent reads for a file its code may read but not write: the
+#: error doesn't say which was tried, so the read case is ruled out first.
+WRITE_REFUSED_NOTE = (
+    "Cowork sandbox: reading `{path}` is not blocked by Cowork's sandbox, so a failed read "
+    "there comes from the operating system. Cowork's sandbox doesn't let code in this chat "
+    "write `{path}`: it can write only in this chat's project, `{project}`."
+)
+
+
+def _refused_paths(texts: Iterable[str]) -> list[str]:
+    """The paths named by permission errors in ``texts``, in order, as written."""
+    paths: list[str] = []
+    for text in texts:
+        for match in _PERMISSION_ERROR.finditer(text or ""):
+            if match.group("literal"):
+                try:
+                    paths.append(ast.literal_eval(match.group("literal")))
+                except (SyntaxError, ValueError):
+                    continue
+            else:
+                paths.append(match.group("bare"))
+    return paths
 
 
 class SeatbeltUnavailable(RuntimeError):
@@ -174,6 +215,26 @@ class SeatbeltSandbox:
         if any(_inside(real, grant) for grant in self._read_grants()):
             return True
         return not any(_inside(real, root) for root in self.denied_roots)
+
+    def refusal_note(self, *texts: str) -> str | None:
+        """What to tell the agent about a file this sandbox refused, or None.
+
+        ``texts`` are a cell's error, stderr and printed output. The first
+        absolute path a permission error names that this sandbox forbids
+        reading gets ``READ_REFUSED_NOTE``; one it lets code read but not
+        write gets ``WRITE_REFUSED_NOTE``. A path inside the writable folders
+        is skipped: whatever refused it, it wasn't this sandbox. A relative
+        path is skipped too, because the cell may have changed folders.
+        """
+        for written in _refused_paths(texts):
+            if not os.path.isabs(written):
+                continue
+            if not self.allows_read(written):
+                return READ_REFUSED_NOTE.format(path=written)
+            real = Path(os.path.realpath(written))
+            if not any(_inside(real, grant) for grant in self._writable):
+                return WRITE_REFUSED_NOTE.format(path=written, project=self.project_dir)
+        return None
 
     def _read_grants(self) -> tuple[Path, ...]:
         return (*self._writable, *self.read_only_dirs, *self.attachment_dirs)
