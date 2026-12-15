@@ -14,11 +14,8 @@ import pytest
 from anton.core.llm.anthropic import _strip_unsigned_thinking
 from anton.core.llm.endpoints import supports_session_affinity
 from anton.core.llm.openai import (
-    _IMAGE_INPUT_REFUSED,
     _REASONING_CONTENT_REFUSED,
     OpenAIProvider,
-    _has_oai_image_parts,
-    _strip_oai_image_parts,
     _translate_messages,
 )
 from anton.core.llm.provider import context_window
@@ -113,50 +110,6 @@ def test_strip_unsigned_thinking_for_direct_anthropic():
         {"type": "thinking", "thinking": "signed", "signature": "sig123"},
         {"type": "text", "text": "ok"},
     ]
-
-
-@pytest.mark.asyncio
-async def test_image_input_refusal_graceful_fallback():
-    base_url = "https://api.fireworks.ai/inference/v1"
-    model = "accounts/fireworks/models/glm-5p3-test-only"
-    _IMAGE_INPUT_REFUSED.discard((base_url, model))
-    prov = OpenAIProvider(api_key="k", base_url=base_url)
-
-    req = httpx.Request("POST", f"{base_url}/chat/completions")
-    resp_400 = httpx.Response(
-        400,
-        json={"error": {"message": "Model does not support image_url / multimodal input"}},
-        request=req,
-    )
-    bad_req = openai.BadRequestError("image_url not supported", response=resp_400, body=resp_400.json())
-    ok_resp = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok", tool_calls=[]))])
-
-    seen_payloads: list[dict] = []
-
-    async def fake_create(**kwargs):
-        seen_payloads.append(kwargs)
-        if len(seen_payloads) == 1:
-            raise bad_req
-        return ok_resp
-
-    prov._client.chat.completions.create = AsyncMock(side_effect=fake_create)
-    msgs = [
-        {"role": "system", "content": "sys"},
-        {
-            "role": "user",
-            "content": [
-                {"type": "text", "text": "Read this"},
-                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
-            ],
-        },
-    ]
-    assert _has_oai_image_parts(msgs)
-    res = await prov._create_chat({"model": model, "messages": msgs}, model, msgs)
-    assert res is ok_resp
-    assert len(seen_payloads) == 2
-    assert not _has_oai_image_parts(seen_payloads[1]["messages"])
-    assert (base_url, model) in _IMAGE_INPUT_REFUSED
-    _IMAGE_INPUT_REFUSED.discard((base_url, model))
 
 
 @pytest.mark.asyncio

@@ -149,7 +149,6 @@ _AFFINITY_SALT: str = secrets.token_hex(16)
 _PROMPT_CACHE_KEY_REFUSED: set[tuple[str, str]] = set()
 _CHAT_USER_REFUSED: set[tuple[str, str]] = set()
 _REASONING_CONTENT_REFUSED: set[tuple[str, str]] = set()
-_IMAGE_INPUT_REFUSED: set[tuple[str, str]] = set()
 
 # Models known to support Chat Completions interleaved `reasoning_content`
 # replay across tool-call rounds. Official OpenAI GPT/o-series and Claude
@@ -201,67 +200,6 @@ def _rejects_reasoning_content(exc: "openai.APIStatusError") -> bool:
         "invalid parameter",
     )
     return "reasoning_content" in msg and any(phrase in msg for phrase in refusals)
-
-
-def _has_oai_image_parts(messages: object) -> bool:
-    if not isinstance(messages, list):
-        return False
-    for m in messages:
-        if not isinstance(m, dict):
-            continue
-        c = m.get("content")
-        if isinstance(c, list) and any(
-            isinstance(p, dict) and p.get("type") in ("image_url", "image")
-            for p in c
-        ):
-            return True
-    return False
-
-
-def _strip_oai_image_parts(messages: list[dict]) -> list[dict]:
-    """Replace multimodal image blocks with a plain-text notice for text-only endpoints."""
-    placeholder = (
-        "[Image omitted: this model/endpoint does not support image input; "
-        "inspect the image file programmatically via Python/PIL/OCR instead.]"
-    )
-    out: list[dict] = []
-    for m in messages:
-        if not isinstance(m, dict) or not isinstance(m.get("content"), list):
-            out.append(m)
-            continue
-        new_parts = []
-        changed = False
-        for p in m["content"]:
-            if isinstance(p, dict) and p.get("type") in ("image_url", "image"):
-                new_parts.append({"type": "text", "text": placeholder})
-                changed = True
-            else:
-                new_parts.append(p)
-        out.append({**m, "content": new_parts} if changed else m)
-    return out
-
-
-def _rejects_image_input(exc: "openai.APIStatusError") -> bool:
-    """True when a 400/422 refuses multimodal image_url/image content blocks."""
-    body = _error_body(exc)
-    err = body.get("error", body) if isinstance(body, dict) else {}
-    msg = (str(err.get("message") or "") if isinstance(err, dict) else str(exc)).lower()
-    image_terms = ("image_url", "image input", "images", "multimodal", "vision", "image")
-    refusals = (
-        "not support",
-        "unsupported",
-        "does not support",
-        "doesn't support",
-        "not allowed",
-        "not permitted",
-        "invalid",
-        "cannot process",
-        "text only",
-        "text-only",
-        "unknown variant",
-        "unexpected",
-    )
-    return any(t in msg for t in image_terms) and any(r in msg for r in refusals)
 
 
 def _detail_locs_name(body: object, field: str, *, any_depth: bool = False) -> bool:
@@ -2057,13 +1995,6 @@ class OpenAIProvider(LLMProvider):
                 for m in kwargs["messages"]
             ]
             return {**kwargs, "messages": stripped}
-        if _has_oai_image_parts(kwargs.get("messages")) and _rejects_image_input(exc):
-            logger.warning(
-                "chat.completions image input refused for %s; continuing with text-only fallback",
-                model,
-            )
-            _IMAGE_INPUT_REFUSED.add((self._base_url or "", model))
-            return {**kwargs, "messages": _strip_oai_image_parts(kwargs["messages"])}
         # The marking helper returns the very list it was given when it adds no marks.
         if (
             self._flavor == self.FLAVOR_OPENAI_COMPATIBLE_GENERIC
@@ -2077,7 +2008,7 @@ class OpenAIProvider(LLMProvider):
 
     async def _create_chat(self, kwargs: dict, model: str, unmarked_messages: list[dict]):
         """chat.completions.create, sent again without each field the endpoint refuses."""
-        for _ in range(4):  # `user`, `reasoning_content`, `image_url`, and `cache_control`, in any order
+        for _ in range(3):  # `user`, `reasoning_content` and `cache_control`, in any order
             try:
                 return await self._client.chat.completions.create(**kwargs)
             except (openai.BadRequestError, openai.UnprocessableEntityError) as exc:
@@ -2114,7 +2045,7 @@ class OpenAIProvider(LLMProvider):
         oai_messages = _translate_messages(
             system,
             messages,
-            supports_vision=self._supports_vision and (self._base_url or "", model) not in _IMAGE_INPUT_REFUSED,
+            supports_vision=self._supports_vision,
             vision_format=self._vision_format,
             include_reasoning_content=self._supports_reasoning_content_replay(model),
         )
@@ -2270,7 +2201,7 @@ class OpenAIProvider(LLMProvider):
         oai_messages = _translate_messages(
             system,
             messages,
-            supports_vision=self._supports_vision and (self._base_url or "", model) not in _IMAGE_INPUT_REFUSED,
+            supports_vision=self._supports_vision,
             vision_format=self._vision_format,
             include_reasoning_content=self._supports_reasoning_content_replay(model),
         )
