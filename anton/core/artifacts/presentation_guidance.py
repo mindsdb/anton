@@ -110,8 +110,6 @@ PRESENTATION_GUIDANCE = """\
   - Composition: asymmetric grids (7/5, 8/4), colour fields and images
     that bleed off the edge, a giant numeral or word as the slide's image,
     hairline rules and section numbers, generous empty space.
-  - Diagrams drawn in the page: flows, timelines, comparisons and maps in
-    SVG or CSS, in the deck's palette and type, labelled directly.
   - A slide that responds when that teaches: a scenario toggle, a slider
     for an assumption, hover to read a point; its default state reads alone.
   - Texture with restraint: a grain from an inline SVG `feTurbulence`, a
@@ -141,10 +139,10 @@ PRESENTATION_GUIDANCE = """\
     story walks through them.
   Builds: the next key first reveals the slide's next step (a series, a
   bullet, a highlight), then moves on; back undoes them in order. Motion
-  starts when a slide shows and ends; ambient motion (a drifting
-  gradient field, slow particles) stays quiet, pauses on hidden slides
-  and never sits behind text. Under `prefers-reduced-motion` and in
-  print, everything shows in its final state at once.
+  starts when a slide shows and ends; no endless loop unless the user
+  asks for motion, and then it pauses on hidden slides and never sits
+  behind text. Under `prefers-reduced-motion` and in print, everything
+  shows in its final state at once.
   VISUALIZATION: a chart on a slide shows one finding, big, and moves
   to make it.
   - ECharts with motion: `universalTransition` to morph one chart into
@@ -164,10 +162,10 @@ PRESENTATION_GUIDANCE = """\
   - Space: `globe.gl` with arcs flying between places and the globe
     turning to each one as the story moves; a map whose regions fill as
     the numbers arrive.
-  - Canvas and SVG drawn in the page: a particle field where each
-    particle is one record and they flock into groups, a radial or
-    spiral timeline, a treemap that zooms into the part being discussed,
-    a force layout that settles as the slide opens.
+  - Drawn in the page with SVG, CSS or canvas: flows and timelines
+    labelled directly, a particle field where each particle is one record
+    and they gather into groups, a radial timeline, a treemap that zooms
+    into the part being discussed, a force layout that settles.
   Every chart keeps direct labels, the deck's type and palette, an
   accent for the one series that matters, and a readable final frame.
   SLIDES: one idea per slide, its title saying that idea as a claim in 2-9

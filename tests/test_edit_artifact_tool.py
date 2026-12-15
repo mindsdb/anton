@@ -397,7 +397,7 @@ def test_a_whole_page_redesign_is_a_rebuild_not_an_edit():
     layout. Parts go to edit_artifact; the whole page is rebuilt."""
     from anton.core.tools.edit_artifact import EDIT_ARTIFACT_PROMPT, EDIT_ARTIFACT_TOOL, _GENERATE_EDIT_WITH_EDITOR
 
-    assert "is a rebuild: call `generate_artifact` with the existing slug" in EDIT_ARTIFACT_PROMPT
+    assert 'A whole-page redesign, new structure or "match <site>" is a rebuild' in EDIT_ARTIFACT_PROMPT
     assert "unless asked" not in EDIT_ARTIFACT_PROMPT
-    assert "Not for a redesign of the whole page" in EDIT_ARTIFACT_TOOL.description
-    assert "matching a reference site" in _GENERATE_EDIT_WITH_EDITOR
+    assert "not a whole-page redesign" in EDIT_ARTIFACT_TOOL.description
+    assert "(a whole-page redesign)" in _GENERATE_EDIT_WITH_EDITOR

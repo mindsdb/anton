@@ -205,8 +205,10 @@ def test_decks_get_transitions_and_visualization_ideas_that_run_in_the_preview()
                  "particle field"):
         assert idea in PRESENTATION_GUIDANCE, idea
     # Motion ends, respects reduced motion and prints still.
-    assert "everything shows in its final state at once" in PRESENTATION_GUIDANCE
+    assert "everything\n  shows in its final state at once" in PRESENTATION_GUIDANCE
     assert "pauses on hidden slides" in PRESENTATION_GUIDANCE
+    # The fast path's rule against endless loops holds for decks too.
+    assert "no endless loop unless the user\n  asks for motion" in PRESENTATION_GUIDANCE
     assert "animation ends in a still final frame that prints" in PRESENTATION_GUIDANCE
     # No library the preview blocks.
     for blocked in ("gsap", "three.js", "anime.js", "lottie", "d3-transition"):

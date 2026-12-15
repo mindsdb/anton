@@ -403,11 +403,9 @@ RENAME_HINT = "To rename an artifact, call `update_artifact(slug, name=...)`"
 EDIT_ARTIFACT_PROMPT = f"""EDITING AN EXISTING ARTIFACT:
 For page edits to a registered artifact (style, label, chart, filter, sort, bug fix, or \
 failed browser check), call `edit_artifact(slug, task)` directly (`slug` may be its \
-name — no `list_artifacts` needed first); do not patch in scratchpad. Size the change \
-first: a change to some parts of the page goes to `edit_artifact`; a change to the whole \
-page — a redesign, a new layout or visual direction throughout, a new structure, or \
-"make it look like <site or reference>" — is a rebuild: call `generate_artifact` with \
-the existing slug and the full request, so the page is composed again, not patched. For figure-verification updates, ALWAYS call \
+name — no `list_artifacts` needed first); do not patch in scratchpad. A whole-page \
+redesign, new structure or "match <site>" is a rebuild: `generate_artifact` with the \
+existing slug and the full request. For figure-verification updates, ALWAYS call \
 `edit_artifact` to add a visible verification note on the page even if unchanged. \
 Registered artifacts only — never for plain project files (edit those in scratchpad). \
 {RENAME_HINT}; edit_artifact edits the page.
@@ -428,10 +426,9 @@ def _tool():
     return ToolDef(
         name="edit_artifact",
         description=(
-            "Change part of a registered artifact (restyle a part, relabel, filter/sort/chart, "
-            "verification notes, bug/browser-check fixes). Not for a redesign of the whole page or "
-            "matching a reference site: rebuild those with generate_artifact and the slug. "
-            "Reads, patches, browser-checks, and "
+            "Change part of a registered artifact (restyle, relabel, filter/sort/chart, "
+            "verification notes, bug/browser-check fixes); not a whole-page redesign. Reads, patches, "
+            "browser-checks, and "
             "rolls back on failure. Registered artifacts only — never plain project files. "
             f"{RENAME_HINT}; this tool edits the page. Cannot fetch or change its data: use the "
             "`refresh-artifact-data` skill."
@@ -458,8 +455,8 @@ _GENERATE_EDIT_SENTENCE = (
     "For an EDIT, pass the existing slug instead of name so the existing artifact is updated."
 )
 _GENERATE_EDIT_WITH_EDITOR = (
-    "To change part of an existing page, call edit_artifact instead. Pass an existing slug here to rebuild: a "
-    "redesign of the whole page, a new structure or visual direction, or matching a reference site."
+    "To change part of an existing page, call edit_artifact instead; pass an existing slug here to rebuild "
+    "(a whole-page redesign)."
 )
 
 # (old, new) pairs applied to the system prompt's ARTIFACTS section when

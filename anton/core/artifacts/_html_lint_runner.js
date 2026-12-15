@@ -8,7 +8,8 @@
 // blob between RESULT_JSON_START/RESULT_JSON_END on stdout: console errors
 // scoped to the target's own directory (excludes Electron's own internal
 // diagnostics, e.g. its CSP warning — filtered by source, not content),
-// failed local (file://) asset requests, and whether the renderer crashed.
+// failed local (file://) asset requests, whether the renderer crashed, and
+// text drawn over other text (OVERLAP_CHECK).
 //
 // Network policy (onBeforeRequest below): runs automatically per cell,
 // unlike a human opening the artifact, so it's tighter than normal runtime.

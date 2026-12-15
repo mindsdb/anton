@@ -477,9 +477,9 @@ def unverified_findings(outcome: RenderCheckOutcome) -> UnverifiedFindings:
     """What an unverified check still found, grouped like `grouped_findings`.
 
     An exception beside a library the check could not load, say, or a
-    `blank_view`, `overflow` or `loading_label` seen before the deadline.
-    After a timeout the lead says the findings came before it, and each of
-    those three says the page may still have been drawing, which is why the
+    `blank_view`, `overflow`, `loading_label` or `overlap` seen before the
+    deadline. After a timeout the lead says the findings came before it, and
+    each of those four says the page may still have been drawing, which is why the
     service leaves them unverified (rule 4 in `RenderCheckResult`). No `timeout`
     finding, which `unverified_reason` already names. Empty for
     `RenderCheckUnavailable`, which holds no findings.
