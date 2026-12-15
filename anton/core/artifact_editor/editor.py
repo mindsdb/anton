@@ -41,6 +41,7 @@ Every rejected patch is written to the editor's JSONL record (``records``).
 from __future__ import annotations
 
 import asyncio
+import os
 import json
 import logging
 import re
@@ -307,6 +308,10 @@ class ArtifactEditor:
         self.served: dict[str, str] = {}
         self.used: dict[str, int] = {}
         self.applied: list[str] = []
+        # Pages only the host's deck fit script changed (ENG-5521): still
+        # written, undone and versioned with the edit, but not named to the
+        # user as something the edit updated.
+        self._fit_only: set[str] = set()
         self.attempted: list[str] = []
         self.unplaced: list[str] = []
         self.read_paths: list[str] = []
@@ -537,7 +542,7 @@ class ArtifactEditor:
                     result = await self._check()
                     if result.status == "failed":
                         raise _GiveUp("the model stopped answering, and the check failed", result)
-                    return self._outcome("Updated " + ", ".join(self.applied) + ".", result)
+                    return self._outcome(self._updated(), result)
                 self.empties = 0
                 self._assistant(reply, [])
                 if self.applied:
@@ -576,7 +581,7 @@ class ArtifactEditor:
                     self.complete, self.closing = False, ""
                     self._check_failed(result)
                     continue
-                return self._outcome(self.closing or "Updated " + ", ".join(self.applied) + ".", result)
+                return self._outcome(self.closing or self._updated(), result)
         raise _OutOfRounds()
 
     def _assistant(self, text: str, calls: Sequence[ToolCall]) -> None:
@@ -829,6 +834,7 @@ class ArtifactEditor:
         self.ws.write(files)
 
     def _landed(self, paths: Sequence[str]) -> None:
+        self._fit_only.difference_update(paths)
         for path in paths:
             if path not in self.applied:
                 self.applied.append(path)
@@ -966,7 +972,56 @@ class ArtifactEditor:
 
     # ── the check ────────────────────────────────────────────────────
 
+    def _fit_decks(self) -> None:
+        """Give a deck page the host's fit script before it is checked (ENG-5521).
+
+        The edited pages and the primary page: an edit to a deck's styles
+        alone still gets its page fitted, and a page an older check wrongly
+        took for a deck gets the script taken off. Written like any other
+        edit, so a failed edit puts it back with the rest.
+        """
+        from anton.core.artifacts.deck_fit import has_deck_fit, looks_like_deck, settle_deck_fit
+        from anton.core.artifact_editor.workspace import HTML_SUFFIXES
+
+        primary = getattr(self.ws, "primary", None)
+        paths = [p for p in dict.fromkeys([*self.applied, *([primary] if primary else [])])
+                 if os.path.splitext(p)[1].lower() in HTML_SUFFIXES]
+        for path in paths:
+            view = self._view(path)
+            if not view:
+                continue
+            deck = looks_like_deck(view)
+            if not deck and not has_deck_fit(view):
+                continue
+            # A CoworkPage page shows only its program: the script would land
+            # outside it, and the workspace refuses that write.
+            try:
+                raw = (self.ws.folder / path).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if self.ws.is_component_html(raw):
+                continue
+            fitted = settle_deck_fit(view, deck)
+            if fitted == view:
+                continue
+            what = "add the deck fit script to" if deck else "take the deck fit script off"
+            try:
+                self._write({path: fitted})
+            except WorkspaceError as exc:
+                self.progress.log(f"could not {what} {path}: {_clip(str(exc), 120)}")
+                continue
+            fit_only = path not in self.applied
+            self._landed([path])
+            if fit_only:
+                self._fit_only.add(path)
+            self.progress.log(("added the deck fit script to " if deck else "took the deck fit script off ") + path)
+
     async def _check(self) -> CheckResult:
+        if self.applied:
+            try:
+                await asyncio.to_thread(self._fit_decks)
+            except Exception:  # noqa: BLE001 — the fit is a help, never a reason to fail the edit
+                _log.debug("the deck fit script was not added", exc_info=True)
         self._stage("checking")
         self.progress.status("Checking the page...")
         started = time.monotonic()
@@ -1009,6 +1064,11 @@ class ArtifactEditor:
         self._stage("fixing", round=self.fix_rounds, findings=len(result.findings))
         image = (result.screenshot_b64, result.screenshot_media_type) if result.screenshot_b64 else None
         self._say(prompts.CHECK_FAILED + result.describe(), image=image)
+
+    def _updated(self) -> str:
+        """The fallback reply: the files the edit changed, not those only the deck fit script touched."""
+        named = [p for p in self.applied if p not in self._fit_only] or list(self.applied)
+        return "Updated " + ", ".join(named) + "."
 
     def _outcome(self, reply: str, check: CheckResult | None, *, rewrote: bool = False) -> Outcome:
         return Outcome("applied", reply=reply.strip(), files=list(self.applied), check=check, rewrote=rewrote)

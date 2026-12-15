@@ -168,6 +168,12 @@ def build_call_kickoff(state: PrdState, *, include_connections: bool = True) -> 
     connections = datasources_or_none(state) if include_connections else ""
     pads = (state.scratchpads_context or "").strip()
     attached = render_for_gathering(state.attachments)
+    ref = getattr(state, "style_reference", None)
+    if ref is not None:
+        # The design is settled by the site the user pointed at (ENG-5524).
+        from anton.core.artifacts.style_reference import render_for_gathering as style_for_gathering
+
+        attached = (f"{attached}\n\n" if attached else "") + style_for_gathering(ref)
     return (
         f"## Artifact target\n"
         f"Artifact slug: {state.slug}\n"

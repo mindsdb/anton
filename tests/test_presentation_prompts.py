@@ -98,7 +98,10 @@ async def test_a_data_backed_deck_skips_the_component_writer(tmp_path, monkeypat
     assert not calls[0]["system"].startswith(component_page.SYSTEM)
     assert calls[0]["system"].count(PRESENTATION_GUIDANCE) == 1
     assert calls[0]["system"].count(CRAFT_GUIDANCE) == 1
-    assert observed_data.strip_binding((tmp_path / "index.html").read_text()) == html
+    from anton.core.artifacts.deck_fit import ensure_deck_fit
+
+    # The page as written, with the host's fit script (ENG-5521).
+    assert observed_data.strip_binding((tmp_path / "index.html").read_text()) == ensure_deck_fit(html)
 
 
 def test_a_slide_always_fits_the_window_without_scrolling():
@@ -107,8 +110,10 @@ def test_a_slide_always_fits_the_window_without_scrolling():
     from anton.core.artifacts.presentation_guidance import PRESENTATION_GUIDANCE
 
     assert "nobody\n  scrolls up or down to read one" in PRESENTATION_GUIDANCE
-    assert "transform: scale(min(innerWidth / 1920" in PRESENTATION_GUIDANCE
-    assert "`overflow: hidden`" in PRESENTATION_GUIDANCE
+    # The host scales the marked stage (ENG-5521); the model writes no fit code.
+    assert "marked\n  `data-deck-stage`" in PRESENTATION_GUIDANCE
+    assert "write no scale, zoom or centring code of your own" in PRESENTATION_GUIDANCE
+    assert "transform: scale(min(innerWidth / 1920" not in PRESENTATION_GUIDANCE
     assert "Never let a slide's height\n  follow its content" in PRESENTATION_GUIDANCE
     assert "the\n  whole slide shows without scrolling" in PRESENTATION_GUIDANCE
 

@@ -491,7 +491,8 @@ GENERATE_ARTIFACT_TOOL = ToolDef(
                 "type": "string",
                 "description": (
                     "1-2 sentences covering only what they said or implied. Do not add "
-                    "features/styling (put brief corrections here with `user_request` unchanged)."
+                    "features/styling (put brief corrections here with `user_request` unchanged; "
+                    "a site's look the user pointed at goes in `style_reference`)."
                 ),
             },
             "known_data": {
@@ -517,6 +518,13 @@ GENERATE_ARTIFACT_TOOL = ToolDef(
                     "Only files the user actually provided (`.cowork/files/...`, "
                     "`.anton/uploads/...`) or `generate_image` outputs; paths outside "
                     "the workspace or under `.anton/` other than uploads/artifacts refused."
+                ),
+            },
+            "style_reference": {
+                "type": "string",
+                "description": (
+                    "Id from `capture_site_style` when the user wants the look of a site: its "
+                    "fonts, logo and CSS go to the builder. Pass it on every call of this build."
                 ),
             },
         },
