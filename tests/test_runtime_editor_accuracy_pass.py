@@ -105,8 +105,8 @@ async def test_persisted_content_hash_dedup_skips_reloaded_cells_but_not_fresh_c
     scheduled: list[asyncio.Task] = []
     orig_create_task = asyncio.create_task
 
-    def _capture(coro):
-        t = orig_create_task(coro)
+    def _capture(coro, **kwargs):
+        t = orig_create_task(coro, **kwargs)
         scheduled.append(t)
         return t
 
