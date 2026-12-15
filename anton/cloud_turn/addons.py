@@ -151,7 +151,7 @@ class CloudAddons:
             except Exception:
                 logger.warning("cloud turn: withdraw_user_input failed", exc_info=True)
         known = self._addons.get(addon_id)
-        if withdrawn:
+        if withdrawn or (known is not None and known["state"] == "withdrawn"):
             state = "withdrawn"
         elif known is not None and known["state"] == "returned":
             # Too late to take back, but not read either: it is the next task.
