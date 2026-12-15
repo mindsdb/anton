@@ -5,16 +5,22 @@
   var printing = false, queued = false, held = false;
   /* The stages fitted, the controls lifted above them, every element given a style. */
   var mine = [], lifted = [], touched = [];
-  /* The last scan: its stages, whether they are slides fitted one by one, when, and whether it is stale. */
-  var cache = [], each = false, scanned = -1e9, dirty = true, trailing = 0;
+  /* The last scan: its stages, when, and whether it is stale. */
+  var cache = [], scanned = -1e9, dirty = true, trailing = 0;
   var MEDIA = /^(CANVAS|IMG|VIDEO|IFRAME|SVG|OBJECT|EMBED|PICTURE|AUDIO)$/;
   var MEDIA_INSIDE = 'video, canvas, iframe, object, embed, audio';
+  /* A box holding only one of these is a picture too (a canvas app, a video); a box holding one image
+     may be a title slide. */
+  var PLAYER = /^(CANVAS|VIDEO|IFRAME|OBJECT|EMBED|AUDIO)$/;
+  var WRAP = 'data-anton-deck-wrap';
   var CONTROL = 'button, a[href], input, select, textarea, [role=button], [onclick], [tabindex]';
   var QUIET = /^(SCRIPT|STYLE|LINK|META|TEMPLATE|NOSCRIPT|TITLE)$/;
   /* What makes a parent the box a fixed element is placed in, or clipped by, and its default. */
   var BOXING = [['filter', 'none'], ['backdrop-filter', 'none'], ['-webkit-backdrop-filter', 'none'],
-    ['perspective', 'none'], ['will-change', 'auto'], ['contain', 'none'], ['container-type', 'normal'],
+    ['perspective', 'none'], ['will-change', 'auto'], ['contain', 'none'],
     ['content-visibility', 'visible'], ['clip-path', 'none']];
+  /* container-type is left alone: cqw units inside the stage depend on it. The box it makes for a
+     fixed element is measured and corrected instead. */
 
   function tag(el) { return String(el.tagName || '').toUpperCase(); }
 
@@ -42,11 +48,12 @@
     return p === 'absolute' || p === 'fixed';
   }
   function sized(el) { return el.offsetWidth === W && el.offsetHeight === H; }
-  /* A picture, or a box that holds one picture and no text: a 1920x1080 picture is not a stage. */
+  /* A picture, or a box that holds one canvas, video or frame and no text: a 1920x1080 picture is not
+     a stage. */
   function picture(el) {
     if (MEDIA.test(tag(el))) return true;
     var kids = el.children;
-    return kids.length === 1 && MEDIA.test(tag(kids[0])) && !String(el.textContent || '').trim();
+    return kids.length === 1 && PLAYER.test(tag(kids[0])) && !String(el.textContent || '').trim();
   }
   function viewport() {
     var vw = de.clientWidth, vh = de.clientHeight;
@@ -54,12 +61,24 @@
     return [vw, vh];
   }
 
+  /* Slides stacked straight in the body are moved into one host-owned wrapper, which is fitted: the
+     body is never scaled (its fixed controls stay as they are), and each slide keeps its own
+     translate and transform. */
+  function wrap(slides) {
+    var box = document.createElement('div');
+    box.setAttribute(WRAP, '');
+    box.style.setProperty('position', 'relative');
+    box.style.setProperty('width', W + 'px');
+    box.style.setProperty('height', H + 'px');
+    slides[0].parentNode.insertBefore(box, slides[0]);
+    for (var i = 0; i < slides.length; i++) box.appendChild(slides[i]);
+    return box;
+  }
+
   /* The stages: the outermost marked elements, or else the outermost 1920x1080 elements that are not
-     pictures. Several of those are slides stacked in one parent: the parent is fitted, or, when that
-     parent is the body, each slide is, on top of its own transform. */
+     pictures. Several of those are slides stacked in one parent, and the parent is fitted. */
   function scan() {
     var marked = document.querySelectorAll('[data-deck-stage]'), out = [], i, j;
-    each = false;
     if (marked.length) {
       for (i = 0; i < marked.length; i++) {
         var inside = false;
@@ -81,11 +100,12 @@
     for (i = 0; i < out.length; i++) {
       if (!positioned(out[i]) || out[i].parentElement !== parent) return [];
     }
-    if (!parent || parent === document.body || parent === de) { each = true; return out; }
+    if (!parent || parent === de) return [];
+    if (parent === document.body) return [wrap(out)];
     return [parent];
   }
   function still(c) {
-    return de.contains(c) && (c.hasAttribute('data-deck-stage') || sized(c));
+    return de.contains(c) && (c.hasAttribute('data-deck-stage') || c.hasAttribute(WRAP) || sized(c));
   }
   function stages() {
     var now = Date.now(), fresh = !dirty && now - scanned < 300, i;
@@ -158,21 +178,22 @@
     if (cs.zIndex === 'auto' || isNaN(z) || z < 1) set(k, 'z-index', '1');
     lifted.push(k);
   }
-  /* Small controls are lifted above the stage. A large panel of them at a side (notes beside the slides)
-     keeps its room: the stage is fitted in the rest of the window. */
+  /* Small controls are lifted above the stage. A large panel of them flush with one side of the window
+     and spanning most of it (speaker notes, a thumbnail strip) keeps its room: the stage is fitted in
+     the rest. A centred dialog or overlay never takes room. */
   function room(list, v) {
-    var near = [], i, l = 0, t = 0, r = 0, b = 0;
+    var near = [], i, l = 0, t = 0, r = 0, b = 0, EDGE = 4;
     for (i = 0; i < list.length; i++) neighbours(list[i], near);
     for (i = 0; i < near.length; i++) {
       var k = near[i], box = k.getBoundingClientRect();
       if (box.width * box.height <= 0.25 * v[0] * v[1]) { raise(k); continue; }
-      if (box.height >= 0.5 * v[1] && box.width <= 0.6 * v[0]) {
-        if (box.left + box.width / 2 < v[0] / 2) l = Math.max(l, box.right); else r = Math.max(r, v[0] - box.left);
-      } else if (box.width >= 0.5 * v[0] && box.height <= 0.6 * v[1]) {
-        if (box.top + box.height / 2 < v[1] / 2) t = Math.max(t, box.bottom); else b = Math.max(b, v[1] - box.top);
-      } else {
-        continue;
-      }
+      var tall = box.height >= 0.8 * v[1] && box.width <= 0.6 * v[0];
+      var wide = box.width >= 0.8 * v[0] && box.height <= 0.6 * v[1];
+      if (tall && box.left <= EDGE) l = Math.max(l, box.right);
+      else if (tall && box.right >= v[0] - EDGE) r = Math.max(r, v[0] - box.left);
+      else if (wide && box.top <= EDGE) t = Math.max(t, box.bottom);
+      else if (wide && box.bottom >= v[1] - EDGE) b = Math.max(b, v[1] - box.top);
+      else continue;
       raise(k);
     }
     var w = v[0] - l - r, h = v[1] - t - b;
@@ -197,16 +218,6 @@
     set(el, 'z-index', '0');
     set(el, 'zoom', '1');
     set(el, 'transform-origin', '0px 0px');
-    if (each) {
-      /* A slide among others in the body: placed by translate and scale, which apply before its own
-         transform, so the transform that shows or hides it keeps working. */
-      set(el, 'left', '0px');
-      set(el, 'top', '0px');
-      set(el, 'translate', L + 'px ' + T + 'px');
-      set(el, 'scale', String(k));
-      set(el, 'rotate', 'none');
-      return;
-    }
     var last = el.__deckFit, s = k, x = L, y = T;
     if (last && last.k === k && last.L === L && last.T === T && intact(el, last)) {
       /* Measured against what was applied last time: correct for whatever the parents still do. */

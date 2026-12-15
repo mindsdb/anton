@@ -15,12 +15,13 @@ stage:
 * every element marked `data-deck-stage`, or else
 * the outermost 1920x1080 elements (layout size, which a transform does not
   change) that are not pictures: a canvas, image, video, frame or SVG of
-  that size is not a stage. Several of those are slides stacked in one
-  parent: the parent is fitted, or, when it is the body, each slide is, by
-  `translate` and `scale` on top of its own `transform`, so a deck that
-  shows and hides slides with a transform keeps doing so and fixed controls
-  in the body are not scaled. Slides one under another in normal flow are
-  a scrolling page and are left alone.
+  that size, or a box holding only a canvas, video or frame, is not a
+  stage (a box holding one image may be a title slide). Several of those
+  are slides stacked in one parent, and the parent is fitted; slides
+  stacked straight in the body are first moved into one host-owned wrapper
+  (`data-anton-deck-wrap`), so the body and its fixed controls are never
+  scaled and each slide keeps its own `translate` and `transform`. Slides
+  one under another in normal flow are a scrolling page and are left alone.
 
 It pins each stage with `position: fixed`, scales it from its top-left
 corner by `min(width / 1920, height / 1080)` of the layout viewport
@@ -28,9 +29,11 @@ corner by `min(width / 1920, height / 1080)` of the layout viewport
 change), centres it, and hides the window's scrollbars. Parents that scale,
 move, box or clip a fixed element (`zoom`, `scale`, `filter`,
 `will-change`, `contain`, `clip-path`...) are put back to plain, and what
-is left is measured and corrected on the next pass. Controls next to the
-stage are lifted above it; a large panel of them at one side (speaker notes
-beside the slides) keeps its room and the stage fits in the rest. A
+is left (a `container-type`, kept for the stage's cqw units) is measured
+and corrected on the next pass. Controls next to the stage are lifted
+above it; a large panel of them flush with one side of the window and
+spanning most of it (speaker notes, a thumbnail strip) keeps its room and
+the stage fits in the rest, while a centred dialog never takes room. A
 full-screen request for the stage or a part of a slide goes to the whole
 page (the browser's full-screen styles would undo the scale); a video or
 canvas keeps its own.

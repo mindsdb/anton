@@ -298,7 +298,7 @@ def test_a_small_clipping_parent_does_not_cut_the_stage(browser, css):
         page.close()
 
 
-def test_slides_in_the_body_are_fitted_one_by_one_and_fixed_controls_stay_unscaled(browser):
+def test_slides_in_the_body_are_fitted_through_a_host_wrapper_and_fixed_controls_stay_unscaled(browser):
     page = _open(browser, _page(
         ".slide{position:absolute;top:0;left:0;width:1920px;height:1080px;transform:translateX(100vw)}"
         ".slide.active{transform:none}",
@@ -317,12 +317,97 @@ def test_slides_in_the_body_are_fitted_one_by_one_and_fixed_controls_stay_unscal
         page.close()
 
 
-def test_a_box_holding_one_picture_is_not_a_stage(browser):
+def test_a_box_holding_one_canvas_is_not_a_stage(browser):
     page = _open(browser, _page("", "<figure id=m style='display:inline-block;margin:0;line-height:0'>"
                                     "<canvas width=1920 height=1080 style='display:block'></canvas></figure>"
                                     "<div style='height:2000px'></div>"))
     try:
         assert page.evaluate("getComputedStyle(m).position") == "static"
         assert page.evaluate("getComputedStyle(document.body).overflow") == "visible"
+    finally:
+        page.close()
+
+
+# ── the re-verify of the third version ──────────────────────────────
+
+
+def test_slides_in_the_body_that_switch_by_their_own_translate_keep_switching(browser):
+    # Tailwind v4's translate-x-* writes the `translate` property, not `transform`.
+    page = _open(browser, _page(
+        ".slide{position:absolute;top:0;left:0;width:1920px;height:1080px;translate:100vw 0}"
+        ".slide.active{translate:0 0}",
+        "<section class='slide active' id=a>A</section><section class=slide id=b>B</section>"
+        "<button id=nx style='position:fixed;z-index:5;right:4px;bottom:4px;width:40px;height:30px'"
+        " onclick=\"a.classList.remove('active');b.classList.add('active')\">n</button>"))
+    try:
+        assert page.evaluate("document.elementFromPoint(300, 300).id") == "a"
+        assert _near(page.evaluate(RECT, "#a"), _want(1280, 720))
+        # The slides' own translate is untouched; a host wrapper is what is fitted.
+        assert page.evaluate("a.style.translate || ''") == ""
+        assert page.evaluate("a.parentElement.hasAttribute('data-anton-deck-wrap')")
+        assert page.evaluate(RECT, "#nx") == [1236, 686, 40, 30]
+        page.click("#nx")
+        page.wait_for_timeout(200)
+        assert page.evaluate("document.elementFromPoint(300, 300).id") == "b"
+        assert _near(page.evaluate(RECT, "#b"), _want(1280, 720))
+    finally:
+        page.close()
+
+
+def test_container_query_units_inside_the_stage_are_kept(browser):
+    page = _open(browser, _page(
+        ".wrap{container-type:inline-size;width:1920px}.stage{width:1920px;height:1080px}.t{font-size:5cqw;margin:0}",
+        "<div class=wrap id=w><div class=stage data-deck-stage id=s><p class=t id=t>Title</p></div></div>"))
+    try:
+        assert page.evaluate("getComputedStyle(t).fontSize") == "96px"
+        assert page.evaluate("getComputedStyle(w).containerType") == "inline-size"
+        assert _near(page.evaluate(RECT, "#s"), _want(1280, 720))
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize("css", [
+    "left:384px;top:126px;width:512px;height:468px",   # a centred dialog
+    "left:200px;top:40px;width:880px;height:640px",    # a big overlay not flush with an edge
+])
+def test_a_centred_dialog_never_shrinks_the_stage(browser, css):
+    page = _open(browser, _page(
+        f".stage{{width:1920px;height:1080px}}#help{{position:fixed;z-index:10;{css}}}",
+        "<div class=stage data-deck-stage id=s>x</div><div id=help><button>Close</button></div>"))
+    try:
+        assert _near(page.evaluate(RECT, "#s"), _want(1280, 720))
+    finally:
+        page.close()
+
+
+def test_a_strip_flush_with_the_bottom_keeps_its_room_and_a_closed_panel_gives_it_back(browser):
+    page = _open(browser, _page(
+        ".stage{width:1920px;height:1080px}#strip{position:fixed;z-index:3;left:0;bottom:0;width:100%;height:216px}",
+        "<div class=stage data-deck-stage id=s>x</div><div id=strip><button>1</button><button>2</button></div>"))
+    try:
+        left, top, width, height = page.evaluate(RECT, "#s")
+        assert top + height <= 720 - 216 + 1 and abs(height - 504) <= 1
+    finally:
+        page.close()
+    page = _open(browser, _page(
+        ".row{display:flex}.stage{width:1920px;height:1080px}#side{width:500px;height:720px;flex:none}"
+        "#side.hide{display:none}",
+        "<div class=row><aside id=side><button>x</button></aside><div class=stage data-deck-stage id=s>x</div></div>"))
+    try:
+        assert page.evaluate(RECT, "#s")[0] >= 500
+        page.evaluate("side.classList.add('hide')")
+        page.wait_for_timeout(300)
+        assert _near(page.evaluate(RECT, "#s"), _want(1280, 720))
+    finally:
+        page.close()
+
+
+def test_an_unmarked_title_slide_holding_one_image_is_fitted(browser):
+    page = _open(browser, _page(
+        ".stage{width:1920px;height:1080px}",
+        "<div class=stage id=s><img width=1920 height=1080 style='display:block' "
+        "src='data:image/gif;base64,R0lGODlhAQABAAAAACw='></div>"))
+    try:
+        assert _near(page.evaluate(RECT, "#s"), _want(1280, 720))
     finally:
         page.close()
