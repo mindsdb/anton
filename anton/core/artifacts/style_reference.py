@@ -608,7 +608,21 @@ class _Sheet:
     imports: list[str] = field(default_factory=list)
 
 
-_COMMENT_RE = re.compile(r"/\*.*?\*/", re.S)
+def _strip_comments(css: str) -> str:
+    """`css` without its /* comments */, in one pass (an unclosed one ends the text)."""
+    out: list[str] = []
+    i = 0
+    while True:
+        start = css.find("/*", i)
+        if start == -1:
+            out.append(css[i:])
+            break
+        out.append(css[i:start])
+        end = css.find("*/", start + 2)
+        if end == -1:
+            break
+        i = end + 2
+    return "".join(out)
 
 
 def _blocks(css: str):
@@ -660,7 +674,7 @@ _NESTING_AT = ("@media", "@supports", "@layer", "@container", "@document", "@sco
 
 def parse_css(css: str, *, base: str) -> _Sheet:
     sheet = _Sheet(base=base)
-    css = _COMMENT_RE.sub("", css)
+    css = _strip_comments(css)
 
     def walk(text: str, media: str, depth: int) -> None:
         if depth > 6:
@@ -745,8 +759,7 @@ def css_digest(
         for prop, value in _DECL_RE.findall(rule.body):
             if prop.lower() not in _BACKGROUND_PROPS:
                 continue
-            for _, raw in _URL_RE.findall(value):
-                raw = raw.strip()
+            for raw in css_urls(value):
                 if raw and raw not in seen_urls:
                     seen_urls.add(raw)
                     base = next((s.base for s in sheets if rule in s.rules), "")
@@ -838,8 +851,39 @@ def _family_names(value: str, defs: dict[str, str], depth: int = 0) -> set[str]:
 
 
 _DECL_RE = re.compile(r"([a-zA-Z-]+)\s*:\s*([^;]+)")
-_URL_RE = re.compile(r"""url\(\s*(['"]?)(.*?)\1\s*\)""", re.S)
 _LONG_DATA_URI_RE = re.compile(r"""data:[^)'"\s]{120,}""")
+MAX_URLS_PER_VALUE = 20
+
+
+def css_urls(value: str, *, limit: int = MAX_URLS_PER_VALUE) -> list[str]:
+    """The `url(...)` targets in a CSS value, read with `str.find` only: a
+    hostile value of unclosed `url("` costs one pass per url, at most `limit`."""
+    found: list[str] = []
+    i = 0
+    low = value.lower()
+    while len(found) < limit:
+        at = low.find("url(", i)
+        if at == -1:
+            break
+        j = at + 4
+        while j < len(value) and value[j] in " \t\r\n":
+            j += 1
+        if j < len(value) and value[j] in "\"'":
+            end = value.find(value[j], j + 1)
+            if end == -1:
+                break
+            target = value[j + 1:end]
+            close = value.find(")", end)
+            i = (close if close != -1 else end) + 1
+        else:
+            end = value.find(")", j)
+            if end == -1:
+                break
+            target = value[j:end].strip()
+            i = end + 1
+        if target:
+            found.append(target.strip())
+    return found
 _BACKGROUND_PROPS = frozenset({"background", "background-image", "mask", "mask-image", "-webkit-mask-image"})
 
 
@@ -857,11 +901,11 @@ def _font_faces(sheets: list[_Sheet]) -> list[dict]:
             if not family or not src:
                 continue
             urls = []
-            for entry in src.split(","):
-                m = _URL_RE.search(entry)
-                if not m:
+            for entry in src.split(",")[:MAX_URLS_PER_VALUE]:
+                targets = css_urls(entry, limit=1)
+                if not targets:
                     continue
-                raw = m.group(2).strip()
+                raw = targets[0]
                 if raw.startswith("data:"):
                     continue
                 fmt = (re.search(r"""format\(\s*['"]?([^'")]+)""", entry) or [None, ""])[1].lower()
@@ -1060,7 +1104,7 @@ async def _stylesheets(fetcher: _Fetcher, root: _Node, page_url: str, gaps: list
             if total + len(value) > MAX_CSS_TOTAL_BYTES:
                 continue
             total += len(value)
-            sheet = parse_css(value, base=base)
+            sheet = await asyncio.to_thread(parse_css, value, base=base)
             sheets.append(sheet)
             pending_imports.extend(sheet.imports)
             continue
@@ -1080,7 +1124,7 @@ async def _stylesheets(fetcher: _Fetcher, root: _Node, page_url: str, gaps: list
             gaps.append("the site's stylesheets are larger than the capture reads; the rest were skipped")
             break
         total += len(text)
-        sheet = parse_css(text, base=got.url)
+        sheet = await asyncio.to_thread(parse_css, text, base=got.url)
         sheets.append(sheet)
         pending_imports.extend(sheet.imports)
     # One level of @import, within the same caps.
@@ -1094,7 +1138,7 @@ async def _stylesheets(fetcher: _Fetcher, root: _Node, page_url: str, gaps: list
         if "html" in got.content_type or total + len(text) > MAX_CSS_TOTAL_BYTES:
             continue
         total += len(text)
-        sheets.insert(0, parse_css(text, base=got.url))
+        sheets.insert(0, await asyncio.to_thread(parse_css, text, base=got.url))
     return sheets
 
 
@@ -1127,15 +1171,14 @@ def _inline_backgrounds(hero: _Node | None, page_url: str) -> list[tuple[str, st
     if hero is None:
         return found
     for node in hero.iter():
-        for _, url in _URL_RE.findall(node.attrs.get("style", "")):
-            url = url.strip()
+        for url in css_urls(node.attrs.get("style", "")):
             if url:
                 found.append((url if url.startswith("data:") else urljoin(page_url, url), f"inline style on <{node.tag}>"))
     return found
 
 
 _SCRIPT_HINT = re.compile(r"hero|field|canvas|pattern|background|bg|particle|grid|noise|wave", re.I)
-_STATIC_IMPORT_RE = re.compile(r"""(?:\bfrom\s*|\bimport\s*\(?\s*)["'`](\.{1,2}/[^"'`]+?\.m?js)["'`]""")
+_STATIC_IMPORT_RE = re.compile(r"""(?:\bfrom\s*|\bimport\s*\(?\s*)["'`](\.{1,2}/[^"'`\s]{1,200}?\.m?js)["'`]""")
 
 
 async def _pattern_code(fetcher: _Fetcher, root: _Node, page_url: str, gaps: list[str]) -> str:
@@ -1244,7 +1287,9 @@ async def capture(
 
         sheets = await _stylesheets(fetcher, root, page.url, ref.gaps)
         hero_tokens = _classes_and_ids([hero]) if hero is not None else None
-        digest, variables, families, backgrounds = css_digest(sheets, classes, ids, tags, first=hero_tokens)
+        digest, variables, families, backgrounds = await asyncio.to_thread(
+            css_digest, sheets, classes, ids, tags, first=hero_tokens,
+        )
         ref.css_digest, ref.variables = digest, variables
 
         capture_state = _Capture(fetcher, folder, ref)
@@ -1352,6 +1397,16 @@ def register(session, ref: StyleReference) -> None:
         oldest = next(iter(refs))
         gone = refs.pop(oldest)
         shutil.rmtree(gone.folder, ignore_errors=True)
+
+
+def release_references(session) -> None:
+    """Delete every reference the session holds, with its folder. Never raises."""
+    refs = getattr(session, "_style_references", None)
+    if not isinstance(refs, dict):
+        return
+    for ref in list(refs.values()):
+        shutil.rmtree(ref.folder, ignore_errors=True)
+    refs.clear()
 
 
 def next_id(session, url: str) -> str:
@@ -1559,5 +1614,5 @@ __all__ = [
     "CaptureError", "FontFace", "is_js_shell", "STYLE_HEADER", "StyleAsset", "StyleReference", "capture", "css_digest",
     "display_url", "find_hero", "font_face_css", "lookup", "new_reference_folder", "next_id", "parse_css",
     "parse_html", "pick_font_faces", "read_asset", "references_of", "register", "render_for_gathering",
-    "render_for_generation", "sanitize_svg_bytes", "screenshot_block", "serialize", "sniff", "summary_for_agent",
+    "release_references", "render_for_generation", "sanitize_svg_bytes", "screenshot_block", "serialize", "sniff", "summary_for_agent",
 ]

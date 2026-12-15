@@ -724,7 +724,8 @@ async def run(state):
         if not written.get("ok"):
             return written["message"]
         state.verify_warnings = [*initial_warnings, *verdict.warnings]
-        state.files_written = [written["written"], *data_written]
+        # The site's files staged for this page (ENG-5524) stay among the files written.
+        state.files_written = [written["written"], *data_written, *(a.staged for a in state.style_assets)]
         if components:
             recovery = sub_tools.write_file(
                 state.artifact_path, "presentation-program.js", response.content, policy=policy,

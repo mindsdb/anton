@@ -661,3 +661,32 @@ async def test_an_edit_with_an_unknown_reference_is_refused(tmp_path):
     _, outcome = await _drive(edit_session(tmp_path, ScriptedLLM([])),
                               {"slug": slug, "task": "restyle", "style_reference": "style-gone"})
     assert outcome.ok is False and outcome.reason == "unknown_style_reference"
+
+
+def test_hostile_css_stays_linear():
+    import time
+
+    started = time.monotonic()
+    sr.parse_css("/*" * 200_000 + ".a{b:c}", base="https://x.test/")
+    assert len(sr.css_urls('url("' * 200_000)) <= sr.MAX_URLS_PER_VALUE
+    assert sr.css_urls('url("never closed') == []
+    assert len(sr.css_urls("url(a) " * 100)) == sr.MAX_URLS_PER_VALUE
+    sheet = sr.parse_css(".hero{background:" + 'url("' * 50_000 + "}", base="https://x.test/")
+    sr.css_digest([sheet], {"hero"}, set(), set())
+    assert time.monotonic() - started < 5
+
+
+def test_css_urls_reads_every_form():
+    assert sr.css_urls("""url(a.png), url( "b c.svg" ), url('d.woff2') format("woff2"), URL(e)""") == [
+        "a.png", "b c.svg", "d.woff2", "e",
+    ]
+
+
+def test_release_deletes_every_folder(tmp_path):
+    session = SimpleNamespace()
+    folder = tmp_path / "r"
+    folder.mkdir()
+    sr.register(session, sr.StyleReference(id="a", url="u", folder=str(folder), method="http"))
+    sr.release_references(session)
+    assert not folder.exists() and sr.references_of(session) == {}
+    sr.release_references(SimpleNamespace())  # nothing held: nothing to do
