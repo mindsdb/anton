@@ -124,9 +124,9 @@ WRITE_REFUSED_NOTE = (
 def _refused_paths(texts: Iterable[str]) -> list[str]:
     """The paths named by permission errors in ``texts``, in order, as written.
 
-    The text can be anything a cell printed, so a "path" holding a line break
-    or another control character, or longer than any real path, is dropped:
-    the note quotes the path under Cowork's name.
+    The text can be anything a cell printed, so a "path" holding a line break,
+    another unprintable character or a backtick, or longer than any real path,
+    is dropped: the note quotes the path under Cowork's name.
     """
     paths: list[str] = []
     for text in texts:
@@ -147,12 +147,8 @@ def _refused_paths(texts: Iterable[str]) -> list[str]:
 
 
 def _plain_path(path: object) -> bool:
-    """Whether ``path`` reads as one file's path: a short string with no control characters."""
-    return (
-        isinstance(path, str)
-        and 0 < len(path) <= _MAX_PATH_CHARS
-        and not any(ord(char) < 32 or ord(char) == 127 for char in path)
-    )
+    """Whether ``path`` reads as one file's path: short, printable, and no backtick to end the note's code span."""
+    return isinstance(path, str) and 0 < len(path) <= _MAX_PATH_CHARS and path.isprintable() and "`" not in path
 
 
 class SeatbeltUnavailable(RuntimeError):
