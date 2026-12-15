@@ -214,6 +214,24 @@ _SENTINEL_REASONS = {
     # template in one turn. The message says which field or the cap.
     "invalid_draft": (TIER_SELF, "invalid_argument"),
     "draft_limit": (TIER_SELF, "invalid_argument"),
+    # SWE mode `bash` and `edit_file`. Each refusal is about the agent's own
+    # argument, and the message says what to change.
+    "missing_command": (TIER_SELF, "missing_argument"),
+    "invalid_args": (TIER_SELF, "invalid_argument"),
+    "no_op": (TIER_SELF, "invalid_argument"),
+    "is_directory": (TIER_SELF, "invalid_argument"),
+    "binary_file": (TIER_SELF, "invalid_argument"),
+    # `old_string` absent from the file, or matching more than once.
+    "old_string_not_found": (TIER_SELF, "invalid_argument"),
+    "ambiguous_match": (TIER_SELF, "invalid_argument"),
+    # Same call as `path_not_found`: the agent supplied the path.
+    "file_not_found": (TIER_SELF, "unknown_resource"),
+    # The command ran past its own `timeout_s`, like a cell timeout.
+    "timeout": (TIER_TRANSIENT, CLS_TIMEOUT),
+    # A stat, read or write that failed, or bash that would not start: a
+    # permissions wall or the agent's own path, and nothing says which.
+    "io_error": (TIER_UNCLASSIFIED, "unclassified"),
+    "spawn_failed": (TIER_UNCLASSIFIED, "unclassified"),
     # Genuine walls: the environment is missing something the agent cannot add.
     "package_install_failed": (TIER_WALL, "missing_dependency"),
     "store_unavailable": (TIER_WALL, "service_unavailable"),

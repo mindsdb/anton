@@ -501,6 +501,8 @@ _ALL_HANDLERS = frozenset({
     "handle_recall_skill",
     "handle_scratchpad",
     "handle_select_path",
+    "handle_swe_bash",
+    "handle_swe_edit_file",
     "handle_update_artifact_metadata",
     "handle_web_fetch_fallback",
     "handle_web_search_fallback",
@@ -534,6 +536,11 @@ _VERDICT_DECLARING_HANDLERS = frozenset({
     "handle_read_text_file",
     "handle_recall_skill",
     "handle_scratchpad",          # partially migrated before this ticket
+    # SWE mode. bash: tier 1 once the command ran, whatever its exit code;
+    # tier 2 when it could not start or timed out. edit_file: tier 1 when the
+    # edit is written, tier 2 on every refusal.
+    "handle_swe_bash",
+    "handle_swe_edit_file",
     "handle_web_fetch_fallback",  # ENG-2677: 2xx only; non-2xx stays tier 3
     "handle_web_search_fallback", # ENG-2677: hits only; no-results stays tier 3
 })

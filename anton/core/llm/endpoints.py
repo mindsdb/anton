@@ -75,6 +75,16 @@ VALID_ENDPOINT_CLASSES = frozenset(
 # never as a substring, which `mindshub.ai.attacker.example` would satisfy.
 _MINDSHUB_DOMAINS = ("mindshub.ai", "mdb.ai")
 
+# Third-party inference hosts known to honor sticky KV-cache session-affinity
+# headers (`x-session-affinity`, `x-session-id`, and `user`). Exact host match
+# so lookalike domains are never matched.
+_SESSION_AFFINITY_HOSTS = frozenset(
+    {
+        "api.fireworks.ai",
+        "inference.baseten.co",
+    }
+)
+
 # Hostname suffixes that mean "this machine / this network" without being IPs.
 # `.local` is mDNS (Bonjour), how an Ollama box on the LAN is usually named.
 _LOCAL_SUFFIXES = (".localhost", ".local", ".internal", ".lan", ".home.arpa")
@@ -165,6 +175,21 @@ def classify_base_url(base_url: str) -> str:
     if _is_mindshub_host(host):
         return ENDPOINT_MINDSHUB
     return ENDPOINT_THIRD_PARTY
+
+
+def supports_session_affinity(base_url: str) -> bool:
+    """True when ``base_url`` targets an endpoint known to honor sticky KV-cache routing.
+
+    Covers MindsHub gateways, local/LAN inference servers (including local
+    loopback relays), and hosted inference endpoints that explicitly route on
+    ``x-session-affinity`` / ``x-session-id`` / ``user`` (Fireworks, Baseten).
+    """
+    host = _host_of(base_url)
+    if not host:
+        return False
+    if _is_local_host(host) or _is_mindshub_host(host):
+        return True
+    return host in _SESSION_AFFINITY_HOSTS
 
 
 def mindshub_url_over_https(*, url: str) -> str:

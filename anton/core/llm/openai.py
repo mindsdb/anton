@@ -143,10 +143,63 @@ def _rejects_cache_control(exc: "openai.APIStatusError") -> bool:
 # TraceContext.session_id to the exact same opaque sticky routing key.
 _AFFINITY_SALT: str = secrets.token_hex(16)
 
-# (base_url, model) pairs that refused `prompt_cache_key` on Responses API or
-# `user` on Chat Completions. Process-wide for the same per-turn provider reason.
+# (base_url, model) pairs that refused `prompt_cache_key` on Responses API,
+# `user` on Chat Completions, or `reasoning_content` on replayed assistant
+# messages. Process-wide for the same per-turn provider reason.
 _PROMPT_CACHE_KEY_REFUSED: set[tuple[str, str]] = set()
 _CHAT_USER_REFUSED: set[tuple[str, str]] = set()
+_REASONING_CONTENT_REFUSED: set[tuple[str, str]] = set()
+
+# Models known to support Chat Completions interleaved `reasoning_content`
+# replay across tool-call rounds. Official OpenAI GPT/o-series and Claude
+# models are explicitly excluded so Cowork/Core Four/OpenAI/Anthropic shapes
+# stay 100% untouched.
+_REASONING_REPLAY_MODEL_WORDS = ("kimi", "deepseek", "qwen", "glm", "muse")
+_OPENAI_GPT_MODEL_RE = re.compile(r"(?:^|/)(?:gpt[-_]|chatgpt[-_]|o[134](?:$|[-_.]))")
+
+
+def _extract_reasoning_text(obj: object) -> str | None:
+    """Return non-empty ``reasoning_content`` (or ``reasoning`` fallback) from a delta/message."""
+    if obj is None:
+        return None
+    for attr in ("reasoning_content", "reasoning"):
+        val = getattr(obj, attr, None)
+        if isinstance(val, str) and val:
+            return val
+    extra = getattr(obj, "model_extra", None)
+    if isinstance(extra, dict):
+        for attr in ("reasoning_content", "reasoning"):
+            val = extra.get(attr)
+            if isinstance(val, str) and val:
+                return val
+    return None
+
+
+def _rejects_reasoning_content(exc: "openai.APIStatusError") -> bool:
+    """True when a 400/422 refuses the ``reasoning_content`` field on assistant messages."""
+    body = _error_body(exc)
+    if _detail_locs_name(body, "reasoning_content", any_depth=True):
+        return True
+    err = body.get("error", body) if isinstance(body, dict) else {}
+    if not isinstance(err, dict):
+        return False
+    if "reasoning_content" in str(err.get("param") or ""):
+        return True
+    msg = str(err.get("message") or "").lower()
+    refusals = (
+        "extra inputs",
+        "not permitted",
+        "not allowed",
+        "unknown",
+        "unrecognized",
+        "unsupported",
+        "not supported",
+        "unexpected",
+        "additional properties",
+        "invalid field",
+        "invalid parameter",
+    )
+    return "reasoning_content" in msg and any(phrase in msg for phrase in refusals)
 
 
 def _detail_locs_name(body: object, field: str, *, any_depth: bool = False) -> bool:
@@ -892,13 +945,21 @@ def _translate_tool_choice(tool_choice: dict) -> dict | str:
     return "auto"
 
 
-def _translate_messages(system: str, messages: list[dict], supports_vision: bool = True, vision_format: str = "openai") -> list[dict]:
+def _translate_messages(
+    system: str,
+    messages: list[dict],
+    supports_vision: bool = True,
+    vision_format: str = "openai",
+    include_reasoning_content: bool = False,
+) -> list[dict]:
     """Convert Anthropic-style messages to OpenAI chat format.
 
     Handles:
     - system prompt -> {"role": "system", ...}
     - plain text messages pass through
     - assistant messages with tool_use content blocks -> tool_calls array
+    - assistant thinking/reasoning_content -> reasoning_content (only when
+      ``include_reasoning_content`` is True)
     - user messages with tool_result content blocks -> role:tool messages
     """
     result: list[dict] = []
@@ -911,13 +972,24 @@ def _translate_messages(system: str, messages: list[dict], supports_vision: bool
 
         # Plain string content — pass through
         if isinstance(content, str):
-            result.append({"role": role, "content": content})
+            out_msg: dict = {"role": role, "content": content}
+            if include_reasoning_content and role == "assistant":
+                rc = msg.get("reasoning_content")
+                if isinstance(rc, str) and rc:
+                    out_msg["reasoning_content"] = rc
+            result.append(out_msg)
             continue
 
         # Content is a list of blocks (Anthropic format)
         if isinstance(content, list):
             if role == "assistant":
-                result.extend(_translate_assistant_blocks(content))
+                result.extend(
+                    _translate_assistant_blocks(
+                        content,
+                        include_reasoning_content=include_reasoning_content,
+                        fallback_reasoning=msg.get("reasoning_content"),
+                    )
+                )
             elif role == "user":
                 result.extend(_translate_user_blocks(content, supports_vision=supports_vision, vision_format=vision_format))
             else:
@@ -934,15 +1006,27 @@ def _translate_messages(system: str, messages: list[dict], supports_vision: bool
     return result
 
 
-def _translate_assistant_blocks(blocks: list[dict]) -> list[dict]:
+def _translate_assistant_blocks(
+    blocks: list[dict],
+    *,
+    include_reasoning_content: bool = False,
+    fallback_reasoning: object = None,
+) -> list[dict]:
     """Convert assistant content blocks to OpenAI message(s)."""
+    thinking_parts: list[str] = []
     text_parts: list[str] = []
     tool_calls: list[dict] = []
 
     for block in blocks:
-        if block.get("type") == "text":
+        btype = block.get("type")
+        if btype == "thinking":
+            if include_reasoning_content:
+                thinking = block.get("thinking")
+                if isinstance(thinking, str) and thinking:
+                    thinking_parts.append(thinking)
+        elif btype == "text":
             text_parts.append(block["text"])
-        elif block.get("type") == "tool_use":
+        elif btype == "tool_use":
             tool_calls.append(
                 {
                     "id": block["id"],
@@ -957,6 +1041,18 @@ def _translate_assistant_blocks(blocks: list[dict]) -> list[dict]:
     msg: dict = {"role": "assistant"}
     content = "\n".join(text_parts) if text_parts else None
     msg["content"] = content
+    if include_reasoning_content:
+        reasoning_str = (
+            "\n".join(thinking_parts)
+            if thinking_parts
+            else (
+                fallback_reasoning
+                if isinstance(fallback_reasoning, str) and fallback_reasoning
+                else None
+            )
+        )
+        if reasoning_str:
+            msg["reasoning_content"] = reasoning_str
     if tool_calls:
         msg["tool_calls"] = tool_calls
     return [msg]
@@ -1608,11 +1704,12 @@ class OpenAIProvider(LLMProvider):
             self._client = openai.AsyncOpenAI(**kwargs, timeout=_SDK_TIMEOUT)
 
         # Gate Chat Completions session-affinity (`user` + `x-session-id` /
-        # `x-session-affinity`) to trusted/curated or local inference endpoints
-        # (or explicit `ANTON_SESSION_AFFINITY=1` opt-in) so third-party
-        # gateways (Gemini, Mistral, Azure, OpenRouter) never receive unsolicited
-        # headers or unknown fields.
-        from .endpoints import ENDPOINT_LOCAL, ENDPOINT_MINDSHUB, classify_base_url
+        # `x-session-affinity`) to trusted/curated, local, or known affinity-aware
+        # inference endpoints (Fireworks, Baseten) — or explicit
+        # `ANTON_SESSION_AFFINITY=1` opt-in — so other third-party gateways
+        # (Gemini, Mistral, Azure, OpenRouter) never receive unsolicited headers
+        # or unknown fields.
+        from .endpoints import ENDPOINT_MINDSHUB, classify_base_url, supports_session_affinity
 
         endpoint_class = classify_base_url(base_url or "")
         self._is_mindshub_endpoint = (
@@ -1621,9 +1718,13 @@ class OpenAIProvider(LLMProvider):
         )
         self._emit_session_affinity = (
             self._flavor == self.FLAVOR_MINDS_PASSTHROUGH
-            or endpoint_class in (ENDPOINT_MINDSHUB, ENDPOINT_LOCAL)
+            or supports_session_affinity(base_url or "")
             or os.environ.get("ANTON_SESSION_AFFINITY", "").strip().lower() in {"1", "true", "yes", "on"}
         )
+        # Set once a Chat Completions response from this provider carries
+        # `reasoning_content` / `reasoning`, enabling replay for custom
+        # non-OpenAI/non-Claude reasoning models too.
+        self._observed_reasoning_content = False
         # Per-instance fallback key used only when no TraceContext.session_id is active.
         self._default_affinity_key = f"anton-{secrets.token_hex(12)}"
 
@@ -1819,6 +1920,43 @@ class OpenAIProvider(LLMProvider):
             headers["Langfuse-Metadata"] = json.dumps(extra)
         return headers or None
 
+    def _supports_reasoning_content_replay(self, model: str) -> bool:
+        """True when Chat Completions should replay ``reasoning_content`` on assistant messages.
+
+        Enabled for Chat Completions reasoning models (kimi/deepseek/qwen/glm,
+        or once the provider itself emitted ``reasoning_content``/``reasoning``),
+        and strictly disabled for official OpenAI, Azure OpenAI, Anthropic
+        endpoints, Claude models, and OpenAI GPT/o-series models so Cowork,
+        Core Four, OpenAI, and Claude shapes remain 100% untouched.
+        """
+        if self._flavor == self.FLAVOR_OPENAI:
+            return False
+        if (self._base_url or "", model) in _REASONING_CONTENT_REFUSED:
+            return False
+        from .endpoints import _host_of
+
+        host = _host_of(self._base_url or "")
+        if not host and self._flavor != self.FLAVOR_MINDS_PASSTHROUGH:
+            # Empty base_url defaults to official api.openai.com in the OpenAI SDK.
+            return False
+        if (
+            host == "api.openai.com"
+            or host.endswith(".openai.com")
+            or host == "api.anthropic.com"
+            or host.endswith(".anthropic.com")
+            or _is_azure_endpoint(self._base_url)
+        ):
+            return False
+        model_l = (model or "").lower()
+        if any(word in model_l for word in _CLAUDE_MODEL_WORDS):
+            return False
+        if _OPENAI_GPT_MODEL_RE.search(model_l):
+            return False
+        return (
+            any(word in model_l for word in _REASONING_REPLAY_MODEL_WORDS)
+            or self._observed_reasoning_content
+        )
+
     def _marks_claude_cache(self, model: str) -> bool:
         """Whether chat.completions requests carry Claude cache marks (only Claude models get them)."""
         if self._flavor == self.FLAVOR_MINDS_PASSTHROUGH:
@@ -1838,6 +1976,25 @@ class OpenAIProvider(LLMProvider):
             logger.warning("chat.completions `user` field refused for %s; continuing without it", model)
             _CHAT_USER_REFUSED.add((self._base_url or "", model))
             return {k: v for k, v in kwargs.items() if k != "user"}
+        if (
+            any(
+                isinstance(m, dict) and "reasoning_content" in m
+                for m in (kwargs.get("messages") or ())
+            )
+            and _rejects_reasoning_content(exc)
+        ):
+            logger.warning(
+                "chat.completions `reasoning_content` refused for %s; continuing without it",
+                model,
+            )
+            _REASONING_CONTENT_REFUSED.add((self._base_url or "", model))
+            stripped = [
+                {k: v for k, v in m.items() if k != "reasoning_content"}
+                if isinstance(m, dict) and "reasoning_content" in m
+                else m
+                for m in kwargs["messages"]
+            ]
+            return {**kwargs, "messages": stripped}
         # The marking helper returns the very list it was given when it adds no marks.
         if (
             self._flavor == self.FLAVOR_OPENAI_COMPATIBLE_GENERIC
@@ -1851,7 +2008,7 @@ class OpenAIProvider(LLMProvider):
 
     async def _create_chat(self, kwargs: dict, model: str, unmarked_messages: list[dict]):
         """chat.completions.create, sent again without each field the endpoint refuses."""
-        for _ in range(2):  # `user` and `cache_control`, in either order
+        for _ in range(3):  # `user`, `reasoning_content` and `cache_control`, in any order
             try:
                 return await self._client.chat.completions.create(**kwargs)
             except (openai.BadRequestError, openai.UnprocessableEntityError) as exc:
@@ -1885,7 +2042,13 @@ class OpenAIProvider(LLMProvider):
                 reasoning_effort=reasoning_effort,
             )
 
-        oai_messages = _translate_messages(system, messages, supports_vision=self._supports_vision, vision_format=self._vision_format)
+        oai_messages = _translate_messages(
+            system,
+            messages,
+            supports_vision=self._supports_vision,
+            vision_format=self._vision_format,
+            include_reasoning_content=self._supports_reasoning_content_replay(model),
+        )
         unmarked_messages = oai_messages
         if self._marks_claude_cache(model):
             # No mark on the messages: one-off calls (structured output,
@@ -1953,6 +2116,9 @@ class OpenAIProvider(LLMProvider):
         message = choice.message
 
         content_text = message.content or ""
+        reasoning_text = _extract_reasoning_text(message)
+        if reasoning_text:
+            self._observed_reasoning_content = True
         tool_calls: list[ToolCall] = []
 
         if message.tool_calls:
@@ -2001,6 +2167,7 @@ class OpenAIProvider(LLMProvider):
             usage=usage,
             stop_reason=choice.finish_reason,
             model=getattr(response, "model", None),
+            reasoning_content=reasoning_text,
         )
 
     async def stream(
@@ -2031,7 +2198,13 @@ class OpenAIProvider(LLMProvider):
                     yield event
             return
 
-        oai_messages = _translate_messages(system, messages, supports_vision=self._supports_vision, vision_format=self._vision_format)
+        oai_messages = _translate_messages(
+            system,
+            messages,
+            supports_vision=self._supports_vision,
+            vision_format=self._vision_format,
+            include_reasoning_content=self._supports_reasoning_content_replay(model),
+        )
         unmarked_messages = oai_messages
         marks_claude_cache = self._marks_claude_cache(model)
         if marks_claude_cache or self._is_mindshub_endpoint:
@@ -2080,6 +2253,7 @@ class OpenAIProvider(LLMProvider):
             kwargs["extra_headers"] = trace_headers
 
         content_text = ""
+        reasoning_parts: list[str] = []
         tool_calls: list[ToolCall] = []
         input_tokens = 0
         output_tokens = 0
@@ -2139,11 +2313,9 @@ class OpenAIProvider(LLMProvider):
                 # model-call deadline, which only an event resets. Read
                 # defensively via getattr since the SDK's Delta model doesn't
                 # declare either.
-                reasoning_delta = (
-                    getattr(delta, "reasoning_content", None)
-                    or getattr(delta, "reasoning", None)
-                )
-                if isinstance(reasoning_delta, str) and reasoning_delta:
+                reasoning_delta = _extract_reasoning_text(delta)
+                if reasoning_delta:
+                    reasoning_parts.append(reasoning_delta)
                     yield StreamReasoningDelta(text=reasoning_delta)
 
                 # Tool call deltas
@@ -2316,6 +2488,10 @@ class OpenAIProvider(LLMProvider):
                     session_backoff=False, model=model,
                 )
 
+        reasoning_text = "".join(reasoning_parts) or None
+        if reasoning_text:
+            self._observed_reasoning_content = True
+
         yield StreamComplete(
             response=LLMResponse(
                 content=content_text,
@@ -2323,6 +2499,7 @@ class OpenAIProvider(LLMProvider):
                 usage=usage,
                 stop_reason=stop_reason,
                 model=served_model,
+                reasoning_content=reasoning_text,
             )
         )
 

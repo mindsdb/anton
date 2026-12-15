@@ -44,13 +44,44 @@ def base_url(get_env: Callable[[str], str | None] = os.environ.get) -> str:
     return url
 
 
+# Leading Harbor/LiteLLM provider wrapper prefixes to strip when passing the
+# model name to an OpenAI-compatible endpoint. Org namespaces such as
+# `moonshotai/Kimi-K3`, `zai-org/GLM-5.3`, `deepseek-ai/DeepSeek-V4.1-Flash-1017`,
+# `meta-models/muse-spark-open`, and `accounts/fireworks/models/...` stay intact.
+_HARBOR_PROVIDER_PREFIXES = frozenset({
+    "openai",
+    "anthropic",
+    "fireworks",
+    "fireworks_ai",
+    "baseten",
+    "openrouter",
+    "together",
+    "together_ai",
+    "groq",
+    "deepseek",
+    "gemini",
+    "vertex_ai",
+    "azure",
+    "bedrock",
+    "hosted_vllm",
+    "litellm",
+    "mindshub",
+})
+
+
 def model_id(get_env: Callable[[str], str | None], model_name: str | None) -> str:
-    # Harbor's -m is provider/model; the endpoint is asked for the model part.
-    return (
-        _first(get_env, "ANTON_FH_MODEL")
-        or (model_name or "").split("/", 1)[-1]
-        or DEFAULT_MODEL
-    )
+    # Harbor's -m is often provider/model (e.g. openai/kimi-k3 or
+    # fireworks/accounts/fireworks/models/kimi-k3), while Runta Evaluations can
+    # pass a bare org-namespaced model id like moonshotai/Kimi-K3.
+    explicit = _first(get_env, "ANTON_FH_MODEL")
+    if explicit:
+        return explicit
+    raw = (model_name or "").strip()
+    if "/" in raw:
+        head, tail = raw.split("/", 1)
+        if head.lower() in _HARBOR_PROVIDER_PREFIXES and tail:
+            return tail
+    return raw or DEFAULT_MODEL
 
 
 def install_script(ref: str) -> str:
@@ -72,7 +103,7 @@ def anton_env(get_env: Callable[[str], str | None], model_name: str | None) -> d
         raise RuntimeError("set ANTON_FH_API_KEY or OPENAI_API_KEY")
     model = model_id(get_env, model_name)
     effort = _first(get_env, "ANTON_FH_REASONING_EFFORT") or DEFAULT_REASONING_EFFORT
-    return {
+    env = {
         "ANTON_PLANNING_PROVIDER": "openai-compatible",
         "ANTON_CODING_PROVIDER": "openai-compatible",
         "ANTON_PLANNING_MODEL": model,
@@ -82,8 +113,12 @@ def anton_env(get_env: Callable[[str], str | None], model_name: str | None) -> d
         "ANTON_MAX_TOKENS": _first(get_env, "ANTON_FH_MAX_TOKENS") or DEFAULT_MAX_TOKENS,
         "ANTON_PLANNING_REASONING_EFFORT": effort,
         "ANTON_CODING_REASONING_EFFORT": effort,
-        # Kimi K3's 1M window would otherwise let a long task resend 700k tokens a call.
-        "ANTON_CONTEXT_COMPACTION_MAX_TOKENS": "80000",
+        # Headless SWE mode + native interleaved CoT replay +
+        # Fireworks/Baseten session affinity + 400K lossy compaction ceiling
+        # (lossless old-reasoning pruning keeps long runs compact well below it).
+        "ANTON_SWE_MODE": "1",
+        "ANTON_SESSION_AFFINITY": "1",
+        "ANTON_CONTEXT_COMPACTION_MAX_TOKENS": "400000",
         "ANTON_USAGE_LOG": "1",
         # Artifacts would otherwise land under the workspace and in the graded diff.
         "ANTON_CLOUD_ARTIFACTS_ROOT": "/tmp/anton-artifacts",
@@ -96,6 +131,10 @@ def anton_env(get_env: Callable[[str], str | None], model_name: str | None) -> d
         "ANTON_POSTHOG_KEY": "",
         "ANTON_DISABLE_AUTOUPDATES": "true",
     }
+    timeout_sec = _first(get_env, "ANTON_FH_AGENT_TIMEOUT_SEC", "AGENT_TIMEOUT_SEC")
+    if timeout_sec:
+        env["ANTON_FH_AGENT_TIMEOUT_SEC"] = timeout_sec
+    return env
 
 
 def run_script(instruction: str, logs_dir: str) -> str:

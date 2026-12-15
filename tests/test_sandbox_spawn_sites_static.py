@@ -131,6 +131,10 @@ ALLOWLIST = (
     ("updater.py", "_read_installed_anton_version", "subprocess.run", CLI, "the CLI self-updater"),
     ("cloud_turn/launcher.py", "run_turn_directly", "os.execv", POD, "the hosted pod's entrypoint"),
     ("cloud_turn/resident.py", "_Resident._fork", "os.fork", POD, "the hosted pod's resident server"),
+    ("core/tools/swe_bash.py", "_run_bash_blocking", "subprocess.Popen", POD,
+     "the SWE mode bash tool; only the cloud turn entrypoint switches SWE mode on, behind ANTON_SWE_MODE"),
+    ("core/tools/swe_bash.py", "_kill_process_group_sync", "subprocess.Popen", HOST,
+     "a type annotation on the process it stops; starts nothing"),
 )
 
 
