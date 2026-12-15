@@ -110,18 +110,66 @@ PRESENTATION_GUIDANCE = """\
   - Composition: asymmetric grids (7/5, 8/4), colour fields and images
     that bleed off the edge, a giant numeral or word as the slide's image,
     hairline rules and section numbers, generous empty space.
-  - Motion with meaning (300-600ms, eased): builds that reveal a list or a
-    chart series step by step on the next key before the slide advances,
-    key numbers that count up, SVG lines that draw in with
-    `stroke-dashoffset`, clip-path wipes, a View Transition that carries a
-    number or shape from one slide into the next. None under
-    `prefers-reduced-motion`.
   - Diagrams drawn in the page: flows, timelines, comparisons and maps in
     SVG or CSS, in the deck's palette and type, labelled directly.
   - A slide that responds when that teaches: a scenario toggle, a slider
     for an assumption, hover to read a point; its default state reads alone.
   - Texture with restraint: a grain from an inline SVG `feTurbulence`, a
     duotone image through `mix-blend-mode`, an oversized quotation mark.
+  TRANSITIONS AND ANIMATION: motion says what changed and where to look.
+  Use the Web Animations API (`el.animate(...)`), CSS and the View
+  Transitions API; animate only `transform`, `opacity`, `clip-path` and
+  `filter`, never layout. Easing `cubic-bezier(.2,.8,.2,1)` to arrive,
+  `cubic-bezier(.7,0,.84,0)` to leave; 300-700ms, a slide's elements
+  staggered 40-80ms in reading order. Pick one family per deck:
+  - Morph: `document.startViewTransition` with a shared
+    `view-transition-name`, so a number, chart or shape flies and
+    resizes from one slide into its place on the next (a big figure
+    becomes the bar it belongs to; a section number grows into the
+    divider slide).
+  - Wipe and reveal: `clip-path: inset()` or `circle()` growing from the
+    click or the accent; masked headline lines rising out of their own
+    line box; a full-bleed colour panel sweeping across between sections.
+  - Depth: the stage in `perspective`, the outgoing slide sliding back
+    and dimming while the next arrives from slightly forward;
+    foreground, text and background moving at different speeds.
+  - Kinetic type: words or letters entering on a stagger, a key word
+    that changes weight or colour as the sentence lands, a number that
+    counts up to its value with tabular figures.
+  - Draw-on: SVG paths, arrows and outlines drawing in with
+    `stroke-dashoffset`; a diagram's nodes appearing in the order the
+    story walks through them.
+  Builds: the next key first reveals the slide's next step (a series, a
+  bullet, a highlight), then moves on; back undoes them in order. Motion
+  starts when a slide shows and ends; ambient motion (a drifting
+  gradient field, slow particles) stays quiet, pauses on hidden slides
+  and never sits behind text. Under `prefers-reduced-motion` and in
+  print, everything shows in its final state at once.
+  VISUALIZATION: a chart on a slide shows one finding, big, and moves
+  to make it.
+  - ECharts with motion: `universalTransition` to morph one chart into
+    the next across a build (bars splitting into a stacked area, a pie
+    regrouping into bars by `groupId`); `animationDelay` by index for
+    bars rising in sequence; `animationDurationUpdate` around 800ms so
+    a changed value glides; a line racing along time with its end label
+    following (`endLabel`); `markArea` and `markLine` fading in on the
+    build that names them.
+  - Unit and scale: one dot per thing (a 10x10 grid where the share
+    fills in), a person icon row, an object drawn at true relative size
+    (the small country beside the big one, the cost as a stack that
+    keeps growing past the slide's edge).
+  - Flows and change: a sankey whose links grow from source to target, a
+    slope chart for before and after, a bump chart for rank changes, a
+    waterfall that builds step by step to the total.
+  - Space: `globe.gl` with arcs flying between places and the globe
+    turning to each one as the story moves; a map whose regions fill as
+    the numbers arrive.
+  - Canvas and SVG drawn in the page: a particle field where each
+    particle is one record and they flock into groups, a radial or
+    spiral timeline, a treemap that zooms into the part being discussed,
+    a force layout that settles as the slide opens.
+  Every chart keeps direct labels, the deck's type and palette, an
+  accent for the one series that matters, and a readable final frame.
   SLIDES: one idea per slide, its title saying that idea as a claim in 2-9
   words ("Churn halved after onboarding changed", not "Churn"); about 40
   words at most, so split a fuller slide rather than shrink its type.
@@ -134,7 +182,8 @@ PRESENTATION_GUIDANCE = """\
   BEFORE YOU FINISH, check every slide: one idea and a claim title; the
   whole slide shows without scrolling in a short wide window and a tall
   narrow one; nothing overflows or overlaps at 16:9, in a narrow window or
-  in print, and no text touches other text or the controls; one palette,
+  in print, and no text touches other text or the controls; every
+  animation ends in a still final frame that prints; one palette,
   one pairing, one accent; navigation, counter, full screen, hash and print
   all work.
 """

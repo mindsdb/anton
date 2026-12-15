@@ -406,3 +406,5 @@ def test_the_runner_measures_overlap_on_every_load():
     runner = (Path(__file__).parents[1] / "anton/core/artifacts/_html_lint_runner.js").read_text()
     assert "const OVERLAP_CHECK" in runner
     assert "result.overlaps = await win.webContents.executeJavaScript(OVERLAP_CHECK)" in runner
+    # Decks animate in: the check measures the final frame, not words mid-flight.
+    assert "animation.finish()" in runner

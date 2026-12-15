@@ -168,7 +168,7 @@ def test_the_deck_rules_are_a_starting_kit_not_a_cage():
     page can do what slide software cannot."""
     assert "a starting kit, not a cage" in PRESENTATION_GUIDANCE
     assert "Only MECHANICS and the\n  checks at the end are fixed" in PRESENTATION_GUIDANCE
-    for idea in ("asymmetric grids", "count up", "stroke-dashoffset", "View Transition", "feTurbulence"):
+    for idea in ("asymmetric grids", "counts up", "stroke-dashoffset", "startViewTransition", "feTurbulence"):
         assert idea in PRESENTATION_GUIDANCE, idea
     pairings = PRESENTATION_GUIDANCE.split("TYPE PAIRINGS", 1)[1].split("Sizes at", 1)[0]
     for name in ("Editorial", "Fashion", "Swiss", "Geometric", "Slab", "Technical", "Bold"):
@@ -194,3 +194,20 @@ def test_the_design_direction_follows_the_page_kind(tmp_path):
     assert "LAYOUT SAFETY: text never lands on other text" in rules
     assert "Page kind: dashboard | report | landing page" in prompts._TECH_SPEC_CONTENT
     assert "landing page, product page, website or editorial" in component_page.SYSTEM
+
+
+def test_decks_get_transitions_and_visualization_ideas_that_run_in_the_preview():
+    """Decks came out static. The kit names motion and charts that work with
+    what the preview loads: CSS, SVG, canvas, Web Animations, View
+    Transitions, ECharts and globe.gl."""
+    for idea in ("view-transition-name", "clip-path", "perspective", "Kinetic type", "Builds:",
+                 "universalTransition", "animationDelay", "endLabel", "sankey", "globe.gl",
+                 "particle field"):
+        assert idea in PRESENTATION_GUIDANCE, idea
+    # Motion ends, respects reduced motion and prints still.
+    assert "everything shows in its final state at once" in PRESENTATION_GUIDANCE
+    assert "pauses on hidden slides" in PRESENTATION_GUIDANCE
+    assert "animation ends in a still final frame that prints" in PRESENTATION_GUIDANCE
+    # No library the preview blocks.
+    for blocked in ("gsap", "three.js", "anime.js", "lottie", "d3-transition"):
+        assert blocked not in PRESENTATION_GUIDANCE.lower(), blocked

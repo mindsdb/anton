@@ -56,10 +56,17 @@ const EMPTY_PAGE_CHECK = `(() => {
 // aria-hidden and form-option text, anything nearly transparent, anything
 // clipped away by an overflow ancestor, and text under a fixed or sticky
 // bar with an opaque background (the bar covers it; the reader sees one).
+// Running animations are finished first, so the final frame is measured.
 // At most five pairs, each named by the start of both texts.
 const OVERLAP_CHECK = `(() => {
   const root = document.body;
   if (!root) return [];
+  // Measure the final frame: an entrance animation still running at the
+  // check (staggered words sliding in) is not an overlap. An infinite
+  // animation cannot finish and is measured where it is.
+  for (const animation of document.getAnimations ? document.getAnimations() : []) {
+    try { animation.finish(); } catch (_) {}
+  }
   const IGNORE = 'svg, [aria-hidden="true"], script, style, template, noscript, select, option, datalist';
   const alpha = (color) => {
     const m = /rgba?\\(([^)]+)\\)/.exec(color || '');
