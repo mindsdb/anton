@@ -708,3 +708,98 @@ def test_desktop_workspace_edits_and_restores_only_in_the_project(tmp_path):
     assert ws.read("notes.md") == "original"
     with pytest.raises(PermissionError):
         ArtifactWorkspace(tmp_path / "private", kind="document", sandbox=policy)
+
+
+# ── embedded images (ENG-5493) ───────────────────────────────────────
+# A page with a few embedded screenshots passed MAX_READ_BYTES and could not
+# be edited at all. Each long data: URI is shown as one inline placeholder and
+# put back on save; the model may drop or repeat it, never invent one.
+
+import base64 as _b64
+
+
+def _uri(seed: str, kib: int = 100) -> str:
+    return "data:image/png;base64," + _b64.b64encode((seed * (kib * 1024 // len(seed) + 1)).encode()[: kib * 1024]).decode()
+
+
+def _image_page(*uris: str) -> str:
+    imgs = "".join(f'<img alt="s{i}" src="{u}">\n' for i, u in enumerate(uris))
+    return PAGE.replace("<h1>Sales</h1>\n", f"<h1>Sales</h1>\n{imgs}")
+
+
+def test_embedded_images_read_as_inline_placeholders_and_round_trip(tmp_path):
+    uris = [_uri(c) for c in "abcd"]  # ~540 KB of page
+    page = _image_page(*uris)
+    assert len(page.encode()) > MAX_READ_BYTES
+    _put(tmp_path, "index.html", page)
+    ws = ArtifactWorkspace(tmp_path, kind="html-app")
+    view = ws.read("index.html")
+    assert "base64" not in view and len(view.encode()) < 2000
+    assert view.count('src="anton:keep image ') == 4
+
+    ws.write({"index.html": view})
+    assert (tmp_path / "index.html").read_bytes() == page.encode()
+
+    ws.write({"index.html": view.replace("<h1>Sales</h1>", "<h1>Revenue</h1>")})
+    assert (tmp_path / "index.html").read_text() == page.replace("<h1>Sales</h1>", "<h1>Revenue</h1>")
+
+
+def test_an_image_can_be_removed_or_shown_twice(tmp_path):
+    first, second = _uri("a"), _uri("b")
+    _put(tmp_path, "index.html", _image_page(first, second))
+    ws = ArtifactWorkspace(tmp_path, kind="html-app")
+    view = ws.read("index.html")
+    lines = view.split("\n")
+    img_one = next(line for line in lines if 'alt="s0"' in line)
+    img_two = next(line for line in lines if 'alt="s1"' in line)
+
+    ws.write({"index.html": view.replace(img_one + "\n", "").replace(img_two, img_two + "\n" + img_two)})
+    written = (tmp_path / "index.html").read_text()
+    assert first not in written
+    assert written.count(second) == 2
+
+
+def test_an_invented_image_placeholder_is_refused(tmp_path):
+    _put(tmp_path, "index.html", _image_page(_uri("a")))
+    ws = ArtifactWorkspace(tmp_path, kind="html-app")
+    view = ws.read("index.html")
+    with pytest.raises(WorkspaceError, match="does not belong"):
+        ws.write({"index.html": view.replace("</body>", '<img src="anton:keep image deadbeef">\n</body>')})
+
+
+def test_a_small_inline_image_stays_visible(tmp_path):
+    tiny = "data:image/png;base64," + "A" * 40
+    _put(tmp_path, "index.html", _image_page(tiny))
+    view = ArtifactWorkspace(tmp_path, kind="html-app").read("index.html")
+    assert tiny in view and "anton:keep image" not in view
+
+
+def test_image_placeholders_hold_across_edits_in_a_session(tmp_path):
+    _put(tmp_path, "index.html", _image_page(_uri("a")))
+    ws = ArtifactWorkspace(tmp_path, kind="html-app")
+    before = ws.read("index.html")
+    ws.write({"index.html": before.replace("<h1>Sales</h1>", "<h1>A much longer title than before</h1>")})
+    after = ws.read("index.html")
+    token = re.search(r"anton:keep image [0-9a-f]{8}", before).group(0)
+    assert token in after
+
+
+def test_images_in_observed_and_component_pages_are_masked_too(tmp_path):
+    uri = _uri("z")
+    bound = _bound(_image_page(uri))
+    _put(tmp_path, "index.html", bound)
+    ws = ArtifactWorkspace(tmp_path, kind="html-app")
+    view = ws.read("index.html")
+    assert uri not in view and "anton:keep image" in view and "anton:keep observed-data" in view
+    ws.write({"index.html": view})
+    assert (tmp_path / "index.html").read_bytes() == bound.encode()
+
+    deck_dir = tmp_path / "deck"
+    program = PROGRAM.replace("text:'one'", f"text:'one',image:'{uri}'")
+    deck = _bound(component_page.document(program))
+    _put(deck_dir, "index.html", deck)
+    deck_ws = ArtifactWorkspace(deck_dir, kind="html-app")
+    deck_view = deck_ws.read("index.html")
+    assert uri not in deck_view and "image:'anton:keep image " in deck_view
+    deck_ws.write({"index.html": deck_view})
+    assert (deck_dir / "index.html").read_bytes() == deck.encode()
