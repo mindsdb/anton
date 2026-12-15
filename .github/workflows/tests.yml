@@ -134,7 +134,7 @@ jobs:
           findings = lint_html(page, cell_sandbox=None)
           print(f"The first page load took {time.monotonic() - started:.2f} s and returned {findings!r}.")
           EOF
-      - name: Run the browser, refusal and case-insensitive file system cases
+      - name: Run the browser, refusal, case-insensitive file system and Seatbelt worktree cases
         run: |
           uv run --locked --group dev pytest -v -rs tests/test_html_lint.py tests/test_tool_handlers_html_lint.py \
             "tests/test_landlock_launcher.py::test_the_launcher_refuses_where_landlock_is_unavailable" \
@@ -143,6 +143,7 @@ jobs:
             "tests/test_write_check.py::test_a_project_root_given_in_another_letter_case_runs_its_scripts" \
             "tests/test_write_check.py::test_a_saved_script_run_in_a_folder_spelled_in_another_case_stays_unread" \
             "tests/test_write_check.py::test_a_saved_script_whose_own_folder_or_file_is_another_spelling_stays_unread[in-a-folder-spelled-in-another-case]" \
+            "tests/test_seatbelt.py::test_seatbelt_executes_in_the_assigned_worktree_and_denies_its_sibling" \
             --junitxml="$RUNNER_TEMP/native.xml"
           python3 .github/scripts/require_no_skips.py "$RUNNER_TEMP/native.xml"
 

@@ -49,6 +49,7 @@ from anton.core.backends.wire import (
     TAIL_OUTPUT,
     truncation_note,
     NOTHING_KEPT,
+    OUTPUT_DIR_ENV,
     PROGRESS_MARKER,
     STDOUT_CHUNK_MARKER,
     STDOUT_SCRUB_MARGIN,
@@ -543,6 +544,9 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         inherit_server_env: bool = False,
         seatbelt_sandbox: SeatbeltSandbox | None = None,
         _venvs_base: Path | None = None,
+        cell_working_directory: Path | None = None,
+        artifacts_dir: Path | None = None,
+        output_dir: Path | None = None,
     ) -> None:
         # The name becomes a folder the host deletes and recreates, so one that
         # leads outside the venvs base is refused in every mode.
@@ -556,14 +560,21 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
             cells=cells,
             workspace_path=workspace_path,
         )
-        # `_workspace_path` on the base class falls back to
-        # `~/.anton` when no path was passed. We need the explicit
-        # arg (None when omitted) to decide whether to pin the
-        # subprocess cwd to a real project root vs. inheriting the
-        # parent's cwd. Don't conflate the two — the base attribute
-        # is a "where to put scratchpad venvs" hint; the explicit
-        # arg is "the agent's project, when known".
+        # An unbound workspace inherits the parent's cwd. The base class's
+        # ~/.anton fallback is for storage only.
         self._explicit_workspace_path: Path | None = workspace_path
+        self._cell_working_directory = cell_working_directory or workspace_path
+        # Cells that run in a checkout of their own find the Workspace's artifacts
+        # folder through ARTIFACTS_ROOT_ENV and the session's output folder
+        # through OUTPUT_DIR_ENV, since `.anton` there is the checkout's.
+        self._in_worktree = workspace_path is not None and self._cell_working_directory != workspace_path
+        if self._in_worktree and (artifacts_dir is None or output_dir is None or not output_dir.is_absolute()):
+            raise ValueError(
+                "a pad whose cells run outside the workspace needs the workspace's artifacts_dir "
+                "and an absolute output_dir"
+            )
+        self._artifacts_dir = artifacts_dir
+        self._output_dir = output_dir
         # Conversation id when the host supplies one (cowork-server passes the
         # conversation's UUID as `session_id`). Only used to scope the namespace
         # snapshot — see `_session_snapshot_path`.
@@ -1385,13 +1396,25 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         else:
             env.pop(IMAGE_MODEL_ENV, None)
         # A cloud pod mounts the project's artifacts folder outside the
-        # workspace (anton.cloud_turn.session._ARTIFACTS_ROOT_ENV); elsewhere
-        # the pad finds it under the workspace.
+        # workspace (anton.cloud_turn.session._ARTIFACTS_ROOT_ENV), and a pad
+        # whose cells run in a worktree gets the Workspace's artifacts_dir;
+        # elsewhere the pad finds it under the workspace.
         cloud_artifacts = env.get("ANTON_CLOUD_ARTIFACTS_ROOT", "").strip()
         if cloud_artifacts and os.path.isabs(cloud_artifacts):
             env[ARTIFACTS_ROOT_ENV] = cloud_artifacts
+        elif self._in_worktree:
+            env[ARTIFACTS_ROOT_ENV] = str(self._artifacts_dir.resolve())
         else:
             env.pop(ARTIFACTS_ROOT_ENV, None)
+        # Where Anton's own output goes (the reading-files skill's extracted
+        # text): the session's output folder, in the Project unless the host
+        # set another, when the cells run in a checkout of their own, so none
+        # of it lands in that checkout. Without it the skill writes
+        # `.anton/output` under the cell's folder.
+        if self._in_worktree:
+            env[OUTPUT_DIR_ENV] = str(self._output_dir.resolve())
+        else:
+            env.pop(OUTPUT_DIR_ENV, None)
         # Set or cleared here, after the workspace overlay, so neither an
         # inherited value nor a project .env decides it.
         if self._internet_research_enabled:
@@ -1509,10 +1532,8 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         # Persistence is process-global (`ANTON_SCRATCHPAD_PERSIST_SESSION`), so the
         # loader is reachable from contexts that never opted in — the credential probe
         # among them — and this keeps it inert for all of them.
-        if self._explicit_workspace_path is not None:
-            env["ANTON_SCRATCHPAD_WORKSPACE_PATH"] = str(
-                Path(self._explicit_workspace_path).resolve()
-            )
+        if self._cell_working_directory is not None:
+            env["ANTON_SCRATCHPAD_WORKSPACE_PATH"] = str(Path(self._cell_working_directory).resolve())
         else:
             env.pop("ANTON_SCRATCHPAD_WORKSPACE_PATH", None)
 
@@ -1523,23 +1544,9 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                 os.pathsep + python_path if python_path else ""
             )
 
-        # Pin the subprocess cwd to the workspace root so bare-relative
-        # paths in scratchpad code (`open("data.csv")`, `os.listdir(".")`,
-        # `subprocess.run(["git", "status"])`) operate on the project,
-        # not whatever directory the parent server happened to launch
-        # from. Falls back to inheriting the parent's cwd when no
-        # workspace is bound (older CLI flows + tests that pass
-        # `workspace_path=None`) — we use the EXPLICIT constructor
-        # arg here, not `_workspace_path`, because the latter has a
-        # `~/.anton` fallback that we never want to cd into. Env
-        # vars and absolute-path APIs (data vault, get_llm,
-        # create_artifact-returned paths) are cwd-independent, so
-        # this only changes the relative-IO surface.
-        proc_cwd = (
-            str(self._explicit_workspace_path)
-            if self._explicit_workspace_path is not None
-            else None
-        )
+        # An unbound session inherits the parent's cwd. Passing a deleted worktree
+        # to the spawn raises instead of running the cell in the project checkout.
+        proc_cwd = str(self._cell_working_directory) if self._cell_working_directory is not None else None
 
         # Only the keys the .env set are judged as .env keys. A held key the
         # filter keeps stays the server's, so naming it in the .env must not
@@ -1625,10 +1632,17 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                 raise SandboxUnavailable(f"could not start the sandbox launcher: {exc}") from exc
             return
 
+        def folder_missing() -> bool:
+            # A deleted cells' folder, such as a removed worktree, fails the
+            # spawn as a missing file too, and says nothing about the venv.
+            return proc_cwd is not None and not os.path.isdir(proc_cwd)
+
         try:
             try:
                 self._proc = await spawn()
             except FileNotFoundError:
+                if folder_missing():
+                    raise
                 # Pads with this name in this workspace share the venv, and a
                 # healthy check holds no lock. Another pad's cleanup() can
                 # delete the venv between that check and this spawn, so check
@@ -1636,6 +1650,11 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                 await self._run_venv_work(self._ensure_venv)
                 self._proc = await spawn()
         except (FileNotFoundError, PermissionError, OSError) as exc:
+            if folder_missing():
+                where = "this chat's checkout" if self._in_worktree else "the project folder"
+                raise RuntimeError(
+                    f"Failed to start scratchpad: {where} {proc_cwd} no longer exists, so no cell can run there."
+                ) from exc
             await self._run_venv_work(self._nuke_venv)
             raise RuntimeError(
                 f"Failed to start scratchpad: {exc}. "
@@ -2479,6 +2498,9 @@ def local_scratchpad_runtime_factory(
     image_model: str | None = None,
     inherit_server_env: bool = False,
     seatbelt_sandbox: SeatbeltSandbox | None = None,
+    cell_working_directory: Path | None = None,
+    artifacts_dir: Path | None = None,
+    output_dir: Path | None = None,
 ) -> ScratchpadRuntime:
     """Build a local pad; every keyword is ``LocalScratchpadRuntime``'s own."""
     return LocalScratchpadRuntime(
@@ -2489,6 +2511,9 @@ def local_scratchpad_runtime_factory(
         coding_base_url=coding_base_url,
         cells=cells,
         workspace_path=workspace_path,
+        cell_working_directory=cell_working_directory,
+        artifacts_dir=artifacts_dir,
+        output_dir=output_dir,
         session_id=session_id,
         scratchpad_ds_env=scratchpad_ds_env,
         workspace_env_overlay=workspace_env_overlay,

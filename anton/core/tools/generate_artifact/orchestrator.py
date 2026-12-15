@@ -1431,6 +1431,8 @@ async def _run_and_verify_app(state: GenState) -> "str | object | None":
     if not isinstance(tracked, dict):
         tracked = {}
         state.session._tracked_backends = tracked
+    from anton.core.artifacts.backend_launcher import backend_owner_of
+
     problem = ""
     for attempt in range(RUNAPP_MAX_RETRIES + 1):
         state.step_started("run_app", attempt=attempt)
@@ -1446,6 +1448,7 @@ async def _run_and_verify_app(state: GenState) -> "str | object | None":
             artifact_folder=state.artifact_path,
             scratchpad_pool=state.session._scratchpads,
             tracked_backends=tracked,
+            backend_owner=backend_owner_of(session=state.session),
             ds_env=ds_env,
             health_path="/api/health",
         )
@@ -1740,12 +1743,12 @@ def _stage_attachments(state: GenState) -> None:
     """
     if not state.attachments:
         return
-    artifacts_root = getattr(getattr(state.session, "_workspace", None), "artifacts_dir", None)
+    roots = attachments.attachment_roots(session=state.session)
     written = attachments.stage_assets(
         state.attachments,
         state.artifact_path,
         static=bool(state.is_fullstack),
-        owned_roots=(artifacts_root,) if isinstance(artifacts_root, Path) else (),
+        owned_roots=roots.owned if roots is not None else (),
         policy=read_policy_of(getattr(state.session, "_scratchpads", None)),
     )
     for rel in written:

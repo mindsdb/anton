@@ -165,13 +165,30 @@ def refusal_reason(resolved: Path, workspace: Path | None) -> str | None:
     return None
 
 
+def attachment_roots(*, session: object) -> file_access.ReadRoots | None:
+    """The folders a session's attachments may come from: those its read
+    tools read (`file_access.read_roots`). None for a session without a
+    workspace (bench, some tests), which takes only conversation uploads:
+    the strict reading, not a permissive one."""
+    if not isinstance(getattr(getattr(session, "_workspace", None), "base", None), Path):
+        return None
+    return file_access.read_roots(session=session)
+
+
 def _inside_owned_root(resolved: Path, owned_roots: Sequence[Path], policy: ReadPolicy | None) -> bool:
     """Whether `resolved` sits in one of `owned_roots` with no dot-component
     below it, the rule `file_access.read_refusal` reads anton's folders by."""
+    from anton.core.backends.seatbelt import SeatbeltSandbox
+
     for root in owned_roots:
         try:
             if policy is None:
                 root = Path(root).resolve()
+            elif isinstance(policy, SeatbeltSandbox) and Path(root) in policy.worktree_dirs:
+                # A checkout the host assigned the session: the sandbox holds
+                # it as an existing canonical folder, outside the project
+                # grant that `artifact_io_paths` maps.
+                root = Path(root)
             else:
                 _, root = artifact_io_paths(Path(root), policy)
             rel = resolved.relative_to(root)

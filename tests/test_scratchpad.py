@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sys
 
 import pytest
 
@@ -2145,6 +2146,654 @@ def _write_and_import_helper(module: str = "campaign_engine") -> str:
         f"c = {module}.Campaign('august')\n"
         "rates = 0.458\n"
     )
+
+
+async def test_cells_use_the_worktree_and_persist_in_the_project(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from anton.core.backends.wire import ARTIFACTS_ROOT_ENV
+    from anton.core.session import ChatSession, ChatSessionConfig
+    from anton.core.utils.scratchpad import WriteGate, workspace_discovery_names
+    from anton.core.utils.write_check import find_cell_writes
+    from anton.workspace import Workspace
+    from tests.conftest import make_mock_llm
+
+    monkeypatch.setenv("ANTON_SCRATCHPAD_PERSIST_SESSION", "true")
+    workspace = Workspace(tmp_path / "project")
+    workspace.initialize()
+    (workspace.base / "project.txt").touch()
+    first, second = tmp_path / "first", tmp_path / "second"
+    for tree in (first, second):
+        tree.mkdir()
+        (tree / "tree.txt").touch()
+
+    def session(tree):
+        return ChatSession(ChatSessionConfig(
+            llm_client=make_mock_llm(), workspace=workspace, cell_working_directory=tree,
+            session_id=tree.name,
+        ))
+
+    for tree in (first, second):
+        chat = session(tree)
+        try:
+            manager = chat._scratchpads
+            assert manager.workspace_path == workspace.base
+            assert workspace_discovery_names(manager)["root"] == ["tree.txt"]
+            gate = WriteGate()
+            await gate.begin_turn(manager=manager)
+            assert gate.snapshots[0].root == tree
+            assert "tree.txt" in gate.snapshots[0].files
+            relative = find_cell_writes(code="open('project.txt', 'w').write('new')",
+                                        earlier=(), snapshots=gate.snapshots)
+            assert not any(change.held for change in relative.files)
+            absolute = find_cell_writes(code=f"open({str(workspace.base / 'project.txt')!r}, 'w').write('edit')",
+                                        earlier=(), snapshots=gate.snapshots)
+            assert any(change.held for change in absolute.files)
+            pad = await manager.get_or_create("work")
+            cwd = await pad.execute("import os; print(os.getcwd())")
+            assert Path(cwd.stdout.strip()) == tree.resolve()
+            artifacts = await pad.execute(f"print(os.environ[{ARTIFACTS_ROOT_ENV!r}])")
+            assert Path(artifacts.stdout.strip()) == workspace.artifacts_dir.resolve()
+            saved = await pad.execute(_write_and_import_helper())
+            assert saved.error is None
+        finally:
+            await chat.close()
+        assert (tree / "campaign_engine.py").is_file()
+        assert not (tree / ".anton").exists()
+
+    reopened = session(first)
+    try:
+        pad = await reopened._scratchpads.get_or_create("work")
+        restored = await pad.execute("print(c.send(), rates)")
+        assert restored.error is None
+        assert restored.stdout.strip() == "sent august 0.458"
+    finally:
+        await reopened.close()
+    assert not (workspace.base / "campaign_engine.py").exists()
+    assert (workspace.base / ".anton" / "scratchpad-venvs").is_dir()
+
+
+async def test_cells_in_a_worktree_find_the_workspaces_own_artifacts_folder(tmp_path):
+    """A host may keep artifacts outside the Project's .anton; cells in a worktree
+    find that folder, not one the runtime guesses from the Project's path."""
+    from pathlib import Path
+
+    from anton.config.settings import AntonSettings
+    from anton.core.backends.wire import ARTIFACTS_ROOT_ENV
+    from anton.core.session import ChatSession, ChatSessionConfig
+    from anton.workspace import Workspace
+    from tests.conftest import make_mock_llm
+
+    elsewhere = tmp_path / "artifacts-elsewhere"
+    workspace = Workspace(tmp_path / "project", settings=AntonSettings(_env_file=None, artifacts_dir=str(elsewhere)))
+    workspace.initialize()
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    chat = ChatSession(ChatSessionConfig(llm_client=make_mock_llm(), workspace=workspace, cell_working_directory=tree))
+    try:
+        pad = await chat._scratchpads.get_or_create("main")
+        ran = await pad.execute(f"import os; print(os.environ[{ARTIFACTS_ROOT_ENV!r}])")
+        assert ran.error is None, ran.error
+        assert Path(ran.stdout.strip()) == elsewhere.resolve()
+    finally:
+        await chat.close()
+
+
+def test_a_pad_outside_its_workspace_needs_the_artifacts_folder(tmp_path):
+    with pytest.raises(ValueError, match="artifacts_dir"):
+        LocalScratchpadRuntime(
+            name="main", coding_provider="anthropic", coding_model="", coding_api_key="", coding_base_url="",
+            workspace_path=tmp_path / "project", cell_working_directory=tmp_path / "tree",
+        )
+
+
+async def test_file_tools_and_write_approval_use_all_assigned_worktrees(tmp_path):
+    import json
+    from anton.core.session import ChatSession, ChatSessionConfig
+    from anton.core.tools.tool_handlers import handle_read_text_file, handle_select_path
+    from anton.core.utils.scratchpad import WriteGate
+    from anton.core.utils.write_check import find_cell_writes
+    from anton.workspace import Workspace
+    from tests.conftest import make_mock_llm
+
+    project, primary, secondary = (tmp_path / name for name in ("project", "first", "second"))
+    for root in (project, primary, secondary):
+        root.mkdir()
+        (root / "README.md").write_text(root.name)
+    ws = Workspace(project)
+    ws.initialize()
+    (ws.artifacts_dir / "saved.txt").write_text("saved in Project")
+    chat = ChatSession(ChatSessionConfig(llm_client=make_mock_llm(), workspace=ws,
+                       cell_working_directory=primary, worktree_dirs=(primary, secondary, secondary)))
+    try:
+        for path, marker in [("README.md", primary.name), (str(secondary / "README.md"), secondary.name),
+                             (str((ws.artifacts_dir / "saved.txt").relative_to(project)), "saved in Project")]:
+            result = await handle_read_text_file(chat, {"path": path})
+            assert result.ok and marker in result.content
+        private = await handle_read_text_file(chat, {"path": ".anton/anton.md"})
+        assert not private.ok and private.reason == "access_denied"
+        outside = tmp_path / "outside.md"
+        outside.write_text("outside")
+        assert not (await handle_read_text_file(chat, {"path": str(outside)})).ok
+        for folder in (primary, secondary):
+            query = {"pattern": "README.md"}
+            if folder == secondary:
+                query["base_dir"] = str(folder)
+            chosen = json.loads(await handle_select_path(chat, query))
+            assert chosen["path"] == str(folder / "README.md")
+        gate = WriteGate()
+        await gate.begin_turn(manager=chat._scratchpads)
+        assert {snapshot.root for snapshot in gate.snapshots} == {primary, secondary, project}
+        assert len(gate.snapshots) == 3
+        file = str(secondary / "README.md")
+        writes = find_cell_writes(code=f"open({file!r}, 'w').close()", earlier=(), snapshots=gate.snapshots)
+        assert any(change.held and file in change.paths for change in writes.files)
+    finally:
+        await chat.close()
+
+    ordinary = ChatSession(ChatSessionConfig(llm_client=make_mock_llm(), workspace=ws))
+    try:
+        result = await handle_read_text_file(ordinary, {"path": "README.md"})
+        assert result.ok and result.content.rstrip().endswith("project")
+        gate = WriteGate()
+        await gate.begin_turn(manager=ordinary._scratchpads)
+        assert [(snapshot.root, snapshot.label) for snapshot in gate.snapshots] == [(project, "project")]
+    finally:
+        await ordinary.close()
+
+
+def _worktree_chat(tmp_path, *names: str):
+    """A Project with an initialized workspace, and a chat whose host assigned
+    it the checkouts `names` (the cells' own first), each a linked worktree of
+    the Project's repository."""
+    from anton.core.session import ChatSession, ChatSessionConfig
+    from anton.workspace import Workspace
+    from tests.conftest import link_worktree, make_mock_llm
+
+    ws = Workspace(tmp_path / "project")
+    ws.initialize()
+    trees = tuple(link_worktree(ws.base, tmp_path / name) for name in names)
+    chat = ChatSession(ChatSessionConfig(
+        llm_client=make_mock_llm(), workspace=ws, cell_working_directory=trees[0], worktree_dirs=trees,
+    ))
+    return chat, ws, trees
+
+
+def _png_bytes(color: str) -> bytes:
+    """A 4 x 4 PNG header that read_image sniffs, its tail naming the color so each file differs."""
+    import struct
+
+    ihdr = struct.pack(">II", 4, 4) + b"\x08\x02\x00\x00\x00"
+    return b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + ihdr + b"\x00" * 4 + color.encode()
+
+
+async def test_a_read_of_the_project_checkout_names_the_same_file_in_the_chats_checkout(tmp_path):
+    from anton.core.tools.tool_handlers import handle_read_text_file
+
+    chat, ws, (tree,) = _worktree_chat(tmp_path, "tree")
+    project = ws.base
+    for root in (project, tree):
+        (root / "src").mkdir()
+        (root / "src" / "login.py").write_text(f"login in {root.name}")
+    (project / ".env").write_text("SECRET=1")
+    (ws.artifacts_dir / "notes.md").write_text("artifact notes")
+    drafts = project / ".anton" / "skill_drafts" / "deploy"
+    drafts.mkdir(parents=True)
+    (drafts / "SKILL.md").write_text("draft skill")
+    try:
+        instead = f"Error: This chat works in {tree}; read {tree / 'src' / 'login.py'} instead."
+        # By absolute path, and by a relative path that climbs out of the checkout into the Project.
+        for path in (str(project / "src" / "login.py"), "../project/src/login.py"):
+            refused = await handle_read_text_file(chat, {"path": path})
+            assert (refused.ok, refused.reason, refused.content) == (False, "access_denied", instead)
+        relative = await handle_read_text_file(chat, {"path": "src/login.py"})
+        assert relative.ok and "login in tree" in relative.content
+        # A Project dot-file stays hidden; there is no copy of it to offer.
+        hidden = await handle_read_text_file(chat, {"path": str(project / ".env")})
+        assert not hidden.ok and "dot-file" in hidden.content and "This chat works in" not in hidden.content
+        for path, marker in [(str(ws.artifacts_dir / "notes.md"), "artifact notes"),
+                             (".anton/artifacts/notes.md", "artifact notes"),
+                             (str(drafts / "SKILL.md"), "draft skill"),
+                             (".anton/skill_drafts/deploy/SKILL.md", "draft skill")]:
+            result = await handle_read_text_file(chat, {"path": path})
+            assert result.ok and marker in result.content, (path, result.content)
+    finally:
+        await chat.close()
+
+
+async def test_read_text_file_in_a_worktree_chat_refuses_a_file_outside_its_folders_without_naming_the_project(
+    tmp_path,
+):
+    from anton.core.tools.tool_handlers import handle_read_text_file
+
+    chat, ws, _ = _worktree_chat(tmp_path, "tree")
+    notes = tmp_path / "elsewhere" / "notes.md"
+    notes.parent.mkdir()
+    notes.write_text("elsewhere")
+    outside = "outside this chat's checkouts, the artifacts and the conversation's attachments"
+    try:
+        text = await handle_read_text_file(chat, {"path": str(notes)})
+        assert (text.ok, text.reason) == (False, "access_denied")
+        assert text.content == (
+            f"Error: access denied: {notes} is {outside}. "
+            "If the user wants you to use this file, ask them to attach it to the conversation."
+        )
+    finally:
+        await chat.close()
+
+
+async def test_a_project_holding_its_repositories_names_each_files_copy_in_its_repositorys_checkout(tmp_path):
+    """A Project folder may hold its repositories in subfolders, the chat a
+    checkout of each: a Project file maps through the repository that holds
+    it, and a Project file no checkout's repository holds is outside this
+    chat's checkouts, with no path named that isn't there."""
+    from anton.core.session import ChatSession, ChatSessionConfig
+    from anton.core.tools.tool_handlers import _image_references, handle_read_image, handle_read_text_file
+    from anton.workspace import Workspace
+    from tests.conftest import link_worktree, make_mock_llm
+
+    ws = Workspace(tmp_path / "project")
+    ws.initialize()
+    project = ws.base
+    alpha, beta = project / "alpha", project / "beta"
+    first, second = link_worktree(alpha, tmp_path / "first"), link_worktree(beta, tmp_path / "second")
+    for root in (alpha, beta, first, second):
+        (root / "src").mkdir(parents=True)
+        (root / "src" / "main.py").write_text(f"main in {root.name}")
+        (root / "docs").mkdir()
+        (root / "docs" / "arch.png").write_bytes(_png_bytes(root.name))
+    (project / "notes.md").write_text("the Project's own notes")
+    (project / "cover.png").write_bytes(_png_bytes("black"))
+    chat = ChatSession(ChatSessionConfig(
+        llm_client=make_mock_llm(), workspace=ws, cell_working_directory=first, worktree_dirs=(first, second),
+    ))
+    outside = "outside this chat's checkouts, the artifacts and the conversation's attachments"
+    try:
+        for repository, checkout in ((alpha, first), (beta, second)):
+            text = await handle_read_text_file(chat, {"path": str(repository / "src" / "main.py")})
+            assert (text.ok, text.reason) == (False, "access_denied")
+            assert text.content == f"Error: This chat works in {checkout}; read {checkout / 'src' / 'main.py'} instead."
+            image = await handle_read_image(chat, {"file_path": str(repository / "docs" / "arch.png")})
+            assert (image.ok, image.reason) == (False, "access_denied")
+            assert image.content == f"Error: This chat works in {checkout}; read {checkout / 'docs' / 'arch.png'} instead."
+            assert _image_references(chat, [str(repository / "docs" / "arch.png")]) == (
+                [], f"This chat works in {checkout}; read {checkout / 'docs' / 'arch.png'} instead.",
+            )
+        notes = await handle_read_text_file(chat, {"path": str(project / "notes.md")})
+        assert (notes.ok, notes.reason) == (False, "access_denied")
+        assert notes.content == (
+            f"Error: access denied: {project / 'notes.md'} is {outside}. "
+            "If the user wants you to use this file, ask them to attach it to the conversation."
+        )
+        cover = await handle_read_image(chat, {"file_path": str(project / "cover.png")})
+        assert (cover.ok, cover.reason) == (False, "access_denied")
+        assert cover.content == f"Error: access denied: {project / 'cover.png'} is {outside}."
+        assert _image_references(chat, [str(project / "cover.png")]) == (
+            [], f"access denied: {project / 'cover.png'} is {outside}.",
+        )
+    finally:
+        await chat.close()
+
+
+async def test_read_image_in_a_worktree_chat_reads_a_temp_file_as_a_desktop_chat_does(tmp_path):
+    """Only the Project checkout's files are turned away: a chart a cell saved
+    in a temp folder reads back as it does in an ordinary desktop chat."""
+    import base64
+
+    from anton.core.session import ChatSession, ChatSessionConfig
+    from anton.core.tools.tool_handlers import handle_read_image
+    from tests.conftest import make_mock_llm
+
+    chat, ws, (tree,) = _worktree_chat(tmp_path, "tree")
+    project = ws.base
+    chart = tmp_path / "tmp" / "chart.png"
+    chart.parent.mkdir()
+    chart.write_bytes(_png_bytes("red"))
+    (project / "docs").mkdir()
+    (project / "docs" / "arch.png").write_bytes(_png_bytes("blue"))
+    (project / ".github").mkdir()
+    (project / ".github" / "logo.png").write_bytes(_png_bytes("green"))
+    ordinary = ChatSession(ChatSessionConfig(llm_client=make_mock_llm(), workspace=ws))
+    try:
+        for session in (chat, ordinary):
+            image = await handle_read_image(session, {"file_path": str(chart)})
+            assert image.ok is True, image.content
+            assert base64.b64decode(image.content[0]["source"]["data"]) == chart.read_bytes()
+        refused = await handle_read_image(chat, {"file_path": str(project / "docs" / "arch.png")})
+        assert (refused.ok, refused.reason) == (False, "access_denied")
+        assert refused.content == f"Error: This chat works in {tree}; read {tree / 'docs' / 'arch.png'} instead."
+        hidden = await handle_read_image(chat, {"file_path": str(project / ".github" / "logo.png")})
+        assert (hidden.ok, hidden.reason) == (False, "access_denied")
+        assert hidden.content == (
+            f"Error: access denied: {project / '.github' / 'logo.png'} is a dot-file or inside a dot-directory."
+        )
+    finally:
+        await chat.close()
+        await ordinary.close()
+
+
+async def test_read_image_in_a_worktree_chat_on_a_narrowed_host_keeps_the_whole_fence(tmp_path):
+    """A host that narrows the tool set holds read_image to what read_text_file reads."""
+    from anton.core.tools.tool_handlers import handle_read_image
+
+    chat, ws, (tree,) = _worktree_chat(tmp_path, "tree")
+    chat._tool_allowlist = frozenset({"read_image"})
+    project = ws.base
+    chart = tmp_path / "tmp" / "chart.png"
+    chart.parent.mkdir()
+    chart.write_bytes(_png_bytes("red"))
+    for root in (project, tree):
+        (root / "docs").mkdir()
+        (root / "docs" / "arch.png").write_bytes(_png_bytes("blue"))
+    try:
+        refused = await handle_read_image(chat, {"file_path": str(chart)})
+        assert (refused.ok, refused.reason) == (False, "access_denied")
+        assert refused.content == (
+            f"Error: access denied: {chart} is outside this chat's checkouts, the artifacts and the "
+            "conversation's attachments. If the user wants you to see this image, ask them to attach it "
+            "to the conversation."
+        )
+        project_image = await handle_read_image(chat, {"file_path": str(project / "docs" / "arch.png")})
+        assert project_image.content == (
+            f"Error: This chat works in {tree}; read {tree / 'docs' / 'arch.png'} instead."
+        )
+        assert (await handle_read_image(chat, {"file_path": "docs/arch.png"})).ok is True
+    finally:
+        await chat.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the Seatbelt policy is macOS-only")
+async def test_read_image_in_a_worktree_chat_under_the_desktop_sandbox_reads_the_cells_temp_folder(tmp_path):
+    """Under the desktop sandbox the cells' own temp folder reads as in an
+    ordinary chat; the sandbox still refuses what the cells may not read."""
+    from types import SimpleNamespace
+
+    from anton.core.backends.seatbelt import SeatbeltSandbox
+    from anton.core.tools.tool_handlers import handle_read_image
+    from anton.workspace import Workspace
+    from tests.conftest import link_worktree
+
+    home = tmp_path / "cowork-home"
+    ws = Workspace(home / "projects" / "p")
+    ws.initialize()
+    tree = link_worktree(ws.base, home / "worktrees" / "tree")
+    (home / "secret.png").write_bytes(_png_bytes("black"))
+    sandbox = SeatbeltSandbox(
+        project_dir=ws.base, private_dir=tmp_path / "private", denied_roots=(home,), worktree_dirs=(tree,),
+    )
+    sandbox.prepare()
+    chart = tmp_path / "private" / "tmp" / "chart.png"
+    chart.write_bytes(_png_bytes("red"))
+    (ws.base / "chart.png").write_bytes(_png_bytes("blue"))
+    session = SimpleNamespace(
+        _workspace=ws,
+        _scratchpads=SimpleNamespace(worktree_dirs=(tree,), cell_sandbox=None, seatbelt_sandbox=sandbox),
+    )
+
+    image = await handle_read_image(session, {"file_path": str(chart)})
+    assert image.ok is True, image.content
+    project_image = await handle_read_image(session, {"file_path": str(ws.base / "chart.png")})
+    assert project_image.content == f"Error: This chat works in {tree}; read {tree / 'chart.png'} instead."
+    denied = await handle_read_image(session, {"file_path": str(home / "secret.png")})
+    assert (denied.ok, denied.reason) == (False, "access_denied")
+    assert "outside the files this conversation may read" in denied.content
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="creating symlinks needs privileges")
+async def test_a_project_folder_named_relative_to_the_checkout_refuses_dot_dot_and_links_out(tmp_path):
+    from pathlib import Path
+
+    from anton.core.tools.tool_handlers import _checkout_path, handle_read_text_file
+
+    chat, ws, (tree,) = _worktree_chat(tmp_path, "tree")
+    project = ws.base
+    (project / ".anton" / "anton.md").write_text("PRIVATE memory")
+    outside = tmp_path / "outside.md"
+    outside.write_text("PRIVATE outside")
+    uploads = project / ".anton" / "uploads"
+    uploads.mkdir()
+    (uploads / "memory.md").symlink_to(project / ".anton" / "anton.md")
+    (uploads / "outside.md").symlink_to(outside)
+    (uploads / "paste.md").write_text("pasted text")
+    swapped = tmp_path / "swapped-drafts"
+    swapped.mkdir()
+    (swapped / "SKILL.md").write_text("PRIVATE swapped")
+    (project / ".anton" / "skill_drafts").symlink_to(swapped, target_is_directory=True)
+    try:
+        escapes = (".anton/artifacts/../anton.md", ".anton/uploads/../anton.md", ".anton/uploads/memory.md",
+                   ".anton/uploads/outside.md", ".anton/skill_drafts/SKILL.md", ".anton/anton.md")
+        for path in escapes:
+            # The helper every file tool resolves a relative path with refuses
+            # each one itself, before any tool's own read check.
+            with pytest.raises(PermissionError):
+                _checkout_path(session=chat, path=Path(path))
+            result = await handle_read_text_file(chat, {"path": path})
+            assert (result.ok, result.reason) == (False, "access_denied"), path
+            assert "PRIVATE" not in result.content, path
+        pasted = await handle_read_text_file(chat, {"path": ".anton/uploads/paste.md"})
+        assert pasted.ok and "pasted text" in pasted.content
+        assert _checkout_path(session=chat, path=Path("src/main.py")) == tree / "src" / "main.py"
+    finally:
+        await chat.close()
+
+
+async def test_read_image_in_a_worktree_chat_reads_the_checkout_and_names_it_for_a_project_image(tmp_path):
+    import base64
+
+    from anton.core.tools.tool_handlers import handle_read_image
+
+    chat, ws, (tree,) = _worktree_chat(tmp_path, "tree")
+    project = ws.base
+    mine, theirs, chart = _png_bytes("red"), _png_bytes("blue"), _png_bytes("green")
+    for root, data in ((project, theirs), (tree, mine)):
+        (root / "docs").mkdir()
+        (root / "docs" / "arch.png").write_bytes(data)
+    (ws.artifacts_dir / "chart.png").write_bytes(chart)
+    try:
+        relative = await handle_read_image(chat, {"file_path": "docs/arch.png"})
+        assert relative.ok is True
+        assert base64.b64decode(relative.content[0]["source"]["data"]) == mine
+        refused = await handle_read_image(chat, {"file_path": str(project / "docs" / "arch.png")})
+        assert (refused.ok, refused.reason) == (False, "access_denied")
+        assert refused.content == f"Error: This chat works in {tree}; read {tree / 'docs' / 'arch.png'} instead."
+        artifact = await handle_read_image(chat, {"file_path": ".anton/artifacts/chart.png"})
+        assert artifact.ok is True
+        assert base64.b64decode(artifact.content[0]["source"]["data"]) == chart
+    finally:
+        await chat.close()
+
+
+async def test_a_worktree_chat_reads_the_projects_output_folder_and_no_other_anton_data(tmp_path):
+    """The cells save to the Project's .anton/output, which the prompt names as
+    one the agent may read: the image tools read a chart saved there, by
+    absolute and relative path, and read_text_file reads extracted text there.
+    The rest of .anton stays refused."""
+    import base64
+
+    from anton.core.session import ChatSession, ChatSessionConfig
+    from anton.core.tools.tool_handlers import _image_references, handle_read_image, handle_read_text_file
+    from tests.conftest import make_mock_llm
+
+    chat, ws, (tree,) = _worktree_chat(tmp_path, "tree")
+    output = ws.base / ".anton" / "output"
+    (output / "extracted_text").mkdir(parents=True)
+    chart = _png_bytes("red")
+    (output / "chart.png").write_bytes(chart)
+    (output / "extracted_text" / "page_0001.txt").write_text("page text")
+    (ws.base / ".anton" / "private.png").write_bytes(_png_bytes("black"))
+    ordinary = ChatSession(ChatSessionConfig(llm_client=make_mock_llm(), workspace=ws))
+    try:
+        assert chat._output_dir == str(output)
+        for path in (str(output / "chart.png"), ".anton/output/chart.png"):
+            image = await handle_read_image(chat, {"file_path": path})
+            assert image.ok is True, (path, image.content)
+            assert base64.b64decode(image.content[0]["source"]["data"]) == chart
+            refs, error = _image_references(chat, [path])
+            assert error is None and len(refs) == 1, (path, error)
+        for path in (str(output / "extracted_text" / "page_0001.txt"), ".anton/output/extracted_text/page_0001.txt"):
+            text = await handle_read_text_file(chat, {"path": path})
+            assert text.ok and "page text" in text.content, (path, text.content)
+        private = await handle_read_image(chat, {"file_path": str(ws.base / ".anton" / "private.png")})
+        assert private.content == (
+            f"Error: access denied: {ws.base / '.anton' / 'private.png'} is a dot-file or inside a dot-directory."
+        )
+        relative = await handle_read_image(chat, {"file_path": ".anton/private.png"})
+        assert (relative.ok, relative.reason) == (False, "access_denied")
+        # An ordinary chat's read_text_file keeps refusing its own .anton/output as hidden.
+        hidden = await handle_read_text_file(ordinary, {"path": ".anton/output/extracted_text/page_0001.txt"})
+        assert not hidden.ok and "dot-file" in hidden.content
+    finally:
+        await chat.close()
+        await ordinary.close()
+
+
+async def test_read_image_reads_a_dot_path_in_a_project_its_agent_works_in(tmp_path):
+    """An agent in a Project with no repository works in the Project folder
+    itself, its one checkout: read_image reads there as an ordinary chat does."""
+    import base64
+
+    from anton.core.session import ChatSession, ChatSessionConfig
+    from anton.core.tools.tool_handlers import handle_read_image
+    from anton.workspace import Workspace
+    from tests.conftest import make_mock_llm
+
+    ws = Workspace(tmp_path / "project")
+    ws.initialize()
+    logo = _png_bytes("green")
+    (ws.base / ".github").mkdir()
+    (ws.base / ".github" / "logo.png").write_bytes(logo)
+    chat = ChatSession(ChatSessionConfig(
+        llm_client=make_mock_llm(), workspace=ws, cell_working_directory=ws.base, worktree_dirs=(ws.base,),
+    ))
+    try:
+        for path in (str(ws.base / ".github" / "logo.png"), ".github/logo.png"):
+            image = await handle_read_image(chat, {"file_path": path})
+            assert image.ok is True, (path, image.content)
+            assert base64.b64decode(image.content[0]["source"]["data"]) == logo
+    finally:
+        await chat.close()
+
+
+def _case_insensitive(folder) -> bool:
+    return (folder.parent / folder.name.upper()).exists()
+
+
+async def test_a_worktree_chat_refuses_the_project_named_in_another_case(tmp_path):
+    """On a case-insensitive volume, macOS's default, `PROJECT` names the
+    Project folder too: the image and text tools answer as for the Project."""
+    from anton.core.tools.tool_handlers import handle_read_image, handle_read_text_file
+
+    chat, ws, (tree,) = _worktree_chat(tmp_path, "tree")
+    if not _case_insensitive(ws.base):
+        await chat.close()
+        pytest.skip("the temp volume is case-sensitive")
+    (ws.base / "docs").mkdir()
+    (ws.base / "docs" / "arch.png").write_bytes(_png_bytes("blue"))
+    (ws.base / "docs" / "notes.md").write_text("the Project's notes")
+    variant = ws.base.parent / ws.base.name.upper() / "docs"
+    try:
+        image = await handle_read_image(chat, {"file_path": str(variant / "arch.png")})
+        assert (image.ok, image.reason) == (False, "access_denied")
+        assert image.content == f"Error: This chat works in {tree}; read {tree / 'docs' / 'arch.png'} instead."
+        text = await handle_read_text_file(chat, {"path": str(variant / "notes.md")})
+        assert text.content == f"Error: This chat works in {tree}; read {tree / 'docs' / 'notes.md'} instead."
+    finally:
+        await chat.close()
+
+
+@pytest.mark.parametrize("given", ["absolute", "relative"])
+async def test_a_worktree_chats_cells_and_prompt_share_the_hosts_output_folder(tmp_path, given):
+    """The host's own output_dir, not a second guess at `.anton/output`, is the
+    folder the cells find in their environment: the one the prompt names."""
+    from pathlib import Path
+
+    from anton.core.backends.wire import OUTPUT_DIR_ENV
+    from anton.core.session import ChatSession, ChatSessionConfig
+    from anton.workspace import Workspace
+    from tests.conftest import make_mock_llm
+
+    ws = Workspace(tmp_path / "project")
+    ws.initialize()
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    output_dir, expected = {
+        "absolute": (str(tmp_path / "host-output"), tmp_path / "host-output"),
+        "relative": ("exports/anton", ws.base / "exports" / "anton"),
+    }[given]
+    chat = ChatSession(ChatSessionConfig(
+        llm_client=make_mock_llm(), workspace=ws, cell_working_directory=tree, output_dir=output_dir,
+    ))
+    try:
+        assert chat._output_dir == str(expected)
+        pad = await chat._scratchpads.get_or_create("main")
+        ran = await pad.execute(f"import os; print(os.environ[{OUTPUT_DIR_ENV!r}])")
+        assert ran.error is None, ran.error
+        assert Path(ran.stdout.strip()) == expected.resolve()
+    finally:
+        await chat.close()
+
+
+async def test_the_reading_files_output_folder_is_the_projects_in_a_worktree_chat(tmp_path, monkeypatch):
+    """The skill's own line, run in a real pad: its extracted text lands in the
+    Project's .anton/output, never in the agent's checkout, where a commit
+    could pick it up. An ordinary chat keeps the relative folder, whatever the
+    server's environment holds."""
+    import re
+    from pathlib import Path
+
+    from anton.core.backends.wire import OUTPUT_DIR_ENV
+    from anton.core.memory import skills as skills_mod
+    from anton.core.session import ChatSession, ChatSessionConfig
+    from tests.conftest import make_mock_llm
+
+    skill = Path(skills_mod.__file__).parent / "builtin_skills" / "reading-files" / "SKILL.md"
+    (line,) = re.findall(r"^out_dir = .*$", skill.read_text(), re.M)
+    cell = "\n".join([
+        "import os, pathlib",
+        "path, digest = 'scan.pdf', 'abc123'",
+        line,
+        "out_dir.mkdir(parents=True, exist_ok=True)",
+        "(out_dir / 'page_0001.txt').write_text('page text')",
+        "print(out_dir.resolve())",
+    ])
+    monkeypatch.setenv(OUTPUT_DIR_ENV, str(tmp_path / "server-output"))
+
+    chat, ws, (tree,) = _worktree_chat(tmp_path, "tree")
+    try:
+        assert chat._output_dir == str(ws.base / ".anton" / "output")
+        pad = await chat._scratchpads.get_or_create("main")
+        ran = await pad.execute(cell)
+        assert ran.error is None, ran.error
+        saved = ws.base.resolve() / ".anton" / "output" / "extracted_text" / "scan-abc123"
+        assert Path(ran.stdout.strip()) == saved
+        assert (saved / "page_0001.txt").read_text() == "page text"
+        assert not (tree / ".anton").exists()
+    finally:
+        await chat.close()
+
+    ordinary = ChatSession(ChatSessionConfig(llm_client=make_mock_llm(), workspace=ws))
+    try:
+        assert ordinary._output_dir == ".anton/output"
+        pad = await ordinary._scratchpads.get_or_create("main")
+        ran = await pad.execute(f"import os; print(os.environ.get({OUTPUT_DIR_ENV!r}, 'unset'))")
+        assert ran.stdout.strip() == "unset"
+    finally:
+        await ordinary.close()
+    assert not (tmp_path / "server-output").exists()
+
+
+def test_an_unsupported_runtime_or_relative_cell_working_directory_is_refused(tmp_path):
+    from pathlib import Path
+
+    def legacy_factory(**kwargs):
+        raise AssertionError("incompatible runtime should never start")
+
+    with pytest.raises(TypeError, match="does not support cell_working_directory"):
+        make_manager(runtime_factory=legacy_factory, cell_working_directory=tmp_path)
+    with pytest.raises(ValueError, match="must be an absolute path"):
+        make_manager(cell_working_directory=Path("relative"))
+    manager = make_manager(runtime_factory=legacy_factory, workspace_path=tmp_path)
+    assert manager.cell_working_directory == tmp_path and manager.worktree_dirs == ()
 
 
 class TestAgentAuthoredModuleSnapshots:

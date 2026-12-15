@@ -68,9 +68,14 @@ _VOLATILE_SUFFIX_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
         r"You are operating in the project [^\n]+?are the exceptions\)\.",
     ),
-    # Local scratchpad working-directory path sentence.
+    # Local scratchpad working-directory path sentence: the project root, or a
+    # Factory agent's checkout root.
     re.compile(
-        r"Your scratchpad's working directory is [^\n]+?resolve from the project root\.",
+        r"Your scratchpad's working directory is [^\n]+?resolve from the (?:project|checkout) root\.",
+    ),
+    # A Factory agent's assigned folders, listed in its file-access rules.
+    re.compile(
+        r"You may read and write the files in every folder assigned to you: [^\n]+?\.(?= The only other files)",
     ),
     # Local artifacts directory path sentence (keeps following Workflow: static).
     re.compile(

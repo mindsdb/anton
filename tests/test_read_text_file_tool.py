@@ -73,6 +73,22 @@ async def test_an_artifact_file_is_readable_and_reading_tracks_nothing(session):
     assert (folder / "metadata.json").read_text() == metadata_before
 
 
+async def test_a_relative_artifacts_path_names_the_artifacts_folder_wherever_the_host_keeps_it(tmp_path):
+    """A cloud pod mounts the artifacts outside its workspace; `.anton/artifacts/...`
+    still names that folder, as it does for generate_image."""
+    base, mount = tmp_path / "workspace", tmp_path / "artifacts-mount"
+    base.mkdir()
+    (mount / "dash").mkdir(parents=True)
+    (mount / "dash" / "notes.md").write_text("from the mount\n")
+    session = _Session(base)
+    session._workspace.artifacts_dir = mount
+
+    out = await _read(session, path=".anton/artifacts/dash/notes.md")
+
+    assert out.ok is True, out.content
+    assert out.content.endswith("from the mount")
+
+
 async def test_skill_drafts_are_readable_by_convention(session, project):
     draft = project / ".anton" / "skill_drafts" / "s" / "SKILL.md"
     draft.parent.mkdir(parents=True)

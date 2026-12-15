@@ -616,6 +616,163 @@ async def test_on_a_cloud_pod_artifact_paths_are_still_project_paths(tmp_path):
     assert (workspace.artifacts_dir / deck.slug / "hero.png").exists(), outcome.content
 
 
+def _worktree_session(tmp_path: Path, gateway: Gateway) -> tuple[SimpleNamespace, Path, Path, Path]:
+    """A session whose host assigned it two checkouts, the cells' own first, a
+    linked worktree of the Project's repository."""
+    from tests.conftest import link_worktree
+
+    project, tree, other = tmp_path / "project", tmp_path / "tree", tmp_path / "other"
+    for folder in (project, other):
+        folder.mkdir()
+    link_worktree(project, tree)
+    session = _session(project, gateway)
+    session._scratchpads = SimpleNamespace(worktree_dirs=(tree, other), cell_sandbox=None, seatbelt_sandbox=None)
+    return session, project, tree, other
+
+
+async def test_a_worktree_chat_saves_a_relative_filename_in_its_checkout(tmp_path):
+    session, project, tree, _ = _worktree_session(tmp_path, Gateway())
+    _, outcome = await _run(session, {"prompt": "x", "filename": "docs/arch.png"})
+    assert outcome.ok is True, outcome.content
+    payload = json.loads(outcome.content)
+    assert (tree / "docs" / "arch.png").read_bytes() == PNG
+    assert payload["absolute_path"] == str(tree / "docs" / "arch.png")
+    assert f"Saved in this chat's checkout, {tree}." in payload["note"]
+    assert not (project / "docs").exists()
+
+
+async def test_a_worktree_chat_saves_an_absolute_filename_in_any_assigned_checkout(tmp_path):
+    session, project, tree, other = _worktree_session(tmp_path, Gateway())
+    for folder in (tree, other):
+        _, outcome = await _run(session, {"prompt": "x", "filename": str(folder / "img" / "hero.png")})
+        assert outcome.ok is True, outcome.content
+        assert (folder / "img" / "hero.png").read_bytes() == PNG
+    assert not (project / "img").exists()
+
+
+async def test_a_worktree_chat_never_saves_in_the_project_checkout(tmp_path):
+    gateway = Gateway()
+    session, project, tree, other = _worktree_session(tmp_path, gateway)
+    refusals = {
+        str(project / "docs" / "arch.png"): f"Error: This chat works in {tree}; write {tree / 'docs' / 'arch.png'} instead.",
+        ".anton/memory/x.png": "dot-folder",
+        str(tmp_path / "elsewhere" / "x.png"): f"filename must be inside this chat's checkouts ({tree}, {other})",
+    }
+    for filename, phrase in refusals.items():
+        _, outcome = await _run(session, {"prompt": "x", "filename": filename})
+        assert outcome.ok is False and outcome.reason == "invalid_path", filename
+        assert phrase in outcome.content, outcome.content
+    assert gateway.requests == []
+    assert not (project / "docs").exists()
+
+
+async def test_a_project_holding_its_repositories_names_the_copy_in_each_repositorys_checkout(tmp_path):
+    """A Project folder that holds its repositories in subfolders: a filename
+    or reference image there maps through the repository that holds it, and
+    one that no checkout's repository holds is outside this chat's checkouts."""
+    from tests.conftest import link_worktree
+
+    gateway = Gateway()
+    project, first, second = tmp_path / "project", tmp_path / "first", tmp_path / "second"
+    project.mkdir()
+    link_worktree(project / "alpha", first)
+    link_worktree(project / "beta", second)
+    (project / "alpha" / "docs").mkdir(parents=True)
+    (project / "beta" / "docs").mkdir(parents=True)
+    (project / "beta" / "docs" / "logo.png").write_bytes(PNG)
+    (project / "cover.png").write_bytes(PNG)
+    session = _session(project, gateway)
+    session._scratchpads = SimpleNamespace(worktree_dirs=(first, second), cell_sandbox=None, seatbelt_sandbox=None)
+    refusals = {
+        str(project / "alpha" / "docs" / "n.png"): f"Error: This chat works in {first}; write {first / 'docs' / 'n.png'} instead.",
+        str(project / "beta" / "n.png"): f"Error: This chat works in {second}; write {second / 'n.png'} instead.",
+        str(project / "cover.png"): f"Error: filename must be inside this chat's checkouts ({first}, {second}): {project / 'cover.png'}",
+    }
+    for filename, refusal in refusals.items():
+        _, outcome = await _run(session, {"prompt": "x", "filename": filename})
+        assert (outcome.ok, outcome.reason, outcome.content) == (False, "invalid_path", refusal), filename
+    references = {
+        project / "beta" / "docs" / "logo.png": f"Error: This chat works in {second}; read {second / 'docs' / 'logo.png'} instead.",
+        project / "cover.png": (
+            f"Error: access denied: {project / 'cover.png'} is outside this chat's checkouts, the artifacts "
+            "and the conversation's attachments."
+        ),
+    }
+    for reference, refusal in references.items():
+        _, outcome = await _run(session, {"prompt": "x", "reference_images": [str(reference)]})
+        assert (outcome.ok, outcome.content) == (False, refusal), reference
+    assert gateway.requests == []
+    assert not (project / "alpha" / "docs" / "n.png").exists()
+
+
+async def test_a_worktree_chat_still_saves_into_an_artifact_folder(tmp_path):
+    from anton.core.artifacts import ArtifactStore
+
+    session, project, _, _ = _worktree_session(tmp_path, Gateway())
+    deck = ArtifactStore(session._workspace.artifacts_dir).create(
+        name="Pitch deck", description="d", type="document", primary="deck.md",
+    )
+    _, outcome = await _run(session, {"prompt": "x", "filename": f".anton/artifacts/{deck.slug}/hero.png"})
+    assert outcome.ok is True, outcome.content
+    assert (Path(session._workspace.artifacts_dir) / deck.slug / "hero.png").read_bytes() == PNG
+
+
+async def test_a_worktree_chat_reads_reference_images_from_its_checkout(tmp_path):
+    gateway = Gateway()
+    session, project, tree, _ = _worktree_session(tmp_path, gateway)
+    (tree / "mockup.png").write_bytes(PNG)
+    (project / "mockup.png").write_text("the Project's copy, not an image")
+    _, outcome = await _run(session, {"prompt": "make it night", "reference_images": ["mockup.png"]})
+    assert outcome.ok is True, outcome.content
+    assert gateway.requests[0].url.path == "/v1/images/edits"
+
+    _, outcome = await _run(session, {"prompt": "x", "reference_images": [str(project / "mockup.png")]})
+    assert outcome.ok is False
+    assert outcome.content == f"Error: This chat works in {tree}; read {tree / 'mockup.png'} instead."
+    assert len(gateway.requests) == 1
+
+
+async def test_a_worktree_chat_reads_a_reference_image_outside_the_project_as_a_desktop_chat_does(tmp_path):
+    """Only the Project checkout's files are turned away, as read_image turns them away."""
+    gateway = Gateway()
+    session, project, _, _ = _worktree_session(tmp_path, gateway)
+    elsewhere = tmp_path / "tmp" / "mockup.png"
+    elsewhere.parent.mkdir()
+    elsewhere.write_bytes(PNG)
+    (project / ".github").mkdir()
+    (project / ".github" / "logo.png").write_bytes(PNG)
+
+    _, outcome = await _run(session, {"prompt": "x", "reference_images": [str(elsewhere)]})
+    assert outcome.ok is True, outcome.content
+    assert gateway.requests[0].url.path == "/v1/images/edits"
+
+    hidden = project / ".github" / "logo.png"
+    _, outcome = await _run(session, {"prompt": "x", "reference_images": [str(hidden)]})
+    assert outcome.ok is False
+    assert outcome.content == f"Error: access denied: {hidden} is a dot-file or inside a dot-directory."
+    assert len(gateway.requests) == 1
+
+
+async def test_a_worktree_chat_on_a_narrowed_host_refuses_a_reference_image_outside_its_checkouts(tmp_path):
+    """A host that narrows the tool set keeps the whole fence; the Project isn't
+    one of this chat's folders, so the refusal doesn't name it."""
+    gateway = Gateway()
+    session, _, _, _ = _worktree_session(tmp_path, gateway)
+    session._tool_allowlist = frozenset({"generate_image"})
+    elsewhere = tmp_path / "tmp" / "mockup.png"
+    elsewhere.parent.mkdir()
+    elsewhere.write_bytes(PNG)
+
+    _, outcome = await _run(session, {"prompt": "x", "reference_images": [str(elsewhere)]})
+
+    assert outcome.ok is False
+    assert outcome.content == (
+        f"Error: access denied: {elsewhere} is outside this chat's checkouts, the artifacts and the "
+        "conversation's attachments."
+    )
+    assert gateway.requests == []
+
+
 async def test_reference_images_are_read_from_the_project_and_sent_as_an_edit(tmp_path):
     (tmp_path / "photo.png").write_bytes(PNG)
     gateway = Gateway()

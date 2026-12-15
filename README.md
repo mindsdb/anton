@@ -150,6 +150,7 @@ For the full architecture of Anton, and the developer guide, see **[anton/README
 ---
 
 ## Workspace layout
+
 When you run `anton` in a directory:
 
 - `.anton/` — workspace folder containing scratchpad state, episodic memory, and local secrets.
@@ -164,6 +165,10 @@ Override the working folder:
 ```bash
 anton --folder /path/to/workspace
 ```
+
+Hosts can run a chat's local scratchpad cells in a separate worktree by setting `ChatSessionConfig.cell_working_directory` to its absolute path. Relative paths and restored cell modules use that worktree. Anton keeps its memory, artifacts, output (`.anton/output`, which cells find in `ANTON_SCRATCHPAD_OUTPUT_DIR`), virtual environments, and conversation snapshots in the original workspace. By default, cells run in the workspace. `ChatSessionConfig.worktree_dirs` lists the chat's other checkouts.
+
+In a worktree chat, the file tools narrow too. `read_text_file` and `read_image` resolve relative paths in the worktree. In the original workspace they read only its artifacts, skill drafts, uploads and output folder. They refuse any other file there with an answer that names the same file in the worktree, or as hidden when the path has a dot-folder or dot-file in it. Outside the original workspace, `read_image` reads any file an ordinary chat's `read_image` reads, while `read_text_file` reads only the worktrees, those folders and the conversation's attachments. `select_path` searches only the chat's checkouts. `generate_image` saves only in the chat's checkouts or an artifact's folder, and it reads reference images by `read_image`'s rules. `generate_artifact` takes attachments from the folders `read_text_file` reads. On a confined desktop, the host also grants the cells the chat's checkouts through the sandbox's `worktree_dirs`.
 
 ---
 

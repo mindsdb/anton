@@ -12,6 +12,7 @@ from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
+from pathlib import Path
 import json
 import logging
 import re
@@ -449,6 +450,7 @@ if TYPE_CHECKING:
     from anton.chat_ui import EscapeWatcher
     from anton.core.browser.config import BrowserConfig
     from anton.core.artifacts.live_app_slots import LiveAppHost
+    from anton.core.backends.appcontainer import AppContainerSandbox
     from anton.core.llm.client import LLMClient
     from anton.core.mcp.client import McpSession
     from anton.core.memory.cortex import Cortex
@@ -1985,6 +1987,11 @@ class ChatSessionConfig:
     episodic: EpisodicMemory | None = None
     system_prompt_context: SystemPromptContext = field(default_factory=SystemPromptContext)
     workspace: Workspace | None = None
+    # A host-prepared worktree for local cells. Workspace still owns project storage.
+    cell_working_directory: Path | None = field(default=None, kw_only=True)
+    # Every checkout the host assigned. ScratchpadManager puts cell_working_directory first,
+    # whether or not it is listed here.
+    worktree_dirs: tuple[Path, ...] = field(default=(), kw_only=True)
     data_vault: DataVault | None = None
     # Agent-facing usage notes per connector engine (engine -> markdown),
     # rendered by build_datasource_context for connected engines only. None
@@ -2331,6 +2338,14 @@ class ChatSession:
         self._episodic = config.episodic
         self._system_prompt_context = config.system_prompt_context
         self._output_dir = config.output_dir
+        if (
+            config.workspace is not None
+            and config.cell_working_directory not in (None, config.workspace.base)
+            and not Path(config.output_dir).is_absolute()
+        ):
+            # The cells run in a checkout of their own, where a relative output
+            # folder would land; Anton's output stays in the Project.
+            self._output_dir = str(config.workspace.base / config.output_dir)
         self._proactive_dashboards = config.proactive_dashboards
         self._act_first = config.act_first
         self._proactive_mode = config.proactive_mode is True
@@ -2538,6 +2553,11 @@ class ChatSession:
             coding_flavor=coding_conn.flavor,
             cells=config.cells,
             workspace_path=config.workspace.base if config.workspace else None,
+            cell_working_directory=config.cell_working_directory,
+            worktree_dirs=config.worktree_dirs,
+            artifacts_dir=config.workspace.artifacts_dir if config.workspace else None,
+            # Absolute in a chat whose cells run in a checkout of their own (above).
+            output_dir=Path(self._output_dir),
             session_id=config.session_id,
             data_vault=config.data_vault,
             workspace_env_overlay=config.workspace_env_overlay,
@@ -2718,9 +2738,16 @@ class ChatSession:
         self._last_compaction_round: int | None = None
         # Backends launched via the launch_backend tool. Keyed by
         # artifact slug; each entry holds the asyncio.subprocess.Process
-        # plus its port. Reaped in close() so backend processes don't
-        # outlive the chat session.
+        # plus its port (backend_launcher.TrackedBackend). Reaped in close()
+        # so backend processes don't outlive the chat session.
         self._tracked_backends: dict[str, dict] = {}
+        # What starts them. A chat whose checkout can pass to another agent
+        # keeps every process it spawns, for close_worktree_backends.
+        from anton.core.artifacts.backend_launcher import PLAIN_BACKEND_OWNER, WorktreeBackendOwner
+
+        self._backend_owner = (
+            WorktreeBackendOwner() if config.cell_working_directory is not None else PLAIN_BACKEND_OWNER
+        )
 
         # Resolve web tool routing once per session. ``_native_web_tools`` is
         # the set the planning provider will execute server-side (passed
@@ -4027,10 +4054,19 @@ class ChatSession:
         self._images_this_turn += 1
 
     async def close(self) -> None:
-        """Clean up scratchpads and other resources."""
+        """Clean up scratchpads and other resources.
+
+        A worktree backend that won't stop raises from here, once the pads are
+        closed and the chat's Windows worktree profile is released.
+        """
         try:
-            await self._reap_tracked_backends()
-            await self._scratchpads.close_all()
+            try:
+                await self._reap_tracked_backends()
+            finally:
+                try:
+                    await self._scratchpads.close_all()
+                finally:
+                    await self._release_worktree_profile()
         finally:
             # Guaranteed even if either step above raises — ScratchpadManager
             # has no internal try/except around each pad's own close(), so
@@ -4069,26 +4105,56 @@ class ChatSession:
         if self.emitter is not None:
             await self.emitter.emit(event)
 
+    async def close_worktree_backends(self) -> None:
+        """Stop the backends this turn started before its host releases the checkout.
+
+        A host may call it at the end of every turn. The checkout's Windows
+        profile stays for the chat's next turn on the same folders
+        (``AppContainerSandbox.keep_worktree_profile``); ``close`` retires it.
+        """
+        await self._backend_owner.close()
+        policy = self._worktree_profile_policy()
+        if policy is not None:
+            await asyncio.to_thread(policy.keep_worktree_profile)
+
+    def _worktree_profile_policy(self) -> AppContainerSandbox | None:
+        """The session's Windows sandbox, when it holds a worktree profile."""
+        from anton.core.backends.appcontainer import AppContainerSandbox
+
+        policy = getattr(self._scratchpads, "seatbelt_sandbox", None)
+        return policy if isinstance(policy, AppContainerSandbox) and policy.worktree_dirs else None
+
+    async def _release_worktree_profile(self) -> None:
+        policy = self._worktree_profile_policy()
+        if policy is not None:
+            await asyncio.to_thread(policy.release_worktree_profile)
+
     async def _reap_tracked_backends(self) -> None:
         """Terminate every backend launched via launch_backend.
 
-        SIGTERM first, then SIGKILL after a short grace period. Errors
-        are swallowed — close() must not raise on shutdown.
+        SIGTERM first, then SIGKILL after a short grace period. A backend
+        that won't stop is passed over, except one the worktree owner keeps:
+        that raises, after the others are reaped.
         """
-        for info in list(self._tracked_backends.values()):
-            proc = info.get("proc")
-            if proc is None or proc.returncode is not None:
-                continue
-            try:
-                proc.terminate()
+        from anton.core.artifacts.backend_launcher import TrackedBackend
+
+        try:
+            await self._backend_owner.close()
+        finally:
+            for entry in list(self._tracked_backends.values()):
+                proc = TrackedBackend.from_entry(entry=entry).proc
+                if proc is None or proc.returncode is not None:
+                    continue
                 try:
-                    await asyncio.wait_for(proc.wait(), timeout=3)
-                except asyncio.TimeoutError:
-                    proc.kill()
-                    await proc.wait()
-            except (ProcessLookupError, OSError):
-                pass
-        self._tracked_backends.clear()
+                    proc.terminate()
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=3)
+                    except asyncio.TimeoutError:
+                        proc.kill()
+                        await proc.wait()
+                except (ProcessLookupError, OSError):
+                    pass
+            self._tracked_backends.clear()
 
     async def _summarize_history(self, *, last_resort: bool = False) -> bool | None:
         """Compress old conversation turns into a summary.
