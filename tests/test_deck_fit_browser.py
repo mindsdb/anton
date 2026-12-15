@@ -40,10 +40,10 @@ def browser():
         b.close()
 
 
-def _open(browser, html: str, w: int = 1280, h: int = 720):
+def _open(browser, html: str, w: int = 1280, h: int = 720, *, wait: int = 300):
     page = browser.new_page(viewport={"width": w, "height": h})
     page.set_content(html)
-    page.wait_for_timeout(300)
+    page.wait_for_timeout(wait)
     return page
 
 
@@ -190,5 +190,139 @@ def test_a_busy_page_without_a_stage_is_not_rescanned_every_frame(browser):
           HTMLElement.prototype.getElementsByTagName = function () { c++; return o.apply(this, arguments); };
           setTimeout(() => res(c), 1000); })""")
         assert scans <= 4
+    finally:
+        page.close()
+
+
+# ── the re-verify of the second version ─────────────────────────────
+
+
+@pytest.mark.parametrize("delay", [50, 100, 250, 350, 600])
+def test_a_stage_built_after_the_first_fit_is_fitted(browser, delay):
+    page = _open(browser, _page(".stage{width:1920px;height:1080px}",
+                                "<div id=host></div><script>setTimeout(()=>{host.innerHTML="
+                                f"'<div class=stage data-deck-stage id=s>x</div>'}},{delay})</script>"),
+                 wait=delay + 450)
+    try:
+        assert _near(page.evaluate(RECT, "#s"), _want(1280, 720))
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize("name,body", [
+    ("in the load handler", "<div id=host></div><script>addEventListener('load',()=>{"
+                            "host.innerHTML='<div class=stage data-deck-stage id=s>x</div>'})</script>"),
+    ("unmarked, built later", "<div id=host></div><script>setTimeout(()=>{"
+                              "host.innerHTML='<div class=stage id=s>x</div>'},100)</script>"),
+    ("marked later", "<div class=stage id=s style='width:1000px'>x</div><script>setTimeout(()=>{"
+                     "s.style.width='';s.setAttribute('data-deck-stage','')},150)</script>"),
+    ("sized later", "<div class=st2 id=s>x</div><script>setTimeout(()=>{s.className='stage'},150)</script>"),
+])
+def test_a_stage_that_appears_late_is_fitted(browser, name, body):
+    page = _open(browser, _page(".stage{width:1920px;height:1080px}", body), wait=900)
+    try:
+        assert _near(page.evaluate(RECT, "#s"), _want(1280, 720)), name
+    finally:
+        page.close()
+
+
+def test_a_video_inside_the_stage_keeps_its_own_full_screen(browser):
+    page = _open(browser, _page(
+        ".stage{width:1920px;height:1080px}",
+        "<div class=stage data-deck-stage><video id=v width=640 height=360></video><div id=kid>k</div></div>"
+        "<button id=fs onclick='v.requestFullscreen()' style='position:fixed;z-index:9;right:0;bottom:0'>fs</button>"
+        "<button id=fk onclick='kid.requestFullscreen()' style='position:fixed;z-index:9;left:0;bottom:0'>fk</button>"))
+    try:
+        page.click("#fs")
+        page.wait_for_timeout(400)
+        assert page.evaluate("document.fullscreenElement && document.fullscreenElement.id") == "v"
+        page.evaluate("document.exitFullscreen()")
+        page.wait_for_timeout(400)
+        page.click("#fk")
+        page.wait_for_timeout(400)
+        assert page.evaluate("document.fullscreenElement && document.fullscreenElement.tagName") == "HTML"
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize("name,head,body", [
+    ("absolute, no z-index, before the stage", "",
+     "<button id=next style='position:absolute;right:10px;bottom:10px'>Next</button>"
+     "<div class=stage data-deck-stage>slide</div>"),
+    ("in a relative wrapper with no z-index", "",
+     "<div class=stage data-deck-stage>slide</div><div style='position:relative'><button id=next>Next</button></div>"),
+    ("in flow before the stage", "", "<button id=next>Prev</button><div class=stage data-deck-stage>slide</div>"),
+])
+def test_controls_beside_the_stage_are_never_covered(browser, name, head, body):
+    page = _open(browser, _page(head + ".stage{width:1920px;height:1080px}", body))
+    try:
+        hit = page.evaluate("""() => { const r = next.getBoundingClientRect();
+          return document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2).id; }""")
+        assert hit == "next", name
+    finally:
+        page.close()
+
+
+def test_a_notes_panel_beside_the_slides_keeps_its_room(browser):
+    page = _open(browser, _page(
+        ".row{display:flex}.stage{width:1920px;height:1080px}.side{width:700px;height:720px}",
+        "<div class=row><aside class=side><button id=next>Next</button><p>notes</p></aside>"
+        "<div class=stage data-deck-stage id=s>slide</div></div>"))
+    try:
+        left, top, width, height = page.evaluate(RECT, "#s")
+        assert left >= 700 and left + width <= 1281 and height <= 721
+        assert abs(width - 580) <= 1  # the rest of the window's width
+        hit = page.evaluate("""() => { const r = next.getBoundingClientRect();
+          return document.elementFromPoint(r.left + 2, r.top + 2).id; }""")
+        assert hit == "next"
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize("css", ["contain:paint", "contain:strict", "overflow:hidden;filter:blur(0)"])
+def test_a_small_clipping_parent_does_not_cut_the_stage(browser, css):
+    page = _open(browser, _page(
+        f".frame{{{css};width:600px;height:400px}}.stage{{width:1920px;height:1080px}}",
+        "<div style='padding:50px'><div class=frame id=f><div class=stage data-deck-stage id=s>"
+        "<div id=br style='position:absolute;right:0;bottom:0;width:100px;height:100px'></div></div></div></div>"))
+    try:
+        assert _near(page.evaluate(RECT, "#s"), _want(1280, 720))
+        hit = page.evaluate("""() => { const r = br.getBoundingClientRect();
+          return document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2).id; }""")
+        assert hit == "br"
+        # Given back when the page prints.
+        page.emulate_media(media="print")
+        page.wait_for_timeout(200)
+        assert not page.evaluate("f.getAttribute('style')")
+    finally:
+        page.close()
+
+
+def test_slides_in_the_body_are_fitted_one_by_one_and_fixed_controls_stay_unscaled(browser):
+    page = _open(browser, _page(
+        ".slide{position:absolute;top:0;left:0;width:1920px;height:1080px;transform:translateX(100vw)}"
+        ".slide.active{transform:none}",
+        "<section class='slide active' id=a>A</section><section class=slide id=b>B</section>"
+        "<button id=nx style='position:fixed;z-index:5;right:4px;bottom:4px;width:40px;height:30px'"
+        " onclick=\"a.classList.remove('active');b.classList.add('active')\">n</button>"))
+    try:
+        assert _near(page.evaluate(RECT, "#a"), _want(1280, 720))
+        assert page.evaluate(RECT, "#nx") == [1236, 686, 40, 30]
+        assert page.evaluate("getComputedStyle(document.body).transform") == "none"
+        page.click("#nx")
+        page.wait_for_timeout(200)
+        assert page.evaluate("document.elementFromPoint(640, 360).id") == "b"
+        assert _near(page.evaluate(RECT, "#b"), _want(1280, 720))
+    finally:
+        page.close()
+
+
+def test_a_box_holding_one_picture_is_not_a_stage(browser):
+    page = _open(browser, _page("", "<figure id=m style='display:inline-block;margin:0;line-height:0'>"
+                                    "<canvas width=1920 height=1080 style='display:block'></canvas></figure>"
+                                    "<div style='height:2000px'></div>"))
+    try:
+        assert page.evaluate("getComputedStyle(m).position") == "static"
+        assert page.evaluate("getComputedStyle(document.body).overflow") == "visible"
     finally:
         page.close()

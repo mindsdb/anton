@@ -33,7 +33,7 @@ from anton.core.utils.scratchpad import WriteGate
 from anton.utils.datasources import scrub_output
 from anton.utils.nofollow import read_text_nofollow, relative_parts, write_text_nofollow
 
-from anton.core.artifacts.deck_fit import ensure_deck_fit, is_component_page, looks_like_deck
+from anton.core.artifacts.deck_fit import is_component_page, looks_like_deck, settle_deck_fit
 from anton.core.artifacts.presentation_guidance import is_presentation_request
 from anton.core.artifacts.staging import owned_artifact_roots
 from . import attachments, engine, prompts, style, verifiers
@@ -1819,11 +1819,9 @@ def _fit_deck(state: GenState, entry_file: Path) -> None:
         root, folder = artifact_io_paths(state.artifact_path, policy)
         target = folder.joinpath(*relative_parts(state.artifact_path, entry_file))
         html = read_text_nofollow(root, target)
-        if is_component_page(html):
-            return
-        if not (is_presentation_request(state.user_request, state.agent_understanding) or looks_like_deck(html)):
-            return
-        fitted = ensure_deck_fit(html)
+        deck = not is_component_page(html) and (
+            is_presentation_request(state.user_request, state.agent_understanding) or looks_like_deck(html))
+        fitted = settle_deck_fit(html, deck)
         if fitted != html:
             with state.page_lock:
                 if state.abandoned.is_set():

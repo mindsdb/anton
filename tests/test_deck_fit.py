@@ -15,6 +15,8 @@ from anton.core.artifacts.deck_fit import (
     DECK_FIT_SCRIPT,
     ensure_deck_fit,
     has_deck_fit,
+    remove_deck_fit,
+    settle_deck_fit,
     has_deck_stage,
     is_component_page,
     looks_like_deck,
@@ -86,7 +88,7 @@ def test_the_script_is_plain_es5_and_steps_aside_for_print():
     body = DECK_FIT_SCRIPT
     assert not re.search(r"\b(?:let|const)\s|=>|`", body)
     for needed in ("beforeprint", "afterprint", "matchMedia('print')", "ResizeObserver", "MutationObserver",
-                   "data-deck-stage", "Math.min(vw / W, vh / H)", "'fixed'", "'0px 0px'",
+                   "data-deck-stage", "Math.min(box[2] / W, box[3] / H)", "'fixed'", "'0px 0px'",
                    # the layout viewport, which a pinch-zoom does not change
                    "de.clientWidth", "de.clientHeight",
                    # a parent's zoom or scale is undone, the stage's own zoom too
@@ -105,7 +107,8 @@ def test_what_counts_as_a_deck():
     assert looks_like_deck(DECK)
     assert looks_like_deck(DECK.replace(" data-deck-stage", ""))  # one .slide and a .slide rule
     assert looks_like_deck('<div data-deck-stage style="width:100%">x</div>')
-    assert looks_like_deck(ensure_deck_fit("<p>anything</p>"))
+    # The script added before is no signal of its own (#967 added it to pages that were not decks).
+    assert not looks_like_deck(ensure_deck_fit("<p>anything</p>"))
     two = '<style>.s{width:1920px;height:1080px}</style><section class="slide">A</section><section class="slide on">B</section>'
     assert looks_like_deck(two)
     made_in_js = "<style>.slide{width:1920px;height:1080px}</style><script>el.className = 'slide';</script>"
@@ -159,6 +162,20 @@ def test_has_deck_stage_ignores_the_host_script_itself():
     assert not has_deck_stage(ensure_deck_fit(plain))
     assert has_deck_stage(ensure_deck_fit(DECK))
     assert has_deck_stage("<script>stage.dataset.deckStage = '';</script>")
+
+
+def test_a_page_that_is_not_a_deck_has_the_script_taken_off():
+    page = "<html><body>\n<h1>Sales</h1><img width=1920 height=1080 src=a.png>\n</body></html>"
+    marked_by_967 = ensure_deck_fit(page)
+    assert remove_deck_fit(marked_by_967) == page
+    assert settle_deck_fit(marked_by_967, looks_like_deck(marked_by_967)) == page
+    assert settle_deck_fit(DECK, looks_like_deck(DECK)) == ensure_deck_fit(DECK)
+    assert remove_deck_fit(DECK) == DECK
+
+
+def test_the_script_source_is_plain_text_with_no_closing_tag():
+    body = DECK_FIT_SCRIPT[len(f"<script {DECK_FIT_MARKER}>"):-len("</script>")]
+    assert "</script" not in body.lower() and "<!--" not in body
 
 
 def test_has_deck_fit():
@@ -263,6 +280,20 @@ async def test_a_coworkpage_page_is_not_given_the_script(tmp_path):
     ed.applied.append("index.html")
     ed._fit_decks()
     assert DECK_FIT_MARKER not in (folder / "index.html").read_text()
+
+
+async def test_an_edit_takes_the_script_off_a_page_967_wrongly_took_for_a_deck(tmp_path):
+    folder = tmp_path / "artifacts" / "wallpaper"
+    folder.mkdir(parents=True)
+    page = ("<!doctype html><html><head><style>h1 { color: black; }</style></head><body>\n"
+            '<h1>Wallpaper</h1><input type="range" class="slider"><canvas width="1920" height="1080"></canvas>\n'
+            "</body></html>\n")
+    (folder / "index.html").write_text(ensure_deck_fit(page), encoding="utf-8")
+    patch = "@index.html\n-<style>h1 { color: black; }</style>\n+<style>h1 { color: navy; }</style>\n"
+    outcome = await editor(folder, ScriptedLLM([reply(diff(patch))])).edit("navy heading")
+
+    assert outcome.status == "applied"
+    assert (folder / "index.html").read_text() == page.replace("color: black", "color: navy")
 
 
 from tests.test_artifact_editor_loop import _record, app  # noqa: E402,F401 — the fixtures

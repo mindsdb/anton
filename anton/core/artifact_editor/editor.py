@@ -976,10 +976,11 @@ class ArtifactEditor:
         """Give a deck page the host's fit script before it is checked (ENG-5521).
 
         The edited pages and the primary page: an edit to a deck's styles
-        alone still gets its page fitted. Written like any other edit, so a
-        failed edit puts it back with the rest.
+        alone still gets its page fitted, and a page an older check wrongly
+        took for a deck gets the script taken off. Written like any other
+        edit, so a failed edit puts it back with the rest.
         """
-        from anton.core.artifacts.deck_fit import ensure_deck_fit, looks_like_deck
+        from anton.core.artifacts.deck_fit import has_deck_fit, looks_like_deck, settle_deck_fit
         from anton.core.artifact_editor.workspace import HTML_SUFFIXES
 
         primary = getattr(self.ws, "primary", None)
@@ -987,7 +988,10 @@ class ArtifactEditor:
                  if os.path.splitext(p)[1].lower() in HTML_SUFFIXES]
         for path in paths:
             view = self._view(path)
-            if not view or not looks_like_deck(view):
+            if not view:
+                continue
+            deck = looks_like_deck(view)
+            if not deck and not has_deck_fit(view):
                 continue
             # A CoworkPage page shows only its program: the script would land
             # outside it, and the workspace refuses that write.
@@ -997,19 +1001,20 @@ class ArtifactEditor:
                 continue
             if self.ws.is_component_html(raw):
                 continue
-            fitted = ensure_deck_fit(view)
+            fitted = settle_deck_fit(view, deck)
             if fitted == view:
                 continue
+            what = "add the deck fit script to" if deck else "take the deck fit script off"
             try:
                 self._write({path: fitted})
             except WorkspaceError as exc:
-                self.progress.log(f"could not add the deck fit script to {path}: {_clip(str(exc), 120)}")
+                self.progress.log(f"could not {what} {path}: {_clip(str(exc), 120)}")
                 continue
             fit_only = path not in self.applied
             self._landed([path])
             if fit_only:
                 self._fit_only.add(path)
-            self.progress.log(f"added the deck fit script to {path}")
+            self.progress.log(("added the deck fit script to " if deck else "took the deck fit script off ") + path)
 
     async def _check(self) -> CheckResult:
         if self.applied:
