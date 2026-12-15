@@ -1124,8 +1124,10 @@ _PUBLISHED_TOKEN_SHAPES = re.compile(
 
 
 def redact_key_material(text: str) -> str:
-    """`text` with private key blocks, AWS key ids and secret values, and
-    GitHub/Stripe/Slack tokens redacted.
+    """`text` with private key blocks, AWS key ids and secret values, JWTs,
+    Google `ya29.` tokens and GitHub/Stripe/Slack tokens redacted: shapes
+    only, never a value found by the name of the key before it, so code
+    (`idToken: r?.idToken?.secret || ""`) reads as written.
 
     Separate from `scrub_credentials` on purpose: that one also cleans inbound
     text, where a pasted key must still reach the vault. Callers that send a
@@ -1134,7 +1136,23 @@ def redact_key_material(text: str) -> str:
     text = _PEM_PRIVATE_KEY.sub("[REDACTED_PRIVATE_KEY]", text)
     text = _AWS_KEY_ID.sub("[REDACTED_AWS_KEY_ID]", text)
     text = _AWS_SECRET_SETTING.sub(r"\1[REDACTED]", text)
+    text = _TOKEN_SHAPE_PATTERN.sub("[REDACTED_TOKEN]", text)
     return _PUBLISHED_TOKEN_SHAPES.sub("[REDACTED_TOKEN]", text)
+
+
+def scrub_outgoing_file(text: str, *, code: bool) -> str:
+    """A file's text scrubbed before it leaves for the web (publishing) or a
+    service (the render check).
+
+    Every file: `scrub_credentials` (configured values, provider key shapes)
+    and `redact_key_material` (key material and token shapes). A data file
+    (``code=False``: JSON, text, CSV, Markdown...) also gets `scrub_output`'s
+    key-named rules, which redact the value after `access_token:` and the
+    like. Code (scripts, pages, styles, SVG) never does: in code that value
+    is an expression (`{access_token: tokenVar}`), and redacting it breaks
+    the script.
+    """
+    return redact_key_material(scrub_credentials(text) if code else scrub_output(text))
 
 
 def scrub_output(text: str) -> str:

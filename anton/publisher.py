@@ -28,6 +28,7 @@ if TYPE_CHECKING:
 from anton.core.artifacts.bundle import (
     BundleError,
     BundleTooLarge,
+    CODE_SUFFIXES,
     EXCLUDED_TOP_LEVEL,
     bundle_files,
     is_bundle_path,
@@ -54,7 +55,7 @@ from anton.publish_access import (
     resolve_publish_target,
     website_access,
 )
-from anton.utils.datasources import redact_key_material, scrub_output
+from anton.utils.datasources import scrub_outgoing_file
 
 # LLM API key env vars whose values must be stripped from published files.
 _LLM_SECRET_VARS = (
@@ -583,17 +584,18 @@ def _find_referenced_files(html_path: Path) -> list[Path]:
     return sorted(refs)
 
 
-def _scrub_content(text: str) -> str:
-    """Strip LLM API keys and DB credentials from text before it enters the archive."""
+def _scrub_content(text: str, suffix: str = ".html") -> str:
+    """Strip LLM API keys, DB credentials, key material and token shapes from
+    text before it enters the archive (`datasources.scrub_outgoing_file`).
+
+    *suffix* says how: code (`bundle.CODE_SUFFIXES`, the page by default) is
+    scrubbed by shape only, so a script reads as written; a data file also
+    loses the values its token-named keys hold."""
     for var in _LLM_SECRET_VARS:
         value = os.environ.get(var, "")
         if value:
             text = text.replace(value, "")
-    # `scrub_output` is `scrub_credentials` plus token shapes (JWTs, Google
-    # tokens, Bearer values, token-keyed values); `redact_key_material` adds
-    # private keys, AWS secrets and GitHub/Stripe/Slack tokens. A published
-    # file is output: it leaves for the web.
-    return redact_key_material(scrub_output(text))
+    return scrub_outgoing_file(text, code=suffix.lower() in CODE_SUFFIXES)
 
 
 def _scrubbed_bytes(raw: bytes, suffix: str) -> bytes:
@@ -606,13 +608,15 @@ def _scrubbed_bytes(raw: bytes, suffix: str) -> bytes:
             text = raw.decode("utf-8")
         except UnicodeDecodeError:
             return raw
-        return _scrub_content(text).encode("utf-8")
+        return _scrub_content(text, suffix).encode("utf-8")
     try:
-        return _scrub_content(raw.decode("utf-8")).encode("utf-8")
+        return _scrub_content(raw.decode("utf-8"), suffix).encode("utf-8")
     except UnicodeDecodeError:
         if suffix in _LEGACY_TEXT_EXTENSIONS:
-            return _scrub_content(raw.decode("utf-8", errors="ignore")).encode("utf-8")
-        return _scrub_content(raw.decode("utf-8", errors="surrogateescape")).encode("utf-8", errors="surrogateescape")
+            return _scrub_content(raw.decode("utf-8", errors="ignore"), suffix).encode("utf-8")
+        return _scrub_content(
+            raw.decode("utf-8", errors="surrogateescape"), suffix
+        ).encode("utf-8", errors="surrogateescape")
 
 
 def _write_entry(zf: zipfile.ZipFile, arc_name: str, data: bytes) -> None:
@@ -643,7 +647,7 @@ def _owner_side_name(arc_name: str) -> bool:
 def _write_scrubbed(zf: zipfile.ZipFile, src: Path, arc_name: str) -> None:
     """Add *src* to *zf* as *arc_name*, scrubbing credentials from text files."""
     if src.suffix.lower() in _LEGACY_TEXT_EXTENSIONS:
-        data = _scrub_content(src.read_text(encoding="utf-8", errors="ignore")).encode("utf-8")
+        data = _scrub_content(src.read_text(encoding="utf-8", errors="ignore"), src.suffix).encode("utf-8")
     else:
         data = _scrubbed_bytes(src.read_bytes(), src.suffix)
     _write_entry(zf, arc_name, data)

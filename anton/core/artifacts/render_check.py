@@ -57,7 +57,7 @@ import httpx2 as httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 from pydantic_core import PydanticCustomError
 
-from anton.utils.datasources import redact_key_material, scrub_output
+from anton.utils.datasources import scrub_outgoing_file, scrub_output
 from anton.utils.nofollow import read_bytes_nofollow
 
 if TYPE_CHECKING:
@@ -899,12 +899,15 @@ class _BundleInliner:
         left of the budget (the reference then stays as written, and the
         check reports it)."""
         if rel not in self._cache:
-            from anton.core.artifacts.bundle import BundleError, is_text_path, read_bundle_file
+            from anton.core.artifacts.bundle import CODE_SUFFIXES, BundleError, is_text_path, read_bundle_file
 
             try:
                 data = read_bundle_file(self.folder, rel, policy=self.policy, limit=max(self.budget, 0))
                 if is_text_path(rel):
-                    data = redact_key_material(scrub_output(data.decode("utf-8", errors="replace"))).encode("utf-8")
+                    data = scrub_outgoing_file(
+                        data.decode("utf-8", errors="replace"),
+                        code=posixpath.splitext(rel)[1].lower() in CODE_SUFFIXES,
+                    ).encode("utf-8")
                 self._cache[rel] = data
             except (BundleError, OSError, ValueError):
                 self._cache[rel] = None

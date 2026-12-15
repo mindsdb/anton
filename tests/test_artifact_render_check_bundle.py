@@ -237,3 +237,12 @@ def test_a_page_loading_node_modules_is_reported_not_silently_inlined(site, sent
     page = _write(site, "index.html", '<html><body><script src="node_modules/lib/x.js"></script></body></html>')
     check_file(page, cell_sandbox=None)
     assert 'src="node_modules/lib/x.js"' in sent[0] and "window.X" not in sent[0]
+
+
+def test_inlined_scripts_are_scrubbed_by_shape_only(site, sent):
+    """Final review: a key-named expression in a script is code, not a secret."""
+    code = 'const s={idToken:r?.idToken?.secret||"",n:1};const p=new URLSearchParams({access_token:v});'
+    _write(site, "scripts/app.js", code)
+    page = _write(site, "index.html", '<html><body><script src="scripts/app.js"></script></body></html>')
+    check_file(page, cell_sandbox=None)
+    assert code in sent[0]

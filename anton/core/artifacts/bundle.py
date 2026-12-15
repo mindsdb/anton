@@ -102,6 +102,11 @@ ALLOWED_SUFFIXES = frozenset(_MEDIA_TYPES)
 # The allowed suffixes whose files are UTF-8 text: what the artifact editor
 # may write and what the publisher scrubs for secrets.
 TEXT_SUFFIXES = frozenset({".html", ".htm", ".css", ".js", ".mjs", ".json", ".svg", ".txt", ".csv", ".md"})
+# Text a browser runs or renders as code. Scrubbing reads these by shape only
+# (`datasources.scrub_outgoing_file`): a key-named value in code is an expression.
+CODE_SUFFIXES = frozenset({
+    ".html", ".htm", ".js", ".mjs", ".cjs", ".css", ".svg", ".ts", ".tsx", ".jsx", ".vue", ".py",
+})
 # Media a published page may already reference that a bundle does not carry
 # (the publisher's reference scan, flag off): documents, audio, video, more
 # fonts and geodata. Never part of a bundle.
@@ -510,6 +515,7 @@ def multi_file_artifacts_enabled(session_or_settings: object) -> bool:
 
 __all__ = [
     "ALLOWED_SUFFIXES",
+    "CODE_SUFFIXES",
     "EXCLUDED_TOP_LEVEL",
     "MAX_FILES",
     "MAX_FILE_BYTES",

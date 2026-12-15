@@ -210,7 +210,6 @@ def test_without_the_flag_owner_side_files_are_never_published(tmp_path, ref):
 def test_without_the_flag_any_utf8_file_is_scrubbed(tmp_path, monkeypatch):
     import anton.publisher as publisher
 
-    monkeypatch.setattr(publisher, "scrub_output", lambda text: text.replace(FAKE_KEY, "[REDACTED]"))
     folder = tmp_path / "page"
     _write(folder, "index.html", '<a href="notes.log">n</a><img src="a.png">')
     _write(folder, "notes.log", f"key={FAKE_KEY}")
@@ -370,3 +369,69 @@ def test_secrets_js_and_secret_santa_are_published(tmp_path):
     _write(folder, "secret-santa.html", "<p>draw</p>")
     for multi_file in (False, True):
         assert {"secrets.js", "secret-santa.html"} <= set(_zip(folder / "index.html", multi_file=multi_file))
+
+
+# ── final review of #964: code is scrubbed by shape only ──────────────
+
+CODE_SNIPPETS = [
+    'var a=function(r){return{idToken:r?.idToken?.secret||"",idTokenClaims:r.c}};',
+    'const s={idToken:r?.idToken?.secret||"",n:1};',
+    "const p=new URLSearchParams({access_token:accessTokenValueVariable});",
+    'const cfg={accessToken:data?.token||"",user:u};',
+    "const headers={Authorization:`Bearer ${token}`};",
+    'let refreshToken=localStorage.getItem("rt")||null;',
+    "const o={client_secret:cfg.clientSecret,token:null,refresh_token:undefined};",
+    'if(e.token_type==="Bearer"){f()}',
+]
+
+
+def _node_check(tmp_path, name, text):
+    import shutil
+    import subprocess
+
+    if shutil.which("node") is None:
+        return
+    path = tmp_path / name
+    path.write_text(text)
+    assert subprocess.run(["node", "--check", str(path)], capture_output=True).returncode == 0, text
+
+
+@pytest.mark.parametrize("multi_file", [False, True])
+@pytest.mark.parametrize("snippet", CODE_SNIPPETS)
+def test_code_publishes_unchanged(tmp_path, snippet, multi_file):
+    folder = tmp_path / "art"
+    _write(folder, "metadata.json", "{}")
+    _write(folder, "index.html", f'<script>{snippet}</script><script src="app.js"></script>')
+    _write(folder, "app.js", snippet)
+    files = _zip(folder / "index.html", multi_file=multi_file)
+    assert files["app.js"].decode() == snippet
+    assert files["index.html"].decode() == f'<script>{snippet}</script><script src="app.js"></script>'
+    _node_check(tmp_path, "check.mjs", files["app.js"].decode())
+
+
+@pytest.mark.parametrize("multi_file", [False, True])
+def test_token_shapes_in_code_and_data_are_still_redacted(tmp_path, multi_file):
+    folder = tmp_path / "art"
+    _write(folder, "metadata.json", "{}")
+    jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
+    _write(folder, "index.html", '<script src="app.js"></script><a href="data/tokens-data.json">d</a>'
+           '<a href="notes.txt">n</a>')
+    _write(folder, "app.js", f'const t="{FAKE_GH}";const s="{FAKE_STRIPE}";const j="{jwt}";')
+    _write(folder, "data/tokens-data.json", f'{{"gh":"{FAKE_GH}"}}')
+    _write(folder, "notes.txt", "access_token: abcdefghijklmnopqrstuvwxyz0123456789")
+    files = _zip(folder / "index.html", multi_file=multi_file)
+    app = files["app.js"].decode()
+    assert FAKE_GH not in app and FAKE_STRIPE not in app and jwt not in app
+    assert "data/tokens-data.json" not in files  # *tokens*.json is a secret name
+    assert b"abcdefghijklmnopqrstuvwxyz0123456789" not in files["notes.txt"]  # key-named rule on data
+
+
+def test_tokens_json_is_never_published_and_its_tokens_never_leak(tmp_path):
+    folder = tmp_path / "art"
+    _write(folder, "metadata.json", "{}")
+    _write(folder, "index.html", '<a href="tokens.json">t</a>')
+    _write(folder, "tokens.json", f'{{"github_token":"{FAKE_GH}","stripe":"{FAKE_STRIPE}"}}')
+    for multi_file in (False, True):
+        files = _zip(folder / "index.html", multi_file=multi_file)
+        assert "tokens.json" not in files
+        assert all(FAKE_GH.encode() not in data for data in files.values())
