@@ -111,3 +111,101 @@ class TestReconsolidate:
         assert "secret" not in content
         assert "nested" not in content
         assert "visible content" in content
+
+
+def test_reconsolidator_resumes_after_mid_migration_crash(tmp_path, monkeypatch):
+    from anton.core.memory.hippocampus import Hippocampus
+
+    ctx = tmp_path / "context"
+    ctx.mkdir()
+    (ctx / "prefs.md").write_text("- Prefer Postgres over CSV exports\n- Keep charts monochrome\n", encoding="utf-8")
+    orig_encode = Hippocampus.encode_lesson
+    calls = 0
+
+    def crash_on_second(self, *a, **kw):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("simulated mid-migration crash")
+        return orig_encode(self, *a, **kw)
+
+    assert needs_reconsolidation(tmp_path) is True
+    monkeypatch.setattr(Hippocampus, "encode_lesson", crash_on_second)
+    with pytest.raises(RuntimeError, match="simulated mid-migration crash"):
+        reconsolidate(tmp_path)
+    assert needs_reconsolidation(tmp_path) is True
+
+    monkeypatch.setattr(Hippocampus, "encode_lesson", orig_encode)
+    reconsolidate(tmp_path)
+    assert needs_reconsolidation(tmp_path) is False
+    lessons_text = (tmp_path / "memory" / "lessons.md").read_text(encoding="utf-8")
+    assert "Prefer Postgres over CSV exports" in lessons_text
+    assert "Keep charts monochrome" in lessons_text
+
+
+def test_reconsolidator_stays_incomplete_when_a_legacy_file_cannot_be_read(tmp_path, monkeypatch):
+    ctx = tmp_path / "context"
+    ctx.mkdir()
+    flaky = ctx / "prefs.md"
+    flaky.write_text("- Prefer Postgres over CSV exports\n", encoding="utf-8")
+    orig_read_text = Path.read_text
+
+    def failing_read_text(self, *a, **kw):
+        if self == flaky:
+            raise OSError("transient read failure")
+        return orig_read_text(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "read_text", failing_read_text)
+    reconsolidate(tmp_path)
+    assert needs_reconsolidation(tmp_path) is True
+
+    monkeypatch.setattr(Path, "read_text", orig_read_text)
+    reconsolidate(tmp_path)
+    assert needs_reconsolidation(tmp_path) is False
+    lessons_text = (tmp_path / "memory" / "lessons.md").read_text(encoding="utf-8")
+    assert "Prefer Postgres over CSV exports" in lessons_text
+
+
+def test_reconsolidator_tolerates_a_malformed_learnings_index(tmp_path):
+    learnings = tmp_path / "learnings"
+    learnings.mkdir()
+    (learnings / "index.json").write_text(json.dumps({"prefs": "not a dict"}), encoding="utf-8")
+    (learnings / "prefs.md").write_text("- Prefer Postgres over CSV exports\n", encoding="utf-8")
+
+    reconsolidate(tmp_path)
+
+    assert needs_reconsolidation(tmp_path) is False
+    assert "Prefer Postgres" in (tmp_path / "memory" / "lessons.md").read_text(encoding="utf-8")
+
+
+def test_reconsolidator_gives_up_after_bounded_attempts(tmp_path, monkeypatch):
+    ctx = tmp_path / "context"
+    ctx.mkdir()
+    flaky = ctx / "prefs.md"
+    flaky.write_text("- Prefer Postgres over CSV exports\n", encoding="utf-8")
+    orig_read_text = Path.read_text
+
+    def failing_read_text(self, *a, **kw):
+        if self == flaky:
+            raise OSError("always failing")
+        return orig_read_text(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "read_text", failing_read_text)
+    for _ in range(3):
+        assert needs_reconsolidation(tmp_path) is True
+        reconsolidate(tmp_path)
+    # Marker is committed on the next run instead of retrying forever.
+    assert needs_reconsolidation(tmp_path) is True
+    reconsolidate(tmp_path)
+    assert needs_reconsolidation(tmp_path) is False
+
+
+def test_reconsolidator_skips_permanently_unreadable_file(tmp_path):
+    ctx = tmp_path / "context"
+    ctx.mkdir()
+    (ctx / "gone.md").symlink_to(tmp_path / "missing-target")
+    (ctx / "prefs.md").write_text("- Prefer Postgres over CSV exports\n", encoding="utf-8")
+
+    reconsolidate(tmp_path)
+
+    assert needs_reconsolidation(tmp_path) is False
