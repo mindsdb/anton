@@ -117,15 +117,20 @@ def _on_screen_first(elements: list[Element]) -> bool:
     return True
 
 
+def _scroll_call(direction: str) -> str:
+    """The exact call that scrolls: the model read "scroll" as an action name."""
+    return f'action=act, step {{"action":"scroll","direction":"{direction}"}}'
+
+
 def _scroll_line(scroll: Scroll | None) -> str:
     """Where the page is scrolled, or "" for a page that doesn't scroll."""
     if scroll is None or scroll.viewport <= 0 or scroll.height <= scroll.viewport:
         return ""
     screens = math.ceil(scroll.height / scroll.viewport)
     if scroll.y + scroll.viewport >= scroll.height:
-        return f"Scrolled to screen {screens} of {screens}, the bottom."
+        return f"Scrolled to screen {screens} of {screens}, the bottom; scroll back with {_scroll_call('up')}."
     screen = min(scroll.y // scroll.viewport + 1, screens)
-    return f"Scrolled to screen {screen} of {screens}; scroll for more."
+    return f"Scrolled to screen {screen} of {screens}; scroll for more with {_scroll_call('down')}."
 
 
 def listed(page: Page) -> list[Element]:

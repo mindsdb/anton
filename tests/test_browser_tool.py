@@ -375,7 +375,7 @@ def test_format_page_lists_what_is_on_screen_and_counts_the_rest():
     assert '[1] button "Close map"' in text and '[2] link "Hotel Sol"' in text
     assert "Hotel Mar" not in text and "Next page" not in text
     assert "2 more elements not visible (off screen, covered, or scrolled out of a panel)" in text
-    assert "Scrolled to screen 2 of 5; scroll for more." in text
+    assert 'Scrolled to screen 2 of 5; scroll for more with action=act, step {"action":"scroll","direction":"down"}.' in text
     one = format_page(model({**page, "elements": page["elements"][:3]}))
     assert "1 more element not visible" in one
 
@@ -387,7 +387,7 @@ def test_format_page_says_where_the_page_is_scrolled_only_when_it_scrolls():
         assert "Scrolled to" not in text
         assert "1 more element not visible" in text
     bottom = format_page(model({**base, "scroll": {"y": 3200, "height": 4000, "viewport": 800}}))
-    assert "Scrolled to screen 5 of 5, the bottom." in bottom
+    assert 'Scrolled to screen 5 of 5, the bottom; scroll back with action=act, step {"action":"scroll","direction":"up"}.' in bottom
 
 
 def test_format_page_counts_every_element_when_none_is_on_screen():
@@ -451,7 +451,7 @@ def test_format_diff_lists_only_what_changed_and_leads_with_the_url_count_and_sc
     after = hotels({"id": 4, "role": "button", "name": "Sort: rating"}, scroll={"y": 0, "height": 2600, "viewport": 800})
     text = format_diff(model(HOTELS), model(after))
     assert text.startswith("URL: https://hotels.example/results\nTitle: Results\n2 more elements not visible")
-    assert "Scrolled to screen 1 of 4; scroll for more." in text
+    assert "Scrolled to screen 1 of 4; scroll for more with" in text
     assert 'Changed:\n[4] button "Sort: rating" (was "Sort: price")' in text
     assert "Hotel Sol" not in text and "Destination" not in text
     # The text didn't change, so it isn't sent again.
@@ -901,6 +901,21 @@ async def test_act_takes_one_step_and_returns_the_page():
     result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "click", "element": 2}})
     assert result.ok and result.content.startswith("Done: click [2].")
     assert ("POST", "/sessions/t-1/action", {"action": "click", "element": 2, "include_page": True}) == host.calls[-1][:3]
+
+
+async def test_a_scroll_action_runs_as_an_act_scroll_step():
+    host = FakeHost()
+    session = make_session(host)
+    down = await browser_tool.handle_browser(session, {"action": "scroll"})
+    assert down.ok and down.content.startswith("Done: scroll")
+    up = await browser_tool.handle_browser(session, {"action": "scroll", "direction": "up", "amount": 300})
+    panel = await browser_tool.handle_browser(session, {"action": "scroll", "step": {"element": 2, "direction": "down"}})
+    assert up.ok and panel.ok
+    assert host.posted("/action") == [
+        {"action": "scroll", "direction": "down", "include_page": True},
+        {"action": "scroll", "direction": "up", "amount": 300, "include_page": True},
+        {"action": "scroll", "direction": "down", "element": 2, "include_page": True},
+    ]
 
 
 async def test_act_reads_coordinates_as_screenshot_pixels(elicit_answers):
