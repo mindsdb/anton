@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from anton.core.artifacts.web_fonts import is_web_font_stylesheet
 from anton.core.artifacts import html_lint, render_check
 from anton.core.artifacts.geography import GeographyRequirement, check_geography
 from anton.core.artifacts.html_lint import lint_html, lint_url
@@ -220,8 +221,9 @@ _HINT_API_CALL = (
 _HINT_EMBED = "Embed the data in the page instead of fetching it."
 # The one host the app preview's content security policy lets a page load a
 # script from (cowork's web shell, `script-src`). Its `style-src` and
-# `img-src` name no host a page can use, so an external stylesheet or image
-# never loads there at all. Matched by host, not by library name, so a
+# `font-src` name the same host for the listed web fonts only
+# (`web_fonts`), and its `img-src` names none, so any other external
+# stylesheet, and every external image, never loads there at all. Matched by host, not by library name, so a
 # library from another CDN is flagged whatever it is called.
 _PREVIEW_SCRIPT_HOST = "cdn.jsdelivr.net"
 _SCRIPT_TAG = re.compile(r"<script\b[^>]*>", re.I)
@@ -356,8 +358,9 @@ def _external_host(url: str) -> str | None:
 
 
 def _resources_the_preview_blocks(html: str) -> list[str]:
-    """External scripts from a host other than `_PREVIEW_SCRIPT_HOST`, and
-    every external stylesheet and image, in page order without repeats."""
+    """External scripts from a host other than `_PREVIEW_SCRIPT_HOST`, every
+    external stylesheet but a listed web font's, and every external image, in
+    page order without repeats."""
     found: list[tuple[int, str]] = []
     for tag in _SCRIPT_TAG.finditer(html):
         src = _attr_value(_SRC_ATTR, tag.group())
@@ -373,7 +376,7 @@ def _resources_the_preview_blocks(html: str) -> list[str]:
         rel = _LINK_REL.search(text)
         rels = (rel["quoted"] or rel["bare"] or "").lower().split() if rel else []
         href = _attr_value(_HREF_ATTR, text)
-        if "stylesheet" in rels and href and _external_host(href) is not None:
+        if "stylesheet" in rels and href and _external_host(href) is not None and not is_web_font_stylesheet(href):
             found.append((tag.start(), href))
     for tag in _IMG_TAG.finditer(html):
         src = _attr_value(_SRC_ATTR, tag.group())
@@ -731,8 +734,9 @@ def verify_frontend(
             listed += f" and {len(blocked) - _EXTERNAL_SHOWN} more"
         warnings.append(
             f"External resource the app preview does not load: {listed}. The preview loads "
-            "scripts only from https://cdn.jsdelivr.net/npm/ and no external stylesheet or "
-            "image: put styles in a <style> block and embed images as data: URIs."
+            "scripts only from https://cdn.jsdelivr.net/npm/, no external stylesheet but a "
+            "listed web font's, and no external image: put styles in a <style> block and "
+            "embed images as data: URIs."
         )
 
     return VerifyResult(errors=errors, warnings=warnings)

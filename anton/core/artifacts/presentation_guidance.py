@@ -13,18 +13,19 @@ Two blocks, read after the stack rules (theme, Tailwind, ECharts):
 The rules distil two open design skills, restated in our own words:
 taste-skill (https://github.com/Leonxlnx/taste-skill, MIT, (c) 2026
 Leonxlnx), from which the deck palette values are taken, and impeccable
-(https://github.com/pbakaus/impeccable, Apache-2.0). Fonts are system stacks
-because a published page may not load a web font (PREVIEW POLICY), which also
-keeps pages fast.
+(https://github.com/pbakaus/impeccable, Apache-2.0). Pages use system stacks
+by default; a deck may load the web fonts `web_fonts` lists (ENG-5497), each
+named here with a system stack after it, so a page that can't load it still
+sets well.
 """
 
 import re
 
 
 CRAFT_GUIDANCE = """\
-- CRAFT: at most two font families from system stacks (a serif display stack
-  such as `Charter, 'Bitstream Charter', Cambria, serif` may title a reading
-  page); one size scale, each step about 1.25x, nothing under 12px; headings
+- CRAFT: at most two font families, system stacks or WEB FONTS (a serif
+  display stack such as `Charter, 'Bitstream Charter', Cambria, serif` may
+  title a reading page); one size scale, each step about 1.25x, nothing under 12px; headings
   weight 600, letter-spacing -0.01em, `text-wrap: balance`; prose at most ~72
   characters a line at line-height 1.5; `font-variant-numeric: tabular-nums`
   on figures. Colours as CSS variables per role, with ONE accent for the key
@@ -115,6 +116,17 @@ PRESENTATION_GUIDANCE = """\
                `'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace`
     Bold       `Bahnschrift, 'DIN Alternate', 'Franklin Gothic Medium', 'Nimbus Sans Narrow', sans-serif` /
                `Seravek, 'Gill Sans Nova', Ubuntu, Calibri, 'DejaVu Sans', sans-serif`
+  WEB FONT PAIRINGS (display / text) from WEB FONTS, one `<link>` per family,
+  each with the system pairing it falls back to:
+    Fraunces Variable / Inter Variable, after Editorial: warm, literary
+    Instrument Serif / DM Sans Variable, after Fashion: quiet luxury
+    Playfair Display Variable / Source Sans 3 Variable, after Classic
+    DM Serif Display / Manrope Variable, after Editorial: confident report
+    Bricolage Grotesque Variable / Inter Variable, after Modern: product launch
+    Syne Variable / Manrope Variable, after Geometric: studio, culture
+    Space Grotesk Variable / JetBrains Mono Variable, after Technical
+  Write the stack whole: `font-family: 'Fraunces Variable', Charter, 'Bitstream
+  Charter', Cambria, serif`.
   Sizes at 1920x1080: slide title 64-96px, lead 36-44px, body 28-32px,
   labels and sources 20-22px, never under 20px; a title slide, a section
   number or one key figure may go to 160-320px. Mix weight and italic

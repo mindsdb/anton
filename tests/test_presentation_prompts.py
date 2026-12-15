@@ -44,7 +44,8 @@ def test_a_deck_is_recognised_in_the_request(text, deck):
     assert is_presentation_request(text, None) is deck
 
 
-def test_the_deck_rules_replace_the_app_defaults_and_load_no_web_font():
+def test_the_deck_rules_replace_the_app_defaults_and_load_no_unlisted_web_font():
+    # The listed web fonts are WEB FONTS' (test_web_fonts); no other host, @import or @font-face.
     assert "replace the app defaults (the dark theme, the system sans, cards)" in PRESENTATION_GUIDANCE
     assert "without the\n  'dark' theme on a light deck" in PRESENTATION_GUIDANCE
     for rules in (CRAFT_GUIDANCE, PRESENTATION_GUIDANCE):
