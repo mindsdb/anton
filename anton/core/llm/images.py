@@ -385,7 +385,7 @@ def image_call_usage(raw: Any) -> Usage:
     GPT Image writes no text, and ``output_tokens_details`` may be absent.
     """
     if raw is None:
-        return Usage()
+        return Usage(final_usage=False)
     input_total = _count(_field(raw, "input_tokens"))
     input_details = _field(raw, "input_tokens_details")
     image_in = _count(_field(input_details, "image_tokens"))

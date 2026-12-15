@@ -10,7 +10,7 @@ from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import httpx2
 
@@ -240,6 +240,9 @@ class Usage:
     timestamp: datetime | None = None
     latency_ms: int = 0
     gateway_session_id: str | None = None
+    # A provider can accept a call without returning its final usage. Diagnostic logs
+    # can retain observed counts, while a host pricing the call must treat them as partial.
+    final_usage: bool = True
 
     def finish(self, started: float, *, reply_id: object = None, gateway_session_id: str | None = None) -> None:
         """Record when the attempt began and how long it took to deliver its usage."""
@@ -2779,7 +2782,7 @@ class LLMProvider(ABC):
     usage_provider: str | None = None
 
     def log_usage(
-        self, *, model: str, usage: Usage, served_model: str | None, status: Literal["ok", "error"] = "ok",
+        self, *, model: str, usage: Usage, served_model: str | None, diagnostic: bool = True,
     ) -> None:
         """Report one call's usage to `usage_sink`, or log it when `ANTON_USAGE_LOG` is on.
 
@@ -2791,7 +2794,7 @@ class LLMProvider(ABC):
             provider = self.usage_provider or self.name
             emit_usage(ProviderUsageRecord(
                 model=model, served_model=served_model, role=usage_role(role), provider=provider,
-                request_id=usage.request_id or local_request_id(), status=status,
+                request_id=usage.request_id or local_request_id(), status="ok" if usage.final_usage else "error",
                 timestamp=usage.timestamp or datetime.now(timezone.utc), latency_ms=usage.latency_ms,
                 gateway_session_id=usage.gateway_session_id,
                 input_tokens=usage.input_tokens, output_tokens=usage.output_tokens,
@@ -2799,7 +2802,7 @@ class LLMProvider(ABC):
                 image_input_tokens=usage.image_input_tokens, image_output_tokens=usage.image_output_tokens,
                 reasoning_tokens=usage.reasoning_tokens, web_search_requests=usage.web_search_requests,
             ))
-        if status == "error" or (self.usage_sink is None and not usage_log_enabled()):
+        if not diagnostic or (self.usage_sink is None and not usage_log_enabled()):
             return
         record = _usage_record(
             role=role, model=model, served_model=served_model,

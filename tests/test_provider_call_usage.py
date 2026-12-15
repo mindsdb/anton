@@ -247,3 +247,108 @@ async def test_long_upstream_ids_survive_and_missing_model_does_not_interrupt_th
         await provider.complete(model=MODEL, system="", messages=MESSAGES)
     assert (records[0].request_id, records[0].served_model) == ("id" * 400, "upstream-name" * 50)
     assert records[1].served_model is None
+
+
+@pytest.mark.parametrize("api", ["chat", "responses"])
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_accepted_key_call_without_usage_keeps_the_reply_id_and_skips_diagnostic_zeros(
+    provider_factory, api, streaming,
+):
+    from tests.test_responses_wire import _response, _sse, _text_events
+
+    if api == "chat":
+        body = chat_response()
+        body.pop("usage")
+        chunk = {**body, "object": "chat.completion.chunk", "choices": [
+            {"index": 0, "delta": {"content": "ok"}, "finish_reason": "stop"}]}
+        wire = event_stream(chunk) if streaming else httpx2.Response(200, json=body)
+        flavor = OpenAIProvider.FLAVOR_OPENAI_COMPATIBLE_GENERIC
+    else:
+        body = _response("completed", [{"type": "message", "id": "msg", "role": "assistant",
+                         "status": "completed", "content": [{"type": "output_text", "text": "ok", "annotations": []}]}])
+        body.pop("usage")
+        wire = (httpx2.Response(200, content=_sse(*_text_events("ok"), {"type": "response.completed", "response": body}),
+                               headers={"Content-Type": "text/event-stream"}) if streaming else httpx2.Response(200, json=body))
+        flavor = OpenAIProvider.FLAVOR_OPENAI
+    provider = provider_factory(lambda request: wire, base_url="https://key.example/v1", flavor=flavor)
+    observed, diagnostics = [], []
+    provider.usage_sink = diagnostics.append
+    with observe_usage(observed.append):
+        if streaming:
+            async for _ in provider.stream(model=MODEL, system="", messages=MESSAGES):
+                pass
+        else:
+            result = await provider.complete(model=MODEL, system="", messages=MESSAGES)
+            assert result.content == "ok"
+    (record,) = observed
+    assert (record.request_id, record.status, record.gateway_session_id) == (body["id"], "error", None)
+    assert diagnostics == []
+
+
+@pytest.mark.parametrize("has_image", [True, False])
+async def test_image_reply_without_usage_is_unpriced_even_when_the_picture_is_rejected(provider_factory, has_image):
+    from anton.core.llm.images import ImageGenerationError
+    from tests.test_image_generation import Gateway, PNG_B64
+
+    gateway = Gateway(body={"created": 1, "id": "image-no-usage", "data": [{"b64_json": PNG_B64}] if has_image else []})
+    provider = provider_factory(gateway.handler)
+    observed, diagnostics = [], []
+    provider.usage_sink = diagnostics.append
+    with observe_usage(observed.append), chat_trace():
+        if has_image:
+            image = await provider.generate_image(model="image-model", prompt="draw")
+            assert image.usage.request_id == "image-no-usage"
+        else:
+            with pytest.raises(ImageGenerationError) as caught:
+                await provider.generate_image(model="image-model", prompt="draw")
+            assert caught.value.usage.request_id == "image-no-usage"
+    (record,) = observed
+    assert (record.request_id, record.status, record.gateway_session_id) == ("image-no-usage", "error", "conversation")
+    assert len(diagnostics) == 1
+
+
+@pytest.mark.parametrize("final", [False, True])
+async def test_anthropic_key_stream_prices_only_final_usage_and_retains_partial_diagnostics(monkeypatch, final):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    import anthropic
+    from anton.core.llm.anthropic import AnthropicProvider
+    from tests.test_usage_log import _AnthropicStream, _TEXT_DELTA, _connection_lost
+
+    start = SimpleNamespace(type="message_start", message=SimpleNamespace(
+        id="anthropic-start", model="claude-served", usage=SimpleNamespace(input_tokens=17, output_tokens=1)))
+    events = [start, _TEXT_DELTA]
+    if final:
+        events.append(SimpleNamespace(type="message_delta", delta=SimpleNamespace(stop_reason="end_turn"),
+                                      usage=SimpleNamespace(output_tokens=8)))
+    client = Mock()
+    client.messages.create = AsyncMock(return_value=_AnthropicStream(events, then_raise=None if final else _connection_lost()))
+    monkeypatch.setattr(anthropic, "AsyncAnthropic", lambda **kwargs: client)
+    provider = AnthropicProvider(api_key="fixture")
+    observed, diagnostics = [], []
+    provider.usage_sink = diagnostics.append
+    with observe_usage(observed.append), (nullcontext() if final else pytest.raises(TransientProviderError)):
+        async for _ in provider.stream(model="claude-alias", system="", messages=MESSAGES):
+            pass
+    (record,) = observed
+    assert (record.request_id, record.served_model, record.provider) == ("anthropic-start", "claude-served", "anthropic")
+    assert (record.status, record.output_tokens) == (("ok", 8) if final else ("error", 1))
+    assert [(r["input"], r["output"]) for r in diagnostics] == [(17, 8 if final else 1)]
+
+
+async def test_anthropic_key_reply_without_usage_remains_readable_and_unpriced():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from tests.test_usage_log import _anthropic
+
+    body = SimpleNamespace(id="message-no-usage", model="claude-served", stop_reason="end_turn",
+                           content=[SimpleNamespace(type="text", text="answer")])
+    observed, diagnostics = [], []
+    with _anthropic(create=AsyncMock(return_value=body)) as provider, observe_usage(observed.append):
+        provider.usage_sink = diagnostics.append
+        result = await provider.complete(model="claude", system="", messages=MESSAGES)
+    assert result.content == "answer"
+    assert [(record.request_id, record.status) for record in observed] == [("message-no-usage", "error")]
+    assert diagnostics == []

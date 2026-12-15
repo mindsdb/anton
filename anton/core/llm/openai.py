@@ -1866,10 +1866,9 @@ class OpenAIProvider(LLMProvider):
         stream_started: bool, started: float, reply_id: object, gateway_session_id: str | None,
     ) -> None:
         usage.finish(started, reply_id=reply_id, gateway_session_id=gateway_session_id)
-        if usage_seen:
-            self.log_usage(model=model, usage=usage, served_model=served_model)
-        elif stream_started and self.usage_provider == "mindshub":
-            self.log_usage(model=model, usage=usage, served_model=served_model, status="error")
+        if stream_started:
+            usage.final_usage = usage_seen
+            self.log_usage(model=model, usage=usage, served_model=served_model, diagnostic=usage_seen)
 
     def _marks_claude_cache(self, model: str) -> bool:
         """Whether chat.completions requests carry Claude cache marks (only Claude models get them)."""
@@ -2005,8 +2004,9 @@ class OpenAIProvider(LLMProvider):
 
         usage = _chat_usage(response.usage, model)
         usage.finish(started, reply_id=getattr(response, "id", None), gateway_session_id=gateway_session_id)
-        if response.usage is not None:
-            self.log_usage(model=model, usage=usage, served_model=getattr(response, "model", None))
+        usage.final_usage = response.usage is not None
+        self.log_usage(model=model, usage=usage, served_model=getattr(response, "model", None),
+                       diagnostic=usage.final_usage)
 
         choice = response.choices[0]
         message = choice.message
@@ -2544,8 +2544,9 @@ class OpenAIProvider(LLMProvider):
 
         usage = _responses_usage(response, model)
         usage.finish(started, reply_id=getattr(response, "id", None), gateway_session_id=gateway_session_id)
-        if getattr(response, "usage", None) is not None:
-            self.log_usage(model=model, usage=usage, served_model=getattr(response, "model", None))
+        usage.final_usage = getattr(response, "usage", None) is not None
+        self.log_usage(model=model, usage=usage, served_model=getattr(response, "model", None),
+                       diagnostic=usage.final_usage)
         return _parse_response_object(response, model, usage)
 
     async def _stream_via_responses(
