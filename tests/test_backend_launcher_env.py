@@ -371,6 +371,38 @@ async def test_the_launcher_starts_a_backend_through_the_owner_it_is_given(tmp_p
     assert [proc.returncode for proc in spawned] == [3]
 
 
+async def test_the_launcher_wraps_a_sandboxed_backend_once(tmp_path):
+    """The spawn wraps the backend in the session's sandbox; the launch path hands it over unwrapped."""
+    from anton.core.backends.seatbelt import SeatbeltSandbox
+
+    project, home = tmp_path / "project", tmp_path / "home"
+    folder = project / "app"
+    folder.mkdir(parents=True)
+    home.mkdir()
+    (folder / "backend.py").write_text("raise SystemExit(3)\n")
+    wrapped = []
+
+    class Recording(SeatbeltSandbox):
+        def prepare(self):
+            pass
+
+        def wrap(self, argv):
+            wrapped.append(list(argv))
+            return list(argv)
+
+        def child_env(self, env):
+            return dict(env)
+
+    pool = _PoolWithHostPython()
+    pool.seatbelt_sandbox = Recording(project_dir=project, private_dir=tmp_path / "private", denied_roots=(home,))
+    result = await launch_artifact_backend(
+        slug="app", artifact_folder=folder, scratchpad_pool=pool, tracked_backends={},
+    )
+
+    assert isinstance(result, str) and "exited early (rc=3)" in result
+    assert [argv[:2] for argv in wrapped] == [[sys.executable, str(folder / "backend.py")]]
+
+
 def test_a_tracked_backend_reads_back_the_entry_hosts_hold():
     from anton.core.artifacts.backend_launcher import TrackedBackend
 
