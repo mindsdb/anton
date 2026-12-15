@@ -248,6 +248,30 @@ _OBSERVED_RUN = re.compile(rf"{_OBSERVED_ELEMENT}(?:\s*{_OBSERVED_ELEMENT})*", r
 # Any placeholder this module writes, whichever file it came from.
 _PLACEHOLDER_RE = re.compile(r"anton:keep [a-z-]+ [0-9a-f]{8}")
 
+# An embedded image (or font, or other file) in a page: a base64 `data:` URI.
+# A page with a few screenshots or a logo carries hundreds of KB of these,
+# which the model can't use and which pushed a whole page past MAX_READ_BYTES,
+# so it could not be edited at all. Each is shown as one short placeholder,
+# inline where the URI was (in a src, an href, a CSS url() or a JS string),
+# and put back on save. Short ones stay visible: a tiny icon costs nothing.
+_DATA_URI_RE = re.compile(r"data:([a-z]+)/[a-z0-9.+-]+;base64,[A-Za-z0-9+/]+={0,2}", re.I)
+DATA_URI_MASK_MIN_CHARS = 1024
+
+
+def _data_uri_masks(text: str, start: int, stop: int) -> list["_Mask"]:
+    """A mask for each long `data:` URI in `text[start:stop]`, in order."""
+    masks = []
+    for match in _DATA_URI_RE.finditer(text, start, stop):
+        uri = match.group(0)
+        if len(uri) < DATA_URI_MASK_MIN_CHARS:
+            continue
+        kind = "image" if match.group(1).lower() == "image" else "embedded-file"
+        # Named by the data alone, so the name holds across the session's
+        # edits (positions move), and two copies of one image share it: each
+        # copy is put back with the same data.
+        masks.append(_Mask(match.start(), match.end(), f"anton:keep {kind} {_digest(uri)}", "", "", optional=True))
+    return masks
+
 
 def _component_markers() -> tuple[str, str]:
     from anton.core.tools.generate_artifact.component_page import BEGIN, END
@@ -264,6 +288,10 @@ class _Mask:
     # (when still there) on the way back.
     pre: str
     post: str
+    # An embedded image or font (`data:` URI): the model may drop it (the
+    # element it sat in is gone) or repeat it (the same image used twice);
+    # every copy left is restored. The other placeholders must stay exactly once.
+    optional: bool = False
 
 
 def _size(n: int) -> str:
@@ -315,6 +343,7 @@ def _masks_for(path: str, text: str) -> list[_Mask]:
     if bounds is not None:
         start, stop = bounds
         masks = []
+        program_masks = _data_uri_masks(text, start, stop)
         if start > 0:
             shell = text[:start]
             masks.append(_mask_at(text, 0, start, (
@@ -322,6 +351,7 @@ def _masks_for(path: str, text: str) -> list[_Mask]:
                 f"runtime ({_size(len(shell.encode()))}), rebuilt from the program below. Keep this line "
                 "exactly; edit only the program between the presentation markers. -->"
             )))
+        masks.extend(program_masks)
         if stop < len(text):
             tail = text[stop:]
             masks.append(_mask_at(text, stop, len(text), (
@@ -330,13 +360,17 @@ def _masks_for(path: str, text: str) -> list[_Mask]:
             )))
         return masks
     masks = []
+    cursor = 0
     for match in _OBSERVED_RUN.finditer(text):
+        masks.extend(_data_uri_masks(text, cursor, match.start()))
         block = match.group(0)
         masks.append(_mask_at(text, match.start(), match.end(), (
             f"<!-- anton:keep observed-data {_digest(block)} - {_size(len(block.encode()))} of embedded "
             "source data (window.ARTIFACT_DATA), restored on save. Keep this line exactly; read the data "
             "through window.ARTIFACT_DATA, never copy it. -->"
         )))
+        cursor = match.end()
+    masks.extend(_data_uri_masks(text, cursor, len(text)))
     return masks
 
 
@@ -355,6 +389,8 @@ def _restore_masks(path: str, masked: str, original: str, masks: list[_Mask]) ->
     """`masked` with every placeholder replaced by the block it stands for."""
     problems = []
     for mask in masks:
+        if mask.optional:
+            continue
         count = masked.count(mask.placeholder)
         if count == 0:
             problems.append(
@@ -377,6 +413,10 @@ def _restore_masks(path: str, masked: str, original: str, masks: list[_Mask]) ->
     if problems:
         raise WorkspaceError("\n".join(problems))
     for mask in masks:
+        if mask.optional:
+            # Every copy left, in place; none when the model dropped it.
+            masked = masked.replace(mask.placeholder, original[mask.start:mask.end])
+            continue
         index = masked.index(mask.placeholder)
         left = masked[:index]
         right = masked[index + len(mask.placeholder):]

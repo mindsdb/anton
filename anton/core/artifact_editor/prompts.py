@@ -97,6 +97,11 @@ only folder the backend serves. The page calls the backend's /api/ routes; keep 
 - A line like <!-- anton:keep observed-data ... --> stands for the page's embedded source data \
 (window.ARTIFACT_DATA). Keep that line exactly where it is. Read the data through window.ARTIFACT_DATA; never \
 copy, retype or invent data.
+- `anton:keep image <id>` (or `anton:keep embedded-file <id>`) stands for an image or file embedded in the page, \
+for example `<img src="anton:keep image 9c1e77d2">` or `url(anton:keep image 9c1e77d2)`; the real data is put \
+back on save. Keep the placeholder text exactly as it is wherever the image should stay. You may move, resize, \
+restyle or remove the element holding it, or use the same placeholder again to show the image twice, but never \
+invent one or write image data yourself. An image the page doesn't have yet can't be added here.
 - A page compiled from a presentation program shows only the program, between /* cowork-presentation-begin */ \
 and /* cowork-presentation-end */, with <!-- anton:keep presentation-... --> lines for the compiled rest. Edit \
 only the program; keep those lines and both markers exactly. In a CoworkPage program, supported `sections` types \
