@@ -581,3 +581,12 @@ def test_code_and_pages_named_like_secrets_are_allowed(name):
     from anton.core.artifacts.bundle import is_secret_name
 
     assert not is_secret_name(name) and is_bundle_path(name)
+
+
+def test_a_path_longer_than_the_cap_is_never_a_bundle_path():
+    # cowork-server caps a version's record of its files at the same length.
+    from anton.core.artifacts.bundle import MAX_PATH_CHARS, is_bundle_path
+
+    ok = "a/" * ((MAX_PATH_CHARS - 6) // 2) + "x.png"
+    assert len(ok) <= MAX_PATH_CHARS and is_bundle_path(ok)
+    assert not is_bundle_path("a" * MAX_PATH_CHARS + ".png")

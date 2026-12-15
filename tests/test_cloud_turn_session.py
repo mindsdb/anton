@@ -2038,3 +2038,11 @@ async def test_a_proactive_turn_tells_the_agent_where_the_person_is(tmp_path, mo
     prompt = await session._build_system_prompt("hi")
     assert "PROACTIVE NEXT STEPS" in prompt
     assert "NEW PERSON rule applies" in prompt
+
+
+@pytest.mark.parametrize("multi_file", [False, True])
+def test_multi_file_artifacts_sets_the_setting(tmp_path, monkeypatch, multi_file):
+    # ENG-5509: the host's setting, forwarded by the controller.
+    monkeypatch.delenv("ANTON_MULTI_FILE_ARTIFACTS", raising=False)
+    _, cfg = _build(tmp_path, monkeypatch, multi_file_artifacts=multi_file)
+    assert cfg.settings.multi_file_artifacts is multi_file
