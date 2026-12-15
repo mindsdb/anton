@@ -514,12 +514,28 @@ def stage_style_assets(
         # What the page's own attachments left of its embed budget.
         budget = STYLE_EMBED_MAX_BYTES if embed_budget is None else max(0, min(STYLE_EMBED_MAX_BYTES, embed_budget))
     used = 0
+    from anton.core.artifacts.style_reference import FONT_SUFFIXES, IMAGE_SUFFIXES, sanitize_svg_bytes, sniff
+
     for asset in ref.assets:
         try:
             data = read_asset(ref, asset.name)
         except OSError as exc:
             skipped.append(f"{asset.name}: could not be read ({type(exc).__name__})")
             continue
+        # Checked again by its bytes: a reference kept in the workspace sits
+        # where agent code can write, between its capture and now.
+        kind = sniff(data)
+        expected = FONT_SUFFIXES if asset.role == "font" else IMAGE_SUFFIXES
+        suffix = os.path.splitext(asset.name)[1].lower()
+        if kind is None or kind not in expected or (suffix != kind and not (kind == ".jpg" and suffix == ".jpeg")):
+            skipped.append(f"{asset.name}: not the file it was captured as")
+            continue
+        if kind == ".svg":
+            cleaned = sanitize_svg_bytes(data)
+            if cleaned is None:
+                skipped.append(f"{asset.name}: not a drawing that can be read safely")
+                continue
+            data = cleaned
         uri_bytes = len(data) if into_assets else len(_data_uri_prefix(asset.name)) + 4 * ((len(data) + 2) // 3)
         if used + uri_bytes > budget:
             skipped.append(f"{asset.name}: over the size the page may carry")

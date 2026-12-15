@@ -20,6 +20,7 @@ attachment). The capture never opens or navigates the browser itself.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -106,10 +107,19 @@ async def handle_capture_site_style(session: "ChatSession", tc_input: dict):
     shot, shot_note = _attached_screenshot(session, tc_input.get("screenshot"))
     if shot is None:
         shot = await _browser_screenshot(session, url)
-    folder = sr.new_reference_folder()
     ref_id = sr.next_id(session, url)
+    folder = sr.new_reference_folder(session, ref_id)
     try:
-        ref = await sr.capture(url, folder, ref_id=ref_id, screenshot=shot)
+        # The capture holds itself to its budget; this is the backstop.
+        ref = await asyncio.wait_for(
+            sr.capture(url, folder, ref_id=ref_id, screenshot=shot), timeout=sr.TOTAL_BUDGET_S + 20,
+        )
+    except asyncio.TimeoutError:
+        import shutil
+
+        shutil.rmtree(folder, ignore_errors=True)
+        return ToolOutcome(f"Could not read {sr.display_url(url)} in time. Tell the user, and ask for a screenshot "
+                           "of the site instead; do not guess its look.", ok=False, reason="capture_failed")
     except sr.CaptureError as exc:
         import shutil
 
@@ -128,16 +138,22 @@ async def handle_capture_site_style(session: "ChatSession", tc_input: dict):
                            reason="capture_crashed")
     if shot_note:
         ref.gaps.append(shot_note)
-    if ref.js_shell:
+    if ref.js_shell and not ref.screenshot:
         # Nothing to build from: not registered, so no build can use a guess.
+        # With a screenshot the reference stands, as a screenshot-only one.
         import shutil
 
         shutil.rmtree(folder, ignore_errors=True)
-        return ToolOutcome(sr.summary_for_agent(ref, editor=False), ok=False, reason="site_is_js_shell")
+        return ToolOutcome(sr.summary_for_agent(ref, browser=browser_available(session)), ok=False,
+                           reason="site_is_js_shell")
     sr.register(session, ref)
     from anton.core.tools.edit_artifact import editor_enabled
 
-    return ToolOutcome(sr.summary_for_agent(ref, editor=editor_enabled(getattr(session, "_settings", None))), ok=True)
+    return ToolOutcome(
+        sr.summary_for_agent(ref, editor=editor_enabled(getattr(session, "_settings", None)),
+                             browser=browser_available(session)),
+        ok=True,
+    )
 
 
 def capture_site_style_prompt(*, editor: bool) -> str:

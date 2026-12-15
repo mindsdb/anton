@@ -276,6 +276,11 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
                 "`capture_site_style` with the site's address again, then pass the id it returns.",
                 ok=False, reason="unknown_style_reference")
             return
+
+    await capture_turn_pages(session, store)
+    before = await snapshot_cell_artifacts(session=session, store=store)
+    if style_ref is not None:
+        # Staged after the snapshot, so the files count as this edit's own.
         staged_paths: dict[str, str] = {}
         if kind == "html-app" and ws.multi_file:
             from anton.core.tools.generate_artifact.attachments import stage_style_assets
@@ -283,9 +288,6 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
             staging = stage_style_assets(style_ref, Path(folder), policy=read_policy, into_assets=True)
             staged_paths, style_created = staging.paths, staging.created
         task = task + "\n\n" + render_for_generation(style_ref, staged_paths, screenshot_attached=False)
-
-    await capture_turn_pages(session, store)
-    before = await snapshot_cell_artifacts(session=session, store=store)
     turn_pages = turn_pages_of(session)
     key = PageKey(slug=slug, page=ws.primary or "index.html")
     previous_html = turn_pages.previous(key) if turn_pages is not None else None
@@ -318,21 +320,26 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
     was_failing = isinstance(checks_before, dict) and checks_before.get(key) == "failed"
 
     work = asyncio.ensure_future(editor.edit(task))
+    kept = False
     try:
-        async for line in _run_with_progress(work, queue):
-            yield line
+        try:
+            async for line in _run_with_progress(work, queue):
+                yield line
+        finally:
+            if not work.done():
+                # The turn was abandoned mid-edit: the editor restores its snapshot on cancellation.
+                work.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await work
+        outcome = work.result()
+        kept = outcome.status == "applied"
     finally:
-        if not work.done():
-            # The turn was abandoned mid-edit: the editor restores its snapshot on cancellation.
-            work.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await work
-    outcome = work.result()
-    if style_created and outcome.status in ("restored", "escalated", "answered"):
-        # Nothing of the edit stayed: neither do the files copied for it.
-        from anton.core.tools.generate_artifact.attachments import remove_created
+        if style_created and not kept:
+            # Nothing of the edit stayed (rolled back, answered, cancelled,
+            # crashed): neither do the files copied for it.
+            from anton.core.tools.generate_artifact.attachments import remove_created
 
-        remove_created(Path(folder), style_created, policy=read_policy)
+            remove_created(Path(folder), style_created, policy=read_policy)
 
     with contextlib.suppress(Exception):
         store.rescan_files(slug)

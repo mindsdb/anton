@@ -63,7 +63,7 @@ def stage(state: "GenState") -> None:
         embed_budget=attachments.EMBED_MAX_BYTES - embedded,
     )
     staged, skipped = result.staged, result.skipped
-    state.style_assets, state.style_staged = staged, result.paths
+    state.style_assets, state.style_staged, state.style_created = staged, result.paths, result.created
     for att in staged:
         if att.staged not in state.files_written:
             state.files_written.append(att.staged)
@@ -171,6 +171,9 @@ async def check_and_repair(state: "GenState") -> None:
     if state.style_reference is None or state.style_checked or state.is_fullstack:
         return
     state.style_checked = True
+    if state.winding_down():
+        state.record("style_check", "skipped", "the run is out of budget")
+        return
     differences = await compare(state)
     if differences is None:
         state.record("style_check", "skipped", "no screenshot of the site or of the page to compare")
@@ -191,6 +194,12 @@ async def check_and_repair(state: "GenState") -> None:
         for rel in outcome.files:
             if rel not in state.files_written:
                 state.files_written.append(rel)
+        # The page changed after its browser check: what that check saw (and
+        # its screenshot) is no longer this page. The editor's own check is.
+        check = getattr(outcome, "check", None)
+        state.browser_status = getattr(check, "status", None) or "unverified"
+        state.browser_screenshot = None
+        state.comparison = None
         state.record("style_repair", "applied", outcome.reply or ", ".join(outcome.files))
         return
     why = getattr(outcome, "error", "") or "the repair did not apply"
@@ -222,12 +231,18 @@ async def _repair(state: "GenState", differences: list[str]):
         ws, session._llm, checker, None, role=editor_role(getattr(session, "_settings", None)),
         slug=state.slug, images=False, max_fix_rounds=1,
     )
+    from anton.core.artifacts.style_reference import render_for_generation
+
     ref = state.style_reference
+    # A single-file page carries the site's files embedded: a `style-*` file
+    # next to it would not load, so the repair gets the CSS only. The editor
+    # sees no images, so no screenshot is promised either.
+    staged = state.style_staged if multi_file_artifacts_enabled(session) else {}
     task = (
         f"Make this page's look match {ref.url} more closely. Keep every piece of content, every slide and "
         "every interaction as it is; change only styles (CSS, fonts, colors, backgrounds, the logo's place). "
         "A comparison of the two found:\n" + "\n".join(f"- {d}" for d in differences)
-        + "\n\n" + section(state)
+        + "\n\n" + render_for_generation(ref, staged, screenshot_attached=False)
     )
     with state.page_lock:
         if state.abandoned.is_set():
@@ -235,7 +250,24 @@ async def _repair(state: "GenState", differences: list[str]):
     return await editor.edit(task)
 
 
+def cleanup(state: "GenState", *, failed: bool) -> None:
+    """Remove the reference's files staging created that the page does not
+    keep: in a single-file page they were embedded and a copy next to it is
+    dead weight; a failed run keeps none. Never raises."""
+    if not state.style_created:
+        return
+    if multi_file_artifacts_enabled(state.session) and not failed:
+        return
+    attachments.remove_created(
+        state.artifact_path, state.style_created, policy=read_policy_of(getattr(state.session, "_scratchpads", None)),
+    )
+    gone = set(state.style_created)
+    state.files_written = [f for f in state.files_written if f not in gone]
+    state.style_created = []
+
+
 __all__ = [
+    "cleanup",
     "StyleComparison", "check_and_repair", "compare", "kickoff_blocks", "screenshot_attached", "section", "stage",
     "with_kickoff_image",
 ]

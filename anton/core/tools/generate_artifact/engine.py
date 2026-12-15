@@ -541,6 +541,7 @@ async def generate(
     # draining the progress queue, so the two have to be told about each
     # other; the channel is the only thing they share.
     session._artifact_progress = progress
+    result = None
     try:
         from . import fast_static
 
@@ -566,6 +567,11 @@ async def generate(
         raise
     finally:
         session._artifact_progress = None
+        # The site's files the page does not keep (ENG-5524): copies of the
+        # embedded ones, or every one when the run built no page.
+        from . import style
+
+        style.cleanup(state, failed=not isinstance(result, (dict, BrowserCheckFailed)))
     # The one place every ending of the run passes, so none drops a skipped step.
     result = with_skipped_steps(state=state, result=result)
     if isinstance(result, str):

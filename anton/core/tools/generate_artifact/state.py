@@ -397,6 +397,8 @@ class GenState:
     style_reference: "StyleReference | None" = None
     style_assets: list["Attachment"] = field(default_factory=list)
     style_staged: dict[str, str] = field(default_factory=dict)
+    # The paths staging created (not reused), removed when the page does not keep them (`style.cleanup`).
+    style_created: list[str] = field(default_factory=list)
     style_checked: bool = False
     # Where the launched backend answers (fullstack only, set by `run_app`).
     # Reported as the app's entry point: `static/index.html` opened from disk
