@@ -93,14 +93,18 @@ CACHE_ENV = {
 }
 
 
+_QUOTED = r"'(?:[^'\\\n]|\\.)*'|\"(?:[^\"\\\n]|\\.)*\""
 #: A permission error that names its file: Python's OSError text (macOS
 #: ``Errno 1``, POSIX ``Errno 13``, Windows ``WinError 5``) with the path as a
-#: quoted literal, or a command-line tool's ``<path>: Operation not permitted``.
+#: quoted literal, and a rename's or move's target after ``->``; or a
+#: command-line tool's ``<path>: Operation not permitted``.
 _PERMISSION_ERROR = re.compile(
-    r"\[(?:Errno (?:1|13)|WinError 5)\] [^:\n]*: (?P<literal>'(?:[^'\\\n]|\\.)*'|\"(?:[^\"\\\n]|\\.)*\")"
+    rf"\[(?:Errno (?:1|13)|WinError 5)\] [^:\n]*: (?P<literal>{_QUOTED})(?: -> (?P<target>{_QUOTED}))?"
     r"|(?:^|: )(?P<bare>/[^:\n]+): (?:Operation not permitted|Permission denied)$",
     re.MULTILINE,
 )
+#: Longer than any real path; a "path" past it is printed text, not a file.
+_MAX_PATH_CHARS = 4096
 
 #: What the agent reads when the sandbox refused to let its code read a file.
 READ_REFUSED_NOTE = (
@@ -118,18 +122,37 @@ WRITE_REFUSED_NOTE = (
 
 
 def _refused_paths(texts: Iterable[str]) -> list[str]:
-    """The paths named by permission errors in ``texts``, in order, as written."""
+    """The paths named by permission errors in ``texts``, in order, as written.
+
+    The text can be anything a cell printed, so a "path" holding a line break
+    or another control character, or longer than any real path, is dropped:
+    the note quotes the path under Cowork's name.
+    """
     paths: list[str] = []
     for text in texts:
         for match in _PERMISSION_ERROR.finditer(text or ""):
-            if match.group("literal"):
-                try:
-                    paths.append(ast.literal_eval(match.group("literal")))
-                except (SyntaxError, ValueError):
-                    continue
+            if match.group("bare"):
+                found = [match.group("bare")]
             else:
-                paths.append(match.group("bare"))
+                found = []
+                for literal in (match.group("literal"), match.group("target")):
+                    if not literal:
+                        continue
+                    try:
+                        found.append(ast.literal_eval(literal))
+                    except (SyntaxError, ValueError):
+                        continue
+            paths += [path for path in found if _plain_path(path)]
     return paths
+
+
+def _plain_path(path: object) -> bool:
+    """Whether ``path`` reads as one file's path: a short string with no control characters."""
+    return (
+        isinstance(path, str)
+        and 0 < len(path) <= _MAX_PATH_CHARS
+        and not any(ord(char) < 32 or ord(char) == 127 for char in path)
+    )
 
 
 class SeatbeltUnavailable(RuntimeError):

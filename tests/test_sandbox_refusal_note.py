@@ -16,12 +16,16 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from tests.conftest import make_mock_llm
 
 from anton.core.backends.base import Cell
-from anton.core.backends.seatbelt import READ_REFUSED_NOTE, WRITE_REFUSED_NOTE, SeatbeltSandbox
+from anton.core.backends.seatbelt import (
+    READ_REFUSED_NOTE,
+    WRITE_REFUSED_NOTE,
+    SeatbeltSandbox,
+)
 from anton.core.llm.provider import LLMResponse, StreamComplete, ToolCall, Usage
 from anton.core.utils.scratchpad import cell_result_for_model, format_cell_result
+from tests.conftest import make_mock_llm
 
 darwin = pytest.mark.skipif(sys.platform != "darwin", reason="Seatbelt is macOS only")
 
