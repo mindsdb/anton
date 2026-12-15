@@ -260,7 +260,14 @@ and loads the page the way the app preview does, and only the page's text
 leaves this process. The server reads the page only where the person's own
 cells may read (`CellSandbox.allows_read`), and through
 `nofollow.read_bytes_nofollow`, so a link agent code swaps in after that
-check is refused, never followed. The variable is not on the cell
+check is refused, never followed. The files the page loads from its own
+folder that are in its bundle (`anton/core/artifacts/bundle.py`: images,
+stylesheets, scripts, `data/*.js`) are inlined into that text first, read
+the same way, so a page split into files passes where the preview shows it
+whole; a reference outside the bundle stays as written and still fails as
+`separate_file`. A page whose inlined files take it past the 8 MB limit is
+reported unverified, not failed. This holds whatever the
+`multi_file_artifacts` setting says. The variable is not on the cell
 environment's allowlist. `generate_artifact`'s browser step
 (`verify_frontend_live`) and the check after every scratchpad cell that
 changes an artifact (`tool_handlers._check_pages`) both use it. A cell

@@ -103,7 +103,18 @@ def refresh_data(folder: str | Path, data: dict | list) -> Callable[[], None]:
     if page_file is None:
         raise ValueError("The primary HTML page is missing.")
     html = page_file[0].decode("utf-8")
-    bound = _script_json(html, observed_data.DATA_ID)
+    # The page binds its data inline (the observed block) or, made with multi-file
+    # artifacts on (ENG-5509), as data/<name>.json plus the loader the page includes.
+    # A refresh keeps whichever form the page has.
+    data_rel = observed_data.bound_data_file(html)
+    if data_rel is not None:
+        data_file = workspace._read_raw(data_rel)
+        try:
+            bound = json.loads(data_file[0]) if data_file is not None else None
+        except (ValueError, RecursionError):
+            bound = None
+    else:
+        bound = _script_json(html, observed_data.DATA_ID)
     if not isinstance(bound, dict) or len(bound) != 1:
         raise ValueError("A data-only refresh requires exactly one embedded dataset. The artifact is unchanged.")
     key, previous = next(iter(bound.items()))
@@ -122,14 +133,25 @@ def refresh_data(folder: str | Path, data: dict | list) -> Callable[[], None]:
 
     entries = {key: fresh}
     checks = _script_json(html, observed_data.CHECKS_ID) is not None
-    updated = observed_data.bind(html, entries, places.index(entries) if places.needed(html) else None, checks=checks)
+    found = places.index(entries) if places.needed(html) else None
+    name = observed_data.bound_data_name(html) if data_rel is not None else None
+    updated = observed_data.bind(
+        html, entries, found, checks=checks, as_files=name is not None,
+        **({"name": name} if name else {}),
+    )
     handoff = "observed-data.json"
     prior_handoff = workspace._read_raw(handoff)
-    originals = {page: page_file, handoff: prior_handoff}
-    changes = {
-        page: (updated.encode("utf-8"), page_file[1]),
-        handoff: (wire, prior_handoff[1] if prior_handoff else 0o644),
-    }
+    originals = {handoff: prior_handoff}
+    changes = {handoff: (wire, prior_handoff[1] if prior_handoff else 0o644)}
+    if updated != html:
+        # Unchanged for a page bound as files without places or figure checks:
+        # the refresh then touches only its data files.
+        originals[page] = page_file
+        changes[page] = (updated.encode("utf-8"), page_file[1])
+    if name is not None:
+        for rel, text in observed_data.data_file_texts(entries, name).items():
+            originals[rel] = workspace._read_raw(rel)
+            changes[rel] = (text.encode("utf-8"), originals[rel][1] if originals[rel] else 0o644)
     workspace._commit(changes)
 
     def undo():

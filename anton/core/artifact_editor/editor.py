@@ -294,7 +294,9 @@ class ArtifactEditor:
         # failures by MAX_CHECK_FAILURES). A number: at most that many failed
         # checks of any channel go back for repair; the next one gives up.
         self.max_fix_rounds = max_fix_rounds
-        self._base_system = prompts.INSTRUCTIONS + (prompts.QUICK_EDIT_INSTRUCTIONS if escalation else "")
+        self._base_system = prompts.instructions(
+            multi_file=getattr(workspace, "multi_file", False) is True
+        ) + (prompts.QUICK_EDIT_INSTRUCTIONS if escalation else "")
         self.system = self._base_system
         self._has_cowork_page = False
         self.tools = [*prompts.TOOLS, prompts.HAND_TO_AGENT_TOOL] if escalation else prompts.TOOLS
