@@ -327,3 +327,12 @@ def test_bind_takes_the_data_name():
     assert '<script src="data/sales.js" data-cowork-observed></script>' in html
     with pytest.raises(ValueError):
         observed_data.bind(SHELL, {"k": value}, as_files=True, name="../x")
+
+
+@pytest.mark.parametrize("rel", ["server.pem", "assets/id_rsa", "credentials.json", "data/secrets.json",
+                                 "app.sqlite", "gcp.key.json", "service-account.json", "notes/.npmrc", "LICENSE"])
+def test_editor_with_the_flag_never_creates_secret_named_files(tmp_path, rel):
+    """Second review B: the secret-name denylist holds in the editor too."""
+    _page(tmp_path)
+    ws = ArtifactWorkspace(tmp_path, kind="html-app", primary="index.html", multi_file=True)
+    assert ws.refuse_reason(rel, create=True) is not None

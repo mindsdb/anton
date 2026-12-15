@@ -137,11 +137,11 @@ def test_symlinked_file_is_never_listed_or_read(site, tmp_path):
 @posix_only
 def test_symlinked_folder_is_never_walked_or_read(site, tmp_path):
     outside = tmp_path / "outside"
-    _write(outside, "secret.txt", "TOP SECRET")
+    _write(outside, "notes.txt", "TOP SECRET")
     (site / "linked").symlink_to(outside, target_is_directory=True)
     assert not any(f.path.startswith("linked/") for f in bundle_files(site, primary="index.html"))
     with pytest.raises(OSError):
-        read_bundle_file(site, "linked/secret.txt")
+        read_bundle_file(site, "linked/notes.txt")
 
 
 @posix_only
@@ -386,3 +386,98 @@ def test_error_messages_carry_no_absolute_paths(site, tmp_path):
     with pytest.raises(BundleRefused) as refused:
         bundle_files(site, primary="index.html", policy=CellSandbox(**grants, user_name="artist"))
     assert str(tmp_path) not in str(refused.value)
+
+
+# ── second review of #964 ─────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "id_rsa", "ID_RSA.pub", "id_ed25519", "id_ecdsa.txt", "server.pem", "server.KEY", "cert.p12", "cert.pfx",
+        "cert.crt", "store.jks", "app.keystore", "app.sqlite", "app.sqlite3", "app.db", "prod.env", ".env.local",
+        "credentials", "credentials.json", "Credentials.CSV", "secrets.json", "secret.bin", "secret.txt",
+        "gcp.key.json", "service-account-prod.json", "service_account.json", ".npmrc", ".pypirc", ".netrc",
+        ".htpasswd", "htpasswd", "Makefile", "LICENSE",
+    ],
+)
+def test_secret_names_are_refused_everywhere(name):
+    from anton.core.artifacts.bundle import is_reference_path, is_secret_name
+
+    assert is_secret_name(name)
+    assert not is_bundle_path(name) and not is_bundle_path(f"assets/{name}")
+    assert not is_reference_path(name)
+
+
+@pytest.mark.parametrize("name", ["logo.png", "keynote.css", "monkey.json", "data/sales.json", "identity.svg"])
+def test_ordinary_names_are_not_secret_names(name):
+    from anton.core.artifacts.bundle import is_secret_name
+
+    assert not is_secret_name(name)
+    assert is_bundle_path(name)
+
+
+def test_secret_files_never_enter_a_bundle(site):
+    for rel in ("server.pem", "credentials.json", "assets/app.sqlite", "secrets.json", "id_rsa"):
+        _write(site, rel, "KEY")
+    assert not any(
+        f.path in ("server.pem", "credentials.json", "assets/app.sqlite", "secrets.json", "id_rsa")
+        for f in bundle_files(site, primary="index.html")
+    )
+
+
+def test_reference_paths_take_the_wider_media_list():
+    from anton.core.artifacts.bundle import is_reference_path
+
+    for ok in ("report.pdf", "media/clip.mp4", "a.webm", "a.mp3", "a.m4a", "a.wav", "a.ogg", "f.ttf", "f.otf",
+               "map.geojson", "map.topojson", "rows.tsv", "logo.png"):
+        assert is_reference_path(ok)
+        assert is_bundle_path(ok) == ok.endswith(".png")
+    for bad in ("backend.py", "app.exe", ".env", "metadata.json", "../x.pdf"):
+        assert not is_reference_path(bad)
+
+
+def test_dependency_folders_are_pruned_and_deep_ones_do_not_fail(site):
+    """A deep node_modules, or a deep folder with no bundle file, never refuses the listing."""
+    deep = site / "node_modules"
+    for i in range(30):
+        deep = deep / f"p{i}"
+    _write(deep, "index.js", "x")
+    _write(site, "venv/lib/x.js", "x")
+    quiet = site / "notes"
+    for i in range(20):
+        quiet = quiet / f"d{i}"
+    _write(quiet, "build.log", "x")
+    paths = [f.path for f in bundle_files(site, primary="index.html")]
+    assert not any(p.startswith(("node_modules/", "venv/", "notes/")) for p in paths)
+    assert not is_bundle_path("node_modules/x.js") and not is_bundle_path("a/venv/x.js")
+
+
+def test_a_bundle_file_past_the_depth_limit_still_refuses(site):
+    deep = site
+    for i in range(18):
+        deep = deep / f"d{i}"
+    _write(deep, "deep.png", b"x")
+    with pytest.raises(BundleTooLarge):
+        bundle_files(site, primary="index.html")
+
+
+def test_the_walk_stops_past_the_folder_cap(site, monkeypatch):
+    monkeypatch.setattr(bundle_mod, "MAX_DIRS", 5)
+    for i in range(10):
+        (site / "empty" / f"d{i}").mkdir(parents=True)
+    with pytest.raises(BundleTooLarge):
+        bundle_files(site, primary="index.html")
+
+
+def test_redact_key_material():
+    from anton.utils.datasources import redact_key_material
+
+    pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk\n-----END OPENSSH PRIVATE KEY-----"
+    assert "b3BlbnNzaC1rZXk" not in redact_key_material(f"a\n{pem}\nb")
+    assert "zzz" not in redact_key_material("-----BEGIN EC PRIVATE KEY-----\nzzz")  # cut off before END
+    ini = "[default]\naws_access_key_id = AKIAIOSFODNN7EXAMPLE\naws_secret_access_key = wJalrXUtn/K7\n"
+    out = redact_key_material(ini)
+    assert "AKIAIOSFODNN7EXAMPLE" not in out and "wJalrXUtn" not in out and "[default]" in out
+    assert "wJ" not in redact_key_material('{"aws_secret_access_key": "wJalrXUtn"}')
+    assert redact_key_material("plain text, a public cert is fine") == "plain text, a public cert is fine"

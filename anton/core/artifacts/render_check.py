@@ -57,7 +57,7 @@ import httpx2 as httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 from pydantic_core import PydanticCustomError
 
-from anton.utils.datasources import scrub_output
+from anton.utils.datasources import redact_key_material, scrub_output
 from anton.utils.nofollow import read_bytes_nofollow
 
 if TYPE_CHECKING:
@@ -904,7 +904,7 @@ class _BundleInliner:
             try:
                 data = read_bundle_file(self.folder, rel, policy=self.policy, limit=max(self.budget, 0))
                 if is_text_path(rel):
-                    data = scrub_output(data.decode("utf-8", errors="replace")).encode("utf-8")
+                    data = redact_key_material(scrub_output(data.decode("utf-8", errors="replace"))).encode("utf-8")
                 self._cache[rel] = data
             except (BundleError, OSError, ValueError):
                 self._cache[rel] = None

@@ -218,3 +218,12 @@ def test_works_with_the_flag_off(site, sent, monkeypatch):
     page = _write(site, "index.html", '<html><body><img src="assets/logo.png"></body></html>')
     check_file(page, cell_sandbox=None)
     assert "assets/logo.png" not in sent[0]
+
+
+def test_inlined_key_material_is_redacted(site, sent):
+    """Second review B: PEM blocks and AWS secrets never leave in an inlined file."""
+    pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----"
+    _write(site, "data/observed.js", f"window.ARTIFACT_DATA = {{\"k\": {pem!r}, \"id\": \"AKIAIOSFODNN7EXAMPLE\"}};\n")
+    page = _write(site, "index.html", '<html><body><script src="data/observed.js"></script></body></html>')
+    check_file(page, cell_sandbox=None)
+    assert "MIIEowIBAAKCAQEA" not in sent[0] and "AKIAIOSFODNN7EXAMPLE" not in sent[0]

@@ -1080,6 +1080,32 @@ def _redact_unquoted_token_values(text: str) -> str:
     return "".join(parts)
 
 
+# Key material a file can carry that no configured value names: a PEM or
+# OpenSSH private key block (one cut off before its END line is redacted to
+# the end of the text), AWS key ids, and the values of AWS secret settings in
+# INI (`aws_secret_access_key = ...`) or JSON form.
+_PEM_PRIVATE_KEY = re.compile(
+    r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----|\Z)", re.S
+)
+_AWS_KEY_ID = re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")
+_AWS_SECRET_SETTING = re.compile(
+    r"""(?im)((?:^|["'\s,{])["']?(?:aws_secret_access_key|aws_session_token|aws_security_token)["']?\s*[=:]\s*["']?)"""
+    r"""([^\s"',}]+)"""
+)
+
+
+def redact_key_material(text: str) -> str:
+    """`text` with private key blocks, AWS key ids and AWS secret values redacted.
+
+    Separate from `scrub_credentials` on purpose: that one also cleans inbound
+    text, where a pasted key must still reach the vault. Callers that send a
+    file outward (the publisher, the render check's inlined files) add this.
+    """
+    text = _PEM_PRIVATE_KEY.sub("[REDACTED_PRIVATE_KEY]", text)
+    text = _AWS_KEY_ID.sub("[REDACTED_AWS_KEY_ID]", text)
+    return _AWS_SECRET_SETTING.sub(r"\1[REDACTED]", text)
+
+
 def scrub_output(text: str) -> str:
     """Scrub tool and scratchpad output before it reaches the LLM, a stream, or storage.
 

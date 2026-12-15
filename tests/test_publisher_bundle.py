@@ -247,4 +247,81 @@ def test_the_tool_handler_passes_the_session_read_policy():
     import anton.tools as tools
 
     source = inspect.getsource(tools.handle_publish_or_preview)
-    assert source.count('policy=read_policy_of(getattr(session, "_scratchpads", None))') == 2
+    assert source.count("policy=_session_read_policy(session)") == 2
+
+
+def test_a_session_without_a_real_pool_publishes_without_a_policy():
+    """Second review A: a test double or a host without a pool must not fail publishing."""
+    from types import SimpleNamespace
+    from unittest import mock
+
+    from anton.core.backends.sandbox import CellSandbox
+    from anton.tools import _session_read_policy
+
+    assert _session_read_policy(mock.Mock()) is None
+    assert _session_read_policy(SimpleNamespace()) is None
+    assert _session_read_policy(SimpleNamespace(_scratchpads=None)) is None
+    policy = CellSandbox(project_dir=Path("/p"), home_dir=Path("/h"), tmp_dir=Path("/t"), user_name="u")
+    pool = SimpleNamespace(cell_sandbox=policy)
+    assert _session_read_policy(SimpleNamespace(_scratchpads=pool)) is policy
+
+
+# ── second review of #964 ─────────────────────────────────────────────
+
+PEM = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUA\n-----END OPENSSH PRIVATE KEY-----\n"
+SECRET_FILES = {
+    "id_rsa": PEM, "server.pem": PEM, "server.key": PEM, "credentials": "[default]\naws_secret_access_key = wJalrXUtn\n",
+    "credentials.json": '{"db_password": "hunter2"}', "app.sqlite": b"SQLite format 3\x00hunter2",
+    "app.db": b"SQLite format 3\x00hunter2", "secret.bin": b"\xff\xfeAKIAIOSFODNN7EXAMPLE",
+    "secrets.json": "{}", "gcp.key.json": "{}", "service-account.json": "{}", "store.jks": b"\xfe\xed",
+    "cert.p12": b"\x30\x82", "prod.env": "A=1",
+}
+
+
+@pytest.mark.parametrize("multi_file", [False, True])
+@pytest.mark.parametrize("name", sorted(SECRET_FILES))
+def test_secret_named_files_are_never_published(tmp_path, name, multi_file):
+    """Second review B: every reference source, flag on or off."""
+    folder = tmp_path / "art"
+    _write(folder, "metadata.json", "{}")
+    _write(folder, "index.html",
+           f'<a href="{name}">a</a><img srcset="{name} 1x"><a href="{name}?v=1">b</a>'
+           '<link rel="stylesheet" href="s.css">')
+    _write(folder, "s.css", f"body{{background:url('{name}')}}")
+    _write(folder, name, SECRET_FILES[name])
+    files = _zip(folder / "index.html", multi_file=multi_file)
+    assert name not in files
+    assert set(files) == {"index.html", "s.css"}
+
+
+def test_wider_reference_sources_take_only_media_types(tmp_path):
+    folder = tmp_path / "page"
+    _write(folder, "index.html",
+           '<img srcset="a.png 1x, tool.py 2x"><a href="clip.mp4?t=3">v</a><a href="run.sh#x">s</a>'
+           '<link rel="stylesheet" href="s.css">')
+    _write(folder, "s.css", "@font-face{src:url('f.ttf')} body{background:url('bg.exe')}")
+    for name in ("a.png", "tool.py", "clip.mp4", "run.sh", "f.ttf", "bg.exe"):
+        _write(folder, name, b"x")
+    assert set(_zip(folder / "index.html")) == {"index.html", "s.css", "a.png", "clip.mp4", "f.ttf"}
+
+
+def test_a_plain_reference_keeps_its_old_reach(tmp_path):
+    """References the old patterns found are not narrowed by the media list."""
+    folder = tmp_path / "page"
+    _write(folder, "index.html", '<script src="app.py"></script><a href="report.xyz">r</a>')
+    _write(folder, "app.py", "print(1)")
+    _write(folder, "report.xyz", "data")
+    assert set(_zip(folder / "index.html")) == {"index.html", "app.py", "report.xyz"}
+
+
+@pytest.mark.parametrize("multi_file", [False, True])
+def test_key_material_in_published_text_is_redacted(tmp_path, multi_file):
+    folder = tmp_path / "art"
+    _write(folder, "metadata.json", "{}")
+    _write(folder, "index.html", '<script src="data/conf.js"></script><a href="notes.txt">n</a>')
+    _write(folder, "data/conf.js", f"const k = `{PEM}`; const id = 'AKIAIOSFODNN7EXAMPLE';")
+    _write(folder, "notes.txt", "aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n")
+    files = _zip(folder / "index.html", multi_file=multi_file)
+    blob = b"".join(files.values())
+    for leak in (b"b3BlbnNzaC1", b"PRIVATE KEY-----\nb3", b"AKIAIOSFODNN7EXAMPLE", b"wJalrXUtn"):
+        assert leak not in blob

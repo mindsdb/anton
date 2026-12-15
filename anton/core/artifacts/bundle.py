@@ -59,10 +59,18 @@ if TYPE_CHECKING:
 MAX_FILE_BYTES = 15 * 1024 * 1024
 MAX_TOTAL_BYTES = 50 * 1024 * 1024
 MAX_FILES = 500
-# Folders deeper than this refuse the listing (`BundleTooLarge`): no artifact
-# needs them, and a planted folder chain must not cost the walk unbounded
-# descriptors.
+# A bundle file nested deeper than this refuses the listing (`BundleTooLarge`):
+# no artifact needs one. Deeper folders holding no bundle file are fine, up to
+# HARD_MAX_DEPTH and MAX_DIRS folders in all, past which the walk stops (a
+# planted folder chain must not cost it unbounded descriptors or time).
 MAX_DEPTH = 16
+HARD_MAX_DEPTH = 64
+MAX_DIRS = 5000
+# Dependency folders a page's folder may hold (an npm install next to it) but
+# never ships: not walked, never a bundle path. Dot-folders (.git, .venv,
+# .cache...) are already out by the dot rule; `dist/` and `build/` may hold
+# what the page loads, so they stay.
+DEPENDENCY_DIRS = frozenset({"node_modules", "venv", "bower_components", "jspm_packages"})
 # Names Windows reserves for devices, with or without an extension.
 _WINDOWS_RESERVED = frozenset(
     {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
@@ -93,6 +101,27 @@ ALLOWED_SUFFIXES = frozenset(_MEDIA_TYPES)
 # The allowed suffixes whose files are UTF-8 text: what the artifact editor
 # may write and what the publisher scrubs for secrets.
 TEXT_SUFFIXES = frozenset({".html", ".htm", ".css", ".js", ".mjs", ".json", ".svg", ".txt", ".csv", ".md"})
+# Media a published page may already reference that a bundle does not carry
+# (the publisher's reference scan, flag off): documents, audio, video, more
+# fonts and geodata. Never part of a bundle.
+REFERENCE_ONLY_SUFFIXES = frozenset({
+    ".pdf", ".mp4", ".webm", ".mp3", ".m4a", ".wav", ".ogg", ".ttf", ".otf", ".geojson", ".topojson", ".tsv",
+})
+REFERENCE_SUFFIXES = ALLOWED_SUFFIXES | REFERENCE_ONLY_SUFFIXES
+
+# Names that hold keys, credentials or databases, refused everywhere a file
+# could leave the folder (bundle, publisher references, editor), whatever the
+# allowlist says: a scrubber reads text for known secret shapes, and a key
+# file, a keystore or a SQLite file is none it can read.
+_SECRET_SUFFIXES = frozenset({
+    ".pem", ".key", ".p12", ".pfx", ".crt", ".cer", ".der", ".p8", ".jks", ".keystore",
+    ".sqlite", ".sqlite3", ".db", ".env", ".kdbx", ".ppk", ".gpg", ".asc",
+})
+_SECRET_PREFIXES = (
+    "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", ".env", "credentials", "secret", "service-account",
+    "service_account",
+)
+_SECRET_NAMES = frozenset({".npmrc", ".pypirc", ".netrc", "_netrc", ".htpasswd", "htpasswd", ".pgpass", "pgpass"})
 
 # Top-level names that are anton's, never the artifact's: housekeeping,
 # generation inputs, and the preview's saved state of the page (the person's
@@ -149,22 +178,46 @@ def _bad_char(name: str) -> bool:
     )
 
 
-def is_bundle_path(path: str) -> bool:
-    """Whether ``path`` may name a file of a bundle, by the path rules alone (no disk)."""
+def is_secret_name(path: str) -> bool:
+    """Whether ``path``'s file name is one that holds keys, credentials or a
+    database (see `_SECRET_SUFFIXES` and friends), or has no suffix at all
+    (`id_rsa`, `credentials`, `htpasswd`). Ignores case."""
+    name = posixpath.basename(path).casefold()
+    stem, suffix = posixpath.splitext(name)
+    if not suffix or name in _SECRET_NAMES or name.startswith(_SECRET_PREFIXES):
+        return True
+    return suffix in _SECRET_SUFFIXES or stem.endswith(".key")
+
+
+def _path_rules(path: str, suffixes: frozenset[str]) -> bool:
     if not isinstance(path, str) or not path or path.startswith("/") or _bad_char(path):
         return False
     parts = path.split("/")
     for part in parts:
         if not part or part in (".", "..") or part.startswith(".") or is_bytecode_name(part):
             return False
+        if part.casefold() in DEPENDENCY_DIRS:
+            return False
         # Windows drops trailing dots and spaces, which would make two names one file.
         if part != part.rstrip(". "):
             return False
         if part.split(".", 1)[0].rstrip(" ").casefold() in _WINDOWS_RESERVED:
             return False
-    if parts[0].casefold() in EXCLUDED_TOP_LEVEL:
+    if parts[0].casefold() in EXCLUDED_TOP_LEVEL or is_secret_name(parts[-1]):
         return False
-    return posixpath.splitext(parts[-1])[1].lower() in ALLOWED_SUFFIXES
+    return posixpath.splitext(parts[-1])[1].lower() in suffixes
+
+
+def is_bundle_path(path: str) -> bool:
+    """Whether ``path`` may name a file of a bundle, by the path rules alone (no disk)."""
+    return _path_rules(path, ALLOWED_SUFFIXES)
+
+
+def is_reference_path(path: str) -> bool:
+    """Whether a page's reference to ``path`` may be published by the
+    reference scan (flag off): the bundle's path rules with
+    `REFERENCE_SUFFIXES`, the media pages already link."""
+    return _path_rules(path, REFERENCE_SUFFIXES)
 
 
 def _folder_parts(folder: Path, policy: ReadPolicy | None) -> tuple[str, tuple[str, ...]]:
@@ -218,9 +271,16 @@ def _walk(folder: Path, policy: ReadPolicy | None) -> list[str]:
     """
     root, parts = _folder_parts(folder, policy)
     found: list[str] = []
+    dirs = [0]
     with opened_dir_nofollow(root, parts, list_entries=True) as top_fd:
-        walker = _walk_paths(Path(root, *parts), "", 0) if top_fd is None else _walk_fd(os.dup(top_fd), "", 0)
+        walker = (
+            _walk_paths(Path(root, *parts), "", 0, dirs) if top_fd is None
+            else _walk_fd(os.dup(top_fd), "", 0, dirs)
+        )
         for rel in walker:
+            if rel.count("/") > MAX_DEPTH:
+                walker.close()
+                raise BundleTooLarge(f"{rel} is nested deeper than the {MAX_DEPTH} folder levels a bundle may hold")
             found.append(rel)
             if len(found) > MAX_FILES:
                 walker.close()
@@ -228,17 +288,20 @@ def _walk(folder: Path, policy: ReadPolicy | None) -> list[str]:
     return found
 
 
-def _keep_dir(name: str, prefix: str, depth: int) -> bool:
-    if name.startswith(".") or is_bytecode_name(name) or _bad_char(name):
+def _keep_dir(name: str, prefix: str, depth: int, dirs: list[int]) -> bool:
+    if name.startswith(".") or is_bytecode_name(name) or _bad_char(name) or name.casefold() in DEPENDENCY_DIRS:
         return False
     if not prefix and name.casefold() in EXCLUDED_TOP_LEVEL:
         return False
-    if depth >= MAX_DEPTH:
-        raise BundleTooLarge(f"folders are nested deeper than the {MAX_DEPTH} levels a bundle may hold")
+    dirs[0] += 1
+    if depth >= HARD_MAX_DEPTH or dirs[0] > MAX_DIRS:
+        raise BundleTooLarge(
+            f"the folder holds more than {MAX_DIRS} folders or nests them deeper than {HARD_MAX_DEPTH} levels"
+        )
     return True
 
 
-def _walk_fd(dir_fd: int, prefix: str, depth: int) -> Iterator[str]:
+def _walk_fd(dir_fd: int, prefix: str, depth: int, dirs: list[int]) -> Iterator[str]:
     """Walk an open directory; owns and closes ``dir_fd``."""
     try:
         with os.scandir(dir_fd) as it:
@@ -250,20 +313,20 @@ def _walk_fd(dir_fd: int, prefix: str, depth: int) -> Iterator[str]:
             except OSError:
                 continue
             if stat.S_ISDIR(st.st_mode):
-                if not _keep_dir(entry.name, prefix, depth):
+                if not _keep_dir(entry.name, prefix, depth, dirs):
                     continue
                 try:
                     child = _open_child_dir(entry.name, dir_fd)
                 except OSError:
                     continue
-                yield from _walk_fd(child, f"{rel}/", depth + 1)
+                yield from _walk_fd(child, f"{rel}/", depth + 1, dirs)
             elif stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and is_bundle_path(rel):
                 yield rel
     finally:
         os.close(dir_fd)
 
 
-def _walk_paths(directory: Path, prefix: str, depth: int) -> Iterator[str]:
+def _walk_paths(directory: Path, prefix: str, depth: int, dirs: list[int]) -> Iterator[str]:
     try:
         entries = sorted(directory.iterdir(), key=lambda p: p.name)
     except OSError:
@@ -277,8 +340,8 @@ def _walk_paths(directory: Path, prefix: str, depth: int) -> Iterator[str]:
         if stat.S_ISLNK(st.st_mode):
             continue
         if stat.S_ISDIR(st.st_mode):
-            if _keep_dir(entry.name, prefix, depth):
-                yield from _walk_paths(entry, f"{rel}/", depth + 1)
+            if _keep_dir(entry.name, prefix, depth, dirs):
+                yield from _walk_paths(entry, f"{rel}/", depth + 1, dirs)
         elif stat.S_ISREG(st.st_mode) and is_bundle_path(rel):
             yield rel
 
@@ -442,6 +505,8 @@ __all__ = [
     "BundleTooLarge",
     "bundle_files",
     "is_bundle_path",
+    "is_reference_path",
+    "is_secret_name",
     "is_text_path",
     "iter_bundle",
     "media_type_for",

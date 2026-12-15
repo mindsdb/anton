@@ -31,6 +31,8 @@ from anton.core.artifacts.bundle import (
     EXCLUDED_TOP_LEVEL,
     bundle_files,
     is_bundle_path,
+    is_reference_path,
+    is_secret_name,
     iter_bundle,
 )
 from anton.core.artifacts.internal_files import (
@@ -52,7 +54,7 @@ from anton.publish_access import (
     resolve_publish_target,
     website_access,
 )
-from anton.utils.datasources import scrub_credentials
+from anton.utils.datasources import redact_key_material, scrub_credentials
 
 # LLM API key env vars whose values must be stripped from published files.
 _LLM_SECRET_VARS = (
@@ -471,6 +473,12 @@ _REF_PATTERNS = [
 ]
 # `srcset` (on <img> and <picture><source>): comma-separated candidates, each
 # a URL and an optional width or density.
+# The patterns before ENG-5509, whose matches keep their old reach.
+_LEGACY_REF_PATTERNS = [
+    re.compile(r'(?:src|href)\s*=\s*"([^":#?]+)"', re.IGNORECASE),
+    re.compile(r"(?:src|href)\s*=\s*'([^':#?]+)'", re.IGNORECASE),
+    re.compile(r'url\(\s*["\']?([^"\':#?)]+)["\']?\s*\)', re.IGNORECASE),
+]
 _SRCSET_PATTERN = re.compile(r"""\bsrcset\s*=\s*(?:"([^"]*)"|'([^']*)')""", re.IGNORECASE)
 
 
@@ -525,7 +533,10 @@ def _find_referenced_files(html_path: Path) -> list[Path]:
 
     Also found: `srcset` candidates, references with a `?query` or
     `#fragment`, and the `url()` references inside a stylesheet the page
-    links (one level, relative to the stylesheet)."""
+    links (one level, relative to the stylesheet). Those wider sources only
+    reach files whose folder-relative path passes `bundle.is_reference_path`
+    (the bundle's path rules with the media pages link); a reference the old
+    patterns already found keeps its old reach."""
     try:
         html = html_path.read_text(encoding="utf-8", errors="ignore")
     except Exception:
@@ -533,12 +544,23 @@ def _find_referenced_files(html_path: Path) -> list[Path]:
 
     parent = html_path.parent.resolve()
     refs: set[Path] = set()
+    legacy = {
+        m.group(1).strip() for pattern in _LEGACY_REF_PATTERNS for m in pattern.finditer(html)
+    }
+
+    def wider(path: Path) -> bool:
+        try:
+            return is_reference_path(path.relative_to(parent).as_posix())
+        except ValueError:
+            return False
 
     for ref in _relative_refs(html, srcset=True):
         # Skip absolute URLs, data URIs, anchors, protocol-relative
         if not ref or ref.startswith(("/", "http:", "https:", "data:", "//")):
             continue
-        refs.add(Path(os.path.normpath(parent / ref)))
+        path = Path(os.path.normpath(parent / ref))
+        if ref in legacy or wider(path):
+            refs.add(path)
 
     for sheet in [r for r in refs if r.suffix.lower() == ".css"]:
         # Only a stylesheet inside the page's folder is read, never through a link.
@@ -554,7 +576,9 @@ def _find_referenced_files(html_path: Path) -> list[Path]:
             ref = match.group(1).strip()
             if not ref or ref.startswith(("/", "http:", "https:", "data:", "//")):
                 continue
-            refs.add(Path(os.path.normpath(sheet.parent / ref)))
+            path = Path(os.path.normpath(sheet.parent / ref))
+            if wider(path):
+                refs.add(path)
 
     return sorted(refs)
 
@@ -565,7 +589,7 @@ def _scrub_content(text: str) -> str:
         value = os.environ.get(var, "")
         if value:
             text = text.replace(value, "")
-    return scrub_credentials(text)
+    return redact_key_material(scrub_credentials(text))
 
 
 def _scrubbed_bytes(raw: bytes, suffix: str) -> bytes:
@@ -600,13 +624,15 @@ def _owner_side_name(arc_name: str) -> bool:
     """Whether a file the page references is one a published page must never
     carry, by its folder-relative name: a dot-file or dot-folder on the way
     (`.env`, `.git/`), one of anton's own top-level files (housekeeping,
-    generation inputs, the preview's saved page state), or bytecode. The
+    generation inputs, the preview's saved page state), bytecode, or a file
+    named like a key, credential or database (`bundle.is_secret_name`). The
     reference scan reaches stylesheets, srcset and `?query` references, so
     every reference goes through this, flag or not."""
     parts = arc_name.split("/")
     return (
         any(part.startswith(".") or is_bytecode_name(part) for part in parts)
         or parts[0].casefold() in EXCLUDED_TOP_LEVEL
+        or is_secret_name(parts[-1])
     )
 
 
