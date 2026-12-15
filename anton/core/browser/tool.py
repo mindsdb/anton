@@ -315,12 +315,11 @@ class _BrowserState:
     client: BrowserClient
     session_id: str
     opened: bool = False
-    #: The latest page the tool returned to the model: the page its element
-    #: numbers come from.
+    #: The latest page the tool returned to the model, in full or as a diff:
+    #: the page its element numbers come from, and the next diff's base.
     page: Page | None = None
-    #: The last page sent to the model in full, and the history generation it
-    #: went out under: a later page of the same document goes as a diff of it.
-    baseline: Page | None = None
+    #: The history generation the last full page went out under: diffs build
+    #: on it only while it is still in the model's history.
     baseline_generation: int = 0
     #: The session's history generation, read as each browser call starts.
     history_generation: int = 0
@@ -624,27 +623,26 @@ async def _ensure_open(session: "ChatSession", url: str | None = None) -> None:
     await session.emit(StreamBrowserSession(session_id=state.session_id))
 
 
-def _page_diff(state: _BrowserState, page: Page) -> str | None:
-    """``page`` as changes since the last full page, when it is the same
-    document, and that page is still in the model's history."""
-    base = state.baseline
-    if base is None or state.new_document or base.url != page.url or state.baseline_generation != state.history_generation:
+def _page_diff(state: _BrowserState, before: Page | None, page: Page) -> str | None:
+    """``page`` as changes since ``before``, the page the model read last,
+    when it is the same document and the last full page is still in the
+    model's history."""
+    if before is None or state.new_document or before.url != page.url or state.baseline_generation != state.history_generation:
         return None
-    return format_diff(base, page)
+    return format_diff(before, page)
 
 
 def _show(state: _BrowserState, page: Page, *, full: bool = False) -> str:
     """``page`` as the model reads it, as a diff when that reads better
     (``full`` sends it whole). It becomes the page the model's element
     numbers come from."""
-    state.page = page
+    before, state.page = state.page, page
     # A position approval lasts until the page goes to another address.
     if state.position_url is not None and state.position_url != page.url:
         state.position_url = None
-    text = None if full else _page_diff(state, page)
+    text = None if full else _page_diff(state, before, page)
     if text is None:
         text = format_page(page)
-        state.baseline = page
         state.baseline_generation = state.history_generation
         state.new_document = False
     kind = human_check(page)
@@ -2188,7 +2186,7 @@ BROWSER: you and the user share a real browser. The user sees it beside this cha
 - Otherwise start with action=run, a goal, and every value it will need in `inputs` (dates as YYYY-MM-DD). run takes the steps it is sure of quickly, keeps what pages on its way show that the goal needs, and hands back with them and the page when it isn't sure; then continue with action=act.
 - To act yourself, use action=act with a step: {"action":"click","element":17}, {"action":"type","element":4,"text":"…","submit":true}, {"action":"select","element":9,"value":"Blue"}, {"action":"scroll","direction":"down"}, {"action":"press","element":4,"key":"Enter"}, {"action":"back"}, {"action":"navigate","url":"…"}. Element numbers come from the latest page.
 - The page lists only the elements the user can see now, then counts the rest. Reach those by scrolling the page, by {"action":"scroll","element":N,"direction":"down"} on a visible element inside a panel that scrolls (a list, a results pane), or by closing what covers them.
-- After a step, a page of the same document may come as its changes since the last full page; the element numbers of that full page stay valid until another full page replaces them. Use action=page to read the page in full.
+- After a step, a page of the same document may come as its changes since the page before it; element numbers you have read stay valid until a full page replaces them. Use action=page to read the page in full.
 - Where the page list has nothing to point at (a canvas, a drawing, a map), use pixels from your latest screenshot: {"action":"click","x":412,"y":230}. Clicks also take "button":"right" and "clicks":2. Drag with {"action":"drag","from":{"element":5} or {"x":…,"y":…},"to":{…}}; that's how shapes get drawn, sliders moved and items reordered.
 - Never ask for, read out, or type a password, one-time code, or card number; the tool refuses to type into a secret field. For sign-ins, CAPTCHAs, two-factor codes and payments, call action=hand_to_user with a short reason and let the user do it in the browser.
 - Never tick, agree to or affirm a policy, consent, terms or "I've read and understood" box for the user, and never make a choice only they can make; those are theirs, through hand_to_user too. A cookie banner is the one exception: close or reject it when it offers that, and accept it only when accepting is the only way past and the banner covers cookies alone. A banner that also asks to agree to terms, a policy or anything beyond cookies is the user's.

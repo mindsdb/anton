@@ -182,8 +182,8 @@ def _changed_line(old: Element, new: Element) -> str:
 
 
 def format_diff(before: Page, page: Page, *, max_text: int = 3000) -> str | None:
-    """What changed on ``page`` since ``before``, the last page the model read
-    in full, over the elements the model saw there. None when the full page
+    """What changed on ``page`` since ``before``, the page the model read
+    last, over the elements the model saw there. None when the full page
     is the better read: ``before`` listed nothing, or more than half of what
     it listed left the screen, went or changed."""
     seen = {el.id: el for el in listed(before)}
@@ -200,7 +200,7 @@ def format_diff(before: Page, page: Page, *, max_text: int = 3000) -> str | None
         return None
     added = [el for el in shown if el.id not in seen]
     lines = [f"URL: {page.url}", f"Title: {page.title}", *_rest_lines(page, shown), ""]
-    lines.append("Changes since the last full page (its element numbers stay valid):")
+    lines.append("Changes since the last page you read (element numbers stay valid):")
     if added:
         lines += ["New on screen:", *(element_line(el) for el in added)]
     if left:

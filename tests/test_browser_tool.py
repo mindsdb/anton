@@ -2936,7 +2936,7 @@ async def test_an_approvals_only_elicitor_gets_no_hand_over_card():
 
 
 def _diffed(result) -> bool:
-    return "Changes since the last full page" in result.content
+    return "Changes since the last page you read" in result.content
 
 
 async def test_a_step_on_the_same_document_answers_with_its_changes():
@@ -2953,6 +2953,26 @@ async def test_a_step_on_the_same_document_answers_with_its_changes():
     assert session._browser_state.page.elements[1].name == "Hotel Sol"
     again = await browser_tool.handle_browser(session, {"action": "page"})
     assert not _diffed(again) and '[2] link "Hotel Sol"' in again.content
+
+
+async def test_each_diff_lists_only_what_changed_since_the_page_before_it():
+    """A calendar's next month, twice: the second answer doesn't list the first month again."""
+    controls = [{"id": n, "role": "button", "name": f"Control {n}"} for n in range(1, 21)]
+
+    def month(first_id: int, name: str) -> dict:
+        days = [{"id": first_id + d, "role": "checkbox", "name": f"{d + 1} {name}"} for d in range(6)]
+        return {"url": "https://hotels.example/search", "title": "Search", "elements": controls + days, "text": "Dates"}
+
+    december, january, february = month(100, "December"), month(200, "January"), month(300, "February")
+    host = FakeHost(pages=[december, december, january, january, february])
+    session = make_session(host)
+    await browser_tool.handle_browser(session, {"action": "page"})
+    first = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "click", "element": 20}})
+    assert _diffed(first) and '[200] checkbox "1 January"' in first.content and '[100] checkbox "1 December"' in first.content
+    second = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "click", "element": 20}})
+    assert _diffed(second) and '[300] checkbox "1 February"' in second.content
+    assert 'Removed:\n[200] checkbox "1 January"' in second.content
+    assert "December" not in second.content
 
 
 @pytest.mark.parametrize("step", [{"action": "reload"}, {"action": "back"}, {"action": "navigate", "url": HOTELS["url"]}])
