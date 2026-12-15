@@ -419,8 +419,10 @@ def build_runtime_context(
         )
         ctx += (
             "\n\n**VERIFIED CLOUD DATASOURCES:**\n"
-            "- Authorized connections for this turn, each as its connection ID, then the "
-            "name the user gave it and its engine when known:\n"
+            "- Authorized connections for this turn, each as its connection ID, then its "
+            "name and its engine when known. One marked 'shared with you, read-only' is "
+            "managed by another member of the organization; query it as usual, but the "
+            "user cannot change its settings:\n"
             f"{connection_lines}"
             "- Use the pre-loaded `query_minds_data(connection_id, sql, parameters=None)` "
             "helper for read-only queries, passing the connection ID, never a name.\n"
@@ -543,12 +545,14 @@ def _cloud_connection_line(ref: DatasourceConnectionRefV1) -> str:
     """One prompt line for a cloud datasource connection: ``69: "qadb" (postgres)``.
 
     Input: a parsed connection reference, whose label is already one clean line.
-    Output: the id, then the JSON-quoted label and the engine when present. The
-    label keeps non-ASCII characters as typed. No side effects.
+    Output: the id, then the JSON-quoted label, then in parentheses the engine
+    and, for a shared connection, ``shared with you, read-only``, each when
+    present. The label keeps non-ASCII characters as typed. No side effects.
     """
     line = str(ref.connection_id)
     if ref.label:
         line += f": {json.dumps(ref.label, ensure_ascii=False)}"
-    if ref.engine:
-        line += f" ({ref.engine})"
+    notes = [note for note in (ref.engine, "shared with you, read-only" if ref.shared else None) if note]
+    if notes:
+        line += f" ({', '.join(notes)})"
     return line
