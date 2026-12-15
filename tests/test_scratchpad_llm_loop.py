@@ -572,15 +572,16 @@ async def test_a_cells_model_calls_carry_its_turns_trace_and_role(
 _ASK_CELL = 'print(get_llm().complete(system="s", messages=[{"role": "user", "content": "hi"}]).content)'
 
 
-async def _run_on_pad(tmp_path, base_url, code):
+async def _run_on_pad(tmp_path, base_url, code, *, transport="openai-compatible", payer=None):
     pad = LocalScratchpadRuntime(
         name="usage",
-        coding_provider="openai-compatible",
+        coding_provider=transport,
         coding_model="stub-model",
         coding_api_key="test-key",
         coding_base_url=base_url,
         _venvs_base=tmp_path / "venvs",
     )
+    pad.usage_provider = payer
     await pad.start()
     token = set_trace_context(TraceContext(session_id="conv-1", metadata={"turn": "1"}))
     try:
@@ -888,3 +889,72 @@ async def test_the_session_flag_turns_off_web_search_under_zero_data_retention(t
 
     assert cell.error is not None and "zero data retention" in cell.error
     assert server.seen == []
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("payer,transport", [("mindshub", "openai-compatible"), ("anthropic", "anthropic")])
+async def test_four_calls_from_one_cell_reach_the_host_without_diagnostic_logging(
+    tmp_path, monkeypatch, payer, transport,
+):
+    from anton.core.llm.call_usage import observe_usage
+
+    monkeypatch.delenv("ANTON_USAGE_LOG", raising=False)
+    monkeypatch.setenv("ANTON_LANGFUSE_HEADERS", "1")
+    observed = []
+    gateway = []
+    requests = []
+
+    class HelperEndpoint(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append(body["model"])
+            index = len(requests)
+            tool = index in (2, 3)
+            if payer == "anthropic":
+                content = ([{"type": "tool_use", "id": f"tool_{index}", "name": "weather", "input": {}}]
+                           if tool else [{"type": "text", "text": "sunny"}])
+                result = {"id": f"reply_{index}", "type": "message", "role": "assistant", "model": body["model"],
+                          "content": content, "stop_reason": "tool_use" if tool else "end_turn",
+                          "usage": {"input_tokens": index, "output_tokens": 2}}
+            else:
+                result = _chat_completion_object(_ChatRequest.model_validate(body))
+                result["id"] = f"reply_{index}"
+                result["usage"].update(prompt_tokens=index, completion_tokens=2, total_tokens=index + 2)
+                if tool:
+                    result["choices"] = [{"index": 0, "finish_reason": "tool_calls", "message": {
+                        "role": "assistant", "content": None, "tool_calls": [{"id": f"tool_{index}",
+                            "type": "function", "function": {"name": "weather", "arguments": "{}"}}]}}]
+            data = json.dumps(result).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    endpoint = ThreadingHTTPServer(("127.0.0.1", 0), HelperEndpoint)
+    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{endpoint.server_port}"
+    # The pad filters the SDK URL from its inherited environment. Point its fresh
+    # Anthropic client at this test server before the first helper call.
+    code = f"import os\nos.environ['ANTHROPIC_BASE_URL'] = {base_url!r}\n" + _ASK_CELL + """
+weather = {"name": "weather", "description": "Weather", "input_schema": {"type": "object", "properties": {}}}
+print(agentic_loop(system="s", user_message="check weather", tools=[weather], handle_tool=lambda *_: "sunny"))
+"""
+    try:
+        with observe_usage(observed.append, on_gateway_request=gateway.append):
+            cell = await _run_on_pad(tmp_path, base_url + "/v1", code, transport=transport, payer=payer)
+    finally:
+        endpoint.shutdown()
+        endpoint.server_close()
+        thread.join()
+    assert cell.error is None, cell.error
+    assert requests == ["stub-model"] * 4
+    assert [r.request_id for r in observed] == ["reply_1", "reply_2", "reply_3", "reply_4"]
+    assert [r.input_tokens for r in observed] == [1, 2, 3, 4]
+    assert all(r.role == "scratchpad" and r.provider == payer and r.output_tokens == 2 for r in observed)
+    assert gateway == (["conv-1"] * 4 if payer == "mindshub" else [])
+    assert "__ANTON_CALL_RECORD__" not in cell.stdout + cell.logs + cell.stderr

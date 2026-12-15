@@ -4,15 +4,20 @@ import json
 import logging
 import os
 import re
+import time
 import weakref
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, field
-from datetime import datetime
-from typing import TYPE_CHECKING, Any, NamedTuple
+from datetime import datetime, timedelta, timezone
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 import httpx2
 
+from .call_usage import (
+    ProviderUsageRecord, artifact_usage, current_usage_observer, emit_usage, local_request_id,
+    observe_usage, provider_reply_id, usage_role,
+)
 from .tracing import TraceContext, get_call_role, get_trace_context
 
 if TYPE_CHECKING:
@@ -228,6 +233,22 @@ class Usage:
     cache_creation_tokens: int = 0
     image_input_tokens: int = 0
     image_output_tokens: int = 0
+    reasoning_tokens: int = 0
+    web_search_requests: int = 0
+    request_id: str | None = None
+    served_model: str | None = None
+    timestamp: datetime | None = None
+    latency_ms: int = 0
+    gateway_session_id: str | None = None
+
+    def finish(self, started: float, *, reply_id: object = None, gateway_session_id: str | None = None) -> None:
+        """Record when the attempt began and how long it took to deliver its usage."""
+        elapsed = max(0.0, time.monotonic() - started)
+        self.latency_ms = round(elapsed * 1000)
+        self.timestamp = datetime.now(timezone.utc) - timedelta(seconds=elapsed)
+        self.request_id = provider_reply_id(reply_id)
+        self.gateway_session_id = gateway_session_id
+
 
     @property
     def context_tokens(self) -> int:
@@ -2753,16 +2774,35 @@ class LLMProvider(ABC):
     # it to send the record to its host.
     usage_sink: Callable[[dict], None] | None = None
 
-    def log_usage(self, *, model: str, usage: Usage, served_model: str | None) -> None:
+    # A host using an OpenAI-compatible transport for another vendor sets
+    # the payer's identity at construction (for example, "gemini").
+    usage_provider: str | None = None
+
+    def log_usage(
+        self, *, model: str, usage: Usage, served_model: str | None, status: Literal["ok", "error"] = "ok",
+    ) -> None:
         """Report one call's usage to `usage_sink`, or log it when `ANTON_USAGE_LOG` is on.
 
         Called where the usage is first known, before any check on the reply
         can raise, so a billed call that then fails is still counted.
         """
-        if self.usage_sink is None and not usage_log_enabled():
+        role = get_call_role() or self.trace_role
+        if current_usage_observer() is not None:
+            provider = self.usage_provider or self.name
+            emit_usage(ProviderUsageRecord(
+                model=model, served_model=served_model, role=usage_role(role), provider=provider,
+                request_id=usage.request_id or local_request_id(), status=status,
+                timestamp=usage.timestamp or datetime.now(timezone.utc), latency_ms=usage.latency_ms,
+                gateway_session_id=usage.gateway_session_id,
+                input_tokens=usage.input_tokens, output_tokens=usage.output_tokens,
+                cache_read_tokens=usage.cache_read_tokens, cache_creation_tokens=usage.cache_creation_tokens,
+                image_input_tokens=usage.image_input_tokens, image_output_tokens=usage.image_output_tokens,
+                reasoning_tokens=usage.reasoning_tokens, web_search_requests=usage.web_search_requests,
+            ))
+        if status == "error" or (self.usage_sink is None and not usage_log_enabled()):
             return
         record = _usage_record(
-            role=get_call_role() or self.trace_role, model=model, served_model=served_model,
+            role=role, model=model, served_model=served_model,
             input_tokens=usage.input_tokens, output_tokens=usage.output_tokens,
             cache_read=usage.cache_read_tokens, cache_creation=usage.cache_creation_tokens,
             image_input=usage.image_input_tokens, image_output=usage.image_output_tokens,

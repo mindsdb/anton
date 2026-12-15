@@ -2563,7 +2563,9 @@ async def handle_generate_artifact(session: "ChatSession", tc_input: dict):
     async def _at_artifact_model(coro):
         # Entered inside the task, so the builder's model lives in the task's
         # own context and never reaches the agent loop draining this handler.
-        with model_route(route):
+        from anton.core.llm.call_usage import artifact_usage
+
+        with model_route(route), artifact_usage():
             return await coro
 
     def failure_context(detail):

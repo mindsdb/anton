@@ -138,6 +138,7 @@ class ScratchpadRuntime(ABC):
         workspace_path: Path | None = None,
     ) -> None:
         self.name = name
+        self.usage_provider: str | None = None
         self._coding_provider = coding_provider
         self._coding_model = coding_model
         self._coding_api_key = coding_api_key

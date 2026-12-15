@@ -10,6 +10,10 @@ CELL_DELIM = "__ANTON_CELL_END__"
 # Optional first line of a cell: the running turn's trace context as JSON, so
 # the cell's model calls carry the same session and question ids. Per cell,
 # not at spawn, because a pad outlives its turn on long-lived hosts.
+# Per-cell accounting configuration and the two child-to-host notifications.
+CELL_ACCOUNTING_MARKER = "__ANTON_CELL_ACCOUNTING__"
+CALL_RECORD_MARKER = "__ANTON_CALL_RECORD__"
+GATEWAY_REQUEST_MARKER = "__ANTON_GATEWAY_REQUEST__"
 CELL_TRACE_MARKER = "__ANTON_CELL_TRACE__"
 RESULT_START = "__ANTON_RESULT__"
 RESULT_END = "__ANTON_RESULT_END__"

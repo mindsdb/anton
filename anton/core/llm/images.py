@@ -410,6 +410,10 @@ def parse_image_response(response: Any, model: str) -> GeneratedImage:
     """Decode the first image of an images API reply. Raises ImageGenerationError,
     carrying the reply's usage: the call was billed even when its image is unusable."""
     usage = image_call_usage(_field(response, "usage"))
+    reply_id = _field(response, "id") or _field(response, "_request_id")
+    usage.request_id = reply_id if isinstance(reply_id, str) else None
+    served = _field(response, "model")
+    usage.served_model = served if isinstance(served, str) else None
     data = _field(response, "data") or []
     first = data[0] if data else None
     encoded = _field(first, "b64_json") if first is not None else None

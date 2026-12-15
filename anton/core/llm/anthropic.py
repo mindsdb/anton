@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import AsyncIterator
 from typing import NoReturn
 
@@ -388,6 +389,7 @@ class AnthropicProvider(LLMProvider):
             # Anthropic accepts a comma-separated list of beta features.
             kwargs["extra_headers"] = {"anthropic-beta": ",".join(beta_headers)}
 
+        started = time.monotonic()
         try:
             response = await self._client.messages.create(**kwargs)
         except anthropic.BadRequestError as exc:
@@ -404,6 +406,26 @@ class AnthropicProvider(LLMProvider):
                 provider="Anthropic", code="connection_error", session_backoff=False,
                 model=model,
             ) from exc
+
+        input_tokens = response.usage.input_tokens
+        # Anthropic reports cache activity as separate fields and its
+        # input_tokens already excludes them — pass through as-is.
+        cache_read_tokens = _usage_count(response.usage, "cache_read_input_tokens")
+        cache_creation_tokens = _usage_count(response.usage, "cache_creation_input_tokens")
+        usage = Usage(
+            input_tokens=input_tokens,
+            output_tokens=response.usage.output_tokens,
+            # Cached tokens still fill the context window.
+            context_pressure=compute_context_pressure(
+                model, (input_tokens or 0) + cache_read_tokens + cache_creation_tokens
+            ),
+            cache_read_tokens=cache_read_tokens,
+            cache_creation_tokens=cache_creation_tokens,
+        )
+        usage.web_search_requests = _usage_count(getattr(response.usage, "server_tool_use", None), "web_search_requests")
+        usage.reasoning_tokens = _usage_count(response.usage, "reasoning_tokens")
+        usage.finish(started, reply_id=getattr(response, "id", None))
+        self.log_usage(model=model, usage=usage, served_model=getattr(response, "model", None))
 
         content_text = ""
         tool_calls: list[ToolCall] = []
@@ -427,23 +449,6 @@ class AnthropicProvider(LLMProvider):
         if response.stop_reason == "max_tokens" and tool_calls:
             tool_calls[-1].repaired = True
 
-
-        input_tokens = response.usage.input_tokens
-        # Anthropic reports cache activity as separate fields and its
-        # input_tokens already excludes them — pass through as-is.
-        cache_read_tokens = _usage_count(response.usage, "cache_read_input_tokens")
-        cache_creation_tokens = _usage_count(response.usage, "cache_creation_input_tokens")
-        usage = Usage(
-            input_tokens=input_tokens,
-            output_tokens=response.usage.output_tokens,
-            # Cached tokens still fill the context window.
-            context_pressure=compute_context_pressure(
-                model, (input_tokens or 0) + cache_read_tokens + cache_creation_tokens
-            ),
-            cache_read_tokens=cache_read_tokens,
-            cache_creation_tokens=cache_creation_tokens,
-        )
-        self.log_usage(model=model, usage=usage, served_model=getattr(response, "model", None))
 
         raise_on_empty_response(
             content=content_text, tool_calls=tool_calls,
@@ -507,6 +512,11 @@ class AnthropicProvider(LLMProvider):
         stop_reason: str | None = None
         served_model: str | None = None  # from message_start (ENG-1638)
 
+        reply_id = None
+        web_search_requests = 0
+        reasoning_tokens = 0
+        started = time.monotonic()
+
         # Track content blocks by index for tool correlation
         blocks: dict[int, dict] = {}
 
@@ -528,7 +538,10 @@ class AnthropicProvider(LLMProvider):
                     if event.type == "message_start":
                         usage_seen = True
                         served_model = getattr(event.message, "model", None) or served_model
+                        reply_id = getattr(event.message, "id", None)
                         usage = event.message.usage
+                        web_search_requests = _usage_count(getattr(usage, "server_tool_use", None), "web_search_requests")
+                        reasoning_tokens = _usage_count(usage, "reasoning_tokens")
                         input_tokens = usage.input_tokens
                         output_tokens = getattr(usage, "output_tokens", 0)
                         cache_read_tokens = _usage_count(usage, "cache_read_input_tokens")
@@ -609,6 +622,10 @@ class AnthropicProvider(LLMProvider):
                     elif event.type == "message_delta":
                         stop_reason = event.delta.stop_reason
                         output_tokens = event.usage.output_tokens
+                        web_search_requests = max(web_search_requests, _usage_count(
+                            getattr(event.usage, "server_tool_use", None), "web_search_requests",
+                        ))
+                        reasoning_tokens = max(reasoning_tokens, _usage_count(event.usage, "reasoning_tokens"))
         except anthropic.BadRequestError as exc:
             _raise_for_bad_request(exc)
             raise
@@ -637,6 +654,9 @@ class AnthropicProvider(LLMProvider):
                 cache_read_tokens=cache_read_tokens,
                 cache_creation_tokens=cache_creation_tokens,
             )
+            usage.web_search_requests = web_search_requests
+            usage.reasoning_tokens = reasoning_tokens
+            usage.finish(started, reply_id=reply_id)
             # Billed from message_start on, so a stream that then fails or that its
             # consumer closes still writes its line.
             if usage_seen:

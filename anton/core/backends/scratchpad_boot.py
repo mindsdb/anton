@@ -14,6 +14,9 @@ from anton.core.backends.wire import (
     CELL_IMAGES_MARKER,
     CELL_TOKEN_MARKER,
     CELL_TRACE_MARKER,
+    CELL_ACCOUNTING_MARKER,
+    CALL_RECORD_MARKER,
+    GATEWAY_REQUEST_MARKER,
     CLASSIFY_ENV,
     ARTIFACTS_ROOT_ENV,
     ARTIFACTS_STAGING_ENV,
@@ -472,6 +475,7 @@ namespace[EXPLAINABILITY_QUERIES_NAME] = []
 # The running cell's trace context, read by every helper model call. The main
 # loop sets it from the cell's CELL_TRACE_MARKER line.
 _cell_trace = None
+_cell_accounting = None
 
 # The turn's image allowance for the running cell (CELL_IMAGES_MARKER), and the
 # images generate_image() took from it. "allowed" None: not offered this cell.
@@ -570,6 +574,22 @@ if _scratchpad_model:
             except OSError:
                 return None
 
+        def _observe_cell_usage():
+            if _cell_accounting is None or not _cell_token:
+                return contextlib.nullcontext()
+            from anton.core.llm.call_usage import observe_usage
+
+            token = _cell_token
+            def send(marker, value):
+                with _wire_lock:
+                    _real_stdout.write(f"{marker} {token} {value}\n")
+                    _real_stdout.flush()
+            return observe_usage(
+                lambda record: send(CALL_RECORD_MARKER, record.model_dump_json()),
+                disable_model_failover=_cell_accounting.get("disable_model_failover") is True,
+                on_gateway_request=lambda session_id: send(GATEWAY_REQUEST_MARKER, session_id),
+            )
+
         def _new_llm_provider():
             """Build a provider from the pad's model settings. The only place one is built."""
             kwargs = _llm_provider_kwargs
@@ -578,6 +598,8 @@ if _scratchpad_model:
                 if key:
                     kwargs = {**kwargs, "api_key": key}
             provider = _ProviderClass(**kwargs)
+            if _cell_accounting and _cell_accounting.get("provider"):
+                provider.usage_provider = _cell_accounting["provider"]
             if _send_usage:
                 provider.usage_sink = _send_usage_to_host
             return provider
@@ -644,7 +666,7 @@ if _scratchpad_model:
             # does not reach an asyncio.run loop on a worker thread.
             trace_token = set_trace_context(_cell_trace)
             try:
-                with call_role(role):
+                with call_role(role), _observe_cell_usage():
                     return await _run_with_heartbeat(call(provider))
             finally:
                 reset_trace_context(trace_token)
@@ -1175,7 +1197,8 @@ if _scratchpad_model:
                         on_progress=on_progress,
                     )
 
-            return _llm_asyncio.run(run())
+            with _observe_cell_usage():
+                return _llm_asyncio.run(run())
 
         def classify(texts, categories, *, question="Which category does this text belong to?"):
             """Label each text with exactly one of ``categories``, using Jev.
@@ -2196,6 +2219,10 @@ while True:
             _allowed = None
         if isinstance(_allowed, int) and not isinstance(_allowed, bool):
             _cell_image_allowance = max(0, _allowed)
+
+    _cell_accounting = None
+    if lines and lines[0].startswith(CELL_ACCOUNTING_MARKER + " {"):
+        _cell_accounting = json.loads(lines.pop(0)[len(CELL_ACCOUNTING_MARKER):])
 
     _cell_trace = None
     # The JSON object's "{" keeps a cell line like `__ANTON_CELL_TRACE__ = 1` code.

@@ -43,6 +43,9 @@ from anton.core.backends.wire import (
     CELL_IMAGES_MARKER,
     CELL_TOKEN_MARKER,
     CELL_TRACE_MARKER,
+    CELL_ACCOUNTING_MARKER,
+    CALL_RECORD_MARKER,
+    GATEWAY_REQUEST_MARKER,
     ARTIFACTS_ROOT_ENV,
     ARTIFACTS_STAGING_ENV,
     HEARTBEAT_MARKER,
@@ -67,6 +70,7 @@ from anton.core.backends.wire import (
     result_markers,
 )
 from anton.core.llm.endpoints import mindshub_url_over_https
+from anton.core.llm.call_usage import ProviderUsageRecord, current_usage_observer
 from anton.core.llm.images import current_turn_images
 from anton.core.llm.provider import (
     USAGE_LOG_ENV,
@@ -1917,6 +1921,10 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         trace = get_trace_context()
         if trace is not None:
             payload = f"{CELL_TRACE_MARKER} {trace_context_to_json(trace)}\n" + payload
+        observer = current_usage_observer()
+        if observer is not None:
+            config = {"provider": self.usage_provider, "disable_model_failover": observer.disable_model_failover}
+            payload = f"{CELL_ACCOUNTING_MARKER} {json.dumps(config)}\n" + payload
         # The turn's remaining image allowance; without it the pad withholds generate_image().
         images = current_turn_images()
         allowed = images.allowance() if images is not None else None
@@ -2127,6 +2135,9 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         import time as _time
 
         result_start, result_end = result_markers(token)
+        observer = current_usage_observer()
+        trace = get_trace_context()
+        conversation = trace.session_id if trace is not None else None
 
         s = CoreSettings()
         if total_timeout is None:
@@ -2289,6 +2300,28 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
 
             if line.startswith(IMAGE_MARKER):
                 _record_pad_image(line[len(IMAGE_MARKER):])
+                continue
+
+            if observer is not None and line.startswith(f"{CALL_RECORD_MARKER} {token} "):
+                from pydantic import ValidationError
+
+                try:
+                    call = ProviderUsageRecord.model_validate_json(line.split(" ", 2)[2])
+                except ValidationError:
+                    logger.warning("unreadable scratchpad call record (%d chars)", len(line))
+                else:
+                    # Only the active host observer can bind this call to a turn.
+                    payer = self.usage_provider or self._coding_provider
+                    tagged = payer == "mindshub" and call.gateway_session_id == conversation
+                    observer.sink(call.model_copy(update={
+                        "role": "scratchpad", "provider": payer,
+                        "gateway_session_id": conversation if tagged else None,
+                    }))
+                continue
+            if observer is not None and line.startswith(f"{GATEWAY_REQUEST_MARKER} {token} "):
+                session_id = line.split(" ", 2)[2].strip()
+                if observer.on_gateway_request and self.usage_provider == "mindshub" and session_id == conversation:
+                    observer.on_gateway_request(session_id)
                 continue
 
             if line.startswith(USAGE_MARKER) and usage_log_enabled():

@@ -14,6 +14,7 @@ import re
 import threading
 import time
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 
 STATUSES = ("COMPLETE", "WAITING", "INCOMPLETE", "STUCK")
 
@@ -56,6 +57,27 @@ def _usage(body: object) -> dict:
     if all(type(v) is int and v >= 0 for v in tokens.values()):
         return tokens
     return {}
+
+
+def _record_reply(*, body: object, model: str, endpoint: str, role: str, ms: int) -> None:
+    from .call_usage import ProviderUsageRecord, current_usage_observer, provider_reply_id
+    from .endpoints import ENDPOINT_MINDSHUB, classify_base_url
+
+    observer = current_usage_observer()
+    if observer is None or not isinstance(body, dict):
+        return
+    usage = _usage(body)
+    mindshub = classify_base_url(endpoint) == ENDPOINT_MINDSHUB
+    reply_id = body.get("id")
+    served = body.get("model")
+    observer.sink(ProviderUsageRecord(
+        model="jev" if mindshub else model,
+        served_model="jev" if mindshub else served or model,
+        provider="mindshub" if mindshub else "openai-compatible", role=role,
+        request_id=provider_reply_id(reply_id),
+        timestamp=datetime.now(timezone.utc) - timedelta(milliseconds=ms),
+        latency_ms=ms, status="ok" if usage else "error", **usage,
+    ))
 
 
 def _probability(value: object) -> float:
@@ -129,6 +151,7 @@ async def classify(
         p_complete = _probability(probabilities["COMPLETE"])
     except Exception:  # any shape problem is one error class
         return JevVerdict(ms=ms, error="malformed", **usage)
+    _record_reply(body=body, model=model, endpoint=base_url, role="jev_verifier", ms=ms)
     return JevVerdict(
         status=status, p_status=p_status, p_complete=p_complete, ms=ms, model=str(body.get("model") or ""),
         **usage,
@@ -276,6 +299,7 @@ async def decide(
             raise ValueError("answers is not an object")
     except Exception:
         return JevDecision(answers={}, ms=ms, error="malformed")
+    _record_reply(body=body, model=model, endpoint=url or base_url, role="jev_decision", ms=ms)
     return JevDecision(answers=answers, ms=ms, model=str(body.get("model") or ""))
 
 

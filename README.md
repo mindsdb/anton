@@ -239,6 +239,14 @@ ANTON_LANGFUSE_HEADERS=1
 
 ---
 
+## Observe a turn's model usage
+
+A host can wrap a turn in `observe_usage(sink)` from `anton.core.llm.provider`. The sink receives a `ProviderUsageRecord` for each model reply with its timestamp, latency, provider, role, requested and served models, and token counts. Anton uses the provider's reply ID when available and assigns an ID when the provider omits it. Records contain no prompts or reply text.
+
+Scratchpad model calls use the `scratchpad` role. Artifact planning and coding have separate roles. Memory tasks keep the originating observer when they finish after the turn. If a MindsHub stream opens and ends before it reports final usage, the sink receives one `error` record with unknown usage. A reply that reports usage keeps its `ok` record even if Anton later rejects the content. See the [usage record and observer](anton/core/llm/call_usage.py).
+
+---
+
 ## Self-hosted product identity
 
 A host can supply `ChatSessionConfig.deployment_identity` using `DeploymentIdentity(kind="self-hosted", product_name="Acme Cowork")` from `anton.core.llm.identity`. Anton uses that name, identifies MindsHub as the maker, and explains that users access an operator-managed deployment in the browser. The prompt opens with a neutral identity, leaving the configured name in its authoritative PRODUCT block. These facts take precedence over the default product skill. When such a session recalls the `cowork-product` skill, the deployment's precedence rules come ahead of the skill's default facts; without a deployment identity, the skill is recalled unchanged. The product name is 1 to 64 characters, with no leading or trailing whitespace, control or format characters, unpaired surrogates, or line separators. The host must read it from trusted deployment configuration, never from a chat message or a user's preferences.
