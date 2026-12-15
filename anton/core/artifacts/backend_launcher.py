@@ -984,6 +984,8 @@ async def _relaunch_locked(
         inherit_server_env=inherit_server_env,
         workspace_overlay=workspace_overlay,
     )
+    # On a desktop the backend runs under the session's sandbox, which
+    # `_spawn_backend` prepares and wraps it in.
     if seatbelt is not None and preview_directory is not None:
         seatbelt = replace(seatbelt, read_only_dirs=(*seatbelt.read_only_dirs, preview_directory.root))
     log_path = folder / BACKEND_LOG_FILENAME
