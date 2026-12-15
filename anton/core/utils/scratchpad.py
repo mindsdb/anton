@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict
 
 from anton.core.backends.sandbox import cell_sandbox_of, validate_pad_name
+from anton.core.backends.seatbelt import SeatbeltSandbox
 from anton.core.llm.prompts import ANTON_NOTE
 from anton.core.llm.provider import usable_call_id
 from anton.core.settings import UncheckedMode
@@ -1398,6 +1399,10 @@ def _compact_stdout_for_llm(
     return out
 
 
+#: A part format_cell_result writes after [output].
+_LAST_PART_AFTER_OUTPUT = re.compile(r"^\[(?:logs|stderr|error)\]\n", re.MULTILINE)
+
+
 def format_cell_result(cell) -> str:
     """Format a Cell into a tool result string.
 
@@ -1439,3 +1444,24 @@ def format_cell_result(cell) -> str:
     if not parts:
         return "Code executed successfully (no output)."
     return "\n".join(parts)
+
+
+def cell_result_for_model(cell, pad: object) -> str:
+    """``format_cell_result``, with the desktop sandbox's note on a file it refused.
+
+    ``pad`` is the scratchpad that ran ``cell``; only a pad under the desktop
+    sandbox (``seatbelt_sandbox``) gets a note. The note goes in the result's
+    last part. A result that is printed output alone gets it as ``[logs]``,
+    so a host replaying ``[output]`` as what the cell printed leaves it out.
+    """
+    text = format_cell_result(cell)
+    # Read leniently: this only explains a refusal, it enforces nothing.
+    sandbox = getattr(pad, "seatbelt_sandbox", None)
+    if not isinstance(sandbox, SeatbeltSandbox):
+        return text
+    note = sandbox.refusal_note(cell.error or "", cell.stderr or "", cell.stdout or "")
+    if note is None:
+        return text
+    if text.startswith("[output]\n") and not _LAST_PART_AFTER_OUTPUT.search(text):
+        return f"{text}\n[logs]\n{note}"
+    return f"{text}\n{note}"
