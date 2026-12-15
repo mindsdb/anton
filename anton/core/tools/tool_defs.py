@@ -188,8 +188,10 @@ def lean_tool_description(tool: dict, tools: dict[str, dict]) -> str | None:
                  + (", and launches fullstack backends" if fullstack else "") + ". Do not fetch its data first"
                  + (" or call create_artifact" if single else "") + ". Follow the instruction in its result.")
         if editor:
-            text += (" Pass an existing slug only to rebuild; for page edits use edit_artifact." if single
-                     else " For page edits to an existing artifact use edit_artifact.")
+            text += (" Pass an existing slug only to rebuild (a whole-page redesign); for page edits use "
+                     "edit_artifact." if single
+                     else " For page edits to an existing artifact use edit_artifact; a whole-page redesign "
+                     "rebuilds here.")
         return text
     if name == "create_artifact":
         direct = "fully specified" in tool["description"]

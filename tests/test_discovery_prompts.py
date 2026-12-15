@@ -124,6 +124,9 @@ def test_pipeline_system_prompt_maps_each_step_to_its_output():
     for step in ("`gathering`", "`draft_brief`", "`write_prd`", "`tech_spec`"):
         assert step in prompt
     assert "No requirements, no feature lists, no design." in prompt
+    # ...but design the user gives is a fact, and it reaches the builder.
+    assert "Design the user GIVES is a fact" in prompt
+    assert "reference site or screenshot" in prompt
 
 
 def test_call_kickoff_says_when_nothing_is_connected():
