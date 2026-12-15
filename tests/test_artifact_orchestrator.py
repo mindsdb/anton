@@ -2801,7 +2801,7 @@ def _emitted_step_outcomes():
 
 
 @pytest.mark.parametrize("outcome", sorted(_emitted_step_outcomes() - {
-    "done", "fallback", "no_but_trying", "nothing_missing", "ok", "skipped", "yes",
+    "applied", "differs", "done", "fallback", "no_but_trying", "nothing_missing", "ok", "skipped", "yes",
 }))
 def test_every_failed_outcome_keeps_its_detail_in_the_result(tmp_path: Path, outcome):
     st = _state(tmp_path, artifact_type="html-app")
