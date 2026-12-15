@@ -20,7 +20,6 @@ from anton.core.llm.provider import usable_call_id
 from anton.core.settings import UncheckedMode
 from anton.core.tools.registry import ToolOutcome
 from anton.core.utils.quoting import code_span as _code_span
-from anton.core.utils.quoting import shown_path as _shown_path
 from anton.core.utils.write_check import (
     PACKAGE_FILE_SUFFIXES,
     CellWrites,
@@ -303,6 +302,16 @@ def _fence(text: str) -> str:
     if "```" not in text:
         return "```\n" + text + "\n```"
     return "~~~\n" + _TILDE_RUN.sub(lambda m: "\u200b".join(m.group()), text) + "\n~~~"
+
+
+def _shown_path(path: str) -> str:
+    """`path` as the card and the refusal name it: as written, or as Python
+    writes it, in quotes, when it holds a character that doesn't show as
+    itself (a line break, a tab, a text direction override, a zero-width
+    space) or a backslash, or starts with a quote."""
+    if path.isprintable() and "\\" not in path and not path.startswith(("'", '"')):
+        return path
+    return repr(path)
 
 
 def _script_span(name: str) -> str:

@@ -21,6 +21,7 @@ from anton.core.backends.sandbox import cell_sandbox_of, read_policy_of
 from anton.core.backends.seatbelt import (
     CACHE_ENV,
     READ_REFUSED_NOTE,
+    _quoted,
     WRITE_REFUSED_NOTE,
     SeatbeltSandbox,
     SeatbeltUnavailable,
@@ -33,8 +34,8 @@ darwin = pytest.mark.skipif(sys.platform != "darwin", reason="Seatbelt is macOS 
 
 
 def _shown(path) -> str:
-    """How a note names an ordinary path: as written, in one pair of backticks."""
-    return f"`{path}`"
+    """How a note names a path; pinned by the hard-coded cases in test_seatbelt.py."""
+    return _quoted(path)
 
 
 @pytest.fixture
@@ -297,7 +298,44 @@ def test_a_real_name_with_an_unusual_space_still_gets_the_note(layout, name):
     """Every macOS screenshot has a narrow space before AM or PM; its refusal must still be explained."""
     refused = layout.home / "projects" / "q" / name
     note = layout.sandbox.refusal_note(_errno1(refused))
-    assert note == READ_REFUSED_NOTE.format(path=f"`{str(refused)!r}`")
+    assert note == READ_REFUSED_NOTE.format(path=f"`{refused}`")
+
+
+@pytest.mark.parametrize(
+    ("path", "shown"),
+    [
+        ("C:\\Users\\me\\Desktop\\report.csv", "`C:\\Users\\me\\Desktop\\report.csv`"),
+        ("/Users/me/Desktop/Screenshot 2026-12-15 at 10.00.00\u202fPM.png",
+         "`/Users/me/Desktop/Screenshot 2026-12-15 at 10.00.00\u202fPM.png`"),
+        ("/Users/me/team \U0001f469\u200d\U0001f4bb\u200b.csv", "`/Users/me/team \U0001f469\u200d\U0001f4bb\u200b.csv`"),
+        ("/x\ny", "`/x\\x0ay`"),
+        ("/x\x1b[2J", "`/x\\x1b[2J`"),
+        ("/x\u2028y\u2029z", "`/x\\u2028y\\u2029z`"),
+        ("/caf\udce9.csv", "`/caf\\udce9.csv`"),
+        ("/a\u202ecod.exe", "`/a\\u202ecod.exe`"),
+        ("/a\u061cb\u2066c\u200fd", "`/a\\u061cb\\u2066c\\u200fd`"),
+        ("/a`b", "``/a`b``"),
+    ],
+    ids=["windows", "screenshot", "joiners-kept", "line-break", "control", "separators", "lone-surrogate",
+         "direction-override", "direction-marks", "backtick"],
+)
+def test_a_note_writes_the_path_as_the_platform_does(path, shown):
+    """As Explorer, Finder and coreutils show a path; only what hides or reorders text is escaped."""
+    assert _quoted(path) == shown
+
+
+def test_a_windows_refusal_is_quoted_as_windows_writes_it(layout, monkeypatch):
+    """On any platform, so macOS CI catches a Windows quoting mistake. Off Windows the
+    policy can't place a ``C:\\`` path, so only the quoting is checked, not which note."""
+    import ntpath
+
+    import anton.core.backends.seatbelt as seatbelt_module
+
+    monkeypatch.setattr(seatbelt_module.os, "path", ntpath)
+    note = layout.sandbox.refusal_note("PermissionError: [WinError 5] Access is denied: 'C:\\\\Users\\\\me\\\\r.csv'")
+    assert note is not None
+    assert "`C:\\Users\\me\\r.csv`" in note
+    assert "\\\\" not in note
 
 
 # ── real runs on macOS ───────────────────────────────────────────────────────
@@ -1105,20 +1143,30 @@ async def test_a_real_refusal_names_the_file_and_what_works(layout):
 
 
 @darwin
-async def test_a_real_move_into_another_project_gets_the_note(layout):
+@pytest.mark.parametrize("call", ["os.rename", "os.replace"])
+@pytest.mark.parametrize("into", ["another-project", "outside"])
+async def test_a_real_move_names_its_refused_destination(layout, call, into):
+    """The error names the project copy first; the note must name where the move was going."""
     from anton.core.backends.local import LocalScratchpadRuntime
 
-    other_project = layout.home / "projects" / "q"
-    other_project.mkdir(parents=True)
+    if into == "another-project":
+        folder = layout.home / "projects" / "q"
+        folder.mkdir(parents=True)
+    else:
+        folder = layout.other
     pad = LocalScratchpadRuntime(
         "seatbelt-move", coding_provider="openai", coding_model="", coding_api_key="", coding_base_url="",
         workspace_path=layout.project, seatbelt_sandbox=layout.sandbox,
     )
     await pad.start()
     try:
-        target = str(other_project / "data.csv")
-        cell = await pad.execute(f"import os; os.rename({str(layout.project / 'data.csv')!r}, {target!r})")
+        target = str(folder / "data.csv")
+        cell = await pad.execute(f"import os; {call}({str(layout.project / 'data.csv')!r}, {target!r})")
         assert cell.error and "Operation not permitted" in cell.error
-        assert layout.sandbox.refusal_note(cell.error) == READ_REFUSED_NOTE.format(path=_shown(target))
+        note = layout.sandbox.refusal_note(cell.error)
+        if into == "another-project":
+            assert note == READ_REFUSED_NOTE.format(path=_shown(target))
+        else:
+            assert note == WRITE_REFUSED_NOTE.format(path=_shown(target), project=_shown(layout.sandbox.project_dir))
     finally:
         await pad.close()

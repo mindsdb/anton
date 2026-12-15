@@ -46,11 +46,12 @@ import ast
 import os
 import re
 import sys
+import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from anton.core.utils.quoting import code_span, shown_path
+from anton.core.utils.quoting import code_span
 
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 
@@ -144,10 +145,30 @@ def _refused_paths(texts: Iterable[str]) -> list[str]:
     return paths
 
 
+#: Characters a note writes as an escape instead of as themselves: controls
+#: and lone surrogates (which no JSON request body can carry), line and
+#: paragraph separators, and Unicode's Bidi_Control set, which can make text
+#: display in another order than it is ("Trojan Source").
+_ESCAPED_CATEGORIES = frozenset({"Cc", "Cs", "Zl", "Zp"})
+_BIDI_CONTROLS = frozenset(
+    "\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
+)
+
+
+def _escaped(char: str) -> str:
+    """``char`` as a note writes it: itself, or ``\\xXX`` / ``\\uXXXX`` when it would hide or reorder text."""
+    if unicodedata.category(char) not in _ESCAPED_CATEGORIES and char not in _BIDI_CONTROLS:
+        return char
+    code = ord(char)
+    return f"\\x{code:02x}" if code < 0x100 else f"\\u{code:04x}"
+
+
 def _quoted(path: str | Path) -> str:
-    """``path`` as a note names it: in a code span nothing inside can end,
-    with a character that doesn't show as itself written as Python would."""
-    return code_span(shown_path(str(path)))
+    """``path`` as a note names it: as the platform writes it (Windows
+    backslashes single, every space and emoji joiner kept), with only the
+    characters ``_escaped`` names written as escapes, in a code span nothing
+    inside can end."""
+    return code_span("".join(_escaped(char) for char in str(path)))
 
 
 class SeatbeltUnavailable(RuntimeError):

@@ -9,6 +9,8 @@ and the streaming turn's tool result.
 
 from __future__ import annotations
 
+import json
+
 import re
 import sys
 from pathlib import Path
@@ -20,6 +22,7 @@ import pytest
 from anton.core.backends.base import Cell
 from anton.core.backends.seatbelt import (
     READ_REFUSED_NOTE,
+    _quoted,
     WRITE_REFUSED_NOTE,
     SeatbeltSandbox,
 )
@@ -29,8 +32,8 @@ from tests.conftest import make_mock_llm
 
 
 def _shown(path) -> str:
-    """How a note names an ordinary path: as written, in one pair of backticks."""
-    return f"`{path}`"
+    """How a note names a path; pinned by the hard-coded cases in test_seatbelt.py."""
+    return _quoted(path)
 
 darwin = pytest.mark.skipif(sys.platform != "darwin", reason="Seatbelt is macOS only")
 
@@ -94,6 +97,15 @@ def test_a_refused_write_gets_its_note_in_the_last_part(layout):
     assert result == f"{format_cell_result(cell)}\n{note}"
     labels = [m.group(0) for m in _COWORK_SERVER_PARTS.finditer(result)]
     assert labels == ["[output]\n", "[stderr]\n", "[error]\n"]
+
+
+def test_a_name_with_a_lone_surrogate_gets_a_note_the_provider_can_send(layout):
+    """A name from non-UTF-8 bytes decodes to a lone surrogate; raw in the note, no JSON body can carry it."""
+    refused = layout.sibling_file.parent / "caf\udce9.csv"
+    cell = Cell(code="x", stdout="", stderr="", error=_refused(refused))
+    result = cell_result_for_model(cell, SimpleNamespace(seatbelt_sandbox=layout.sandbox))
+    assert "caf\\udce9.csv" in result.split("[error]\n", 1)[1].splitlines()[-1]
+    json.dumps({"content": result}, ensure_ascii=False).encode("utf-8")
 
 
 @pytest.mark.parametrize("pad", [SimpleNamespace(), MagicMock(), SimpleNamespace(seatbelt_sandbox=None)],

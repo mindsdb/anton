@@ -22,6 +22,7 @@ from anton.core.backends import appcontainer
 from anton.core.backends.appcontainer import AppContainerSandbox
 from anton.core.backends.seatbelt import (
     READ_REFUSED_NOTE,
+    _quoted,
     SeatbeltSandbox,
     SeatbeltUnavailable,
     seatbelt_of,
@@ -29,8 +30,8 @@ from anton.core.backends.seatbelt import (
 
 
 def _shown(path) -> str:
-    """How a note names an ordinary path: as written, in one pair of backticks."""
-    return f"`{path}`"
+    """How a note names a path; pinned by the hard-coded cases in test_seatbelt.py."""
+    return _quoted(path)
 
 windows = pytest.mark.skipif(sys.platform != "win32", reason="AppContainer is Windows only")
 
