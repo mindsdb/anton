@@ -260,6 +260,9 @@ async def test_handler_forwards_primary_to_generate(monkeypatch, tmp_path):
         def folder_for(self, slug):
             return tmp_path
 
+        def is_read_only(self, slug):
+            return False
+
     monkeypatch.setattr(th, "resolve_artifact_store", lambda session: _Store())
 
     _, out = await _collect(
@@ -945,6 +948,9 @@ async def test_handler_forwards_attachments_to_generate(monkeypatch, tmp_path):
         def folder_for(self, slug):
             return tmp_path
 
+        def is_read_only(self, slug):
+            return False
+
     monkeypatch.setattr(th, "resolve_artifact_store", lambda session: _Store())
 
     await _collect(
@@ -978,6 +984,9 @@ async def test_handler_accepts_a_single_attachment_path_as_a_string(monkeypatch,
 
         def folder_for(self, slug):
             return tmp_path
+
+        def is_read_only(self, slug):
+            return False
 
     monkeypatch.setattr(th, "resolve_artifact_store", lambda session: _Store())
     await _collect(

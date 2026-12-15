@@ -49,6 +49,7 @@ from urllib.parse import quote
 
 from anton.core.artifacts.file_io import artifact_io_paths
 from anton.core.artifacts.render_check import MAX_PAGE_BYTES
+from anton.core.artifacts.staging import owned_artifact_roots
 from anton.core.tools import file_access
 from anton.utils.nofollow import make_dirs_nofollow, read_bytes_nofollow, replace_bytes_nofollow
 
@@ -173,6 +174,14 @@ def attachment_roots(*, session: object) -> file_access.ReadRoots | None:
     if not isinstance(getattr(getattr(session, "_workspace", None), "base", None), Path):
         return None
     return file_access.read_roots(session=session)
+
+
+def owned_attachment_roots(roots: file_access.ReadRoots | None, session: object) -> tuple[Path, ...]:
+    """anton's folders an attachment may come from: those the read tools read
+    (`roots.owned`), and the artifact folders anton manages for the session,
+    a staging turn's staging folder among them (`owned_artifact_roots`)."""
+    read = roots.owned if roots is not None else ()
+    return tuple(dict.fromkeys((*read, *owned_artifact_roots(session))))
 
 
 def _inside_owned_root(resolved: Path, owned_roots: Sequence[Path], policy: ReadPolicy | None) -> bool:

@@ -122,3 +122,13 @@ def test_the_lean_texts_follow_the_registered_variant_of_select_path_connect_and
 def test_the_lean_scratchpad_keeps_the_call_shapes_of_its_llm_helpers():
     text = lean_scratchpad_description()
     assert "system=" in text and "messages=" in text and "handle_tool=" in text
+
+
+@pytest.mark.parametrize("with_port", [True, False])
+def test_the_short_update_artifact_text_mentions_a_rename(with_port):
+    from anton.core.tools import tool_defs
+    from anton.core.tools.tool_defs import lean_tool_description
+
+    tool = tool_defs.UPDATE_ARTIFACT_METADATA_TOOL if with_port else tool_defs.STATIC_UPDATE_ARTIFACT_METADATA_TOOL
+    dumped = {"name": tool.name, "description": tool.description, "input_schema": tool.input_schema}
+    assert "name" in lean_tool_description(dumped, {tool.name: dumped})

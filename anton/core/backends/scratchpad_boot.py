@@ -16,6 +16,7 @@ from anton.core.backends.wire import (
     CELL_TRACE_MARKER,
     CLASSIFY_ENV,
     ARTIFACTS_ROOT_ENV,
+    ARTIFACTS_STAGING_ENV,
     EXPLAINABILITY_QUERIES_NAME,
     IMAGE_MARKER,
     IMAGE_MODEL_ENV,
@@ -937,18 +938,16 @@ if _scratchpad_model:
 
         def _pad_path(value):
             """A path argument as an absolute path, mapped like the host tool's `_image_path`:
-            `.anton/artifacts/...` under the artifacts root (a cloud pod's mount), else the workspace."""
-            from pathlib import Path as _Path
+            `.anton/artifacts/...` under the artifacts root (a cloud pod's mount), or in the
+            staging folder for a new artifact staged there, else the workspace."""
+            from anton.core.artifacts.staging import map_pad_path
 
-            text = os.fspath(value)
-            path = _Path(text).expanduser()
-            if path.is_absolute():
-                return path
-            parts = _Path(text.replace("\\", "/")).parts
-            artifacts_root = os.environ.get(ARTIFACTS_ROOT_ENV)
-            if artifacts_root and parts[:2] == (".anton", "artifacts"):
-                return _Path(artifacts_root).joinpath(*parts[2:])
-            return _Path(_resolved_workspace() or os.getcwd()) / path
+            return map_pad_path(
+                os.fspath(value),
+                artifacts_root=os.environ.get(ARTIFACTS_ROOT_ENV),
+                staging_root=os.environ.get(ARTIFACTS_STAGING_ENV),
+                workspace=_resolved_workspace() or os.getcwd(),
+            )
 
         def generate_image(prompt, *, size=None, quality=None, reference_images=None, path=None):
             """Generate one image with the configured image model, save it, return its path.
@@ -987,6 +986,18 @@ if _scratchpad_model:
                     f"not {len(reference_images)}"
                 )
             refs = [_images.load_reference_image(_pad_path(ref)) for ref in reference_images]
+            if path:
+                # Like the tool, refuse a read-only artifact folder before any request is sent.
+                from anton.core.artifacts.staging import folder_is_read_only
+
+                parent = _pad_path(path).parent
+                while not parent.exists() and parent != parent.parent:
+                    parent = parent.parent
+                if folder_is_read_only(parent):
+                    raise RuntimeError(
+                        f"generate_image() refused: {parent} is read-only for you in this turn, so no request "
+                        "was sent. Nothing was written."
+                    )
             api_key = _current_llm_api_key() or _llm_provider_kwargs.get("api_key")
             model = _images.resolve_image_model(
                 os.environ.get(IMAGE_MODEL_ENV) or os.environ.get("ANTON_IMAGE_MODEL"),
@@ -1048,9 +1059,9 @@ if _scratchpad_model:
             # An image artifact of its own, like the tool's: the artifacts
             # folder is the one every host keeps and shows, where a cloud
             # pod's workspace may be a copy nothing syncs back.
-            from anton.core.artifacts.store import ArtifactStore
+            from anton.core.artifacts.staging import pad_artifact_store
 
-            store = ArtifactStore(str(_pad_path(".anton/artifacts")))
+            store = pad_artifact_store(os.environ, workspace=_resolved_workspace() or os.getcwd())
             stem = _images.file_stem(None, prompt)
             title = _images.image_title(None, prompt)
             artifact = store.create(
@@ -1081,7 +1092,8 @@ if _scratchpad_model:
                 from anton.utils.nofollow import rmtree_nofollow
 
                 with contextlib.suppress(OSError, ValueError):
-                    rmtree_nofollow(store.root, directory)
+                    root, _folder = store.root_for(artifact.slug)
+                    rmtree_nofollow(root, directory)
                 raise
             return str(saved.resolve())
 

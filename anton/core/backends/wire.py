@@ -55,6 +55,10 @@ ARTIFACTS_ROOT_ENV = "ANTON_SCRATCHPAD_ARTIFACTS_ROOT"
 # The project's .anton/output folder when the cells run outside the project
 # (a checkout the host assigned), where the reading-files skill saves text.
 OUTPUT_DIR_ENV = "ANTON_SCRATCHPAD_OUTPUT_DIR"
+
+# The conversation's staging folder when a cloud turn creates new artifacts
+# there: `.anton/artifacts/<slug>` of a slug staged there maps into it.
+ARTIFACTS_STAGING_ENV = "ANTON_SCRATCHPAD_ARTIFACTS_STAGING"
 # A cell's stdout limit, and how much more the worker sends for the parent to
 # scrub before it cuts, so a secret across the limit can still match whole.
 MAX_OUTPUT = 10_000

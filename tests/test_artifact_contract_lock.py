@@ -432,6 +432,8 @@ RULES: tuple[Rule, ...] = (
          (("html", "local file that does not exist"),)),
     Rule("errors", "Loaded in a headless browser from the running backend, the page requested a URL that failed: ",
          (("frontend", "a URL that failed"),)),
+    Rule("errors", "Loaded in a headless browser, text was drawn over other text: ",
+         _both(_FRONT_BOTH, "text drawn over other")),
     Rule("warnings", "Loaded in a headless browser, the page rendered no visible text or elements.",
          _both(_FRONT_BOTH, "no visible text")),
     # ── _render_verdict: the render-check service loads the html-app page the

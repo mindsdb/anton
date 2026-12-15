@@ -15,6 +15,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
+from anton.core.artifacts.staging import artifact_staging_root_of
+
 if TYPE_CHECKING:
     from anton.core.backends.sandbox import ReadPolicy
 
@@ -67,6 +69,9 @@ def read_roots(*, session: object) -> ReadRoots:
     artifacts_dir = getattr(workspace, "artifacts_dir", None)
     if isinstance(artifacts_dir, (str, Path)):
         owned.append(Path(artifacts_dir))
+    staging_root = artifact_staging_root_of(session)
+    if staging_root is not None:
+        owned.append(staging_root)
     drafts_root = getattr(session, "_skill_drafts_root", None)
     if isinstance(drafts_root, (str, Path)):
         owned.append(Path(drafts_root))

@@ -524,3 +524,33 @@ async def test_recovery_from_a_fresh_hand_off_needs_the_last_exec_to_have_passed
     state = GenState(session=SimpleNamespace(history=[]), artifact_type="html-app", artifact_path=tmp_path,
                      slug="sites", act_first=True, agent_understanding="Map the sites")
     assert await fast_static.prepare(state) is (not last_exec_failed)
+
+
+async def test_a_rebuild_keeps_data_refreshed_under_the_original_key(tmp_path, monkeypatch):
+    import json
+    from anton.core.tools.generate_artifact import component_page, observed_data, static_gathering
+
+    old = {"rows": [{"amount": 1}]}
+    fresh = {"rows": [{"amount": 2}]}
+    key = observed_data.identity(old)
+    page = ('<!doctype html><html lang="en"><head><meta name="viewport" content="width=device-width">'
+            '</head><body>Totals</body></html>')
+    (tmp_path / "index.html").write_text(observed_data.bind(page, {key: fresh}))
+    (tmp_path / "observed-data.json").write_text(json.dumps(fresh))
+    calls = []
+
+    async def stream(**kwargs):
+        calls.append(kwargs)
+        yield StreamComplete(LLMResponse(content=component_page.FALLBACK if len(calls) == 1 else page))
+
+    session = SimpleNamespace(_llm=SimpleNamespace(code_stream=stream), history=[])
+    state = GenState(session=session, artifact_type="html-app", artifact_path=tmp_path,
+                     slug="totals", act_first=True, agent_understanding="Change the heading")
+    state.handoff_before = static_gathering.fingerprint(tmp_path)
+    monkeypatch.setattr(fast_static.verifiers, "verify_frontend_live",
+                        lambda *args, **kwargs: BrowserCheck(status="passed"))
+    result = await fast_static.run(state)
+    assert isinstance(result, dict), result
+    assert result["status"] == "generated"
+    html = (tmp_path / "index.html").read_text()
+    assert observed_data.previous_data(html, observed_data.read_handoff(tmp_path)) == {key: fresh}

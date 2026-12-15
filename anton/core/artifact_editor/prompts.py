@@ -97,6 +97,11 @@ only folder the backend serves. The page calls the backend's /api/ routes; keep 
 - A line like <!-- anton:keep observed-data ... --> stands for the page's embedded source data \
 (window.ARTIFACT_DATA). Keep that line exactly where it is. Read the data through window.ARTIFACT_DATA; never \
 copy, retype or invent data.
+- `anton:keep image <id>` (or `anton:keep embedded-file <id>`) stands for an image or file embedded in the page, \
+for example `<img src="anton:keep image 9c1e77d2">` or `url(anton:keep image 9c1e77d2)`; the real data is put \
+back on save. Keep the placeholder text exactly as it is wherever the image should stay. You may move, resize, \
+restyle or remove the element holding it, or use the same placeholder again to show the image twice, but never \
+invent one or write image data yourself. An image the page doesn't have yet can't be added here.
 - A page compiled from a presentation program shows only the program, between /* cowork-presentation-begin */ \
 and /* cowork-presentation-end */, with <!-- anton:keep presentation-... --> lines for the compiled rest. Edit \
 only the program; keep those lines and both markers exactly. In a CoworkPage program, supported `sections` types \
@@ -242,7 +247,8 @@ HAND_TO_AGENT_TOOL: dict = {
     "name": HAND_TO_AGENT,
     "description": (
         "Hand this request to the analyst agent instead of editing, because it needs something these files "
-        "do not have: data the artifact does not contain, a query, analysis, or an answer rather than a change. "
+        "do not have: data the artifact does not contain, a query, analysis, an answer rather than a change, "
+        "or renaming the artifact itself (its name in the artifact list or on its link). "
         "Every edit made so far is undone. Give the reason in one short sentence the user will read."
     ),
     "input_schema": {
@@ -262,7 +268,8 @@ nobody can query a datasource, fetch new data or run an analysis for you. Data t
 (its embedded data, the values in its files) is yours to use freely: sorting, filtering, grouping, totals, \
 percentages, new tables, charts or controls over that data are edits. When the request needs anything beyond \
 these files (rows, periods, columns or metrics the data does not have, refreshed or re-queried data, another \
-source, an analysis, forecast or explanation of the data, or an answer to a question rather than a change), \
+source, an analysis, forecast or explanation of the data, an answer to a question rather than a change, or \
+renaming the artifact itself, which is its name in the artifact list and on its link, not the page title), \
 call hand_to_agent with the reason instead of editing or replying, and never invent, estimate or hard-code \
 data to make it fit. A short follow-up ("bigger", "undo that", "the other one") refers to the earlier \
 messages shown with the request."""

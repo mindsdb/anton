@@ -1748,7 +1748,7 @@ def _stage_attachments(state: GenState) -> None:
         state.attachments,
         state.artifact_path,
         static=bool(state.is_fullstack),
-        owned_roots=roots.owned if roots is not None else (),
+        owned_roots=attachments.owned_attachment_roots(roots, state.session),
         policy=read_policy_of(getattr(state.session, "_scratchpads", None)),
     )
     for rel in written:

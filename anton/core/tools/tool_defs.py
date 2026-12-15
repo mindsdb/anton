@@ -160,8 +160,9 @@ LEAN_TOOL_DESCRIPTIONS = {
     "list_artifacts": "List workspace artifacts, newest first (`match` for full record).",
     "launch_backend": "Start/restart a hand-built backend (`build-fullstack-backend`; not needed after generate_artifact).",
     "edit_artifact": (
-        "Edit an existing artifact in place (restyle/relabel/filter/sort/chart, figure-verification "
-        "note, bug/browser fix). Use instead of scratchpad or generate_artifact (unless rebuilding)."
+        "Change an artifact’s layout or behavior (restyle/relabel/filter/sort/chart, figure-verification "
+        "note, bug/browser fix). Use instead of scratchpad or generate_artifact (unless rebuilding). "
+        "Rename with update_artifact(name=...). Not for data refreshes: use the `refresh-artifact-data` skill."
     ),
     "connect_new_datasource": "Save user-pasted credentials via known_variables; use via DS_<ENGINE>_<NAME>__<FIELD>.",
     "publish_or_preview": "Check/preview/publish an HTML artifact ('publish' publishes directly when asked).",
@@ -187,8 +188,10 @@ def lean_tool_description(tool: dict, tools: dict[str, dict]) -> str | None:
                  + (", and launches fullstack backends" if fullstack else "") + ". Do not fetch its data first"
                  + (" or call create_artifact" if single else "") + ". Follow the instruction in its result.")
         if editor:
-            text += (" Pass an existing slug only to rebuild; for changes use edit_artifact." if single
-                     else " For changes to an existing artifact use edit_artifact.")
+            text += (" Pass an existing slug only to rebuild (a whole-page redesign); for page edits use "
+                     "edit_artifact." if single
+                     else " For page edits to an existing artifact use edit_artifact; a whole-page redesign "
+                     "rebuilds here.")
         return text
     if name == "create_artifact":
         direct = "fully specified" in tool["description"]
@@ -200,9 +203,9 @@ def lean_tool_description(tool: dict, tools: dict[str, dict]) -> str | None:
                 + (" or build-fullstack-backend" if fullstack else "") + ".")
     if name == "update_artifact":
         if "port" in props:
-            return ("Change an artifact's metadata: its primary file, backend port, or the datasources its "
-                    "backend reads (required for a fullstack app whose backend uses DS_ variables).")
-        return "Change an artifact's metadata: its primary file, or the datasources it reads."
+            return ("Change an artifact's metadata: its name (to rename it), primary file, backend port, or the "
+                    "datasources its backend reads (required for a fullstack app whose backend uses DS_ variables).")
+        return "Change an artifact's metadata: its name (to rename it), primary file, or the datasources it reads."
     if name == "select_path" and "Two modes, chosen by what you pass" in tool["description"]:
         return ("Show the user a file picker and get back an absolute path. Call with just `prompt` and "
                 "`kind` (BROWSE) when the location is unknown or vague, instead of asking the user to type a "
@@ -338,7 +341,9 @@ CREATE_ARTIFACT_TOOL = ToolDef(
 UPDATE_ARTIFACT_METADATA_TOOL = ToolDef(
     name="update_artifact",
     description=(
-        "Update artifact metadata (pass only changed fields): `primary` ('' clears), "
+        "Update artifact metadata (pass only changed fields): `name` (display name in the Artifacts "
+        "list and on shared links; the slug and link stay; to rename an artifact set this, editing "
+        "the page `<title>` does not rename it), `primary` ('' clears), "
         "`port` (fullstack TCP port), `datasources` (full list of `DS_*` vault slugs; "
         "`[]` clears), `display` (`inline`/`widget`/`card`; to keep or share a widget, set `inline`)."
     ),
@@ -346,6 +351,7 @@ UPDATE_ARTIFACT_METADATA_TOOL = ToolDef(
         "type": "object",
         "properties": {
             "slug": {"type": "string", "description": "Artifact slug."},
+            "name": {"type": "string", "description": "New display name (slug and link stay)."},
             "primary": {"type": "string", "description": "Entry-point path ('' clears)."},
             "port": {"type": "integer", "description": "Backend port."},
             "datasources": {
@@ -669,6 +675,30 @@ GENERATE_ARTIFACT_TOOL = _single_call(GENERATE_ARTIFACT_TOOL)
 STATIC_GENERATE_ARTIFACT_TOOL = _single_call(STATIC_GENERATE_ARTIFACT_TOOL)
 CREATE_ARTIFACT_TOOL = _registration_only(CREATE_ARTIFACT_TOOL)
 STATIC_CREATE_ARTIFACT_TOOL = _registration_only(STATIC_CREATE_ARTIFACT_TOOL)
+
+_NO_LAUNCH_AFTER_GENERATE = "\nDo NOT call `launch_backend`"
+
+
+def published_apps_generate_tool(tool: ToolDef) -> ToolDef:
+    """A fullstack `generate_artifact` variant where the user cannot open a backend the session
+    starts (`ChatSessionConfig.app_backends_reachable` is False): `launch_backend` is not offered
+    there, so no text names it, and the app reaches the user through its published preview."""
+    prompt = tool.prompt
+    if prompt and _NO_LAUNCH_AFTER_GENERATE in prompt:
+        prompt = cut_spans(prompt, (_NO_LAUNCH_AFTER_GENERATE, None, ""))
+    return replace(
+        tool,
+        description=cut_spans(
+            tool.description,
+            (
+                " launches and health-checks `/api/health` (do NOT call `launch_backend` afterwards)",
+                ".",
+                " checks that the backend answers `/api/health`; the user opens the app in the "
+                "artifact card's preview once it is published after the turn",
+            ),
+        ),
+        prompt=prompt,
+    )
 
 
 def without_display(tool: ToolDef) -> ToolDef:

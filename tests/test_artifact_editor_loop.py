@@ -586,6 +586,20 @@ async def test_preview_checker_times_out_to_unverified(app):
     assert result.status == "unverified"
 
 
+async def test_preview_checker_for_a_staged_artifact_is_unverified_without_asking(app):
+    ws = ArtifactWorkspace(app, kind="html-app")
+    asked = []
+
+    async def ask(slug, timeout):
+        asked.append(slug)
+        return {"status": "passed", "errors": [], "ms": 1}
+
+    result = await PreviewChecker(ask, slug="sales", staged=True).check(ws, ["index.html"])
+
+    assert (result.status, result.channel, result.note) == ("unverified", "preview", "new artifact, visible after the turn")
+    assert asked == []
+
+
 async def test_static_only_chain_is_unverified_never_passed(app):
     ws = ArtifactWorkspace(app, kind="html-app")
     result = await ChainChecker([StaticChecker(node=None)]).check(ws, ["index.html"])
