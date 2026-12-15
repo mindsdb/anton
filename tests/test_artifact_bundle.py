@@ -1,0 +1,298 @@
+"""The HTML artifact bundle (ENG-5509): which files of a folder travel with its page."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import os
+import sys
+import zipfile
+from pathlib import Path
+
+import pytest
+
+from anton.core.artifacts import bundle as bundle_mod
+from anton.core.artifacts.bundle import (
+    BundleError,
+    BundleRefused,
+    BundleTooLarge,
+    bundle_files,
+    is_bundle_path,
+    media_type_for,
+    multi_file_artifacts_enabled,
+    read_bundle_file,
+    write_bundle_zip,
+)
+from anton.core.backends.sandbox import CellSandbox
+
+posix_only = pytest.mark.skipif(sys.platform == "win32", reason="links and modes differ on Windows")
+
+
+def _write(folder: Path, rel: str, data: bytes | str = b"x") -> Path:
+    path = folder / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if isinstance(data, str):
+        data = data.encode()
+    path.write_bytes(data)
+    return path
+
+
+@pytest.fixture
+def site(tmp_path: Path) -> Path:
+    folder = tmp_path / "artifact"
+    _write(folder, "index.html", "<img src='assets/logo.png'>")
+    _write(folder, "assets/logo.png", b"\x89PNG")
+    _write(folder, "styles/site.css", "body{}")
+    _write(folder, "data/observed.json", "{}")
+    _write(folder, "data/observed.js", "window.ARTIFACT_DATA = {};\n")
+    return folder
+
+
+# ── the path rules ────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "index.html", "assets/logo.png", "data/observed.js", "styles/a.b.css", "Fonts/X.WOFF2",
+        "deep/er/still/ok.svg", "notes.md", "rows.csv",
+    ],
+)
+def test_bundle_paths_accepted(path):
+    assert is_bundle_path(path)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "", "/etc/passwd.txt", "../x.html", "a/../b.html", "./index.html", "a//b.css", "a/./b.css",
+        "a\\b.css", "C:/x.css", "c:x.css", "a\x00.css", "a\nb.css", "a\x7f.css", "assets/",
+        ".env", ".env.js", "assets/.hidden.png", ".git/config.txt", "node/.cache/x.js",
+        "backend.py", "app.exe", "x.html.py", "x", "secret.pem", "trailing.css.", "space.css ",
+        # anton's own files, at the top of the folder, in any case
+        "metadata.json", "README.md", "Readme.MD", "prd.md", "spec.md", "openapi.json", "discovery.json",
+        "observed-data.json", "presentation-program.js", "state.json", "snapshot.json",
+        ".published.json", ".revisions/r1/index.html", "__pycache__/x.js",
+    ],
+)
+def test_bundle_paths_refused(path):
+    assert not is_bundle_path(path)
+
+
+def test_internal_names_below_the_top_are_content():
+    assert is_bundle_path("docs/README.md")
+    assert is_bundle_path("data/state.json")
+
+
+def test_media_types():
+    assert media_type_for("a/b.HTML") == "text/html"
+    assert media_type_for("x.js") == "text/javascript"
+    assert media_type_for("x.svg") == "image/svg+xml"
+    assert media_type_for("x.woff2") == "font/woff2"
+    assert media_type_for("x.bin") == "application/octet-stream"
+
+
+# ── listing ───────────────────────────────────────────────────────────
+
+
+def test_lists_primary_first_then_sorted(site):
+    files = bundle_files(site, primary="index.html")
+    assert [f.path for f in files] == [
+        "index.html", "assets/logo.png", "data/observed.js", "data/observed.json", "styles/site.css",
+    ]
+    logo = files[1]
+    assert logo.size == 4
+    assert logo.sha256 == hashlib.sha256(b"\x89PNG").hexdigest()
+    assert logo.media_type == "image/png"
+
+
+def test_single_file_page_is_a_bundle_of_one(tmp_path):
+    _write(tmp_path, "index.html", "<p>hi")
+    _write(tmp_path, "metadata.json", "{}")
+    _write(tmp_path, "README.md", "# r")
+    assert [f.path for f in bundle_files(tmp_path, primary="index.html")] == ["index.html"]
+
+
+def test_dot_files_internal_files_and_off_list_suffixes_are_left_out(site):
+    for rel in (
+        ".env", ".git/HEAD.txt", "assets/.secret.json", ".revisions/r1/index.html", ".published.json",
+        "metadata.json", "README.md", "prd.md", "discovery.json", "observed-data.json",
+        "presentation-program.js", "state.json", "snapshot.json", "backend.py", "key.pem",
+        "__pycache__/m.js", "notes.docx",
+    ):
+        _write(site, rel, "SECRET")
+    paths = [f.path for f in bundle_files(site, primary="index.html")]
+    assert paths == ["index.html", "assets/logo.png", "data/observed.js", "data/observed.json", "styles/site.css"]
+
+
+@posix_only
+def test_symlinked_file_is_never_listed_or_read(site, tmp_path):
+    outside = _write(tmp_path, "outside/secret.txt", "TOP SECRET")
+    (site / "assets" / "leak.txt").symlink_to(outside)
+    assert "assets/leak.txt" not in [f.path for f in bundle_files(site, primary="index.html")]
+    with pytest.raises(OSError):
+        read_bundle_file(site, "assets/leak.txt")
+
+
+@posix_only
+def test_symlinked_folder_is_never_walked_or_read(site, tmp_path):
+    outside = tmp_path / "outside"
+    _write(outside, "secret.txt", "TOP SECRET")
+    (site / "linked").symlink_to(outside, target_is_directory=True)
+    assert not any(f.path.startswith("linked/") for f in bundle_files(site, primary="index.html"))
+    with pytest.raises(OSError):
+        read_bundle_file(site, "linked/secret.txt")
+
+
+@posix_only
+def test_symlinked_primary_is_refused(tmp_path):
+    folder = tmp_path / "a"
+    folder.mkdir()
+    target = _write(tmp_path, "real.html", "<p>")
+    (folder / "index.html").symlink_to(target)
+    with pytest.raises(BundleRefused):
+        bundle_files(folder, primary="index.html")
+
+
+@posix_only
+def test_hard_linked_file_is_left_out(site, tmp_path):
+    other = _write(tmp_path, "someone-elses.txt", "theirs")
+    os.link(other, site / "hard.txt")
+    assert "hard.txt" not in [f.path for f in bundle_files(site, primary="index.html")]
+
+
+@posix_only
+def test_fifo_is_left_out(site):
+    os.mkfifo(site / "pipe.txt")
+    assert "pipe.txt" not in [f.path for f in bundle_files(site, primary="index.html")]
+
+
+def test_missing_or_bad_primary_is_refused(site):
+    with pytest.raises(BundleRefused):
+        bundle_files(site, primary="missing.html")
+    with pytest.raises(BundleRefused):
+        bundle_files(site, primary="../index.html")
+    with pytest.raises(BundleRefused):
+        bundle_files(site, primary="metadata.json")
+
+
+def test_one_file_over_the_cap_raises(site, monkeypatch):
+    monkeypatch.setattr(bundle_mod, "MAX_FILE_BYTES", 10)
+    _write(site, "assets/big.png", b"x" * 11)
+    with pytest.raises(BundleTooLarge):
+        bundle_files(site, primary="index.html")
+
+
+def test_total_over_the_cap_raises(site, monkeypatch):
+    monkeypatch.setattr(bundle_mod, "MAX_TOTAL_BYTES", 40)
+    _write(site, "assets/a.png", b"x" * 30)
+    with pytest.raises(BundleTooLarge):
+        bundle_files(site, primary="index.html")
+
+
+def test_file_count_over_the_cap_raises(site, monkeypatch):
+    monkeypatch.setattr(bundle_mod, "MAX_FILES", 5)
+    _write(site, "assets/sixth.png")
+    with pytest.raises(BundleTooLarge):
+        bundle_files(site, primary="index.html")
+
+
+def test_too_large_is_a_bundle_error(site, monkeypatch):
+    monkeypatch.setattr(bundle_mod, "MAX_FILES", 1)
+    with pytest.raises(BundleError):
+        bundle_files(site, primary="index.html")
+
+
+def test_policy_refuses_a_folder_outside_the_grants(site, tmp_path):
+    root = (tmp_path / "grants").resolve()
+    grants = {key: root / key for key in ("project_dir", "home_dir", "tmp_dir")}
+    for grant in grants.values():
+        grant.mkdir(parents=True)
+    policy = CellSandbox(**grants, user_name="artist")
+    with pytest.raises(BundleRefused):
+        bundle_files(site, primary="index.html", policy=policy)
+    inside = grants["project_dir"] / "artifact"
+    _write(inside, "index.html", "<p>")
+    _write(inside, "assets/a.png", b"a")
+    assert [f.path for f in bundle_files(inside, primary="index.html", policy=policy)] == [
+        "index.html", "assets/a.png",
+    ]
+    assert read_bundle_file(inside, "assets/a.png", policy=policy) == b"a"
+
+
+# ── reading ───────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("rel", ["../outside.txt", "/etc/hosts.txt", ".env", "metadata.json", "a\\b.css"])
+def test_read_refuses_paths_off_the_rules(site, rel):
+    with pytest.raises(BundleRefused):
+        read_bundle_file(site, rel)
+
+
+def test_read_respects_the_limit(site):
+    assert read_bundle_file(site, "styles/site.css") == b"body{}"
+    with pytest.raises(BundleTooLarge):
+        read_bundle_file(site, "styles/site.css", limit=3)
+
+
+def test_read_missing_file_is_an_os_error(site):
+    with pytest.raises(FileNotFoundError):
+        read_bundle_file(site, "assets/none.png")
+
+
+# ── the zip ───────────────────────────────────────────────────────────
+
+
+def test_zip_is_deterministic_and_named_from_the_bundle(site):
+    first, second = io.BytesIO(), io.BytesIO()
+    files = write_bundle_zip(site, first, primary="index.html")
+    os.utime(site / "styles" / "site.css", (1_000_000, 1_000_000))
+    write_bundle_zip(site, second, primary="index.html")
+    assert first.getvalue() == second.getvalue()
+    with zipfile.ZipFile(io.BytesIO(first.getvalue())) as zf:
+        infos = zf.infolist()
+        assert [i.filename for i in infos] == sorted(f.path for f in files)
+        for info in infos:
+            assert info.date_time == (1980, 1, 1, 0, 0, 0)
+            assert (info.external_attr >> 16) & 0o777 == 0o644
+            assert is_bundle_path(info.filename)
+        assert zf.read("assets/logo.png") == b"\x89PNG"
+
+
+def test_zip_leaves_out_what_the_bundle_leaves_out(site):
+    _write(site, ".env", "KEY=1")
+    _write(site, "metadata.json", "{}")
+    out = io.BytesIO()
+    write_bundle_zip(site, out, primary="index.html")
+    names = zipfile.ZipFile(io.BytesIO(out.getvalue())).namelist()
+    assert ".env" not in names and "metadata.json" not in names
+
+
+def test_zip_over_a_cap_writes_nothing(site, monkeypatch):
+    monkeypatch.setattr(bundle_mod, "MAX_FILES", 2)
+    out = io.BytesIO()
+    with pytest.raises(BundleTooLarge):
+        write_bundle_zip(site, out, primary="index.html")
+    assert out.getvalue() == b""
+
+
+# ── the flag ──────────────────────────────────────────────────────────
+
+
+def test_flag_reads_from_settings_or_session():
+    from types import SimpleNamespace
+
+    from anton.config.settings import AntonSettings
+
+    assert AntonSettings.model_fields["multi_file_artifacts"].default is False
+    assert multi_file_artifacts_enabled(SimpleNamespace(multi_file_artifacts=True))
+    assert multi_file_artifacts_enabled(SimpleNamespace(_settings=SimpleNamespace(multi_file_artifacts=True)))
+    assert not multi_file_artifacts_enabled(SimpleNamespace(_settings=None))
+    assert not multi_file_artifacts_enabled(object())
+
+
+def test_flag_from_the_environment(monkeypatch):
+    from anton.config.settings import AntonSettings
+
+    monkeypatch.setenv("ANTON_MULTI_FILE_ARTIFACTS", "true")
+    assert AntonSettings(_env_file=None).multi_file_artifacts is True

@@ -1,0 +1,394 @@
+"""An HTML artifact's bundle: its page plus the files next to it (ENG-5509).
+
+An HTML artifact is its folder. Its bundle is the primary page and every file
+in the folder that passes the rules below. Everything that moves an artifact
+somewhere else (the render check, the publisher, a zip download, a version)
+asks this module which files those are, so the answer is the same everywhere.
+cowork-server imports it; the hosting service mirrors the limits.
+
+The rules:
+
+- A bundle path is relative, posix, made of plain names: no ``..``, no ``.``
+  or empty component, no absolute path, no backslash, NUL, colon or control
+  character, and no component that starts with a dot (``.env``, ``.git/``).
+- Its suffix is in ``ALLOWED_SUFFIXES`` (pages, styles, scripts, data, images,
+  fonts, text). Anything else is never part of a bundle.
+- Anton's own files are never part of it: the store's housekeeping
+  (``metadata.json``, ``README.md``, ``.published.json``...), the generation
+  inputs (``prd.md``, ``discovery.json``, ``observed-data.json``...) and the
+  preview's saved page state (``state.json``, ``snapshot.json``), matched at
+  the top of the folder, ignoring case.
+- Only regular files with one link are listed. A symlink (to a file or a
+  folder) is never followed and never listed; a FIFO, a device or a file with
+  another hard link is skipped.
+- Every read is descriptor-relative and opens each component with
+  ``O_NOFOLLOW`` (`anton.utils.nofollow`), so a link swapped in after the
+  listing makes the read fail instead of leading it out of the folder. Under
+  a sandbox ``policy`` the folder must be one the person's own cells may read.
+- Over ``MAX_FILE_BYTES`` for one file, ``MAX_TOTAL_BYTES`` for all of them or
+  ``MAX_FILES`` files, listing raises `BundleTooLarge`: a caller never gets a
+  partial bundle it could mistake for the whole artifact.
+"""
+
+from __future__ import annotations
+
+import errno
+import hashlib
+import os
+import posixpath
+import stat
+import sys
+import zipfile
+from collections.abc import Iterator
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, BinaryIO
+
+from anton.core.artifacts.internal_files import (
+    INLINE_SNAPSHOT_FILENAME,
+    INLINE_STATE_FILENAME,
+    NON_CONTENT_NAMES,
+    is_bytecode_name,
+)
+from anton.utils.nofollow import opened_dir_nofollow
+
+if TYPE_CHECKING:
+    from anton.core.backends.sandbox import ReadPolicy
+
+MAX_FILE_BYTES = 15 * 1024 * 1024
+MAX_TOTAL_BYTES = 50 * 1024 * 1024
+MAX_FILES = 500
+# Folders deeper than this are not walked: no artifact needs them, and a
+# planted folder chain must not cost the walk unbounded descriptors.
+MAX_DEPTH = 16
+
+_MEDIA_TYPES: dict[str, str] = {
+    ".html": "text/html",
+    ".htm": "text/html",
+    ".css": "text/css",
+    ".js": "text/javascript",
+    ".mjs": "text/javascript",
+    ".json": "application/json",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".avif": "image/avif",
+    ".ico": "image/x-icon",
+    ".woff": "font/woff",
+    ".woff2": "font/woff2",
+    ".txt": "text/plain",
+    ".csv": "text/csv",
+    ".md": "text/markdown",
+}
+ALLOWED_SUFFIXES = frozenset(_MEDIA_TYPES)
+# The allowed suffixes whose files are UTF-8 text: what the artifact editor
+# may write and what the publisher scrubs for secrets.
+TEXT_SUFFIXES = frozenset({".html", ".htm", ".css", ".js", ".mjs", ".json", ".svg", ".txt", ".csv", ".md"})
+
+# Top-level names that are anton's, never the artifact's: housekeeping,
+# generation inputs, and the preview's saved state of the page (the person's
+# selections and captured form values, which a published copy must not carry).
+EXCLUDED_TOP_LEVEL = frozenset(
+    name.casefold() for name in (*NON_CONTENT_NAMES, INLINE_STATE_FILENAME, INLINE_SNAPSHOT_FILENAME)
+)
+
+_ZIP_DATE_TIME = (1980, 1, 1, 0, 0, 0)
+_IS_WINDOWS = sys.platform == "win32"
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_CHUNK = 1024 * 1024
+
+
+@dataclass(frozen=True)
+class BundleFile:
+    path: str  # posix, relative to the artifact folder; the primary page comes first
+    size: int
+    sha256: str  # hex
+    media_type: str
+
+
+class BundleError(Exception):
+    """A bundle could not be listed or read."""
+
+
+class BundleTooLarge(BundleError):
+    """The folder holds more than a bundle may carry (one file, all files, or file count)."""
+
+
+class BundleRefused(BundleError):
+    """A path that breaks the bundle rules, or a folder the policy does not let us read."""
+
+
+def media_type_for(path: str) -> str:
+    """The media type to serve ``path`` with; ``application/octet-stream`` off the allowlist."""
+    return _MEDIA_TYPES.get(posixpath.splitext(path)[1].lower(), "application/octet-stream")
+
+
+def is_text_path(path: str) -> bool:
+    """Whether ``path`` has one of the allowed text suffixes."""
+    return posixpath.splitext(path)[1].lower() in TEXT_SUFFIXES
+
+
+def _bad_char(name: str) -> bool:
+    return any(ch in "\\:\x00" or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in name)
+
+
+def is_bundle_path(path: str) -> bool:
+    """Whether ``path`` may name a file of a bundle, by the path rules alone (no disk)."""
+    if not isinstance(path, str) or not path or path.startswith("/") or _bad_char(path):
+        return False
+    parts = path.split("/")
+    for part in parts:
+        if not part or part in (".", "..") or part.startswith(".") or is_bytecode_name(part):
+            return False
+        # Windows drops trailing dots and spaces, which would make two names one file.
+        if part != part.rstrip(". "):
+            return False
+    if parts[0].casefold() in EXCLUDED_TOP_LEVEL:
+        return False
+    return posixpath.splitext(parts[-1])[1].lower() in ALLOWED_SUFFIXES
+
+
+def _folder_parts(folder: Path, policy: ReadPolicy | None) -> tuple[str, tuple[str, ...]]:
+    """The root and components to open ``folder`` by, after the policy approves it."""
+    real = Path(os.path.realpath(folder))
+    if policy is not None and not policy.allows_read(real):
+        raise BundleRefused(f"{real} is outside the files this conversation may read")
+    return real.anchor, real.parts[1:]
+
+
+def _open_child_dir(name: str, dir_fd: int) -> int:
+    return os.open(name, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC, dir_fd=dir_fd)
+
+
+def _open_file_at(name: str, dir_fd: int | None, path: Path | None) -> int:
+    """A read descriptor for a lone regular file, never through a link."""
+    if dir_fd is None:
+        assert path is not None
+        if path.is_symlink():
+            raise OSError(errno.ELOOP, "refused to follow a symlink", str(path))
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    else:
+        fd = os.open(name, os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC, dir_fd=dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", name)
+        if not _IS_WINDOWS and st.st_nlink != 1:
+            raise OSError(errno.EMLINK, "refused a file with another hard link", name)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _walk(folder: Path, policy: ReadPolicy | None) -> Iterator[str]:
+    """Every candidate bundle path below ``folder``: regular, unlinked, passing the rules.
+
+    Prunes dot-folders, anton's top-level folders and links without descending.
+    """
+    root, parts = _folder_parts(folder, policy)
+    with opened_dir_nofollow(root, parts, list_entries=True) as top_fd:
+        if top_fd is None:  # Windows: paths, links skipped by lstat
+            yield from _walk_paths(Path(root, *parts), "", 0)
+            return
+        yield from _walk_fd(os.dup(top_fd), "", 0)
+
+
+def _keep_dir(name: str, prefix: str, depth: int) -> bool:
+    if name.startswith(".") or is_bytecode_name(name) or _bad_char(name) or depth >= MAX_DEPTH:
+        return False
+    return bool(prefix) or name.casefold() not in EXCLUDED_TOP_LEVEL
+
+
+def _walk_fd(dir_fd: int, prefix: str, depth: int) -> Iterator[str]:
+    """Walk an open directory; owns and closes ``dir_fd``."""
+    try:
+        with os.scandir(dir_fd) as it:
+            entries = sorted(it, key=lambda e: e.name)
+        for entry in entries:
+            rel = f"{prefix}{entry.name}"
+            try:
+                st = os.lstat(entry.name, dir_fd=dir_fd)
+            except OSError:
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                if not _keep_dir(entry.name, prefix, depth):
+                    continue
+                try:
+                    child = _open_child_dir(entry.name, dir_fd)
+                except OSError:
+                    continue
+                yield from _walk_fd(child, f"{rel}/", depth + 1)
+            elif stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and is_bundle_path(rel):
+                yield rel
+    finally:
+        os.close(dir_fd)
+
+
+def _walk_paths(directory: Path, prefix: str, depth: int) -> Iterator[str]:
+    try:
+        entries = sorted(directory.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return
+    for entry in entries:
+        rel = f"{prefix}{entry.name}"
+        try:
+            st = entry.lstat()
+        except OSError:
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            continue
+        if stat.S_ISDIR(st.st_mode):
+            if _keep_dir(entry.name, prefix, depth):
+                yield from _walk_paths(entry, f"{rel}/", depth + 1)
+        elif stat.S_ISREG(st.st_mode) and is_bundle_path(rel):
+            yield rel
+
+
+class _OpenFolder:
+    """The artifact folder opened once, for reading bundle files below it without following links."""
+
+    def __init__(self, folder: Path, policy: ReadPolicy | None) -> None:
+        self._root, self._parts = _folder_parts(folder, policy)
+
+    def open(self, rel: str) -> int:
+        if not is_bundle_path(rel):
+            raise BundleRefused(f"{rel!r} is not a bundle path")
+        *dirs, name = rel.split("/")
+        with opened_dir_nofollow(self._root, (*self._parts, *dirs)) as dir_fd:
+            return _open_file_at(name, dir_fd, Path(self._root, *self._parts, *dirs, name))
+
+
+def _read_fd(fd: int, *, limit: int, shown: str) -> bytes:
+    with os.fdopen(fd, "rb") as handle:
+        if os.fstat(handle.fileno()).st_size > limit:
+            raise BundleTooLarge(f"{shown} is over {limit} bytes")
+        data = handle.read(limit + 1)
+    if len(data) > limit:
+        raise BundleTooLarge(f"{shown} is over {limit} bytes")
+    return data
+
+
+def bundle_files(folder: Path, *, primary: str, policy: ReadPolicy | None = None) -> list[BundleFile]:
+    """The bundle of the artifact in ``folder`` whose page is ``primary``, primary first.
+
+    Raises `BundleRefused` when ``primary`` is not a bundle path or not a
+    regular file in the folder (or the policy refuses the folder), and
+    `BundleTooLarge` over any cap. Files that change or vanish while listed
+    are skipped; a file that grows past a cap still raises.
+    """
+    if not is_bundle_path(primary):
+        raise BundleRefused(f"{primary!r} is not a bundle path")
+    opened = _OpenFolder(folder, policy)
+    try:
+        paths = list(_walk(folder, policy))
+    except OSError as exc:
+        raise BundleError(f"could not list {folder}: {exc.strerror or type(exc).__name__}") from exc
+    if primary not in paths:
+        raise BundleRefused(f"{primary} is not a regular file in the artifact folder")
+    if len(paths) > MAX_FILES:
+        raise BundleTooLarge(f"the folder holds {len(paths)} files, over the {MAX_FILES} a bundle may carry")
+    ordered = [primary, *(p for p in paths if p != primary)]
+    out: list[BundleFile] = []
+    total = 0
+    for rel in ordered:
+        try:
+            fd = opened.open(rel)
+        except OSError:
+            if rel == primary:
+                raise BundleRefused(f"{primary} could not be opened") from None
+            continue
+        with os.fdopen(fd, "rb") as handle:
+            size = os.fstat(handle.fileno()).st_size
+            if size > MAX_FILE_BYTES:
+                raise BundleTooLarge(f"{rel} is {size} bytes, over the {MAX_FILE_BYTES} one file may hold")
+            total += size
+            if total > MAX_TOTAL_BYTES:
+                raise BundleTooLarge(f"the bundle is over the {MAX_TOTAL_BYTES} bytes it may hold")
+            digest = hashlib.sha256()
+            read = 0
+            while chunk := handle.read(_CHUNK):
+                read += len(chunk)
+                if read > MAX_FILE_BYTES:
+                    raise BundleTooLarge(f"{rel} is over the {MAX_FILE_BYTES} one file may hold")
+                digest.update(chunk)
+        total += read - size
+        if total > MAX_TOTAL_BYTES:
+            raise BundleTooLarge(f"the bundle is over the {MAX_TOTAL_BYTES} bytes it may hold")
+        out.append(BundleFile(path=rel, size=read, sha256=digest.hexdigest(), media_type=media_type_for(rel)))
+    return out
+
+
+def read_bundle_file(
+    folder: Path, rel: str, *, policy: ReadPolicy | None = None, limit: int = MAX_FILE_BYTES
+) -> bytes:
+    """The bytes of the bundle file ``rel`` in ``folder``.
+
+    Raises `BundleRefused` for a path off the rules, `BundleTooLarge` over
+    ``limit``, OSError when it is not a lone regular file reachable without a
+    link (FileNotFoundError when it is missing).
+    """
+    fd = _OpenFolder(folder, policy).open(rel)
+    return _read_fd(fd, limit=limit, shown=rel)
+
+
+def write_bundle_zip(
+    folder: Path, out: BinaryIO, *, primary: str, policy: ReadPolicy | None = None
+) -> list[BundleFile]:
+    """Write the bundle to ``out`` as a zip and return what went in.
+
+    Deterministic: entries sorted by path, a fixed 1980-01-01 timestamp, mode
+    0644, names taken only from `BundleFile.path`. Nothing is written until
+    the listing has passed every cap; a file that changes between the listing
+    and the zip raises `BundleError`, so the zip never disagrees with the list.
+    """
+    files = bundle_files(folder, primary=primary, policy=policy)
+    opened = _OpenFolder(folder, policy)
+    with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        for entry in sorted(files, key=lambda f: f.path):
+            data = _read_fd(opened.open(entry.path), limit=MAX_FILE_BYTES, shown=entry.path)
+            if hashlib.sha256(data).hexdigest() != entry.sha256:
+                raise BundleError(f"{entry.path} changed while the bundle was being zipped")
+            info = zipfile.ZipInfo(entry.path, date_time=_ZIP_DATE_TIME)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.create_system = 3
+            info.external_attr = (stat.S_IFREG | 0o644) << 16
+            zf.writestr(info, data)
+    return files
+
+
+def multi_file_artifacts_enabled(session_or_settings: object) -> bool:
+    """The `multi_file_artifacts` setting, read from a session's settings or settings themselves.
+
+    False when neither carries it, so a host that never heard of the flag
+    keeps single-file behaviour.
+    """
+    settings = getattr(session_or_settings, "_settings", session_or_settings)
+    return getattr(settings, "multi_file_artifacts", False) is True
+
+
+__all__ = [
+    "ALLOWED_SUFFIXES",
+    "EXCLUDED_TOP_LEVEL",
+    "MAX_FILES",
+    "MAX_FILE_BYTES",
+    "MAX_TOTAL_BYTES",
+    "TEXT_SUFFIXES",
+    "BundleError",
+    "BundleFile",
+    "BundleRefused",
+    "BundleTooLarge",
+    "bundle_files",
+    "is_bundle_path",
+    "is_text_path",
+    "media_type_for",
+    "multi_file_artifacts_enabled",
+    "read_bundle_file",
+    "write_bundle_zip",
+]
