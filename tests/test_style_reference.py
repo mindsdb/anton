@@ -1057,3 +1057,123 @@ def test_a_tampered_reference_record_is_read_safely(tmp_path):
     assert sr.lookup(SimpleNamespace(_workspace=workspace), "../style-x") is None
     (folder / "style.json").write_text(json.dumps({"id": "style-other"}))
     assert sr.lookup(SimpleNamespace(_workspace=workspace), "style-x") is None
+
+
+# ── re-verify of #970: the workspace store behind a planted link (t8.py) ─────
+
+
+def _planted(tmp_path: Path, link_at: str):
+    """A workspace whose `.anton` or `.anton/style-references` is a link to a
+    folder outside it holding a capture and some victims."""
+    outside = tmp_path / "outside"
+    store = outside / "style-references" if link_at == ".anton" else outside
+    (store / "style-x").mkdir(parents=True)
+    (store / "style-x" / "secret.png").write_bytes(PNG + b"SECRET-OUTSIDE-WORKSPACE")
+    (store / "style-x" / "style.json").write_text(json.dumps({
+        "id": "style-x", "url": "https://x/", "assets": [{"name": "secret.png", "role": "logo"}],
+        "screenshot": "secret.png", "screenshot_media_type": "image/png",
+    }))
+    for i in range(8):
+        (store / f"style-victim-{i}").mkdir()
+    ws = tmp_path / "ws"
+    if link_at == ".anton":
+        ws.mkdir()
+        (ws / ".anton").symlink_to(outside)
+    else:
+        (ws / ".anton").mkdir(parents=True)
+        (ws / ".anton" / "style-references").symlink_to(outside)
+    return SimpleNamespace(_workspace=SimpleNamespace(base=ws)), store
+
+
+@pytest.mark.parametrize("link_at", [".anton", "style-references"])
+def test_a_planted_link_never_leads_the_store_outside_the_workspace(tmp_path, link_at):
+    session, store = _planted(tmp_path, link_at)
+    # Nothing is read through the link...
+    assert sr.lookup(session, "style-x") is None
+    # ...nothing is deleted through it...
+    folder = sr.new_reference_folder(session, "style-victim-0")
+    sr._prune(session)
+    sr.remove_folder(session, tmp_path / "ws/.anton/style-references/style-victim-1")
+    assert sorted(p.name for p in store.iterdir()) == sorted(["style-x", *[f"style-victim-{i}" for i in range(8)]])
+    # ...and a capture that cannot use the workspace store gets a temp folder instead.
+    assert not str(folder).startswith(str(tmp_path / "ws"))
+    assert folder.is_dir()
+
+
+def test_a_reference_whose_folder_became_a_link_reads_nothing(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    session = SimpleNamespace(_workspace=SimpleNamespace(base=ws))
+    folder = sr.new_reference_folder(session, "style-acme")
+    assert folder == ws / ".anton/style-references/style-acme"
+    ref = sr.StyleReference(id="style-acme", url="u", folder=str(folder), method="http",
+                            root=str(sr.anchor_for(session, folder)), screenshot="shot.png",
+                            screenshot_media_type="image/png",
+                            assets=[sr.StyleAsset(name="shot.png", role="logo", source="", size=1)])
+    sr._write(ref, "shot.png", PNG)
+    assert sr.read_asset(ref, "shot.png") == PNG and sr.screenshot_block(ref) is not None
+    # Agent code swaps the folder for a link to a secret elsewhere.
+    secret = tmp_path / "secret"
+    secret.mkdir()
+    (secret / "shot.png").write_bytes(PNG + b"SECRET")
+    import shutil as _shutil
+
+    _shutil.rmtree(folder)
+    folder.symlink_to(secret)
+    with pytest.raises(OSError):
+        sr.read_asset(ref, "shot.png")
+    assert sr.screenshot_block(ref) is None
+    art = tmp_path / "art"
+    art.mkdir()
+    result = attachments.stage_style_assets(ref, art, into_assets=True)
+    assert result.paths == {}
+    assert not (art / "assets").exists() or not any((art / "assets").iterdir())
+
+
+def test_the_screenshot_goes_to_a_model_only_if_its_bytes_are_a_picture(tmp_path):
+    (tmp_path / "ref").mkdir()
+    ref = _ref(tmp_path / "ref", screenshot=True)
+    assert sr.screenshot_block(ref) is not None
+    (tmp_path / "ref" / "reference-screenshot.png").write_bytes(b"id_rsa: -----BEGIN OPENSSH PRIVATE KEY-----")
+    assert sr.screenshot_block(ref) is None
+    ref.screenshot_media_type = "text/plain"
+    assert sr.screenshot_block(ref) is None
+
+
+def test_a_reference_the_read_policy_forbids_is_not_loaded(tmp_path, monkeypatch):
+    ws = tmp_path / "ws"
+    folder = ws / ".anton/style-references/style-x"
+    folder.mkdir(parents=True)
+    (folder / "style.json").write_text(json.dumps({"id": "style-x", "url": "u"}))
+    policy = SimpleNamespace(allows_read=lambda path: False)
+    monkeypatch.setattr("anton.core.backends.sandbox.read_policy_of", lambda pool: policy)
+    session = SimpleNamespace(_workspace=SimpleNamespace(base=ws), _scratchpads=object())
+    assert sr.lookup(session, "style-x") is None
+    monkeypatch.setattr("anton.core.backends.sandbox.read_policy_of", lambda pool: None)
+    assert sr.lookup(session, "style-x") is not None
+
+
+async def test_the_pinned_backend_is_installed():
+    """Guards a PRIVATE httpx2 API (`AsyncHTTPTransport._pool._network_backend`):
+    if httpx2 renames it, this fails here, and a capture refuses to run
+    rather than run with unpinned connections."""
+    async with sr._Fetcher() as fetcher:
+        pool = fetcher._pinned._transport._pool
+        assert isinstance(pool._network_backend, sr._PinnedBackend)
+
+
+async def test_a_client_without_the_backend_refuses_to_fetch(monkeypatch):
+    import httpx2
+
+    class Changed(httpx2.AsyncHTTPTransport):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            del self._pool
+
+        async def aclose(self):
+            pass
+
+    monkeypatch.setattr(httpx2, "AsyncHTTPTransport", Changed)
+    with pytest.raises(sr.CaptureError, match="cannot be pinned"):
+        async with sr._Fetcher():
+            pass

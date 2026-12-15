@@ -146,12 +146,22 @@ class StyleReference:
     js_shell: bool = False
     screenshot: str = ""  # a file name in `folder`, or ""
     screenshot_media_type: str = ""
+    # The folder every read and write of this reference is made relative to,
+    # refusing a link at any component below it (`anton.utils.nofollow`): the
+    # workspace for a reference kept there (agent code can write anywhere in
+    # it, `.anton/` included), the folder itself for a temp one.
+    root: str = ""
+
+    def anchor(self) -> Path:
+        return Path(self.root or self.folder)
 
     def asset_path(self, name: str) -> Path:
         return Path(self.folder) / name
 
     def to_json(self) -> str:
-        return json.dumps(asdict(self), indent=2, ensure_ascii=False)
+        record = asdict(self)
+        record.pop("root", None)  # where it lives is the reader's to decide, never the record's
+        return json.dumps(record, indent=2, ensure_ascii=False)
 
 
 # ── URLs and fetching ──────────────────────────────────────────────────
@@ -263,7 +273,15 @@ class _Fetcher:
         import httpx2 as httpx
 
         transport = httpx.AsyncHTTPTransport(trust_env=False)
-        transport._pool._network_backend = _PinnedBackend(transport._pool._network_backend)
+        # PRIVATE API: httpx2 exposes no network backend on its transport, so
+        # the pool's is swapped in place. `test_the_pinned_backend_is_installed`
+        # fails if httpx2 renames these, and a capture then refuses to run
+        # (below) rather than run unpinned.
+        pool = getattr(transport, "_pool", None)
+        if pool is None or not hasattr(pool, "_network_backend"):
+            await transport.aclose()
+            raise CaptureError("the HTTP client changed: connections cannot be pinned, so nothing is fetched")
+        pool._network_backend = _PinnedBackend(pool._network_backend)
         self._pinned = httpx.AsyncClient(
             transport=transport, timeout=REQUEST_TIMEOUT_S, follow_redirects=False, trust_env=False,
             headers={"User-Agent": USER_AGENT, "Accept-Encoding": _ACCEPT_ENCODING},
@@ -1291,7 +1309,7 @@ class _Capture:
             )
             return None
         name = self._unique(f"{_slug(stem)}{'.jpg' if suffix == '.jpeg' else suffix}")
-        (self.folder / name).write_bytes(data)
+        _write(self.ref, name, data)
         self.asset_bytes += len(data)
         asset = StyleAsset(name=name, role=role, source=display_url(source), size=len(data), detail=detail)
         self.ref.assets.append(asset)
@@ -1475,8 +1493,18 @@ async def _pattern_code(fetcher: _Fetcher, root: _Node, page_url: str, gaps: lis
     return ""
 
 
+def _write(ref: StyleReference, name: str, data: bytes) -> None:
+    """One file of the reference, written without following a link below its anchor."""
+    from anton.utils.nofollow import replace_bytes_nofollow
+
+    if not name or Path(name).name != name or name.startswith("."):
+        raise CaptureError("invalid reference file name")
+    replace_bytes_nofollow(ref.anchor(), Path(ref.folder) / name, data)
+
+
 async def capture(
     url: str, folder: Path, *, ref_id: str, screenshot: "tuple[bytes, str] | tuple[bytes, str, str] | None" = None,
+    root: Path | None = None,
 ) -> StyleReference:
     """Read the site at `url` into `folder`. Raises CaptureError when the page itself cannot be read.
 
@@ -1490,7 +1518,7 @@ async def capture(
     if urlparse(url).username or urlparse(url).password:
         # A credential in the address would go to the site and into logs.
         raise CaptureError("give the address without a username or password in it")
-    ref = StyleReference(id=ref_id, url=display_url(url), folder=str(folder), method="http")
+    ref = StyleReference(id=ref_id, url=display_url(url), folder=str(folder), method="http", root=str(root or folder))
     async with _Fetcher(page_host=(urlparse(url).hostname or "").lower()) as fetcher:
         page = await fetcher.get(url, limit=MAX_PAGE_BYTES)
         if "html" not in page.content_type and not page.body.lstrip()[:200].lower().startswith((b"<!doctype", b"<html")):
@@ -1596,7 +1624,7 @@ async def capture(
         suffix = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp"}.get(media_type)
         if suffix and len(data) <= MAX_SCREENSHOT_BYTES:
             name = f"reference-screenshot{suffix}"
-            (folder / name).write_bytes(data)
+            _write(ref, name, data)
             ref.screenshot, ref.screenshot_media_type = name, media_type
             if len(screenshot) > 2 and screenshot[2] == "browser":
                 ref.method = "browser"
@@ -1610,7 +1638,7 @@ async def capture(
     ref.css_digest = scrub_output(ref.css_digest)
     ref.variables = scrub_output(ref.variables)
     ref.pattern_code = scrub_output(ref.pattern_code)
-    (folder / "style.json").write_text(ref.to_json(), encoding="utf-8")
+    _write(ref, "style.json", ref.to_json().encode("utf-8"))
     return ref
 
 
@@ -1641,49 +1669,91 @@ def reference_root(session) -> Path | None:
     return Path(base) / ".anton" / REFERENCES_DIRNAME if isinstance(base, Path) else None
 
 
+def _workspace_base(session) -> Path | None:
+    base = getattr(getattr(session, "_workspace", None), "base", None)
+    return Path(base) if isinstance(base, Path) else None
+
+
+def anchor_for(session, folder: Path) -> Path:
+    """What the reference at `folder` is read and written relative to: the
+    workspace for one kept there, else the folder itself."""
+    base, root = _workspace_base(session), reference_root(session)
+    return base if base is not None and root is not None and Path(folder).parent == root else Path(folder)
+
+
 def new_reference_folder(session=None, ref_id: str = "") -> Path:
     """An empty folder for the capture `ref_id`: under the workspace's
     references when there is one (replacing an older capture of that id),
-    else a temp folder."""
+    else a temp folder. In the workspace every step refuses a link at
+    `.anton`, `style-references` or the folder itself, so agent code that
+    planted one cannot make this delete or write outside the workspace."""
+    from anton.utils.nofollow import make_dirs_nofollow, rmtree_nofollow
+
+    base = _workspace_base(session) if session is not None else None
     root = reference_root(session) if session is not None else None
-    if root is not None and _ID_RE.fullmatch(ref_id or ""):
+    if base is not None and root is not None and _ID_RE.fullmatch(ref_id or ""):
+        folder = root / ref_id
         try:
-            root.mkdir(parents=True, exist_ok=True)
-            folder = root / ref_id
-            if folder.is_symlink():
-                folder.unlink()
-            shutil.rmtree(folder, ignore_errors=True)
-            folder.mkdir()
+            make_dirs_nofollow(base, root)
+            try:
+                rmtree_nofollow(base, folder)
+            except FileNotFoundError:
+                pass
+            make_dirs_nofollow(base, folder)
             return folder
         except OSError:
             _log.info("no workspace folder for the style capture; using a temp folder", exc_info=True)
     return Path(tempfile.mkdtemp(prefix="anton-style-"))
 
 
+def remove_folder(session, folder: Path) -> None:
+    """Delete a capture's folder: a workspace one through descriptors that
+    refuse a link at any level, a temp one plainly. Never raises."""
+    from anton.utils.nofollow import rmtree_nofollow
+
+    base, root = _workspace_base(session), reference_root(session)
+    try:
+        if base is not None and root is not None and Path(folder).parent == root:
+            rmtree_nofollow(base, folder)
+        else:
+            shutil.rmtree(folder, ignore_errors=True)
+    except OSError:
+        pass
+
+
 def _persisted(session, ref: StyleReference) -> bool:
     root = reference_root(session)
-    if root is None:
-        return False
-    try:
-        return Path(ref.folder).resolve().parent == root.resolve()
-    except OSError:
-        return False
+    return root is not None and Path(ref.folder).parent == root
 
 
 def _prune(session) -> None:
-    """Keep the `MAX_REFERENCES` newest captures in the workspace."""
-    root = reference_root(session)
-    if root is None or not root.is_dir():
+    """Keep the `MAX_REFERENCES` newest captures in the workspace. Listed and
+    deleted through descriptors that refuse a link at any level: never
+    anything outside the workspace's own store."""
+    import stat as stat_module
+
+    from anton.utils.nofollow import opened_dir_nofollow, relative_parts, rmtree_nofollow
+
+    base, root = _workspace_base(session), reference_root(session)
+    if base is None or root is None:
         return
     try:
-        folders = sorted(
-            (p for p in root.iterdir() if p.is_dir() and not p.is_symlink() and _ID_RE.fullmatch(p.name)),
-            key=lambda p: p.stat().st_mtime, reverse=True,
-        )
+        with opened_dir_nofollow(base, relative_parts(base, root), list_entries=True) as fd:
+            if fd is None:  # Windows: paths, links refused by the checks below
+                entries = [(p.name, p.lstat()) for p in root.iterdir()]
+            else:
+                entries = [(name, os.stat(name, dir_fd=fd, follow_symlinks=False)) for name in os.listdir(fd)]
     except OSError:
         return
-    for old in folders[MAX_REFERENCES:]:
-        shutil.rmtree(old, ignore_errors=True)
+    folders = sorted(
+        ((name, st.st_mtime) for name, st in entries if stat_module.S_ISDIR(st.st_mode) and _ID_RE.fullmatch(name)),
+        key=lambda item: item[1], reverse=True,
+    )
+    for name, _ in folders[MAX_REFERENCES:]:
+        try:
+            rmtree_nofollow(base, root / name)
+        except OSError:
+            continue
 
 
 def register(session, ref: StyleReference) -> None:
@@ -1717,17 +1787,20 @@ def _load(session, ref_id: str) -> StyleReference | None:
     back from the workspace. Its files sit where agent code can write, so
     every field is checked here and every file again when it is staged
     (`stage_style_assets`)."""
-    root = reference_root(session)
-    if root is None or not _ID_RE.fullmatch(ref_id):
+    from anton.core.backends.sandbox import read_policy_of
+    from anton.utils.nofollow import read_bytes_nofollow
+
+    base, root = _workspace_base(session), reference_root(session)
+    if base is None or root is None or not _ID_RE.fullmatch(ref_id):
         return None
     folder = root / ref_id
+    policy = read_policy_of(getattr(session, "_scratchpads", None))
+    if policy is not None and not policy.allows_read(folder):
+        return None
     try:
-        if folder.is_symlink() or not folder.is_dir():
-            return None
-        from anton.utils.nofollow import read_bytes_nofollow
-
-        real = Path(os.path.realpath(folder))
-        raw = json.loads(read_bytes_nofollow(real, real / "style.json", limit=2 * 1024 * 1024))
+        # Relative to the workspace, refusing a link at `.anton`,
+        # `style-references`, the folder or the file.
+        raw = json.loads(read_bytes_nofollow(base, folder / "style.json", limit=2 * 1024 * 1024))
     except (OSError, ValueError):
         return None
     if not isinstance(raw, dict) or raw.get("id") != ref_id:
@@ -1768,7 +1841,7 @@ def _load(session, ref_id: str) -> StyleReference | None:
         header_html=text("header_html", MAX_HEADER_CHARS + 200), css_digest=text("css_digest", MAX_CSS_DIGEST_CHARS + 200),
         variables=text("variables", MAX_VARIABLES_CHARS + 200), font_faces=faces, assets=assets,
         pattern_code=text("pattern_code", MAX_PATTERN_CHARS), gaps=[str(g)[:300] for g in (raw.get("gaps") or [])[:12]],
-        js_shell=raw.get("js_shell") is True, screenshot=screenshot, screenshot_media_type=media,
+        js_shell=raw.get("js_shell") is True, screenshot=screenshot, screenshot_media_type=media, root=str(base),
     )
 
 
@@ -1821,8 +1894,10 @@ def read_asset(ref: StyleReference, name: str) -> bytes:
 
     if not name or Path(name).name != name or name.startswith("."):
         raise PermissionError("invalid reference file name")
-    folder = Path(os.path.realpath(ref.folder))
-    return read_bytes_nofollow(folder, folder / name, limit=max(MAX_FONT_BYTES, MAX_IMAGE_BYTES, MAX_SCREENSHOT_BYTES))
+    # Never a resolved path: relative to the anchor, every component refused if it is a link.
+    return read_bytes_nofollow(
+        ref.anchor(), Path(ref.folder) / name, limit=max(MAX_FONT_BYTES, MAX_IMAGE_BYTES, MAX_SCREENSHOT_BYTES),
+    )
 
 
 def screenshot_block(ref: StyleReference) -> dict | None:
@@ -1832,6 +1907,10 @@ def screenshot_block(ref: StyleReference) -> dict | None:
     try:
         data = read_asset(ref, ref.screenshot)
     except OSError:
+        return None
+    # Checked by its bytes: only a picture of the declared type goes to a model.
+    expected = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp"}.get(ref.screenshot_media_type)
+    if expected is None or sniff(data) != expected or len(data) > MAX_SCREENSHOT_BYTES:
         return None
     return {
         "type": "image",
@@ -2036,5 +2115,5 @@ __all__ = [
     "CaptureError", "FontFace", "is_js_shell", "STYLE_HEADER", "StyleAsset", "StyleReference", "capture", "css_digest",
     "display_url", "find_hero", "font_face_css", "lookup", "new_reference_folder", "next_id", "parse_css",
     "parse_html", "pick_font_faces", "read_asset", "references_of", "register", "render_for_gathering",
-    "release_references", "render_for_generation", "sanitize_svg_bytes", "screenshot_block", "serialize", "sniff", "summary_for_agent",
+    "anchor_for", "release_references", "remove_folder", "render_for_generation", "sanitize_svg_bytes", "screenshot_block", "serialize", "sniff", "summary_for_agent",
 ]

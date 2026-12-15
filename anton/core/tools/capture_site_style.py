@@ -112,27 +112,22 @@ async def handle_capture_site_style(session: "ChatSession", tc_input: dict):
     try:
         # The capture holds itself to its budget; this is the backstop.
         ref = await asyncio.wait_for(
-            sr.capture(url, folder, ref_id=ref_id, screenshot=shot), timeout=sr.TOTAL_BUDGET_S + 20,
+            sr.capture(url, folder, ref_id=ref_id, screenshot=shot, root=sr.anchor_for(session, folder)),
+            timeout=sr.TOTAL_BUDGET_S + 20,
         )
     except asyncio.TimeoutError:
-        import shutil
-
-        shutil.rmtree(folder, ignore_errors=True)
+        sr.remove_folder(session, folder)
         return ToolOutcome(f"Could not read {sr.display_url(url)} in time. Tell the user, and ask for a screenshot "
                            "of the site instead; do not guess its look.", ok=False, reason="capture_failed")
     except sr.CaptureError as exc:
-        import shutil
-
-        shutil.rmtree(folder, ignore_errors=True)
+        sr.remove_folder(session, folder)
         return ToolOutcome(
             f"Could not read {sr.display_url(url)}: {exc}. Tell the user, and ask for a screenshot of the site "
             "or its colors and fonts instead; do not guess its look.",
             ok=False, reason="capture_failed",
         )
     except Exception as exc:  # noqa: BLE001 — never fail the turn over a capture
-        import shutil
-
-        shutil.rmtree(folder, ignore_errors=True)
+        sr.remove_folder(session, folder)
         _log.warning("the style capture crashed", exc_info=True)
         return ToolOutcome(f"Could not read {sr.display_url(url)} ({type(exc).__name__}).", ok=False,
                            reason="capture_crashed")
@@ -141,9 +136,7 @@ async def handle_capture_site_style(session: "ChatSession", tc_input: dict):
     if ref.js_shell and not ref.screenshot:
         # Nothing to build from: not registered, so no build can use a guess.
         # With a screenshot the reference stands, as a screenshot-only one.
-        import shutil
-
-        shutil.rmtree(folder, ignore_errors=True)
+        sr.remove_folder(session, folder)
         return ToolOutcome(sr.summary_for_agent(ref, browser=browser_available(session)), ok=False,
                            reason="site_is_js_shell")
     sr.register(session, ref)
