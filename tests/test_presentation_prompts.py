@@ -50,7 +50,7 @@ def test_the_deck_rules_replace_the_app_defaults_and_load_no_web_font():
     for rules in (CRAFT_GUIDANCE, PRESENTATION_GUIDANCE):
         assert not re.search(r"fonts\.(googleapis|gstatic)\.com|@import|@font-face", rules)
     palettes = [line for line in PRESENTATION_GUIDANCE.splitlines() if line.count("#") >= 5]
-    assert len(palettes) == 9
+    assert len(palettes) == 11
     for line in palettes:
         assert all(re.fullmatch(r"#[0-9a-f]{6}", c) for c in re.findall(r"#\w+", line))
     for must in ("arrow keys", "counter", "full-screen", "URL hash", "@page", "Speaker notes"):
@@ -171,7 +171,28 @@ def test_the_deck_rules_are_a_starting_kit_not_a_cage():
     for idea in ("asymmetric grids", "counts up", "stroke-dashoffset", "startViewTransition", "feTurbulence"):
         assert idea in PRESENTATION_GUIDANCE, idea
     pairings = PRESENTATION_GUIDANCE.split("TYPE PAIRINGS", 1)[1].split("Sizes at", 1)[0]
-    for name in ("Editorial", "Fashion", "Swiss", "Geometric", "Slab", "Technical", "Bold"):
+    for name in ("Editorial", "Classic", "Modern", "Fashion", "Swiss", "Geometric", "Slab", "Technical", "Bold"):
+        assert f"    {name} " in pairings, name
+
+
+# cowork-server's `presentations` skill (cowork/skills_builtin/presentations)
+# has the agent name a palette and a pairing, and says the generator holds
+# the values. Every name it uses must stay defined here.
+COWORK_PRESENTATIONS_SKILL_PALETTES = (
+    "Sheet and biro", "Frost and slate", "Stone and blueprint",
+    "Oxblood and grey", "Charcoal and sage", "Graphite and orange",
+)
+COWORK_PRESENTATIONS_SKILL_PAIRINGS = ("Editorial", "Classic", "Modern", "Bold")
+
+
+def test_every_palette_and_pairing_the_cowork_skill_names_is_defined():
+    """Renaming or dropping one leaves the agent asking for a look the
+    generator no longer knows."""
+    palettes = PRESENTATION_GUIDANCE.split("PALETTES", 1)[1].split("TYPE PAIRINGS", 1)[0]
+    pairings = PRESENTATION_GUIDANCE.split("TYPE PAIRINGS", 1)[1].split("Sizes at", 1)[0]
+    for name in COWORK_PRESENTATIONS_SKILL_PALETTES:
+        assert f"    {name} " in palettes, name
+    for name in COWORK_PRESENTATIONS_SKILL_PAIRINGS:
         assert f"    {name} " in pairings, name
 
 

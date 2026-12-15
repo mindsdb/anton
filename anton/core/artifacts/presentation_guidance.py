@@ -80,7 +80,9 @@ PRESENTATION_GUIDANCE = """\
     Paper and vermilion  #f6f1e7 #ece4d3 #1d1a16 #6e655a #c63b20 / #ffffff
     Frost and slate      #f7f9fa #ecf0f2 #1f3038 #5d6b72 #0d7480 / #ffffff
     Blush and plum       #fbeff0 #f3dfe2 #2a1424 #7a5a6c #8e2a63 / #ffffff
+    Stone and blueprint  #dfdedb #d3d2ce #26251e #5f5d55 #2456d6 / #ffffff
     Oxblood and grey     #e2e2e2 #d6d6d6 #7d0c14 #7a4a4e #7d0c14 / #ffffff
+    Charcoal and sage    #1c1c1c #262626 #f1f1ef #9a9b96 #8fa68e / #1c1c1c
     Forest and brass     #13251e #1c3329 #eef2ea #9fb3a6 #d6a85c / #13251e
     Midnight and coral   #0f1424 #182038 #eef0f7 #9aa3bd #ff6b5a / #0f1424
     Ink and acid         #0e0f0c #1a1c17 #f2f3ea #9a9d8f #d4ff3a / #0e0f0c
@@ -90,6 +92,9 @@ PRESENTATION_GUIDANCE = """\
   TYPE PAIRINGS (display / text), system stacks only:
     Editorial  `Charter, 'Bitstream Charter', 'Sitka Text', Cambria, serif` /
                `Seravek, 'Gill Sans Nova', Ubuntu, Calibri, 'DejaVu Sans', sans-serif`
+    Classic    `'Iowan Old Style', 'Palatino Linotype', 'URW Palladio L', P052, serif` /
+               the same serif for text
+    Modern     `Avenir, 'Avenir Next', Corbel, 'URW Gothic', sans-serif` / the same
     Fashion    `Didot, 'Bodoni 72', 'Bodoni MT', 'Noto Serif Display', serif` /
                `'Avenir Next', Avenir, 'Segoe UI', sans-serif`
     Swiss      `'Helvetica Neue', Helvetica, Arial, sans-serif` at 700, tight
