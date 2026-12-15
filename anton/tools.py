@@ -706,6 +706,7 @@ async def handle_publish_or_preview(session: ChatSession, tc_input: dict) -> str
                 access_version=access_version,
                 previous_access=prev,
                 title=link_title,
+                multi_file=getattr(settings, "multi_file_artifacts", False) is True,
             )
         except ArtifactOwnedByOtherUserError as e:
             console.print(f"  [anton.error]{e}[/]")
@@ -735,6 +736,7 @@ async def handle_publish_or_preview(session: ChatSession, tc_input: dict) -> str
                         pwd_version=pwd_version,
                         access_version=access_version,
                         title=link_title,
+                        multi_file=getattr(settings, "multi_file_artifacts", False) is True,
                     )
                 except ArtifactShareOrgRequiredError as e2:
                     return _share_org_refused(console, e2)

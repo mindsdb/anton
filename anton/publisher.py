@@ -11,6 +11,7 @@ import base64
 import hashlib
 import hmac
 import secrets
+import stat
 import time
 import urllib.error
 import zipfile
@@ -20,8 +21,17 @@ from urllib.parse import quote
 
 from pydantic import BaseModel, ValidationError
 
+from anton.core.artifacts.bundle import (
+    BundleError,
+    BundleTooLarge,
+    bundle_files,
+    is_bundle_path,
+    is_text_path,
+    read_bundle_file,
+)
 from anton.core.artifacts.internal_files import (
     GENERATION_INPUT_FILES,
+    METADATA_FILENAME,
     NON_CONTENT_NAMES,
     PUBLISHED_FILENAME,
     REVISIONS_DIRNAME,
@@ -47,8 +57,18 @@ _LLM_SECRET_VARS = (
     "ANTON_MINDS_API_KEY",
 )
 
-# File extensions treated as text and subject to credential scrubbing.
-_TEXT_EXTENSIONS = {".html", ".htm", ".js", ".css", ".py", ".txt"}
+# File extensions treated as text and subject to credential scrubbing. A
+# file with one of the first set that is not valid UTF-8 keeps today's
+# treatment (undecodable bytes dropped); the rest (data and markup added for
+# multi-file pages, ENG-5509) keep their bytes as they are around the scrub.
+_LEGACY_TEXT_EXTENSIONS = frozenset({".html", ".htm", ".js", ".css", ".py", ".txt"})
+_TEXT_EXTENSIONS = _LEGACY_TEXT_EXTENSIONS | {".mjs", ".json", ".svg", ".csv", ".md"}
+
+
+class PublishBundleError(ValueError):
+    """The artifact's files cannot be published as they are: over a size or
+    file-count limit, or a page that breaks the bundle rules. The message is
+    written for the person publishing."""
 
 # Fixed zip entry timestamp so the bundle md5 is a pure function of content +
 # arcname, never of the wall clock. Without this, zipfile stamps text entries
@@ -437,12 +457,17 @@ def build_access_payload(
         return website_access(access, with_confirmation=True)
     return {"mode": "public"}
 
-# Patterns that capture relative paths from HTML attributes and CSS url()
+# Patterns that capture relative paths from HTML attributes and CSS url().
+# A path may end in a `?query` or `#fragment`, which is not part of the file
+# name; a `:` anywhere before it (a scheme) leaves the reference out.
 _REF_PATTERNS = [
-    re.compile(r'(?:src|href)\s*=\s*"([^":#?]+)"', re.IGNORECASE),
-    re.compile(r"(?:src|href)\s*=\s*'([^':#?]+)'", re.IGNORECASE),
-    re.compile(r'url\(\s*["\']?([^"\':#?)]+)["\']?\s*\)', re.IGNORECASE),
+    re.compile(r'(?:src|href)\s*=\s*"([^":#?]+)(?:[?#][^"]*)?"', re.IGNORECASE),
+    re.compile(r"(?:src|href)\s*=\s*'([^':#?]+)(?:[?#][^']*)?'", re.IGNORECASE),
+    re.compile(r'url\(\s*["\']?([^"\':#?)]+)(?:[?#][^"\')]*)?["\']?\s*\)', re.IGNORECASE),
 ]
+# `srcset` (on <img> and <picture><source>): comma-separated candidates, each
+# a URL and an optional width or density.
+_SRCSET_PATTERN = re.compile(r"""\bsrcset\s*=\s*(?:"([^"]*)"|'([^']*)')""", re.IGNORECASE)
 
 
 def _bundle_entries(
@@ -475,10 +500,28 @@ def _bundle_entries(
             yield target, rel.as_posix()
 
 
+def _relative_refs(text: str, *, srcset: bool) -> Iterator[str]:
+    """The relative references in *text*, without their `?query` or `#fragment`."""
+    for pattern in _REF_PATTERNS:
+        for match in pattern.finditer(text):
+            yield match.group(1).strip()
+    if srcset:
+        for match in _SRCSET_PATTERN.finditer(text):
+            for candidate in (match.group(1) or match.group(2) or "").split(","):
+                url = candidate.strip().split(maxsplit=1)[0] if candidate.strip() else ""
+                url = re.split(r"[?#]", url, maxsplit=1)[0]
+                if url and ":" not in url:
+                    yield url
+
+
 def _find_referenced_files(html_path: Path) -> list[Path]:
     """Scan an HTML file for relative references and return them as written
     (normalized, not resolved), so a reference through a symlink keeps the
-    name the page uses; `_bundle_entries` decides which ones are bundled."""
+    name the page uses; `_bundle_entries` decides which ones are bundled.
+
+    Also found: `srcset` candidates, references with a `?query` or
+    `#fragment`, and the `url()` references inside a stylesheet the page
+    links (one level, relative to the stylesheet)."""
     try:
         html = html_path.read_text(encoding="utf-8", errors="ignore")
     except Exception:
@@ -487,13 +530,27 @@ def _find_referenced_files(html_path: Path) -> list[Path]:
     parent = html_path.parent.resolve()
     refs: set[Path] = set()
 
-    for pattern in _REF_PATTERNS:
-        for match in pattern.finditer(html):
+    for ref in _relative_refs(html, srcset=True):
+        # Skip absolute URLs, data URIs, anchors, protocol-relative
+        if not ref or ref.startswith(("/", "http:", "https:", "data:", "//")):
+            continue
+        refs.add(Path(os.path.normpath(parent / ref)))
+
+    for sheet in [r for r in refs if r.suffix.lower() == ".css"]:
+        # Only a stylesheet inside the page's folder is read, never through a link.
+        try:
+            if not sheet.is_relative_to(parent) or sheet.is_symlink() or not sheet.is_file():
+                continue
+            if Path(os.path.realpath(sheet)) != sheet:
+                continue
+            css = sheet.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for match in _REF_PATTERNS[2].finditer(css):
             ref = match.group(1).strip()
-            # Skip absolute URLs, data URIs, anchors, protocol-relative
             if not ref or ref.startswith(("/", "http:", "https:", "data:", "//")):
                 continue
-            refs.add(Path(os.path.normpath(parent / ref)))
+            refs.add(Path(os.path.normpath(sheet.parent / ref)))
 
     return sorted(refs)
 
@@ -507,27 +564,89 @@ def _scrub_content(text: str) -> str:
     return scrub_credentials(text)
 
 
-def _write_scrubbed(zf: zipfile.ZipFile, src: Path, arc_name: str) -> None:
-    """Add *src* to *zf* as *arc_name*, scrubbing credentials from text files.
+def _scrubbed_bytes(raw: bytes, suffix: str) -> bytes:
+    """*raw* with credentials removed when *suffix* names a text file."""
+    suffix = suffix.lower()
+    if suffix not in _TEXT_EXTENSIONS:
+        return raw
+    try:
+        return _scrub_content(raw.decode("utf-8")).encode("utf-8")
+    except UnicodeDecodeError:
+        if suffix in _LEGACY_TEXT_EXTENSIONS:
+            return _scrub_content(raw.decode("utf-8", errors="ignore")).encode("utf-8")
+        return _scrub_content(raw.decode("utf-8", errors="surrogateescape")).encode("utf-8", errors="surrogateescape")
 
-    Every entry is written via a ZipInfo carrying a fixed date_time so the
+
+def _write_entry(zf: zipfile.ZipFile, arc_name: str, data: bytes) -> None:
+    """Every entry is written via a ZipInfo carrying a fixed date_time so the
     bundle bytes (and thus its md5) depend only on content + arcname, never on
-    the current time or the source file's mtime.
-    """
+    the current time or the source file's mtime."""
     zi = zipfile.ZipInfo(arc_name, date_time=_ZIP_EPOCH)
     zi.compress_type = zipfile.ZIP_DEFLATED
-    if src.suffix.lower() in _TEXT_EXTENSIONS:
-        data = _scrub_content(src.read_text(encoding="utf-8", errors="ignore")).encode("utf-8")
-    else:
-        data = src.read_bytes()
     zf.writestr(zi, data)
 
 
-def _zip_html(path: Path) -> bytes:
-    """Create a ZIP archive from an HTML file (with referenced siblings) or a directory."""
+def _write_scrubbed(zf: zipfile.ZipFile, src: Path, arc_name: str) -> None:
+    """Add *src* to *zf* as *arc_name*, scrubbing credentials from text files."""
+    if src.suffix.lower() in _LEGACY_TEXT_EXTENSIONS:
+        data = _scrub_content(src.read_text(encoding="utf-8", errors="ignore")).encode("utf-8")
+    else:
+        data = _scrubbed_bytes(src.read_bytes(), src.suffix)
+    _write_entry(zf, arc_name, data)
+
+
+def _zip_page_bundle(page: Path, zf: zipfile.ZipFile) -> None:
+    """Write the bundle of the page *page* (`anton.core.artifacts.bundle`) into *zf*.
+
+    The folder is the page's own; the page goes in as `index.html`, every
+    other bundle file under its folder-relative path (a sibling named
+    `index.html` is left out, as the page owns that name). Each file is read
+    descriptor-relative without following a link, and every text file is
+    scrubbed like the page. Raises `PublishBundleError` over a limit or for a
+    page the rules refuse.
+    """
+    folder = page.parent
+    try:
+        files = bundle_files(folder, primary=page.name)
+        entries = [
+            (f.path, read_bundle_file(folder, f.path))
+            for f in files
+            if f.path == page.name or f.path != "index.html"
+        ]
+    except BundleTooLarge as exc:
+        raise PublishBundleError(
+            f"This page's folder is too large to publish ({exc}). A published page may carry at most "
+            "500 files, 15 MB per file and 50 MB in all: remove or shrink files in the artifact folder."
+        ) from exc
+    except (BundleError, OSError) as exc:
+        raise PublishBundleError(f"This page's files could not be published: {exc}") from exc
+    for rel, raw in entries:
+        _write_entry(zf, "index.html" if rel == page.name else rel, _scrubbed_bytes(raw, Path(rel).suffix))
+
+
+def _in_artifact_folder(page: Path) -> bool:
+    """Whether *page* sits in an artifact folder (one the store registered, with
+    its `metadata.json`). Only then is the folder the page's own: a loose page
+    in a workspace folder must not take every data file around it along."""
+    try:
+        return stat.S_ISREG(os.lstat(page.parent / METADATA_FILENAME).st_mode)
+    except OSError:
+        return False
+
+
+def _zip_html(path: Path, *, multi_file: bool = False) -> bytes:
+    """Create a ZIP archive from an HTML file (with its siblings) or a directory.
+
+    With *multi_file* (the `multi_file_artifacts` setting), an HTML file goes
+    with its whole bundle: every file in its folder the bundle rules allow,
+    whether or not the page names it. Without it, only the files the page
+    references (`_find_referenced_files`) go with it.
+    """
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        if path.is_file():
+        if path.is_file() and multi_file and is_bundle_path(path.name) and _in_artifact_folder(path):
+            _zip_page_bundle(path, zf)
+        elif path.is_file():
             _write_scrubbed(zf, path, "index.html")
             # Bundle any referenced sibling files (JS, CSS, images, etc.)
             primary = path.resolve()
@@ -721,6 +840,7 @@ def publish(
     previous_access: dict | None = None,
     job_budget_s: float = PUBLISH_JOB_BUDGET_S,
     on_job_accepted: Callable[[dict], None] | None = None,
+    multi_file: bool = False,
 ) -> dict:
     """Zip and upload an HTML file/directory or a fullstack artifact directory.
 
@@ -762,6 +882,10 @@ def publish(
                   publish before raising PublishJobTimeout.
         on_job_accepted: Called with the 202 body as soon as the server
                   accepts the job, before polling starts.
+        multi_file: The `multi_file_artifacts` setting (ENG-5509). On, a
+                  static page goes with every file of its bundle
+                  (`anton.core.artifacts.bundle`), text files scrubbed;
+                  off, with the files the page references.
 
     Response keys (HTML path): user_prefix, report_id, md5, view_url, version, files.
     In password mode the dict also carries `password_hash`, the hash that was
@@ -769,6 +893,8 @@ def publish(
     only: callers must not forward the result dict to clients or logs.
 
     Raises:
+        PublishBundleError: with *multi_file*, the page's bundle is over a
+                  limit or breaks the bundle rules; nothing was uploaded.
         ArtifactOwnedByOtherUserError: the service answered 409
                   `artifact_owned_by_other_user` — another owner holds
                   `report_id`. Do not retry without `report_id`.
@@ -817,7 +943,7 @@ def publish(
             payload_dict["missing_datasources"] = missing
         artifact_key = artifact_key or artifact_key_for(artifact.id)
     else:
-        zipped = _zip_html(file_path)
+        zipped = _zip_html(file_path, multi_file=multi_file)
         # A static artifact publishes its primary *file*, not its folder, so the
         # identity sits in the metadata.json next to that file. Derive it here
         # too: otherwise only fullstack publishes carry `artifact_key` and the

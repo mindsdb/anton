@@ -18,6 +18,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
+from anton.core.artifacts.bundle import multi_file_artifacts_enabled
 from anton.core.artifacts.file_io import artifact_io_paths, write_artifact_text
 from anton.core.artifacts.internal_files import (
     API_SPEC_FILENAME,
@@ -1747,6 +1748,7 @@ def _stage_attachments(state: GenState) -> None:
         static=bool(state.is_fullstack),
         owned_roots=owned_artifact_roots(state.session),
         policy=read_policy_of(getattr(state.session, "_scratchpads", None)),
+        into_assets=multi_file_artifacts_enabled(state.session),
     )
     for rel in written:
         if rel not in state.files_written:
@@ -1767,8 +1769,11 @@ def _embed_attachments(state: GenState, entry_file: Path) -> None:
     The fullstack frontend keeps its references: its backend serves
     `static/`. The page is read and rewritten refusing a link below the
     artifact folder, since agent code can write there. A page that cannot be
-    rewritten keeps its references, which the checks then report."""
-    if not state.attachments:
+    rewritten keeps its references, which the checks then report.
+
+    With multi-file artifacts on (ENG-5509) the assets sit in `assets/` and
+    the page links them: nothing is embedded."""
+    if not state.attachments or multi_file_artifacts_enabled(state.session):
         return
     try:
         policy = read_policy_of(getattr(state.session, "_scratchpads", None))

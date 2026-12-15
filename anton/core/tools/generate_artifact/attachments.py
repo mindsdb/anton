@@ -249,8 +249,10 @@ def _data_uri_bytes(att: Attachment) -> int:
     return len(_data_uri_prefix(att.name)) + 4 * ((att.size + 2) // 3)
 
 
-def _copy_confined(att: Attachment, dest_dir: Path, policy: ReadPolicy, owned_roots: Sequence[Path]) -> None:
-    """`shutil.copyfile(att.path, dest_dir / att.name)` for a host that agent code can race."""
+def _copy_confined(
+    att: Attachment, dest_dir: Path, policy: ReadPolicy, owned_roots: Sequence[Path], *, dest_name: str | None = None
+) -> None:
+    """`shutil.copyfile(att.path, dest_dir / (dest_name or att.name))` for a host that agent code can race."""
     # resolve_attachments stored the approved canonical name. Re-resolving it
     # now could silently select a different file.
     source = Path(att.path)
@@ -259,11 +261,37 @@ def _copy_confined(att: Attachment, dest_dir: Path, policy: ReadPolicy, owned_ro
     if _attachment_refusal(source, policy.project_dir, owned_roots, policy) is not None:
         raise PermissionError(errno.EACCES, "outside the files this conversation may read", att.name)
     data = read_bytes_nofollow(source.anchor, source, limit=ASSET_MAX_BYTES)
-    if not att.name or Path(att.name).name != att.name or att.name == "..":
-        raise PermissionError(errno.EACCES, "invalid attachment filename", att.name)
+    name = dest_name or att.name
+    if not name or Path(name).name != name or name == "..":
+        raise PermissionError(errno.EACCES, "invalid attachment filename", name)
     root, dest = artifact_io_paths(dest_dir, policy)
     make_dirs_nofollow(root, dest)
-    replace_bytes_nofollow(root, dest / att.name, data)
+    replace_bytes_nofollow(root, dest / name, data)
+
+
+# With multi-file artifacts on (ENG-5509), an html-app's assets go here and
+# the page links them instead of embedding them.
+ASSETS_DIRNAME = "assets"
+_UNSAFE_NAME_CHARS = re.compile(r'[\x00-\x1f\x7f\\/:*?"<>|]+')
+
+
+def _bundle_name(name: str, taken: set[str]) -> str | None:
+    """`name` made a plain `assets/` file name, unique among `taken` (casefolded);
+    None when its type is not one a page's folder may hold."""
+    from anton.core.artifacts.bundle import is_bundle_path
+
+    stem, suffix = os.path.splitext(name)
+    stem = _UNSAFE_NAME_CHARS.sub("-", stem).strip(" .-") or "file"
+    suffix = suffix.lower()
+    candidate = f"{stem}{suffix}"
+    n = 2
+    while candidate.casefold() in taken:
+        candidate = f"{stem}-{n}{suffix}"
+        n += 1
+    if not is_bundle_path(f"{ASSETS_DIRNAME}/{candidate}"):
+        return None
+    taken.add(candidate.casefold())
+    return candidate
 
 
 def stage_assets(
@@ -273,9 +301,16 @@ def stage_assets(
     static: bool,
     policy: ReadPolicy | None = None,
     owned_roots: Sequence[Path] = (),
+    into_assets: bool = False,
 ) -> list[str]:
     """Copy every asset into the artifact (`static/` when `static`), return
     the relative paths written. Data files are left where they are.
+
+    `into_assets` (an html-app with multi-file artifacts on, ENG-5509) copies
+    each asset to `assets/<name>` instead, under a unique bundle-safe name,
+    and the page links it there: nothing is embedded, so only the bundle's
+    caps apply (one file, and all of them together). An asset whose type a
+    page's folder may not hold is skipped with the reason.
 
     Idempotent: a retry or a resumed run copies the same source over the same
     name. Oversized assets are skipped with the reason on the record, so the
@@ -289,15 +324,51 @@ def stage_assets(
     read once without following a link, and the copy is written without
     following one at the destination or in the folders above it.
     """
-    dest_dir = artifact_path / "static" if static else artifact_path
+    from anton.core.artifacts.bundle import MAX_TOTAL_BYTES
+
+    linked = into_assets and not static
+    dest_dir = artifact_path / "static" if static else (artifact_path / ASSETS_DIRNAME if linked else artifact_path)
     written: list[str] = []
     embedded = 0
+    linked_bytes = 0
+    taken: set[str] = set()
     for att in attachments:
         if att.kind != KIND_ASSET:
             continue
         if att.size > ASSET_MAX_BYTES:
             att.staged = ""
             att.skipped = f"larger than {ASSET_MAX_BYTES // (1024 * 1024)} MB, not copied"
+            continue
+        if linked:
+            target = _bundle_name(att.name, taken)
+            if target is None:
+                att.staged = ""
+                att.skipped = "not a file type a page's folder may hold (images, fonts, styles, scripts, data), not copied"
+                continue
+            # Leave room for the page and its data in the bundle.
+            if linked_bytes + att.size > MAX_TOTAL_BYTES - 5 * 1024 * 1024:
+                att.staged = ""
+                att.skipped = (
+                    f"with the files before it, the artifact would hold more than the "
+                    f"{_human_size(MAX_TOTAL_BYTES)} one artifact may, not copied"
+                )
+                continue
+            try:
+                if policy is None:
+                    dest_dir.mkdir(parents=True, exist_ok=True)
+                    if (dest_dir / target).is_symlink():
+                        raise OSError(errno.ELOOP, "refused to replace a symlink", target)
+                    shutil.copyfile(att.path, dest_dir / target)
+                else:
+                    _copy_confined(att, dest_dir, policy, owned_roots, dest_name=target)
+            except OSError as exc:
+                att.staged = ""
+                att.skipped = f"copy failed: {exc.__class__.__name__}"
+                continue
+            att.staged = f"{ASSETS_DIRNAME}/{target}"
+            att.skipped = ""
+            linked_bytes += att.size
+            written.append(att.staged)
             continue
         uri_bytes = 0 if static else _data_uri_bytes(att)
         if embedded + uri_bytes > EMBED_MAX_BYTES:
@@ -433,6 +504,13 @@ def render_for_generation(attachments: list[Attachment]) -> str:
                 f"- `{att.name}` ({mime}): data file, read during gathering — "
                 "use its content from `## Data`; it is not in the artifact folder."
             )
+        elif att.staged.startswith(f"{ASSETS_DIRNAME}/"):
+            lines.append(
+                f"- `{att.name}` ({mime}, {_human_size(att.size)}): already in the "
+                f"artifact folder at `{att.staged}` — reference it by that relative path "
+                f'(for example `<img src="{att.staged}">`). It stays a separate file next '
+                "to the page and is not embedded."
+            )
         elif att.staged:
             lines.append(
                 f"- `{att.name}` ({mime}, {_human_size(att.size)}): already in the "
@@ -448,7 +526,7 @@ def render_for_generation(attachments: list[Attachment]) -> str:
 
 
 __all__ = [
-    "ASSET_MAX_BYTES", "ATTACHMENTS_HEADER", "Attachment", "DATA_SUFFIXES", "EMBED_MAX_BYTES",
+    "ASSETS_DIRNAME", "ASSET_MAX_BYTES", "ATTACHMENTS_HEADER", "Attachment", "DATA_SUFFIXES", "EMBED_MAX_BYTES",
     "KIND_ASSET", "KIND_DATA", "REFUSED_HIDDEN", "REFUSED_OUTSIDE",
     "UPLOAD_ROOTS_IN_WORKSPACE", "embed_assets", "refusal_reason", "render_for_gathering",
     "render_for_generation", "resolve_attachments", "stage_assets",

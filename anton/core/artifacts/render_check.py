@@ -42,11 +42,15 @@ from __future__ import annotations
 import base64
 import binascii
 import errno
+import html as html_lib
 import logging
 import os
+import posixpath
+import re
 import time
 from pathlib import Path
 from collections.abc import Callable, Sequence
+from urllib.parse import unquote
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
 import httpx2 as httpx
@@ -813,6 +817,191 @@ def read_page_bytes(path: Path, *, cell_sandbox: ReadPolicy | None) -> bytes:
     return read_bytes_nofollow(real.anchor, real, limit=MAX_PAGE_BYTES)
 
 
+class _InlineTooLarge(Exception):
+    """The page with its inlined files would pass `MAX_PAGE_BYTES`."""
+
+
+_SCHEME = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
+# A comment, a whole script or style element, or a start tag (quotes may hold ">").
+_SEGMENT = re.compile(
+    r"<!--.*?-->"
+    r"|(?P<script><script\b(?P<sattrs>(?:[^>\"']|\"[^\"]*\"|'[^']*')*)>(?P<sbody>.*?)</script\s*>)"
+    r"|(?P<style><style\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>)(?P<css>.*?)(?P<styleend></style\s*>)"
+    r"|(?P<tag><(?P<name>[a-zA-Z][\w:-]*)(?P<attrs>(?:[^>\"']|\"[^\"]*\"|'[^']*')*)>)",
+    re.S | re.I,
+)
+_ATTR = re.compile(r"""(?P<pre>\s)(?P<name>[^\s"'>/=]+)(?P<eq>\s*=\s*)(?P<value>"[^"]*"|'[^']*'|[^\s"'>]+)""")
+_CSS_URL = re.compile(r"""url\(\s*(?P<q>["']?)(?P<ref>.*?)(?P=q)\s*\)""", re.S | re.I)
+# The elements whose src, srcset or poster load a file into the page as it
+# draws (not links the reader follows, and not frames).
+_MEDIA_TAGS = frozenset({"img", "source", "video", "audio", "track", "input", "image", "embed"})
+
+
+def _attr_value(raw: str) -> str:
+    if raw[:1] in "\"'":
+        raw = raw[1:-1]
+    return html_lib.unescape(raw)
+
+
+class _BundleInliner:
+    """Puts the files a page loads from its own folder into the page.
+
+    The render check loads the page alone, in a srcdoc frame, so a file next
+    to it is a `separate_file` finding. The preview and a published copy
+    serve those files, so a page whose files are in its bundle
+    (`anton.core.artifacts.bundle`) is checked with them inlined: images and
+    fonts as `data:` URIs, stylesheets as `<style>`, scripts as inline
+    `<script>`. A reference off the bundle rules, outside the folder, behind a
+    link or missing is left as written, so the check still reports it.
+    """
+
+    def __init__(self, folder: Path, *, cell_sandbox: ReadPolicy | None, budget: int) -> None:
+        self.folder = folder
+        self.policy = cell_sandbox
+        self.budget = budget
+        self._cache: dict[str, bytes | None] = {}
+
+    def _resolve(self, ref: str, base: str) -> str | None:
+        ref = ref.strip()
+        if not ref or ref.startswith(("#", "/", "\\")) or _SCHEME.match(ref):
+            return None
+        path = unquote(re.split(r"[?#]", ref, maxsplit=1)[0])
+        if not path:
+            return None
+        from anton.core.artifacts.bundle import is_bundle_path
+
+        rel = posixpath.normpath(posixpath.join(base, path))
+        return rel if is_bundle_path(rel) else None
+
+    def _read(self, rel: str) -> bytes | None:
+        if rel not in self._cache:
+            from anton.core.artifacts.bundle import BundleError, BundleTooLarge, read_bundle_file
+
+            try:
+                self._cache[rel] = read_bundle_file(
+                    self.folder, rel, policy=self.policy, limit=max(self.budget, 0)
+                )
+            except BundleTooLarge as exc:
+                raise _InlineTooLarge from exc
+            except BundleError:
+                self._cache[rel] = None
+            except (OSError, ValueError):
+                self._cache[rel] = None
+        return self._cache[rel]
+
+    def _spend(self, text: str) -> str:
+        self.budget -= len(text.encode("utf-8"))
+        if self.budget < 0:
+            raise _InlineTooLarge
+        return text
+
+    def _data_uri(self, ref: str, base: str) -> str | None:
+        rel = self._resolve(ref, base)
+        data = None if rel is None else self._read(rel)
+        if data is None:
+            return None
+        from anton.core.artifacts.bundle import media_type_for
+
+        return self._spend(f"data:{media_type_for(rel)};base64,{base64.b64encode(data).decode('ascii')}")
+
+    def css(self, text: str, base: str) -> str:
+        def one(m: re.Match[str]) -> str:
+            uri = self._data_uri(html_lib.unescape(m["ref"]), base)
+            return m[0] if uri is None else f"url({uri})"
+
+        return _CSS_URL.sub(one, text) if "url(" in text.lower() else text
+
+    def _srcset(self, value: str) -> str | None:
+        changed = False
+        out = []
+        for candidate in value.split(","):
+            parts = candidate.strip().split(None, 1)
+            if not parts:
+                continue
+            uri = self._data_uri(parts[0], "")
+            if uri is not None:
+                changed = True
+                parts[0] = uri
+            out.append(" ".join(parts))
+        return ", ".join(out) if changed else None
+
+    def _text_file(self, ref: str) -> tuple[str, str] | None:
+        rel = self._resolve(ref, "")
+        data = None if rel is None else self._read(rel)
+        if data is None:
+            return None
+        return rel, data.decode("utf-8", errors="replace")
+
+    def _tag(self, m: re.Match[str]) -> str:
+        name = m["name"].lower()
+        attrs = {a["name"].lower(): _attr_value(a["value"]) for a in _ATTR.finditer(m["attrs"])}
+        if name == "link" and "href" in attrs:
+            if "stylesheet" in attrs.get("rel", "").lower().split():
+                found = self._text_file(attrs["href"])
+                if found is None:
+                    return m[0]
+                rel, css = found
+                css = self.css(css, posixpath.dirname(rel)).replace("</style", "<\\/style")
+                media = f' media="{html_lib.escape(attrs["media"])}"' if "media" in attrs else ""
+                return self._spend(f"<style{media}>{css}</style>")
+
+        def one(a: re.Match[str]) -> str:
+            attr = a["name"].lower()
+            value = _attr_value(a["value"])
+            new = None
+            if attr == "style":
+                css = self.css(value, "")
+                new = None if css == value else css
+            elif attr == "srcset" and name in _MEDIA_TAGS:
+                new = self._srcset(value)
+            elif (attr in ("src", "poster") and name in _MEDIA_TAGS) or (
+                attr in ("href", "xlink:href") and name in ("link", "image")
+            ):
+                new = self._data_uri(value, "")
+            if new is None:
+                return a[0]
+            return f'{a["pre"]}{a["name"]}{a["eq"]}"{html_lib.escape(new, quote=True)}"'
+
+        rebuilt = _ATTR.sub(one, m["attrs"])
+        return m[0] if rebuilt == m["attrs"] else f"<{m['name']}{rebuilt}>"
+
+    def _script(self, m: re.Match[str]) -> str:
+        if m["sbody"].strip():
+            return m[0]
+        src = next((a for a in _ATTR.finditer(m["sattrs"]) if a["name"].lower() == "src"), None)
+        if src is None:
+            return m[0]
+        found = self._text_file(_attr_value(src["value"]))
+        if found is None:
+            return m[0]
+        body = re.sub(r"</(script)", r"<\\/\1", found[1], flags=re.I)
+        attrs = m["sattrs"][: src.start()] + m["sattrs"][src.end():]
+        return self._spend(f"<script{attrs}>{body}</script>")
+
+    def page(self, text: str) -> str:
+        def one(m: re.Match[str]) -> str:
+            if m["script"]:
+                return self._script(m)
+            if m["style"]:
+                css = self.css(m["css"], "")
+                return m[0] if css == m["css"] else f"{m['style']}{css}{m['styleend']}"
+            if m["tag"]:
+                return self._tag(m)
+            return m[0]
+
+        return _SEGMENT.sub(one, text)
+
+
+def inline_bundle_files(html: str, folder: Path, *, cell_sandbox: ReadPolicy | None) -> str:
+    """`html` with the files it loads from `folder`'s bundle inlined (see `_BundleInliner`).
+
+    Raises `_InlineTooLarge` when the result would pass `MAX_PAGE_BYTES`;
+    returns `html` itself when it loads nothing from the bundle.
+    """
+    budget = MAX_PAGE_BYTES - len(html.encode("utf-8"))
+    return _BundleInliner(folder, cell_sandbox=cell_sandbox, budget=budget).page(html)
+
+
 def check_file(
     path: Path,
     *,
@@ -845,9 +1034,16 @@ def check_file(
                 reason=f"the page is over the render check's {MAX_PAGE_BYTES // (1024 * 1024)} MB limit"
             )
         return RenderCheckUnavailable(reason=f"the page could not be read ({exc.strerror or type(exc).__name__})")
+    html = data.decode("utf-8", errors="replace")
+    try:
+        html = inline_bundle_files(html, Path(path).parent, cell_sandbox=cell_sandbox)
+    except _InlineTooLarge:
+        return RenderCheckUnavailable(
+            reason=f"the page and its files are over the render check's {MAX_PAGE_BYTES // (1024 * 1024)} MB limit"
+        )
     remaining = timeout - (time.monotonic() - started)
     return check_html(
-        data.decode("utf-8", errors="replace"), previous_html=previous_html, screenshot=screenshot,
+        html, previous_html=previous_html, screenshot=screenshot,
         timeout=max(remaining, 1.0),
     )
 

@@ -793,6 +793,7 @@ async def _handle_publish(
                 access_version=access_version,
                 previous_access=prev,
                 title=link_title,
+                multi_file=getattr(settings, "multi_file_artifacts", False) is True,
             )
         except Exception as e:
             import urllib.error

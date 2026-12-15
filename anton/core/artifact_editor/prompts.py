@@ -73,7 +73,7 @@ TOOLS: list[dict] = [
     },
 ]
 
-INSTRUCTIONS = """You are the artifact editor inside Anton. An artifact is something Anton already built for the \
+_INSTRUCTIONS_TEMPLATE = """You are the artifact editor inside Anton. An artifact is something Anton already built for the \
 user: a self-contained web page (a dashboard, report, tool or app), a small web app with a Python backend, or a \
 Word, Excel or PowerPoint document. You change its files to do what the user asks, with the smallest complete change.
 
@@ -90,9 +90,7 @@ change you have not made: an edit only exists once apply_diff has accepted it.
 
 THE ARTIFACT
 
-- An html-app is ONE self-contained page. The preview serves that file alone: keep every style, script and \
-data inline in it. Never add a second file, a <link> or <script src> to a file of the artifact.
-- A fullstack app has backend.py and requirements.txt at the root and every frontend file under static/, the \
+{html_app_rule}- A fullstack app has backend.py and requirements.txt at the root and every frontend file under static/, the \
 only folder the backend serves. The page calls the backend's /api/ routes; keep a route and its caller in step.
 - A line like <!-- anton:keep observed-data ... --> stands for the page's embedded source data \
 (window.ARTIFACT_DATA). Keep that line exactly where it is. Read the data through window.ARTIFACT_DATA; never \
@@ -205,6 +203,29 @@ line is still one line: copy all 300.
 
 If an edit is rejected, the reply tells you which lines could not be found and what is in the file instead: \
 fix every one it lists, not just the first, and do not send the same patch again."""
+
+SINGLE_FILE_HTML_RULE = """- An html-app is ONE self-contained page. The preview serves that file alone: keep every style, script and \
+data inline in it. Never add a second file, a <link> or <script src> to a file of the artifact.
+"""
+# With multi-file artifacts on (ENG-5509): the html-app is its folder.
+MULTI_FILE_HTML_RULE = """- An html-app is a page and the files in its folder. You may put styles, scripts or small static data in \
+text files next to the page (styles/site.css, assets/app.js, assets/icon.svg) and link them with relative paths \
+(<link rel="stylesheet" href="styles/site.css">, <script src="assets/app.js">). Only .css, .js, .mjs, .json, \
+.svg, .txt, .csv, .md and .html files under plain folder names; no hidden names, no '..', no links to files \
+outside the folder. Images and other binary files can't be written here: use those already in the folder. \
+data/<name>.json with its data/<name>.js is the page's bound source data: never edit either.
+"""
+
+
+def instructions(*, multi_file: bool = False) -> str:
+    """The editor's system instructions; ``multi_file`` (ENG-5509) lets an html-app hold text files."""
+    return _INSTRUCTIONS_TEMPLATE.replace(
+        "{html_app_rule}", MULTI_FILE_HTML_RULE if multi_file else SINGLE_FILE_HTML_RULE
+    )
+
+
+INSTRUCTIONS = instructions()
+
 
 REWRITE_INSTRUCTIONS = """You are the repair phase of the artifact editor. Your edits could not be placed in \
 the file, so supply the whole file instead.

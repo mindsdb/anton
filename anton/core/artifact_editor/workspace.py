@@ -13,7 +13,10 @@ folder, and every rule about what the model may see or touch lives here:
   same definitions `ArtifactStore` uses to build an artifact's `files[]`.
 * **What each kind of artifact may contain.** An `html-app` is one
   self-contained page: the preview serves that file alone, and the render
-  check fails a page that loads a sibling (`separate_file`). A fullstack app
+  check fails a page that loads a sibling (`separate_file`). With multi-file
+  artifacts on (`multi_file`, ENG-5509) it is its folder: the page may also
+  create text files (css, js, json, svg, ...) at bundle paths
+  (`anton.core.artifacts.bundle.is_bundle_path`); binaries are still refused. A fullstack app
   has a fixed layout: `backend.py` and `requirements.txt` at the root (plus
   `state_manifest.json` for the stateful kind) and every frontend file under
   `static/`, the only folder the backend serves (the build-fullstack-backend
@@ -63,6 +66,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from anton.core.artifacts.bundle import is_bundle_path, is_text_path
+from anton.core.artifacts.data_files import LOADER_PREFIX
 from anton.core.artifacts.file_io import artifact_io_paths
 from anton.core.backends.seatbelt import SeatbeltSandbox
 from anton.core.artifacts.internal_files import (
@@ -244,6 +249,9 @@ _OBSERVED_SCRIPT = r"<script\b(?=[^>]*\bdata-cowork-observed\b)[^>]*>.*?</script
 _OBSERVED_META = r"<meta\b(?=[^>]*\bdata-cowork-observed\b)[^>]*>"
 _OBSERVED_ELEMENT = rf"(?:{_OBSERVED_SCRIPT}|{_OBSERVED_META})"
 _OBSERVED_RUN = re.compile(rf"{_OBSERVED_ELEMENT}(?:\s*{_OBSERVED_ELEMENT})*", re.S | re.I)
+
+# A bound data file pair (ENG-5509): `data/<name>.json` and its loader `.js`.
+_BOUND_DATA_RE = re.compile(r"data/([a-z0-9-]{1,40})\.(?:json|js)")
 
 # Any placeholder this module writes, whichever file it came from.
 _PLACEHOLDER_RE = re.compile(r"anton:keep [a-z-]+ [0-9a-f]{8}")
@@ -655,6 +663,7 @@ class ArtifactWorkspace:
         kind: str,
         primary: str | None = None,
         sandbox: object | None = None,
+        multi_file: bool = False,
     ) -> None:
         if kind not in ARTIFACT_TYPES:
             raise ValueError(f"unknown artifact kind {kind!r}; expected one of {', '.join(ARTIFACT_TYPES)}")
@@ -664,6 +673,8 @@ class ArtifactWorkspace:
             self.folder = Path(os.path.realpath(folder))
         self.kind = kind
         self.sandbox = sandbox
+        # ENG-5509: an html-app may hold text files next to its page.
+        self.multi_file = multi_file is True
         self.primary = _clean(primary) if primary else self._default_primary()
         # Why the last search was narrowed (literal fallback, caps); "" when it wasn't.
         self.search_note = ""
@@ -764,8 +775,40 @@ class ArtifactWorkspace:
                 return f"{rel}: inside {part}/, which holds dependencies, build output or history, not the artifact"
         return None
 
+    def _bound_data_reason(self, rel: str) -> str | None:
+        """Refuse the page's bound data files (`data/<name>.json` and the loader
+        generated from it, `data_files.write_data_files`): the model must not
+        retype data any more than it may edit the embedded block."""
+        match = _BOUND_DATA_RE.fullmatch(rel)
+        if match is None:
+            return None
+        try:
+            loader = self._read_raw(f"data/{match.group(1)}.js")
+        except WorkspaceError:
+            return None
+        if loader is None or not loader[0].startswith(LOADER_PREFIX.encode()):
+            return None
+        return (
+            f"{rel}: the page's source data (window.ARTIFACT_DATA), written by the host. Read the data through "
+            "window.ARTIFACT_DATA in the page; never copy, retype or edit it here. New numbers come from a "
+            "data refresh, not an edit."
+        )
+
     def _kind_reason(self, rel: str, *, create: bool) -> str | None:
         if self.kind == "html-app":
+            reason = self._bound_data_reason(rel)
+            if reason:
+                return reason
+            if create and rel != self.primary and self.multi_file:
+                if is_bundle_path(rel) and is_text_path(rel):
+                    return None
+                return (
+                    f"{rel}: not a file this page's folder may hold. Next to {self.primary} you may create "
+                    "text files (.css, .js, .mjs, .json, .svg, .txt, .csv, .md, .html) under plain folder names "
+                    "such as styles/, assets/ or data/: no hidden names, no '..', and not the store's own "
+                    "files (metadata.json, README.md, prd.md, ...). Images and other binary files can't be "
+                    "written here."
+                )
             if create and rel != self.primary:
                 return (
                     f"{rel}: this artifact is a single self-contained page ({self.primary}). The preview serves "
