@@ -36,6 +36,7 @@ import errno
 import hashlib
 import os
 import posixpath
+import re
 import stat
 import sys
 import unicodedata
@@ -115,13 +116,24 @@ REFERENCE_SUFFIXES = ALLOWED_SUFFIXES | REFERENCE_ONLY_SUFFIXES
 # file, a keystore or a SQLite file is none it can read.
 _SECRET_SUFFIXES = frozenset({
     ".pem", ".key", ".p12", ".pfx", ".crt", ".cer", ".der", ".p8", ".jks", ".keystore",
-    ".sqlite", ".sqlite3", ".db", ".env", ".kdbx", ".ppk", ".gpg", ".asc",
+    ".sqlite", ".sqlite3", ".db", ".env", ".kdbx", ".ppk", ".gpg", ".asc", ".dump", ".bak", ".sql",
 })
 _SECRET_PREFIXES = (
-    "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", ".env", "credentials", "secret", "service-account",
-    "service_account",
+    "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", ".env", "credentials", "service-account", "service_account",
 )
-_SECRET_NAMES = frozenset({".npmrc", ".pypirc", ".netrc", "_netrc", ".htpasswd", "htpasswd", ".pgpass", "pgpass"})
+_SECRET_NAMES = frozenset({
+    ".npmrc", ".pypirc", ".netrc", "_netrc", ".htpasswd", "htpasswd", ".pgpass", "pgpass", "keys.json", "auth.json",
+})
+# `secret`, `token` and `password` files: the word as the whole stem or
+# followed by a separator (`secrets.json`, `token-cache.txt`,
+# `passwords.csv`), with a data or config suffix. Code, styles and pages keep
+# their names (`secret-santa.html`, `secrets.js`, `password-strength.js`,
+# `tokenizer.js`); a scrubber reads those.
+_SENSITIVE_STEM = re.compile(r"(?:secrets?|tokens?|passwords?)(?:[-_.].*)?")
+_SENSITIVE_DATA_SUFFIXES = frozenset({
+    ".json", ".env", ".txt", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".csv", ".tsv", ".bin", ".dat",
+    ".properties", ".xml",
+})
 
 # Top-level names that are anton's, never the artifact's: housekeeping,
 # generation inputs, and the preview's saved state of the page (the person's
@@ -186,7 +198,11 @@ def is_secret_name(path: str) -> bool:
     stem, suffix = posixpath.splitext(name)
     if not suffix or name in _SECRET_NAMES or name.startswith(_SECRET_PREFIXES):
         return True
-    return suffix in _SECRET_SUFFIXES or stem.endswith(".key")
+    if suffix in _SECRET_SUFFIXES or stem.endswith(".key") or ".sqlite" in stem:
+        return True
+    if suffix == ".json" and ("adminsdk" in stem or "tokens" in stem):
+        return True
+    return suffix in _SENSITIVE_DATA_SUFFIXES and _SENSITIVE_STEM.fullmatch(stem) is not None
 
 
 def _path_rules(path: str, suffixes: frozenset[str]) -> bool:

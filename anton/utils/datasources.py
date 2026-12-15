@@ -1080,22 +1080,52 @@ def _redact_unquoted_token_values(text: str) -> str:
     return "".join(parts)
 
 
-# Key material a file can carry that no configured value names: a PEM or
-# OpenSSH private key block (one cut off before its END line is redacted to
-# the end of the text), AWS key ids, and the values of AWS secret settings in
-# INI (`aws_secret_access_key = ...`) or JSON form.
+# Key material a file can carry that no configured value names. A PEM or
+# OpenSSH private key counts only with a real body after its header: a run
+# of at least 32 base64 characters, after optional `Proc-Type:`-style header
+# lines, its lines split by newlines or by the `\\n` escapes of a JSON or JS
+# string. The redaction runs from the header through the END line, or through
+# the last base64 line when the key is cut off: never to the end of the text,
+# so a script that only names the header (`"-----BEGIN RSA PRIVATE KEY-----"`
+# in jsencrypt or node-forge) is untouched. Every part is linear: the body's
+# runs are separated by at least one separator, so a run is matched one way.
+_PEM_SEP = r"(?:\\[rn]|[\r\n \t])"
+# Between body lines: line breaks only, never spaces, and every base64 run
+# must be a whole line (ended by a line break, a closing quote, the END line
+# or the end of the text), so the words of the code after a cut-off key are
+# never taken for its last line.
+_PEM_LINE_SEP = r"(?:\\[rn]|[\r\n])"
+_PEM_LINE_END = r"""(?=\\[rn]|[\r\n]|["'`]|-----|\Z)"""
 _PEM_PRIVATE_KEY = re.compile(
-    r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----|\Z)", re.S
+    r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----"
+    rf"(?:{_PEM_SEP}+[A-Za-z][A-Za-z-]{{0,30}}:[^\r\n\\]{{0,200}})*"
+    rf"{_PEM_SEP}+[A-Za-z0-9+/=]{{32,}}{_PEM_LINE_END}"
+    rf"(?:{_PEM_LINE_SEP}+[A-Za-z0-9+/=]+{_PEM_LINE_END})*"
+    rf"(?:{_PEM_SEP}*-----END [A-Z0-9 ]{{0,40}}PRIVATE KEY-----)?"
 )
 _AWS_KEY_ID = re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")
+# The value must look like an AWS secret (40 base64 characters for a secret
+# key, longer for a session token), so code that only names the setting
+# (`"aws_secret_access_key: " + v`) stays as written.
 _AWS_SECRET_SETTING = re.compile(
-    r"""(?im)((?:^|["'\s,{])["']?(?:aws_secret_access_key|aws_session_token|aws_security_token)["']?\s*[=:]\s*["']?)"""
-    r"""([^\s"',}]+)"""
+    r"""(?i)((?:^|(?<=[\s"',{]))["']?(?:aws_secret_access_key|aws_session_token|aws_security_token)["']?"""
+    r"""[ \t]*[=:][ \t]*["']?)([A-Za-z0-9/+=]{40,})(?![A-Za-z0-9/+=])"""
+)
+# Provider token shapes a published file may carry and `scrub_output` does not
+# name: GitHub, Stripe, Slack. Bounded runs after a fixed prefix.
+_PUBLISHED_TOKEN_SHAPES = re.compile(
+    r"(?<![A-Za-z0-9_])(?:"
+    r"gh[pousr]_[A-Za-z0-9]{36,255}"
+    r"|github_pat_[A-Za-z0-9_]{60,255}"
+    r"|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{20,255}"
+    r"|xox[abposr]-[A-Za-z0-9-]{10,255}"
+    r")(?![A-Za-z0-9_])"
 )
 
 
 def redact_key_material(text: str) -> str:
-    """`text` with private key blocks, AWS key ids and AWS secret values redacted.
+    """`text` with private key blocks, AWS key ids and secret values, and
+    GitHub/Stripe/Slack tokens redacted.
 
     Separate from `scrub_credentials` on purpose: that one also cleans inbound
     text, where a pasted key must still reach the vault. Callers that send a
@@ -1103,7 +1133,8 @@ def redact_key_material(text: str) -> str:
     """
     text = _PEM_PRIVATE_KEY.sub("[REDACTED_PRIVATE_KEY]", text)
     text = _AWS_KEY_ID.sub("[REDACTED_AWS_KEY_ID]", text)
-    return _AWS_SECRET_SETTING.sub(r"\1[REDACTED]", text)
+    text = _AWS_SECRET_SETTING.sub(r"\1[REDACTED]", text)
+    return _PUBLISHED_TOKEN_SHAPES.sub("[REDACTED_TOKEN]", text)
 
 
 def scrub_output(text: str) -> str:

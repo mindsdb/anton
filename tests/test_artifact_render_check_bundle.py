@@ -222,8 +222,18 @@ def test_works_with_the_flag_off(site, sent, monkeypatch):
 
 def test_inlined_key_material_is_redacted(site, sent):
     """Second review B: PEM blocks and AWS secrets never leave in an inlined file."""
-    pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----"
+    pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgO\n-----END RSA PRIVATE KEY-----"
     _write(site, "data/observed.js", f"window.ARTIFACT_DATA = {{\"k\": {pem!r}, \"id\": \"AKIAIOSFODNN7EXAMPLE\"}};\n")
     page = _write(site, "index.html", '<html><body><script src="data/observed.js"></script></body></html>')
     check_file(page, cell_sandbox=None)
     assert "MIIEowIBAAKCAQEA" not in sent[0] and "AKIAIOSFODNN7EXAMPLE" not in sent[0]
+
+
+def test_a_page_loading_node_modules_is_reported_not_silently_inlined(site, sent):
+    """Third review 5: dependency folders never ship, so the check sees the reference
+    as written and reports it (separate_file) instead of passing a page that would
+    lose the file when published."""
+    _write(site, "node_modules/lib/x.js", "window.X = 1;")
+    page = _write(site, "index.html", '<html><body><script src="node_modules/lib/x.js"></script></body></html>')
+    check_file(page, cell_sandbox=None)
+    assert 'src="node_modules/lib/x.js"' in sent[0] and "window.X" not in sent[0]

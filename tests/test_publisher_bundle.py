@@ -210,7 +210,7 @@ def test_without_the_flag_owner_side_files_are_never_published(tmp_path, ref):
 def test_without_the_flag_any_utf8_file_is_scrubbed(tmp_path, monkeypatch):
     import anton.publisher as publisher
 
-    monkeypatch.setattr(publisher, "scrub_credentials", lambda text: text.replace(FAKE_KEY, "[REDACTED]"))
+    monkeypatch.setattr(publisher, "scrub_output", lambda text: text.replace(FAKE_KEY, "[REDACTED]"))
     folder = tmp_path / "page"
     _write(folder, "index.html", '<a href="notes.log">n</a><img src="a.png">')
     _write(folder, "notes.log", f"key={FAKE_KEY}")
@@ -325,3 +325,48 @@ def test_key_material_in_published_text_is_redacted(tmp_path, multi_file):
     blob = b"".join(files.values())
     for leak in (b"b3BlbnNzaC1", b"PRIVATE KEY-----\nb3", b"AKIAIOSFODNN7EXAMPLE", b"wJalrXUtn"):
         assert leak not in blob
+
+
+# ── third review of #964 ──────────────────────────────────────────────
+
+# Built at run time so the source holds no token-shaped literal.
+FAKE_GH = "ghp" + "_" + "abcdefghijklmnopqrstuvwxyz0123456789"
+FAKE_STRIPE = "sk" + "_live_" + "abcdefghijklmnopqrstuvwx"
+
+
+@pytest.mark.parametrize("multi_file", [False, True])
+def test_tokens_in_ordinary_files_are_redacted_and_code_is_kept(tmp_path, multi_file):
+    folder = tmp_path / "art"
+    _write(folder, "metadata.json", "{}")
+    vendor = 'var PEM="-----BEGIN RSA PRIVATE KEY-----";function parse(k){return k.indexOf(PEM)}\nwindow.app=1;'
+    ui = 'label.textContent="aws_secret_access_key: "+v;'
+    _write(folder, "index.html",
+           '<script src="vendor.js"></script><script src="ui.js"></script><script src="data/cfg.js"></script>')
+    _write(folder, "vendor.js", vendor)
+    _write(folder, "ui.js", ui)
+    _write(folder, "data/cfg.js",
+           'window.CFG={"gh":"' + FAKE_GH + '","s":"' + FAKE_STRIPE + '"};')
+    files = _zip(folder / "index.html", multi_file=multi_file)
+    assert files["vendor.js"].decode() == vendor
+    assert files["ui.js"].decode() == ui
+    assert b"ghp_abc" not in files["data/cfg.js"] and b"sk_live_abc" not in files["data/cfg.js"]
+
+
+@pytest.mark.parametrize("multi_file", [False, True])
+@pytest.mark.parametrize("name", ["tokens.json", "firebase-adminsdk.json", "auth.json", "passwords.csv"])
+def test_third_review_secret_files_are_never_published(tmp_path, name, multi_file):
+    folder = tmp_path / "art"
+    _write(folder, "metadata.json", "{}")
+    _write(folder, "index.html", f'<a href="{name}">x</a>')
+    _write(folder, name, '{"github_token":"' + FAKE_GH + '"}')
+    assert name not in _zip(folder / "index.html", multi_file=multi_file)
+
+
+def test_secrets_js_and_secret_santa_are_published(tmp_path):
+    folder = tmp_path / "art"
+    _write(folder, "metadata.json", "{}")
+    _write(folder, "index.html", '<script src="secrets.js"></script><a href="secret-santa.html">s</a>')
+    _write(folder, "secrets.js", "window.reveal = () => 1;")
+    _write(folder, "secret-santa.html", "<p>draw</p>")
+    for multi_file in (False, True):
+        assert {"secrets.js", "secret-santa.html"} <= set(_zip(folder / "index.html", multi_file=multi_file))

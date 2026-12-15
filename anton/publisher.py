@@ -54,7 +54,7 @@ from anton.publish_access import (
     resolve_publish_target,
     website_access,
 )
-from anton.utils.datasources import redact_key_material, scrub_credentials
+from anton.utils.datasources import redact_key_material, scrub_output
 
 # LLM API key env vars whose values must be stripped from published files.
 _LLM_SECRET_VARS = (
@@ -589,7 +589,11 @@ def _scrub_content(text: str) -> str:
         value = os.environ.get(var, "")
         if value:
             text = text.replace(value, "")
-    return redact_key_material(scrub_credentials(text))
+    # `scrub_output` is `scrub_credentials` plus token shapes (JWTs, Google
+    # tokens, Bearer values, token-keyed values); `redact_key_material` adds
+    # private keys, AWS secrets and GitHub/Stripe/Slack tokens. A published
+    # file is output: it leaves for the web.
+    return redact_key_material(scrub_output(text))
 
 
 def _scrubbed_bytes(raw: bytes, suffix: str) -> bytes:

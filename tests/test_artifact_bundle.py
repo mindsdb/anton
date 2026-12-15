@@ -473,11 +473,111 @@ def test_the_walk_stops_past_the_folder_cap(site, monkeypatch):
 def test_redact_key_material():
     from anton.utils.datasources import redact_key_material
 
-    pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk\n-----END OPENSSH PRIVATE KEY-----"
-    assert "b3BlbnNzaC1rZXk" not in redact_key_material(f"a\n{pem}\nb")
-    assert "zzz" not in redact_key_material("-----BEGIN EC PRIVATE KEY-----\nzzz")  # cut off before END
-    ini = "[default]\naws_access_key_id = AKIAIOSFODNN7EXAMPLE\naws_secret_access_key = wJalrXUtn/K7\n"
+    body = "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAAB"
+    pem = f"-----BEGIN OPENSSH PRIVATE KEY-----\n{body}\n-----END OPENSSH PRIVATE KEY-----"
+    assert body not in redact_key_material(f"a\n{pem}\nb")
+    assert body not in redact_key_material(f"-----BEGIN EC PRIVATE KEY-----\n{body}")  # cut off before END
+    secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+    ini = f"[default]\naws_access_key_id = AKIAIOSFODNN7EXAMPLE\naws_secret_access_key = {secret}\n"
     out = redact_key_material(ini)
     assert "AKIAIOSFODNN7EXAMPLE" not in out and "wJalrXUtn" not in out and "[default]" in out
-    assert "wJ" not in redact_key_material('{"aws_secret_access_key": "wJalrXUtn"}')
+    assert "wJ" not in redact_key_material(f'{{"aws_secret_access_key": "{secret}"}}')
     assert redact_key_material("plain text, a public cert is fine") == "plain text, a public cert is fine"
+
+
+# ── third review of #964 ──────────────────────────────────────────────
+
+_PEM_BODY = "MIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gunVTLw7onLRnrq0"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'var PEM="-----BEGIN RSA PRIVATE KEY-----";function parse(k){return k.indexOf(PEM)}\nwindow.app=1;',
+        "const h='-----BEGIN PRIVATE KEY-----',f='-----END PRIVATE KEY-----';export{h,f};",
+        "if(s.startsWith('-----BEGIN ENCRYPTED PRIVATE KEY-----'))throw new Error('x')\nvar rest=1;",
+        'label.textContent="aws_secret_access_key: "+v; render();',
+        '{"aws_secret_access_key_label":"Secret key","aws_secret_access_key":"<enter>","note":"ok"}',
+        'a{background:url(data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk)}',
+        "!function(e){var t={};function n(r){if(t[r])return t[r].exports}n.m=e}([]);var token=a.token||'';",
+        '{"token": "abc", "tokens": [1, 2], "next_token": null, "bearer": "see docs"}',
+    ],
+)
+def test_key_material_redaction_leaves_code_and_data_alone(text):
+    """Third review 1-3: no truncation, no syntax breaks, no false hits."""
+    from anton.utils.datasources import redact_key_material
+
+    assert redact_key_material(text) == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"-----BEGIN RSA PRIVATE KEY-----\n{_PEM_BODY}\n{_PEM_BODY[:40]}\n-----END RSA PRIVATE KEY-----",
+        f'{{"private_key": "-----BEGIN PRIVATE KEY-----\\n{_PEM_BODY}\\n-----END PRIVATE KEY-----\\n"}}',
+        f"-----BEGIN OPENSSH PRIVATE KEY-----\r\n{_PEM_BODY}\r\n",
+        f"-----BEGIN EC PRIVATE KEY-----\n{_PEM_BODY}\n</script>",
+        f"-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,ABCDEF\n\n{_PEM_BODY}\n"
+        "-----END RSA PRIVATE KEY-----",
+    ],
+)
+def test_real_private_keys_are_redacted_and_nothing_after_them(text):
+    from anton.utils.datasources import redact_key_material
+
+    out = redact_key_material(text + "\nconst after = 1;")
+    assert _PEM_BODY[:30] not in out and "[REDACTED_PRIVATE_KEY]" in out
+    assert out.endswith("\nconst after = 1;")
+
+
+def test_aws_secret_values_need_a_secret_shape():
+    from anton.utils.datasources import redact_key_material
+
+    secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+    for text in (f"aws_secret_access_key = {secret}", f'"aws_secret_access_key": "{secret}"',
+                 f"AWS_SECRET_ACCESS_KEY: {secret}"):
+        assert secret not in redact_key_material(text)
+    assert redact_key_material("aws_secret_access_key = short") == "aws_secret_access_key = short"
+
+
+@pytest.mark.parametrize("token", [
+    "ghp_" + "a" * 36, "github_pat_" + "A" * 22 + "_" + "b" * 59, "sk_live_" + "c" * 24, "rk_test_" + "d" * 24,
+    "xoxb-1234567890-abcdefghij",
+])
+def test_provider_tokens_are_redacted(token):
+    from anton.utils.datasources import redact_key_material
+
+    assert token not in redact_key_material(f'{{"t": "{token}"}}')
+
+
+def test_key_material_redaction_is_linear():
+    import time
+
+    from anton.utils.datasources import redact_key_material
+
+    for text in ("-----BEGIN RSA PRIVATE KEY-----\n" + "A" * 4_000_000,
+                 ("-----BEGIN " + "A" * 30 + " ") * 100_000,
+                 " aws_secret_access_key" * 100_000,
+                 ("ghp_" + "a" * 30 + " ") * 100_000):
+        started = time.monotonic()
+        redact_key_material(text)
+        assert time.monotonic() - started < 2
+
+
+@pytest.mark.parametrize("name", [
+    "secret.json", "secrets.yaml", "secret-prod.env", "token.json", "tokens.txt", "my-tokens.json",
+    "password.txt", "passwords.csv", "keys.json", "auth.json", "firebase-adminsdk-x1.json", "db.sqlite3.json",
+    "backup.dump", "db.bak", "dump.sql",
+])
+def test_third_review_secret_names(name):
+    from anton.core.artifacts.bundle import is_secret_name
+
+    assert is_secret_name(name) and not is_bundle_path(name)
+
+
+@pytest.mark.parametrize("name", [
+    "secret-santa.html", "secrets.js", "tokenizer.js", "password-strength.js", "config.json", "keynote.css",
+])
+def test_code_and_pages_named_like_secrets_are_allowed(name):
+    from anton.core.artifacts.bundle import is_secret_name
+
+    assert not is_secret_name(name) and is_bundle_path(name)
