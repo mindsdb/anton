@@ -130,11 +130,11 @@ async def test_a_name_not_listed_is_never_checked_through_another_and_is_asked_a
     for words in (
         "call no connection to answer about it",
         "not among this chat's connections",
-        "ask before calling it",
+        "name it and ask before calling it",
         "never evidence about another",
     ):
         assert words in unlisted_rule, words
-    assert "not connected in this chat" not in block
+    assert "not connected" not in unlisted_rule
     assert prompt.index("matches none of them") < prompt.index("CUSTOM API USAGE NOTES\n")
 
 
