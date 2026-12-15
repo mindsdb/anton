@@ -388,8 +388,9 @@ RULES: tuple[Rule, ...] = (
     Rule("errors", "A data service is called from the browser: ",
          _both(_FRONT_BOTH, "a data service is called from the")),
     # ENG-5126: a deck's slide scaled by one axis ran past the window's edge.
-    # ENG-5521: the host's fit script scales the stage the deck marks.
-    Rule("errors", "A slide must fit the window's width and height: build the slides inside one ",
+    # ENG-5521: the host's fit script scales the stage the deck marks; an
+    # unmarked deck must still scale both ways itself.
+    Rule("errors", "A slide must fit the window's width and height: no element is marked ",
          (("deck", "data-deck-stage"),)),
     # Root-relative paths. This does not reopen I-17 above: that decision is
     # about ABSOLUTE URLs, which stay unchecked. A value that starts with a

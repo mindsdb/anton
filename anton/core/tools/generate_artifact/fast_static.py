@@ -680,7 +680,7 @@ async def run(state):
                 # Only a page with a map or globe pays for the place lookup
                 found = places.index(bound_data) if places.needed(response.content) else None
                 html = observed_data.bind(html, bound_data, found, checks=components, as_files=as_files)
-            if deck or looks_like_deck(html):
+            if not components and (deck or looks_like_deck(html)):
                 # The host's fit script, not the model's (ENG-5521).
                 html = ensure_deck_fit(html)
             if state.style_assets and not as_files:

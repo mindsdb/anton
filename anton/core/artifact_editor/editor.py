@@ -308,6 +308,10 @@ class ArtifactEditor:
         self.served: dict[str, str] = {}
         self.used: dict[str, int] = {}
         self.applied: list[str] = []
+        # Pages only the host's deck fit script changed (ENG-5521): still
+        # written, undone and versioned with the edit, but not named to the
+        # user as something the edit updated.
+        self._fit_only: set[str] = set()
         self.attempted: list[str] = []
         self.unplaced: list[str] = []
         self.read_paths: list[str] = []
@@ -538,7 +542,7 @@ class ArtifactEditor:
                     result = await self._check()
                     if result.status == "failed":
                         raise _GiveUp("the model stopped answering, and the check failed", result)
-                    return self._outcome("Updated " + ", ".join(self.applied) + ".", result)
+                    return self._outcome(self._updated(), result)
                 self.empties = 0
                 self._assistant(reply, [])
                 if self.applied:
@@ -577,7 +581,7 @@ class ArtifactEditor:
                     self.complete, self.closing = False, ""
                     self._check_failed(result)
                     continue
-                return self._outcome(self.closing or "Updated " + ", ".join(self.applied) + ".", result)
+                return self._outcome(self.closing or self._updated(), result)
         raise _OutOfRounds()
 
     def _assistant(self, text: str, calls: Sequence[ToolCall]) -> None:
@@ -830,6 +834,7 @@ class ArtifactEditor:
         self.ws.write(files)
 
     def _landed(self, paths: Sequence[str]) -> None:
+        self._fit_only.difference_update(paths)
         for path in paths:
             if path not in self.applied:
                 self.applied.append(path)
@@ -984,6 +989,14 @@ class ArtifactEditor:
             view = self._view(path)
             if not view or not looks_like_deck(view):
                 continue
+            # A CoworkPage page shows only its program: the script would land
+            # outside it, and the workspace refuses that write.
+            try:
+                raw = (self.ws.folder / path).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if self.ws.is_component_html(raw):
+                continue
             fitted = ensure_deck_fit(view)
             if fitted == view:
                 continue
@@ -992,7 +1005,10 @@ class ArtifactEditor:
             except WorkspaceError as exc:
                 self.progress.log(f"could not add the deck fit script to {path}: {_clip(str(exc), 120)}")
                 continue
+            fit_only = path not in self.applied
             self._landed([path])
+            if fit_only:
+                self._fit_only.add(path)
             self.progress.log(f"added the deck fit script to {path}")
 
     async def _check(self) -> CheckResult:
@@ -1043,6 +1059,11 @@ class ArtifactEditor:
         self._stage("fixing", round=self.fix_rounds, findings=len(result.findings))
         image = (result.screenshot_b64, result.screenshot_media_type) if result.screenshot_b64 else None
         self._say(prompts.CHECK_FAILED + result.describe(), image=image)
+
+    def _updated(self) -> str:
+        """The fallback reply: the files the edit changed, not those only the deck fit script touched."""
+        named = [p for p in self.applied if p not in self._fit_only] or list(self.applied)
+        return "Updated " + ", ".join(named) + "."
 
     def _outcome(self, reply: str, check: CheckResult | None, *, rewrote: bool = False) -> Outcome:
         return Outcome("applied", reply=reply.strip(), files=list(self.applied), check=check, rewrote=rewrote)

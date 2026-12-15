@@ -66,10 +66,15 @@ PRESENTATION_GUIDANCE = """\
   title that may wrap the room for its second line. Next and previous with
   the arrow keys, Page Up and Page Down, space, a click on the right or
   left half, and small on-screen buttons; a quiet counter ("3 / 12"); a
-  full-screen button; the slide in the URL hash so a reload or link lands on
+  full-screen button that calls `document.documentElement.requestFullscreen()`
+  (the whole page, never the stage: the browser's full-screen styles would
+  undo its scale); the slide in the URL hash so a reload or link lands on
   it. Controls sit in a corner clear
   of slide content and fade when idle: outside the stage, or in a corner
-  every slide keeps empty, never over a footer, source line or title. Print
+  every slide keeps empty, never over a footer, source line or title. A
+  control outside the stage is `position: fixed` with a `z-index` of 1 or
+  more: the stage is pinned at `z-index: 0` and covers anything in normal
+  flow. Print
   and Save as PDF give exactly one slide per page at 16:9 (`@page { size:
   1920px 1080px; margin: 0 }`), every slide in its final state, no
   controls. Speaker notes, when the request has them, stay hidden until the
