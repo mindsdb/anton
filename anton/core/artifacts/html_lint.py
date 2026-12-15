@@ -51,7 +51,7 @@ _RESULT_END = "RESULT_JSON_END"
 class HtmlFinding:
     """A console error, failed local-asset request, crash, or empty-body render."""
 
-    kind: str  # "console_error" | "failed_request" | "blocked_request" | "crashed" | "empty_page"
+    kind: str  # "console_error" | "failed_request" | "blocked_request" | "crashed" | "empty_page" | "overlap"
     detail: str
 
     def message(self) -> str:
@@ -325,6 +325,10 @@ def _findings_from_result(result: dict) -> list[HtmlFinding]:
         findings.append(
             HtmlFinding(kind="crashed", detail="renderer process crashed while loading the page")
         )
+    for pair in (result.get("overlaps") or [])[:5]:
+        if isinstance(pair, dict):
+            detail = f"\"{pair.get('a', '?')}\" and \"{pair.get('b', '?')}\""
+            findings.append(HtmlFinding(kind="overlap", detail=scrub_output(detail)))
     if result.get("emptyPage"):
         findings.append(
             HtmlFinding(

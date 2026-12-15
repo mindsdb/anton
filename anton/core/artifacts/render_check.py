@@ -114,6 +114,7 @@ FindingKind = Literal[
     "blank_view",
     "overflow",
     "loading_label",
+    "overlap",
     "crashed",
     "timeout",
 ]
@@ -319,10 +320,10 @@ class RenderCheckResult(BaseModel):
     3. otherwise `failed` on any `uncaught_exception`, `console_error` or
        `crashed` finding, even beside a `timeout` one;
     4. otherwise `unverified` when a `timeout` finding exists, so a
-       `blank_view`, `overflow` or `loading_label` seen before the deadline
-       stays unverified;
+       `blank_view`, `overflow`, `loading_label` or `overlap` seen before
+       the deadline stays unverified;
     5. otherwise `failed` on any other finding (`blank_view`, `overflow`,
-       `loading_label`);
+       `loading_label`, `overlap`);
     6. otherwise `passed`.
 
     An answer whose status breaks the rule does not validate, so a service
@@ -456,7 +457,7 @@ def grouped_findings(findings: Sequence[RenderFinding]) -> GroupedFindings:
 # Seen before the deadline, these may have drawn or settled given the time:
 # the kinds a timeout leaves unverified (rule 4 in `RenderCheckResult`). A
 # loading label is one: the page may hide it once its last view has drawn.
-_MAY_STILL_DRAW_KINDS = frozenset({"blank_view", "overflow", "loading_label"})
+_MAY_STILL_DRAW_KINDS = frozenset({"blank_view", "overflow", "loading_label", "overlap"})
 
 
 class UnverifiedFindings(NamedTuple):

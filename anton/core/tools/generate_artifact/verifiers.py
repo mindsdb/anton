@@ -1023,6 +1023,10 @@ def _render_verdict(findings: list[RenderFinding]) -> VerifyResult:
             errors.append(
                 f"Loaded in a headless browser, the page is wider than the screen: {detail} ({where})"
             )
+        elif kind == "overlap":
+            errors.append(
+                f"Loaded in a headless browser, text was drawn over other text: {detail} ({where})"
+            )
         elif kind == "loading_label":
             errors.append(
                 "Loaded in a headless browser, a loading message still showed over a view that had "
@@ -1088,6 +1092,10 @@ def _browser_verdict(findings, *, served: bool) -> VerifyResult:
             errors.append(
                 "Loaded in a headless browser, the page broke the app preview's content "
                 f"security policy (it reaches no host but https://cdn.jsdelivr.net): {f.detail}"
+            )
+        elif f.kind == "overlap":
+            errors.append(
+                f"Loaded in a headless browser, text was drawn over other text: {f.detail}"
             )
         elif f.kind == "empty_page":
             # A warning, not an error: the runner calls this a heuristic. A
