@@ -177,7 +177,7 @@ def _page(folder, text="<html><head></head><body>x</body></html>"):
 
 
 @pytest.mark.parametrize("rel", ["styles/site.css", "assets/app.js", "assets/m.mjs", "assets/icon.svg",
-                                 "data/extra.json", "notes.txt", "rows.csv", "about.md", "other.html"])
+                                 "data/extra.json", "notes.txt", "rows.csv", "about.md"])
 def test_editor_with_the_flag_creates_text_files(tmp_path, rel):
     _page(tmp_path)
     ws = ArtifactWorkspace(tmp_path, kind="html-app", primary="index.html", multi_file=True)
@@ -188,7 +188,7 @@ def test_editor_with_the_flag_creates_text_files(tmp_path, rel):
 
 @pytest.mark.parametrize("rel", ["assets/logo.png", "a.woff2", ".env", "assets/.hidden.js", "../out.css",
                                  "metadata.json", "README.md", "prd.md", "state.json", "backend.py", "x.exe",
-                                 "a\\b.css", "observed-data.json"])
+                                 "a\\b.css", "observed-data.json", "other.html", "pages/two.htm"])
 def test_editor_with_the_flag_refuses_other_files(tmp_path, rel):
     _page(tmp_path)
     ws = ArtifactWorkspace(tmp_path, kind="html-app", primary="index.html", multi_file=True)
@@ -255,3 +255,75 @@ def test_editor_system_prompt_uses_the_workspace_flag(tmp_path):
     ws = ArtifactWorkspace(tmp_path, kind="html-app", primary="index.html", multi_file=True)
     editor = ArtifactEditor(ws, object(), None, None)
     assert prompts.MULTI_FILE_HTML_RULE in editor.system
+
+
+# ── security review of #964 ───────────────────────────────────────────
+
+
+@pytest.mark.parametrize("rel", ["DATA/observed.js", "data/Observed.JSON", "Data/OBSERVED.js", "data/observed.JS"])
+def test_editor_refuses_the_bound_data_files_in_any_case(tmp_path, rel):
+    """Review item 2: on a case-insensitive disk these name the host-written files."""
+    _page(tmp_path)
+    write_data_files(tmp_path, "observed", {"k": [1]})
+    ws = ArtifactWorkspace(tmp_path, kind="html-app", primary="index.html", multi_file=True)
+    for create in (False, True):
+        assert "source data" in ws.refuse_reason(rel, create=create)
+    with pytest.raises(WorkspaceError):
+        ws.write({rel: "window.ARTIFACT_DATA = {};"})
+    assert parse_loader_js((tmp_path / "data/observed.js").read_text()) == {"k": [1]}
+
+
+@pytest.mark.parametrize("multi_file", [False, True])
+@pytest.mark.parametrize("rel", ["METADATA.json", "Prd.md", "readme.MD", "Observed-Data.json",
+                                 "Presentation-Program.js", ".Published.json"])
+def test_editor_refuses_internal_files_in_any_case(tmp_path, rel, multi_file):
+    _page(tmp_path)
+    ws = ArtifactWorkspace(tmp_path, kind="html-app", primary="index.html", multi_file=multi_file)
+    assert ws.refuse_reason(rel, create=False) is not None
+    assert ws.refuse_reason(rel, create=True) is not None
+
+
+@pytest.mark.parametrize("rel", ["state.json", "STATE.JSON", "Snapshot.json"])
+def test_editor_with_the_flag_refuses_the_saved_page_state(tmp_path, rel):
+    _page(tmp_path)
+    (tmp_path / "state.json").write_text("{}")
+    ws = ArtifactWorkspace(tmp_path, kind="html-app", primary="index.html", multi_file=True)
+    assert "saved state" in ws.refuse_reason(rel, create=False)
+
+
+def test_editor_with_the_flag_never_creates_a_second_page(tmp_path):
+    """Review item 10: only the primary page is render-checked, so no new pages."""
+    _page(tmp_path)
+    ws = ArtifactWorkspace(tmp_path, kind="html-app", primary="index.html", multi_file=True)
+    assert "Another page" in ws.refuse_reason("about.html", create=True)
+    assert "never a second page" in prompts.instructions(multi_file=True).lower() or \
+        "Never a second page" in prompts.instructions(multi_file=True)
+
+
+def test_refresh_keeps_a_non_default_data_name(tmp_path):
+    """Review item 7: the page keeps loading the file the refresh wrote."""
+    folder, key, html = _files_dashboard(tmp_path, checks=True)
+    html = html.replace("data/observed.js", "data/sales.js")
+    (folder / "index.html").write_text(html)
+    write_data_files(folder, "sales", {key: {"rows": [{"count": 12, "label": "Monday"}]}})
+    fresh = {"rows": [{"count": 99, "label": "Tue"}]}
+    refresh_data(folder, fresh)
+    page = (folder / "index.html").read_text()
+    assert observed_data.bound_data_file(page) == "data/sales.json"
+    assert parse_loader_js((folder / "data/sales.js").read_text()) == {key: fresh}
+    assert json.loads((folder / "data/sales.json").read_text()) == {key: fresh}
+
+
+def test_a_loader_name_in_another_case_is_not_a_file_binding():
+    html = SHELL.replace("<head>", '<head><SCRIPT SRC="data/Observed.js" DATA-COWORK-OBSERVED></SCRIPT>')
+    assert observed_data.bound_data_file(html) is None
+    upper_tag = SHELL.replace("<head>", '<head><SCRIPT SRC="data/sales.js" DATA-COWORK-OBSERVED></SCRIPT>')
+    assert observed_data.bound_data_name(upper_tag) == "sales"
+
+
+def test_bind_takes_the_data_name():
+    value = {"rows": [1]}
+    html = observed_data.bind(SHELL, {observed_data.identity(value): value}, as_files=True, name="sales")
+    assert '<script src="data/sales.js" data-cowork-observed></script>' in html
+    with pytest.raises(ValueError):
+        observed_data.bind(SHELL, {"k": value}, as_files=True, name="../x")

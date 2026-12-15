@@ -296,3 +296,93 @@ def test_flag_from_the_environment(monkeypatch):
 
     monkeypatch.setenv("ANTON_MULTI_FILE_ARTIFACTS", "true")
     assert AntonSettings(_env_file=None).multi_file_artifacts is True
+
+
+# ── security review of #964 ───────────────────────────────────────────
+
+
+@posix_only
+def test_an_artifact_folder_that_is_a_link_is_refused(site, tmp_path):
+    """Review item 5: the folder itself is opened no-follow, never resolved."""
+    _write(site, "creds.json", '{"k": 1}')
+    linked = tmp_path / "linked-artifact"
+    linked.symlink_to(site, target_is_directory=True)
+    with pytest.raises(BundleRefused):
+        bundle_files(linked, primary="index.html")
+    with pytest.raises(OSError):
+        read_bundle_file(linked, "creds.json")
+    out = io.BytesIO()
+    with pytest.raises(BundleRefused):
+        write_bundle_zip(linked, out, primary="index.html")
+
+
+def test_folders_past_the_depth_limit_refuse_the_listing(site, monkeypatch):
+    """Review item 12: never a silently partial bundle."""
+    monkeypatch.setattr(bundle_mod, "MAX_DEPTH", 2)
+    _write(site, "a/b/c/deep.png")
+    with pytest.raises(BundleTooLarge):
+        bundle_files(site, primary="index.html")
+
+
+def test_the_walk_stops_once_past_the_file_cap(site, monkeypatch):
+    monkeypatch.setattr(bundle_mod, "MAX_FILES", 3)
+    seen = []
+    real = bundle_mod._walk_fd
+
+    def counting(*args, **kw):
+        for rel in real(*args, **kw):
+            seen.append(rel)
+            yield rel
+
+    monkeypatch.setattr(bundle_mod, "_walk_fd", counting)
+    for i in range(50):
+        _write(site, f"many/{i:02}.png")
+    with pytest.raises(BundleTooLarge):
+        bundle_files(site, primary="index.html")
+    assert len(set(seen)) <= 4  # recursion yields through each level
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "a‮gnp.js", "zero​width.css", "bom﻿.css", "assets/⁦x.png",
+        "CON.css", "con", "nul.txt", "assets/Aux.png", "COM1.js", "lpt9.json", "prn.tar.css",
+    ],
+)
+def test_invisible_characters_and_reserved_names_are_refused(path):
+    assert not is_bundle_path(path)
+
+
+def test_names_that_only_start_like_reserved_ones_are_fine():
+    assert is_bundle_path("console.css") and is_bundle_path("com10.js") and is_bundle_path("auxiliary.png")
+
+
+def test_a_file_that_changes_after_the_listing_is_never_zipped(site, monkeypatch):
+    """Review item 1: the bytes zipped are the bytes the caps were checked on."""
+    real = bundle_mod.bundle_files
+
+    def then_grow(*args, **kw):
+        files = real(*args, **kw)
+        (site / "assets" / "logo.png").write_bytes(b"\x89PNG" + b"x" * 1000)
+        return files
+
+    monkeypatch.setattr(bundle_mod, "bundle_files", then_grow)
+    with pytest.raises(BundleError):
+        write_bundle_zip(site, io.BytesIO(), primary="index.html")
+
+
+def test_iter_bundle_yields_each_file_once_with_its_bytes(site):
+    files = bundle_files(site, primary="index.html")
+    got = list(bundle_mod.iter_bundle(site, files))
+    assert [f.path for f, _ in got] == [f.path for f in files]
+    assert all(hashlib.sha256(data).hexdigest() == f.sha256 for f, data in got)
+
+
+def test_error_messages_carry_no_absolute_paths(site, tmp_path):
+    root = (tmp_path / "grants").resolve()
+    grants = {key: root / key for key in ("project_dir", "home_dir", "tmp_dir")}
+    for grant in grants.values():
+        grant.mkdir(parents=True)
+    with pytest.raises(BundleRefused) as refused:
+        bundle_files(site, primary="index.html", policy=CellSandbox(**grants, user_name="artist"))
+    assert str(tmp_path) not in str(refused.value)

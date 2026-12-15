@@ -164,3 +164,50 @@ def test_embed_step_follows_the_flag(tmp_path, multi_file):
         assert f'src="{ref}"' in html and "data:" not in html
     else:
         assert 'src="data:image/png;base64,' in html
+
+
+# ── security review of #964 ───────────────────────────────────────────
+
+
+def test_staging_never_replaces_a_file_already_in_assets(tmp_path):
+    """Review item 11: a model-written file or an earlier attachment keeps its bytes."""
+    src = _png(tmp_path / "u" / "logo.png", b"new")
+    art = tmp_path / "art"
+    (art / "assets").mkdir(parents=True)
+    (art / "assets" / "LOGO.png").write_bytes(b"the model's own logo")
+    kept, _ = resolve_attachments([str(src)], workspace=tmp_path)
+    assert stage_assets(kept, art, static=False, into_assets=True) == ["assets/logo-2.png"]
+    assert (art / "assets" / "LOGO.png").read_bytes() == b"the model's own logo"
+
+
+def test_staging_the_same_file_again_reuses_its_name(tmp_path):
+    src = _png(tmp_path / "u" / "logo.png", b"same")
+    art = tmp_path / "art"
+    art.mkdir()
+    kept, _ = resolve_attachments([str(src)], workspace=tmp_path)
+    assert stage_assets(kept, art, static=False, into_assets=True) == ["assets/logo.png"]
+    again, _ = resolve_attachments([str(src)], workspace=tmp_path)
+    assert stage_assets(again, art, static=False, into_assets=True) == ["assets/logo.png"]
+    assert sorted(p.name for p in (art / "assets").iterdir()) == ["logo.png"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="links differ on Windows")
+def test_without_a_policy_a_linked_assets_folder_or_name_is_refused(tmp_path):
+    src = _png(tmp_path / "u" / "logo.png")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    art = tmp_path / "art"
+    art.mkdir()
+    (art / "assets").symlink_to(outside, target_is_directory=True)
+    kept, _ = resolve_attachments([str(src)], workspace=tmp_path)
+    assert stage_assets(kept, art, static=False, into_assets=True) == []
+    assert list(outside.iterdir()) == []
+
+    art2 = tmp_path / "art2"
+    (art2 / "assets").mkdir(parents=True)
+    victim = tmp_path / "victim.png"
+    victim.write_bytes(b"theirs")
+    (art2 / "assets" / "logo.png").symlink_to(victim)
+    kept2, _ = resolve_attachments([str(src)], workspace=tmp_path)
+    assert stage_assets(kept2, art2, static=False, into_assets=True) == ["assets/logo-2.png"]
+    assert victim.read_bytes() == b"theirs"

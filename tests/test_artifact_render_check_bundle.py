@@ -131,15 +131,73 @@ def test_a_symlinked_asset_is_not_inlined(tmp_path, sent):
     assert _b64(b"TOP SECRET") not in sent[0]
 
 
-def test_over_the_cap_is_unverified_not_failed(site, sent, monkeypatch):
-    monkeypatch.setattr(render_check, "MAX_PAGE_BYTES", 200)
-    _write(site, "assets/big.png", b"x" * 150)
-    page = _write(site, "index.html", '<html><body><img src="assets/big.png"></body></html>')
+def test_an_oversized_file_is_left_for_the_check_to_report(site, sent, monkeypatch):
+    """Review item 8: one big sibling must not turn the whole check off. It stays
+    a reference (the service reports it as a separate file); the rest is inlined."""
+    monkeypatch.setattr(render_check, "MAX_PAGE_BYTES", 400)
+    _write(site, "assets/big.png", b"x" * 1000)
+    page = _write(
+        site, "index.html", '<html><body><img src="assets/big.png"><img src="assets/hero.webp"></body></html>',
+    )
+    check_file(page, cell_sandbox=None)
+    assert len(sent) == 1
+    assert 'src="assets/big.png"' in sent[0]
+    assert _b64(b"WEBP") in sent[0]
+    assert len(sent[0].encode()) <= 400
+
+
+def test_a_page_itself_over_the_cap_is_still_unverified(tmp_path, sent, monkeypatch):
+    monkeypatch.setattr(render_check, "MAX_PAGE_BYTES", 100)
+    page = _write(tmp_path / "a", "index.html", "<p>" + "x" * 200)
     outcome = check_file(page, cell_sandbox=None)
-    assert isinstance(outcome, RenderCheckUnavailable)
-    assert outcome.status == "unverified"
-    assert "page and its files are over" in outcome.reason
+    assert isinstance(outcome, RenderCheckUnavailable) and outcome.status == "unverified"
     assert sent == []
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        "<script" * 40_000,
+        "<style>" * 40_000,
+        "<!--" + "<script>" * 30_000,
+        '<img src="' + "<a " * 60_000,
+        "<style>" + "url(" * 60_000,
+        '<div style="' + "url(" * 60_000 + '">',
+        "<" * 200_000,
+    ],
+)
+def test_adversarial_pages_are_inlined_in_linear_time(site, sent, tail):
+    """Review item 4: unclosed openers must not make the scan quadratic."""
+    import time
+
+    page = _write(site, "index.html", '<html><body><img src="assets/logo.png">' + tail)
+    started = time.monotonic()
+    check_file(page, cell_sandbox=None)
+    assert time.monotonic() - started < 1.5
+    assert len(sent) == 1
+
+
+def test_inlining_stops_at_its_time_budget(site, sent, monkeypatch):
+    monkeypatch.setattr(render_check, "INLINE_TIME_BUDGET_S", -1.0)
+    html = '<html><body><img src="assets/logo.png"></body></html>'
+    page = _write(site, "index.html", html)
+    check_file(page, cell_sandbox=None)
+    assert sent == [html]
+
+
+def test_inlined_text_files_are_scrubbed(site, sent):
+    """Review item 9: siblings leave this process scrubbed like page text."""
+    jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
+    _write(site, "data/observed.js", f'window.ARTIFACT_DATA = {{"token": "{jwt}"}};\n')
+    _write(site, "styles/deck.css", f"/* {jwt} */ h1{{color:red}}")
+    page = _write(
+        site, "index.html",
+        '<html><head><link rel="stylesheet" href="styles/deck.css"></head>'
+        '<body><script src="data/observed.js"></script></body></html>',
+    )
+    check_file(page, cell_sandbox=None)
+    assert jwt not in sent[0]
+    assert "color:red" in sent[0] and "window.ARTIFACT_DATA" in sent[0]
 
 
 def test_inlines_under_a_policy_only_inside_the_grants(tmp_path, sent):

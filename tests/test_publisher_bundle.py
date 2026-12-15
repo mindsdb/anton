@@ -146,14 +146,16 @@ def test_publish_threads_the_flag(site, monkeypatch):
 
     seen = {}
 
-    def fake_zip(path, *, multi_file=False):
+    def fake_zip(path, *, multi_file=False, policy=None):
         seen["multi_file"] = multi_file
+        seen["policy"] = policy
         return b"zip"
 
     monkeypatch.setattr(publisher, "_zip_html", fake_zip)
     monkeypatch.setattr(publisher, "_post_upload", lambda *a, **k: (200, b'{"md5": "m"}'))
-    publisher.publish(site / "index.html", api_key="k", multi_file=True)
-    assert seen == {"multi_file": True}
+    policy = object()
+    publisher.publish(site / "index.html", api_key="k", multi_file=True, policy=policy)
+    assert seen == {"multi_file": True, "policy": policy}
 
 
 def test_a_loose_page_outside_an_artifact_folder_takes_only_its_references(tmp_path):
@@ -164,3 +166,85 @@ def test_a_loose_page_outside_an_artifact_folder_takes_only_its_references(tmp_p
     _write(tmp_path, "work/notes.md", "private")
     files = _zip(tmp_path / "work" / "report.html", multi_file=True)
     assert set(files) == {"index.html", "chart.png"}
+
+
+# ── security review of #964 ───────────────────────────────────────────
+
+
+def test_a_file_that_grows_after_the_listing_stops_the_publish(site, monkeypatch):
+    """Review item 1: one read per file, checked against the listing."""
+    import anton.publisher as publisher
+
+    real = publisher.bundle_files
+
+    def then_grow(*args, **kw):
+        files = real(*args, **kw)
+        (site / "assets" / "bg.png").write_bytes(b"PNG" + b"x" * 4096)
+        return files
+
+    monkeypatch.setattr(publisher, "bundle_files", then_grow)
+    with pytest.raises(PublishBundleError, match="changed after"):
+        _zip_html(site / "index.html", multi_file=True)
+
+
+def test_the_total_cap_holds_while_zipping(site, monkeypatch):
+    monkeypatch.setattr(bundle_mod, "MAX_TOTAL_BYTES", 10_000)
+    _write(site, "assets/big.png", b"x" * 20_000)
+    with pytest.raises(PublishBundleError, match="too large"):
+        _zip_html(site / "index.html", multi_file=True)
+
+
+@pytest.mark.parametrize("ref", [".env", "state.json", "snapshot.json", "metadata.json", ".git/config",
+                                 "sub/.secret.json", "prd.md", "Observed-Data.json"])
+def test_without_the_flag_owner_side_files_are_never_published(tmp_path, ref):
+    """Review item 3: the wider reference scan must not reach owner-side files."""
+    folder = tmp_path / "page"
+    _write(folder, "index.html",
+           f'<link rel="stylesheet" href="s.css"><img srcset="{ref} 1x"><a href="{ref}?x=1">x</a>')
+    _write(folder, "s.css", f"body{{background:url('{ref}')}}")
+    _write(folder, ref, "SECRET=1")
+    files = _zip(folder / "index.html")
+    assert set(files) == {"index.html", "s.css"}
+
+
+def test_without_the_flag_any_utf8_file_is_scrubbed(tmp_path, monkeypatch):
+    import anton.publisher as publisher
+
+    monkeypatch.setattr(publisher, "scrub_credentials", lambda text: text.replace(FAKE_KEY, "[REDACTED]"))
+    folder = tmp_path / "page"
+    _write(folder, "index.html", '<a href="notes.log">n</a><img src="a.png">')
+    _write(folder, "notes.log", f"key={FAKE_KEY}")
+    _write(folder, "a.png", b"\x89PNG\x00\xff")
+    files = _zip(folder / "index.html")
+    assert FAKE_KEY.encode() not in files["notes.log"]
+    assert files["a.png"] == b"\x89PNG\x00\xff"
+
+
+def test_the_read_policy_is_held_to(site, tmp_path):
+    """Review item 6: a folder outside the person's grants is never read."""
+    from anton.core.backends.sandbox import CellSandbox
+
+    root = (tmp_path / "grants").resolve()
+    grants = {key: root / key for key in ("project_dir", "home_dir", "tmp_dir")}
+    for grant in grants.values():
+        grant.mkdir(parents=True)
+    policy = CellSandbox(**grants, user_name="artist")
+    with pytest.raises(PublishBundleError) as refused:
+        _zip_html(site / "index.html", multi_file=True, policy=policy)
+    assert str(tmp_path) not in str(refused.value)
+
+
+def test_publish_errors_name_no_absolute_paths(site, monkeypatch):
+    monkeypatch.setattr(bundle_mod, "MAX_FILES", 3)
+    with pytest.raises(PublishBundleError) as refused:
+        _zip_html(site / "index.html", multi_file=True)
+    assert str(site) not in str(refused.value)
+
+
+def test_the_tool_handler_passes_the_session_read_policy():
+    import inspect
+
+    import anton.tools as tools
+
+    source = inspect.getsource(tools.handle_publish_or_preview)
+    assert source.count('policy=read_policy_of(getattr(session, "_scratchpads", None))') == 2

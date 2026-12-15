@@ -817,21 +817,40 @@ def read_page_bytes(path: Path, *, cell_sandbox: ReadPolicy | None) -> bytes:
     return read_bytes_nofollow(real.anchor, real, limit=MAX_PAGE_BYTES)
 
 
-class _InlineTooLarge(Exception):
-    """The page with its inlined files would pass `MAX_PAGE_BYTES`."""
+class _InlineTooSlow(Exception):
+    """Inlining ran past `INLINE_TIME_BUDGET_S`; the page is sent as it is."""
+
+
+def _tag_end(text: str, pos: int) -> int:
+    """The index just past the ">" that ends the start tag whose attributes
+    begin at `pos`, honouring quotes; -1 when it never ends. Linear."""
+    while True:
+        m = _TAG_STOPS.search(text, pos)
+        if m is None:
+            return -1
+        if m[0] == ">":
+            return m.end()
+        close = text.find(m[0], m.end())
+        if close < 0:
+            return -1
+        pos = close + 1
 
 
 _SCHEME = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
-# A comment, a whole script or style element, or a start tag (quotes may hold ">").
-_SEGMENT = re.compile(
-    r"<!--.*?-->"
-    r"|(?P<script><script\b(?P<sattrs>(?:[^>\"']|\"[^\"]*\"|'[^']*')*)>(?P<sbody>.*?)</script\s*>)"
-    r"|(?P<style><style\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>)(?P<css>.*?)(?P<styleend></style\s*>)"
-    r"|(?P<tag><(?P<name>[a-zA-Z][\w:-]*)(?P<attrs>(?:[^>\"']|\"[^\"]*\"|'[^']*')*)>)",
-    re.S | re.I,
-)
+# A tag name right after "<"; the rest of a start tag is scanned by `_tag_end`.
+_TAG_OPEN = re.compile(r"<([a-zA-Z][\w:-]*)")
+_TAG_STOPS = re.compile(r"[>\"']")
+_CLOSERS = {
+    "script": re.compile(r"</script\s*>", re.I),
+    "style": re.compile(r"</style\s*>", re.I),
+}
+# How long inlining may take before the page is sent as it is. The scan is
+# linear, so this only guards a pathological page, outside the check timeout.
+INLINE_TIME_BUDGET_S = 2.0
 _ATTR = re.compile(r"""(?P<pre>\s)(?P<name>[^\s"'>/=]+)(?P<eq>\s*=\s*)(?P<value>"[^"]*"|'[^']*'|[^\s"'>]+)""")
-_CSS_URL = re.compile(r"""url\(\s*(?P<q>["']?)(?P<ref>.*?)(?P=q)\s*\)""", re.S | re.I)
+# The reference is bounded and stops at a quote or parenthesis, so an unclosed
+# `url(` costs a short scan, never one to the end of the text.
+_CSS_URL = re.compile(r"""url\(\s*(?P<q>["']?)(?P<ref>[^"'()]{0,2048})(?P=q)\s*\)""", re.I)
 # The elements whose src, srcset or poster load a file into the page as it
 # draws (not links the reader follows, and not frames).
 _MEDIA_TAGS = frozenset({"img", "source", "video", "audio", "track", "input", "image", "embed"})
@@ -859,6 +878,7 @@ class _BundleInliner:
         self.folder = folder
         self.policy = cell_sandbox
         self.budget = budget
+        self.deadline = time.monotonic() + INLINE_TIME_BUDGET_S
         self._cache: dict[str, bytes | None] = {}
 
     def _resolve(self, ref: str, base: str) -> str | None:
@@ -874,28 +894,36 @@ class _BundleInliner:
         return rel if is_bundle_path(rel) else None
 
     def _read(self, rel: str) -> bytes | None:
+        """The file's bytes, text files scrubbed like any page text that leaves
+        this process; None when it can't be read or is larger than what is
+        left of the budget (the reference then stays as written, and the
+        check reports it)."""
         if rel not in self._cache:
-            from anton.core.artifacts.bundle import BundleError, BundleTooLarge, read_bundle_file
+            from anton.core.artifacts.bundle import BundleError, is_text_path, read_bundle_file
 
             try:
-                self._cache[rel] = read_bundle_file(
-                    self.folder, rel, policy=self.policy, limit=max(self.budget, 0)
-                )
-            except BundleTooLarge as exc:
-                raise _InlineTooLarge from exc
-            except BundleError:
-                self._cache[rel] = None
-            except (OSError, ValueError):
+                data = read_bundle_file(self.folder, rel, policy=self.policy, limit=max(self.budget, 0))
+                if is_text_path(rel):
+                    data = scrub_output(data.decode("utf-8", errors="replace")).encode("utf-8")
+                self._cache[rel] = data
+            except (BundleError, OSError, ValueError):
                 self._cache[rel] = None
         return self._cache[rel]
 
-    def _spend(self, text: str) -> str:
-        self.budget -= len(text.encode("utf-8"))
-        if self.budget < 0:
-            raise _InlineTooLarge
+    def _spend(self, text: str) -> str | None:
+        """`text` when the budget still holds it (and charge it), else None."""
+        size = len(text.encode("utf-8"))
+        if size > self.budget:
+            return None
+        self.budget -= size
         return text
 
+    def _check_time(self) -> None:
+        if time.monotonic() > self.deadline:
+            raise _InlineTooSlow
+
     def _data_uri(self, ref: str, base: str) -> str | None:
+        self._check_time()
         rel = self._resolve(ref, base)
         data = None if rel is None else self._read(rel)
         if data is None:
@@ -932,7 +960,7 @@ class _BundleInliner:
             return None
         return rel, data.decode("utf-8", errors="replace")
 
-    def _tag(self, m: re.Match[str]) -> str:
+    def _tag(self, m: "_StartTag") -> str:
         name = m["name"].lower()
         attrs = {a["name"].lower(): _attr_value(a["value"]) for a in _ATTR.finditer(m["attrs"])}
         if name == "link" and "href" in attrs:
@@ -941,9 +969,10 @@ class _BundleInliner:
                 if found is None:
                     return m[0]
                 rel, css = found
-                css = self.css(css, posixpath.dirname(rel)).replace("</style", "<\\/style")
+                css = re.sub(r"</(style)", r"<\\/\1", self.css(css, posixpath.dirname(rel)), flags=re.I)
                 media = f' media="{html_lib.escape(attrs["media"])}"' if "media" in attrs else ""
-                return self._spend(f"<style{media}>{css}</style>")
+                inlined = self._spend(f"<style{media}>{css}</style>")
+                return m[0] if inlined is None else inlined
 
         def one(a: re.Match[str]) -> str:
             attr = a["name"].lower()
@@ -965,41 +994,108 @@ class _BundleInliner:
         rebuilt = _ATTR.sub(one, m["attrs"])
         return m[0] if rebuilt == m["attrs"] else f"<{m['name']}{rebuilt}>"
 
-    def _script(self, m: re.Match[str]) -> str:
-        if m["sbody"].strip():
-            return m[0]
-        src = next((a for a in _ATTR.finditer(m["sattrs"]) if a["name"].lower() == "src"), None)
+    def _script(self, whole: str, attrs: str, body: str) -> str:
+        if body.strip():
+            return whole
+        src = next((a for a in _ATTR.finditer(attrs) if a["name"].lower() == "src"), None)
         if src is None:
-            return m[0]
+            return whole
         found = self._text_file(_attr_value(src["value"]))
         if found is None:
-            return m[0]
-        body = re.sub(r"</(script)", r"<\\/\1", found[1], flags=re.I)
-        attrs = m["sattrs"][: src.start()] + m["sattrs"][src.end():]
-        return self._spend(f"<script{attrs}>{body}</script>")
+            return whole
+        code = re.sub(r"</(script)", r"<\\/\1", found[1], flags=re.I)
+        kept = attrs[: src.start()] + attrs[src.end():]
+        inlined = self._spend(f"<script{kept}>{code}</script>")
+        return whole if inlined is None else inlined
 
     def page(self, text: str) -> str:
-        def one(m: re.Match[str]) -> str:
-            if m["script"]:
-                return self._script(m)
-            if m["style"]:
-                css = self.css(m["css"], "")
-                return m[0] if css == m["css"] else f"{m['style']}{css}{m['styleend']}"
-            if m["tag"]:
-                return self._tag(m)
-            return m[0]
+        """`text` with its bundle files inlined, in one left-to-right pass.
 
-        return _SEGMENT.sub(one, text)
+        Linear in the page: each "<" is looked at once, a start tag's end is
+        found by scanning forward past quoted values, and the closer of a
+        `<script>`/`<style>` is searched for once per kind: when it is
+        missing after some point it is missing after every later one, so an
+        unclosed element is copied as text without searching again. An
+        unclosed comment or start tag ends the scan; the rest is copied as is.
+        """
+        out: list[str] = []
+        pos = 0
+        missing_closer: dict[str, int] = {}
+        while True:
+            self._check_time()
+            lt = text.find("<", pos)
+            if lt < 0:
+                break
+            if text.startswith("<!--", lt):
+                end = text.find("-->", lt + 4)
+                if end < 0:
+                    break
+                out.append(text[pos:end + 3])
+                pos = end + 3
+                continue
+            m = _TAG_OPEN.match(text, lt)
+            if m is None:
+                out.append(text[pos:lt + 1])
+                pos = lt + 1
+                continue
+            end = _tag_end(text, m.end())
+            if end < 0:
+                break
+            name = m[1].lower()
+            attrs = text[m.end():end - 1]
+            out.append(text[pos:lt])
+            if name in _CLOSERS:
+                close = None
+                if missing_closer.get(name, len(text) + 1) > end:
+                    close = _CLOSERS[name].search(text, end)
+                    if close is None:
+                        missing_closer[name] = end
+                if close is None:
+                    out.append(text[lt:end])
+                    pos = end
+                    continue
+                whole, body = text[lt:close.end()], text[end:close.start()]
+                if name == "script":
+                    out.append(self._script(whole, attrs, body))
+                else:
+                    css = self.css(body, "")
+                    out.append(whole if css == body else f"{text[lt:end]}{css}{close[0]}")
+                pos = close.end()
+                continue
+            out.append(self._tag(_StartTag(text[lt:end], m[1], attrs)))
+            pos = end
+        out.append(text[pos:])
+        return "".join(out)
+
+
+class _StartTag:
+    """A start tag as `_BundleInliner._tag` reads it, indexed like a regex
+    match: `[0]` the whole tag, `["name"]` and `["attrs"]`."""
+
+    __slots__ = ("whole", "name", "attrs")
+
+    def __init__(self, whole: str, name: str, attrs: str) -> None:
+        self.whole, self.name, self.attrs = whole, name, attrs
+
+    def __getitem__(self, key: int | str) -> str:
+        return self.whole if key == 0 else getattr(self, str(key))
 
 
 def inline_bundle_files(html: str, folder: Path, *, cell_sandbox: ReadPolicy | None) -> str:
     """`html` with the files it loads from `folder`'s bundle inlined (see `_BundleInliner`).
 
-    Raises `_InlineTooLarge` when the result would pass `MAX_PAGE_BYTES`;
-    returns `html` itself when it loads nothing from the bundle.
+    The result stays within `MAX_PAGE_BYTES`: a file that would pass it is
+    left as written (so the check reports it as a separate file) and the
+    rest are still inlined. Text files are scrubbed (`scrub_output`) before
+    they leave this process. Returns `html` itself when it loads nothing from
+    the bundle, or when inlining runs past `INLINE_TIME_BUDGET_S`.
     """
     budget = MAX_PAGE_BYTES - len(html.encode("utf-8"))
-    return _BundleInliner(folder, cell_sandbox=cell_sandbox, budget=budget).page(html)
+    try:
+        return _BundleInliner(folder, cell_sandbox=cell_sandbox, budget=budget).page(html)
+    except _InlineTooSlow:
+        _log.warning("inlining a page's files took too long; the page is checked without them")
+        return html
 
 
 def check_file(
@@ -1034,13 +1130,9 @@ def check_file(
                 reason=f"the page is over the render check's {MAX_PAGE_BYTES // (1024 * 1024)} MB limit"
             )
         return RenderCheckUnavailable(reason=f"the page could not be read ({exc.strerror or type(exc).__name__})")
-    html = data.decode("utf-8", errors="replace")
-    try:
-        html = inline_bundle_files(html, Path(path).parent, cell_sandbox=cell_sandbox)
-    except _InlineTooLarge:
-        return RenderCheckUnavailable(
-            reason=f"the page and its files are over the render check's {MAX_PAGE_BYTES // (1024 * 1024)} MB limit"
-        )
+    html = inline_bundle_files(
+        data.decode("utf-8", errors="replace"), Path(path).parent, cell_sandbox=cell_sandbox,
+    )
     remaining = timeout - (time.monotonic() - started)
     return check_html(
         html, previous_html=previous_html, screenshot=screenshot,

@@ -211,8 +211,8 @@ data inline in it. Never add a second file, a <link> or <script src> to a file o
 MULTI_FILE_HTML_RULE = """- An html-app is a page and the files in its folder. You may put styles, scripts or small static data in \
 text files next to the page (styles/site.css, assets/app.js, assets/icon.svg) and link them with relative paths \
 (<link rel="stylesheet" href="styles/site.css">, <script src="assets/app.js">). Only .css, .js, .mjs, .json, \
-.svg, .txt, .csv, .md and .html files under plain folder names; no hidden names, no '..', no links to files \
-outside the folder. Images and other binary files can't be written here: use those already in the folder. \
+.svg, .txt, .csv and .md files under plain folder names; no hidden names, no '..', no links to files outside \
+the folder. Never a second page, images or other binary files: use the images already in the folder. \
 data/<name>.json with its data/<name>.js is the page's bound source data: never edit either.
 """
 

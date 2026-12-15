@@ -41,7 +41,7 @@ import mimetypes
 import os
 import re
 import shutil
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -50,7 +50,13 @@ from urllib.parse import quote
 from anton.core.artifacts.file_io import artifact_io_paths
 from anton.core.artifacts.render_check import MAX_PAGE_BYTES
 from anton.core.tools import file_access
-from anton.utils.nofollow import make_dirs_nofollow, read_bytes_nofollow, replace_bytes_nofollow
+from anton.utils.nofollow import (
+    make_dirs_nofollow,
+    opened_dir_nofollow,
+    read_bytes_nofollow,
+    relative_parts,
+    replace_bytes_nofollow,
+)
 
 if TYPE_CHECKING:
     from anton.core.backends.sandbox import ReadPolicy
@@ -249,18 +255,26 @@ def _data_uri_bytes(att: Attachment) -> int:
     return len(_data_uri_prefix(att.name)) + 4 * ((att.size + 2) // 3)
 
 
+def _read_source(att: Attachment, policy: ReadPolicy | None, owned_roots: Sequence[Path]) -> bytes:
+    """The attachment's bytes, read once without following a link; under a
+    `policy`, only when the person's own cells may still read it."""
+    # resolve_attachments stored the approved canonical name. Re-resolving it
+    # now could silently select a different file.
+    source = Path(att.path)
+    if not source.is_absolute() or ".." in source.parts:
+        raise PermissionError(errno.EACCES, "invalid attachment path", att.name)
+    if policy is not None and _attachment_refusal(source, policy.project_dir, owned_roots, policy) is not None:
+        raise PermissionError(errno.EACCES, "outside the files this conversation may read", att.name)
+    return read_bytes_nofollow(source.anchor, source, limit=ASSET_MAX_BYTES)
+
+
 def _copy_confined(
     att: Attachment, dest_dir: Path, policy: ReadPolicy, owned_roots: Sequence[Path], *, dest_name: str | None = None
 ) -> None:
     """`shutil.copyfile(att.path, dest_dir / (dest_name or att.name))` for a host that agent code can race."""
     # resolve_attachments stored the approved canonical name. Re-resolving it
     # now could silently select a different file.
-    source = Path(att.path)
-    if not source.is_absolute() or ".." in source.parts:
-        raise PermissionError(errno.EACCES, "invalid attachment path", att.name)
-    if _attachment_refusal(source, policy.project_dir, owned_roots, policy) is not None:
-        raise PermissionError(errno.EACCES, "outside the files this conversation may read", att.name)
-    data = read_bytes_nofollow(source.anchor, source, limit=ASSET_MAX_BYTES)
+    data = _read_source(att, policy, owned_roots)
     name = dest_name or att.name
     if not name or Path(name).name != name or name == "..":
         raise PermissionError(errno.EACCES, "invalid attachment filename", name)
@@ -275,9 +289,14 @@ ASSETS_DIRNAME = "assets"
 _UNSAFE_NAME_CHARS = re.compile(r'[\x00-\x1f\x7f\\/:*?"<>|]+')
 
 
-def _bundle_name(name: str, taken: set[str]) -> str | None:
-    """`name` made a plain `assets/` file name, unique among `taken` (casefolded);
-    None when its type is not one a page's folder may hold."""
+def _bundle_name(name: str, taken: set[str], *, same: "Callable[[str], bool]" = lambda _: False) -> str | None:
+    """`name` made a plain `assets/` file name, unique among `taken` (casefolded:
+    names already in `assets/` and those staged before it); None when its type
+    is not one a page's folder may hold.
+
+    A taken name is reused only when `same(name)` says the file there already
+    holds these very bytes (a retry, a resumed run): staging never replaces a
+    file the model wrote or another attachment's copy."""
     from anton.core.artifacts.bundle import is_bundle_path
 
     stem, suffix = os.path.splitext(name)
@@ -285,13 +304,31 @@ def _bundle_name(name: str, taken: set[str]) -> str | None:
     suffix = suffix.lower()
     candidate = f"{stem}{suffix}"
     n = 2
-    while candidate.casefold() in taken:
+    while candidate.casefold() in taken and not same(candidate):
         candidate = f"{stem}-{n}{suffix}"
         n += 1
     if not is_bundle_path(f"{ASSETS_DIRNAME}/{candidate}"):
         return None
     taken.add(candidate.casefold())
     return candidate
+
+
+def _assets_io(artifact_path: Path, policy: ReadPolicy | None) -> tuple[Path, Path]:
+    """(root, assets folder) for descriptor-relative, no-follow access."""
+    if policy is None:
+        real = Path(os.path.realpath(artifact_path))
+        return Path(real.anchor), real / ASSETS_DIRNAME
+    root, folder = artifact_io_paths(artifact_path, policy)
+    return root, folder / ASSETS_DIRNAME
+
+
+def _names_in(root: Path, folder: Path) -> set[str]:
+    """Casefolded names in `folder`, opened without following a link; none when missing."""
+    try:
+        with opened_dir_nofollow(root, relative_parts(root, folder), list_entries=True) as fd:
+            return {name.casefold() for name in os.listdir(folder if fd is None else fd)}
+    except FileNotFoundError:
+        return set()
 
 
 def stage_assets(
@@ -332,6 +369,13 @@ def stage_assets(
     embedded = 0
     linked_bytes = 0
     taken: set[str] = set()
+    assets_root = assets_dir = None
+    if linked:
+        try:
+            assets_root, assets_dir = _assets_io(artifact_path, policy)
+            taken = _names_in(assets_root, assets_dir)
+        except (OSError, ValueError):
+            assets_root = None
     for att in attachments:
         if att.kind != KIND_ASSET:
             continue
@@ -340,7 +384,24 @@ def stage_assets(
             att.skipped = f"larger than {ASSET_MAX_BYTES // (1024 * 1024)} MB, not copied"
             continue
         if linked:
-            target = _bundle_name(att.name, taken)
+            if assets_root is None:
+                att.staged = ""
+                att.skipped = "copy failed: the assets folder could not be opened"
+                continue
+            try:
+                data = _read_source(att, policy, owned_roots)
+            except OSError as exc:
+                att.staged = ""
+                att.skipped = f"copy failed: {exc.__class__.__name__}"
+                continue
+
+            def _same(candidate: str, data: bytes = data) -> bool:
+                try:
+                    return read_bytes_nofollow(assets_root, assets_dir / candidate, limit=len(data)) == data
+                except OSError:
+                    return False
+
+            target = _bundle_name(att.name, taken, same=_same)
             if target is None:
                 att.staged = ""
                 att.skipped = "not a file type a page's folder may hold (images, fonts, styles, scripts, data), not copied"
@@ -354,13 +415,10 @@ def stage_assets(
                 )
                 continue
             try:
-                if policy is None:
-                    dest_dir.mkdir(parents=True, exist_ok=True)
-                    if (dest_dir / target).is_symlink():
-                        raise OSError(errno.ELOOP, "refused to replace a symlink", target)
-                    shutil.copyfile(att.path, dest_dir / target)
-                else:
-                    _copy_confined(att, dest_dir, policy, owned_roots, dest_name=target)
+                # The same no-follow, confined write with or without a sandbox:
+                # a link planted at assets/ or at the name is refused.
+                make_dirs_nofollow(assets_root, assets_dir)
+                replace_bytes_nofollow(assets_root, assets_dir / target, data)
             except OSError as exc:
                 att.staged = ""
                 att.skipped = f"copy failed: {exc.__class__.__name__}"

@@ -134,7 +134,11 @@ def refresh_data(folder: str | Path, data: dict | list) -> Callable[[], None]:
     entries = {key: fresh}
     checks = _script_json(html, observed_data.CHECKS_ID) is not None
     found = places.index(entries) if places.needed(html) else None
-    updated = observed_data.bind(html, entries, found, checks=checks, as_files=data_rel is not None)
+    name = observed_data.bound_data_name(html) if data_rel is not None else None
+    updated = observed_data.bind(
+        html, entries, found, checks=checks, as_files=name is not None,
+        **({"name": name} if name else {}),
+    )
     handoff = "observed-data.json"
     prior_handoff = workspace._read_raw(handoff)
     originals = {handoff: prior_handoff}
@@ -144,8 +148,7 @@ def refresh_data(folder: str | Path, data: dict | list) -> Callable[[], None]:
         # the refresh then touches only its data files.
         originals[page] = page_file
         changes[page] = (updated.encode("utf-8"), page_file[1])
-    if data_rel is not None:
-        name = data_rel[len("data/"):-len(".json")]
+    if name is not None:
         for rel, text in observed_data.data_file_texts(entries, name).items():
             originals[rel] = workspace._read_raw(rel)
             changes[rel] = (text.encode("utf-8"), originals[rel][1] if originals[rel] else 0o644)

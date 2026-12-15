@@ -8,6 +8,7 @@ import re
 import uuid
 from typing import TYPE_CHECKING
 
+from anton.core.backends.sandbox import read_policy_of
 from anton.core.tools.tool_defs import ToolDef
 from anton.utils.datasources import _SCRUB_MARKER
 
@@ -707,6 +708,7 @@ async def handle_publish_or_preview(session: ChatSession, tc_input: dict) -> str
                 previous_access=prev,
                 title=link_title,
                 multi_file=getattr(settings, "multi_file_artifacts", False) is True,
+                policy=read_policy_of(getattr(session, "_scratchpads", None)),
             )
         except ArtifactOwnedByOtherUserError as e:
             console.print(f"  [anton.error]{e}[/]")
@@ -737,6 +739,7 @@ async def handle_publish_or_preview(session: ChatSession, tc_input: dict) -> str
                         access_version=access_version,
                         title=link_title,
                         multi_file=getattr(settings, "multi_file_artifacts", False) is True,
+                        policy=read_policy_of(getattr(session, "_scratchpads", None)),
                     )
                 except ArtifactShareOrgRequiredError as e2:
                     return _share_org_refused(console, e2)

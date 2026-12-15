@@ -38,6 +38,7 @@ import os
 import posixpath
 import stat
 import sys
+import unicodedata
 import zipfile
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -58,9 +59,14 @@ if TYPE_CHECKING:
 MAX_FILE_BYTES = 15 * 1024 * 1024
 MAX_TOTAL_BYTES = 50 * 1024 * 1024
 MAX_FILES = 500
-# Folders deeper than this are not walked: no artifact needs them, and a
-# planted folder chain must not cost the walk unbounded descriptors.
+# Folders deeper than this refuse the listing (`BundleTooLarge`): no artifact
+# needs them, and a planted folder chain must not cost the walk unbounded
+# descriptors.
 MAX_DEPTH = 16
+# Names Windows reserves for devices, with or without an extension.
+_WINDOWS_RESERVED = frozenset(
+    {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
+)
 
 _MEDIA_TYPES: dict[str, str] = {
     ".html": "text/html",
@@ -135,7 +141,12 @@ def is_text_path(path: str) -> bool:
 
 
 def _bad_char(name: str) -> bool:
-    return any(ch in "\\:\x00" or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in name)
+    """A backslash, colon, control character or invisible format character
+    (bidi overrides, zero-width), which can make a name read as another."""
+    return any(
+        ch in "\\:\x00" or ord(ch) < 0x20 or ord(ch) == 0x7F or unicodedata.category(ch) == "Cf"
+        for ch in name
+    )
 
 
 def is_bundle_path(path: str) -> bool:
@@ -149,16 +160,27 @@ def is_bundle_path(path: str) -> bool:
         # Windows drops trailing dots and spaces, which would make two names one file.
         if part != part.rstrip(". "):
             return False
+        if part.split(".", 1)[0].rstrip(" ").casefold() in _WINDOWS_RESERVED:
+            return False
     if parts[0].casefold() in EXCLUDED_TOP_LEVEL:
         return False
     return posixpath.splitext(parts[-1])[1].lower() in ALLOWED_SUFFIXES
 
 
 def _folder_parts(folder: Path, policy: ReadPolicy | None) -> tuple[str, tuple[str, ...]]:
-    """The root and components to open ``folder`` by, after the policy approves it."""
-    real = Path(os.path.realpath(folder))
+    """The root and components to open ``folder`` by, after the policy approves it.
+
+    The folders above the artifact folder are resolved (they are the host's:
+    the workspace, a user's home spelled through an alias); the artifact
+    folder itself is not, and is opened with O_NOFOLLOW, so an artifact folder
+    that is a link to somewhere else is refused rather than read.
+    """
+    folder = Path(os.path.abspath(folder))
+    if folder.name in ("", ".", ".."):
+        raise BundleRefused("not an artifact folder")
+    real = Path(os.path.realpath(folder.parent)) / folder.name
     if policy is not None and not policy.allows_read(real):
-        raise BundleRefused(f"{real} is outside the files this conversation may read")
+        raise BundleRefused("the artifact folder is outside the files this conversation may read")
     return real.anchor, real.parts[1:]
 
 
@@ -187,23 +209,33 @@ def _open_file_at(name: str, dir_fd: int | None, path: Path | None) -> int:
     return fd
 
 
-def _walk(folder: Path, policy: ReadPolicy | None) -> Iterator[str]:
+def _walk(folder: Path, policy: ReadPolicy | None) -> list[str]:
     """Every candidate bundle path below ``folder``: regular, unlinked, passing the rules.
 
     Prunes dot-folders, anton's top-level folders and links without descending.
+    Stops with `BundleTooLarge` as soon as there are more than ``MAX_FILES``
+    or a folder is nested deeper than ``MAX_DEPTH``.
     """
     root, parts = _folder_parts(folder, policy)
+    found: list[str] = []
     with opened_dir_nofollow(root, parts, list_entries=True) as top_fd:
-        if top_fd is None:  # Windows: paths, links skipped by lstat
-            yield from _walk_paths(Path(root, *parts), "", 0)
-            return
-        yield from _walk_fd(os.dup(top_fd), "", 0)
+        walker = _walk_paths(Path(root, *parts), "", 0) if top_fd is None else _walk_fd(os.dup(top_fd), "", 0)
+        for rel in walker:
+            found.append(rel)
+            if len(found) > MAX_FILES:
+                walker.close()
+                raise BundleTooLarge(f"the folder holds more than the {MAX_FILES} files a bundle may carry")
+    return found
 
 
 def _keep_dir(name: str, prefix: str, depth: int) -> bool:
-    if name.startswith(".") or is_bytecode_name(name) or _bad_char(name) or depth >= MAX_DEPTH:
+    if name.startswith(".") or is_bytecode_name(name) or _bad_char(name):
         return False
-    return bool(prefix) or name.casefold() not in EXCLUDED_TOP_LEVEL
+    if not prefix and name.casefold() in EXCLUDED_TOP_LEVEL:
+        return False
+    if depth >= MAX_DEPTH:
+        raise BundleTooLarge(f"folders are nested deeper than the {MAX_DEPTH} levels a bundle may hold")
+    return True
 
 
 def _walk_fd(dir_fd: int, prefix: str, depth: int) -> Iterator[str]:
@@ -287,9 +319,11 @@ def bundle_files(folder: Path, *, primary: str, policy: ReadPolicy | None = None
         raise BundleRefused(f"{primary!r} is not a bundle path")
     opened = _OpenFolder(folder, policy)
     try:
-        paths = list(_walk(folder, policy))
+        paths = _walk(folder, policy)
     except OSError as exc:
-        raise BundleError(f"could not list {folder}: {exc.strerror or type(exc).__name__}") from exc
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise BundleRefused("the artifact folder is a link or not a folder; links are never followed") from exc
+        raise BundleError(f"could not list the artifact folder: {exc.strerror or type(exc).__name__}") from exc
     if primary not in paths:
         raise BundleRefused(f"{primary} is not a regular file in the artifact folder")
     if len(paths) > MAX_FILES:
@@ -338,6 +372,32 @@ def read_bundle_file(
     return _read_fd(fd, limit=limit, shown=rel)
 
 
+def iter_bundle(
+    folder: Path, files: list[BundleFile], *, policy: ReadPolicy | None = None
+) -> Iterator[tuple[BundleFile, bytes]]:
+    """Each listed file with its bytes, one file in memory at a time.
+
+    Every file is read once, no-follow, and must still hold what the listing
+    hashed: one that changed (or grew) since raises `BundleError`, so a
+    consumer never ships bytes the caps were not checked on.
+    """
+    opened = _OpenFolder(folder, policy)
+    total = 0
+    for entry in files:
+        try:
+            data = _read_fd(opened.open(entry.path), limit=min(entry.size, MAX_FILE_BYTES), shown=entry.path)
+        except BundleTooLarge as exc:
+            raise BundleError(f"{entry.path} changed after the bundle was listed") from exc
+        except OSError as exc:
+            raise BundleError(f"{entry.path} could not be read ({exc.strerror or type(exc).__name__})") from exc
+        if hashlib.sha256(data).hexdigest() != entry.sha256:
+            raise BundleError(f"{entry.path} changed after the bundle was listed")
+        total += len(data)
+        if total > MAX_TOTAL_BYTES:
+            raise BundleTooLarge(f"the bundle is over the {MAX_TOTAL_BYTES} bytes it may hold")
+        yield entry, data
+
+
 def write_bundle_zip(
     folder: Path, out: BinaryIO, *, primary: str, policy: ReadPolicy | None = None
 ) -> list[BundleFile]:
@@ -349,12 +409,8 @@ def write_bundle_zip(
     and the zip raises `BundleError`, so the zip never disagrees with the list.
     """
     files = bundle_files(folder, primary=primary, policy=policy)
-    opened = _OpenFolder(folder, policy)
     with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-        for entry in sorted(files, key=lambda f: f.path):
-            data = _read_fd(opened.open(entry.path), limit=MAX_FILE_BYTES, shown=entry.path)
-            if hashlib.sha256(data).hexdigest() != entry.sha256:
-                raise BundleError(f"{entry.path} changed while the bundle was being zipped")
+        for entry, data in iter_bundle(folder, sorted(files, key=lambda f: f.path), policy=policy):
             info = zipfile.ZipInfo(entry.path, date_time=_ZIP_DATE_TIME)
             info.compress_type = zipfile.ZIP_DEFLATED
             info.create_system = 3
@@ -387,6 +443,7 @@ __all__ = [
     "bundle_files",
     "is_bundle_path",
     "is_text_path",
+    "iter_bundle",
     "media_type_for",
     "multi_file_artifacts_enabled",
     "read_bundle_file",

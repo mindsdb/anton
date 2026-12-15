@@ -17,17 +17,21 @@ import urllib.error
 import zipfile
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import quote
 
 from pydantic import BaseModel, ValidationError
 
+if TYPE_CHECKING:
+    from anton.core.backends.sandbox import ReadPolicy
+
 from anton.core.artifacts.bundle import (
     BundleError,
     BundleTooLarge,
+    EXCLUDED_TOP_LEVEL,
     bundle_files,
     is_bundle_path,
-    is_text_path,
-    read_bundle_file,
+    iter_bundle,
 )
 from anton.core.artifacts.internal_files import (
     GENERATION_INPUT_FILES,
@@ -565,10 +569,16 @@ def _scrub_content(text: str) -> str:
 
 
 def _scrubbed_bytes(raw: bytes, suffix: str) -> bytes:
-    """*raw* with credentials removed when *suffix* names a text file."""
+    """*raw* with credentials removed when *suffix* names a text file, or when
+    the file decodes as UTF-8 whatever its name (a key in `notes.log` is
+    still a key); other bytes (images, fonts) are kept as they are."""
     suffix = suffix.lower()
     if suffix not in _TEXT_EXTENSIONS:
-        return raw
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return raw
+        return _scrub_content(text).encode("utf-8")
     try:
         return _scrub_content(raw.decode("utf-8")).encode("utf-8")
     except UnicodeDecodeError:
@@ -586,6 +596,20 @@ def _write_entry(zf: zipfile.ZipFile, arc_name: str, data: bytes) -> None:
     zf.writestr(zi, data)
 
 
+def _owner_side_name(arc_name: str) -> bool:
+    """Whether a file the page references is one a published page must never
+    carry, by its folder-relative name: a dot-file or dot-folder on the way
+    (`.env`, `.git/`), one of anton's own top-level files (housekeeping,
+    generation inputs, the preview's saved page state), or bytecode. The
+    reference scan reaches stylesheets, srcset and `?query` references, so
+    every reference goes through this, flag or not."""
+    parts = arc_name.split("/")
+    return (
+        any(part.startswith(".") or is_bytecode_name(part) for part in parts)
+        or parts[0].casefold() in EXCLUDED_TOP_LEVEL
+    )
+
+
 def _write_scrubbed(zf: zipfile.ZipFile, src: Path, arc_name: str) -> None:
     """Add *src* to *zf* as *arc_name*, scrubbing credentials from text files."""
     if src.suffix.lower() in _LEGACY_TEXT_EXTENSIONS:
@@ -595,7 +619,7 @@ def _write_scrubbed(zf: zipfile.ZipFile, src: Path, arc_name: str) -> None:
     _write_entry(zf, arc_name, data)
 
 
-def _zip_page_bundle(page: Path, zf: zipfile.ZipFile) -> None:
+def _zip_page_bundle(page: Path, zf: zipfile.ZipFile, *, policy: "ReadPolicy | None" = None) -> None:
     """Write the bundle of the page *page* (`anton.core.artifacts.bundle`) into *zf*.
 
     The folder is the page's own; the page goes in as `index.html`, every
@@ -604,24 +628,34 @@ def _zip_page_bundle(page: Path, zf: zipfile.ZipFile) -> None:
     descriptor-relative without following a link, and every text file is
     scrubbed like the page. Raises `PublishBundleError` over a limit or for a
     page the rules refuse.
+
+    Each file is read once (`bundle.iter_bundle`), checked against the hash
+    and size the listing took, and counted against the bundle's total, so a
+    file that grows or changes after the listing stops the publish instead of
+    shipping bytes the caps never saw; one file is held in memory at a time.
+    Under a sandbox *policy* the folder must be one the person's cells may
+    read. Messages name files by their folder-relative path only.
     """
     folder = page.parent
     try:
-        files = bundle_files(folder, primary=page.name)
-        entries = [
-            (f.path, read_bundle_file(folder, f.path))
-            for f in files
+        files = [
+            f for f in bundle_files(folder, primary=page.name, policy=policy)
             if f.path == page.name or f.path != "index.html"
         ]
+        for entry, raw in iter_bundle(folder, files, policy=policy):
+            arc = "index.html" if entry.path == page.name else entry.path
+            _write_entry(zf, arc, _scrubbed_bytes(raw, Path(entry.path).suffix))
     except BundleTooLarge as exc:
         raise PublishBundleError(
             f"This page's folder is too large to publish ({exc}). A published page may carry at most "
             "500 files, 15 MB per file and 50 MB in all: remove or shrink files in the artifact folder."
         ) from exc
-    except (BundleError, OSError) as exc:
+    except BundleError as exc:
         raise PublishBundleError(f"This page's files could not be published: {exc}") from exc
-    for rel, raw in entries:
-        _write_entry(zf, "index.html" if rel == page.name else rel, _scrubbed_bytes(raw, Path(rel).suffix))
+    except OSError as exc:
+        raise PublishBundleError(
+            f"This page's files could not be published ({exc.strerror or type(exc).__name__})"
+        ) from exc
 
 
 def _in_artifact_folder(page: Path) -> bool:
@@ -634,7 +668,7 @@ def _in_artifact_folder(page: Path) -> bool:
         return False
 
 
-def _zip_html(path: Path, *, multi_file: bool = False) -> bytes:
+def _zip_html(path: Path, *, multi_file: bool = False, policy: "ReadPolicy | None" = None) -> bytes:
     """Create a ZIP archive from an HTML file (with its siblings) or a directory.
 
     With *multi_file* (the `multi_file_artifacts` setting), an HTML file goes
@@ -645,13 +679,16 @@ def _zip_html(path: Path, *, multi_file: bool = False) -> bytes:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         if path.is_file() and multi_file and is_bundle_path(path.name) and _in_artifact_folder(path):
-            _zip_page_bundle(path, zf)
+            _zip_page_bundle(path, zf, policy=policy)
         elif path.is_file():
             _write_scrubbed(zf, path, "index.html")
             # Bundle any referenced sibling files (JS, CSS, images, etc.)
             primary = path.resolve()
             refs = _find_referenced_files(path)
-            for src, arc_name in _bundle_entries(path.parent.resolve(), refs, _BUNDLE_SKIP_NAMES):
+            parent = path.parent.resolve()
+            for src, arc_name in _bundle_entries(parent, refs, _BUNDLE_SKIP_NAMES):
+                if _owner_side_name(arc_name) or _owner_side_name(src.relative_to(parent).as_posix()):
+                    continue
                 # The primary page owns `index.html`, so a sibling under that
                 # name would replace it. A self-reference keeps its duplicate
                 # entry so existing bundles keep their md5.
@@ -841,6 +878,7 @@ def publish(
     job_budget_s: float = PUBLISH_JOB_BUDGET_S,
     on_job_accepted: Callable[[dict], None] | None = None,
     multi_file: bool = False,
+    policy: "ReadPolicy | None" = None,
 ) -> dict:
     """Zip and upload an HTML file/directory or a fullstack artifact directory.
 
@@ -886,6 +924,9 @@ def publish(
                   static page goes with every file of its bundle
                   (`anton.core.artifacts.bundle`), text files scrubbed;
                   off, with the files the page references.
+        policy:   The session's sandbox read policy (`sandbox.read_policy_of`):
+                  with *multi_file*, the bundle is read only where the
+                  person's own cells may read.
 
     Response keys (HTML path): user_prefix, report_id, md5, view_url, version, files.
     In password mode the dict also carries `password_hash`, the hash that was
@@ -943,7 +984,7 @@ def publish(
             payload_dict["missing_datasources"] = missing
         artifact_key = artifact_key or artifact_key_for(artifact.id)
     else:
-        zipped = _zip_html(file_path, multi_file=multi_file)
+        zipped = _zip_html(file_path, multi_file=multi_file, policy=policy)
         # A static artifact publishes its primary *file*, not its folder, so the
         # identity sits in the metadata.json next to that file. Derive it here
         # too: otherwise only fullstack publishes carry `artifact_key` and the

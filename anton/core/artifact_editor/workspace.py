@@ -251,7 +251,16 @@ _OBSERVED_ELEMENT = rf"(?:{_OBSERVED_SCRIPT}|{_OBSERVED_META})"
 _OBSERVED_RUN = re.compile(rf"{_OBSERVED_ELEMENT}(?:\s*{_OBSERVED_ELEMENT})*", re.S | re.I)
 
 # A bound data file pair (ENG-5509): `data/<name>.json` and its loader `.js`.
+# Matched against the casefolded path: on a case-insensitive disk (macOS,
+# Windows) `DATA/Observed.JSON` is the same file.
 _BOUND_DATA_RE = re.compile(r"data/([a-z0-9-]{1,40})\.(?:json|js)")
+
+_FOLDED_INPUTS = frozenset(name.casefold() for name in GENERATION_INPUT_FILES)
+_FOLDED_NON_CONTENT = frozenset(name.casefold() for name in NON_CONTENT_NAMES)
+_FOLDED_HOUSEKEEPING_DIRS = frozenset(name.casefold() for name in HOUSEKEEPING_DIRS)
+
+# The preview's saved page state; host-written, refused with multi-file on.
+_PAGE_STATE_FILES = frozenset({"state.json", "snapshot.json"})
 
 # Any placeholder this module writes, whichever file it came from.
 _PLACEHOLDER_RE = re.compile(r"anton:keep [a-z-]+ [0-9a-f]{8}")
@@ -756,17 +765,20 @@ class ArtifactWorkspace:
     def _non_content_reason(self, rel: str) -> str | None:
         """Why `rel` is housekeeping, an input, bytecode or a dependency, or None."""
         parts = rel.split("/")
-        top = parts[0]
+        # Casefolded: on a case-insensitive disk `METADATA.json` is metadata.json.
+        top = parts[0].casefold()
         if top == PRESENTATION_PROGRAM_FILENAME and len(parts) == 1:
             where = f" in {self.primary}" if self.primary else ""
             return (
                 f"{rel}: a saved copy of the presentation program, not the artifact. Edit the program "
                 f"between the presentation markers{where}; this copy is kept in step on save."
             )
-        if top in GENERATION_INPUT_FILES:
+        if self.multi_file and top in _PAGE_STATE_FILES and len(parts) == 1:
+            return f"{rel}: the page's saved state, written by the app preview, not part of the artifact's files"
+        if top in _FOLDED_INPUTS:
             return f"{rel}: an input the artifact was generated from, not part of the artifact"
-        if top in NON_CONTENT_NAMES:
-            what = "folder" if top in HOUSEKEEPING_DIRS else "file"
+        if top in _FOLDED_NON_CONTENT:
+            what = "folder" if top in _FOLDED_HOUSEKEEPING_DIRS else "file"
             return f"{rel}: a housekeeping {what} the artifact store manages, not part of the artifact"
         if any(is_bytecode_name(part) for part in parts):
             return f"{rel}: Python bytecode, not part of the artifact"
@@ -779,7 +791,7 @@ class ArtifactWorkspace:
         """Refuse the page's bound data files (`data/<name>.json` and the loader
         generated from it, `data_files.write_data_files`): the model must not
         retype data any more than it may edit the embedded block."""
-        match = _BOUND_DATA_RE.fullmatch(rel)
+        match = _BOUND_DATA_RE.fullmatch(rel.casefold())
         if match is None:
             return None
         try:
@@ -800,14 +812,16 @@ class ArtifactWorkspace:
             if reason:
                 return reason
             if create and rel != self.primary and self.multi_file:
-                if is_bundle_path(rel) and is_text_path(rel):
+                # A second page would never be render-checked (the check loads
+                # the primary page), so only supporting files may be created.
+                if is_bundle_path(rel) and is_text_path(rel) and not rel.lower().endswith((".html", ".htm")):
                     return None
                 return (
                     f"{rel}: not a file this page's folder may hold. Next to {self.primary} you may create "
-                    "text files (.css, .js, .mjs, .json, .svg, .txt, .csv, .md, .html) under plain folder names "
+                    "text files (.css, .js, .mjs, .json, .svg, .txt, .csv, .md) under plain folder names "
                     "such as styles/, assets/ or data/: no hidden names, no '..', and not the store's own "
-                    "files (metadata.json, README.md, prd.md, ...). Images and other binary files can't be "
-                    "written here."
+                    "files (metadata.json, README.md, prd.md, ...). Another page, images and other binary "
+                    "files can't be created here."
                 )
             if create and rel != self.primary:
                 return (

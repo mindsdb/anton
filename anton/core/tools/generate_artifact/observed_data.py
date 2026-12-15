@@ -404,10 +404,19 @@ def strip_binding(html):
 # the data inline. The tag keeps the marker, so `strip_binding` and the
 # editor's masking treat it exactly as the inline block.
 DATA_FILE_NAME = "observed"
+# Tag and attribute names in any case, as HTML reads them; the path itself
+# only as `data_files` writes it (lowercase), so a loader the page names is a
+# file `data_files.data_paths` can name too.
 _FILE_BINDING = re.compile(
-    r'<script\b(?=[^>]*\bdata-cowork-observed\b)(?=[^>]*\bsrc=["\']data/([a-z0-9-]{1,40})\.js["\'])[^>]*>',
-    re.I,
+    r'(?i:<script)\b(?=[^>]*\b(?i:data-cowork-observed)\b)'
+    r'(?=[^>]*\b(?i:src)=["\']data/([a-z0-9-]{1,40})\.js["\'])[^>]*>'
 )
+
+
+def bound_data_name(html):
+    """The `<name>` of the `data/<name>.js` a page bound as files includes, or None."""
+    match = _FILE_BINDING.search(html or "")
+    return match.group(1) if match else None
 
 
 def bound_data_file(html):
@@ -488,20 +497,21 @@ def _json_script(script_id, name, value):
                if name else ""))
 
 
-def bind(html, data, places=None, *, checks=False, as_files=False):
+def bind(html, data, places=None, *, checks=False, as_files=False, name=DATA_FILE_NAME):
     """Insert the observed data before the page's scripts, with the places it names
     (places.index) and, with `checks`, the figure facts the component runtime reconciles
     shown figures with.
 
     With `as_files` (multi-file artifacts, ENG-5509) the page gets a
-    `<script src="data/observed.js">` in place of the inline data; the caller
-    writes the files `data_file_texts(data)` names, next to the page."""
+    `<script src="data/<name>.js">` (`name` defaults to "observed") in place of
+    the inline data; the caller writes the files `data_file_texts(data, name)`
+    names, next to the page."""
     if not data:
         return html
     if as_files:
         from anton.core.artifacts.data_files import data_paths
 
-        loader = f'<script src="{data_paths(DATA_FILE_NAME)[1]}" {MARKER}></script>'
+        loader = f'<script src="{data_paths(name)[1]}" {MARKER}></script>'
     else:
         loader = _json_script(DATA_ID, "ARTIFACT_DATA", data)
     scripts = (f'<meta charset="utf-8" {MARKER}>'
