@@ -20,8 +20,13 @@ stage:
   are slides stacked in one parent, and the parent is fitted; slides
   stacked straight in the body are first moved into one host-owned wrapper
   (`data-anton-deck-wrap`), so the body and its fixed controls are never
-  scaled and each slide keeps its own `translate` and `transform`. Slides
-  one under another in normal flow are a scrolling page and are left alone.
+  scaled and each slide keeps its own `translate` and `transform`. CSS
+  written for them as children of the body (`body > .slide`) is copied,
+  right after each such rule, for the slides inside the wrapper, wrapped in
+  `:where()` so its specificity and cascade order do not change; a
+  stylesheet from another origin cannot be read and is left as it is. A
+  slide added to the body later joins the same wrapper. Slides one under
+  another in normal flow are a scrolling page and are left alone.
 
 It pins each stage with `position: fixed`, scales it from its top-left
 corner by `min(width / 1920, height / 1080)` of the layout viewport
