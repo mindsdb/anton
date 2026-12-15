@@ -41,6 +41,7 @@ Every rejected patch is written to the editor's JSONL record (``records``).
 from __future__ import annotations
 
 import asyncio
+import os
 import json
 import logging
 import re
@@ -966,7 +967,40 @@ class ArtifactEditor:
 
     # ── the check ────────────────────────────────────────────────────
 
+    def _fit_decks(self) -> None:
+        """Give a deck page the host's fit script before it is checked (ENG-5521).
+
+        The edited pages and the primary page: an edit to a deck's styles
+        alone still gets its page fitted. Written like any other edit, so a
+        failed edit puts it back with the rest.
+        """
+        from anton.core.artifacts.deck_fit import ensure_deck_fit, looks_like_deck
+        from anton.core.artifact_editor.workspace import HTML_SUFFIXES
+
+        primary = getattr(self.ws, "primary", None)
+        paths = [p for p in dict.fromkeys([*self.applied, *([primary] if primary else [])])
+                 if os.path.splitext(p)[1].lower() in HTML_SUFFIXES]
+        for path in paths:
+            view = self._view(path)
+            if not view or not looks_like_deck(view):
+                continue
+            fitted = ensure_deck_fit(view)
+            if fitted == view:
+                continue
+            try:
+                self._write({path: fitted})
+            except WorkspaceError as exc:
+                self.progress.log(f"could not add the deck fit script to {path}: {_clip(str(exc), 120)}")
+                continue
+            self._landed([path])
+            self.progress.log(f"added the deck fit script to {path}")
+
     async def _check(self) -> CheckResult:
+        if self.applied:
+            try:
+                await asyncio.to_thread(self._fit_decks)
+            except Exception:  # noqa: BLE001 — the fit is a help, never a reason to fail the edit
+                _log.debug("the deck fit script was not added", exc_info=True)
         self._stage("checking")
         self.progress.status("Checking the page...")
         started = time.monotonic()

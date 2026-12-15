@@ -33,6 +33,7 @@ from anton.core.utils.scratchpad import WriteGate
 from anton.utils.datasources import scrub_output
 from anton.utils.nofollow import read_text_nofollow, relative_parts, write_text_nofollow
 
+from anton.core.artifacts.deck_fit import ensure_deck_fit, looks_like_deck
 from anton.core.artifacts.presentation_guidance import is_presentation_request
 from anton.core.artifacts.staging import owned_artifact_roots
 from . import attachments, engine, prompts, verifiers
@@ -1207,6 +1208,8 @@ async def _gen_verify_frontend(
             # embedded asset can grow to tens of megabytes.
             from anton.core.artifacts.geography_pages import generated_requirement
 
+            if not state.is_fullstack:
+                await asyncio.to_thread(_fit_deck, state, entry_file)
             verdict = await asyncio.to_thread(
                 verifiers.verify_frontend,
                 entry_file.read_text(encoding="utf-8"), is_fullstack=state.is_fullstack,
@@ -1793,6 +1796,30 @@ def _embed_attachments(state: GenState, entry_file: Path) -> None:
                 write_text_nofollow(root, entry_file, embedded)
     except (OSError, ValueError):
         state.trace_log.node("verify_frontend", "embed_skipped", "the page could not be rewritten")
+
+
+def _fit_deck(state: GenState, entry_file: Path) -> None:
+    """Give a deck's page the host's fit script (ENG-5521), before its checks.
+
+    A deck by the request, or by the page (an existing deck rebuilt from a
+    request that did not say "slides"). The model's own scale-and-centre
+    code kept running the slide off the window; the script owns that now.
+    Written the way `_embed_attachments` writes, for the same reasons."""
+    try:
+        policy = read_policy_of(getattr(state.session, "_scratchpads", None))
+        root, folder = artifact_io_paths(state.artifact_path, policy)
+        target = folder.joinpath(*relative_parts(state.artifact_path, entry_file))
+        html = read_text_nofollow(root, target)
+        if not (is_presentation_request(state.user_request, state.agent_understanding) or looks_like_deck(html)):
+            return
+        fitted = ensure_deck_fit(html)
+        if fitted != html:
+            with state.page_lock:
+                if state.abandoned.is_set():
+                    return
+                write_text_nofollow(root, target, fitted)
+    except (OSError, ValueError):
+        state.trace_log.node("verify_frontend", "deck_fit_skipped", "the page could not be rewritten")
 
 
 def _note_skipped(state: GenState, text: str) -> None:
