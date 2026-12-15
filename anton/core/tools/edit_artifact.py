@@ -34,6 +34,7 @@ import unicodedata
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from anton.core.artifacts.bundle import multi_file_artifacts_enabled
 from anton.core.tools.registry import ToolOutcome
 
 if TYPE_CHECKING:
@@ -250,7 +251,10 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
     kind = artifact.type
     primary = artifact.primary if artifact.primary and (Path(folder) / artifact.primary).is_file() else None
     try:
-        ws = ArtifactWorkspace(folder, kind=kind, primary=primary, sandbox=read_policy)
+        ws = ArtifactWorkspace(
+            folder, kind=kind, primary=primary, sandbox=read_policy,
+            multi_file=multi_file_artifacts_enabled(session),
+        )
     except (OSError, ValueError) as exc:
         yield ToolOutcome(f"Error: `{slug}` cannot be edited this way: {exc}", ok=False, reason="invalid_type")
         return
