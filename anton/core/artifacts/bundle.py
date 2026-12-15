@@ -65,6 +65,9 @@ MAX_FILES = 500
 # HARD_MAX_DEPTH and MAX_DIRS folders in all, past which the walk stops (a
 # planted folder chain must not cost it unbounded descriptors or time).
 MAX_DEPTH = 16
+# The longest bundle path, in characters: cowork-server caps a version's
+# record of its files at this length too (ENG-5509).
+MAX_PATH_CHARS = 1024
 HARD_MAX_DEPTH = 64
 MAX_DIRS = 5000
 # Dependency folders a page's folder may hold (an npm install next to it) but
@@ -212,6 +215,8 @@ def is_secret_name(path: str) -> bool:
 
 def _path_rules(path: str, suffixes: frozenset[str]) -> bool:
     if not isinstance(path, str) or not path or path.startswith("/") or _bad_char(path):
+        return False
+    if len(path) > MAX_PATH_CHARS:
         return False
     parts = path.split("/")
     for part in parts:
