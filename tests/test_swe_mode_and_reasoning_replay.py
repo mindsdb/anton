@@ -5,10 +5,7 @@ from __future__ import annotations
 import importlib.util
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
-import httpx2 as httpx
-import openai
 import pytest
 
 from anton.core.llm.anthropic import _strip_unsigned_thinking
