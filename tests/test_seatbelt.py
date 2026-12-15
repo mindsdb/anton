@@ -275,6 +275,19 @@ def test_printed_text_in_a_path_stays_inside_the_quoted_path(layout, written):
     assert span.isprintable()
 
 
+@pytest.mark.parametrize("written", ["{home}/x\x00y", "{home}/x\x00", "\x00"], ids=["inside", "end", "alone"])
+def test_a_path_no_file_can_have_gets_no_note_and_never_raises(layout, written):
+    """The note only explains a refusal, so a printed "path" the system can't even look up is skipped."""
+    path = written.format(home=layout.home)
+    assert layout.sandbox.refusal_note(f"[Errno 1] Operation not permitted: {path!r}") is None
+
+
+def test_a_path_that_cant_be_checked_does_not_hide_the_next_one(layout):
+    refused = layout.home / "projects" / "q" / "a.csv"
+    text = f"[Errno 1] Operation not permitted: {str(layout.home) + '/x' + chr(0)!r}\n{_errno1(refused)}"
+    assert layout.sandbox.refusal_note(text) == READ_REFUSED_NOTE.format(path=_shown(str(refused)))
+
+
 @pytest.mark.parametrize(
     "name",
     ["Screenshot 2026-12-15 at 10.00.00\u202fPM.png", "Q4\u00a0report.csv", "team \U0001f469\u200d\U0001f4bb.csv"],

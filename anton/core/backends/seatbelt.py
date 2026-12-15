@@ -242,14 +242,20 @@ class SeatbeltSandbox:
         reading gets ``READ_REFUSED_NOTE``; one it lets code read but not
         write gets ``WRITE_REFUSED_NOTE``. A path inside the writable folders
         is skipped: whatever refused it, it wasn't this sandbox. A relative
-        path is skipped too, because the cell may have changed folders.
+        path is skipped too, because the cell may have changed folders, and so
+        is one the system can't look up (a NUL in printed text): this only
+        explains a refusal, so it never raises.
         """
         for written in _refused_paths(texts):
             if not os.path.isabs(written):
                 continue
-            if not self.allows_read(written):
+            try:
+                readable = self.allows_read(written)
+                real = Path(os.path.realpath(written))
+            except (OSError, ValueError):
+                continue
+            if not readable:
                 return READ_REFUSED_NOTE.format(path=_quoted(written))
-            real = Path(os.path.realpath(written))
             if not any(_inside(real, grant) for grant in self._writable):
                 return WRITE_REFUSED_NOTE.format(path=_quoted(written), project=_quoted(self.project_dir))
         return None
