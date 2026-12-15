@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 import logging as _logging
 from pathlib import Path
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 if TYPE_CHECKING:
     from anton.core.memory.episodes import EpisodicMemory
@@ -514,25 +514,32 @@ class HistoryStore:
             date = session_id
 
         history_first = user_turns[0].get("content")
-        logged = _logged_user_inputs(path.with_name(f"{session_id}.jsonl"))
+        logged = _logged_user_inputs(log_path=path.with_name(f"{session_id}.jsonl"))
         if logged is None:
             turns, first_content = len(user_turns), history_first
         else:
-            turns, first_content = logged
-            # The log keeps multimodal input only as the cut repr of its blocks.
-            # A list in the history is that input itself: compaction leaves a
-            # string summary in its place.
-            if isinstance(history_first, list):
-                first_content = history_first
-            elif first_content.startswith(_LOGGED_BLOCKS_PREFIX):
-                first_content = ""
+            turns, first_content = logged.count, logged.first
+            if logged.kind is None:
+                # Older logs stored block input only as the cut repr of its blocks. A list in the
+                # history is that input itself. A history that still opens with a string was typed,
+                # so its logged text stays; after compaction only the log is left to tell.
+                if isinstance(history_first, list):
+                    first_content = history_first
+                elif (
+                    isinstance(history_first, str)
+                    and history_first.startswith(_COMPACTED_PREFIX)
+                    and _is_logged_blocks(text=first_content)
+                ):
+                    first_content = ""
 
         return {
             "session_id": session_id,
             "date": date,
             "last_at": datetime.fromtimestamp(mtime, tz=timezone.utc),
             "turns": turns,
-            "first_message": _message_text(first_content),
+            "first_message": _message_text(
+                content=first_content, stamped=logged is None and isinstance(first_content, str),
+            ),
         }
 
 
@@ -541,8 +548,24 @@ _SESSION_ID_RE = re.compile(r"[A-Za-z0-9_-]+")
 _LIST_PREVIEW_CHARS = 60
 # Enough for any display; a pasted file as the first message is not copied whole.
 _FIRST_MESSAGE_CHARS = 1000
-# How the episodic log stores multimodal input: str() of its block list.
+# The start of the summary `anton.core.session._COMPACTED_MARKER` that compaction leaves in
+# place of the early turns.
+_COMPACTED_PREFIX = "[COMPACTED CONTEXT"
+# How `ChatSession._turn_stream_inner` logs block input: ``str()`` of its block list, cut at
+# this length.
+_LOGGED_INPUT_CHARS = 2000
+# How that repr starts: each block names its type first.
 _LOGGED_BLOCKS_PREFIX = "[{'type': "
+
+
+class _LoggedInputs(NamedTuple):
+    """The user turns an episodic log records."""
+
+    count: int
+    # The first input's text: the typed message, or for block input its first text block.
+    first: str
+    # ``"text"`` or ``"blocks"``; ``None`` in logs written before the kind was recorded.
+    kind: str | None
 
 
 def _mtime(path: Path) -> float:
@@ -552,13 +575,33 @@ def _mtime(path: Path) -> float:
         return 0.0
 
 
-def _logged_user_inputs(log_path: Path) -> tuple[int, str] | None:
-    """``(count, first input)`` of the user turns in an episodic log.
+def _is_logged_blocks(*, text: str) -> bool:
+    """Whether *text* is block input as an older episodic log stored it: the
+    repr of a list of typed blocks, whole or cut at ``_LOGGED_INPUT_CHARS``.
+    """
+    if len(text) == _LOGGED_INPUT_CHARS:
+        # Cut short, so it no longer parses.
+        return text.startswith(_LOGGED_BLOCKS_PREFIX)
+    if not text.startswith("["):
+        return False
+    try:
+        blocks = ast.literal_eval(text)
+    except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+        return False
+    return (
+        isinstance(blocks, list)
+        and bool(blocks)
+        and all(isinstance(block, dict) and "type" in block for block in blocks)
+    )
+
+
+def _logged_user_inputs(*, log_path: Path) -> _LoggedInputs | None:
+    """The count, first input and its recorded kind of the user turns in an episodic log.
 
     ``None`` when the log is missing (e.g. after ``/memory reset episodic``),
     unreadable, or has no user turn.
     """
-    count, first = 0, ""
+    count, first, kind = 0, "", None
     try:
         with log_path.open(encoding="utf-8") as f:
             for line in f:
@@ -572,12 +615,14 @@ def _logged_user_inputs(log_path: Path) -> tuple[int, str] | None:
                 if not isinstance(episode, dict) or episode.get("role") != "user":
                     continue
                 if count == 0:
-                    first = str(episode.get("content") or "")
+                    meta = episode.get("meta") or {}
+                    kind = meta.get("input_kind") if isinstance(meta, dict) else None
+                    first = str((meta.get("input_preview") if kind == "blocks" else episode.get("content")) or "")
                 count += 1
     except (OSError, ValueError):
         # ValueError: a line torn mid-character fails to decode.
         return None
-    return (count, first) if count else None
+    return _LoggedInputs(count=count, first=first, kind=kind) if count else None
 
 
 def format_local_time(moment: datetime) -> str:
@@ -590,7 +635,7 @@ def truncate(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 3] + "..."
 
 
-def _message_text(content) -> str:
+def _message_text(*, content: object, stamped: bool) -> str:
     """What the person typed: one line, no send-time stamp, at most
     ``_FIRST_MESSAGE_CHARS`` characters. Multimodal input gives its first
     text block.
@@ -603,5 +648,8 @@ def _message_text(content) -> str:
             if isinstance(block, dict) and block.get("type") == "text":
                 text = block.get("text", "")
                 break
-    text = strip_user_stamp(str(text).lstrip())[:_FIRST_MESSAGE_CHARS]
+    text = str(text).lstrip()
+    if stamped:
+        text = strip_user_stamp(text)
+    text = text[:_FIRST_MESSAGE_CHARS]
     return " ".join(text.split())

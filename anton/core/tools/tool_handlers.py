@@ -2947,10 +2947,13 @@ async def handle_list_artifacts(
         by_slug = {artifact.slug: artifact for artifact in artifacts}
         for key in list(unmatched):
             hits, _ = named(store, key)
-            if hits:
-                unmatched.remove(key)
             for hit in hits:
-                by_slug.setdefault(hit.slug, store.open(hit.slug))
+                if hit.slug not in by_slug:
+                    artifact = store.open(hit.slug)
+                    if artifact is not None:
+                        by_slug[hit.slug] = artifact
+            if any(hit.slug in by_slug for hit in hits):
+                unmatched.remove(key)
         artifacts = sorted(by_slug.values(), key=lambda a: a.updatedAt, reverse=True)
     else:
         artifacts, unmatched = store.list(), []
