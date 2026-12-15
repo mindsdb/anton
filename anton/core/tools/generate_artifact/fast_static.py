@@ -14,7 +14,7 @@ import re
 from anton.core.artifacts.bundle import multi_file_artifacts_enabled
 from anton.core.artifacts.geography_guidance import GEOGRAPHY_GUIDANCE
 from anton.core.artifacts.live_data_guidance import LIVE_DATA_GATHER, LIVE_DATA_PAGE
-from anton.core.artifacts.deck_fit import ensure_deck_fit, looks_like_deck
+from anton.core.artifacts.deck_fit import looks_like_deck, settle_deck_fit
 from anton.core.artifacts.presentation_guidance import CRAFT_GUIDANCE, PRESENTATION_GUIDANCE, is_presentation_request
 from anton.core.artifacts.geography_pages import generated_requirement
 from anton.core.backends.sandbox import read_policy_of
@@ -680,9 +680,9 @@ async def run(state):
                 # Only a page with a map or globe pays for the place lookup
                 found = places.index(bound_data) if places.needed(response.content) else None
                 html = observed_data.bind(html, bound_data, found, checks=components, as_files=as_files)
-            if deck or looks_like_deck(html):
-                # The host's fit script, not the model's (ENG-5521).
-                html = ensure_deck_fit(html)
+            # The host's fit script, not the model's (ENG-5521); taken off a
+            # page that is not a deck.
+            html = settle_deck_fit(html, not components and (deck or looks_like_deck(html)))
             if state.style_assets and not as_files:
                 # A single-file page carries the site's fonts and logo inside it.
                 html = attachments.embed_assets(
