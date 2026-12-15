@@ -11,6 +11,7 @@ import asyncio
 import copy
 import re
 
+from anton.core.artifacts.bundle import multi_file_artifacts_enabled
 from anton.core.artifacts.geography_guidance import GEOGRAPHY_GUIDANCE
 from anton.core.artifacts.live_data_guidance import LIVE_DATA_GATHER, LIVE_DATA_PAGE
 from anton.core.artifacts.presentation_guidance import CRAFT_GUIDANCE, PRESENTATION_GUIDANCE, is_presentation_request
@@ -499,8 +500,23 @@ async def run(state):
     # previous build's: the edit binds none of it, and the writer builds the
     # page from the caller's rows.
     from_known_data = bool(state.known_data_verified)
-    replaced = from_known_data and bool(observed_data.previous_data(existing))
-    bound_data, contract = observed_data.collect(handoff, "" if from_known_data else existing)
+    # Data refreshed by the dashboard refresh skill sits under the page's old key;
+    # the unchanged hand-off vouches for it, so the rebuild keeps it.
+    trusted = None
+    if handoff is None:
+        try:
+            trusted = observed_data.read_handoff(state.artifact_path)
+        except (OSError, ValueError, RecursionError):
+            pass
+    # A page bound as files (ENG-5509) keeps its data in data/<name>.json; either form is read back.
+    file_data = observed_data.read_bound_file(
+        state.artifact_path, existing, policy=read_policy_of(getattr(session, "_scratchpads", None)),
+    )
+    as_files = multi_file_artifacts_enabled(session)
+    replaced = from_known_data and bool(observed_data.previous_data(existing, trusted, file_data=file_data))
+    bound_data, contract = observed_data.collect(
+        handoff, "" if from_known_data else existing, trusted, file_data=file_data,
+    )
     if bound_data or replaced:
         existing = observed_data.strip_binding(existing)
     if bound_data:
@@ -630,7 +646,7 @@ async def run(state):
             if bound_data:
                 # Only a page with a map or globe pays for the place lookup
                 found = places.index(bound_data) if places.needed(response.content) else None
-                html = observed_data.bind(html, bound_data, found, checks=components)
+                html = observed_data.bind(html, bound_data, found, checks=components, as_files=as_files)
         except ValueError as exc:
             messages += [{"role": "assistant", "content": response.content},
                          {"role": "user", "content": str(exc)}]
@@ -654,11 +670,19 @@ async def run(state):
             attempt += 1
             continue
         policy = read_policy_of(getattr(state.session, "_scratchpads", None))
+        data_written = []
+        if bound_data and as_files:
+            # The data files first: the page that includes them lands after.
+            for rel, text in observed_data.data_file_texts(bound_data).items():
+                done = sub_tools.write_file(state.artifact_path, rel, text, policy=policy)
+                if not done.get("ok"):
+                    return done["message"]
+                data_written.append(done["written"])
         written = sub_tools.write_file(state.artifact_path, primary, html, policy=policy)
         if not written.get("ok"):
             return written["message"]
         state.verify_warnings = [*initial_warnings, *verdict.warnings]
-        state.files_written = [written["written"]]
+        state.files_written = [written["written"], *data_written]
         if components:
             recovery = sub_tools.write_file(
                 state.artifact_path, "presentation-program.js", response.content, policy=policy,

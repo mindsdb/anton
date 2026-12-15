@@ -18,6 +18,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
+from anton.core.artifacts.bundle import multi_file_artifacts_enabled
 from anton.core.artifacts.file_io import artifact_io_paths, write_artifact_text
 from anton.core.artifacts.internal_files import (
     API_SPEC_FILENAME,
@@ -33,6 +34,7 @@ from anton.utils.datasources import scrub_output
 from anton.utils.nofollow import read_text_nofollow, relative_parts, write_text_nofollow
 
 from anton.core.artifacts.presentation_guidance import is_presentation_request
+from anton.core.artifacts.staging import owned_artifact_roots
 from . import attachments, engine, prompts, verifiers
 from .discovery import checkpoint as cp
 from .discovery.orchestrator import CANCELLED, run_discovery
@@ -420,13 +422,13 @@ async def _data_phase(state: GenState) -> str | None:
             # Every cell the fetch tried would have needed the user's
             # approval, and the page builder only reads: the next fetch
             # would be refused the same way.
-            state.record("fetch_data_sample", "refused_read_only", fetched.notes[:200])
+            state.record("fetch_data_sample", "refused_read_only", fetched.notes)
             state.error = _read_only_stop(state=state, reasoning=last_reasoning, required=last_required)
             return state.error
         if not fetched.ok:
             # The sources stay unverified; the next iteration reads the
             # failure in the notes.
-            state.record("fetch_data_sample", "fail", fetched.notes[:200])
+            state.record("fetch_data_sample", "fail", fetched.notes)
             continue
         state.record("fetch_data_sample", "done", fetched.notes[:200])
         fetched_ok = True
@@ -1740,13 +1742,13 @@ def _stage_attachments(state: GenState) -> None:
     """
     if not state.attachments:
         return
-    artifacts_root = getattr(getattr(state.session, "_workspace", None), "artifacts_dir", None)
     written = attachments.stage_assets(
         state.attachments,
         state.artifact_path,
         static=bool(state.is_fullstack),
-        owned_roots=(artifacts_root,) if isinstance(artifacts_root, Path) else (),
+        owned_roots=owned_artifact_roots(state.session),
         policy=read_policy_of(getattr(state.session, "_scratchpads", None)),
+        into_assets=multi_file_artifacts_enabled(state.session),
     )
     for rel in written:
         if rel not in state.files_written:
@@ -1767,8 +1769,11 @@ def _embed_attachments(state: GenState, entry_file: Path) -> None:
     The fullstack frontend keeps its references: its backend serves
     `static/`. The page is read and rewritten refusing a link below the
     artifact folder, since agent code can write there. A page that cannot be
-    rewritten keeps its references, which the checks then report."""
-    if not state.attachments:
+    rewritten keeps its references, which the checks then report.
+
+    With multi-file artifacts on (ENG-5509) the assets sit in `assets/` and
+    the page links them: nothing is embedded."""
+    if not state.attachments or multi_file_artifacts_enabled(state.session):
         return
     try:
         policy = read_policy_of(getattr(state.session, "_scratchpads", None))
@@ -1846,6 +1851,13 @@ def with_skipped_steps(
     return result
 
 
+# Outcomes where a step went wrong; only their detail goes back to the agent, for the repair.
+_STEP_FAILURES = frozenset({
+    "fail", "failed", "error", "no", "nothing_missing_rejected", "refused_read_only",
+    "stopped_over_budget", "truncated", "unconfirmed",
+})
+
+
 def _result_shell(state: GenState, *, built: bool = False) -> dict:
     """The fields a generated, not-launched or budget-stopped result
     carries. `built` is true only for a result that built a page
@@ -1871,8 +1883,8 @@ def _result_shell(state: GenState, *, built: bool = False) -> dict:
                 "node": s.node,
                 "outcome": s.outcome,
                 **(
-                    {"detail": s.detail[:200]}
-                    if s.detail and s.outcome not in ("done", "ok", "skipped")
+                    {"detail": s.detail}
+                    if s.detail and s.outcome in _STEP_FAILURES
                     else {}
                 ),
             }

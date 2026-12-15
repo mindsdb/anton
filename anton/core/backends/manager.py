@@ -87,7 +87,9 @@ class ScratchpadManager:
         coding_flavor: str | None = None,
         internet_research_enabled: bool = True,
         classify_enabled: bool = True,
+        scratchpad_web_search_enabled: bool = True,
         image_model: str | None = None,
+        artifact_staging_root: Path | None = None,
     ) -> None:
         self._pads: dict[str, ScratchpadRuntime] = {}
         self._runtime_factory = runtime_factory
@@ -132,6 +134,10 @@ class ScratchpadManager:
         # pad to resolve it itself (`anton.core.llm.images.resolve_image_model`).
         self._image_model = image_model.strip() if isinstance(image_model, str) and image_model.strip() else None
         self._factory_takes_image_model = self._probe_factory_kwarg(runtime_factory, "image_model")
+        self._artifact_staging_root = artifact_staging_root
+        self._factory_takes_artifact_staging_root = self._probe_factory_kwarg(
+            runtime_factory, "artifact_staging_root"
+        )
         # Only a runtime that names `image_model` (the local one) speaks the pad's image protocol.
         self.pads_offer_images = self._factory_names_kwarg(runtime_factory, "image_model")
         global _warned_no_internet_research_kwarg
@@ -144,6 +150,17 @@ class ScratchpadManager:
             )
         self._classify_enabled = classify_enabled
         self._factory_takes_classify = self._probe_factory_kwarg(runtime_factory, "classify_enabled")
+        self._scratchpad_web_search_enabled = scratchpad_web_search_enabled
+        self._factory_takes_web_search = self._factory_names_kwarg(
+            runtime_factory, "scratchpad_web_search_enabled"
+        )
+        # Zero data retention requires web_search() gone, so like the sandbox policy it is never dropped.
+        if not scratchpad_web_search_enabled and not self._factory_takes_web_search:
+            raise TypeError(
+                "web search is off (zero data retention), but this scratchpad runtime factory "
+                "does not name a scratchpad_web_search_enabled parameter (e.g. the remote backend "
+                "does not support it), so its pads would keep web_search()"
+            )
         # Unlike the kwargs above, a policy is never dropped: a factory that
         # cannot take it would run agent code unlocked. It must name the
         # parameter, since a bare **kwargs can swallow it, and get_or_create
@@ -428,8 +445,18 @@ class ScratchpadManager:
                     else {}
                 ),
                 **(
+                    {"scratchpad_web_search_enabled": False}
+                    if not self._scratchpad_web_search_enabled
+                    else {}
+                ),
+                **(
                     {"image_model": self._image_model}
                     if self._factory_takes_image_model and self._image_model is not None
+                    else {}
+                ),
+                **(
+                    {"artifact_staging_root": self._artifact_staging_root}
+                    if self._factory_takes_artifact_staging_root and self._artifact_staging_root is not None
                     else {}
                 ),
             )

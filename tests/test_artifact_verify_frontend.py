@@ -857,3 +857,17 @@ def test_fullstack_event_source_error_asks_for_a_path_in_api():
     assert "EventSource(api('https://localhost:8000/api/stream'))" in err
     assert "api('/api/items')" in err
     assert "not a full URL" in err
+
+
+def test_live_check_fails_text_drawn_over_text(monkeypatch):
+    """A headline wrapped into the subtitle under it, and a deck's controls
+    sat on its footer: both read as broken, so both fail the step."""
+    monkeypatch.setattr(verifiers, "lint_html", lambda path, *, cell_sandbox: [
+        HtmlFinding(kind="overlap", detail='"Make the first prompt the product" and "A hero for SMB teams"'),
+    ])
+    check = verify_frontend_live(Path("/tmp/x/index.html"), cell_sandbox=None)
+    assert check.status == "failed"
+    assert check.verdict.errors == [
+        "Loaded in a headless browser, text was drawn over other text: "
+        '"Make the first prompt the product" and "A hero for SMB teams"',
+    ]

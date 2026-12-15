@@ -1,7 +1,7 @@
 """Headless-browser lint for `.html` artifacts.
 
-Catches a page that throws on load or references a missing local script —
-things nothing else in the pipeline ever checks. Reuses cowork's own
+Catches a page that throws on load, references a missing local script, or
+draws text over other text — things nothing else in the pipeline checks. Reuses cowork's own
 bundled Electron/Chromium via `ANTON_HTML_LINT_BROWSER` (set by cowork's
 Electron main process to `process.execPath`) instead of a new dependency.
 Desktop only; silently no-ops wherever the env var isn't set (cloud has no
@@ -49,9 +49,9 @@ _RESULT_END = "RESULT_JSON_END"
 
 @dataclass(frozen=True)
 class HtmlFinding:
-    """A console error, failed local-asset request, crash, or empty-body render."""
+    """A console error, failed local-asset request, crash, empty-body render, or text drawn over text."""
 
-    kind: str  # "console_error" | "failed_request" | "blocked_request" | "crashed" | "empty_page"
+    kind: str  # "console_error" | "failed_request" | "blocked_request" | "crashed" | "empty_page" | "overlap"
     detail: str
 
     def message(self) -> str:
@@ -325,6 +325,10 @@ def _findings_from_result(result: dict) -> list[HtmlFinding]:
         findings.append(
             HtmlFinding(kind="crashed", detail="renderer process crashed while loading the page")
         )
+    for pair in (result.get("overlaps") or [])[:5]:
+        if isinstance(pair, dict):
+            detail = f"\"{pair.get('a', '?')}\" and \"{pair.get('b', '?')}\""
+            findings.append(HtmlFinding(kind="overlap", detail=scrub_output(detail)))
     if result.get("emptyPage"):
         findings.append(
             HtmlFinding(

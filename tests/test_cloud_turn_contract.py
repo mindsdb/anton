@@ -329,6 +329,23 @@ def test_jev_classify_turns_off_on_anything_else(value):
     assert _classify_request(value).jev_classify is False
 
 
+def _web_search_request(value):
+    body = {"protocol_version": 1, "conversation_id": "c", "input": "hi"}
+    if value is not ...:
+        body["web_search"] = value
+    return TurnRequestV1.from_json(json.dumps(body))
+
+
+@pytest.mark.parametrize("value", [..., True])
+def test_web_search_stays_on_when_missing_or_true(value):
+    assert _web_search_request(value).web_search is True
+
+
+@pytest.mark.parametrize("value", [False, None, 0, "true", {"on": True}])
+def test_web_search_turns_off_on_anything_else(value):
+    assert _web_search_request(value).web_search is False
+
+
 def _limits_request(value):
     body = {"protocol_version": 1, "conversation_id": "conv-7", "input": "q"}
     if value is not ...:
@@ -530,3 +547,20 @@ def test_a_host_tools_block_that_is_not_a_list_is_dropped_and_logged(caplog, mon
     [line] = _pod_log_lines(caplog)
     assert line["reason"] == "host_tools_not_a_list"
     assert line["conversation_id"] == "conv-7"
+
+
+# ENG-5509: the host's multi-file artifacts setting rides on the turn.
+def _multi_file_request(value):
+    body = {"protocol_version": 1, "conversation_id": "c", "input": "hi"}
+    if value is not ...:
+        body["multi_file_artifacts"] = value
+    return TurnRequestV1.from_json(json.dumps(body))
+
+
+def test_multi_file_artifacts_is_on_only_for_a_json_true():
+    assert _multi_file_request(True).multi_file_artifacts is True
+
+
+@pytest.mark.parametrize("value", [..., False, None, 0, 1, "true", {"on": True}])
+def test_multi_file_artifacts_stays_off_otherwise(value):
+    assert _multi_file_request(value).multi_file_artifacts is False

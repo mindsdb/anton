@@ -9,6 +9,7 @@ from __future__ import annotations
 import ast
 import json
 import os
+import re
 import tempfile
 import uuid
 from datetime import datetime, timezone
@@ -37,6 +38,15 @@ def is_user_turn(message: dict) -> bool:
         isinstance(block, dict) and block.get("type") == "tool_result"
         for block in content
     )
+
+
+# The send-time stamp `anton.core.session._stamp_user_content` puts on user turns.
+USER_STAMP_RE = re.compile(r"^\[\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}\]\s*")
+
+
+def strip_user_stamp(text: str) -> str:
+    """Drop the leading send-time stamp from a user turn's text."""
+    return USER_STAMP_RE.sub("", text, count=1)
 
 
 def repair_replayed_tool_ids(history: list[dict]) -> tuple[list[dict], int]:
@@ -309,6 +319,14 @@ class HistoryStore:
     def __init__(self, episodes_dir: Path) -> None:
         self._dir = episodes_dir
 
+    @classmethod
+    def for_workspace(cls, workspace_path: Path | str) -> "HistoryStore":
+        """The store the CLI chat loop writes to for this workspace."""
+        return cls(Path(workspace_path) / ".anton" / "episodes")
+
+    def _path(self, session_id: str) -> Path:
+        return self._dir / f"{session_id}{_HISTORY_SUFFIX}"
+
     def save(self, session_id: str, history: list[dict]) -> None:
         """Atomically write history to ``{session_id}_history.json``.
 
@@ -316,7 +334,7 @@ class HistoryStore:
         """
         try:
             self._dir.mkdir(parents=True, exist_ok=True)
-            target = self._dir / f"{session_id}_history.json"
+            target = self._path(session_id)
             fd, tmp = tempfile.mkstemp(
                 dir=str(self._dir), suffix=".tmp", prefix=".hist_"
             )
@@ -335,7 +353,7 @@ class HistoryStore:
 
     def load(self, session_id: str) -> list[dict] | None:
         """Load history for *session_id*.  Returns ``None`` on missing/corrupt."""
-        path = self._dir / f"{session_id}_history.json"
+        path = self._path(session_id)
         if not path.is_file():
             return None
         try:
@@ -420,64 +438,170 @@ class HistoryStore:
         return history
 
     def list_sessions(self, limit: int = 20) -> list[dict]:
-        """List recent sessions with history, newest-first.
+        """List sessions with history, most recently active first.
 
-        Returns a list of dicts with keys:
-        ``session_id``, ``date``, ``turns``, ``preview``.
+        Each entry is the dict ``_describe`` returns plus ``preview``, the
+        first message cut for the /resume picker. Sessions without a user
+        turn and unreadable files are skipped.
         """
         if not self._dir.is_dir():
             return []
 
-        files = sorted(self._dir.glob("*_history.json"), reverse=True)
+        files = sorted(
+            self._dir.glob(f"*{_HISTORY_SUFFIX}"),
+            key=lambda p: (_mtime(p), p.name),
+            reverse=True,
+        )
         results: list[dict] = []
         for path in files:
             if len(results) >= limit:
                 break
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-            except Exception:
+            info = self._describe(path)
+            if info is None:
                 continue
-            if not isinstance(data, list) or not data:
-                continue
-
-            session_id = path.stem.removesuffix("_history")
-
-            # Count user turns (tool_result replies are not turns)
-            turns = sum(1 for m in data if is_user_turn(m))
-            if turns == 0:
-                continue
-
-            # Extract date from session_id (format: YYYYMMDD_HHMMSS)
-            try:
-                dt = datetime.strptime(session_id, "%Y%m%d_%H%M%S").replace(
-                    tzinfo=timezone.utc
-                )
-                date_str = dt.strftime("%Y-%m-%d %H:%M")
-            except ValueError:
-                date_str = session_id
-
-            # First user message as preview
-            preview = ""
-            for m in data:
-                if m.get("role") == "user":
-                    content = m.get("content", "")
-                    if isinstance(content, str):
-                        preview = content.strip()
-                    elif isinstance(content, list):
-                        # Multimodal content — find first text block
-                        for block in content:
-                            if isinstance(block, dict) and block.get("type") == "text":
-                                preview = block.get("text", "").strip()
-                                break
-                    break
-            if len(preview) > 60:
-                preview = preview[:57] + "..."
-
-            results.append({
-                "session_id": session_id,
-                "date": date_str,
-                "turns": turns,
-                "preview": preview,
-            })
+            info["preview"] = truncate(info["first_message"], _LIST_PREVIEW_CHARS)
+            results.append(info)
 
         return results
+
+    def get_session(self, session_id: str) -> dict | None:
+        """Describe one session, or ``None`` if it is missing or has no turns."""
+        # The id becomes part of a file name; anything but a plain token could
+        # point outside the episodes directory.
+        if not _SESSION_ID_RE.fullmatch(session_id):
+            return None
+        return self._describe(self._path(session_id))
+
+    def count_sessions(self) -> int:
+        """Number of stored history files, without reading them."""
+        if not self._dir.is_dir():
+            return 0
+        return sum(1 for _ in self._dir.glob(f"*{_HISTORY_SUFFIX}"))
+
+    @staticmethod
+    def _describe(path: Path) -> dict | None:
+        """Metadata of one history file.
+
+        Keys: ``session_id``, ``date`` (local start time, parsed from the
+        id), ``last_at`` (UTC file mtime: the file is rewritten after every
+        turn), ``turns`` and ``first_message`` (one line, see ``_message_text``).
+
+        ``turns`` and ``first_message`` come from the episodic log when there
+        is one: the history file holds what the model sees, where compaction
+        replaces early turns with a summary and completion-check notes are
+        stored as user messages.
+        """
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            mtime = path.stat().st_mtime
+        except Exception:
+            return None
+        if not isinstance(data, list):
+            return None
+
+        # tool_result replies are not turns
+        user_turns = [m for m in data if isinstance(m, dict) and is_user_turn(m)]
+        if not user_turns:
+            return None
+
+        session_id = path.name.removesuffix(_HISTORY_SUFFIX)
+        try:
+            started_at = datetime.strptime(session_id, "%Y%m%d_%H%M%S").replace(
+                tzinfo=timezone.utc
+            )
+            date = format_local_time(started_at)
+        except ValueError:
+            date = session_id
+
+        history_first = user_turns[0].get("content")
+        logged = _logged_user_inputs(path.with_name(f"{session_id}.jsonl"))
+        if logged is None:
+            turns, first_content = len(user_turns), history_first
+        else:
+            turns, first_content = logged
+            # The log keeps multimodal input only as the cut repr of its blocks.
+            # A list in the history is that input itself: compaction leaves a
+            # string summary in its place.
+            if isinstance(history_first, list):
+                first_content = history_first
+            elif first_content.startswith(_LOGGED_BLOCKS_PREFIX):
+                first_content = ""
+
+        return {
+            "session_id": session_id,
+            "date": date,
+            "last_at": datetime.fromtimestamp(mtime, tz=timezone.utc),
+            "turns": turns,
+            "first_message": _message_text(first_content),
+        }
+
+
+_HISTORY_SUFFIX = "_history.json"
+_SESSION_ID_RE = re.compile(r"[A-Za-z0-9_-]+")
+_LIST_PREVIEW_CHARS = 60
+# Enough for any display; a pasted file as the first message is not copied whole.
+_FIRST_MESSAGE_CHARS = 1000
+# How the episodic log stores multimodal input: str() of its block list.
+_LOGGED_BLOCKS_PREFIX = "[{'type': "
+
+
+def _mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def _logged_user_inputs(log_path: Path) -> tuple[int, str] | None:
+    """``(count, first input)`` of the user turns in an episodic log.
+
+    ``None`` when the log is missing (e.g. after ``/memory reset episodic``),
+    unreadable, or has no user turn.
+    """
+    count, first = 0, ""
+    try:
+        with log_path.open(encoding="utf-8") as f:
+            for line in f:
+                # Cheap filter: tool results make up most of the log.
+                if '"role": "user"' not in line:
+                    continue
+                try:
+                    episode = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(episode, dict) or episode.get("role") != "user":
+                    continue
+                if count == 0:
+                    first = str(episode.get("content") or "")
+                count += 1
+    except (OSError, ValueError):
+        # ValueError: a line torn mid-character fails to decode.
+        return None
+    return (count, first) if count else None
+
+
+def format_local_time(moment: datetime) -> str:
+    """``YYYY-MM-DD HH:MM`` in the machine's local time zone."""
+    return moment.astimezone().strftime("%Y-%m-%d %H:%M")
+
+
+def truncate(text: str, limit: int) -> str:
+    """*text* cut to *limit* characters, ending in ``...`` when cut."""
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def _message_text(content) -> str:
+    """What the person typed: one line, no send-time stamp, at most
+    ``_FIRST_MESSAGE_CHARS`` characters. Multimodal input gives its first
+    text block.
+    """
+    text = ""
+    if isinstance(content, str):
+        text = content
+    elif isinstance(content, list):
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "text":
+                text = block.get("text", "")
+                break
+    text = strip_user_stamp(str(text).lstrip())[:_FIRST_MESSAGE_CHARS]
+    return " ".join(text.split())

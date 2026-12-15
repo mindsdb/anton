@@ -155,6 +155,10 @@ _SENTINEL_REASONS = {
     # (cloud turns): the agent's own argument, and the message says why.
     "port_not_allowed": (TIER_SELF, "invalid_argument"),
     "invalid_display": (TIER_SELF, "invalid_argument"),
+    # `update_artifact`: a doc renames through its own rename_doc op, and a
+    # blank or too long name is the agent's own argument.
+    "doc_rename": (TIER_SELF, "invalid_argument"),
+    "invalid_name": (TIER_SELF, "invalid_argument"),
     "invalid_health_timeout": (TIER_SELF, "invalid_argument"),
     "invalid_datasources": (TIER_SELF, "invalid_argument"),
     # A refused package spec (flag/URL/path-shaped entry) is the agent's own
@@ -174,6 +178,7 @@ _SENTINEL_REASONS = {
     # with no card because the page builder only reads. The builder's own
     # choice of step, never an environment wall; it is told not to retry.
     "write_refused_read_only": (TIER_SELF, "invalid_argument"),
+    "artifact_read_only": (TIER_SELF, "invalid_argument"),
     # `read_image`, ENG-2248: both are the agent's own file choice, and both
     # messages tell it what to do instead (use a real image / resize).
     "not_an_image": (TIER_SELF, "invalid_argument"),

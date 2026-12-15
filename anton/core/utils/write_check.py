@@ -69,7 +69,7 @@ What it finds:
   in-process SQLite or DuckDB handle that opens it, which the card quotes
   with the file, each statement whole, as it quotes a SQL write. An append,
   and an overwrite of a file the agent owns (one under ``.anton/artifacts``,
-  ``.anton/skill_drafts`` or ``.anton/output``, or one an earlier cell in the
+  ``.anton/skill_drafts``, ``.anton/output`` or ``.anton/artifact-staging``, or one an earlier cell in the
   conversation wrote, unless that cell stopped on an error or picked the
   name when it ran, as a dated export does), are reported but not held. ``open`` in an ``x`` mode
   can't replace a file, so it isn't one.
@@ -260,6 +260,7 @@ from typing import Any, Generic, Literal, NamedTuple, Protocol, TypeVar, overloa
 
 from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 
+from anton.core.artifacts.staging_contract import STAGING_RELPATH
 from anton.core.backends.wire import (
     BOOT_IMPORTS,
     EXPLAINABILITY_QUERIES_NAME,
@@ -294,9 +295,10 @@ logger = logging.getLogger(__name__)
 _UNWALKED = frozenset({".git", "node_modules", ".venv", "venv", "__pycache__"})
 # The folders under the project's .anton that the agent writes in, walked like
 # any other: `output` is where the CLI saves what it makes when it has no
-# artifacts. Every other folder there is the host's (scratchpad venvs, memory,
-# saved state) and is recorded but not walked.
-_ANTON_WALKED = frozenset({"artifacts", "skill_drafts", "output"})
+# artifacts, and `artifact-staging` is where a cloud turn creates new
+# artifacts when the shared folder is read-only. Every other folder there is
+# the host's (scratchpad venvs, memory, saved state) and is recorded but not walked.
+_ANTON_WALKED = frozenset({"artifacts", "skill_drafts", "output", posixpath.basename(STAGING_RELPATH)})
 # A listing names entries under these after the project's own files and folders.
 _HOST_FOLDERS = _UNWALKED | {".anton"}
 # Entries a walk records before it stops; past it, a path on disk counts
@@ -824,8 +826,9 @@ def snapshot_project_files(
     """Record the files and folders under `root`.
 
     In the project, ``.anton`` holds the host's own files and folders: its
-    files are recorded, ``.anton/artifacts``, ``.anton/skill_drafts`` and
-    ``.anton/output``, where the agent writes, are walked, and every other
+    files are recorded, ``.anton/artifacts``, ``.anton/skill_drafts``,
+    ``.anton/output`` and ``.anton/artifact-staging``, where the agent writes,
+    are walked, and every other
     folder there is recorded unwalked, so a path under it counts as existing
     without walking the scratchpad venvs. A folder the walk can't read marks
     the snapshot failed, which makes every path under the root count as
@@ -10115,8 +10118,8 @@ def _errored_names_read(cells: list[_Cell], *, errored: frozenset[int]) -> bool:
 
 class _OwnedFiles:
     """The files the turn began with that the agent owns, so it may rewrite
-    them with no card: those under `.anton/artifacts`, `.anton/skill_drafts`
-    and `.anton/output` (`_AGENT_FOLDERS`), and those a write that ran in an
+    them with no card: those under `.anton/artifacts`, `.anton/skill_drafts`,
+    `.anton/output` and `.anton/artifact-staging` (`_AGENT_FOLDERS`), and those a write that ran in an
     earlier cell of the conversation replaced. The earlier cells are read the
     first time a check asks, since most cells overwrite nothing. A cell in
     `errored`, by index, stopped on an error, so the check can't tell which

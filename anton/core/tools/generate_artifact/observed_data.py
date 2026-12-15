@@ -399,22 +399,89 @@ def strip_binding(html):
     return re.sub(r'<meta\b(?=[^>]*\bdata-cowork-observed\b)[^>]*>', "", html, flags=re.I)
 
 
-def previous_data(html):
+# Data as files (ENG-5509): the page includes `data/<name>.js`, generated from
+# `data/<name>.json` (`anton.core.artifacts.data_files`), instead of carrying
+# the data inline. The tag keeps the marker, so `strip_binding` and the
+# editor's masking treat it exactly as the inline block.
+DATA_FILE_NAME = "observed"
+# Tag and attribute names in any case, as HTML reads them; the path itself
+# only as `data_files` writes it (lowercase), so a loader the page names is a
+# file `data_files.data_paths` can name too.
+_FILE_BINDING = re.compile(
+    r'(?i:<script)\b(?=[^>]*\b(?i:data-cowork-observed)\b)'
+    r'(?=[^>]*\b(?i:src)=["\']data/([a-z0-9-]{1,40})\.js["\'])[^>]*>'
+)
+
+
+def bound_data_name(html):
+    """The `<name>` of the `data/<name>.js` a page bound as files includes, or None."""
+    match = _FILE_BINDING.search(html or "")
+    return match.group(1) if match else None
+
+
+def bound_data_file(html):
+    """The `data/<name>.json` a page bound as files reads its data from, or None."""
+    match = _FILE_BINDING.search(html or "")
+    return f"data/{match.group(1)}.json" if match else None
+
+
+def read_bound_file(folder, html, *, policy=None):
+    """The data in the `data/<name>.json` the page binds, or None when it binds
+    none (or the file cannot be read as JSON). Read through the bundle rules:
+    inside the artifact folder, never through a link."""
+    from anton.core.artifacts.bundle import BundleError, read_bundle_file
+
+    rel = bound_data_file(html)
+    if rel is None:
+        return None
+    try:
+        raw = read_bundle_file(folder, rel, policy=policy)
+        return json.loads(raw, parse_constant=_invalid_constant)
+    except (BundleError, OSError, ValueError, RecursionError):
+        return None
+
+
+def data_file_texts(data, name=DATA_FILE_NAME):
+    """{folder-relative path: text} of the data files `bind(..., as_files=True)` refers to."""
+    from anton.core.artifacts.data_files import data_json, data_loader_js, data_paths
+
+    json_rel, js_rel = data_paths(name)
+    return {json_rel: data_json(data), js_rel: data_loader_js(data)}
+
+
+def _authenticated(value, trusted_identity):
+    if not isinstance(value, dict):
+        return {}
+    return {
+        key: item for key, item in value.items()
+        if identity(item) in (key, trusted_identity) and not credential_bearing(item)
+    }
+
+
+def previous_data(html, trusted=None, *, file_data=None):
+    """Keep entries authenticated by their key or by the canonical observed-data.json.
+
+    A data-only refresh preserves the key that page code already reads.
+    `file_data` is what `read_bound_file` read for a page bound as files; the
+    same entries are kept from it as from an inline block.
+    """
+    trusted_identity = identity(trusted) if trusted is not None else None
     match = re.search(r'<script\b(?=[^>]*\bid=["\']cowork-observed-json["\'])[^>]*>(.*?)</script\b[^>]*>',
                       html, re.S | re.I)
     if match:
         try:
-            value = json.loads(match.group(1), parse_constant=_invalid_constant)
-            if isinstance(value, dict):
-                return {key: item for key, item in value.items() if key == identity(item) and not credential_bearing(item)}
+            return _authenticated(json.loads(match.group(1), parse_constant=_invalid_constant), trusted_identity)
         except (ValueError, RecursionError):
             pass
+    elif file_data is not None and bound_data_file(html):
+        return _authenticated(file_data, trusted_identity)
     return {}
 
 
-def collect(handoff, existing=""):
+def collect(handoff, existing="", trusted=None, *, file_data=None):
     """Bind a fresh handoff; an edit without one keeps only the page's previous data."""
-    data = {identity(handoff): handoff} if handoff is not None else previous_data(existing)
+    data = ({identity(handoff): handoff} if handoff is not None
+            else previous_data(existing, trusted, file_data=file_data))
     schemas = []
     for key, value in data.items():
         schemas.extend(runtime_contract(value, "window.ARTIFACT_DATA[" + json.dumps(key) + "]", compact=True))
@@ -430,15 +497,26 @@ def _json_script(script_id, name, value):
                if name else ""))
 
 
-def bind(html, data, places=None, *, checks=False):
+def bind(html, data, places=None, *, checks=False, as_files=False, name=DATA_FILE_NAME):
     """Insert the observed data before the page's scripts, with the places it names
     (places.index) and, with `checks`, the figure facts the component runtime reconciles
-    shown figures with."""
+    shown figures with.
+
+    With `as_files` (multi-file artifacts, ENG-5509) the page gets a
+    `<script src="data/<name>.js">` (`name` defaults to "observed") in place of
+    the inline data; the caller writes the files `data_file_texts(data, name)`
+    names, next to the page."""
     if not data:
         return html
+    if as_files:
+        from anton.core.artifacts.data_files import data_paths
+
+        loader = f'<script src="{data_paths(name)[1]}" {MARKER}></script>'
+    else:
+        loader = _json_script(DATA_ID, "ARTIFACT_DATA", data)
     scripts = (f'<meta charset="utf-8" {MARKER}>'
                + (_json_script(CHECKS_ID, None, {"doubleCounts": double_counts(data)}) if checks else "")
-               + _json_script(DATA_ID, "ARTIFACT_DATA", data)
+               + loader
                + (_json_script(PLACES_ID, "ARTIFACT_PLACES", places) if places else ""))
     html = strip_binding(html)
     line_starts = [0] + [match.end() for match in re.finditer("\n", html)]

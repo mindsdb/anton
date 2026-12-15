@@ -1357,9 +1357,6 @@ _STRUCT_SEP_RE = re.compile(r"\}\s*,\s*\{|\]\s*,\s*\[")
 _LLM_LINE_COMPACT_MIN = 6_000
 _LLM_LINE_HEAD = 2_400
 _LLM_LINE_TAIL = 1_400
-_LLM_TRUNC_HEAD = 4_800
-_LLM_TRUNC_TAIL = 2_600
-_LLM_TRUNC_TRIGGER = 8_500
 _LLM_LOGS_MAX = 1_200
 _LLM_STDERR_MAX = 2_500
 
@@ -1395,49 +1392,9 @@ def _compact_stdout_for_llm(
         new_lines.append(ln)
     out = "".join(new_lines) if changed else stdout
 
+    # Output the scratchpad already cut keeps its own cut and note; cutting again would misstate it.
     if len(out) > max_output and truncation_prefix not in out:
-        tail = out[-_LLM_TRUNC_TAIL:]
-        return (
-            out[:_LLM_TRUNC_HEAD]
-            + note_fn(orig_len)
-            + f"\nThe last {len(tail):,} characters of the output follow.\n"
-            + tail
-        )
-
-    if len(out) > _LLM_TRUNC_TRIGGER and truncation_prefix in out:
-        idx = out.find(truncation_prefix)
-        head_part = out[:idx]
-        rest = out[idx:]
-        tail_marker = "\nThe last "
-        t_idx = rest.find(tail_marker)
-        if t_idx != -1:
-            note_part = rest[:t_idx]
-            after_marker = rest[t_idx:]
-            nl = after_marker.find("\n", 1)
-            if nl != -1:
-                tail_body = after_marker[nl + 1:]
-                cwd_marker = "\nNote: this cell changed the working directory"
-                c_idx = tail_body.find(cwd_marker)
-                cwd_suffix = ""
-                if c_idx != -1:
-                    cwd_suffix = tail_body[c_idx:]
-                    tail_body = tail_body[:c_idx]
-                new_head = head_part[:_LLM_TRUNC_HEAD]
-                new_tail = (
-                    tail_body[-_LLM_TRUNC_TAIL:]
-                    if len(tail_body) > _LLM_TRUNC_TAIL
-                    else tail_body
-                )
-                if len(new_head) < len(head_part) or len(new_tail) < len(tail_body):
-                    return (
-                        new_head
-                        + note_part
-                        + f"\nThe last {len(new_tail):,} characters of the output follow.\n"
-                        + new_tail
-                        + cwd_suffix
-                    )
-        elif len(head_part) > _LLM_TRUNC_HEAD:
-            return head_part[:_LLM_TRUNC_HEAD] + rest
+        return out[:max_output] + note_fn(orig_len)
     return out
 
 

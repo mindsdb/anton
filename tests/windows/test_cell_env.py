@@ -173,6 +173,44 @@ async def test_a_dotenv_value_never_configures_the_pad_in_place_of_the_servers(t
     assert report["hashes"]["ANTON_SCRATCHPAD_ARTIFACTS_ROOT"] == _sha(server_root)
 
 
+async def test_a_cloud_turn_with_a_read_only_artifacts_root_gives_the_pad_its_staging_folder(
+    tmp_path, planted, monkeypatch
+):
+    from tests._read_only_helpers import deny_writes
+
+    shared = tmp_path / "server-artifacts"
+    workspace = tmp_path / "server-workspace"
+    shared.mkdir()
+    workspace.mkdir()
+    monkeypatch.setenv("ANTON_CLOUD_ARTIFACTS_ROOT", str(shared))
+    monkeypatch.setenv("ANTON_CLOUD_WORKSPACE_PATH", str(workspace))
+    deny_writes(monkeypatch, shared)
+
+    report = await _report(
+        tmp_path,
+        workspace_env_overlay={"ANTON_CLOUD_WORKSPACE_PATH": str(tmp_path / "project-workspace")},
+    )
+
+    staging = os.path.join(os.path.realpath(workspace), ".anton", "artifact-staging")
+    assert report["hashes"]["ANTON_SCRATCHPAD_ARTIFACTS_STAGING"] == _sha(staging)
+
+
+async def test_the_pad_has_no_staging_folder_when_the_root_is_writable(tmp_path, planted, monkeypatch):
+    shared = tmp_path / "server-artifacts"
+    workspace = tmp_path / "server-workspace"
+    shared.mkdir()
+    workspace.mkdir()
+    monkeypatch.setenv("ANTON_CLOUD_ARTIFACTS_ROOT", str(shared))
+    monkeypatch.setenv("ANTON_CLOUD_WORKSPACE_PATH", str(workspace))
+
+    report = await _report(
+        tmp_path,
+        workspace_env_overlay={"ANTON_SCRATCHPAD_ARTIFACTS_STAGING": str(tmp_path / "planted-staging")},
+    )
+
+    assert "ANTON_SCRATCHPAD_ARTIFACTS_STAGING" not in report["names"]
+
+
 async def test_a_dotenv_never_replaces_a_host_folder_name_the_cell_keeps_from_the_server(
     tmp_path, planted, monkeypatch
 ):

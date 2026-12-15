@@ -70,6 +70,11 @@ def test_the_lean_scratchpad_offers_only_the_helpers_the_session_has(internet_re
     assert ("classify" in text) is classify
 
 
+def test_the_lean_scratchpad_leaves_out_web_search_under_zero_data_retention():
+    assert "web_search" not in lean_scratchpad_description(web_search=False)
+    assert "web_search" in lean_scratchpad_description(web_search=True)
+
+
 def test_the_lean_prompt_keeps_the_artifact_sections_and_the_no_internet_block():
     assert prompts.ARTIFACTS_PROMPT in _build(lean=True)
     block = prompts.NO_INTERNET_DATA_SOURCES.strip()
@@ -117,3 +122,13 @@ def test_the_lean_texts_follow_the_registered_variant_of_select_path_connect_and
 def test_the_lean_scratchpad_keeps_the_call_shapes_of_its_llm_helpers():
     text = lean_scratchpad_description()
     assert "system=" in text and "messages=" in text and "handle_tool=" in text
+
+
+@pytest.mark.parametrize("with_port", [True, False])
+def test_the_short_update_artifact_text_mentions_a_rename(with_port):
+    from anton.core.tools import tool_defs
+    from anton.core.tools.tool_defs import lean_tool_description
+
+    tool = tool_defs.UPDATE_ARTIFACT_METADATA_TOOL if with_port else tool_defs.STATIC_UPDATE_ARTIFACT_METADATA_TOOL
+    dumped = {"name": tool.name, "description": tool.description, "input_schema": tool.input_schema}
+    assert "name" in lean_tool_description(dumped, {tool.name: dumped})

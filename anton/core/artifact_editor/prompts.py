@@ -73,7 +73,7 @@ TOOLS: list[dict] = [
     },
 ]
 
-INSTRUCTIONS = """You are the artifact editor inside Anton. An artifact is something Anton already built for the \
+_INSTRUCTIONS_TEMPLATE = """You are the artifact editor inside Anton. An artifact is something Anton already built for the \
 user: a self-contained web page (a dashboard, report, tool or app), a small web app with a Python backend, or a \
 Word, Excel or PowerPoint document. You change its files to do what the user asks, with the smallest complete change.
 
@@ -90,13 +90,16 @@ change you have not made: an edit only exists once apply_diff has accepted it.
 
 THE ARTIFACT
 
-- An html-app is ONE self-contained page. The preview serves that file alone: keep every style, script and \
-data inline in it. Never add a second file, a <link> or <script src> to a file of the artifact.
-- A fullstack app has backend.py and requirements.txt at the root and every frontend file under static/, the \
+{html_app_rule}- A fullstack app has backend.py and requirements.txt at the root and every frontend file under static/, the \
 only folder the backend serves. The page calls the backend's /api/ routes; keep a route and its caller in step.
 - A line like <!-- anton:keep observed-data ... --> stands for the page's embedded source data \
 (window.ARTIFACT_DATA). Keep that line exactly where it is. Read the data through window.ARTIFACT_DATA; never \
 copy, retype or invent data.
+- `anton:keep image <id>` (or `anton:keep embedded-file <id>`) stands for an image or file embedded in the page, \
+for example `<img src="anton:keep image 9c1e77d2">` or `url(anton:keep image 9c1e77d2)`; the real data is put \
+back on save. Keep the placeholder text exactly as it is wherever the image should stay. You may move, resize, \
+restyle or remove the element holding it, or use the same placeholder again to show the image twice, but never \
+invent one or write image data yourself. An image the page doesn't have yet can't be added here.
 - A page compiled from a presentation program shows only the program, between /* cowork-presentation-begin */ \
 and /* cowork-presentation-end */, with <!-- anton:keep presentation-... --> lines for the compiled rest. Edit \
 only the program; keep those lines and both markers exactly. In a CoworkPage program, supported `sections` types \
@@ -201,6 +204,29 @@ line is still one line: copy all 300.
 If an edit is rejected, the reply tells you which lines could not be found and what is in the file instead: \
 fix every one it lists, not just the first, and do not send the same patch again."""
 
+SINGLE_FILE_HTML_RULE = """- An html-app is ONE self-contained page. The preview serves that file alone: keep every style, script and \
+data inline in it. Never add a second file, a <link> or <script src> to a file of the artifact.
+"""
+# With multi-file artifacts on (ENG-5509): the html-app is its folder.
+MULTI_FILE_HTML_RULE = """- An html-app is a page and the files in its folder. You may put styles, scripts or small static data in \
+text files next to the page (styles/site.css, assets/app.js, assets/icon.svg) and link them with relative paths \
+(<link rel="stylesheet" href="styles/site.css">, <script src="assets/app.js">). Only .css, .js, .mjs, .json, \
+.svg, .txt, .csv and .md files under plain folder names; no hidden names, no '..', no links to files outside \
+the folder. Never a second page, images or other binary files: use the images already in the folder. \
+data/<name>.json with its data/<name>.js is the page's bound source data: never edit either.
+"""
+
+
+def instructions(*, multi_file: bool = False) -> str:
+    """The editor's system instructions; ``multi_file`` (ENG-5509) lets an html-app hold text files."""
+    return _INSTRUCTIONS_TEMPLATE.replace(
+        "{html_app_rule}", MULTI_FILE_HTML_RULE if multi_file else SINGLE_FILE_HTML_RULE
+    )
+
+
+INSTRUCTIONS = instructions()
+
+
 REWRITE_INSTRUCTIONS = """You are the repair phase of the artifact editor. Your edits could not be placed in \
 the file, so supply the whole file instead.
 Return the named file's complete new contents in the content field, copied from the supplied current contents \
@@ -242,7 +268,8 @@ HAND_TO_AGENT_TOOL: dict = {
     "name": HAND_TO_AGENT,
     "description": (
         "Hand this request to the analyst agent instead of editing, because it needs something these files "
-        "do not have: data the artifact does not contain, a query, analysis, or an answer rather than a change. "
+        "do not have: data the artifact does not contain, a query, analysis, an answer rather than a change, "
+        "or renaming the artifact itself (its name in the artifact list or on its link). "
         "Every edit made so far is undone. Give the reason in one short sentence the user will read."
     ),
     "input_schema": {
@@ -262,7 +289,8 @@ nobody can query a datasource, fetch new data or run an analysis for you. Data t
 (its embedded data, the values in its files) is yours to use freely: sorting, filtering, grouping, totals, \
 percentages, new tables, charts or controls over that data are edits. When the request needs anything beyond \
 these files (rows, periods, columns or metrics the data does not have, refreshed or re-queried data, another \
-source, an analysis, forecast or explanation of the data, or an answer to a question rather than a change), \
+source, an analysis, forecast or explanation of the data, an answer to a question rather than a change, or \
+renaming the artifact itself, which is its name in the artifact list and on its link, not the page title), \
 call hand_to_agent with the reason instead of editing or replying, and never invent, estimate or hard-code \
 data to make it fit. A short follow-up ("bigger", "undo that", "the other one") refers to the earlier \
 messages shown with the request."""
