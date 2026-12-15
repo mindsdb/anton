@@ -54,10 +54,13 @@ PRESENTATION_GUIDANCE = """\
   checks at the end are fixed.
   MECHANICS: one slide per view, 16:9, scaled to fit any window without
   scrolling or clipping: the whole slide is always on screen, so nobody
-  scrolls up or down to read one. Build each slide on a fixed 1920x1080
-  stage, scale that stage with `transform: scale(min(innerWidth / 1920,
-  innerHeight / 1080))` on load and resize, and centre it; `html` and `body`
-  take the full window with `overflow: hidden`. Never let a slide's height
+  scrolls up or down to read one. Build every slide inside ONE fixed
+  1920x1080 stage element (`width: 1920px; height: 1080px`) marked
+  `data-deck-stage`. The host adds a script (`<script data-anton-deck-fit>`)
+  that scales and centres that stage to the window on load and resize:
+  write no scale, zoom or centring code of your own, set no transform on
+  the stage or its parents, and leave that script as it is when editing.
+  Never let a slide's height
   follow its content: what doesn't fit at 1920x1080 goes on another slide.
   Lay text out in flex or grid regions, never in absolute boxes, and give a
   title that may wrap the room for its second line. Next and previous with

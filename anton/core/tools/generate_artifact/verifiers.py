@@ -522,6 +522,11 @@ _READS_HEIGHT = re.compile(r"\b(?:innerHeight|clientHeight|\d*vh)\b")
 
 
 def _fits_both_ways(html: str) -> bool:
+    # The host's fit script does it (ENG-5521); a page without it must do it itself.
+    from anton.core.artifacts.deck_fit import has_deck_fit
+
+    if has_deck_fit(html):
+        return True
     return "scale(" in html and bool(_READS_WIDTH.search(html)) and bool(_READS_HEIGHT.search(html))
 
 
@@ -552,8 +557,8 @@ def verify_frontend(
     # 2b. A deck's slides fit the window both ways.
     if presentation and not _fits_both_ways(html):
         errors.append(
-            "A slide must fit the window's width and height: scale the stage by "
-            "min(innerWidth / 1920, innerHeight / 1080)."
+            "A slide must fit the window's width and height: build the slides inside one "
+            "1920x1080 element marked data-deck-stage, which the host scales to fit."
         )
 
     # 3. api-base meta (fullstack only).
