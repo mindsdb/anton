@@ -3971,6 +3971,11 @@ class ChatSession:
                 generate = route_edits_to_editor(generate)
                 self.tool_registry.register_tool(EDIT_ARTIFACT_TOOL)
             self.tool_registry.register_tool(generate)
+            # A website's look for a page to follow (ENG-5524): read over
+            # http(s) by the host, so every session with artifacts has it.
+            from anton.core.tools.capture_site_style import capture_site_style_tool
+
+            self.tool_registry.register_tool(capture_site_style_tool(editor=editor_enabled(self._settings)))
             # Pictures, saved as image artifacts — so also only with a
             # workspace, and only once `_settle_image_offer` found an images
             # API to send them to.
@@ -4114,6 +4119,10 @@ class ChatSession:
                     if self._jev_http is not None:
                         await self._jev_http.aclose()
                 finally:
+                    # Captured site styles (ENG-5524) live in host temp folders.
+                    from anton.core.artifacts.style_reference import release_references
+
+                    release_references(self)
                     if self._llm is not None:
                         await self._llm.aclose()
 
@@ -5911,6 +5920,7 @@ class ChatSession:
             self._jev_http = httpx.AsyncClient(timeout=self._jev_timeout_s, verify=info.ssl_verify is not False)
         result = await _jev.classify(
             base_url=base_url,
+            usage_provider="mindshub",
             api_key=api_key,
             headers=headers,
             model=self._jev_model,

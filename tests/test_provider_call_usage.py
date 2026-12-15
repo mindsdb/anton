@@ -352,3 +352,160 @@ async def test_anthropic_key_reply_without_usage_remains_readable_and_unpriced()
     assert result.content == "answer"
     assert [(record.request_id, record.status) for record in observed] == [("message-no-usage", "error")]
     assert diagnostics == []
+
+@pytest.mark.parametrize("api", ["chat", "responses", "image"])
+@pytest.mark.parametrize("input_tokens,expected_status", [(None, "error"), (0, "ok")])
+async def test_partial_sdk_usage_preserves_output_and_zero_is_known(provider_factory, api, input_tokens, expected_status):
+    from tests.test_image_generation import Gateway, PNG_B64
+    from tests.test_responses_wire import _response
+
+    if api == "image":
+        wire = Gateway(body={
+            "id": "image", "created": 1, "data": [{"b64_json": PNG_B64}],
+            "usage": {"input_tokens": input_tokens, "output_tokens": 7},
+        })
+        provider = provider_factory(wire.handler)
+    elif api == "chat":
+        body = chat_response()
+        body["usage"] = {"prompt_tokens": input_tokens, "completion_tokens": 7, "total_tokens": 7}
+        provider = provider_factory(lambda req: httpx2.Response(200, json=body))
+    else:
+        body = _response("completed", [{"type": "message", "id": "msg", "role": "assistant", "status": "completed",
+                                        "content": [{"type": "output_text", "text": "ok", "annotations": []}]}],
+                         usage={"input_tokens": input_tokens, "output_tokens": 7, "total_tokens": 7})
+        provider = provider_factory(lambda req: httpx2.Response(200, json=body), flavor=OpenAIProvider.FLAVOR_OPENAI)
+
+    records = []
+    with observe_usage(records.append):
+        if api == "image":
+            await provider.generate_image(model="image-model", prompt="draw")
+        else:
+            await provider.complete(model=MODEL, system="", messages=MESSAGES)
+    (record,) = records
+    assert record.status == expected_status
+    assert record.input_tokens == 0
+    assert record.output_tokens + record.image_output_tokens == 7
+
+
+@pytest.mark.parametrize("final_input,expected_status", [(None, "error"), (0, "ok"), (140, "ok")])
+async def test_anthropic_delta_can_supply_missing_start_counts(monkeypatch, final_input, expected_status):
+    from types import SimpleNamespace
+    from tests.test_usage_log import _AnthropicStream, _streaming_anthropic, _TEXT_DELTA
+
+    start = SimpleNamespace(type="message_start", message=SimpleNamespace(
+        id="msg", model="served", usage=SimpleNamespace(input_tokens=None, output_tokens=1)))
+    delta = SimpleNamespace(type="message_delta", delta=SimpleNamespace(stop_reason="end_turn"),
+                            usage=SimpleNamespace(input_tokens=final_input, output_tokens=20, cache_read_input_tokens=60))
+    provider = _streaming_anthropic(monkeypatch, _AnthropicStream([start, _TEXT_DELTA, delta]))
+    records = []
+    with observe_usage(records.append):
+        async for _ in provider.stream(model="claude", system="", messages=MESSAGES):
+            pass
+    (record,) = records
+    assert (record.input_tokens, record.cache_read_tokens, record.output_tokens) == (final_input or 0, 60, 20)
+    assert record.status == expected_status
+
+
+async def test_distinct_dispatches_and_artifact_invocations_survive_receipt_replay(provider_factory):
+    provider = provider_factory(lambda req: httpx2.Response(200, json=chat_response()))
+    records = []
+    with observe_usage(records.append):
+        for _ in range(2):
+            with artifact_usage():
+                for role in ("planning", "coding"):
+                    with call_role(role):
+                        await provider.complete(model=MODEL, system="", messages=MESSAGES)
+    assert {receipt.request_id for receipt in records} == {"chat-ok"}
+    assert len({receipt.attempt_id for receipt in records}) == 4
+    assert records[0].agent_id and records[0].agent_id == records[1].agent_id
+    assert records[2].agent_id and records[2].agent_id == records[3].agent_id
+    assert records[0].agent_id != records[2].agent_id
+    assert [ProviderUsageRecord.model_validate_json(r.model_dump_json()) for r in records] == records
+
+
+@pytest.mark.parametrize("payer,host,expect_tag", [
+    ("mindshub", "https://gateway.company.example/v1", True),
+    ("openai-compatible", "https://custom.example/v1", False),
+    ("openai", "https://api.openai.com/v1", False),
+])
+async def test_trusted_private_gateway_identity_tags_only_foreground_calls(
+    provider_factory, monkeypatch, payer, host, expect_tag,
+):
+    monkeypatch.delenv("ANTON_LANGFUSE_HEADERS", raising=False)
+    sent, records, starts = [], [], []
+
+    def respond(request):
+        sent.append(request)
+        return httpx2.Response(200, json=chat_response())
+
+    provider = provider_factory(respond, base_url=host)
+    if payer == "mindshub":
+        provider.usage_provider = payer
+    with observe_usage(records.append, on_gateway_request=starts.append):
+        for session_id in ("chat-1", None):
+            with chat_trace(session_id):
+                await provider.complete(model=MODEL, system="", messages=MESSAGES)
+    assert all(r.provider == payer for r in records)
+    assert [r.headers.get("Langfuse-Session-Id") for r in sent] == ["chat-1" if expect_tag else None, None]
+    assert [r.gateway_session_id for r in records] == ["chat-1" if expect_tag else None, None]
+    assert starts == (["chat-1"] if expect_tag else [])
+    assert all("X-MindsHub-Allow-Failover" not in r.headers for r in sent)
+
+
+async def test_failed_host_callbacks_neither_prevent_nor_repeat_a_paid_call(provider_factory, caplog):
+    sent = []
+
+    def reply(request):
+        sent.append(request)
+        return httpx2.Response(200, json=chat_response())
+
+    def unavailable(_):
+        raise RuntimeError("host offline")
+
+    provider = provider_factory(reply)
+    with observe_usage(unavailable, on_gateway_request=unavailable), chat_trace():
+        result = await provider.complete(model=MODEL, system="", messages=MESSAGES)
+    assert result.content == "ok"
+    assert len(sent) == 1
+    assert "Host gateway request callback failed" in caplog.text
+    assert "Host usage receipt callback failed" in caplog.text
+
+
+@pytest.mark.parametrize("existing", [None, "abcd" * 8])
+async def test_opted_in_gateway_trace_is_the_receipt_attempt_and_preserves_existing_headers(provider_factory, existing):
+    sent, attempts, receipts = [], [], []
+
+    def respond(request):
+        sent.append(request.headers)
+        return httpx2.Response(200, json=chat_response())
+
+    provider = provider_factory(respond)
+    if existing:
+        original = provider._build_trace_headers
+        provider._build_trace_headers = lambda: {**(original() or {}), "langfuse-trace-id": existing}
+    with observe_usage(receipts.append, on_gateway_attempt=lambda *args: attempts.append(args)):
+        with chat_trace("chat"):
+            await provider.complete(model=MODEL, system="", messages=MESSAGES)
+        with chat_trace(None):
+            await provider.complete(model=MODEL, system="", messages=MESSAGES)
+
+    receipt, detached = receipts
+    assert len(receipt.attempt_id) == 32 and int(receipt.attempt_id, 16) > 0
+    assert sent[0]["langfuse-trace-id"] == (existing or receipt.attempt_id)
+    assert attempts == [("chat", None if existing else receipt.attempt_id)]
+    assert detached.gateway_session_id is None
+    assert sent[1].get("langfuse-trace-id") == existing
+
+
+async def test_interim_chat_counters_cannot_price_a_stream_without_final_usage(provider_factory):
+    interim = {"id": "partial", "object": "chat.completion.chunk", "created": 1, "model": MODEL,
+               "choices": [{"index": 0, "delta": {"content": "text"}, "finish_reason": None}],
+               "usage": {"prompt_tokens": 12, "completion_tokens": 1, "total_tokens": 13}}
+    failure = {"error": {"message": "interrupted", "type": "server_error"}}
+    provider = provider_factory(lambda request: event_stream(interim, failure))
+    records = []
+    with observe_usage(records.append), pytest.raises(TransientProviderError):
+        async for _ in provider.stream(model=MODEL, system="", messages=MESSAGES):
+            pass
+    (receipt,) = records
+    assert (receipt.status, receipt.input_tokens, receipt.output_tokens) == ("error", 12, 1)

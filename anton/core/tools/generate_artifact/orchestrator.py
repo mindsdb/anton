@@ -33,8 +33,9 @@ from anton.core.utils.scratchpad import WriteGate
 from anton.utils.datasources import scrub_output
 from anton.utils.nofollow import read_text_nofollow, relative_parts, write_text_nofollow
 
+from anton.core.artifacts.deck_fit import is_component_page, looks_like_deck, settle_deck_fit
 from anton.core.artifacts.presentation_guidance import is_presentation_request
-from . import attachments, engine, prompts, verifiers
+from . import attachments, engine, prompts, style, verifiers
 from .discovery import checkpoint as cp
 from .discovery.orchestrator import CANCELLED, run_discovery
 from .discovery.notes import (  # noqa: F401  (EXEC_* re-exported: tests import them from here)
@@ -524,6 +525,9 @@ def _spec_context(state: GenState) -> str:
     attached = attachments.render_for_generation(state.attachments)
     if attached:
         parts.append(attached)
+    styled = style.section(state)
+    if styled:
+        parts.append(styled)
     from anton.core.artifacts.backend_launcher import read_artifact_text
 
     try:
@@ -1159,6 +1163,8 @@ async def _gen_verify_frontend(
             kickoff = _kickoff_with_screenshot(
                 state, text=prompts.build_user_kickoff(_spec_context(state)) + extra, screenshot=failed_shot,
             )
+            # The site whose look the page follows, when the call named one (ENG-5524).
+            kickoff = style.with_kickoff_image(state, kickoff)
         failed_shot = None
         try:
             result = await engine._run_loop(
@@ -1206,6 +1212,8 @@ async def _gen_verify_frontend(
             # embedded asset can grow to tens of megabytes.
             from anton.core.artifacts.geography_pages import generated_requirement
 
+            if not state.is_fullstack:
+                await asyncio.to_thread(_fit_deck, state, entry_file)
             verdict = await asyncio.to_thread(
                 verifiers.verify_frontend,
                 entry_file.read_text(encoding="utf-8"), is_fullstack=state.is_fullstack,
@@ -1265,6 +1273,9 @@ async def _gen_verify_frontend(
             _adopt_entry_as_primary(state, entry_file)
             state.record("verify_frontend", "ok", "; ".join(verdict.warnings))
             state.verify_warnings.extend(f"frontend: {w}" for w in verdict.warnings)
+            # Compared with the site it should look like, and repaired once
+            # through the editor when it clearly differs (ENG-5524).
+            await style.check_and_repair(state)
             return None
         state.record("verify_frontend", "fail", "; ".join(verdict.errors))
         verify_failures += 1
@@ -1776,7 +1787,8 @@ def _embed_attachments(state: GenState, entry_file: Path) -> None:
 
     With multi-file artifacts on (ENG-5509) the assets sit in `assets/` and
     the page links them: nothing is embedded."""
-    if not state.attachments or multi_file_artifacts_enabled(state.session):
+    staged = [*state.attachments, *state.style_assets]
+    if not staged or multi_file_artifacts_enabled(state.session):
         return
     try:
         policy = read_policy_of(getattr(state.session, "_scratchpads", None))
@@ -1784,7 +1796,7 @@ def _embed_attachments(state: GenState, entry_file: Path) -> None:
         entry_file = folder.joinpath(*relative_parts(state.artifact_path, entry_file))
         html = read_text_nofollow(root, entry_file)
         embedded = attachments.embed_assets(
-            html, state.attachments, state.artifact_path,
+            html, staged, state.artifact_path,
             cell_sandbox=policy,
         )
         if embedded != html:
@@ -1796,6 +1808,30 @@ def _embed_attachments(state: GenState, entry_file: Path) -> None:
                 write_text_nofollow(root, entry_file, embedded)
     except (OSError, ValueError):
         state.trace_log.node("verify_frontend", "embed_skipped", "the page could not be rewritten")
+
+
+def _fit_deck(state: GenState, entry_file: Path) -> None:
+    """Give a deck's page the host's fit script (ENG-5521), before its checks.
+
+    A deck by the request, or by the page (an existing deck rebuilt from a
+    request that did not say "slides"). The model's own scale-and-centre
+    code kept running the slide off the window; the script owns that now.
+    Written the way `_embed_attachments` writes, for the same reasons."""
+    try:
+        policy = read_policy_of(getattr(state.session, "_scratchpads", None))
+        root, folder = artifact_io_paths(state.artifact_path, policy)
+        target = folder.joinpath(*relative_parts(state.artifact_path, entry_file))
+        html = read_text_nofollow(root, target)
+        deck = not is_component_page(html) and (
+            is_presentation_request(state.user_request, state.agent_understanding) or looks_like_deck(html))
+        fitted = settle_deck_fit(html, deck)
+        if fitted != html:
+            with state.page_lock:
+                if state.abandoned.is_set():
+                    return
+                write_text_nofollow(root, target, fitted)
+    except (OSError, ValueError):
+        state.trace_log.node("verify_frontend", "deck_fit_skipped", "the page could not be rewritten")
 
 
 def _note_skipped(state: GenState, text: str) -> None:
@@ -2146,6 +2182,7 @@ async def _run(state: GenState, *, entry: str) -> "dict | str | BrowserCheckFail
         )
 
     _stage_attachments(state)
+    style.stage(state)
 
     if not state.is_fullstack:
         err = await _gen_verify_frontend(state)

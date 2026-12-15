@@ -16,6 +16,7 @@ still get their answers.
 from __future__ import annotations
 
 import json
+import asyncio
 import logging
 import os
 import subprocess
@@ -958,3 +959,51 @@ print(agentic_loop(system="s", user_message="check weather", tools=[weather], ha
     assert all(r.role == "scratchpad" and r.provider == payer and r.output_tokens == 2 for r in observed)
     assert gateway == (["conv-1"] * 4 if payer == "mindshub" else [])
     assert "__ANTON_CALL_RECORD__" not in cell.stdout + cell.logs + cell.stderr
+
+
+@pytest.mark.slow
+async def test_cell_drains_its_started_worker_and_preserves_its_full_receipt(tmp_path, monkeypatch):
+    from anton.core.llm.call_usage import observe_usage
+
+    request_arrived = tmp_path / "request-arrived"
+    cell_finished = tmp_path / "cell-finished"
+    release = threading.Event()
+    upstream_id = "upstream-" + "a" * 70_000
+    make_reply = _chat_completion_object
+
+    def delayed_reply(request):
+        request_arrived.touch()
+        assert release.wait(30)
+        return {**make_reply(request), "id": upstream_id}
+
+    monkeypatch.setattr(sys.modules[__name__], "_chat_completion_object", delayed_reply)
+    code = f"""
+import threading, time
+from pathlib import Path
+def ask():
+    return get_llm().complete(system="Be brief.", messages=[{{"role": "user", "content": "weather"}}])
+worker = threading.Thread(target=ask)
+worker.start()
+while not Path({str(request_arrived)!r}).exists():
+    time.sleep(0.01)
+Path({str(cell_finished)!r}).touch()
+"""
+    records, dispatches = [], []
+    with _serving() as server:
+        with observe_usage(records.append, on_gateway_attempt=lambda session, trace: dispatches.append((session, trace))):
+            run = asyncio.create_task(_run_on_pad(tmp_path, f"http://127.0.0.1:{server.server_port}/v1",
+                                                   code, payer="mindshub"))
+        try:
+            async with asyncio.timeout(45):
+                while not cell_finished.exists() and not run.done():
+                    await asyncio.sleep(0.01)
+            assert cell_finished.exists()
+            assert not run.done()
+        finally:
+            release.set()
+            cell = await run
+    assert cell.error is None, cell.error
+    receipt, = records
+    assert receipt.request_id == upstream_id
+    assert receipt.role == "scratchpad"
+    assert dispatches == [("conv-1", receipt.attempt_id)]

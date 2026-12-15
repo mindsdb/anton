@@ -241,9 +241,11 @@ ANTON_LANGFUSE_HEADERS=1
 
 ## Observe a turn's model usage
 
-A host can wrap a turn in `observe_usage(sink)` from `anton.core.llm.provider`. The sink receives a `ProviderUsageRecord` for each model reply with its timestamp, latency, provider, role, requested and served models, and token counts. Anton uses the provider's reply ID when available and assigns an ID when the provider omits it. Records contain no prompts or reply text.
+A host can wrap a turn in `observe_usage(sink)` from `anton.core.llm.provider`. Each `ProviderUsageRecord` carries the attempt ID, provider reply ID when available, timestamp, latency, provider, role, requested model, served model when reported, and token counts. Two attempts can share a provider reply ID. Use `attempt_id` to deduplicate a redelivered receipt. A host can opt into Factory's model failover policy with `disable_model_failover=True`.
 
-Scratchpad model calls use the `scratchpad` role. Artifact planning and coding have separate roles. Memory tasks keep the originating observer when they finish after the turn. If a MindsHub stream opens and ends before it reports final usage, the sink receives one `error` record with unknown usage. A reply that reports usage keeps its `ok` record even if Anton later rejects the content. See the [usage record and observer](anton/core/llm/call_usage.py).
+Local scratchpad helpers report SDK usage through the cell process. The host assigns the `scratchpad` role, payer and turn. Local cells wait for in-flight observed helper calls before returning. The transport preserves long IDs across multiple frames. For receipts exceeding one million characters, oversized upstream IDs are represented by their SHA-256 digest and oversized model names are recorded as unknown. The remote scratchpad transport forwards trace context only.
+
+Artifact planning and coding receipts share an invocation ID, and memory tasks retain the originating observer after the turn ends. An accepted reply with incomplete usage produces an unpriced `error` receipt. A reply with complete usage keeps its `ok` receipt even if Anton later rejects the content. Records contain no prompts or reply text. [Usage record and observer](anton/core/llm/call_usage.py)
 
 ---
 

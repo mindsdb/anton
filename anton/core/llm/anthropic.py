@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import logging
-import time
 from collections.abc import AsyncIterator
 from typing import NoReturn
 
 import anthropic
 
+from .call_usage import CallStart, valid_count
 from .effort import LONGEST_SILENCE_S
 from .prompt_builder import SESSION_CONTEXT_MARKER, VOLATILE_CONTEXT_MARKER
 from .provider import register_provider, safe_parse_tool_input, unregister_provider
@@ -304,7 +304,7 @@ def _cached_messages(messages: list[dict]) -> list[dict]:
 def _usage_count(usage: object, field: str) -> int:
     """A cache token count from usage; 0 when absent (older SDKs) or not a number."""
     value = getattr(usage, field, 0)
-    return value if isinstance(value, int) else 0
+    return value if valid_count(value) else 0
 
 
 # The SDK's own 600 s read timeout would end a call that thinks in silence for
@@ -389,7 +389,7 @@ class AnthropicProvider(LLMProvider):
             # Anthropic accepts a comma-separated list of beta features.
             kwargs["extra_headers"] = {"anthropic-beta": ",".join(beta_headers)}
 
-        started = time.monotonic()
+        started = CallStart()
         try:
             response = await self._client.messages.create(**kwargs)
         except anthropic.BadRequestError as exc:
@@ -416,7 +416,8 @@ class AnthropicProvider(LLMProvider):
         usage = Usage(
             input_tokens=input_tokens,
             output_tokens=_usage_count(raw_usage, "output_tokens"),
-            final_usage=raw_usage is not None,
+            final_usage=valid_count(getattr(raw_usage, "input_tokens", None))
+            and valid_count(getattr(raw_usage, "output_tokens", None)),
             # Cached tokens still fill the context window.
             context_pressure=compute_context_pressure(
                 model, (input_tokens or 0) + cache_read_tokens + cache_creation_tokens
@@ -428,7 +429,7 @@ class AnthropicProvider(LLMProvider):
         usage.reasoning_tokens = _usage_count(raw_usage, "reasoning_tokens")
         usage.finish(started, reply_id=getattr(response, "id", None))
         self.log_usage(model=model, usage=usage, served_model=getattr(response, "model", None),
-                       diagnostic=usage.final_usage)
+                       diagnostic=raw_usage is not None)
 
         content_text = ""
         tool_calls: list[ToolCall] = []
@@ -518,7 +519,7 @@ class AnthropicProvider(LLMProvider):
         reply_id = None
         web_search_requests = 0
         reasoning_tokens = 0
-        started = time.monotonic()
+        started = CallStart()
 
         # Track content blocks by index for tool correlation
         blocks: dict[int, dict] = {}
@@ -529,6 +530,7 @@ class AnthropicProvider(LLMProvider):
         # BEFORE this (request establishment) was already SDK-retried → fail fast.
         stream_started = False
         usage_seen = False
+        input_known = False
         final_usage = False
 
         try:
@@ -546,8 +548,9 @@ class AnthropicProvider(LLMProvider):
                         usage_seen = usage is not None
                         web_search_requests = _usage_count(getattr(usage, "server_tool_use", None), "web_search_requests")
                         reasoning_tokens = _usage_count(usage, "reasoning_tokens")
+                        input_known = valid_count(getattr(usage, "input_tokens", None))
                         input_tokens = _usage_count(usage, "input_tokens")
-                        output_tokens = getattr(usage, "output_tokens", 0)
+                        output_tokens = _usage_count(usage, "output_tokens")
                         cache_read_tokens = _usage_count(usage, "cache_read_input_tokens")
                         cache_creation_tokens = _usage_count(usage, "cache_creation_input_tokens")
 
@@ -626,9 +629,19 @@ class AnthropicProvider(LLMProvider):
                     elif event.type == "message_delta":
                         stop_reason = event.delta.stop_reason
                         delta_usage = getattr(event, "usage", None)
-                        if type(getattr(delta_usage, "output_tokens", None)) is int:
+                        # Compatible Messages endpoints may publish input and cache counts
+                        # only in the final delta. Do not erase a known start count with
+                        # the placeholder zero used by endpoints reporting output only.
+                        usage_seen = usage_seen or delta_usage is not None
+                        delta_input = getattr(delta_usage, "input_tokens", None)
+                        if valid_count(delta_input) and (delta_input or not input_known):
+                            input_tokens = delta_input
+                            input_known = True
+                        cache_read_tokens = _usage_count(delta_usage, "cache_read_input_tokens") or cache_read_tokens
+                        cache_creation_tokens = _usage_count(delta_usage, "cache_creation_input_tokens") or cache_creation_tokens
+                        if valid_count(getattr(delta_usage, "output_tokens", None)):
                             output_tokens = delta_usage.output_tokens
-                            final_usage = usage_seen and stop_reason is not None
+                            final_usage = input_known and stop_reason is not None
                         web_search_requests = max(web_search_requests, _usage_count(
                             getattr(delta_usage, "server_tool_use", None), "web_search_requests",
                         ))

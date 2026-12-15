@@ -4,19 +4,18 @@ import json
 import logging
 import os
 import re
-import time
 import weakref
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import httpx2
 
 from .call_usage import (
-    ProviderUsageRecord, artifact_usage, current_usage_observer, emit_usage, local_request_id,
-    observe_usage, provider_reply_id, usage_role,
+    CallStart, ProviderUsageRecord, artifact_agent_id, artifact_usage, current_usage_observer,
+    emit_usage, local_request_id, new_attempt_id, observe_usage, provider_reply_id, usage_role,
 )
 from .tracing import TraceContext, get_call_role, get_trace_context
 
@@ -243,15 +242,15 @@ class Usage:
     # A provider can accept a call without returning its final usage. Diagnostic logs
     # can retain observed counts, while a host pricing the call must treat them as partial.
     final_usage: bool = True
+    attempt_id: str | None = None
 
-    def finish(self, started: float, *, reply_id: object = None, gateway_session_id: str | None = None) -> None:
+    def finish(self, started: CallStart, *, reply_id: object = None, gateway_session_id: str | None = None) -> None:
         """Record when the attempt began and how long it took to deliver its usage."""
-        elapsed = max(0.0, time.monotonic() - started)
-        self.latency_ms = round(elapsed * 1000)
-        self.timestamp = datetime.now(timezone.utc) - timedelta(seconds=elapsed)
+        self.attempt_id = started.attempt_id
+        self.latency_ms = started.elapsed_ms()
+        self.timestamp = started.timestamp
         self.request_id = provider_reply_id(reply_id)
         self.gateway_session_id = gateway_session_id
-
 
     @property
     def context_tokens(self) -> int:
@@ -2792,9 +2791,14 @@ class LLMProvider(ABC):
         role = get_call_role() or self.trace_role
         if current_usage_observer() is not None:
             provider = self.usage_provider or self.name
+            if usage.attempt_id is None:
+                usage.attempt_id = new_attempt_id()
+            if usage.request_id is None:
+                usage.request_id = local_request_id()
             emit_usage(ProviderUsageRecord(
                 model=model, served_model=served_model, role=usage_role(role), provider=provider,
-                request_id=usage.request_id or local_request_id(), status="ok" if usage.final_usage else "error",
+                agent_id=artifact_agent_id(role), attempt_id=usage.attempt_id,
+                request_id=usage.request_id, status="ok" if usage.final_usage else "error",
                 timestamp=usage.timestamp or datetime.now(timezone.utc), latency_ms=usage.latency_ms,
                 gateway_session_id=usage.gateway_session_id,
                 input_tokens=usage.input_tokens, output_tokens=usage.output_tokens,

@@ -106,6 +106,11 @@ CLOUD_TOOL_ALLOWLIST = frozenset(
         # through its published preview (app_backends_reachable=False below).
         "generate_artifact",
         "edit_artifact",
+        # A website's look for an artifact to follow (ENG-5524): GETs of a
+        # public site through web_fetch's private-address guard, saved into a
+        # host temp folder and then into an artifact folder; no site script
+        # is ever saved. Core registers it wherever the artifact tools are.
+        "capture_site_style",
     }
 )
 

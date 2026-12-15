@@ -984,16 +984,8 @@ async def _relaunch_locked(
         inherit_server_env=inherit_server_env,
         workspace_overlay=workspace_overlay,
     )
-    if seatbelt is not None:
-        # On a desktop the backend runs under the session's sandbox.
-        if preview_directory is not None:
-            seatbelt = replace(seatbelt, read_only_dirs=(*seatbelt.read_only_dirs, preview_directory.root))
-        seatbelt.prepare()
-        if relayed:
-            cmd = seatbelt.wrap_server(cmd, public_port=port, inner_port=backend_port)
-        else:
-            cmd = seatbelt.wrap(cmd)
-        env = seatbelt.child_env(env)
+    if seatbelt is not None and preview_directory is not None:
+        seatbelt = replace(seatbelt, read_only_dirs=(*seatbelt.read_only_dirs, preview_directory.root))
     log_path = folder / BACKEND_LOG_FILENAME
     try:
         log_root = preview_directory.root if preview_directory else _trusted_root(scratchpad_pool)
