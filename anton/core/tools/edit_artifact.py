@@ -259,6 +259,31 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
         yield ToolOutcome(f"Error: `{slug}` cannot be edited this way: {exc}", ok=False, reason="invalid_type")
         return
 
+    # The look of a site the user pointed at (ENG-5524): with multi-file
+    # pages its fonts, logo and backgrounds go into `assets/` first, so the
+    # task can name them; a single-file page gets the site's CSS only (a
+    # file next to it would not load in the preview).
+    style_ref = None
+    style_created: list[str] = []
+    raw_style = tc_input.get("style_reference")
+    if isinstance(raw_style, str) and raw_style.strip():
+        from anton.core.artifacts.style_reference import lookup as lookup_style, render_for_generation
+
+        style_ref = lookup_style(session, raw_style)
+        if style_ref is None:
+            yield ToolOutcome(
+                f"Error: no style reference `{raw_style.strip()[:80]}` in this conversation. Call "
+                "`capture_site_style` with the site's address again, then pass the id it returns.",
+                ok=False, reason="unknown_style_reference")
+            return
+        staged_paths: dict[str, str] = {}
+        if kind == "html-app" and ws.multi_file:
+            from anton.core.tools.generate_artifact.attachments import stage_style_assets
+
+            staging = stage_style_assets(style_ref, Path(folder), policy=read_policy, into_assets=True)
+            staged_paths, style_created = staging.paths, staging.created
+        task = task + "\n\n" + render_for_generation(style_ref, staged_paths, screenshot_attached=False)
+
     await capture_turn_pages(session, store)
     before = await snapshot_cell_artifacts(session=session, store=store)
     turn_pages = turn_pages_of(session)
@@ -303,6 +328,11 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await work
     outcome = work.result()
+    if style_created and outcome.status in ("restored", "escalated", "answered"):
+        # Nothing of the edit stayed: neither do the files copied for it.
+        from anton.core.tools.generate_artifact.attachments import remove_created
+
+        remove_created(Path(folder), style_created, policy=read_policy)
 
     with contextlib.suppress(Exception):
         store.rescan_files(slug)
@@ -409,7 +439,9 @@ For page edits to a registered artifact (style, label, chart, filter, sort, bug 
 failed browser check), call `edit_artifact(slug, task)` directly (`slug` may be its \
 name — no `list_artifacts` needed first); do not patch in scratchpad. A whole-page \
 redesign, new structure or "match <site>" is a rebuild: `generate_artifact` with the \
-existing slug and the full request. For figure-verification updates, ALWAYS call \
+existing slug and the full request (with `style_reference` from `capture_site_style`); a \
+change to part of a page in a site's look (one slide) is an edit with `style_reference`. For \
+figure-verification updates, ALWAYS call \
 `edit_artifact` to add a visible verification note on the page even if unchanged. \
 Registered artifacts only — never for plain project files (edit those in scratchpad). \
 {RENAME_HINT}; edit_artifact edits the page.
@@ -442,6 +474,10 @@ def _tool():
             "properties": {
                 "slug": {"type": "string", "description": "Artifact slug or name."},
                 "task": {"type": "string", "description": "Concrete requested changes."},
+                "style_reference": {
+                    "type": "string",
+                    "description": "Id from `capture_site_style` when the change should take a site's look.",
+                },
             },
             "required": ["slug", "task"],
         },

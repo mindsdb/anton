@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from anton.core.artifacts.live_app_slots import LiveAppLaunchError, LiveAppLaunchResult
     from anton.core.artifacts.render_check import CheckedView, Comparison, RenderScreenshot, RenderStatus, ViewCoverage
     from anton.core.tools.tool_handlers import PageKey
+    from anton.core.artifacts.style_reference import StyleReference
     from anton.utils.datasources import DatasourceCatalog
 
 # ── Budgets (see design spec) ────────────────────────────────────────────────
@@ -388,6 +389,15 @@ class GenState:
     # them (S-01). Data files are read by the gathering step; assets are
     # copied into the artifact by `orchestrator._stage_attachments`.
     attachments: list["Attachment"] = field(default_factory=list)
+    # The look of a site the user pointed at (ENG-5524, `capture_site_style`):
+    # its files are copied into the artifact by `_stage_style_reference`, which
+    # records them in `style_assets` (staged paths) and `style_staged`
+    # (reference file name -> path the page uses). `style_checked` is set once
+    # the built page was compared with the reference's screenshot.
+    style_reference: "StyleReference | None" = None
+    style_assets: list["Attachment"] = field(default_factory=list)
+    style_staged: dict[str, str] = field(default_factory=dict)
+    style_checked: bool = False
     # Where the launched backend answers (fullstack only, set by `run_app`).
     # Reported as the app's entry point: `static/index.html` opened from disk
     # cannot reach its `/api/*`, so the file path is not one.

@@ -42,7 +42,7 @@ import os
 import re
 import shutil
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import quote
@@ -59,6 +59,7 @@ from anton.utils.nofollow import (
 )
 
 if TYPE_CHECKING:
+    from anton.core.artifacts.style_reference import StyleReference
     from anton.core.backends.sandbox import ReadPolicy
 
 # Suffixes the gathering step reads as data rather than ships as an asset.
@@ -460,6 +461,127 @@ def stage_assets(
     return written
 
 
+# A style reference's files staged into a single-file page are embedded in
+# it as `data:` URIs, so they share the page's embed budget with nothing
+# else the reference brings; the user's own attachments keep the rest.
+STYLE_EMBED_MAX_BYTES = 4 * 1024 * 1024
+
+
+def stage_style_assets(
+    ref: "StyleReference",
+    artifact_path: Path,
+    *,
+    policy: ReadPolicy | None = None,
+    into_assets: bool = False,
+    embed_budget: int | None = None,
+) -> "StyleStaging":
+    """Copy a style reference's files (fonts, logo, backgrounds; never the
+    screenshot) into the artifact (ENG-5524): `StyleStaging` says what was
+    staged, the path the page uses for each reference file, why others were
+    not, and which paths this call created (a file already there with the
+    same bytes is reused, never created again).
+
+    With multi-file artifacts on (`into_assets`) each goes to `assets/` under
+    a unique bundle-safe name, within the bundle's total; otherwise next to
+    the page, prefixed `style-`, to be embedded as a `data:` URI
+    (`embed_assets`), within `STYLE_EMBED_MAX_BYTES` and `embed_budget` (what
+    the user's own attachments left of `EMBED_MAX_BYTES`). The reference folder
+    is the host's own; each file is read there without following a link, and
+    written into the artifact the way `stage_assets` writes, refusing a link
+    at the destination or in the folders above it."""
+    from anton.core.artifacts.bundle import MAX_TOTAL_BYTES
+    from anton.core.artifacts.style_reference import read_asset
+
+    result = StyleStaging()
+    staged, paths, skipped = result.staged, result.paths, result.skipped
+    if into_assets:
+        try:
+            root, folder = _assets_io(artifact_path, policy)
+            taken = _names_in(root, folder)
+        except (OSError, ValueError):
+            skipped.append("the artifact's assets folder could not be opened")
+            return result
+        prefix = ASSETS_DIRNAME + "/"
+        budget = MAX_TOTAL_BYTES - 5 * 1024 * 1024
+    else:
+        if policy is None:
+            real = Path(os.path.realpath(artifact_path))
+            root, folder = Path(real.anchor), real
+        else:
+            root, folder = artifact_io_paths(artifact_path, policy)
+        taken = _names_in(root, folder)
+        prefix = ""
+        # What the page's own attachments left of its embed budget.
+        budget = STYLE_EMBED_MAX_BYTES if embed_budget is None else max(0, min(STYLE_EMBED_MAX_BYTES, embed_budget))
+    used = 0
+    for asset in ref.assets:
+        try:
+            data = read_asset(ref, asset.name)
+        except OSError as exc:
+            skipped.append(f"{asset.name}: could not be read ({type(exc).__name__})")
+            continue
+        uri_bytes = len(data) if into_assets else len(_data_uri_prefix(asset.name)) + 4 * ((len(data) + 2) // 3)
+        if used + uri_bytes > budget:
+            skipped.append(f"{asset.name}: over the size the page may carry")
+            continue
+
+        def _same(candidate: str, data: bytes = data) -> bool:
+            try:
+                return read_bytes_nofollow(root, folder / candidate, limit=len(data)) == data
+            except OSError:
+                return False
+
+        existed = {n for n in taken}
+        name = _bundle_name(asset.name if into_assets else f"style-{asset.name}", taken, same=_same)
+        if name is None:
+            skipped.append(f"{asset.name}: not a file type a page may hold")
+            continue
+        rel = prefix + name
+        if name.casefold() not in existed:
+            try:
+                make_dirs_nofollow(root, folder)
+                replace_bytes_nofollow(root, folder / name, data)
+            except OSError as exc:
+                skipped.append(f"{asset.name}: copy failed ({type(exc).__name__})")
+                continue
+            result.created.append(rel)
+        used += uri_bytes
+        paths[asset.name] = rel
+        staged.append(Attachment(path="", name=name, size=len(data), kind=KIND_ASSET, staged=rel))
+    return result
+
+
+@dataclass
+class StyleStaging:
+    staged: list[Attachment] = field(default_factory=list)
+    paths: dict[str, str] = field(default_factory=dict)
+    skipped: list[str] = field(default_factory=list)
+    created: list[str] = field(default_factory=list)
+
+
+def remove_created(artifact_path: Path, created: list[str], *, policy: ReadPolicy | None = None) -> None:
+    """Remove files `stage_style_assets` created, for an edit that was rolled
+    back; a link at the name or above it is refused, never followed."""
+    for rel in created:
+        parts = Path(rel).parts
+        if not parts or ".." in parts or Path(rel).is_absolute():
+            continue
+        try:
+            if policy is None:
+                real = Path(os.path.realpath(artifact_path))
+                root, folder = Path(real.anchor), real
+            else:
+                root, folder = artifact_io_paths(artifact_path, policy)
+            target = folder.joinpath(*parts)
+            with opened_dir_nofollow(root, relative_parts(root, target.parent)) as fd:
+                if fd is None:
+                    os.unlink(target)
+                else:
+                    os.unlink(target.name, dir_fd=fd)
+        except OSError:
+            continue
+
+
 def embed_assets(
     html: str, attachments: list[Attachment], artifact_path: Path, *, cell_sandbox: ReadPolicy | None
 ) -> str:
@@ -587,5 +709,6 @@ __all__ = [
     "ASSETS_DIRNAME", "ASSET_MAX_BYTES", "ATTACHMENTS_HEADER", "Attachment", "DATA_SUFFIXES", "EMBED_MAX_BYTES",
     "KIND_ASSET", "KIND_DATA", "REFUSED_HIDDEN", "REFUSED_OUTSIDE",
     "UPLOAD_ROOTS_IN_WORKSPACE", "embed_assets", "refusal_reason", "render_for_gathering",
-    "render_for_generation", "resolve_attachments", "stage_assets",
+    "StyleStaging", "remove_created", "render_for_generation", "resolve_attachments", "stage_assets",
+    "stage_style_assets",
 ]
