@@ -665,6 +665,22 @@ class _VerifierVerdict(BaseModel):
         return False if v is None else v
 
 
+class _WaitingReplyAsks(BaseModel):
+    """Whether a WAITING reply asks the user for anything. WAITING also covers
+    a reasoned refusal, which asks nothing, and only an ask leaves a scheduled
+    run needing an answer (see `_waiting_reply_asks_user`)."""
+
+    asks_user: bool = Field(
+        description=(
+            "True when the assistant's message asks the user to answer, confirm, "
+            "provide, attach, connect, approve or decide something before the work "
+            "can go on. False when it only reports what it did and what it declined "
+            "or could not do. Saying what would have been needed, without asking "
+            "for it, is not an ask."
+        )
+    )
+
+
 class _FinishAuthorization(BaseModel):
     """Whether the user's own message already answers a turn limit's
     "keep going?" question (see `_user_authorized_finishing`)."""
@@ -5876,6 +5892,29 @@ class ChatSession:
                 await client.aclose()
         return result
 
+    async def _waiting_reply_asks_user(self, reply: str) -> bool:
+        """Whether a scheduled run's WAITING reply asks the user for something.
+
+        A run that declined part of its task and asked nothing is finished, so
+        it must not be recorded as waiting on an answer. True when the check
+        fails: a run shown as done while it waits on the user is the worse
+        mistake.
+        """
+        try:
+            answer = await self._llm.generate_object_code(
+                _WaitingReplyAsks,
+                system=(
+                    "An assistant ran a scheduled task with nobody watching. Decide "
+                    "whether its final message, given below, asks the user for anything."
+                ),
+                messages=[{"role": "user", "content": reply}],
+                max_tokens=_verifier_token_budgets(self._llm)[0],
+            )
+            return bool(answer.asks_user)
+        except Exception as exc:  # noqa: BLE001 - any failure reads as an ask
+            logger.warning("waiting-reply ask check failed error=%s", _safe_error_detail(exc))
+            return True
+
     def _jev_decides(self, result: "_jev.JevVerdict | None") -> bool:
         """Jev settles only a confident COMPLETE or WAITING; the rest needs the LLM's reason."""
         return (
@@ -9308,7 +9347,10 @@ class ChatSession:
             )
 
             if status in ("COMPLETE", "WAITING"):
-                if self._scheduled_run and status == "WAITING" and self._turn_cost is not None:
+                if (
+                    self._scheduled_run and status == "WAITING" and self._turn_cost is not None
+                    and await self._waiting_reply_asks_user(reply)
+                ):
                     self._turn_cost.ended_by = "question_unanswered"
                 # COMPLETE = the request is done. WAITING = the assistant asked the
                 # user something it genuinely needs, or gave a reasoned refusal —

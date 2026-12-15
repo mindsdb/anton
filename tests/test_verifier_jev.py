@@ -20,7 +20,9 @@ from tests.conftest import make_mock_llm
 from anton.core.llm import jev
 from anton.core.llm.openai import OpenAIProvider
 from anton.core.llm.provider import LLMResponse, ProviderConnectionInfo, StreamComplete, ToolCall, Usage
-from anton.core.session import ChatSession, ChatSessionConfig, _VerifierVerdict, _jev_questions
+from anton.core.session import (
+    ChatSession, ChatSessionConfig, _VerifierVerdict, _WaitingReplyAsks, _jev_questions,
+)
 from anton.core.settings import CoreSettings
 
 
@@ -233,14 +235,18 @@ def test_on_by_default():
     "Please confirm, and I’ll send it.",
     "I’m ready to post this exact message to #paul-testing in Slack. Please confirm, and I’ll send it.",
 ])
-@pytest.mark.parametrize("scheduled, verdict, expected", [
-    (True, "WAITING", ["question_unanswered"]),
-    (True, "COMPLETE", []),
-    (True, "INCOMPLETE", []),
-    (True, None, []),
-    (False, "WAITING", []),
+@pytest.mark.parametrize("scheduled, verdict, asks, expected", [
+    (True, "WAITING", True, ["question_unanswered"]),
+    # A refusal is WAITING too, but it asks nothing, so the run is finished.
+    (True, "WAITING", False, []),
+    # No answer from the ask check: the run still reads as waiting.
+    (True, "WAITING", None, ["question_unanswered"]),
+    (True, "COMPLETE", True, []),
+    (True, "INCOMPLETE", True, []),
+    (True, None, True, []),
+    (False, "WAITING", True, []),
 ])
-async def test_plain_reply_before_any_tool_calls(workspace, scheduled, verdict, expected, reply):
+async def test_plain_reply_before_any_tool_calls(workspace, scheduled, verdict, asks, expected, reply):
     from anton.core.llm.provider import StreamTurnEnded
 
     session, llm = _session(workspace, jev_setting="off", scheduled_run=scheduled)
@@ -248,19 +254,31 @@ async def test_plain_reply_before_any_tool_calls(workspace, scheduled, verdict, 
     llm.plan_stream = lambda **kwargs: _Stream([StreamComplete(response=LLMResponse(
         content=reply, tool_calls=[], usage=Usage(input_tokens=10, output_tokens=5), stop_reason="end_turn",
     ))])
-    if verdict:
-        llm.generate_object_code.return_value = _VerifierVerdict(status=verdict, reason="test")
-    else:
-        llm.generate_object_code.side_effect = ValueError("no verdict")
+    verdicts = [verdict]
+    asked = []
+
+    async def structured(schema, **kwargs):
+        if schema is _WaitingReplyAsks:
+            asked.append(kwargs["messages"][0]["content"])
+            if asks is None:
+                raise ValueError("no answer")
+            return _WaitingReplyAsks(asks_user=asks)
+        if verdicts[-1] is None:
+            raise ValueError("no verdict")
+        return _VerifierVerdict(status=verdicts[-1], reason="test")
+
+    llm.generate_object_code = AsyncMock(side_effect=structured)
     try:
         endings = [event.ended_by async for event in session.turn_stream("Post the update")
                    if isinstance(event, StreamTurnEnded)]
         assert endings == expected
-        assert llm.generate_object_code.call_count == int(scheduled)
+        # Only a scheduled run's WAITING reply is checked for an ask.
+        assert asked == ([reply] if scheduled and verdict == "WAITING" else [])
+        assert llm.generate_object_code.call_count == int(scheduled) + len(asked)
         assert session._history[-1]["content"] == reply
         if expected:
             reply = "The update has been posted."
-            llm.generate_object_code.return_value = _VerifierVerdict(status="COMPLETE", reason="posted")
+            verdicts.append("COMPLETE")
             follow_up = [event async for event in session.turn_stream("Yes, send it.")]
             assert not any(isinstance(event, StreamTurnEnded) for event in follow_up)
             assert session._history[-1]["content"] == reply
