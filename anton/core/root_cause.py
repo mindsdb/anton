@@ -222,7 +222,7 @@ _SENTINEL_REASONS = {
     "is_directory": (TIER_SELF, "invalid_argument"),
     "binary_file": (TIER_SELF, "invalid_argument"),
     # `old_string` absent from the file, or matching more than once.
-    "not_found": (TIER_SELF, "invalid_argument"),
+    "old_string_not_found": (TIER_SELF, "invalid_argument"),
     "ambiguous_match": (TIER_SELF, "invalid_argument"),
     # Same call as `path_not_found`: the agent supplied the path.
     "file_not_found": (TIER_SELF, "unknown_resource"),

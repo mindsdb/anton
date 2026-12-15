@@ -974,7 +974,7 @@ def _edit_file_blocking(
         return ToolOutcome(
             content=f"Error: `old_string` not found in {target}.\n{ctx}",
             ok=False,
-            reason="not_found",
+            reason="old_string_not_found",
         )
 
     if len(positions) > 1 and not replace_all:
