@@ -50,6 +50,8 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from anton.core.utils.quoting import code_span, shown_path
+
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 
 #: The Mach services a sandboxed cell may look up: libc's user and group
@@ -103,30 +105,26 @@ _PERMISSION_ERROR = re.compile(
     r"|(?:^|: )(?P<bare>/[^:\n]+): (?:Operation not permitted|Permission denied)$",
     re.MULTILINE,
 )
-#: Longer than any real path; a "path" past it is printed text, not a file.
-_MAX_PATH_CHARS = 4096
-
 #: What the agent reads when the sandbox refused to let its code read a file.
 READ_REFUSED_NOTE = (
-    "Cowork sandbox: Cowork's sandbox doesn't let code in this chat read `{path}`. "
+    "Cowork sandbox: Cowork's sandbox doesn't let code in this chat read {path}. "
     "If the file belongs to another Cowork project, open a chat in that project. "
     "Otherwise attach the file to this chat. No system privacy setting changes this."
 )
 #: What the agent reads for a file its code may read but not write: the
 #: error doesn't say which was tried, so the read case is ruled out first.
 WRITE_REFUSED_NOTE = (
-    "Cowork sandbox: reading `{path}` is not blocked by Cowork's sandbox, so a failed read "
+    "Cowork sandbox: reading {path} is not blocked by Cowork's sandbox, so a failed read "
     "there comes from the operating system. Cowork's sandbox doesn't let code in this chat "
-    "write `{path}`: it can write only in this chat's project, `{project}`."
+    "write {path}: it can write only in this chat's project, {project}."
 )
 
 
 def _refused_paths(texts: Iterable[str]) -> list[str]:
     """The paths named by permission errors in ``texts``, in order, as written.
 
-    The text can be anything a cell printed, so a "path" holding a line break,
-    another unprintable character or a backtick, or longer than any real path,
-    is dropped: the note quotes the path under Cowork's name.
+    The text can be anything a cell printed, so the note quotes a path with
+    ``_quoted``, never as written.
     """
     paths: list[str] = []
     for text in texts:
@@ -142,13 +140,14 @@ def _refused_paths(texts: Iterable[str]) -> list[str]:
                         found.append(ast.literal_eval(literal))
                     except (SyntaxError, ValueError):
                         continue
-            paths += [path for path in found if _plain_path(path)]
+            paths += [path for path in found if isinstance(path, str) and path]
     return paths
 
 
-def _plain_path(path: object) -> bool:
-    """Whether ``path`` reads as one file's path: short, printable, and no backtick to end the note's code span."""
-    return isinstance(path, str) and 0 < len(path) <= _MAX_PATH_CHARS and path.isprintable() and "`" not in path
+def _quoted(path: str | Path) -> str:
+    """``path`` as a note names it: in a code span nothing inside can end,
+    with a character that doesn't show as itself written as Python would."""
+    return code_span(shown_path(str(path)))
 
 
 class SeatbeltUnavailable(RuntimeError):
@@ -249,10 +248,10 @@ class SeatbeltSandbox:
             if not os.path.isabs(written):
                 continue
             if not self.allows_read(written):
-                return READ_REFUSED_NOTE.format(path=written)
+                return READ_REFUSED_NOTE.format(path=_quoted(written))
             real = Path(os.path.realpath(written))
             if not any(_inside(real, grant) for grant in self._writable):
-                return WRITE_REFUSED_NOTE.format(path=written, project=self.project_dir)
+                return WRITE_REFUSED_NOTE.format(path=_quoted(written), project=_quoted(self.project_dir))
         return None
 
     def _read_grants(self) -> tuple[Path, ...]:

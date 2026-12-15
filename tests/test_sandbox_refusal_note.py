@@ -27,6 +27,11 @@ from anton.core.llm.provider import LLMResponse, StreamComplete, ToolCall, Usage
 from anton.core.utils.scratchpad import cell_result_for_model, format_cell_result
 from tests.conftest import make_mock_llm
 
+
+def _shown(path) -> str:
+    """How a note names an ordinary path: as written, in one pair of backticks."""
+    return f"`{path}`"
+
 darwin = pytest.mark.skipif(sys.platform != "darwin", reason="Seatbelt is macOS only")
 
 #: cowork-server's split of a cell result into its labeled parts
@@ -66,7 +71,7 @@ def _replayed_output(result: str) -> str:
 def test_a_raised_refusal_gets_the_note_after_the_error(layout):
     cell = Cell(code="x", stdout="", stderr="", error=_refused(layout.sibling_file))
     result = cell_result_for_model(cell, SimpleNamespace(seatbelt_sandbox=layout.sandbox))
-    note = READ_REFUSED_NOTE.format(path=str(layout.sibling_file))
+    note = READ_REFUSED_NOTE.format(path=_shown(str(layout.sibling_file)))
     assert result == f"{format_cell_result(cell)}\n{note}"
     assert result.startswith("[error]\n")
 
@@ -75,7 +80,7 @@ def test_a_caught_refusal_gets_the_note_outside_the_printed_output(layout):
     printed = f"caught: [Errno 1] Operation not permitted: {str(layout.sibling_file)!r}\n"
     cell = Cell(code="x", stdout=printed, stderr="", error=None)
     result = cell_result_for_model(cell, SimpleNamespace(seatbelt_sandbox=layout.sandbox))
-    note = READ_REFUSED_NOTE.format(path=str(layout.sibling_file))
+    note = READ_REFUSED_NOTE.format(path=_shown(str(layout.sibling_file)))
     assert result.endswith(f"\n[logs]\n{note}")
     assert note not in _replayed_output(result)
     # A blank line before the next part is how format_cell_result joins any two parts.
@@ -85,7 +90,7 @@ def test_a_caught_refusal_gets_the_note_outside_the_printed_output(layout):
 def test_a_refused_write_gets_its_note_in_the_last_part(layout):
     cell = Cell(code="x", stdout="done reading\n", stderr="warn\n", error=_refused(layout.outside))
     result = cell_result_for_model(cell, SimpleNamespace(seatbelt_sandbox=layout.sandbox))
-    note = WRITE_REFUSED_NOTE.format(path=str(layout.outside), project=layout.sandbox.project_dir)
+    note = WRITE_REFUSED_NOTE.format(path=_shown(str(layout.outside)), project=_shown(layout.sandbox.project_dir))
     assert result == f"{format_cell_result(cell)}\n{note}"
     labels = [m.group(0) for m in _COWORK_SERVER_PARTS.finditer(result)]
     assert labels == ["[output]\n", "[stderr]\n", "[error]\n"]
@@ -147,7 +152,7 @@ async def test_the_exec_tool_hands_the_model_the_note(layout, tmp_path):
         await session.close()
     content = outcome.content if hasattr(outcome, "content") else str(outcome)
     assert "Operation not permitted" in content
-    assert READ_REFUSED_NOTE.format(path=str(layout.sibling_file)) in content
+    assert READ_REFUSED_NOTE.format(path=_shown(str(layout.sibling_file))) in content
 
 
 @darwin
@@ -189,7 +194,7 @@ async def test_the_streaming_turn_hands_the_model_the_note(layout, tmp_path):
     finally:
         await pad.close()
         await session.close()
-    note = READ_REFUSED_NOTE.format(path=str(layout.sibling_file))
+    note = READ_REFUSED_NOTE.format(path=_shown(str(layout.sibling_file)))
     assert tool_results, "the model never got the cell's result"
     assert "Operation not permitted" in tool_results[0]
     assert note in tool_results[0]

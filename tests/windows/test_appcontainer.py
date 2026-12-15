@@ -27,6 +27,11 @@ from anton.core.backends.seatbelt import (
     seatbelt_of,
 )
 
+
+def _shown(path) -> str:
+    """How a note names an ordinary path: as written, in one pair of backticks."""
+    return f"`{path}`"
+
 windows = pytest.mark.skipif(sys.platform != "win32", reason="AppContainer is Windows only")
 
 
@@ -204,14 +209,14 @@ def _refused(path) -> str:
 def test_a_file_in_another_project_gets_the_same_note_as_on_a_mac(desktop_layout):
     sandbox, _, sibling, _ = desktop_layout
     target = sibling / "contacts.csv"
-    assert sandbox.refusal_note(_refused(target)) == READ_REFUSED_NOTE.format(path=str(target))
+    assert sandbox.refusal_note(_refused(target)) == READ_REFUSED_NOTE.format(path=_shown(str(target)))
 
 
 def test_a_file_outside_the_grants_gets_the_read_note_on_windows(desktop_layout):
     """The container reads only its grants, so Documents is the sandbox's refusal too."""
     sandbox, _, _, documents = desktop_layout
     target = documents / "notes.txt"
-    assert sandbox.refusal_note(_refused(target)) == READ_REFUSED_NOTE.format(path=str(target))
+    assert sandbox.refusal_note(_refused(target)) == READ_REFUSED_NOTE.format(path=_shown(str(target)))
 
 
 def test_a_file_in_the_project_or_its_private_folder_gets_no_note(desktop_layout):
@@ -761,4 +766,4 @@ def test_a_real_refusal_in_the_container_gets_the_note(desktop_layout):
             print("caught:", error)
     """)
     assert "caught:" in result.stdout, result.stdout + result.stderr
-    assert sandbox.refusal_note(result.stdout) == READ_REFUSED_NOTE.format(path=str(target)), result.stdout
+    assert sandbox.refusal_note(result.stdout) == READ_REFUSED_NOTE.format(path=_shown(str(target))), result.stdout
