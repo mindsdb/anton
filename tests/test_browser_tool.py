@@ -523,6 +523,44 @@ def test_format_diff_keeps_a_secret_field_marked_and_its_value_out():
     assert "hunter2" not in left
 
 
+def month_page(first_id: int, month: str, *, controls: int = 1, checked: tuple[int, ...] = (), disabled: tuple[int, ...] = ()) -> dict:
+    """A date picker's month that starts on a Friday, as a host sends it."""
+    days = [
+        {"id": first_id + day, "role": "checkbox", "name": f"{day} {month}", "text": str(day), "checked": day in checked,
+         "disabled": day in disabled, "cell": {"grid": 1, "row": (day + 3) // 7, "col": (day + 3) % 7}}
+        for day in range(1, 15)
+    ]
+    others = [{"id": n, "role": "button", "name": f"Control {n}"} for n in range(1, controls + 1)]
+    return {
+        "url": "https://hotels.example/", "title": "Find a stay", "elements": [*others, *days],
+        "grids": [{"id": 1, "label": month, "columns": ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]}],
+    }
+
+
+def test_format_page_draws_a_grid_of_cells_with_their_shared_states():
+    text = format_page(model(month_page(100, "January 2027", disabled=(1, 2, 3, 4), checked=(9, 13))))
+    assert (
+        'Grid "January 2027" of checkbox cells:\n'
+        "Mo      Tu      We      Th      Fr      Sa      Su\n"
+        "                                1       2       3\n"
+        "4       [105]5  [106]6  [107]7  [108]8  [109]9  [110]10\n"
+        "[111]11 [112]12 [113]13 [114]14\n"
+        "disabled: 1–4\n"
+        "checked: 9, 13"
+    ) in text
+    assert '[1] button "Control 1"' in text
+    assert "[101]" not in text
+
+
+def test_a_month_change_draws_the_new_month_and_counts_the_old_days():
+    january = model(month_page(100, "January 2027", controls=20))
+    february = model(month_page(200, "February 2027", controls=20))
+    text = format_diff(january, february)
+    assert 'New on screen:\nGrid "February 2027" of checkbox cells:' in text
+    assert 'Removed:\n14 cells of grid "January 2027"' in text
+    assert "[101]" not in text and len(text) < 800
+
+
 def test_the_prompt_makes_the_browser_the_last_resort_after_connectors():
     prompt = browser_tool.BROWSER_TOOL_PROMPT
     assert "The browser is the last resort." in prompt

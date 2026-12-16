@@ -150,6 +150,14 @@ def test_the_page_fixture_reads_as_the_model_sees_it():
     assert "… more elements not shown" in format_page(cart)
 
 
+def test_the_page_fixture_draws_a_date_picker_month_as_a_grid():
+    month = Page.model_validate(_load("page").examples["a date picker month"].body)
+    text = format_page(month)
+    assert 'Grid "January 2027" of checkbox cells:' in text
+    assert "[14]4 [15]5 [16]6 [17]7" in text
+    assert "disabled: 1" in text
+
+
 def test_the_control_fixture_tells_done_by_the_person_from_any_other_agent_record():
     controls = _load("control").examples
     fresh = SessionInfo.model_validate(controls["a session the agent holds"].body).control

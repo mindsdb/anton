@@ -1,5 +1,5 @@
 {
-  "description": "GET /sessions/{id}/page: the active tab as numbered elements and text. Secret fields (password, one-time code, card) carry value_hidden and never their value. challenges lists only check frames the person can see: a non-empty box in the viewport, not hidden. An element may carry context (the names of up to two containers around it, innermost last, joined by ' › ') and in_dialog (true inside an open dialog). truncated means the element list was cut. text is the text on screen, with a quarter screen above and below, cut at max_text.",
+  "description": "GET /sessions/{id}/page: the active tab as numbered elements and text. Secret fields (password, one-time code, card) carry value_hidden and never their value. challenges lists only check frames the person can see: a non-empty box in the viewport, not hidden. An element may carry context (the names of up to two containers around it, innermost last, joined by ' › ') and in_dialog (true inside an open dialog). truncated means the element list was cut. text is the text on screen, with a quarter screen above and below, cut at max_text. A grid's cells (a date picker's days) carry cell (grid, row, col) and text (what the cell shows), and the page lists its grids (id, label, columns).",
   "examples": {
     "a sign-in page with a check frame": {
       "where": "GET /sessions/{id}/page",
@@ -126,6 +126,130 @@
         ],
         "truncated": true,
         "text": "Your cart. 1 item. Total $999.",
+        "challenges": []
+      }
+    },
+    "a date picker month": {
+      "where": "GET /sessions/{id}/page",
+      "kind": "response",
+      "status": 200,
+      "body": {
+        "url": "https://hotels.example.test/",
+        "title": "Find a stay",
+        "scroll": {
+          "y": 0,
+          "height": 800,
+          "viewport": 800
+        },
+        "elements": [
+          {
+            "id": 9,
+            "role": "button",
+            "name": "Next month"
+          },
+          {
+            "id": 11,
+            "role": "checkbox",
+            "name": "Friday, 1 January 2027",
+            "text": "1",
+            "checked": false,
+            "cell": {
+              "grid": 1,
+              "row": 0,
+              "col": 4
+            },
+            "disabled": true
+          },
+          {
+            "id": 12,
+            "role": "checkbox",
+            "name": "Saturday, 2 January 2027",
+            "text": "2",
+            "checked": false,
+            "cell": {
+              "grid": 1,
+              "row": 0,
+              "col": 5
+            }
+          },
+          {
+            "id": 13,
+            "role": "checkbox",
+            "name": "Sunday, 3 January 2027",
+            "text": "3",
+            "checked": false,
+            "cell": {
+              "grid": 1,
+              "row": 0,
+              "col": 6
+            }
+          },
+          {
+            "id": 14,
+            "role": "checkbox",
+            "name": "Monday, 4 January 2027",
+            "text": "4",
+            "checked": false,
+            "cell": {
+              "grid": 1,
+              "row": 1,
+              "col": 0
+            }
+          },
+          {
+            "id": 15,
+            "role": "checkbox",
+            "name": "Tuesday, 5 January 2027",
+            "text": "5",
+            "checked": false,
+            "cell": {
+              "grid": 1,
+              "row": 1,
+              "col": 1
+            }
+          },
+          {
+            "id": 16,
+            "role": "checkbox",
+            "name": "Wednesday, 6 January 2027",
+            "text": "6",
+            "checked": false,
+            "cell": {
+              "grid": 1,
+              "row": 1,
+              "col": 2
+            }
+          },
+          {
+            "id": 17,
+            "role": "checkbox",
+            "name": "Thursday, 7 January 2027",
+            "text": "7",
+            "checked": false,
+            "cell": {
+              "grid": 1,
+              "row": 1,
+              "col": 3
+            }
+          }
+        ],
+        "grids": [
+          {
+            "id": 1,
+            "label": "January 2027",
+            "columns": [
+              "Mo",
+              "Tu",
+              "We",
+              "Th",
+              "Fr",
+              "Sa",
+              "Su"
+            ]
+          }
+        ],
+        "truncated": false,
+        "text": "January 2027",
         "challenges": []
       }
     }

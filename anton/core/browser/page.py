@@ -7,7 +7,7 @@ import json
 import math
 import re
 
-from anton.core.browser.models import Element, Page, Scroll
+from anton.core.browser.models import Element, Grid, Page, Scroll
 
 #: Jev picks a target from at most this many elements: a choice over hundreds
 #: of options is past what one question should carry.
@@ -156,13 +156,71 @@ def _rest_lines(page: Page, shown: list[Element]) -> list[str]:
     return lines
 
 
+def _ranges(texts: list[str]) -> str:
+    """``1–14, 20`` for runs of whole numbers; otherwise the texts."""
+    if not texts or not all(t.isdigit() for t in texts):
+        return ", ".join(texts)
+    numbers = [int(t) for t in texts]
+    parts: list[str] = []
+    start = previous = numbers[0]
+    for number in [*numbers[1:], None]:
+        if number is not None and number == previous + 1:
+            previous = number
+            continue
+        parts.append(str(start) if start == previous else f"{start}–{previous}")
+        if number is not None:
+            start = previous = number
+    return ", ".join(parts)
+
+
+def _grid_lines(grid: Grid | None, cells: list[Element]) -> list[str]:
+    """A grid's cells drawn as rows of ``[id]text`` under its column headers.
+    A disabled cell shows its text without a number: nothing to click."""
+    cells = sorted(cells, key=lambda el: (el.cell.row, el.cell.col))
+    roles = {el.role for el in cells}
+    head = f"Grid {json.dumps(grid.label, ensure_ascii=False)}" if grid and grid.label else "Grid"
+    lines = [head + (f" of {roles.pop()} cells:" if len(roles) == 1 else ":")]
+    marks = {el.id: (el.text or el.name) if el.disabled else f"[{el.id}]{el.text or el.name}" for el in cells}
+    columns = grid.columns if grid else []
+    width = max(len(mark) for mark in [*marks.values(), *columns])
+    count = max([el.cell.col + 1 for el in cells] + [len(columns)])
+    if columns:
+        lines.append(" ".join(column.ljust(width) for column in columns).rstrip())
+    at = {(el.cell.row, el.cell.col): marks[el.id] for el in cells}
+    for row in sorted({el.cell.row for el in cells}):
+        lines.append(" ".join(at.get((row, col), "").ljust(width) for col in range(count)).rstrip())
+    for word, picked in (("disabled", [el for el in cells if el.disabled]), ("checked", [el for el in cells if el.checked])):
+        if picked:
+            lines.append(f"{word}: {_ranges([el.text or el.name for el in picked])}")
+    return lines
+
+
+def _element_lines(page: Page, elements: list[Element]) -> list[str]:
+    """One line per element; a grid's cells drawn as the grid, where its first
+    cell would be listed."""
+    grids = {grid.id: grid for grid in page.grids}
+    cells: dict[int, list[Element]] = {}
+    for el in elements:
+        if el.cell is not None:
+            cells.setdefault(el.cell.grid, []).append(el)
+    lines: list[str] = []
+    drawn: set[int] = set()
+    for el in elements:
+        if el.cell is None:
+            lines.append(element_line(el))
+        elif el.cell.grid not in drawn:
+            drawn.add(el.cell.grid)
+            lines += _grid_lines(grids.get(el.cell.grid), cells[el.cell.grid])
+    return lines
+
+
 def format_page(page: Page, *, max_text: int = 3000) -> str:
     """The plain-text page the model reads: one ``[17] button "Add to Cart"``
-    per line for what is on screen, a count of the rest, and where the page
-    is scrolled."""
+    per line for what is on screen, grids drawn as grids, a count of the rest,
+    and where the page is scrolled."""
     shown = listed(page)
     lines = [f"URL: {page.url}", f"Title: {page.title}", ""]
-    lines += [element_line(el) for el in shown]
+    lines += _element_lines(page, shown)
     lines += _rest_lines(page, shown)
     text = page.text[:max_text]
     if text:
@@ -179,6 +237,23 @@ def _changed_line(old: Element, new: Element) -> str:
     if (old.value or "") != (new.value or "") and not (old.secret or new.secret):
         return f"{line} (was value={json.dumps(old.value or '', ensure_ascii=False)})"
     return line
+
+
+def _gone_lines(before: Page, gone: list[Element]) -> list[str]:
+    """Elements that went, a grid's cells counted rather than listed: a date
+    picker that turns a month redraws every day."""
+    labels = {grid.id: grid.label for grid in before.grids}
+    counts: dict[int, int] = {}
+    lines: list[str] = []
+    for el in gone:
+        if el.cell is None:
+            lines.append(element_line(el))
+        else:
+            counts[el.cell.grid] = counts.get(el.cell.grid, 0) + 1
+    for grid, count in counts.items():
+        label = f" {json.dumps(labels[grid], ensure_ascii=False)}" if labels.get(grid) else ""
+        lines.append(f"{count} cells of grid{label}")
+    return lines
 
 
 def format_diff(before: Page, page: Page, *, max_text: int = 3000) -> str | None:
@@ -202,13 +277,13 @@ def format_diff(before: Page, page: Page, *, max_text: int = 3000) -> str | None
     lines = [f"URL: {page.url}", f"Title: {page.title}", *_rest_lines(page, shown), ""]
     lines.append("Changes since the last page you read (element numbers stay valid):")
     if added:
-        lines += ["New on screen:", *(element_line(el) for el in added)]
+        lines += ["New on screen:", *_element_lines(page, added)]
     if left:
         lines += ["Left the screen (still on the page):", *(element_line(el) for el in left)]
     if gone:
         # A cut list may have dropped an element that is still on the page.
         heading = "No longer listed:" if before.truncated or page.truncated else "Removed:"
-        lines += [heading, *(element_line(el) for el in gone)]
+        lines += [heading, *_gone_lines(before, gone)]
     if changed:
         lines += ["Changed:", *(_changed_line(old, new) for old, new in changed)]
     if not (added or left or gone or changed):
