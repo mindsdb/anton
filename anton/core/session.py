@@ -2179,6 +2179,11 @@ class ChatSessionConfig:
     # folder is read-only for this turn: new artifacts are created there
     # (`anton/core/artifacts/staging.py`). None creates them in place.
     artifact_staging_root: "Path | None" = None
+    # Whether the turn has data sources the host keeps outside a vault (the cloud
+    # pod carries database and custom API connections by reference, not in one).
+    # True marks the turn as having some; the vault's own answer still counts.
+    # None says nothing (ENG-5543 router header).
+    has_datasources: bool | None = None
 
 
 def _vault_has_connections(vault) -> bool | None:
@@ -2372,6 +2377,7 @@ class ChatSession:
         self._browser_state = None
         self._tidy_browser = False
         self._data_vault = config.data_vault
+        self._has_datasources_hint = config.has_datasources
         self._connector_usage_notes = config.connector_usage_notes
         # Kept so an artifact backend can be given the same project .env the
         # scratchpad gets; it is never applied to this process.
@@ -4904,6 +4910,19 @@ class ChatSession:
         self.hard_truncate_history()
         return await self._llm.plan(messages=factory_validated(), **kwargs)
 
+    def _turn_has_datasources(self) -> bool | None:
+        """Whether this turn has data sources, for the router's trace header.
+
+        The vault's answer, raised to True by the host's own (a cloud turn's
+        database and custom API connections never enter a vault). None when
+        neither side knows.
+        """
+        has = _vault_has_connections(self._data_vault)
+        hint = self._has_datasources_hint
+        if hint:
+            return True
+        return hint if has is None else has
+
     def _emit_turn_cost(
         self,
         expected: TurnCost | None = None,
@@ -6852,7 +6871,7 @@ class ChatSession:
             surface=self._surface,
             tags=tuple(trace_tags or ()),
             metadata=trace_metadata or None,
-            has_datasources=_vault_has_connections(self._data_vault),
+            has_datasources=self._turn_has_datasources(),
         )
         _trace_token = set_trace_context(_turn_trace)
 

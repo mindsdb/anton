@@ -159,9 +159,13 @@ Events written back on stdout (JSONL):
 
 The tool/round step kinds the controller relays unchanged as `turn_step` are
 not spelled out above: `tool_start`, `tool_end`, `tool_result`, `compacted`,
-`round_end`, and `turn_ended` ({"ended_by": "..."}, sent before the terminal
-event when a turn handed back early). A `heartbeat` only resets the
-controller's stall timer.
+`round_end`, `turn_ended` ({"ended_by": "..."}, sent before the terminal
+event when a turn handed back early) and `served_models`
+({"kind": "served_models", "calls": [[role, requested, served], ...]}, ENG-5543:
+the model each call asked for and the one that answered, oldest first and a
+repeated triple kept once, sent before `turn_ended` or the terminal event; left
+out when no call named an answering model and after a cancelled or failed turn).
+A `heartbeat` only resets the controller's stall timer.
 A `tool_result` with `action: "message"` is a tool's message to the user,
 rendered as an agent message; the pod sends it only when the request set
 `tool_messages`.
