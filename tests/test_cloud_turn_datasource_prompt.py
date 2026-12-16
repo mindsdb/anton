@@ -40,6 +40,24 @@ def test_each_connection_is_listed_with_its_name_and_engine():
     assert _connection_lines(prompt) == ['  - 69: "testing" (postgres)', '  - 93: "qadb" (postgres)']
 
 
+def test_a_connection_shared_with_the_person_says_so_on_its_line():
+    lines = _connection_lines(_prompt(
+        {"connection_id": 69, "credential_version": 1, "label": "Sales warehouse", "engine": "postgres", "shared": True},
+        {"connection_id": 70, "credential_version": 1, "label": "ops", "shared": True},
+        {"connection_id": 80, "credential_version": 1, "label": "mine", "engine": "mysql"},
+    ))
+    assert lines == [
+        '  - 69: "Sales warehouse" (postgres, shared with you, read-only)',
+        '  - 70: "ops" (shared with you, read-only)',
+        '  - 80: "mine" (mysql)',
+    ]
+
+
+def test_the_prompt_explains_the_shared_mark():
+    prompt = _prompt({"connection_id": 69, "credential_version": 1, "label": "qadb", "shared": True})
+    assert "One marked 'shared with you, read-only' is managed by another member" in prompt
+
+
 def test_a_connection_from_an_older_server_is_listed_by_its_id_alone():
     prompt = _prompt({"connection_id": 80, "credential_version": 1})
     assert _connection_lines(prompt) == ["  - 80"]

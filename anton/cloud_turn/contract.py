@@ -243,8 +243,8 @@ MAX_CUSTOM_API_CONNECTIONS = 25
 _CUSTOM_CONNECTOR_ID = re.compile(r"[a-z][a-z0-9_]{1,40}")
 _CUSTOM_NAME_MAX = 128
 _REQUIRED_REF_KEYS = frozenset({"connection_id", "credential_version"})
-# Names only, for the prompt. cowork-server's queue check allows the same two.
-_OPTIONAL_REF_KEYS = frozenset({"label", "engine"})
+# For the prompt only. cowork-server's queue check allows the same three.
+_OPTIONAL_REF_KEYS = frozenset({"label", "engine", "shared"})
 _ENGINE_PATTERN = re.compile(r"[a-z][a-z0-9_]{0,31}")
 #: Auth caps a connection's name at this many characters; the prompt keeps the same bound.
 MAX_CONNECTION_LABEL_LEN = 128
@@ -299,6 +299,8 @@ class DatasourceConnectionRefV1:
     label: str | None = None
     #: Auth's connector id for the connection, such as ``postgres``.
     engine: str | None = None
+    #: Another member manages it and shared it with this person, who can only read it.
+    shared: bool = False
 
 
 @dataclass(frozen=True)
@@ -329,6 +331,9 @@ def _parse_datasource_block(value: object) -> DatasourceBlockV1 | None:
             raise ValueError("datasource connection reference is invalid")
         connection_id = connection.get("connection_id")
         credential_version = connection.get("credential_version")
+        # Only a JSON true is sent; any other value means a writer we do not know.
+        if "shared" in connection and connection["shared"] is not True:
+            raise ValueError("datasource connection reference is invalid")
         if (
             isinstance(connection_id, bool)
             or not isinstance(connection_id, int)
@@ -346,6 +351,7 @@ def _parse_datasource_block(value: object) -> DatasourceBlockV1 | None:
                 credential_version,
                 label=_usable_label(connection.get("label")),
                 engine=_usable_engine(connection.get("engine")),
+                shared="shared" in connection,
             )
         )
     return DatasourceBlockV1(DATASOURCE_PROTOCOL_VERSION, tuple(refs))
