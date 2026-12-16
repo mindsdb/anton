@@ -10,7 +10,15 @@ CELL_DELIM = "__ANTON_CELL_END__"
 # Optional first line of a cell: the running turn's trace context as JSON, so
 # the cell's model calls carry the same session and question ids. Per cell,
 # not at spawn, because a pad outlives its turn on long-lived hosts.
+# Per-cell accounting configuration and the two child-to-host notifications.
+CELL_ACCOUNTING_MARKER = "__ANTON_CELL_ACCOUNTING__"
+CALL_RECORD_MARKER = "__ANTON_CALL_RECORD__"
+CALL_RECORD_PART_MARKER = "__ANTON_CALL_RECORD_PART__"
+GATEWAY_REQUEST_MARKER = "__ANTON_GATEWAY_REQUEST__"
+GATEWAY_ATTEMPT_MARKER = "__ANTON_GATEWAY_ATTEMPT__"
 CELL_TRACE_MARKER = "__ANTON_CELL_TRACE__"
+CALL_RECORD_CHUNK_CHARS = 8192
+CALL_RECORD_MAX_PARTS = 128
 RESULT_START = "__ANTON_RESULT__"
 RESULT_END = "__ANTON_RESULT_END__"
 # Optional first line of a cell, host to pad: a token the host makes for the
@@ -67,6 +75,14 @@ MAX_OUTPUT = 10_000
 HEAD_OUTPUT = 6_000
 TAIL_OUTPUT = MAX_OUTPUT - HEAD_OUTPUT
 STDOUT_SCRUB_MARGIN = 4_096
+
+
+def call_record_lines(token: str, payload: str):
+    """Keep every UTF-8 line below the pipe reader's limit, including four-byte characters."""
+    for offset in range(0, len(payload), CALL_RECORD_CHUNK_CHARS):
+        end = offset + CALL_RECORD_CHUNK_CHARS
+        marker = CALL_RECORD_MARKER if end >= len(payload) else CALL_RECORD_PART_MARKER
+        yield f"{marker} {token} {payload[offset:end]}\n"
 
 
 # How every truncation note starts, so a cut is recognized wherever scrubbing left it.

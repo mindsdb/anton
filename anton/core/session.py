@@ -2540,6 +2540,7 @@ class ChatSession:
 
         coding_provider = config.llm_client.coding_provider
         coding_conn = coding_provider.export_connection_info()
+        usage_provider = getattr(coding_provider, "usage_provider", None)
         # The live key, so a pad can follow a credential renewed after it
         # started. Only a real coroutine method qualifies: a provider without
         # one, or a test double, leaves the pad on the exported key.
@@ -2556,6 +2557,7 @@ class ChatSession:
         self._scratchpads = ScratchpadManager(
             runtime_factory=config.runtime_factory,
             coding_provider=coding_conn.provider,
+            usage_provider=usage_provider if isinstance(usage_provider, str) else None,
             coding_model=config.llm_client.coding_model,
             coding_api_key=coding_conn.api_key or "",
             coding_api_key_supplier=key_supplier,
@@ -5918,6 +5920,7 @@ class ChatSession:
             self._jev_http = httpx.AsyncClient(timeout=self._jev_timeout_s, verify=info.ssl_verify is not False)
         result = await _jev.classify(
             base_url=base_url,
+            usage_provider="mindshub",
             api_key=api_key,
             headers=headers,
             model=self._jev_model,

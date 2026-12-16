@@ -239,6 +239,16 @@ ANTON_LANGFUSE_HEADERS=1
 
 ---
 
+## Observe a turn's model usage
+
+A host can wrap a turn in `observe_usage(sink)` from `anton.core.llm.provider`. Each `ProviderUsageRecord` carries the attempt ID, provider reply ID when available, timestamp, latency, provider, role, requested model, served model when reported, and token counts. Two attempts can share a provider reply ID. Use `attempt_id` to deduplicate a redelivered receipt. A host can opt into Factory's model failover policy with `disable_model_failover=True`.
+
+Local scratchpad helpers report SDK usage through the cell process. The host assigns the `scratchpad` role, payer and turn. Local cells wait for in-flight observed helper calls before returning. The transport preserves long IDs across multiple frames. For receipts exceeding one million characters, oversized upstream IDs are represented by their SHA-256 digest and oversized model names are recorded as unknown. The remote scratchpad transport forwards trace context only.
+
+Artifact planning and coding receipts share an invocation ID, and memory tasks retain the originating observer after the turn ends. An accepted reply with incomplete usage produces an unpriced `error` receipt. A reply with complete usage keeps its `ok` receipt even if Anton later rejects the content. Records contain no prompts or reply text. [Usage record and observer](anton/core/llm/call_usage.py)
+
+---
+
 ## Self-hosted product identity
 
 A host can supply `ChatSessionConfig.deployment_identity` using `DeploymentIdentity(kind="self-hosted", product_name="Acme Cowork")` from `anton.core.llm.identity`. Anton uses that name, identifies MindsHub as the maker, and explains that users access an operator-managed deployment in the browser. The prompt opens with a neutral identity, leaving the configured name in its authoritative PRODUCT block. These facts take precedence over the default product skill. When such a session recalls the `cowork-product` skill, the deployment's precedence rules come ahead of the skill's default facts; without a deployment identity, the skill is recalled unchanged. The product name is 1 to 64 characters, with no leading or trailing whitespace, control or format characters, unpaired surrogates, or line separators. The host must read it from trusted deployment configuration, never from a chat message or a user's preferences.

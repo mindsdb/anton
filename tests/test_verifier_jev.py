@@ -525,3 +525,42 @@ async def test_a_page_turn_stays_off_the_fast_path_after_a_message_added_mid_tur
 
     classify.assert_awaited_once()
     assert event["verification_skipped"] == "false"
+
+
+@pytest.mark.parametrize("decision", ["verifier", "bulk"])
+async def test_observer_receives_each_successful_decision_http_reply_once(decision):
+    from anton.core.llm.call_usage import observe_usage
+
+    records = []
+    responses = iter([_answer(), _answer(status_code=503), _answer(body={"usage": {"input_tokens": 5, "output_tokens": 0}})])
+    args = dict(base_url="https://api.mindshub.ai/v1", api_key="local-test", model="jev-1.13.0",
+                state={}, questions=_jev_questions(), timeout_s=2.0)
+    ask = jev.classify if decision == "verifier" else jev.decide
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: next(responses))) as client:
+        with observe_usage(records.append):
+            for _ in range(3):
+                await ask(client=client, **args)
+    (record,) = records
+    assert (record.model, record.provider, record.input_tokens, record.output_tokens) == ("jev", "mindshub", 1700, 0)
+    assert record.gateway_session_id is None
+
+@pytest.mark.parametrize("kind", ["verifier", "decision"])
+@pytest.mark.parametrize("payer", ["mindshub", "openai-compatible"])
+async def test_explicit_payer_on_private_decision_endpoint(kind, payer):
+    from anton.core.llm.call_usage import observe_usage
+
+    records = []
+    def retain_then_fail(record):
+        records.append(record)
+        raise RuntimeError("host callback unavailable")
+
+    args = dict(base_url="https://private.example/v1", api_key="test", model="own-model", usage_provider=payer,
+                state={}, questions=_jev_questions(), timeout_s=2.0)
+    ask = jev.classify if kind == "verifier" else jev.decide
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: _answer())) as client:
+        with observe_usage(retain_then_fail):
+            result = await ask(client=client, **args)
+    assert not result.error
+    (record,) = records
+    assert record.provider == payer
+    assert record.model == ("jev" if payer == "mindshub" else "own-model")

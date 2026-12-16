@@ -90,6 +90,7 @@ class ScratchpadManager:
         scratchpad_web_search_enabled: bool = True,
         image_model: str | None = None,
         *,
+        usage_provider: str | None = None,
         cell_working_directory: Path | None = None,
         worktree_dirs: tuple[Path, ...] = (),
         artifacts_dir: Path | None = None,
@@ -98,6 +99,7 @@ class ScratchpadManager:
     ) -> None:
         self._pads: dict[str, ScratchpadRuntime] = {}
         self._runtime_factory = runtime_factory
+        self._usage_provider = usage_provider
         self._coding_provider = coding_provider
         self._coding_model = coding_model
         self._coding_api_key = coding_api_key
@@ -504,6 +506,8 @@ class ScratchpadManager:
                     else {}
                 ),
             )
+            if self._usage_provider is not None:
+                pad.usage_provider = self._usage_provider
             if self._seatbelt_sandbox is not None and getattr(pad, "seatbelt_sandbox", None) != self._seatbelt_sandbox:
                 raise TypeError(
                     f"the scratchpad runtime built for {name!r} does not run under the desktop sandbox, "

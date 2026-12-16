@@ -482,6 +482,7 @@ async def _jev(session: "ChatSession", *, jev_state: dict, questions: dict):
         browser.jev_http = httpx.AsyncClient(timeout=timeout_s, verify=verify)
     decision = await jev.decide(
         base_url=base_url,
+        usage_provider="openai-compatible" if own is not None or proxy is not None else "mindshub",
         url=url,
         api_key=api_key,
         model=model,

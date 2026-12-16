@@ -371,6 +371,42 @@ async def test_the_launcher_starts_a_backend_through_the_owner_it_is_given(tmp_p
     assert [proc.returncode for proc in spawned] == [3]
 
 
+async def test_backend_spawn_applies_one_sandbox_with_the_preview_grant(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock, Mock
+    from anton.core.backends.seatbelt import SeatbeltSandbox
+
+    pool = _PoolWithHostPython()
+    pool.seatbelt_sandbox = SeatbeltSandbox(project_dir=tmp_path / "project", private_dir=tmp_path / "private",
+                                            denied_roots=(tmp_path / "state",))
+    prepared = Mock()
+    captured = []
+
+    def wrap(policy, argv):
+        captured.append((policy, argv))
+        return ["sandbox-launcher", *argv]
+
+    monkeypatch.setattr(SeatbeltSandbox, "prepare", prepared)
+    monkeypatch.setattr(SeatbeltSandbox, "wrap", wrap)
+    spawn = AsyncMock(side_effect=OSError("end of spawn probe"))
+    monkeypatch.setattr(backend_launcher.asyncio, "create_subprocess_exec", spawn)
+    directory = backend_launcher.BackendPreviewDirectory()
+    try:
+        folder = directory.root / "app"
+        folder.mkdir()
+        (folder / "backend.py").write_text("pass\n")
+        result = await launch_artifact_backend(
+            slug="app", artifact_folder=folder, scratchpad_pool=pool, tracked_backends={}, preview_directory=directory,
+        )
+        assert "end of spawn probe" in result
+        prepared.assert_called_once()
+        (policy, argv), = captured
+        assert directory.root in policy.read_only_dirs
+        assert argv[0] == sys.executable
+        assert spawn.await_args.args == ("sandbox-launcher", *argv)
+    finally:
+        directory.cleanup()
+
+
 async def test_the_launcher_wraps_a_sandboxed_backend_once(tmp_path):
     """The spawn wraps the backend in the session's sandbox; the launch path hands it over unwrapped."""
     from anton.core.backends.seatbelt import SeatbeltSandbox

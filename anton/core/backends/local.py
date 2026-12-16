@@ -43,6 +43,13 @@ from anton.core.backends.wire import (
     CELL_IMAGES_MARKER,
     CELL_TOKEN_MARKER,
     CELL_TRACE_MARKER,
+    CELL_ACCOUNTING_MARKER,
+    CALL_RECORD_MARKER,
+    CALL_RECORD_PART_MARKER,
+    CALL_RECORD_CHUNK_CHARS,
+    CALL_RECORD_MAX_PARTS,
+    GATEWAY_REQUEST_MARKER,
+    GATEWAY_ATTEMPT_MARKER,
     ARTIFACTS_ROOT_ENV,
     ARTIFACTS_STAGING_ENV,
     HEARTBEAT_MARKER,
@@ -67,6 +74,7 @@ from anton.core.backends.wire import (
     result_markers,
 )
 from anton.core.llm.endpoints import mindshub_url_over_https
+from anton.core.llm.call_usage import ProviderUsageRecord, current_usage_observer
 from anton.core.llm.images import current_turn_images
 from anton.core.llm.provider import (
     USAGE_LOG_ENV,
@@ -1917,6 +1925,11 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         trace = get_trace_context()
         if trace is not None:
             payload = f"{CELL_TRACE_MARKER} {trace_context_to_json(trace)}\n" + payload
+        observer = current_usage_observer()
+        if observer is not None:
+            config = {"provider": self.usage_provider, "disable_model_failover": observer.disable_model_failover,
+                      "report_gateway_attempts": observer.on_gateway_attempt is not None}
+            payload = f"{CELL_ACCOUNTING_MARKER} {json.dumps(config)}\n" + payload
         # The turn's remaining image allowance; without it the pad withholds generate_image().
         images = current_turn_images()
         allowed = images.allowance() if images is not None else None
@@ -2127,6 +2140,10 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         import time as _time
 
         result_start, result_end = result_markers(token)
+        observer = current_usage_observer()
+        trace = get_trace_context()
+        conversation = trace.session_id if trace is not None else None
+        call_parts: list[str] | None = []
 
         s = CoreSettings()
         if total_timeout is None:
@@ -2289,6 +2306,54 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
 
             if line.startswith(IMAGE_MARKER):
                 _record_pad_image(line[len(IMAGE_MARKER):])
+                continue
+
+            if observer is not None and line.startswith(f"{CALL_RECORD_PART_MARKER} {token} "):
+                piece = line.split(" ", 2)[2]
+                if call_parts is not None and len(call_parts) < CALL_RECORD_MAX_PARTS - 1 and len(piece) <= CALL_RECORD_CHUNK_CHARS:
+                    call_parts.append(piece)
+                else:
+                    call_parts = None
+                continue
+            if observer is not None and line.startswith(f"{CALL_RECORD_MARKER} {token} "):
+                from pydantic import ValidationError
+
+                if call_parts is None:
+                    logger.warning("oversized scratchpad call record")
+                    call_parts = []
+                    continue
+                call_parts.append(line.split(" ", 2)[2])
+                payload = "".join(call_parts)
+                call_parts.clear()
+                try:
+                    call = ProviderUsageRecord.model_validate_json(payload)
+                except ValidationError:
+                    logger.warning("unreadable scratchpad call record (%d chars)", len(payload))
+                else:
+                    # Only the active host observer can bind this call to a turn.
+                    payer = self.usage_provider or self._coding_provider
+                    tagged = payer == "mindshub" and call.gateway_session_id == conversation
+                    observer.record(call.model_copy(update={
+                        "role": "scratchpad", "provider": payer,
+                        "gateway_session_id": conversation if tagged else None,
+                    }))
+                continue
+            if observer is not None and line.startswith(f"{GATEWAY_REQUEST_MARKER} {token} "):
+                session_id = line.split(" ", 2)[2].strip()
+                if self.usage_provider == "mindshub" and session_id == conversation:
+                    observer.gateway_request(session_id)
+                continue
+            if observer is not None and line.startswith(f"{GATEWAY_ATTEMPT_MARKER} {token} "):
+                # Match the host-owned conversation before accepting an attempt from this pad.
+                try:
+                    attempt = json.loads(line.split(" ", 2)[2])
+                except ValueError:
+                    continue
+                if (self.usage_provider == "mindshub" and conversation and isinstance(attempt, list)
+                        and len(attempt) == 2 and attempt[0] == conversation):
+                    trace_id = attempt[1]
+                    if trace_id is None or isinstance(trace_id, str) and re.fullmatch(r"[0-9a-f]{32}", trace_id):
+                        observer.gateway_attempt(conversation, trace_id)
                 continue
 
             if line.startswith(USAGE_MARKER) and usage_log_enabled():
