@@ -20,6 +20,7 @@ import math
 import os
 import sys
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import NamedTuple
 
@@ -39,13 +40,15 @@ _START_TIME_TOLERANCE = 1.0
 class RecordedBackend(NamedTuple):
     process: psutil.Process
     port: int
+    script: str
+    extra_args: tuple[str, ...] = ()
 
 
 def record_path(folder: Path) -> Path:
     return folder / BACKEND_RECORD_FILENAME
 
 
-def write_record(folder: Path, *, pid: int, port: int, script: Path) -> None:
+def write_record(folder: Path, *, pid: int, port: int, script: Path, extra_args: Sequence[str] = ()) -> None:
     """Record ``pid`` as the folder's backend. Raises OSError or psutil.Error."""
     try:
         start_time = _start_time(psutil.Process(pid))
@@ -53,7 +56,9 @@ def write_record(folder: Path, *, pid: int, port: int, script: Path) -> None:
         # The backend died at once; the health check reports why.
         _log.debug("backend pid %s exited before it was recorded", pid)
         return
-    text = json.dumps({"pid": pid, "start_time": start_time, "port": port, "script": str(script)})
+    text = json.dumps({
+        "pid": pid, "start_time": start_time, "port": port, "script": str(script), "extra_args": list(extra_args),
+    })
     replace_text_nofollow(folder, record_path(folder), text)
 
 
@@ -78,7 +83,7 @@ def find_recorded_process(folder: Path) -> RecordedBackend | None:
     if record is None:
         _log.debug("malformed backend record for %s", slug)
         return None
-    pid, start_time, port, script = record
+    pid, start_time, port, script, extra_args = record
     try:
         process = psutil.Process(pid)
         if process.status() == psutil.STATUS_ZOMBIE:
@@ -97,7 +102,7 @@ def find_recorded_process(folder: Path) -> RecordedBackend | None:
     except (psutil.Error, OSError) as exc:
         _log.warning("cannot inspect pid %s recorded for backend %s: %s", pid, slug, exc)
         return None
-    return RecordedBackend(process, port)
+    return RecordedBackend(process, port, script, extra_args)
 
 
 def _start_time(process: psutil.Process) -> float:
@@ -120,7 +125,7 @@ def _start_time(process: psutil.Process) -> float:
     return process.create_time()
 
 
-def _parse(raw: bytes) -> tuple[int, float, int, str] | None:
+def _parse(raw: bytes) -> tuple[int, float, int, str, tuple[str, ...]] | None:
     try:
         data = json.loads(raw)
     except (ValueError, UnicodeDecodeError):
@@ -134,7 +139,11 @@ def _parse(raw: bytes) -> tuple[int, float, int, str] | None:
         return None
     if not math.isfinite(start_time):
         return None
-    return pid, float(start_time), port, script
+    # Absent from a record written before a restart needed them.
+    extra_args = data.get("extra_args", [])
+    if not isinstance(extra_args, list) or not all(isinstance(arg, str) for arg in extra_args):
+        return None
+    return pid, float(start_time), port, script, tuple(extra_args)
 
 
 def _runs_from(process: psutil.Process, folder: Path, *, script: str, port: int) -> bool:

@@ -60,14 +60,24 @@ def _record(folder: Path, **fields) -> None:
 def test_write_record_stores_the_process_identity(folder, spawn):
     script = (folder / "backend.py").resolve()
     proc = spawn(script, cwd=folder)
-    write_record(folder, pid=proc.pid, port=4321, script=script)
+    write_record(folder, pid=proc.pid, port=4321, script=script, extra_args=["--team", "north"])
     data = json.loads(record_path(folder).read_text())
     assert data == {
         "pid": proc.pid,
         "start_time": _start_time(psutil.Process(proc.pid)),
         "port": 4321,
         "script": str(script),
+        "extra_args": ["--team", "north"],
     }
+    assert find_recorded_process(folder).extra_args == ("--team", "north")
+
+
+def test_a_record_without_arguments_still_finds_the_backend(folder, spawn):
+    """Records written before the arguments were kept have no such field."""
+    script = (folder / "backend.py").resolve()
+    proc = spawn(script, cwd=folder)
+    _record(folder, pid=proc.pid, start_time=_start_time(psutil.Process(proc.pid)), port=4321, script=str(script))
+    assert find_recorded_process(folder).extra_args == ()
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="psutil derives create_time from /proc/stat btime on Linux only")

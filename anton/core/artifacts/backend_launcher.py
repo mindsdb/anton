@@ -786,7 +786,7 @@ async def _relaunch_locked(
 
         try:
             await asyncio.to_thread(
-                backend_record.write_record, folder, pid=proc.pid, port=port, script=script
+                backend_record.write_record, folder, pid=proc.pid, port=port, script=script, extra_args=extra_args
             )
         except (OSError, psutil.Error) as exc:
             _log.warning("could not record backend of %s (pid %s): %s", slug, proc.pid, exc)
