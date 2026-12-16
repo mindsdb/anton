@@ -24,6 +24,7 @@ from anton.core.llm.provider import (
     StreamComplete,
     StreamContextCompacted,
     StreamTaskProgress,
+    StreamServedModels,
     StreamTextDelta,
     StreamToolResult,
     StreamToolUseDelta,
@@ -221,6 +222,18 @@ def test_step_events_go_on_the_wire():
     assert {"kind": "compacted", "message": "squeezed"} in events
     assert {"kind": "round_end", "stop_reason": "end_turn",
             "had_tool_calls": False} in events
+    assert events[-1] == {"kind": "turn_completed"}
+
+
+def test_the_models_that_answered_go_on_the_wire():
+    """ENG-5543: cowork names the model behind a router from this line."""
+    class _S(_FakeSession):
+        async def turn_stream(self, user_input, **kwargs):
+            yield StreamTextDelta(text="done")
+            yield StreamServedModels(calls=(("planning", "auto", "opus-5-5"),))
+
+    events = _drive(_S())
+    assert {"kind": "served_models", "calls": [["planning", "auto", "opus-5-5"]]} in events
     assert events[-1] == {"kind": "turn_completed"}
 
 

@@ -5,6 +5,8 @@ Schema split:
     schemaVersion, id, slug, createdAt, updatedAt, files[], provenance[]
   Agent-supplied (validated at create_artifact / update_artifact time):
     name, description, type, primary, display, port, datasources[]
+  Set by generate_artifact:
+    presentation
 
 The `Artifact` model is the on-disk source of truth — the README
 that sits alongside it is rendered FROM the metadata, not the other
@@ -277,6 +279,10 @@ class Artifact(BaseModel):
     # `ArtifactDisplay`, or None for the usual card. Only an html-app may be
     # shown inline or as a widget; the create/update handlers check that.
     display: ArtifactDisplay | None = None
+    # True when the last successful `generate_artifact` build was a slide deck
+    # (`presentation_guidance.is_presentation_request`), so a viewer can offer
+    # deck exports. Records written before this field load as False.
+    presentation: bool = False
     port: int | None = None
 
     # ── Agent-declared datasources (fullstack apps) ─────────────

@@ -52,9 +52,10 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from anton.core.artifact_editor import prompts
 from anton.core.artifact_editor.checkers import CheckResult, Checker
-from anton.core.artifact_editor.patch import PatchParseError, apply_patch, parse_patch
+from anton.core.artifact_editor.page_shape import page_damage
+from anton.core.artifact_editor.patch import Diagnosis, PatchParseError, apply_patch, parse_patch
 from anton.core.artifact_editor.records import EditRecord
-from anton.core.artifact_editor.workspace import ArtifactWorkspace, Snapshot, WorkspaceError
+from anton.core.artifact_editor.workspace import HTML_SUFFIXES, ArtifactWorkspace, Snapshot, WorkspaceError
 
 if TYPE_CHECKING:
     from anton.core.llm.provider import LLMResponse, ToolCall
@@ -334,6 +335,8 @@ class ArtifactEditor:
 
     # ── the run ──────────────────────────────────────────────────────
 
+    # Unlabelled: the router already spots the quick-edit bar's diff calls by their tools,
+    # and the edit_artifact tool's calls stay on the session's model, as before.
     async def edit(self, task: str) -> Outcome:
         """Make the change ``task`` asks for. Never raises except on cancellation.
 
@@ -833,6 +836,15 @@ class ArtifactEditor:
         self._snapshot(list(files))
         self.ws.write(files)
 
+    def _page_damage(self, path: str, before: str | None, after: str) -> str | None:
+        if os.path.splitext(path)[1].lower() not in HTML_SUFFIXES:
+            return None
+        damage = page_damage(before, after)
+        # A CoworkPage page shows only its program, which is not HTML; saving it guards the page around it.
+        if damage and self.ws.is_component_html(self.ws.read_check_text(path) or ""):
+            return None
+        return damage
+
     def _landed(self, paths: Sequence[str]) -> None:
         self._fit_only.difference_update(paths)
         for path in paths:
@@ -911,13 +923,15 @@ class ArtifactEditor:
             return _ToolResult(f"The patch was refused; nothing was changed.{budget}\n\n{detail}", ok=False,
                                detail=["refused: " + _clip(refused[0], 100)])
         unreadable: list[str] = []
+        originals: dict[str, str | None] = {}
 
         def read(path: str) -> str | None:
             try:
-                return self.ws.read(path)
+                originals[path] = self.ws.read(path)
             except WorkspaceError as exc:
                 unreadable.append(str(exc))
                 return None
+            return originals[path]
 
         result = apply_patch(edits, read=read)
         if unreadable:
@@ -925,6 +939,15 @@ class ArtifactEditor:
             self._reject(patch, paths, reasons=[{"kind": "unreadable", "message": u} for u in unreadable],
                          detail=detail, placed=[])
             return _ToolResult(f"The patch could not be applied; nothing was changed.{budget}\n\n{detail}", ok=False)
+        for path in list(result.written):
+            damage = self._page_damage(path, originals[path], result.written[path])
+            if damage:
+                del result.written[path]
+                message = f"this file was not saved, because {damage}."
+                if not any(edit.create for edit in edits if edit.path == path):
+                    message += (f" A line without a prefix is kept, not removed: to replace old lines, start each "
+                                f"with '-', or use @+{path} followed by the whole new page.")
+                result.failed[path] = [Diagnosis(path, -1, "broken_page", message)]
         written = dict(result.written)
         if written:
             try:
@@ -981,7 +1004,6 @@ class ArtifactEditor:
         edit, so a failed edit puts it back with the rest.
         """
         from anton.core.artifacts.deck_fit import has_deck_fit, looks_like_deck, settle_deck_fit
-        from anton.core.artifact_editor.workspace import HTML_SUFFIXES
 
         primary = getattr(self.ws, "primary", None)
         paths = [p for p in dict.fromkeys([*self.applied, *([primary] if primary else [])])
@@ -1011,7 +1033,9 @@ class ArtifactEditor:
                 self.progress.log(f"could not {what} {path}: {_clip(str(exc), 120)}")
                 continue
             fit_only = path not in self.applied
+            unplaced = self.unplaced
             self._landed([path])
+            self.unplaced = unplaced  # the script landed, not the model's edit
             if fit_only:
                 self._fit_only.add(path)
             self.progress.log(("added the deck fit script to " if deck else "took the deck fit script off ") + path)
@@ -1071,7 +1095,11 @@ class ArtifactEditor:
         return "Updated " + ", ".join(named) + "."
 
     def _outcome(self, reply: str, check: CheckResult | None, *, rewrote: bool = False) -> Outcome:
-        return Outcome("applied", reply=reply.strip(), files=list(self.applied), check=check, rewrote=rewrote)
+        reply = reply.strip()
+        if self.unplaced:
+            # The model's own words may claim an edit that never landed.
+            reply = f"{reply} Not saved: the last edit to {', '.join(self.unplaced)}.".strip()
+        return Outcome("applied", reply=reply, files=list(self.applied), check=check, rewrote=rewrote)
 
     # ── the last resort ──────────────────────────────────────────────
 
@@ -1109,6 +1137,9 @@ class ArtifactEditor:
                 raise _GiveUp(f"the model returned no content for {path}")
             if not content.strip() and current.strip():
                 raise _GiveUp(f"refusing to empty {path}: the model returned no content for it")
+            damage = self._page_damage(path, current, content)
+            if damage:
+                raise _GiveUp(f"the rewrite of {path} was not saved, because {damage}")
             try:
                 await asyncio.to_thread(self._write, {path: content})
             except WorkspaceError as exc:

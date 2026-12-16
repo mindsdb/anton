@@ -414,6 +414,18 @@ class StreamBrowserSession:
 
 
 @dataclass
+class StreamServedModels:
+    """The models that answered a turn's calls, sent once before the turn ends.
+
+    ``calls`` holds ``(role, requested model, answering model)`` triples, the
+    latest occurrence last, so a host can name the model that wrote the reply
+    (the last ``planning`` entry) even when a router picked it.
+    """
+
+    calls: tuple[tuple[str, str, str], ...]
+
+
+@dataclass
 class StreamTurnEnded:
     """Last event of a turn that handed back before finishing.
 
@@ -437,6 +449,7 @@ StreamEvent = (
     | StreamAskUserAnswered
     | StreamReasoningDelta
     | StreamBrowserSession
+    | StreamServedModels
     | StreamTurnEnded
 )
 
