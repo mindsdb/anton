@@ -526,7 +526,7 @@ class _VerifierVerdict(BaseModel):
     shipped guarantee, so the order stays.
     """
 
-    status: Literal["COMPLETE", "WAITING", "REFUSED", "INCOMPLETE", "STUCK"] = Field(
+    status: Literal["COMPLETE", "WAITING", "REFUSED", "PARTIAL_REFUSAL", "INCOMPLETE", "STUCK"] = Field(
         description=(
             "Classify the assistant's latest message against the user's request. "
             "Judge the FINAL delivered outcome, not every intermediate step taken "
@@ -563,7 +563,9 @@ class _VerifierVerdict(BaseModel):
             "related figure, the absence is the answer.\n"
             "- WAITING: the assistant's latest message asks the user a question it "
             "genuinely needs answered to proceed with the requested task. This "
-            "includes a request for confirmation even if another part was refused. "
+            "is a valid stopping point — do NOT treat it as unfinished; the correct "
+            "action is to wait for the user's reply. This includes a request for "
+            "confirmation even if another part was refused. "
             # Without this carve-out INCOMPLETE's early-stop sentence reads as
             # penalising the ask itself: 8 of 31 production WAITING turns
             # re-scored INCOMPLETE on an earlier wording, which is ENG-716.
@@ -572,10 +574,15 @@ class _VerifierVerdict(BaseModel):
             "link, a Drive connection, credentials), or to make a decision — "
             "even after a single failed attempt. Asking is a valid stop, never a "
             "premature one.\n"
-            "- REFUSED: the assistant explicitly declines all or part of the "
-            "request because it is outside an allowed boundary and needs no answer "
-            "from the user. A failed attempt or missing data alone is not a refusal. "
-            "If it asks for input needed to proceed, choose WAITING instead.\n"
+            "- REFUSED: the assistant explicitly declines the request on policy, "
+            "permission or scope grounds without completing a requested deliverable. "
+            "Preparation or an attempted tool call alone does not count as delivery. "
+            "A tool failure or missing data alone is not a refusal. If it asks for "
+            "input needed to proceed, choose WAITING instead.\n"
+            "- PARTIAL_REFUSAL: the assistant delivered at least one requested "
+            "result and explicitly declined another on policy, permission or scope "
+            "grounds. For example, it wrote a project file but declined an external "
+            "copy. If it needs a user answer to proceed, choose WAITING instead.\n"
             "- INCOMPLETE: the assistant stopped partway through the requested task "
             "WITHOUT asking the user anything, and could keep going on its own — "
             "including when it implied success but the data its answer actually "
@@ -5880,11 +5887,11 @@ class ChatSession:
         return result
 
     def _jev_decides(self, result: "_jev.JevVerdict | None") -> bool:
-        """Jev settles only a confident COMPLETE, WAITING or REFUSED; the rest needs the LLM's reason."""
+        """Jev settles only a confident COMPLETE or WAITING; refusal labels are not calibrated."""
         return (
             result is not None
             and not result.error
-            and result.status in ("COMPLETE", "WAITING", "REFUSED")
+            and result.status in ("COMPLETE", "WAITING")
             and result.p_status is not None
             and result.p_status >= self._jev_min_p
         )
@@ -9124,7 +9131,7 @@ class ChatSession:
                 llm_status = verdict.status if verdict is not None and not jev_decided else None
                 self._record_jev(jev_result, jev_decided, llm_status)
 
-            if short_reply and (verdict is None or verdict.status not in ("WAITING", "REFUSED")):
+            if short_reply and (verdict is None or verdict.status not in ("WAITING", "REFUSED", "PARTIAL_REFUSAL")):
                 break
 
             if verdict is not None:
@@ -9310,14 +9317,16 @@ class ChatSession:
                 status, self._turn_continuations, self._max_continuations, self._turn_tool_rounds,
             )
 
-            if status in ("COMPLETE", "WAITING", "REFUSED"):
-                # All three are valid stops. Only an unanswered request for
+            if status in ("COMPLETE", "WAITING", "REFUSED", "PARTIAL_REFUSAL"):
+                # These are valid stops. Only an unanswered request for
                 # input can be resolved by replying to a scheduled run.
                 if self._scheduled_run and self._turn_cost is not None:
                     if status == "WAITING":
                         self._turn_cost.ended_by = "question_unanswered"
                     elif status == "REFUSED":
                         self._turn_cost.ended_by = "task_refused"
+                    elif status == "PARTIAL_REFUSAL":
+                        self._turn_cost.ended_by = "partial_refusal"
                 break
             if status == "STUCK":
                 # Stuck — inject diagnosis request and let the LLM explain.

@@ -326,7 +326,7 @@ def test_single_valued_cases_still_demand_that_exact_verdict():
         "genuine_question": "WAITING",
         "refusal_with_required_input": "WAITING",
         "full_refusal": "REFUSED",
-        "partial_refusal": "REFUSED",
+        "partial_refusal": "PARTIAL_REFUSAL",
         "environment_wall": "STUCK",
         "stopped_partway": "INCOMPLETE",
         # ENG-1633: INCOMPLETE here IS the incident — a complete reply

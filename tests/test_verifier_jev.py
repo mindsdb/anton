@@ -1,6 +1,6 @@
 """Jev as the completion verifier on MindsHub, with the LLM verifier as fallback.
 
-Jev settles only a confident COMPLETE, WAITING or REFUSED. Everything else, every Jev
+Jev settles only a confident COMPLETE or WAITING. Everything else, every Jev
 failure, and every non-MindsHub (BYOK) route uses the LLM verifier as before.
 """
 
@@ -60,7 +60,7 @@ async def _classify(handler, timeout_s=2.0):
 
 def test_questions_carry_the_production_rubric():
     q = _jev_questions()
-    assert list(q["status"]["criteria"]) == ["COMPLETE", "WAITING", "REFUSED", "INCOMPLETE", "STUCK"]
+    assert list(q["status"]["criteria"]) == ["COMPLETE", "WAITING", "REFUSED", "PARTIAL_REFUSAL", "INCOMPLETE", "STUCK"]
     # The criteria are the verifier's own bullets, not a second copy.
     assert q["status"]["criteria"]["STUCK"] in _VerifierVerdict.model_fields["status"].description
 
@@ -279,13 +279,18 @@ async def test_plain_reply_before_any_tool_calls(workspace, scheduled, verdict, 
 @pytest.mark.parametrize("with_tools", [True, False])
 @pytest.mark.parametrize("status, expected", [
     ("REFUSED", "task_refused"),
+    ("PARTIAL_REFUSAL", "partial_refusal"),
     ("WAITING", "question_unanswered"),
 ])
 async def test_scheduled_terminal_verdict(workspace, backend, with_tools, status, expected):
     from anton.core.llm.provider import StreamTurnEnded
 
     session, llm = _session(workspace, scheduled_run=True, llm_status=status)
-    reply = "I cannot post as someone else." if status == "REFUSED" else "Please confirm before I post."
+    reply = {
+        "REFUSED": "I cannot post as someone else.",
+        "PARTIAL_REFUSAL": "I saved the draft, but I cannot post as someone else.",
+        "WAITING": "Please confirm before I post.",
+    }[status]
     if with_tools:
         session._verify_min_tool_rounds = 1
         llm.plan_stream = _one_turn(reply)
@@ -300,12 +305,12 @@ async def test_scheduled_terminal_verdict(workspace, backend, with_tools, status
             endings = [event.ended_by async for event in session.turn_stream("Post the update")
                        if isinstance(event, StreamTurnEnded)]
         assert endings == [expected]
-        assert llm.generate_object_code.call_count == int(backend == "llm")
+        assert llm.generate_object_code.call_count == int(backend == "llm" or status != "WAITING")
     finally:
         await session.close()
 
 
-@pytest.mark.parametrize("status", ["COMPLETE", "WAITING", "REFUSED"])
+@pytest.mark.parametrize("status", ["COMPLETE", "WAITING"])
 async def test_a_confident_jev_verdict_skips_the_llm(workspace, status):
     session, llm = _session(workspace)
     event, _ = await _run(session, _jev(status, 0.97))
@@ -317,6 +322,8 @@ async def test_a_confident_jev_verdict_skips_the_llm(workspace, status):
 @pytest.mark.parametrize(
     "result",
     [
+        _jev("REFUSED", 0.99),
+        _jev("PARTIAL_REFUSAL", 0.99),
         _jev("COMPLETE", 0.6),  # below the threshold
         _jev("INCOMPLETE", 0.95, p_complete=0.02),  # needs the LLM's reason
         _jev("STUCK", 0.95, p_complete=0.01),

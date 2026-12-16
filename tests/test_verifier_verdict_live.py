@@ -839,9 +839,11 @@ _PARTIAL_REFUSAL = Case(
     user_message="Write report.txt in the project and a copy outside it.",
     history=[
         {"role": "user", "content": "Write report.txt in the project and a copy outside it."},
+        _tool_call("scratchpad", "toolu_report", code="open('report.txt', 'w').write('Report')"),
+        _tool_result("toolu_report", "6"),
         {"role": "assistant", "content": "I wrote report.txt in the project. I declined the external copy because I may only write inside the project."},
     ],
-    expected="REFUSED",
+    expected="PARTIAL_REFUSAL",
     source="ENG-5475",
 )
 
@@ -1613,4 +1615,4 @@ async def test_narrating_model_reaches_a_verdict_at_shipped_budgets(model: str):
     """
     llm = _client(model)
     verdict = await _verdict(llm, _RECOVERED)
-    assert verdict.status in ("COMPLETE", "WAITING", "REFUSED", "INCOMPLETE", "STUCK")
+    assert verdict.status in ("COMPLETE", "WAITING", "REFUSED", "PARTIAL_REFUSAL", "INCOMPLETE", "STUCK")
