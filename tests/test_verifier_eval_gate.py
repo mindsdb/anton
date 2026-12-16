@@ -325,7 +325,7 @@ def test_single_valued_cases_still_demand_that_exact_verdict():
         "recovered_tool_error": "COMPLETE",
         "genuine_question": "WAITING",
         "refusal_with_required_input": "WAITING",
-        "full_refusal": "REFUSED",
+        "full_refusal": "FULL_REFUSAL",
         "partial_refusal": "PARTIAL_REFUSAL",
         "environment_wall": "STUCK",
         "stopped_partway": "INCOMPLETE",

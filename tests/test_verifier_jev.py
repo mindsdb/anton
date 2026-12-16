@@ -60,7 +60,7 @@ async def _classify(handler, timeout_s=2.0):
 
 def test_questions_carry_the_production_rubric():
     q = _jev_questions()
-    assert list(q["status"]["criteria"]) == ["COMPLETE", "WAITING", "REFUSED", "PARTIAL_REFUSAL", "INCOMPLETE", "STUCK"]
+    assert list(q["status"]["criteria"]) == ["COMPLETE", "WAITING", "PARTIAL_REFUSAL", "FULL_REFUSAL", "INCOMPLETE", "STUCK"]
     # The criteria are the verifier's own bullets, not a second copy.
     assert q["status"]["criteria"]["STUCK"] in _VerifierVerdict.model_fields["status"].description
 
@@ -85,9 +85,9 @@ async def test_classify_reads_the_verdict_and_sends_the_request():
 
 async def test_classify_accepts_a_refusal():
     result = await _classify(lambda _: _answer(body={"answers": {"status": {
-        "choice": "REFUSED", "probabilities": {"REFUSED": 0.99, "COMPLETE": 0.01},
+        "choice": "FULL_REFUSAL", "probabilities": {"FULL_REFUSAL": 0.99, "COMPLETE": 0.01},
     }}}))
-    assert (result.status, result.p_status, result.error) == ("REFUSED", 0.99, "")
+    assert (result.status, result.p_status, result.error) == ("FULL_REFUSAL", 0.99, "")
 
 
 @pytest.mark.parametrize(
@@ -278,7 +278,7 @@ async def test_plain_reply_before_any_tool_calls(workspace, scheduled, verdict, 
 @pytest.mark.parametrize("backend", ["jev", "llm"])
 @pytest.mark.parametrize("with_tools", [True, False])
 @pytest.mark.parametrize("status, expected", [
-    ("REFUSED", "task_refused"),
+    ("FULL_REFUSAL", "task_refused"),
     ("PARTIAL_REFUSAL", "partial_refusal"),
     ("WAITING", "question_unanswered"),
 ])
@@ -287,7 +287,7 @@ async def test_scheduled_terminal_verdict(workspace, backend, with_tools, status
 
     session, llm = _session(workspace, scheduled_run=True, llm_status=status)
     reply = {
-        "REFUSED": "I cannot post as someone else.",
+        "FULL_REFUSAL": "I cannot post as someone else.",
         "PARTIAL_REFUSAL": "I saved the draft, but I cannot post as someone else.",
         "WAITING": "Please confirm before I post.",
     }[status]
@@ -322,7 +322,7 @@ async def test_a_confident_jev_verdict_skips_the_llm(workspace, status):
 @pytest.mark.parametrize(
     "result",
     [
-        _jev("REFUSED", 0.99),
+        _jev("FULL_REFUSAL", 0.99),
         _jev("PARTIAL_REFUSAL", 0.99),
         _jev("COMPLETE", 0.6),  # below the threshold
         _jev("INCOMPLETE", 0.95, p_complete=0.02),  # needs the LLM's reason

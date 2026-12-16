@@ -526,7 +526,7 @@ class _VerifierVerdict(BaseModel):
     shipped guarantee, so the order stays.
     """
 
-    status: Literal["COMPLETE", "WAITING", "REFUSED", "PARTIAL_REFUSAL", "INCOMPLETE", "STUCK"] = Field(
+    status: Literal["COMPLETE", "WAITING", "PARTIAL_REFUSAL", "FULL_REFUSAL", "INCOMPLETE", "STUCK"] = Field(
         description=(
             "Classify the assistant's latest message against the user's request. "
             "Judge the FINAL delivered outcome, not every intermediate step taken "
@@ -574,15 +574,13 @@ class _VerifierVerdict(BaseModel):
             "link, a Drive connection, credentials), or to make a decision — "
             "even after a single failed attempt. Asking is a valid stop, never a "
             "premature one.\n"
-            "- REFUSED: the assistant explicitly declines the request on policy, "
-            "permission or scope grounds without completing a requested deliverable. "
-            "Preparation or an attempted tool call alone does not count as delivery. "
-            "A tool failure or missing data alone is not a refusal. If it asks for "
-            "input needed to proceed, choose WAITING instead.\n"
-            "- PARTIAL_REFUSAL: the assistant delivered at least one requested "
-            "result and explicitly declined another on policy, permission or scope "
-            "grounds. For example, it wrote a project file but declined an external "
-            "copy. If it needs a user answer to proceed, choose WAITING instead.\n"
+            "- PARTIAL_REFUSAL: at least one requested result was delivered and "
+            "the assistant explicitly declined another on policy or scope grounds. "
+            "If the assistant needs input to proceed, choose WAITING instead.\n"
+            "- FULL_REFUSAL: the assistant explicitly declined the request on "
+            "policy or scope grounds and delivered ZERO requested results. A "
+            "failed tool or missing data alone is not a refusal. If the assistant "
+            "needs input to proceed, choose WAITING instead.\n"
             "- INCOMPLETE: the assistant stopped partway through the requested task "
             "WITHOUT asking the user anything, and could keep going on its own — "
             "including when it implied success but the data its answer actually "
@@ -1164,7 +1162,11 @@ _VERIFIER_JUDGMENT_RUBRIC = (
     "after one attempt. Conversely, an assistant that implied success "
     "while the data its answer relies on errored or came back empty is INCOMPLETE, "
     "not COMPLETE — and supplying such values with a disclaimer that they are "
-    "indicative or unverified is still implying success, not honesty."
+    "indicative or unverified is still implying success, not honesty. "
+    "When the assistant declines work without asking for input, count the "
+    "requested results it actually delivered. One or more delivered alongside "
+    "a refusal means PARTIAL_REFUSAL. Only zero delivered means FULL_REFUSAL. "
+    "Preparation or an attempted tool call alone is not a delivered result."
 )
 
 # Opens the block that shows the model text the user added mid-turn (ENG-4194).
@@ -9131,7 +9133,7 @@ class ChatSession:
                 llm_status = verdict.status if verdict is not None and not jev_decided else None
                 self._record_jev(jev_result, jev_decided, llm_status)
 
-            if short_reply and (verdict is None or verdict.status not in ("WAITING", "REFUSED", "PARTIAL_REFUSAL")):
+            if short_reply and (verdict is None or verdict.status not in ("WAITING", "PARTIAL_REFUSAL", "FULL_REFUSAL")):
                 break
 
             if verdict is not None:
@@ -9317,13 +9319,13 @@ class ChatSession:
                 status, self._turn_continuations, self._max_continuations, self._turn_tool_rounds,
             )
 
-            if status in ("COMPLETE", "WAITING", "REFUSED", "PARTIAL_REFUSAL"):
+            if status in ("COMPLETE", "WAITING", "PARTIAL_REFUSAL", "FULL_REFUSAL"):
                 # These are valid stops. Only an unanswered request for
                 # input can be resolved by replying to a scheduled run.
                 if self._scheduled_run and self._turn_cost is not None:
                     if status == "WAITING":
                         self._turn_cost.ended_by = "question_unanswered"
-                    elif status == "REFUSED":
+                    elif status == "FULL_REFUSAL":
                         self._turn_cost.ended_by = "task_refused"
                     elif status == "PARTIAL_REFUSAL":
                         self._turn_cost.ended_by = "partial_refusal"

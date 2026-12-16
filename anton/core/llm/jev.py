@@ -15,7 +15,7 @@ import threading
 import time
 from dataclasses import dataclass
 
-STATUSES = ("COMPLETE", "WAITING", "REFUSED", "PARTIAL_REFUSAL", "INCOMPLETE", "STUCK")
+STATUSES = ("COMPLETE", "WAITING", "PARTIAL_REFUSAL", "FULL_REFUSAL", "INCOMPLETE", "STUCK")
 
 
 @dataclass(frozen=True)
