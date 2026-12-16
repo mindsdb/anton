@@ -34,6 +34,7 @@ import unicodedata
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from anton.core.artifacts.bundle import multi_file_artifacts_enabled
 from anton.core.tools.registry import ToolOutcome
 
 if TYPE_CHECKING:
@@ -250,13 +251,43 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
     kind = artifact.type
     primary = artifact.primary if artifact.primary and (Path(folder) / artifact.primary).is_file() else None
     try:
-        ws = ArtifactWorkspace(folder, kind=kind, primary=primary, sandbox=read_policy)
+        ws = ArtifactWorkspace(
+            folder, kind=kind, primary=primary, sandbox=read_policy,
+            multi_file=multi_file_artifacts_enabled(session),
+        )
     except (OSError, ValueError) as exc:
         yield ToolOutcome(f"Error: `{slug}` cannot be edited this way: {exc}", ok=False, reason="invalid_type")
         return
 
+    # The look of a site the user pointed at (ENG-5524): with multi-file
+    # pages its fonts, logo and backgrounds go into `assets/` first, so the
+    # task can name them; a single-file page gets the site's CSS only (a
+    # file next to it would not load in the preview).
+    style_ref = None
+    style_created: list[str] = []
+    raw_style = tc_input.get("style_reference")
+    if isinstance(raw_style, str) and raw_style.strip():
+        from anton.core.artifacts.style_reference import lookup as lookup_style, render_for_generation
+
+        style_ref = lookup_style(session, raw_style)
+        if style_ref is None:
+            yield ToolOutcome(
+                f"Error: no style reference `{raw_style.strip()[:80]}` in this conversation. Call "
+                "`capture_site_style` with the site's address again, then pass the id it returns.",
+                ok=False, reason="unknown_style_reference")
+            return
+
     await capture_turn_pages(session, store)
     before = await snapshot_cell_artifacts(session=session, store=store)
+    if style_ref is not None:
+        # Staged after the snapshot, so the files count as this edit's own.
+        staged_paths: dict[str, str] = {}
+        if kind == "html-app" and ws.multi_file:
+            from anton.core.tools.generate_artifact.attachments import stage_style_assets
+
+            staging = stage_style_assets(style_ref, Path(folder), policy=read_policy, into_assets=True)
+            staged_paths, style_created = staging.paths, staging.created
+        task = task + "\n\n" + render_for_generation(style_ref, staged_paths, screenshot_attached=False)
     turn_pages = turn_pages_of(session)
     key = PageKey(slug=slug, page=ws.primary or "index.html")
     previous_html = turn_pages.previous(key) if turn_pages is not None else None
@@ -289,16 +320,26 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
     was_failing = isinstance(checks_before, dict) and checks_before.get(key) == "failed"
 
     work = asyncio.ensure_future(editor.edit(task))
+    kept = False
     try:
-        async for line in _run_with_progress(work, queue):
-            yield line
+        try:
+            async for line in _run_with_progress(work, queue):
+                yield line
+        finally:
+            if not work.done():
+                # The turn was abandoned mid-edit: the editor restores its snapshot on cancellation.
+                work.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await work
+        outcome = work.result()
+        kept = outcome.status == "applied"
     finally:
-        if not work.done():
-            # The turn was abandoned mid-edit: the editor restores its snapshot on cancellation.
-            work.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await work
-    outcome = work.result()
+        if style_created and not kept:
+            # Nothing of the edit stayed (rolled back, answered, cancelled,
+            # crashed): neither do the files copied for it.
+            from anton.core.tools.generate_artifact.attachments import remove_created
+
+            remove_created(Path(folder), style_created, policy=read_policy)
 
     with contextlib.suppress(Exception):
         store.rescan_files(slug)
@@ -403,8 +444,11 @@ RENAME_HINT = "To rename an artifact, call `update_artifact(slug, name=...)`"
 EDIT_ARTIFACT_PROMPT = f"""EDITING AN EXISTING ARTIFACT:
 For page edits to a registered artifact (style, label, chart, filter, sort, bug fix, or \
 failed browser check), call `edit_artifact(slug, task)` directly (`slug` may be its \
-name — no `list_artifacts` needed first); do not patch in scratchpad or rebuild with \
-`generate_artifact` unless asked. For figure-verification updates, ALWAYS call \
+name — no `list_artifacts` needed first); do not patch in scratchpad. A whole-page \
+redesign, new structure or "match <site>" is a rebuild: `generate_artifact` with the \
+existing slug and the full request (with `style_reference` from `capture_site_style`); a \
+change to part of a page in a site's look (one slide) is an edit with `style_reference`. For \
+figure-verification updates, ALWAYS call \
 `edit_artifact` to add a visible verification note on the page even if unchanged. \
 Registered artifacts only — never for plain project files (edit those in scratchpad). \
 {RENAME_HINT}; edit_artifact edits the page.
@@ -425,8 +469,9 @@ def _tool():
     return ToolDef(
         name="edit_artifact",
         description=(
-            "Change a registered artifact’s layout or behavior (restyle, relabel, filter/sort/chart, "
-            "verification notes, bug/browser-check fixes). Reads, patches, browser-checks, and "
+            "Change part of a registered artifact (restyle, relabel, filter/sort/chart, "
+            "verification notes, bug/browser-check fixes); not a whole-page redesign. Reads, patches, "
+            "browser-checks, and "
             "rolls back on failure. Registered artifacts only — never plain project files. "
             f"{RENAME_HINT}; this tool edits the page. Cannot fetch or change its data: use the "
             "`refresh-artifact-data` skill."
@@ -436,6 +481,10 @@ def _tool():
             "properties": {
                 "slug": {"type": "string", "description": "Artifact slug or name."},
                 "task": {"type": "string", "description": "Concrete requested changes."},
+                "style_reference": {
+                    "type": "string",
+                    "description": "Id from `capture_site_style` when the change should take a site's look.",
+                },
             },
             "required": ["slug", "task"],
         },
@@ -453,7 +502,8 @@ _GENERATE_EDIT_SENTENCE = (
     "For an EDIT, pass the existing slug instead of name so the existing artifact is updated."
 )
 _GENERATE_EDIT_WITH_EDITOR = (
-    "To change an existing page’s layout or behavior, call edit_artifact instead; pass an existing slug here only to rebuild."
+    "To change part of an existing page, call edit_artifact instead; pass an existing slug here to rebuild "
+    "(a whole-page redesign)."
 )
 
 # (old, new) pairs applied to the system prompt's ARTIFACTS section when

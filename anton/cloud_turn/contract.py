@@ -1019,6 +1019,11 @@ class TurnRequestV1:
     #: Whether the agent's scratchpad offers web_search(); false under zero data
     #: retention. Read like `jev_decisions`.
     web_search: bool = True
+    #: Whether this turn builds HTML artifacts as folders (ENG-5509): the
+    #: host's setting, which sets `multi_file_artifacts` on the turn's
+    #: settings. Anything but a JSON `true` reads as False, so a controller
+    #: that does not forward it keeps single-file pages.
+    multi_file_artifacts: bool = False
     #: The language the user's app is set to, a tag in
     #: `anton.core.llm.ui_locale.UI_LOCALE_NAMES` (en, es, pt-BR, de, fr, it,
     #: ja, ko, zh-CN), which cowork-server read from the app's
@@ -1108,6 +1113,7 @@ class TurnRequestV1:
             jev_decisions=d.get("jev_decisions", True) is True,
             jev_classify=d.get("jev_classify", True) is True,
             web_search=d.get("web_search", True) is True,
+            multi_file_artifacts=d.get("multi_file_artifacts") is True,
             ui_locale=d.get("ui_locale") if isinstance(d.get("ui_locale"), str) else None,
             preview_checks=d.get("preview_checks") is True,
             # Same defensive isinstance check as oauth/trace.

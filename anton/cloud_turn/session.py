@@ -106,6 +106,11 @@ CLOUD_TOOL_ALLOWLIST = frozenset(
         # through its published preview (app_backends_reachable=False below).
         "generate_artifact",
         "edit_artifact",
+        # A website's look for an artifact to follow (ENG-5524): GETs of a
+        # public site through web_fetch's private-address guard, saved into a
+        # host temp folder and then into an artifact folder; no site script
+        # is ever saved. Core registers it wherever the artifact tools are.
+        "capture_site_style",
     }
 )
 
@@ -1107,6 +1112,9 @@ def build_cloud_chat_session(
     if not request.web_search:
         # Zero data retention: the scratchpad offers no web_search().
         settings.scratchpad_web_search = "off"
+    if request.multi_file_artifacts:
+        # The host builds HTML artifacts as folders (ENG-5509).
+        settings.multi_file_artifacts = True
     # The tenant's limits replace anton's own defaults, as the desktop harness
     # overlays them for an in-process turn. Without them a web turn stopped at
     # the defaults whatever the tenant set.

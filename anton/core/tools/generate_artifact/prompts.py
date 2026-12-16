@@ -144,15 +144,35 @@ VISUAL DESIGN (for every HTML file you produce):
   functional states (loading, empty, error and API error messages) and what
   the rules below require: chart subtitles, units, estimated or converted
   notes. The layout rules arrange that content; they never add other content.
-- Dark theme: background #0d1117, text #e6edf3, surface #161b22, lines
-  #30363d, muted text #9da7b3, one accent (#58a6ff unless the request or a
-  brand says otherwise). System sans-serif font stack, generous padding,
-  responsive layout.
+- DIRECTION: decide what kind of page this is before styling it, and let
+  that set the look; `spec.md`'s `Page kind` line, when there is one, says
+  which. A brand, logo, reference site, template or colours the user gives
+  (`spec.md`'s `## Design`) win over every default here.
+  - Dashboard or data tool (people scan and filter numbers): dark by
+    default. Background #0d1117, text #e6edf3, surface #161b22, lines
+    #30363d, muted text #9da7b3, one accent (#58a6ff). Dense and quiet:
+    the data leads.
+  - Report, brief or editorial page (people read it top to bottom): a light
+    paper background, a serif display face over a readable sans, one column
+    of about 72 characters, generous white space, charts set in the prose.
+  - Landing page, product page or website (people are being persuaded):
+    sections that each do one job (hero, proof, how it works, call to
+    action), a change of rhythm and background between them, large display
+    type, a real product visual or demo instead of KPI cards, light unless
+    the brand is dark. Never the dashboard look.
+- LAYOUT SAFETY: text never lands on other text, at any width. Text sits in
+  normal flow (flex or grid) inside boxes that grow with it: no
+  `position: absolute`, fixed `height` or negative margin on a box that
+  holds text (absolute is for decoration, and for overlays with their own
+  opaque background). Never place an element by assuming a heading fits on
+  one line; display type keeps `line-height` at 1.05 or more. A fixed or
+  sticky bar either has an opaque background or the content reserves room
+  for it with padding.
 - STYLING: Tailwind CSS is the recommended way to style the page. Load it
   once in `<head>` via CDN:
   `<script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4.3.3"></script>`
   and use utility classes for layout, spacing, typography and colour
-  (`bg-[#0d1117] text-[#e6edf3]` for the theme). Hand-written CSS in a
+  (`bg-[#0d1117] text-[#e6edf3]` for a dark dashboard). Hand-written CSS in a
   `<style>` block stays allowed wherever utilities fall short — keyframes,
   chart containers, complex selectors — or when the page is too small to
   need a framework. No other CSS or JS library: the two CDN scripts named in
@@ -166,7 +186,9 @@ VISUAL DESIGN (for every HTML file you produce):
   hand-written CSS.
 - ALWAYS use Apache ECharts for interactive charts via CDN:
   `<script src="https://cdn.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js"></script>`
-  Initialise with `echarts.init(dom, 'dark')` and customise background to #0d1117.
+  On a dark page initialise with `echarts.init(dom, 'dark')`; on a light page
+  with `echarts.init(dom)`. Either way a transparent background and the
+  page's own palette and type.
   NEVER use Plotly, matplotlib, or other chart libraries unless explicitly asked.
 """ + GEOGRAPHY_GUIDANCE + "\n" + CRAFT_GUIDANCE + """
 - PREVIEW POLICY: the web app preview runs the page in a sandboxed frame
@@ -279,8 +301,9 @@ _BROWSER_GATE_HTML = """\
   the preview's content security policy blocks, a separate file the page asks
   for (the preview serves only the page itself), a chart, map or canvas that
   stays blank, a loading message that still shows over a view that has
-  drawn (hide or remove it once the view draws), or a page wider than the
-  screen fails the step; a page with no
+  drawn (hide or remove it once the view draws), text drawn over other
+  text (a heading's second line over the subtitle, controls over a footer),
+  or a page wider than the screen fails the step; a page with no
   visible text or elements is a warning. A library the check cannot load
   leaves the page unverified, which does not fail the step. A page with
   many findings gets the first ones listed and a count of more distinct
@@ -289,10 +312,11 @@ _BROWSER_GATE_HTML = """\
 
 _BROWSER_GATE_SERVED = """\
 - Where a headless browser is available, the page is also loaded once from
-  its running backend after the launch: a console error, a crashed renderer
-  or a request for a URL that failed (a missing asset in `static/`, a
-  `fetch()` to a route the backend does not serve) fails the step; a page
-  with no visible text or elements is a warning.\
+  its running backend after the launch: a console error, a crashed
+  renderer, a request for a URL that failed (a missing asset in `static/`,
+  a `fetch()` to a route the backend does not serve) or text drawn over
+  other text fails the step; a page with no visible text or elements is a
+  warning.\
 """
 
 
@@ -1749,7 +1773,13 @@ _TECH_SPEC_CONTENT = (
     "- `## Implementation notes`: component breakdown, state, interaction "
     "details, timings, edge cases, exact UI strings. Terse bullets. Skip what "
     "the frontend's own design rules already decide (theme, fonts, chart "
-    "library); name only what is specific to this artifact."
+    "library); name only what is specific to this artifact.\n"
+    "- `## Design`: first line `Page kind: dashboard | report | landing page "
+    "or website | deck`, which picks the design direction. Then, only when "
+    "the user gave them, the design inputs verbatim: exact colours, font "
+    "names, the logo or asset file path or URL, and each reference site with "
+    "what to reproduce from it (sections in order, layout, type scale, "
+    "colours, button and navigation style). Never invent a brand."
 )
 
 # The API contract (shapes, fields, formats, examples) lives in ONE place —
