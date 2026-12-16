@@ -168,7 +168,7 @@ async def test_a_turn_names_the_models_that_answered_before_it_ends(workspace):
     plan = mock_llm.plan_stream.side_effect
 
     def _answered(**kw):
-        mock_llm.usage_listener.__self__.record_served("planning", "auto", "opus-5-5")
+        mock_llm.served_listener("planning", "auto", "opus-5-5")
         return plan(**kw)
 
     mock_llm.plan_stream = MagicMock(side_effect=_answered)
@@ -185,7 +185,7 @@ async def test_a_cancelled_turn_names_no_answering_model(workspace):
     session = _plain(workspace, mock_llm)
 
     def _answered_then_cancelled(**kw):
-        mock_llm.usage_listener.__self__.record_served("planning", "auto", "opus-5-5")
+        mock_llm.served_listener("planning", "auto", "opus-5-5")
         session._cancel_event.set()
         return plan(**kw)
 

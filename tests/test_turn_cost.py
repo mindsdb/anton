@@ -203,12 +203,28 @@ class TestServedModels:
                            coding_provider=provider, coding_model="auto")
         tc = TurnCost()
         client.usage_listener = tc.add
+        client.served_listener = tc.record_served
 
         await client.code(system="s", messages=[])
         async for _ in client.plan_stream(system="s", messages=[]):
             pass
 
         assert tc.served_calls == [("coding", "auto", "haiku-5-5"), ("planning", "auto", "opus-5-5")]
+
+    @pytest.mark.asyncio
+    async def test_a_wrapped_usage_listener_still_books_the_served_model(self):
+        provider = AsyncMock()
+        provider.complete.return_value = LLMResponse(content="ok", usage=_usage(), model="haiku-5-5")
+        client = LLMClient(planning_provider=provider, planning_model="auto",
+                           coding_provider=provider, coding_model="auto")
+        tc = TurnCost()
+        client.usage_listener = lambda role, model, usage: tc.add(role, model, usage)
+        client.served_listener = tc.record_served
+
+        await client.code(system="s", messages=[])
+
+        assert tc.llm_calls == 1
+        assert tc.served_calls == [("coding", "auto", "haiku-5-5")]
 
     @pytest.mark.asyncio
     async def test_a_response_without_a_model_books_nothing(self):
@@ -218,6 +234,7 @@ class TestServedModels:
                            coding_provider=provider, coding_model="auto")
         tc = TurnCost()
         client.usage_listener = tc.add
+        client.served_listener = tc.record_served
 
         await client.code(system="s", messages=[])
 
