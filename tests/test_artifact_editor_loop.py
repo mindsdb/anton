@@ -738,11 +738,10 @@ async def test_a_header_glued_to_a_separator_is_read_as_the_header(tmp_path):
 
 NEW_PAGE = "<!doctype html>\n<html><head><style>\nh1 { color: teal; }\n</style></head>\n<body><h1>Run 5</h1></body></html>\n"
 
-
-def _replace_page(*, unmarked_from: int) -> str:
-    """A whole-page replacement whose old lines lose their "-" from line UNMARKED_FROM on."""
-    old = [line if n >= unmarked_from else "-" + line for n, line in enumerate(PAGE.splitlines())]
-    return "\n".join(["@index.html", *old, *("+" + line for line in NEW_PAGE.splitlines())]) + "\n"
+# A whole-page replacement whose old lines lose their "-" partway through.
+_OLD = PAGE.splitlines()
+HALF_MARKED = "\n".join(["@index.html", *("-" + line for line in _OLD[:5]), *_OLD[5:],
+                         *("+" + line for line in NEW_PAGE.splitlines())]) + "\n"
 
 
 async def test_old_lines_without_their_minus_are_not_saved_and_the_repair_lands(app, tmp_path):
@@ -752,7 +751,7 @@ async def test_old_lines_without_their_minus_are_not_saved_and_the_repair_lands(
         seen.append((app / "index.html").read_text())
         return reply(diff("@+index.html\n" + NEW_PAGE))
 
-    llm = ScriptedLLM([reply(diff(_replace_page(unmarked_from=5), note="Updated.")), repair])
+    llm = ScriptedLLM([reply(diff(HALF_MARKED, note="Updated.")), repair])
     outcome = await editor(app, llm).edit("refresh the page")
     assert seen == [PAGE]
     told = tool_results(llm.calls[1]["messages"])[-1]
@@ -775,7 +774,7 @@ async def test_a_page_that_loses_its_opening_is_not_saved(app):
 
 async def test_the_sound_files_of_a_patch_that_breaks_a_page_are_saved(app):
     (app / "app.css").write_text("a { color: red; }\n")
-    both = "@app.css\n-a { color: red; }\n+a { color: blue; }\n\n" + _replace_page(unmarked_from=5)
+    both = "@app.css\n-a { color: red; }\n+a { color: blue; }\n\n" + HALF_MARKED
     llm = ScriptedLLM([reply(diff(both)), reply(diff("@+index.html\n" + NEW_PAGE))])
     outcome = await editor(app, llm).edit("refresh")
     assert "Part of the patch applied" in tool_results(llm.calls[1]["messages"])[-1]

@@ -24,7 +24,7 @@ def test_damage_is_named(after, says):
 
 @pytest.mark.parametrize("after", [
     PAGE.replace("red", "blue"),
-    "﻿\n<!-- built by anton -->\n" + PAGE,
+    "\ufeff\n<!-- built by anton -->\n" + PAGE,
     '<?xml version="1.0"?>\n' + PAGE,
     PAGE.replace("<!doctype html>\n", ""),
     PAGE.replace("</body>", "<script>const w = open(); w.document.write('<!doctype html><html><body>print</body></html>');</script></body>"),

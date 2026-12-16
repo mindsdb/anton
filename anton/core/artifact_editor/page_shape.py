@@ -47,7 +47,6 @@ class _Shape(HTMLParser):
             return
         if tag == "html":
             self.roots += 1
-            return
         self._content()
         if tag in _TEXT_ELEMENTS:
             self._text_element = tag
@@ -58,17 +57,14 @@ class _Shape(HTMLParser):
         self._content()
 
     def handle_data(self, data: str) -> None:
-        if data.strip("﻿ \t\r\n\f"):
+        if data.strip("\ufeff \t\r\n\f"):
             self._content()
 
 
-def _shape(text: str) -> _Shape | None:
+def _shape(text: str) -> _Shape:
     shape = _Shape()
-    try:
-        shape.feed(text)
-        shape.close()
-    except (AssertionError, ValueError):  # html.parser on a malformed declaration
-        return None
+    shape.feed(text)
+    shape.close()
     return shape
 
 
@@ -78,12 +74,16 @@ def page_damage(before: str | None, after: str) -> str | None:
     Only damage the edit caused counts: a file that already had it, or that
     was never a whole page (a fragment, a template), can still be edited.
     """
-    new = _shape(after)
-    old = _shape(before) if before and before.strip() else None
-    if new is None or (old is None and before and before.strip()):
+    try:
+        new = _shape(after)
+        if new.pages == 1 and new.opens_as_page:
+            return None
+        old = _shape(before or "")
+    except (AssertionError, ValueError):  # html.parser on a malformed declaration
         return None
-    if new.pages > max(1, old.pages if old else 0):
+    if new.pages > max(1, old.pages):
         return "it would leave a second page in the file: another <!doctype html> or <html> after the first"
-    if not new.opens_as_page and (old.opens_as_page if old else new.pages > 0):
+    # A fragment before and after was never a page.
+    if not new.opens_as_page and not old.content_first and (old.pages or new.pages):
         return "it would leave content before the page starts: the file must open with <!doctype html> or <html>"
     return None

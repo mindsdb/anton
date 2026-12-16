@@ -834,10 +834,11 @@ class ArtifactEditor:
         self._snapshot(list(files))
         self.ws.write(files)
 
-    def _page_damage(self, path: str, text: str) -> str | None:
+    @staticmethod
+    def _page_damage(path: str, before: str | None, after: str) -> str | None:
         if os.path.splitext(path)[1].lower() not in HTML_SUFFIXES:
             return None
-        return page_damage(self._view(path), text)
+        return page_damage(before, after)
 
     def _landed(self, paths: Sequence[str]) -> None:
         self._fit_only.difference_update(paths)
@@ -917,13 +918,15 @@ class ArtifactEditor:
             return _ToolResult(f"The patch was refused; nothing was changed.{budget}\n\n{detail}", ok=False,
                                detail=["refused: " + _clip(refused[0], 100)])
         unreadable: list[str] = []
+        originals: dict[str, str | None] = {}
 
         def read(path: str) -> str | None:
             try:
-                return self.ws.read(path)
+                originals[path] = self.ws.read(path)
             except WorkspaceError as exc:
                 unreadable.append(str(exc))
                 return None
+            return originals[path]
 
         result = apply_patch(edits, read=read)
         if unreadable:
@@ -932,7 +935,7 @@ class ArtifactEditor:
                          detail=detail, placed=[])
             return _ToolResult(f"The patch could not be applied; nothing was changed.{budget}\n\n{detail}", ok=False)
         for path in list(result.written):
-            damage = self._page_damage(path, result.written[path])
+            damage = self._page_damage(path, originals[path], result.written[path])
             if damage:
                 del result.written[path]
                 result.failed[path] = [Diagnosis(path, -1, "broken_page", (
@@ -1121,7 +1124,7 @@ class ArtifactEditor:
                 raise _GiveUp(f"the model returned no content for {path}")
             if not content.strip() and current.strip():
                 raise _GiveUp(f"refusing to empty {path}: the model returned no content for it")
-            damage = self._page_damage(path, content)
+            damage = self._page_damage(path, current, content)
             if damage:
                 raise _GiveUp(f"the rewrite of {path} was not saved, because {damage}")
             try:
