@@ -62,6 +62,7 @@ if TYPE_CHECKING:
 
     from anton.chat_session import ChatSession
     from anton.core.tools.tool_handlers import PageKey
+    from anton.core.artifacts.style_reference import StyleReference
 
 logger = logging.getLogger(__name__)
 
@@ -418,6 +419,7 @@ async def generate(
     primary: str | None = None,
     progress: "asyncio.Queue[str | None] | None" = None,
     attachments: "list[str] | tuple[str, ...]" = (),
+    style_reference: "StyleReference | None" = None,
     previous_page: "tuple[PageKey, str] | None" = None,
     page_lock: "threading.Lock | None" = None,
     abandoned: "threading.Event | None" = None,
@@ -441,6 +443,10 @@ async def generate(
 
     ``attachments`` are absolute paths of files the user attached to the
     conversation (S-01); see `attachments.py` for what happens to each kind.
+
+    ``style_reference`` is the look of a site the user pointed at
+    (`capture_site_style`, ENG-5524): its files go into the artifact and its
+    CSS and screenshot to the builder.
 
     ``previous_page`` is the artifact's main page as the turn found it, which
     each build's browser check is compared with. ``page_lock`` and
@@ -510,6 +516,7 @@ async def generate(
         owned_roots=owned_artifact_roots(session),
     )
     state.attachments = kept
+    state.style_reference = style_reference
     if kept or dropped:
         state.record(
             "attachments", "done" if kept else "skipped",
@@ -534,6 +541,7 @@ async def generate(
     # draining the progress queue, so the two have to be told about each
     # other; the channel is the only thing they share.
     session._artifact_progress = progress
+    result = None
     try:
         from . import fast_static
 
@@ -559,6 +567,11 @@ async def generate(
         raise
     finally:
         session._artifact_progress = None
+        # The site's files the page does not keep (ENG-5524): copies of the
+        # embedded ones, or every one when the run built no page.
+        from . import style
+
+        style.cleanup(state, failed=not isinstance(result, (dict, BrowserCheckFailed)))
     # The one place every ending of the run passes, so none drops a skipped step.
     result = with_skipped_steps(state=state, result=result)
     if isinstance(result, str):

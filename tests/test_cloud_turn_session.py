@@ -820,6 +820,7 @@ def test_the_tool_list_without_extra_tools_has_one_order_and_the_same_bytes_each
     assert [tool["name"] for tool in json.loads(first)] == [
         "scratchpad", "read_image", "read_text_file", "memorize", "recall_skill", "create_skill_draft",
         "create_artifact", "list_artifacts", "update_artifact", "edit_artifact", "generate_artifact",
+        "capture_site_style",
     ]
 
 
@@ -1864,6 +1865,10 @@ def test_no_pod_tool_can_capture_a_credential(tmp_path, monkeypatch):
         # Take an artifact slug or name and free-text request fields: no field a credential is asked for.
         "generate_artifact",
         "edit_artifact",
+        # Takes a public site's address (and a screenshot path): the address
+        # goes to that site only, and nothing keeps its query or credentials
+        # (`style_reference.display_url`); no field asks for a credential.
+        "capture_site_style",
     }
 
 
