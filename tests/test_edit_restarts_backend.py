@@ -206,18 +206,39 @@ async def test_a_repair_that_leaves_the_broken_backend_is_not_a_success(app):
     await app.start()
     outcome = await app.edit(app.session(reply(diff(DOES_NOT_START)), reply(diff(FULLSTACK_COLOR_PATCH))))
     assert outcome.ok is False
-    assert "did not start on the changed code" in outcome.content
+    assert "could not be restarted on the changed code" in outcome.content
     assert "browser check twice" not in outcome.content
     assert (app.folder / "backend.py").read_text() == BACKEND
     assert await asyncio.to_thread(app.answer) == "v1"
 
 
-async def test_an_app_that_takes_longer_than_the_default_to_start_is_restarted(app):
-    slow = BACKEND.replace("import http.server, sys", "import http.server, sys, time\n\ntime.sleep(11)")
-    (app.folder / "backend.py").write_text(slow)
-    await app.start(health_timeout=40)
-    outcome = await app.edit(app.session(reply(diff(V2))))
-    assert outcome.ok is True
+@pytest.mark.parametrize("launched_with, restarted_with", [(10, 60), (90, 90)])
+async def test_the_restart_gives_a_slow_app_time_to_start(app, monkeypatch, launched_with, restarted_with):
+    from anton.core.artifacts import backend_launcher
+
+    allowed = []
+    launch = backend_launcher.launch_artifact_backend
+
+    async def recorded(**kwargs):
+        allowed.append(kwargs["health_timeout"])
+        return await launch(**kwargs)
+
+    monkeypatch.setattr(backend_launcher, "launch_artifact_backend", recorded)
+    await app.start(health_timeout=launched_with)
+    await app.edit(app.session(reply(diff(V2))))
+    assert allowed == [launched_with, restarted_with]
+
+
+async def test_a_repair_in_a_data_file_the_backend_reads_is_tried(app):
+    (app.folder / "static" / "cfg.json").write_text('{"team": 1}')
+    await app.start()
+    reads_config = (
+        '@backend.py\n-ANSWER = "v1"\n+import json, pathlib\n'
+        '+ANSWER = json.loads((pathlib.Path(__file__).parent / "static/cfg.json").read_text())["name"]\n'
+    )
+    fixed = '@static/cfg.json\n-{"team": 1}\n+{"name": "v2"}\n'
+    outcome = await app.edit(app.session(reply(diff(reads_config)), reply(diff(fixed))))
+    assert outcome.ok is True, outcome.content
     assert await asyncio.to_thread(app.answer) == "v2"
 
 

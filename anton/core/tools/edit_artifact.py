@@ -351,7 +351,7 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
         if backend is not None:
             # After a rollback or a cancelled edit too: the app then goes back to its old code.
             # Shielded, so a second cancel does not leave the app stopped.
-            start_error = await asyncio.shield(backend.sync())
+            start_error = await asyncio.shield(backend.sync(retry=False))
 
     with contextlib.suppress(Exception):
         store.rescan_files(slug)
@@ -375,7 +375,7 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
             lines.append(
                 f"The app did not start again on those files, so it may be down. Tell the user. {start_error}")
         if failed_check:
-            failed_at = ("The app did not start on the changed code." if outcome.check.channel == "backend"
+            failed_at = ("The app could not be restarted on the changed code." if outcome.check.channel == "backend"
                          else "The change failed its browser check twice.")
             lines.append(
                 f"{failed_at} Do not call edit_artifact for this page again this "

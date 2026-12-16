@@ -17,8 +17,8 @@ from anton.core.artifacts import backend_record
 
 _log = logging.getLogger(__name__)
 
-# More than the 45 seconds Cowork's preview gives an app, so an edit never stops one the preview could start.
-_START_TIMEOUT_S = 60
+# At least this long, or what the app's own launch allowed. Cowork's preview gives an app 45 seconds.
+_MIN_START_TIMEOUT_S = 60
 
 
 class AppBackend:
@@ -34,22 +34,24 @@ class AppBackend:
         # so an edit that leaves the backend alone never restarts it.
         self._pid_before = self._seen.process.pid if self._seen else None
         self._code_before = backend_record.code_digest(folder, self._seen.script) if self._seen else ""
-        # The code that did not start, and why: it is not tried twice.
+        # The code that did not start, and why.
         self._failed: tuple[str, str] | None = None
         self.restarted = False
 
     def running(self) -> bool:
         return backend_record.find_recorded_process(self._folder) is not None
 
-    async def sync(self) -> str | None:
-        """Restart the app if it was up and does not run the folder's code; the error if it doesn't start."""
+    async def sync(self, *, retry: bool = True) -> str | None:
+        """Restart the app if it was up and does not run the folder's code; the error if it doesn't start.
+
+        Without `retry`, code that already failed to start gives its error again."""
         try:
-            return await self._sync()
+            return await self._sync(retry=retry)
         except Exception as exc:
             _log.warning("restarting the backend of %s failed", self._slug, exc_info=True)
             return f"{type(exc).__name__}: {exc}"
 
-    async def _sync(self) -> str | None:
+    async def _sync(self, *, retry: bool) -> str | None:
         # Looked up each time: the preview may have started the app during the edit.
         found = await asyncio.to_thread(backend_record.find_recorded_process, self._folder)
         self._seen = found or self._seen
@@ -60,7 +62,7 @@ class AppBackend:
             runs = self._code_before if found.process.pid == self._pid_before else found.code
             if runs == code:
                 return None
-        if self._failed is not None and self._failed[0] == code:
+        if not retry and self._failed is not None and self._failed[0] == code:
             return self._failed[1]
         error = await self._start()
         self._failed = None if error is None else (code, error)
@@ -74,7 +76,7 @@ class AppBackend:
             "slug": self._slug,
             "path": self._seen.script,
             "extra_args": list(self._seen.extra_args),
-            "health_timeout": _START_TIMEOUT_S,
+            "health_timeout": max(_MIN_START_TIMEOUT_S, self._seen.health_timeout),
         })
         if outcome.ok:
             return None
