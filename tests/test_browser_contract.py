@@ -39,7 +39,7 @@ from anton.core.browser.models import (
     TabsAnswer,
     WaitFor,
 )
-from anton.core.browser.page import PAGE_TEXT_HEADING, format_page, human_check
+from anton.core.browser.page import PAGE_TEXT_HEADING, STOPPED_LINE, format_page, human_check
 
 FIXTURES = Path(__file__).parent / "fixtures" / "browser_contract"
 ROUTER = "https://app.example.test/browser"
@@ -170,6 +170,13 @@ def test_the_page_fixture_places_elements_in_sections_and_cards():
     # A page without them, from an older host, reads as before.
     month = Page.model_validate(_load("page").examples["a date picker month"].body)
     assert (month.sections, month.cards, month.elements[0].y) == ([], [], None)
+
+
+def test_the_page_fixture_says_when_the_browser_stopped_the_loading():
+    pages = _load("page").examples
+    stopped = Page.model_validate(pages["a page whose loading was stopped"].body)
+    assert STOPPED_LINE in format_page(stopped)
+    assert not Page.model_validate(pages["a page with no check"].body).stopped
 
 
 def test_the_control_fixture_tells_done_by_the_person_from_any_other_agent_record():

@@ -150,6 +150,8 @@ class Page(_Answer):
     grids: list[Grid] = []
     sections: list[Section] = []
     cards: list[CardGroup] = []
+    #: The browser stopped the page's loading so a read could run: parts may be missing.
+    stopped: bool = False
 
 
 class ActionResult(_Answer):

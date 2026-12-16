@@ -22,6 +22,7 @@ from anton.core.browser.page import (
     DETAIL_BYTES,
     PAGE_TEXT_HEADING,
     PERIPHERY_BYTES,
+    STOPPED_LINE,
     format_diff,
     format_page,
     human_check,
@@ -668,6 +669,16 @@ def test_format_diff_names_a_summary_section_whose_control_changed():
     assert diff is not None
     assert diff.split("\n")[-1] == "Below changed: Оценка по отзывам"
     assert "No element changed" not in diff
+
+
+def test_a_page_whose_loading_was_stopped_says_so_in_the_full_page_and_in_both_diffs():
+    stopped = model({**hotels({"id": 4, "role": "button", "name": "Sort: rating"}), "stopped": True})
+    assert format_page(stopped).split("\n")[:3] == ["URL: https://hotels.example/results", "Title: Results", STOPPED_LINE]
+    assert STOPPED_LINE in format_diff(model(HOTELS), stopped)
+    zoned = results_page()
+    zoned_diff = format_diff(model(zoned), model({**zoned, "stopped": True}))
+    assert zoned_diff is not None and zoned_diff.split("\n")[2] == STOPPED_LINE
+    assert STOPPED_LINE not in format_page(model(HOTELS))
 
 
 @pytest.mark.parametrize(("name", "label"), [
