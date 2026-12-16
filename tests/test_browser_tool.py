@@ -918,6 +918,23 @@ async def test_a_scroll_action_runs_as_an_act_scroll_step():
     ]
 
 
+async def test_any_step_named_as_the_action_runs_as_an_act_step():
+    host = FakeHost()
+    session = make_session(host)
+    click = await browser_tool.handle_browser(session, {"action": "click", "element": 2})
+    typed = await browser_tool.handle_browser(session, {"action": "type", "element": 1, "text": "Naples"})
+    nested = await browser_tool.handle_browser(session, {"action": "press", "step": {"element": 1, "key": "Enter"}})
+    went = await browser_tool.handle_browser(session, {"action": "navigate", "url": "https://shop.example/deals"})
+    assert click.ok and click.content.startswith("Done: click [2].")
+    assert typed.ok and nested.ok and went.ok
+    assert host.posted("/action") == [
+        {"action": "click", "element": 2, "include_page": True},
+        {"action": "type", "element": 1, "text": "Naples", "include_page": True},
+        {"action": "press", "element": 1, "key": "Enter", "include_page": True},
+        {"action": "navigate", "url": "https://shop.example/deals", "include_page": True},
+    ]
+
+
 async def test_act_reads_coordinates_as_screenshot_pixels(elicit_answers):
     host = FakeHost()
     session = make_session(host, elicitor=FakeElicitor())

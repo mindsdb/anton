@@ -37,6 +37,7 @@ import json
 import logging
 import re
 import unicodedata
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol
 from urllib.parse import parse_qs, urlparse
@@ -1259,11 +1260,19 @@ async def _do_act(session: "ChatSession", tc_input: dict) -> str | ToolOutcome:
     return f"Done: {_describe(body)}.\n\n{checked or _show(state, page)}"
 
 
-async def _do_scroll(session: "ChatSession", tc_input: dict) -> str | ToolOutcome:
-    """``action=scroll``: the model's shorthand for act with a scroll step."""
-    step = tc_input.get("step") if isinstance(tc_input.get("step"), dict) else {}
-    fields = {key: tc_input[key] for key in ("direction", "amount", "element") if key in tc_input}
-    return await _do_act(session, {"step": {"direction": "down", **fields, **step, "action": "scroll"}})
+def _step_alias(action: str) -> Callable[["ChatSession", dict], Awaitable[str | ToolOutcome]]:
+    """``action=click`` and the like: the model's shorthand for act with that
+    step, its fields at the top level or in ``step``."""
+
+    async def run(session: "ChatSession", tc_input: dict) -> str | ToolOutcome:
+        nested = tc_input.get("step") if isinstance(tc_input.get("step"), dict) else {}
+        fields = {key: value for key, value in tc_input.items() if key not in ("action", "step")}
+        step = {**fields, **nested, "action": action}
+        if action == "scroll":
+            step.setdefault("direction", "down")
+        return await _do_act(session, {"step": step})
+
+    return run
 
 
 async def _do_screenshot(session: "ChatSession", tc_input: dict):
@@ -1881,8 +1890,8 @@ _HANDLERS = {
     "run": _do_run,
     "page": _do_page,
     "act": _do_act,
-    # Not in ACTIONS: an alias the model reaches for, never offered.
-    "scroll": _do_scroll,
+    # Not in ACTIONS: aliases the model reaches for, never offered.
+    **{step: _step_alias(step) for step in STEP_ACTIONS},
     "screenshot": _do_screenshot,
     "hand_to_user": _do_hand_to_user,
     "note_login": _do_note_login,
