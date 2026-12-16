@@ -105,6 +105,7 @@ from anton.core.llm.provider import (
     StreamTaskProgress,
     StreamTextDelta,
     StreamToolResult,
+    StreamServedModels,
     StreamTurnEnded,
     StructuredOutputError,
     TokenLimitExceeded,
@@ -7501,6 +7502,9 @@ class ChatSession:
                 _BACKGROUND_MARKERS.add(marker)
                 marker.add_done_callback(_BACKGROUND_MARKERS.discard)
 
+        # The models that answered, so a host can name the one behind a router (ENG-5543).
+        if _turn_cost_books.served_calls and _turn_cost_books.ended_by not in ("cancelled", "error"):
+            yield StreamServedModels(calls=tuple(_turn_cost_books.served_calls))
         # The books are closed, so ended_by is final. A clean exit can still book
         # "cancelled" (the CLI's cancel flag); that is a Stop, not a hand-back.
         if _turn_cost_books.ended_by not in ("completed", "cancelled", "error"):

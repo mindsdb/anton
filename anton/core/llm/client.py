@@ -301,7 +301,7 @@ class LLMClient:
             except Exception:
                 pass  # a cleanup-only failure must not break shutdown; cancellation propagates
 
-    def _notify_usage(self, role: str, model: str, usage, listener=None) -> None:
+    def _notify_usage(self, role: str, model: str, usage, listener=None, *, response=None) -> None:
         """Report one call's usage to the turn-cost accumulator.
 
         ``listener`` must be the reference captured when the call was ISSUED,
@@ -322,6 +322,14 @@ class LLMClient:
             logging.getLogger(__name__).warning(
                 "usage_listener raised — turn cost undercounted", exc_info=True
             )
+        # The answering model, on the books that captured the listener (ENG-5543).
+        served = getattr(response, "model", None)
+        record = getattr(getattr(listener, "__self__", None), "record_served", None)
+        if callable(record) and isinstance(served, str) and served.strip():
+            try:
+                record(role, model, served.strip())
+            except Exception:
+                logging.getLogger(__name__).warning("record_served raised", exc_info=True)
 
     def _idle_timeout_for(self, *, max_tokens: int) -> float | None:
         """The idle deadline for one call with this output budget, or None for none.
@@ -502,7 +510,7 @@ class LLMClient:
             model=model,
             max_tokens=budget,
         )
-        self._notify_usage("planning", model, response.usage, listener)
+        self._notify_usage("planning", model, response.usage, listener, response=response)
         self._record_served_unless_routed(response)
         return response
 
@@ -546,7 +554,7 @@ class LLMClient:
         async with contextlib.aclosing(events):
             async for event in events:
                 if isinstance(event, StreamComplete):
-                    self._notify_usage("planning", model, event.response.usage, listener)
+                    self._notify_usage("planning", model, event.response.usage, listener, response=event.response)
                     if not routed:
                         self._record_served(event.response)
                 yield event
@@ -738,7 +746,7 @@ class LLMClient:
             model=model,
             max_tokens=budget,
         )
-        self._notify_usage("coding", model, response.usage, listener)
+        self._notify_usage("coding", model, response.usage, listener, response=response)
         return response
 
     async def code_stream(
@@ -777,7 +785,7 @@ class LLMClient:
         async with contextlib.aclosing(events):
             async for event in events:
                 if isinstance(event, StreamComplete):
-                    self._notify_usage("coding", model, event.response.usage, listener)
+                    self._notify_usage("coding", model, event.response.usage, listener, response=event.response)
                 yield event
 
     async def _summarize_streamed(
@@ -858,7 +866,7 @@ class LLMClient:
                     curve = _SUMMARIZE_STREAM_BACKOFF_S * (attempt + 1)
                     # A hint is a floor on the wait, never a replacement for the curve.
                     await asyncio.sleep(max(float(hint), curve) if hint and hint > 0 else curve)
-            self._notify_usage("router", self._router_model, response.usage, listener)
+            self._notify_usage("router", self._router_model, response.usage, listener, response=response)
             return response
 
         response = await self._guarded_call(
@@ -875,7 +883,7 @@ class LLMClient:
             model=self._router_model,
             max_tokens=budget,
         )
-        self._notify_usage("router", self._router_model, response.usage, listener)
+        self._notify_usage("router", self._router_model, response.usage, listener, response=response)
         return response
 
     async def route(
@@ -906,7 +914,7 @@ class LLMClient:
             model=self._router_model,
             max_tokens=budget,
         )
-        self._notify_usage(self._router_auth_role, self._router_model, response.usage, listener)
+        self._notify_usage(self._router_auth_role, self._router_model, response.usage, listener, response=response)
         return response
 
     async def _generate_object_with(
@@ -969,7 +977,7 @@ class LLMClient:
             # three roles), and inference collapsed every generate_object_code
             # call — verifier verdicts, compaction, identity extraction — into
             # `planning`, defeating the split this exists to provide (#309 review).
-            self._notify_usage(role, model, response.usage, listener)
+            self._notify_usage(role, model, response.usage, listener, response=response)
             return response
 
         response = await send_structured(

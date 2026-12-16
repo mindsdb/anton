@@ -28,6 +28,7 @@ from tests.test_turn_cost_terminals import (
 from anton.core.llm.provider import (
     LLMResponse,
     StreamComplete,
+    StreamServedModels,
     StreamTaskProgress,
     StreamTextDelta,
     StreamTurnEnded,
@@ -158,6 +159,27 @@ async def test_completed_turn_sends_no_reason(workspace):
     events, booked = await _drain(_completed(workspace))
     assert booked == "completed"
     assert not any(isinstance(e, StreamTurnEnded) for e in events)
+
+
+async def test_a_turn_names_the_models_that_answered_before_it_ends(workspace):
+    # ENG-5543: the books the client fills reach the host as one event.
+    mock_llm = _verdict_llm("COMPLETE")
+    plan = mock_llm.plan_stream.side_effect
+
+    def _answered(**kw):
+        mock_llm.usage_listener.__self__.record_served("planning", "auto", "opus-5-5")
+        return plan(**kw)
+
+    mock_llm.plan_stream = MagicMock(side_effect=_answered)
+    events, booked = await _drain(_plain(workspace, mock_llm))
+    assert booked == "completed"
+    served = [e for e in events if isinstance(e, StreamServedModels)]
+    assert served == [StreamServedModels(calls=(("planning", "auto", "opus-5-5"),))]
+
+
+async def test_a_turn_with_no_answering_model_sends_none(workspace):
+    events, _ = await _drain(_completed(workspace))
+    assert not any(isinstance(e, StreamServedModels) for e in events)
 
 
 async def test_failed_turn_sends_no_reason(workspace):
