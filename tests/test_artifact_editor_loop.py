@@ -732,3 +732,63 @@ async def test_a_header_glued_to_a_separator_is_read_as_the_header(tmp_path):
     llm = ScriptedLLM([reply(diff(patch))])
     outcome = await editor(folder, llm, kind="fullstack-stateless-app").edit("navy")
     assert outcome.status == "applied" and outcome.model_calls == 1
+
+
+# ── an edit that would break the page ────────────────────────────────
+
+NEW_PAGE = "<!doctype html>\n<html><head><style>\nh1 { color: teal; }\n</style></head>\n<body><h1>Run 5</h1></body></html>\n"
+
+
+def _replace_page(*, unmarked_from: int) -> str:
+    """A whole-page replacement whose old lines lose their "-" from line UNMARKED_FROM on."""
+    old = [line if n >= unmarked_from else "-" + line for n, line in enumerate(PAGE.splitlines())]
+    return "\n".join(["@index.html", *old, *("+" + line for line in NEW_PAGE.splitlines())]) + "\n"
+
+
+async def test_old_lines_without_their_minus_are_not_saved_and_the_repair_lands(app, tmp_path):
+    seen: list[str] = []
+
+    def repair(messages):
+        seen.append((app / "index.html").read_text())
+        return reply(diff("@+index.html\n" + NEW_PAGE))
+
+    llm = ScriptedLLM([reply(diff(_replace_page(unmarked_from=5), note="Updated.")), repair])
+    outcome = await editor(app, llm).edit("refresh the page")
+    assert seen == [PAGE]
+    told = tool_results(llm.calls[1]["messages"])[-1]
+    assert "Nothing was changed" in told and "before the page starts" in told and "'-'" in told
+    assert outcome.status == "applied" and outcome.reply != "Updated."
+    assert (app / "index.html").read_text() == NEW_PAGE
+    [rejected] = [r for r in records(tmp_path) if r["kind"] == "patch_rejected"]
+    assert [r["kind"] for r in rejected["reasons"]] == ["broken_page"]
+
+
+async def test_a_page_that_loses_its_opening_is_not_saved(app):
+    cut_head = "@index.html\n" + "".join(f"-{line}\n" for line in PAGE.splitlines()[:5])
+    llm = ScriptedLLM([reply(diff(cut_head, note="Updated.")), reply(text="I could not do it.", stop="stop"),
+                       reply(text="{}", stop="stop")])
+    outcome = await editor(app, llm).edit("drop the title")
+    assert "before the page starts" in tool_results(llm.calls[1]["messages"])[-1]
+    assert outcome.status != "applied"
+    assert (app / "index.html").read_text() == PAGE
+
+
+async def test_the_sound_files_of_a_patch_that_breaks_a_page_are_saved(app):
+    (app / "app.css").write_text("a { color: red; }\n")
+    both = "@app.css\n-a { color: red; }\n+a { color: blue; }\n\n" + _replace_page(unmarked_from=5)
+    llm = ScriptedLLM([reply(diff(both)), reply(diff("@+index.html\n" + NEW_PAGE))])
+    outcome = await editor(app, llm).edit("refresh")
+    assert "Part of the patch applied" in tool_results(llm.calls[1]["messages"])[-1]
+    assert outcome.status == "applied" and set(outcome.files) == {"app.css", "index.html"}
+    assert (app / "app.css").read_text() == "a { color: blue; }\n"
+
+
+async def test_a_whole_file_rewrite_holding_two_pages_is_restored(app):
+    llm = ScriptedLLM([
+        *[reply(diff(BAD_PATCH)) for _ in range(QUOTA["apply_diff"])],
+        reply(text="I could not place the edit.", stop="stop"),
+        reply(text=json.dumps({"summary": "Updated.", "content": PAGE + NEW_PAGE}), stop="stop"),
+    ])
+    outcome = await editor(app, llm).edit("refresh")
+    assert outcome.status == "restored" and "second page" in outcome.error
+    assert (app / "index.html").read_text() == PAGE

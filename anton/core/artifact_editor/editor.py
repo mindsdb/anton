@@ -52,9 +52,10 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from anton.core.artifact_editor import prompts
 from anton.core.artifact_editor.checkers import CheckResult, Checker
-from anton.core.artifact_editor.patch import PatchParseError, apply_patch, parse_patch
+from anton.core.artifact_editor.page_shape import page_damage
+from anton.core.artifact_editor.patch import Diagnosis, PatchParseError, apply_patch, parse_patch
 from anton.core.artifact_editor.records import EditRecord
-from anton.core.artifact_editor.workspace import ArtifactWorkspace, Snapshot, WorkspaceError
+from anton.core.artifact_editor.workspace import HTML_SUFFIXES, ArtifactWorkspace, Snapshot, WorkspaceError
 
 if TYPE_CHECKING:
     from anton.core.llm.provider import LLMResponse, ToolCall
@@ -833,6 +834,11 @@ class ArtifactEditor:
         self._snapshot(list(files))
         self.ws.write(files)
 
+    def _page_damage(self, path: str, text: str) -> str | None:
+        if os.path.splitext(path)[1].lower() not in HTML_SUFFIXES:
+            return None
+        return page_damage(self._view(path), text)
+
     def _landed(self, paths: Sequence[str]) -> None:
         self._fit_only.difference_update(paths)
         for path in paths:
@@ -925,6 +931,13 @@ class ArtifactEditor:
             self._reject(patch, paths, reasons=[{"kind": "unreadable", "message": u} for u in unreadable],
                          detail=detail, placed=[])
             return _ToolResult(f"The patch could not be applied; nothing was changed.{budget}\n\n{detail}", ok=False)
+        for path in list(result.written):
+            damage = self._page_damage(path, result.written[path])
+            if damage:
+                del result.written[path]
+                result.failed[path] = [Diagnosis(path, -1, "broken_page", (
+                    f"this patch was not saved, because {damage}. A line without a prefix is kept, not removed: "
+                    f"start every old line with '-', or use @+{path} followed by the whole new page."))]
         written = dict(result.written)
         if written:
             try:
@@ -981,7 +994,6 @@ class ArtifactEditor:
         edit, so a failed edit puts it back with the rest.
         """
         from anton.core.artifacts.deck_fit import has_deck_fit, looks_like_deck, settle_deck_fit
-        from anton.core.artifact_editor.workspace import HTML_SUFFIXES
 
         primary = getattr(self.ws, "primary", None)
         paths = [p for p in dict.fromkeys([*self.applied, *([primary] if primary else [])])
@@ -1109,6 +1121,9 @@ class ArtifactEditor:
                 raise _GiveUp(f"the model returned no content for {path}")
             if not content.strip() and current.strip():
                 raise _GiveUp(f"refusing to empty {path}: the model returned no content for it")
+            damage = self._page_damage(path, content)
+            if damage:
+                raise _GiveUp(f"the rewrite of {path} was not saved, because {damage}")
             try:
                 await asyncio.to_thread(self._write, {path: content})
             except WorkspaceError as exc:
