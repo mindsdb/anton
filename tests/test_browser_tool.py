@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from types import SimpleNamespace
 
 import httpx2 as httpx
@@ -17,7 +18,9 @@ from anton.core.browser.client import BrowserClient
 from anton.core.browser.config import BrowserConfig, DecisionsProxy, DecisionsTarget
 from anton.core.browser.models import Page
 from anton.core.browser.page import (
+    DETAIL_BYTES,
     PAGE_TEXT_HEADING,
+    PERIPHERY_BYTES,
     format_diff,
     format_page,
     human_check,
@@ -457,7 +460,7 @@ def test_format_diff_lists_only_what_changed_and_leads_with_the_url_count_and_sc
     after = hotels({"id": 4, "role": "button", "name": "Sort: rating"}, scroll={"y": 0, "height": 2600, "viewport": 800})
     text = format_diff(model(HOTELS), model(after))
     assert text.startswith("URL: https://hotels.example/results\nTitle: Results\n2 more elements not visible")
-    assert "Scrolled to screen 1 of 4; scroll for more with" in text
+    assert "At the top of the page (screen 1 of 4); scroll for more with" in text
     assert 'Changed:\n[4] button "Sort: rating" (was "Sort: price")' in text
     assert "Hotel Sol" not in text and "Destination" not in text
     # The text didn't change, so it isn't sent again.
@@ -535,6 +538,127 @@ def month_page(first_id: int, month: str, *, controls: int = 1, checked: tuple[i
         "url": "https://hotels.example/", "title": "Find a stay", "elements": [*others, *days],
         "grids": [{"id": 1, "label": month, "columns": ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]}],
     }
+
+
+# ---- Zones ---------------------------------------------------------------
+
+VIEWPORT = 768
+#: Booking's results page as measured: filter groups down the sidebar, hotel
+#: cards down the main column, "Оценка по отзывам" about 2 screens below.
+FILTER_GROUPS = [
+    (1, "Популярные фильтры", 800, 8), (2, "Правила бронирования", 1000, 1), (3, "Питание", 1100, 2),
+    (4, "Тип размещения", 1200, 15), (5, "Удобства", 1760, 10), (6, "Удобства в номере", 2030, 10),
+    (7, "Оценка по отзывам", 2280, 4),
+]
+
+
+def results_page(*, screen_links: int = 80, cards: int = 20) -> dict:
+    """A results page from a host that says where each off-screen element is."""
+    screen = [{"id": n, "role": "link", "name": f"Ссылка на карточку отеля номер {n} в центре"} for n in range(1, screen_links + 1)]
+    filters, next_id = [], 200
+    for section, _title, y, count in FILTER_GROUPS:
+        for n in range(count):
+            name = f"{_title} {n + 1}: {100 + n} вариантов жилья"
+            if section == 7:
+                name = ["Превосходно: 9+: 2117 вариантов жилья", "Очень хорошо: 8+: 369 вариантов жилья",
+                        "Хорошо: 7+: 512 вариантов жилья", "Удовлетворительно: 6+: 600 вариантов жилья"][n]
+            filters.append({"id": next_id, "role": "checkbox", "name": name, "checked": section == 7 and n == 1,
+                            "offscreen": True, "y": y + 30 * n, "section": section})
+            next_id += 1
+    hotels = []
+    for item in range(cards):
+        y = VIEWPORT + 40 + item * 300
+        place = {"offscreen": True, "y": y, "section": 9, "card": {"group": 1, "item": item}}
+        hotels += [
+            {"id": 500 + 3 * item, "role": "link", "name": f"Отель {item + 1}", **place},
+            {"id": 501 + 3 * item, "role": "checkbox", "name": "Сравнить", "checked": False, **place},
+            {"id": 502 + 3 * item, "role": "button", "name": "Показать на карте", **place},
+        ]
+    return {
+        "url": "https://hotels.example/results", "title": "Результаты",
+        "scroll": {"y": 0, "height": 10000, "viewport": VIEWPORT},
+        "elements": [*screen, *filters, *hotels],
+        "sections": [
+            {"id": 9, "title": "Результаты поиска", "y": 0},
+            *({"id": section, "title": title, "y": y} for section, title, y, _count in FILTER_GROUPS),
+            {"id": 10, "title": "Отзывы гостей", "y": 9000}, {"id": 11, "title": "Похожие объекты", "y": 9500},
+        ],
+        "cards": [{"group": 1, "titles": [f"Отель {n + 1}" for n in range(cards)], "section": 9}],
+    }
+
+
+def _block(text: str, heading: str) -> str:
+    lines = text.split("\n")
+    start = next(i for i, line in enumerate(lines) if line.startswith(heading))
+    end = next((i for i in range(start + 1, len(lines)) if not lines[i].startswith("  ")), len(lines))
+    return "\n".join(lines[start:end])
+
+
+def test_format_page_numbers_a_filter_two_screens_down_with_its_state_within_the_summary_budget():
+    text = format_page(model(results_page()))
+    below = _block(text, "Below (")
+    assert "[246] Превосходно: 9+, [247] Очень хорошо: 8+ (checked)" in below
+    assert len(below.encode()) + 1 <= PERIPHERY_BYTES
+    # Four filters a section, the rest counted.
+    assert "  Тип размещения: [211] Тип размещения 1, [212]" in below
+    assert "11 more" in below
+    assert "Further below: Отзывы гостей, Похожие объекты" in text
+
+
+def test_format_page_sums_up_cards_in_one_line_with_no_numbers():
+    text = format_page(model(results_page()))
+    assert '  Результаты поиска: 20 cards (Отель 1, Отель 2, Отель 3, Отель 4, Отель 5, …), "Сравнить" ×20, "Показать на карте" ×20' in text
+    assert "[501]" not in text
+
+
+def test_format_page_lists_a_screen_over_the_detail_budget_in_full_and_no_more():
+    page = results_page()
+    screen_lines = [f'[{n}] link "Ссылка на карточку отеля номер {n} в центре"' for n in range(1, 81)]
+    assert sum(len(line.encode()) + 1 for line in screen_lines) > DETAIL_BYTES
+    text = format_page(model(page))
+    assert all(line in text for line in screen_lines)
+    assert "--- end of screen ---" not in text
+
+
+def test_format_page_lists_a_small_screen_with_more_around_it_between_markers():
+    page = results_page(screen_links=3, cards=2)
+    page["elements"].append({"id": 900, "role": "button", "name": "Back to top", "offscreen": True, "y": -200, "section": 9})
+    text = format_page(model(page))
+    lines = text.split("\n")
+    assert lines.index("--- start of screen ---") == lines.index('[900] button "Back to top"') + 1
+    end = lines.index("--- end of screen ---")
+    assert lines[end - 1] == '[3] link "Ссылка на карточку отеля номер 3 в центре"'
+    # Past the screen in full, without "(offscreen)": the markers say it.
+    assert lines[end + 1] == '[200] checkbox "Популярные фильтры 1: 100 вариантов жилья" (unchecked)'
+    assert "(offscreen)" not in text
+
+
+@pytest.mark.parametrize(("name", "label"), [
+    ("Превосходно: 9+: 283 варианта жилья", "Превосходно: 9+"),
+    ("Спальни: 2", "Спальни: 2"),
+    ("3+", "3+"),
+    ("Breakfast included: 57 stays", "Breakfast included"),
+    ("Free cancellation without prepayment for every room", "Free cancellation…"),
+])
+def test_a_summary_label_drops_a_trailing_count_and_keeps_a_number_that_is_the_label(name, label):
+    page = results_page(screen_links=80, cards=0)
+    page["elements"].append({"id": 990, "role": "checkbox", "name": name, "checked": False, "offscreen": True, "y": 790, "section": 1})
+    assert re.search(rf"\[990\] {re.escape(label)}(,|\n)", format_page(model(page)))
+
+
+def test_format_page_takes_a_section_it_does_not_know_as_other():
+    page = results_page(screen_links=80, cards=0)
+    page["elements"].append({"id": 990, "role": "checkbox", "name": "Pets", "checked": False, "offscreen": True, "y": 790, "section": 42})
+    assert "  Other: [990] Pets\n" in format_page(model(page))
+
+
+def test_format_page_keeps_the_old_list_for_a_host_that_says_nothing_of_where_elements_are():
+    page = {"url": "https://shop.example/", "title": "Shop", "scroll": {"y": 0, "height": 2000, "viewport": 800},
+            "elements": [{"id": 1, "role": "button", "name": "Buy"}, {"id": 2, "role": "link", "name": "Help", "offscreen": True}]}
+    text = format_page(model(page))
+    assert '[1] button "Buy"' in text
+    assert "Help" not in text
+    assert "1 more element not visible (off screen, covered, or scrolled out of a panel)" in text
 
 
 def test_format_page_draws_a_grid_of_cells_with_their_shared_states():

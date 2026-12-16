@@ -7,7 +7,7 @@ import json
 import math
 import re
 
-from anton.core.browser.models import Element, Grid, Page, Scroll
+from anton.core.browser.models import Element, Grid, Page, Scroll, Section
 
 #: Jev picks a target from at most this many elements: a choice over hundreds
 #: of options is past what one question should carry.
@@ -127,6 +127,8 @@ def _scroll_line(scroll: Scroll | None) -> str:
     if scroll is None or scroll.viewport <= 0 or scroll.height <= scroll.viewport:
         return ""
     screens = math.ceil(scroll.height / scroll.viewport)
+    if scroll.y <= 0:
+        return f"At the top of the page (screen 1 of {screens}); scroll for more with {_scroll_call('down')}."
     if scroll.y + scroll.viewport >= scroll.height:
         return f"Scrolled to screen {screens} of {screens}, the bottom; scroll back with {_scroll_call('up')}."
     screen = min(scroll.y // scroll.viewport + 1, screens)
@@ -214,14 +216,270 @@ def _element_lines(page: Page, elements: list[Element]) -> list[str]:
     return lines
 
 
+# ---- Zones -------------------------------------------------------------------
+# From a host that says where off-screen elements are (``Element.y``), the model
+# reads the screen in full, then more of the page around it in full while the
+# detail budget lasts (below first), then a numbered summary of the controls
+# further out, then only the names of the sections past that.
+
+#: Bytes (UTF-8) of element lines past the screen in full detail. The screen
+#: is always listed whole; on a normal window it alone is about this much.
+DETAIL_BYTES = 6 * 1024
+#: Bytes of each summary block, above and below.
+PERIPHERY_BYTES = 1536
+#: Bytes of each "Further" line of section names.
+FURTHER_BYTES = 300
+#: Numbered controls per section in a summary block.
+SECTION_CONTROLS = 4
+#: Other buttons and links named per section in a summary block.
+SECTION_NAMES = 3
+#: Card titles in a card group's summary line.
+CARD_TITLES = 5
+#: A summary label is cut near this many characters.
+LABEL_CHARS = 25
+#: A value shown in a summary block is cut at this many characters.
+VALUE_CHARS = 20
+CONTROL_ROLES = frozenset({
+    "checkbox", "radio", "switch", "combobox", "listbox", "textbox", "searchbox", "slider", "spinbutton",
+})
+#: A count after a label: ": 282 варианта жилья", ": 57 stays".
+_TRAILING_COUNT = re.compile(r":\s*\d[\d\s.,]*\s+[^\d:]+$")
+
+
+def _size(lines: list[str]) -> int:
+    return sum(len(line.encode()) + 1 for line in lines)
+
+
+def _has_zones(page: Page) -> bool:
+    """Whether the host says where its off-screen elements are."""
+    return _on_screen_first(page.elements) and any(el.y is not None for el in page.elements if el.offscreen)
+
+
+def _side(el: Element, viewport: int) -> str:
+    """"below" or "above" the screen for an off-screen element, "" for one in
+    no zone: covered on the screen, scrolled out of a panel, off to a side."""
+    if not el.offscreen or el.y is None:
+        return ""
+    if el.y >= viewport:
+        return "below"
+    return "above" if el.y < 0 else ""
+
+
+def _label(name: str) -> str:
+    """A summary label: the name without a trailing count, cut at a word."""
+    label = _TRAILING_COUNT.sub("", name).strip() or name.strip()
+    if len(label) <= LABEL_CHARS:
+        return label
+    cut = label[:LABEL_CHARS].rsplit(" ", 1)[0] or label[:LABEL_CHARS]
+    return cut.rstrip(" ,:;–-") + "…"
+
+
+def _control_item(el: Element) -> str:
+    """``[111] Очень хорошо: 8+ (checked)``: a numbered control with its state.
+    Unchecked is left unsaid: a summary of 40 filters is shorter without it."""
+    item = f"[{el.id}] {_label(el.name)}"
+    if el.value and not el.secret:
+        value = el.value if len(el.value) <= VALUE_CHARS else el.value[:VALUE_CHARS] + "…"
+        item += f" value={json.dumps(value, ensure_ascii=False)}"
+    if el.checked:
+        item += " (checked)"
+    if el.disabled:
+        item += " (disabled)"
+    return item
+
+
+def _repeats(elements: list[Element]) -> tuple[list[str], set[int]]:
+    """``"Сравнить" ×20`` for a name on more than 2 of ``elements``, and the
+    ids it covers."""
+    counts: dict[str, list[int]] = {}
+    for el in elements:
+        if el.name:
+            counts.setdefault(el.name, []).append(el.id)
+    items, covered = [], set()
+    for name, ids in counts.items():
+        if len(ids) > 2:
+            items.append(f"{json.dumps(_label(name), ensure_ascii=False)} ×{len(ids)}")
+            covered.update(ids)
+    return items, covered
+
+
+def _section_line(title: str, elements: list[Element]) -> str:
+    """A section's summary: its nearest controls numbered, repeated names
+    counted, a few other names, and how many more."""
+    repeated, covered = _repeats(elements)
+    rest = [el for el in elements if el.id not in covered]
+    controls = [el for el in rest if el.role in CONTROL_ROLES]
+    others = [el for el in rest if el.role not in CONTROL_ROLES and el.name]
+    items = [_control_item(el) for el in controls[:SECTION_CONTROLS]]
+    items += repeated
+    items += [json.dumps(_label(el.name), ensure_ascii=False) for el in others[:SECTION_NAMES]]
+    more = len(controls[SECTION_CONTROLS:]) + len(others[SECTION_NAMES:]) + sum(1 for el in rest if el.role not in CONTROL_ROLES and not el.name)
+    if more:
+        items.append(f"{more} more")
+    return f"  {title}: " + ", ".join(items)
+
+
+def _card_line(title: str, titles: list[str], elements: list[Element]) -> str:
+    """A card group's summary: how many cards, a few titles, repeated names."""
+    items = sorted({el.card.item for el in elements if el.card is not None})
+    named = [titles[i] for i in items if i < len(titles) and titles[i]][:CARD_TITLES]
+    more = ", …" if len(items) > len(named) else ""
+    line = f"  {title}: {len(items)} cards"
+    if named:
+        line += " (" + ", ".join(named) + more + ")"
+    repeated, _ = _repeats(elements)
+    return line + "".join(f", {item}" for item in repeated)
+
+
+class _Block:
+    """One summary line: a section's or a card group's elements."""
+
+    def __init__(self, section: int | None, line: str, elements: list[Element]):
+        self.section = section
+        self.line = line
+        self.elements = elements
+
+
+def _blocks(page: Page, elements: list[Element]) -> list[_Block]:
+    """Summary lines for ``elements`` (nearest the zone first), one per section
+    or card group, in the order they are first met."""
+    sections = {section.id: section for section in page.sections}
+    groups = {group.group: group for group in page.cards}
+    order: list[tuple[str, int | None]] = []
+    members: dict[tuple[str, int | None], list[Element]] = {}
+    for el in elements:
+        if el.card is not None and el.card.group in groups:
+            key = ("card", el.card.group)
+        else:
+            key = ("section", el.section if el.section in sections else None)
+        if key not in members:
+            members[key] = []
+            order.append(key)
+        members[key].append(el)
+    blocks = []
+    for kind, ref in order:
+        if kind == "card":
+            group = groups[ref]
+            section = sections.get(group.section) if group.section is not None else None
+            title = section.title if section and section.title else "Cards"
+            blocks.append(_Block(group.section, _card_line(title, group.titles, members[(kind, ref)]), members[(kind, ref)]))
+        else:
+            section = sections.get(ref) if ref is not None else None
+            title = section.title if section and section.title else "Other"
+            blocks.append(_Block(ref, _section_line(title, members[(kind, ref)]), members[(kind, ref)]))
+    return blocks
+
+
+def _fit(blocks: list[_Block], budget: int) -> list[_Block]:
+    """The blocks nearest the zone that fit in ``budget`` bytes."""
+    kept: list[_Block] = []
+    used = 0
+    for block in blocks:
+        cost = len(block.line.encode()) + 1
+        if used + cost > budget:
+            break
+        kept.append(block)
+        used += cost
+    return kept
+
+
+def _further(label: str, sections: list[Section]) -> list[str]:
+    """``Further below: Отзывы гостей, Похожие объекты``, cut at FURTHER_BYTES."""
+    titles = [section.title for section in sections if section.title]
+    if not titles:
+        return []
+    line = f"{label}: "
+    for index, title in enumerate(titles):
+        part = title if index == 0 else f", {title}"
+        if len((line + part).encode()) > FURTHER_BYTES:
+            return [line + f", and {len(titles) - index} more"]
+        line += part
+    return [line]
+
+
+def _screens(ys: list[int], viewport: int, side: str) -> str:
+    """``1 screen down`` / ``1–3 screens up`` for elements at ``ys``."""
+    if side == "below":
+        numbers = sorted({y // viewport for y in ys})
+    else:
+        numbers = sorted({(-y - 1) // viewport + 1 for y in ys})
+    span = str(numbers[0]) if numbers[0] == numbers[-1] else f"{numbers[0]}–{numbers[-1]}"
+    noun = "screen" if numbers[-1] == 1 else "screens"
+    return f"{span} {noun} {'down' if side == 'below' else 'up'}"
+
+
+def _in_full(el: Element) -> Element:
+    """An element past the screen as the detailed zone lists it: the markers
+    say where the screen ends, so its line drops "(offscreen)"."""
+    return el.model_copy(update={"offscreen": False})
+
+
+def _zone_lines(page: Page) -> list[str]:
+    """The screen in full, the detailed zone around it, the summary blocks and
+    the section names past them."""
+    viewport = page.scroll.viewport if page.scroll and page.scroll.viewport > 0 else 0
+    screen = listed(page)
+    below = sorted((el for el in page.elements if viewport and _side(el, viewport) == "below"), key=lambda el: el.y)
+    above = sorted((el for el in page.elements if viewport and _side(el, viewport) == "above"), key=lambda el: -el.y)
+    left = DETAIL_BYTES - _size(_element_lines(page, screen))
+    near: dict[str, list[Element]] = {"below": [], "above": []}
+    for side, candidates in (("below", below), ("above", above)):
+        for el in candidates:
+            cost = len(element_line(_in_full(el)).encode()) + 1
+            if cost > left:
+                break
+            near[side].append(el)
+            left -= cost
+    zone_ids = {el.id for el in [*near["below"], *near["above"]]}
+    lines: list[str] = []
+    far: dict[str, list[_Block]] = {}
+    for side, candidates in (("below", below), ("above", above)):
+        far[side] = _fit(_blocks(page, [el for el in candidates if el.id not in zone_ids]), PERIPHERY_BYTES)
+    shown_sections = {block.section for blocks in far.values() for block in blocks}
+    zone_ys = [el.y for el in [*near["below"], *near["above"]]]
+    far_ys = {side: [el.y for block in blocks for el in block.elements] for side, blocks in far.items()}
+    # Above: the farthest first, as the page reads.
+    top_edge = min([0, *zone_ys, *far_ys["above"]])
+    lines += _further("Further above", [s for s in page.sections if s.y < top_edge and s.id not in shown_sections])
+    if far["above"]:
+        lines.append(f"Above ({_screens(far_ys['above'], viewport, 'above')}):")
+        lines += [block.line for block in reversed(far["above"])]
+    if near["above"]:
+        lines += _element_lines(page, [_in_full(el) for el in reversed(near["above"])])
+        lines.append("--- start of screen ---")
+    lines += _element_lines(page, screen)
+    if near["below"]:
+        lines.append("--- end of screen ---")
+        lines += _element_lines(page, [_in_full(el) for el in near["below"]])
+    if far["below"]:
+        lines.append(f"Below ({_screens(far_ys['below'], viewport, 'below')}):")
+        lines += [block.line for block in far["below"]]
+    bottom_edge = max([viewport, *zone_ys, *far_ys["below"]])
+    lines += _further("Further below", [s for s in page.sections if s.y > bottom_edge and s.id not in shown_sections])
+    hidden = sum(1 for el in page.elements if el.offscreen and not _side(el, viewport))
+    if hidden:
+        noun = "element" if hidden == 1 else "elements"
+        lines.append(f"{hidden} more {noun} not visible (covered, off to a side, or scrolled out of a panel)")
+    if page.truncated:
+        lines.append("… more elements not shown")
+    scroll = _scroll_line(page.scroll)
+    if scroll:
+        lines.append(scroll)
+    return lines
+
+
 def format_page(page: Page, *, max_text: int = 3000) -> str:
     """The plain-text page the model reads: one ``[17] button "Add to Cart"``
-    per line for what is on screen, grids drawn as grids, a count of the rest,
-    and where the page is scrolled."""
-    shown = listed(page)
+    per line for what is on screen, grids drawn as grids, and where the page
+    is scrolled; from a host that says where the rest is, the zones around
+    the screen, else a count of the rest."""
     lines = [f"URL: {page.url}", f"Title: {page.title}", ""]
-    lines += _element_lines(page, shown)
-    lines += _rest_lines(page, shown)
+    if _has_zones(page):
+        lines += _zone_lines(page)
+    else:
+        shown = listed(page)
+        lines += _element_lines(page, shown)
+        lines += _rest_lines(page, shown)
     text = page.text[:max_text]
     if text:
         lines += ["", PAGE_TEXT_HEADING, text]
