@@ -1304,6 +1304,11 @@ def build_cloud_chat_session(
         episodic=None,
         self_awareness=None,
         data_vault=data_vault,              # connectors ON iff request.oauth is set
+        # Database and custom API connections ride by reference, outside the vault.
+        has_datasources=bool(
+            (request.datasource and request.datasource.connections)
+            or (request.custom_api and request.custom_api.connections)
+        ),
         connector_usage_notes=_connector_usage_notes(request.connectors),
         history_store=None,                 # disk history OFF (DB authoritative)
         tools=extra_tools,                   # this turn's MCP and custom MCP tools, the connector draft tool and host tool proxies
