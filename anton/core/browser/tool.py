@@ -90,6 +90,8 @@ ACTIONS = (
 STEP_ACTIONS = ("click", "type", "press", "select", "scroll", "hover", "drag", "back", "forward", "reload", "wait", "navigate")
 #: Steps that put another document in the tab, or the same one anew.
 _NEW_DOCUMENT_STEPS = frozenset({"navigate", "back", "forward", "reload"})
+#: Steps that can open a tab: a link with target=_blank, a window.open.
+_TAB_OPENING_STEPS = frozenset({"click", "press"})
 
 #: A click on an element named with one of these words commits something on
 #: the user's behalf, so it waits for Approve. Authorize and grant finish an
@@ -1251,10 +1253,20 @@ async def _do_act(session: "ChatSession", tc_input: dict) -> str | ToolOutcome:
     refusal = await _gate(session, state=state, body=body, page=current, risky=False)
     if refusal is not None:
         return refusal
+    opens_tabs = body.get("action") in _TAB_OPENING_STEPS
+    tabs_before = {tab.id for tab in await state.client.tabs(session_id=state.session_id)} if opens_tabs else set()
     result = await _send_step(session, state=state, body=body, page=current)
     if isinstance(result, ToolOutcome):
         return result
     state.steps.append(_describe(body, typed=False))
+    if opens_tabs:
+        # The host opens it behind the active tab, which the step left as it was.
+        opened = [tab for tab in await state.client.tabs(session_id=state.session_id) if tab.id not in tabs_before]
+        if opened:
+            tab = opened[-1]
+            await state.client.activate_tab(session_id=state.session_id, tab_id=tab.id)
+            where = f": {tab.url}" if tab.url and tab.url != "about:blank" else ""
+            return await _after_tab_change(session, f"Done: {_describe(body)}. It opened new tab {tab.id}{where}, which is the active tab now.")
     page = result.page or await state.client.page(session_id=state.session_id)
     checked = await _unless_human_check(session, page)
     return f"Done: {_describe(body)}.\n\n{checked or _show(state, page)}"

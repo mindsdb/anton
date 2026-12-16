@@ -103,6 +103,9 @@ class FakeHost:
         #: What the browser says it holds in an approval_required answer:
         #: none, as an older host answers, unless a test sets it.
         self.held: dict | None = None
+        #: The next step opens this tab behind the active one, as a link with
+        #: target=_blank or a window.open does.
+        self.opens_tab: dict | None = None
 
     def page(self):
         self.shown = self.pages[0] if len(self.pages) == 1 else self.pages.pop(0)
@@ -144,6 +147,9 @@ class FakeHost:
             held = self.hold(body)
             if held is not None:
                 return held
+            if self.opens_tab is not None:
+                self.tabs.append({**self.opens_tab, "active": False})
+                self.opens_tab = None
             page = self.page()
             return httpx.Response(200, json={"ok": True, "url": page["url"], "page": page})
         if path.endswith("/sites") and request.method == "GET":
@@ -900,7 +906,8 @@ async def test_act_takes_one_step_and_returns_the_page():
     session = make_session(host)
     result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "click", "element": 2}})
     assert result.ok and result.content.startswith("Done: click [2].")
-    assert ("POST", "/sessions/t-1/action", {"action": "click", "element": 2, "include_page": True}) == host.calls[-1][:3]
+    # The tool reads the tabs after a click, so the step is the last action posted, not the last call.
+    assert host.posted("/action")[-1] == {"action": "click", "element": 2, "include_page": True}
 
 
 async def test_a_scroll_action_runs_as_an_act_scroll_step():
@@ -935,6 +942,30 @@ async def test_any_step_named_as_the_action_runs_as_an_act_step():
     ]
 
 
+HOTEL_PAGE = {"url": "https://hotels.example/hotel/sol", "title": "Hotel Sol", "elements": [{"id": 1, "role": "button", "name": "Reserve"}], "text": "Hotel Sol"}
+
+
+@pytest.mark.parametrize("step", [{"action": "click", "element": 2}, {"action": "press", "element": 1, "key": "Enter"}])
+async def test_a_step_that_opens_a_tab_switches_to_it_and_says_so(step):
+    host = FakeHost(pages=[PAGE, PAGE, HOTEL_PAGE])
+    host.opens_tab = {"id": "t2", "url": HOTEL_PAGE["url"], "title": "Hotel Sol"}
+    session = make_session(host)
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": step})
+    assert result.ok
+    assert "It opened new tab t2: https://hotels.example/hotel/sol, which is the active tab now." in result.content
+    assert '[1] button "Reserve"' in result.content and "Changes since" not in result.content
+    assert ("POST", "/sessions/t-1/tabs/t2/activate") in [(m, p) for m, p, _, _ in host.calls]
+    assert [t["id"] for t in host.tabs] == ["t1", "t2"]
+
+
+async def test_a_step_that_opens_no_tab_stays_on_its_page():
+    host = FakeHost()
+    session = make_session(host)
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "click", "element": 2}})
+    assert result.ok and "opened new tab" not in result.content
+    assert not [p for m, p, _, _ in host.calls if p.endswith("/activate")]
+
+
 async def test_act_reads_coordinates_as_screenshot_pixels(elicit_answers):
     host = FakeHost()
     session = make_session(host, elicitor=FakeElicitor())
@@ -942,7 +973,7 @@ async def test_act_reads_coordinates_as_screenshot_pixels(elicit_answers):
     result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "click", "x": 412, "y": 230, "clicks": 2}})
     assert result.content.startswith("Done: click at (412, 230).")
     # The web browser held the click by position, and the card approved it.
-    assert host.calls[-1][2] == {
+    assert host.posted("/action")[-1] == {
         "action": "click", "x": 412, "y": 230, "clicks": 2, "coords": "screenshot", "include_page": True, "pending_id": "pa-1",
     }
 
