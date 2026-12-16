@@ -303,9 +303,9 @@ def _repeats(elements: list[Element]) -> tuple[list[str], set[int]]:
     return items, covered
 
 
-def _section_line(title: str, elements: list[Element]) -> str:
+def _section_line(title: str, elements: list[Element]) -> tuple[str, list[Element]]:
     """A section's summary: its nearest controls numbered, repeated names
-    counted, a few other names, and how many more."""
+    counted, a few other names, and how many more; and the numbered ones."""
     repeated, covered = _repeats(elements)
     rest = [el for el in elements if el.id not in covered]
     controls = [el for el in rest if el.role in CONTROL_ROLES]
@@ -316,7 +316,7 @@ def _section_line(title: str, elements: list[Element]) -> str:
     more = len(controls[SECTION_CONTROLS:]) + len(others[SECTION_NAMES:]) + sum(1 for el in rest if el.role not in CONTROL_ROLES and not el.name)
     if more:
         items.append(f"{more} more")
-    return f"  {title}: " + ", ".join(items)
+    return f"  {title}: " + ", ".join(items), controls[:SECTION_CONTROLS]
 
 
 def _card_line(title: str, titles: list[str], elements: list[Element]) -> str:
@@ -334,10 +334,11 @@ def _card_line(title: str, titles: list[str], elements: list[Element]) -> str:
 class _Block:
     """One summary line: a section's or a card group's elements."""
 
-    def __init__(self, section: int | None, line: str, elements: list[Element]):
+    def __init__(self, section: int | None, line: str, elements: list[Element], numbered: list[Element]):
         self.section = section
         self.line = line
         self.elements = elements
+        self.numbered = numbered
 
 
 def _blocks(page: Page, elements: list[Element]) -> list[_Block]:
@@ -362,11 +363,12 @@ def _blocks(page: Page, elements: list[Element]) -> list[_Block]:
             group = groups[ref]
             section = sections.get(group.section) if group.section is not None else None
             title = section.title if section and section.title else "Cards"
-            blocks.append(_Block(group.section, _card_line(title, group.titles, members[(kind, ref)]), members[(kind, ref)]))
+            blocks.append(_Block(group.section, _card_line(title, group.titles, members[(kind, ref)]), members[(kind, ref)], []))
         else:
             section = sections.get(ref) if ref is not None else None
             title = section.title if section and section.title else "Other"
-            blocks.append(_Block(ref, _section_line(title, members[(kind, ref)]), members[(kind, ref)]))
+            line, numbered = _section_line(title, members[(kind, ref)])
+            blocks.append(_Block(ref, line, members[(kind, ref)], numbered))
     return blocks
 
 
@@ -414,27 +416,66 @@ def _in_full(el: Element) -> Element:
     return el.model_copy(update={"offscreen": False})
 
 
+class _Zones:
+    """Which of a page's elements the model reads in full (the screen, then
+    the detailed zone around it) and which in the summary blocks."""
+
+    def __init__(self, page: Page):
+        self.page = page
+        self.viewport = page.scroll.viewport if page.scroll and page.scroll.viewport > 0 else 0
+        self.screen = listed(page)
+        below = sorted((el for el in page.elements if self.side(el) == "below"), key=lambda el: el.y)
+        above = sorted((el for el in page.elements if self.side(el) == "above"), key=lambda el: -el.y)
+        left = DETAIL_BYTES - _size(_element_lines(page, self.screen))
+        self.near: dict[str, list[Element]] = {"below": [], "above": []}
+        for side, candidates in (("below", below), ("above", above)):
+            for el in candidates:
+                cost = len(element_line(_in_full(el)).encode()) + 1
+                if cost > left:
+                    break
+                self.near[side].append(el)
+                left -= cost
+        near_ids = {el.id for el in [*self.near["below"], *self.near["above"]]}
+        self.far = {
+            side: _fit(_blocks(page, [el for el in candidates if el.id not in near_ids]), PERIPHERY_BYTES)
+            for side, candidates in (("below", below), ("above", above))
+        }
+
+    def side(self, el: Element) -> str:
+        return _side(el, self.viewport) if self.viewport else ""
+
+    @property
+    def in_full(self) -> dict[int, Element]:
+        """The elements read in full, by id."""
+        return {el.id: el for el in [*self.screen, *self.near["below"], *self.near["above"]]}
+
+    def numbered(self, side: str) -> list[Element]:
+        """The controls numbered in the summary blocks on ``side``."""
+        return [el for block in self.far[side] for el in block.numbered]
+
+
+def _zone_rest_lines(zones: _Zones) -> list[str]:
+    """What no zone shows, and where the page is scrolled."""
+    page = zones.page
+    lines = []
+    hidden = sum(1 for el in page.elements if el.offscreen and not zones.side(el))
+    if hidden:
+        noun = "element" if hidden == 1 else "elements"
+        lines.append(f"{hidden} more {noun} not visible (covered, off to a side, or scrolled out of a panel)")
+    if page.truncated:
+        lines.append("… more elements not shown")
+    scroll = _scroll_line(page.scroll)
+    if scroll:
+        lines.append(scroll)
+    return lines
+
+
 def _zone_lines(page: Page) -> list[str]:
     """The screen in full, the detailed zone around it, the summary blocks and
     the section names past them."""
-    viewport = page.scroll.viewport if page.scroll and page.scroll.viewport > 0 else 0
-    screen = listed(page)
-    below = sorted((el for el in page.elements if viewport and _side(el, viewport) == "below"), key=lambda el: el.y)
-    above = sorted((el for el in page.elements if viewport and _side(el, viewport) == "above"), key=lambda el: -el.y)
-    left = DETAIL_BYTES - _size(_element_lines(page, screen))
-    near: dict[str, list[Element]] = {"below": [], "above": []}
-    for side, candidates in (("below", below), ("above", above)):
-        for el in candidates:
-            cost = len(element_line(_in_full(el)).encode()) + 1
-            if cost > left:
-                break
-            near[side].append(el)
-            left -= cost
-    zone_ids = {el.id for el in [*near["below"], *near["above"]]}
+    zones = _Zones(page)
+    near, far, viewport = zones.near, zones.far, zones.viewport
     lines: list[str] = []
-    far: dict[str, list[_Block]] = {}
-    for side, candidates in (("below", below), ("above", above)):
-        far[side] = _fit(_blocks(page, [el for el in candidates if el.id not in zone_ids]), PERIPHERY_BYTES)
     shown_sections = {block.section for blocks in far.values() for block in blocks}
     zone_ys = [el.y for el in [*near["below"], *near["above"]]]
     far_ys = {side: [el.y for block in blocks for el in block.elements] for side, blocks in far.items()}
@@ -447,7 +488,7 @@ def _zone_lines(page: Page) -> list[str]:
     if near["above"]:
         lines += _element_lines(page, [_in_full(el) for el in reversed(near["above"])])
         lines.append("--- start of screen ---")
-    lines += _element_lines(page, screen)
+    lines += _element_lines(page, zones.screen)
     if near["below"]:
         lines.append("--- end of screen ---")
         lines += _element_lines(page, [_in_full(el) for el in near["below"]])
@@ -456,16 +497,7 @@ def _zone_lines(page: Page) -> list[str]:
         lines += [block.line for block in far["below"]]
     bottom_edge = max([viewport, *zone_ys, *far_ys["below"]])
     lines += _further("Further below", [s for s in page.sections if s.y > bottom_edge and s.id not in shown_sections])
-    hidden = sum(1 for el in page.elements if el.offscreen and not _side(el, viewport))
-    if hidden:
-        noun = "element" if hidden == 1 else "elements"
-        lines.append(f"{hidden} more {noun} not visible (covered, off to a side, or scrolled out of a panel)")
-    if page.truncated:
-        lines.append("… more elements not shown")
-    scroll = _scroll_line(page.scroll)
-    if scroll:
-        lines.append(scroll)
-    return lines
+    return lines + _zone_rest_lines(zones)
 
 
 def format_page(page: Page, *, max_text: int = 3000) -> str:
@@ -519,6 +551,8 @@ def format_diff(before: Page, page: Page, *, max_text: int = 3000) -> str | None
     last, over the elements the model saw there. None when the full page
     is the better read: ``before`` listed nothing, or more than half of what
     it listed left the screen, went or changed."""
+    if _has_zones(page):
+        return _zone_diff(before, page, max_text=max_text)
     seen = {el.id: el for el in listed(before)}
     if not seen:
         return None
@@ -545,6 +579,73 @@ def format_diff(before: Page, page: Page, *, max_text: int = 3000) -> str | None
     if changed:
         lines += ["Changed:", *(_changed_line(old, new) for old, new in changed)]
     if not (added or left or gone or changed):
+        lines.append("No element changed.")
+    text = page.text[:max_text]
+    if text and text != before.text[:max_text]:
+        lines += ["", PAGE_TEXT_HEADING, text]
+    return "\n".join(lines)
+
+
+def _placed_line(el: Element, side: str) -> str:
+    """An element's line in a diff, saying when it is past the screen."""
+    return element_line(_in_full(el)) + (f" ({side} the screen)" if side else "")
+
+
+def _zone_diff(before: Page, page: Page, *, max_text: int) -> str | None:
+    """``format_diff`` for pages read in zones. The detailed zone's edge moves
+    with line lengths, so an element that only crossed it, with no scroll, is
+    neither new nor gone; one that was covered and shows now still is."""
+    was, now = _Zones(before), _Zones(page)
+    seen = was.in_full
+    if not seen:
+        return None
+    shown = now.in_full
+    present = {el.id: el for el in page.elements}
+    earlier = {el.id: el for el in before.elements}
+    scrolled = (before.scroll.y if before.scroll else 0) != (page.scroll.y if page.scroll else 0)
+
+    def crossed_edge(was_el: Element | None, now_el: Element) -> bool:
+        return not scrolled and was_el is not None and bool(was.side(was_el)) and bool(now.side(now_el))
+
+    left = [present[i] for i in seen if i not in shown and i in present and not crossed_edge(seen[i], present[i])]
+    gone = [el for el in seen.values() if el.id not in present]
+    changed = [
+        (seen[i], el) for i, el in shown.items()
+        if i in seen and element_line(_in_full(seen[i])) != element_line(_in_full(el))
+    ]
+    if 2 * (len(left) + len(gone) + len(changed)) > len(seen):
+        return None
+    added = [el for i, el in shown.items() if i not in seen and not crossed_edge(earlier.get(i), el)]
+    summary: list[str] = []
+    for side, word in (("above", "Above"), ("below", "Below")):
+        sections = {s.id: s.title for s in page.sections}
+        titles: list[str] = []
+        for el in now.numbered(side):
+            old = earlier.get(el.id)
+            if old is not None and (old.name, old.checked, old.value, old.disabled) != (el.name, el.checked, el.value, el.disabled):
+                title = sections.get(el.section, "Other") if el.section is not None else "Other"
+                if title not in titles:
+                    titles.append(title)
+        if titles:
+            summary.append(f"{word} changed: " + ", ".join(titles))
+    lines = [f"URL: {page.url}", f"Title: {page.title}", *_zone_rest_lines(now), ""]
+    lines.append("Changes since the last page you read (element numbers stay valid):")
+    if added:
+        on_screen = [el for el in added if not el.offscreen]
+        lines += ["New in view:", *_element_lines(page, on_screen)]
+        lines += [_placed_line(el, now.side(el)) for el in added if el.offscreen]
+    if left:
+        lines += ["Left the view (still on the page):", *(element_line(el) for el in left)]
+    if gone:
+        heading = "No longer listed:" if before.truncated or page.truncated else "Removed:"
+        lines += [heading, *_gone_lines(before, gone)]
+    if changed:
+        lines.append("Changed:")
+        for old, new in changed:
+            side = now.side(new)
+            lines.append(_changed_line(_in_full(old), _in_full(new)) + (f" ({side} the screen)" if side else ""))
+    lines += summary
+    if not (added or left or gone or changed or summary):
         lines.append("No element changed.")
     text = page.text[:max_text]
     if text and text != before.text[:max_text]:

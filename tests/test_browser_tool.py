@@ -14,6 +14,7 @@ from pydantic import ValidationError
 
 from anton.core.browser import client as browser_client
 from anton.core.browser import tool as browser_tool
+from anton.core.browser import page as page_module
 from anton.core.browser.client import BrowserClient
 from anton.core.browser.config import BrowserConfig, DecisionsProxy, DecisionsTarget
 from anton.core.browser.models import Page
@@ -631,6 +632,42 @@ def test_format_page_lists_a_small_screen_with_more_around_it_between_markers():
     # Past the screen in full, without "(offscreen)": the markers say it.
     assert lines[end + 1] == '[200] checkbox "Популярные фильтры 1: 100 вариантов жилья" (unchecked)'
     assert "(offscreen)" not in text
+
+
+def test_format_diff_reports_no_element_that_only_crossed_the_detail_edge(monkeypatch):
+    # The zone ends inside the filters, so a longer name on screen moves its edge.
+    monkeypatch.setattr(page_module, "DETAIL_BYTES", 1000)
+    before = results_page(screen_links=3, cards=2)
+    after = json.loads(json.dumps(before))
+    after["elements"][0]["name"] += " и ещё сорок байт текста"
+    diff = format_diff(model(before), model(after))
+    assert diff is not None
+    assert "Changed:\n[1] link" in diff
+    assert "Left the view" not in diff
+    assert "New in view" not in diff
+
+
+def test_format_diff_reports_what_a_scroll_took_out_of_view(monkeypatch):
+    monkeypatch.setattr(page_module, "DETAIL_BYTES", 400)
+    before = results_page(screen_links=10, cards=0)
+    after = json.loads(json.dumps(before))
+    after["scroll"]["y"] = 40
+    # The host lists what is on screen first.
+    first = after["elements"].pop(0)
+    after["elements"].append({**first, "offscreen": True, "y": -30, "section": 9})
+    diff = format_diff(model(before), model(after))
+    assert diff is not None
+    assert 'Left the view (still on the page):\n[1] link "Ссылка на карточку отеля номер 1 в центре" (offscreen)' in diff
+
+
+def test_format_diff_names_a_summary_section_whose_control_changed():
+    before = results_page()
+    after = json.loads(json.dumps(before))
+    next(el for el in after["elements"] if el["id"] == 246)["checked"] = True
+    diff = format_diff(model(before), model(after))
+    assert diff is not None
+    assert diff.split("\n")[-1] == "Below changed: Оценка по отзывам"
+    assert "No element changed" not in diff
 
 
 @pytest.mark.parametrize(("name", "label"), [
