@@ -767,7 +767,7 @@ async def test_a_page_that_loses_its_opening_is_not_saved(app):
     llm = ScriptedLLM([reply(diff(cut_head, note="Updated.")), reply(text="I could not do it.", stop="stop"),
                        reply(text="{}", stop="stop")])
     outcome = await editor(app, llm).edit("drop the title")
-    assert "before the page starts" in tool_results(llm.calls[1]["messages"])[-1]
+    assert "without its opening" in tool_results(llm.calls[1]["messages"])[-1]
     assert outcome.status != "applied"
     assert (app / "index.html").read_text() == PAGE
 
@@ -791,3 +791,65 @@ async def test_a_whole_file_rewrite_holding_two_pages_is_restored(app):
     outcome = await editor(app, llm).edit("refresh")
     assert outcome.status == "restored" and "second page" in outcome.error
     assert (app / "index.html").read_text() == PAGE
+
+
+async def test_old_lines_left_after_the_new_page_are_not_saved(app):
+    old = PAGE.splitlines()
+    patch = "\n".join(["@index.html", *("-" + line for line in old[:9]), *("+" + line for line in NEW_PAGE.splitlines())])
+    llm = ScriptedLLM([reply(diff(patch, note="Updated.")), reply(diff("@+index.html\n" + NEW_PAGE))])
+    outcome = await editor(app, llm).edit("refresh")
+    assert "after the page's closing" in tool_results(llm.calls[1]["messages"])[-1]
+    assert outcome.status == "applied" and (app / "index.html").read_text() == NEW_PAGE
+
+
+async def test_the_reply_names_a_page_whose_edit_was_not_saved(app):
+    (app / "app.css").write_text("a { color: red; }\n")
+    both = "@app.css\n-a { color: red; }\n+a { color: blue; }\n\n" + HALF_MARKED
+    llm = ScriptedLLM([reply(diff(both)), reply(text="Updated the page.", stop="stop")])
+    outcome = await editor(app, llm).edit("refresh")
+    assert outcome.files == ["app.css"]
+    assert outcome.reply == "Updated the page. Not saved: the last edit to index.html."
+
+
+async def test_a_refused_whole_page_is_not_told_about_line_prefixes(app):
+    llm = ScriptedLLM([reply(diff("@+index.html\n" + PAGE + NEW_PAGE)), reply(diff("@+index.html\n" + NEW_PAGE))])
+    outcome = await editor(app, llm).edit("refresh")
+    told = tool_results(llm.calls[1]["messages"])[-1]
+    assert "second page" in told and "prefix" not in told
+    assert outcome.status == "applied"
+
+
+async def test_broken_patches_fall_back_to_a_whole_file_rewrite(app):
+    llm = ScriptedLLM([
+        *[reply(diff(HALF_MARKED)) for _ in range(QUOTA["apply_diff"])],
+        reply(text="I could not place the edit.", stop="stop"),
+        reply(text=json.dumps({"summary": "Refreshed.", "content": NEW_PAGE}), stop="stop"),
+    ])
+    outcome = await editor(app, llm).edit("refresh")
+    assert outcome.status == "applied" and outcome.rewrote
+    assert outcome.reply == "Refreshed." and (app / "index.html").read_text() == NEW_PAGE
+
+
+async def test_a_presentation_program_may_write_documents_to_print_windows(app):
+    from anton.core.tools.generate_artifact import component_page
+
+    first = "const rows=[{a:1}];"
+    program = first + "\nawait CoworkPage({title:'Revenue',lang:'en',sections:[{type:'text',title:'A',text:'one'}]});\n"
+    (app / "index.html").write_text(component_page.document(program))
+    added = "+const print=t=>open().document.write('<!doctype html><html><body>'+t);\n"
+    patch = f"@index.html\n {first}\n{added}{added.replace('print', 'preview')}"
+    outcome = await editor(app, ScriptedLLM([reply(diff(patch))])).edit("add print windows")
+    assert outcome.status == "applied" and "const preview=" in (app / "index.html").read_text()
+
+
+async def test_the_deck_fit_script_does_not_hide_an_edit_that_was_not_saved(app):
+    deck = PAGE.replace("<h1>Sales</h1>", '<section class="slide"><h1>Sales</h1></section>\n<section class="slide"><h2>Next</h2></section>')
+    deck = deck.replace("<style>", "<style>\n  .stage { width: 1920px; height: 1080px; }")
+    (app / "index.html").write_text(deck)
+    (app / "app.css").write_text("a { color: red; }\n")
+    broken = "@index.html\n" + "".join(f"-{line}\n" for line in deck.splitlines()[:5])
+    llm = ScriptedLLM([reply(diff("@app.css\n-a { color: red; }\n+a { color: blue; }\n\n" + broken)),
+                       reply(text="Updated the deck.", stop="stop")])
+    outcome = await editor(app, llm).edit("refresh")
+    assert "index.html" in outcome.files  # the fit script landed
+    assert outcome.reply.endswith("Not saved: the last edit to index.html.")

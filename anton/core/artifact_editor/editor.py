@@ -834,11 +834,14 @@ class ArtifactEditor:
         self._snapshot(list(files))
         self.ws.write(files)
 
-    @staticmethod
-    def _page_damage(path: str, before: str | None, after: str) -> str | None:
+    def _page_damage(self, path: str, before: str | None, after: str) -> str | None:
         if os.path.splitext(path)[1].lower() not in HTML_SUFFIXES:
             return None
-        return page_damage(before, after)
+        damage = page_damage(before, after)
+        # A CoworkPage page shows only its program, which is not HTML; saving it guards the page around it.
+        if damage and self.ws.is_component_html(self.ws.read_check_text(path) or ""):
+            return None
+        return damage
 
     def _landed(self, paths: Sequence[str]) -> None:
         self._fit_only.difference_update(paths)
@@ -938,9 +941,11 @@ class ArtifactEditor:
             damage = self._page_damage(path, originals[path], result.written[path])
             if damage:
                 del result.written[path]
-                result.failed[path] = [Diagnosis(path, -1, "broken_page", (
-                    f"this patch was not saved, because {damage}. A line without a prefix is kept, not removed: "
-                    f"start every old line with '-', or use @+{path} followed by the whole new page."))]
+                message = f"this file was not saved, because {damage}."
+                if not any(edit.create for edit in edits if edit.path == path):
+                    message += (f" A line without a prefix is kept, not removed: to replace old lines, start each "
+                                f"with '-', or use @+{path} followed by the whole new page.")
+                result.failed[path] = [Diagnosis(path, -1, "broken_page", message)]
         written = dict(result.written)
         if written:
             try:
@@ -1026,7 +1031,9 @@ class ArtifactEditor:
                 self.progress.log(f"could not {what} {path}: {_clip(str(exc), 120)}")
                 continue
             fit_only = path not in self.applied
+            unplaced = self.unplaced
             self._landed([path])
+            self.unplaced = unplaced  # the script landed, not the model's edit
             if fit_only:
                 self._fit_only.add(path)
             self.progress.log(("added the deck fit script to " if deck else "took the deck fit script off ") + path)
@@ -1086,7 +1093,11 @@ class ArtifactEditor:
         return "Updated " + ", ".join(named) + "."
 
     def _outcome(self, reply: str, check: CheckResult | None, *, rewrote: bool = False) -> Outcome:
-        return Outcome("applied", reply=reply.strip(), files=list(self.applied), check=check, rewrote=rewrote)
+        reply = reply.strip()
+        if self.unplaced:
+            # The model's own words may claim an edit that never landed.
+            reply = f"{reply} Not saved: the last edit to {', '.join(self.unplaced)}.".strip()
+        return Outcome("applied", reply=reply, files=list(self.applied), check=check, rewrote=rewrote)
 
     # ── the last resort ──────────────────────────────────────────────
 
