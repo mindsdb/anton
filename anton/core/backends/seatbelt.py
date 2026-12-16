@@ -431,10 +431,12 @@ class SeatbeltSandbox:
         ]
         # Last, so no earlier allow outranks the withheld names or the grant's
         # own entry: every operation is named, as in the writable allow above.
+        # Every grant's allow comes before any grant's deny, so a grant inside
+        # another can't reopen what the other withholds.
         operations = "file-read* file-read-data file-read-xattr file-test-existence file-map-executable file-write*"
+        lines += [f"(allow {operations} (subpath {_literal(grant)}))" for grant in self.project_grants]
         for grant in self.project_grants:
             lines += [
-                f"(allow {operations} (subpath {_literal(grant)}))",
                 f"(deny {operations} (regex {_literal(_withheld_regex(grant))}))",
                 f"(deny file-write* file-clone (literal {_literal(grant)}))",
             ]

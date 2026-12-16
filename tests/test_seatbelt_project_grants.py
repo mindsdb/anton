@@ -353,3 +353,16 @@ def test_a_grant_named_with_regex_or_string_characters_withholds_the_same(tmp_pa
         "read .anton/.env": "refused 1", "read sub/nested/skills/s/SKILL.md": "refused 1",
         "read my-skills/f.txt": "allowed",
     }
+
+
+@darwin
+@pytest.mark.parametrize("order", ["outer first", "inner first"])
+def test_overlapping_grants_withhold_the_same_in_either_order(chat, tmp_path, order):
+    """A later grant's allow must not reopen an earlier grant's withheld folder."""
+    inner = chat.grant / ".anton"
+    grants = (chat.grant, inner) if order == "outer first" else (inner, chat.grant)
+    sandbox = SeatbeltSandbox(
+        project_dir=chat.project, private_dir=tmp_path / "private", denied_roots=(chat.home,), project_grants=grants,
+    )
+    result = _run(sandbox, chat.grant, chat.project, [("read", ".anton/.env"), ("write", ".anton/.env")])
+    assert result == {"read .anton/.env": "refused 1", "write .anton/.env": "refused 1"}
