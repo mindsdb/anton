@@ -128,8 +128,9 @@ async def test_a_name_not_listed_is_never_checked_through_another_and_is_asked_a
         assert words in match_rule, words
     unlisted_rule = _bullet_with(block, "matches none of them")
     for words in (
+        "names a custom API connector or connection that matches none of them",
         "call no connection to answer about it",
-        "not among this chat's connections",
+        "not among this chat's custom API connections",
         "name it and ask before calling it",
         "never evidence about another",
     ):
