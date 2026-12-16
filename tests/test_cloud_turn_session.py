@@ -28,6 +28,7 @@ import pytest
 
 import anton.core.llm.client as llm_client_mod
 import anton.core.session as session_mod
+from anton.core.llm.identity import MISSING_DATASOURCE_RULE
 from anton.cloud_turn.contract import TurnRequestV1
 from anton.config.settings import AntonSettings
 from anton.cloud_turn.session import (
@@ -1700,18 +1701,39 @@ def test_pod_injects_a_configured_llm_block_for_the_runtime_identity(tmp_path, m
     assert str(tmp_path) not in ctx  # the workspace path never rides along (security note)
 
 
-def test_the_pod_suffix_is_exactly_the_two_deployment_blocks(tmp_path, monkeypatch):
-    """The suffix is those two blocks and nothing else, so a third has to be
-    added deliberately rather than riding in unnoticed."""
+def test_the_pod_suffix_is_exactly_the_two_deployment_blocks_and_the_missing_connection_rule(
+    tmp_path, monkeypatch
+):
+    """The suffix of a turn with no database connection is those blocks and
+    nothing else, so another has to be added deliberately rather than riding
+    in unnoticed."""
     from anton.cloud_turn.session import (
         _CREDENTIAL_CONTEXT,
+        _NO_DATASOURCE_HEADER,
         CLOUD_ARTIFACT_DELIVERY_GUIDANCE,
     )
 
     _, cfg = _build(tmp_path, monkeypatch)
     assert cfg.system_prompt_context.suffix == "\n\n".join(
-        (CLOUD_ARTIFACT_DELIVERY_GUIDANCE, _CREDENTIAL_CONTEXT)
+        (CLOUD_ARTIFACT_DELIVERY_GUIDANCE, _CREDENTIAL_CONTEXT, f"{_NO_DATASOURCE_HEADER} {MISSING_DATASOURCE_RULE}")
     )
+
+
+def test_a_turn_with_connections_keeps_the_rule_out_of_its_suffix(tmp_path, monkeypatch):
+    """Its datasource block states the rule, so the suffix does not repeat it."""
+    from anton.cloud_turn.contract import DatasourceBlockV1, DatasourceConnectionRefV1
+    from anton.cloud_turn.session import _POD_PROMPT_SUFFIX
+
+    block = DatasourceBlockV1(1, (DatasourceConnectionRefV1(connection_id=69, credential_version=1, label="qadb"),))
+    # A datasource turn runs only on its own minds-cloud inference connection.
+    for name in ("ANTON_OPENAI_API_KEY", "ANTON_OPENAI_BASE_URL"):
+        monkeypatch.delenv(name, raising=False)
+    llm = {"provider": "minds-cloud", "api_key": "mdb_turnkey.secret", "base_url": "https://minds.internal/v1"}
+    _, cfg = _build(
+        tmp_path, monkeypatch, datasource=block, llm=llm, correlation_id="3f1c9a2e-8b7d-4e6f-a5c4-2d1b0e9f8a7c"
+    )
+    assert cfg.system_prompt_context.suffix == _POD_PROMPT_SUFFIX
+    assert MISSING_DATASOURCE_RULE in cfg.system_prompt_context.runtime_context
 
 
 def test_the_credential_context_reaches_the_built_prompt(tmp_path, monkeypatch):
@@ -1792,11 +1814,15 @@ _POD_SUFFIX_SHA256 = "c5cce3dfec00358a98374853dbf2c84fb78ffeb37df2121ed023ec2ff8
 
 
 def test_without_connector_drafts_the_credential_text_is_unchanged(tmp_path, monkeypatch):
-    from anton.cloud_turn.session import _CREDENTIAL_CONTEXT
+    from anton.cloud_turn.session import _CREDENTIAL_CONTEXT, _NO_DATASOURCE_HEADER
 
     _, cfg = _build(tmp_path, monkeypatch)
+    rule = f"\n\n{_NO_DATASOURCE_HEADER} {MISSING_DATASOURCE_RULE}"
+    suffix = cfg.system_prompt_context.suffix
     assert hashlib.sha256(_CREDENTIAL_CONTEXT.encode()).hexdigest() == _CREDENTIAL_CONTEXT_SHA256
-    assert hashlib.sha256(cfg.system_prompt_context.suffix.encode()).hexdigest() == _POD_SUFFIX_SHA256
+    # The turn has no database connection, so the missing-connection rule follows the pinned text.
+    assert suffix.endswith(rule)
+    assert hashlib.sha256(suffix.removesuffix(rule).encode()).hexdigest() == _POD_SUFFIX_SHA256
     assert "create_connector_draft" not in cfg.system_prompt_context.suffix
 
 

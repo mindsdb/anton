@@ -52,6 +52,17 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from anton.cloud_turn.contract import CustomApiBlockV1, DatasourceBlockV1, DatasourceConnectionRefV1
     from anton.config.settings import AntonSettings
 
+#: What a cloud turn says about a database connection it does not offer. The pod
+#: cannot tell why one is missing, so the reasons are listed and none is picked.
+MISSING_DATASOURCE_RULE = (
+    "A database connection the user asks about that this turn does not offer, including "
+    "one used earlier in this conversation, is not available to them in this chat. Say so "
+    "plainly and give the possible reasons: it may not be connected yet, it may be switched "
+    "off for this chat, or it may no longer be shared with them. Do not guess which one, and "
+    "do not say the database is down. A connection is added in Connect Apps and Data; one "
+    "that someone shared with them can be shared again only by that person."
+)
+
 #: The MindsHub free-tier alias. Same literal as ``minds_client.MINDS_FREE_TIER_MODEL``;
 #: duplicated rather than imported so this module stays import-light.
 MINDSHUB_AIR_ALIAS = "mindshub_air"
@@ -438,6 +449,7 @@ def build_runtime_context(
             "what is left as fewer, larger queries. Never retry in a loop.\n"
             "- `access_removed` means the connection is no longer shared with the user: say "
             "so plainly and do not retry it.\n"
+            f"- {MISSING_DATASOURCE_RULE}\n"
             "- Before guessing at table names, list what a connection holds with the pre-loaded "
             "`list_minds_schema(connection_id, schema=None, table=None)` helper. List only as far "
             "as you need: the schemas, then the tables of the one schema you need, then the "
