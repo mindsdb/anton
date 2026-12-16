@@ -9,58 +9,76 @@ backend this process may start: an app in a slot is relaunched by
 from __future__ import annotations
 
 import asyncio
-import hashlib
+import json
+import logging
 from pathlib import Path
 
 from anton.core.artifacts import backend_record
-from anton.core.artifacts.live_app_slots import LAUNCH_FILES, MAX_LAUNCH_FILE_BYTES
-from anton.utils.nofollow import read_bytes_nofollow
+
+_log = logging.getLogger(__name__)
+
+# More than the 45 seconds Cowork's preview gives an app, so an edit never stops one the preview could start.
+_START_TIMEOUT_S = 60
 
 
-def _code_digest(folder: Path) -> str:
-    """A hash of the files a backend reads at start; a missing or unreadable one counts as absent."""
-    digest = hashlib.sha256()
-    for name in LAUNCH_FILES:
-        try:
-            data = read_bytes_nofollow(folder, folder / name, limit=MAX_LAUNCH_FILE_BYTES)
-        except OSError:
-            continue
-        digest.update(f"{name}:{len(data)}:".encode() + data)
-    return digest.hexdigest()
+class AppBackend:
+    """The backend of the app in `folder`, followed through one edit of its files."""
 
-
-class RunningBackend:
-    """A folder's running backend, and the code it was last started on."""
-
-    def __init__(self, session, slug: str, folder: Path, recorded: backend_record.RecordedBackend) -> None:
+    def __init__(self, session, slug: str, folder: Path) -> None:
         self._session = session
         self._slug = slug
         self._folder = folder
-        self._recorded = recorded
-        self._code = _code_digest(folder)
+        # The last backend seen running; None while the app was never up.
+        self._seen = backend_record.find_recorded_process(folder)
+        # The process up before the edit counts as running the code from before it,
+        # so an edit that leaves the backend alone never restarts it.
+        self._pid_before = self._seen.process.pid if self._seen else None
+        self._code_before = backend_record.code_digest(folder, self._seen.script) if self._seen else ""
+        # The code that did not start, and why: it is not tried twice.
+        self._failed: tuple[str, str] | None = None
         self.restarted = False
 
-    @classmethod
-    async def find(cls, session, slug: str, folder: Path) -> "RunningBackend | None":
-        """The folder's backend, or None when it is not running."""
-        def look_up() -> "RunningBackend | None":
-            recorded = backend_record.find_recorded_process(folder)
-            return None if recorded is None else cls(session, slug, folder, recorded)
-
-        return await asyncio.to_thread(look_up)
+    def running(self) -> bool:
+        return backend_record.find_recorded_process(self._folder) is not None
 
     async def sync(self) -> str | None:
-        """Restart the backend if its code changed since it was started; the error when it doesn't start."""
+        """Restart the app if it was up and does not run the folder's code; the error if it doesn't start."""
+        try:
+            return await self._sync()
+        except Exception as exc:
+            _log.warning("restarting the backend of %s failed", self._slug, exc_info=True)
+            return f"{type(exc).__name__}: {exc}"
+
+    async def _sync(self) -> str | None:
+        # Looked up each time: the preview may have started the app during the edit.
+        found = await asyncio.to_thread(backend_record.find_recorded_process, self._folder)
+        self._seen = found or self._seen
+        if self._seen is None:
+            return None
+        code = await asyncio.to_thread(backend_record.code_digest, self._folder, self._seen.script)
+        if found is not None:
+            runs = self._code_before if found.process.pid == self._pid_before else found.code
+            if runs == code:
+                return None
+        if self._failed is not None and self._failed[0] == code:
+            return self._failed[1]
+        error = await self._start()
+        self._failed = None if error is None else (code, error)
+        self.restarted = error is None
+        return error
+
+    async def _start(self) -> str | None:
         from anton.core.tools.tool_handlers import handle_launch_backend
 
-        code = await asyncio.to_thread(_code_digest, self._folder)
-        if code == self._code:
-            return None
-        self._code = code
         outcome = await handle_launch_backend(self._session, {
             "slug": self._slug,
-            "path": self._recorded.script,
-            "extra_args": list(self._recorded.extra_args),
+            "path": self._seen.script,
+            "extra_args": list(self._seen.extra_args),
+            "health_timeout": _START_TIMEOUT_S,
         })
-        self.restarted = outcome.ok
-        return None if outcome.ok else str(outcome.content)
+        if outcome.ok:
+            return None
+        try:
+            return str(json.loads(outcome.content)["message"])
+        except (ValueError, TypeError, KeyError):
+            return str(outcome.content)

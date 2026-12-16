@@ -52,7 +52,7 @@ from anton.core.artifacts.live_data_guidance import data_service_in_page
 
 if TYPE_CHECKING:
     from anton.core.artifact_editor.workspace import ArtifactWorkspace
-    from anton.core.artifacts.backend_restart import RunningBackend
+    from anton.core.artifacts.backend_restart import AppBackend
     from anton.core.backends.sandbox import ReadPolicy
 
 __all__ = [
@@ -417,11 +417,11 @@ class PackageChecker:
 
 
 class BackendChecker:
-    """Restarts a running app whose backend code changed. Fails when it doesn't start."""
+    """Restarts an app that does not run its edited backend code. Fails when it doesn't start."""
 
     channel = "backend"
 
-    def __init__(self, backend: "RunningBackend") -> None:
+    def __init__(self, backend: "AppBackend") -> None:
         self._backend = backend
 
     async def check(self, ws: "ArtifactWorkspace", changed: list[str]) -> CheckResult:
@@ -668,7 +668,7 @@ class ChainChecker:
     a document and is otherwise silent (unverified, no note). A static failure ends the check (no browser needed to say a script does not
     parse). A browser channel that comes back unverified hands over to the next
     one; when none can vouch for the page the result is unverified, with every
-    reason in its note.
+    reason in its note. A backend that started hands over silently.
     """
 
     def __init__(self, checkers: Sequence[Checker]) -> None:
@@ -719,7 +719,7 @@ def select_checker(
     read_policy=None,
     live_app_address: Callable[[], Awaitable[str | None]] | None = None,
     preview_staged: bool = False,
-    backend: "RunningBackend | None" = None,
+    backend: "AppBackend | None" = None,
 ) -> ChainChecker:
     """The checks this environment can run for an artifact of ``kind``.
 

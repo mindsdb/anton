@@ -722,6 +722,8 @@ async def _relaunch_locked(
     relayed = isinstance(seatbelt, AppContainerSandbox)
     backend_port = _free_port() if relayed else port
 
+    # Read before the start: a file changed while it starts then counts as not running yet.
+    code = await asyncio.to_thread(backend_record.code_digest, folder, script)
     cmd = [venv_python, str(script), "--port", str(backend_port), *extra_args]
     env = build_backend_env(
         extra_env,
@@ -786,7 +788,8 @@ async def _relaunch_locked(
 
         try:
             await asyncio.to_thread(
-                backend_record.write_record, folder, pid=proc.pid, port=port, script=script, extra_args=extra_args
+                backend_record.write_record, folder, pid=proc.pid, port=port, script=script,
+                extra_args=extra_args, code=code,
             )
         except (OSError, psutil.Error) as exc:
             _log.warning("could not record backend of %s (pid %s): %s", slug, proc.pid, exc)

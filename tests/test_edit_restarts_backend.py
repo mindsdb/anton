@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import sys
 import urllib.request
 from pathlib import Path
@@ -75,6 +76,7 @@ class _App:
         return _session(self.tmp_path, ScriptedLLM(list(steps)), _scratchpads=_Pool(), _tracked_backends={}, **extra)
 
     async def start(self, **tool_input) -> None:
+        """Start the app from another session, as the preview or an earlier turn does."""
         outcome = await handle_launch_backend(self.session(), {"slug": self.slug, **tool_input})
         assert outcome.ok, outcome.content
 
@@ -167,8 +169,10 @@ async def test_an_edit_given_up_on_leaves_the_old_app_running(app):
 async def test_a_cancelled_edit_leaves_the_old_app_running(app):
     await app.start()
     asked = asyncio.Event()
+    seen = []
 
     async def preview(slug, timeout_s):
+        seen.append(await asyncio.to_thread(app.answer))
         asked.set()
         await asyncio.sleep(60)
 
@@ -177,6 +181,7 @@ async def test_a_cancelled_edit_leaves_the_old_app_running(app):
     edit.cancel()
     with pytest.raises(asyncio.CancelledError):
         await edit
+    assert seen == ["v2"]
     assert (app.folder / "backend.py").read_text() == BACKEND
     assert await asyncio.to_thread(app.answer) == "v1"
 
@@ -187,3 +192,83 @@ async def test_where_the_user_sees_only_the_published_app_nothing_is_restarted(a
     outcome = await app.edit(app.session(reply(diff(V2)), _app_backends_reachable=False))
     assert outcome.ok is True
     assert app.pid() == old_pid
+
+
+async def test_a_page_edit_does_not_restart_an_app_whose_backend_was_already_out_of_date(app):
+    await app.start()
+    old_pid = app.pid()
+    (app.folder / "backend.py").write_text(BACKEND + "\n# changed earlier\n")
+    await app.edit(app.session(reply(diff(FULLSTACK_COLOR_PATCH))))
+    assert app.pid() == old_pid
+
+
+async def test_a_repair_that_leaves_the_broken_backend_is_not_a_success(app):
+    await app.start()
+    outcome = await app.edit(app.session(reply(diff(DOES_NOT_START)), reply(diff(FULLSTACK_COLOR_PATCH))))
+    assert outcome.ok is False
+    assert "did not start on the changed code" in outcome.content
+    assert "browser check twice" not in outcome.content
+    assert (app.folder / "backend.py").read_text() == BACKEND
+    assert await asyncio.to_thread(app.answer) == "v1"
+
+
+async def test_an_app_that_takes_longer_than_the_default_to_start_is_restarted(app):
+    slow = BACKEND.replace("import http.server, sys", "import http.server, sys, time\n\ntime.sleep(11)")
+    (app.folder / "backend.py").write_text(slow)
+    await app.start(health_timeout=40)
+    outcome = await app.edit(app.session(reply(diff(V2))))
+    assert outcome.ok is True
+    assert await asyncio.to_thread(app.answer) == "v2"
+
+
+async def test_an_app_opened_during_the_edit_ends_on_the_edited_code(app):
+    """The preview starts the app on the first version of the edit; the repair then changes it again."""
+    seen = []
+
+    async def preview(slug, timeout_s):
+        if not seen:
+            await app.start()
+        seen.append(await asyncio.to_thread(app.answer))
+        failed = len(seen) == 1
+        return {"status": "failed" if failed else "passed", "errors": [{"message": "x"}] if failed else [], "ms": 5}
+
+    to_v3 = '@backend.py\n-ANSWER = "v2"\n+ANSWER = "v3"\n'
+    outcome = await app.edit(app.session(reply(diff(V2)), reply(diff(to_v3)), _preview_checker=preview))
+    assert outcome.ok is True
+    assert seen == ["v2", "v3"]
+
+
+async def test_a_launcher_that_raises_is_not_a_success(app, monkeypatch):
+    await app.start()
+
+    async def refuse(self, slug):
+        raise PermissionError("no venv")
+
+    monkeypatch.setattr(_Pool, "venv_python", refuse)
+    outcome = await app.edit(app.session(reply(diff(V2)), RuntimeError("boom")))
+    assert outcome.ok is False
+    assert (app.folder / "backend.py").read_text() == BACKEND
+    assert await asyncio.to_thread(app.answer) == "v1"
+
+
+async def test_a_second_cancel_still_brings_the_old_app_back(app):
+    await app.start()
+    asked = asyncio.Event()
+
+    async def preview(slug, timeout_s):
+        asked.set()
+        await asyncio.sleep(60)
+
+    edit = asyncio.create_task(app.edit(app.session(reply(diff(V2)), _preview_checker=preview)))
+    await asyncio.wait_for(asked.wait(), 20)
+    edit.cancel()
+    await asyncio.sleep(0.05)
+    edit.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await edit
+    for _ in range(100):
+        with contextlib.suppress(OSError):
+            if await asyncio.to_thread(app.answer) == "v1":
+                return
+        await asyncio.sleep(0.1)
+    pytest.fail("the old app did not come back")

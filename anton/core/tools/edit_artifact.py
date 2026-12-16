@@ -19,7 +19,7 @@ building a parallel one:
 * a running live app is relaunched on its new files (`_relaunch_live_apps`),
   and its address is what the render check's URL mode loads;
 * outside app slots, a running backend is restarted when its code changed
-  (`RunningBackend`), before a browser loads the page.
+  (`AppBackend`), before a browser loads the page.
 
 Progress streams while the edit runs: the editor reports by calling a
 `Progress` object, a streaming handler reports by yielding, so a queue sits
@@ -188,7 +188,7 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
     from anton.core.artifact_editor.workspace import ArtifactWorkspace
     from anton.core.artifacts import live_app_slots
     from anton.core.artifacts.backend_launcher import CONNECTIONS_NEED_APPROVAL, app_backends_reachable
-    from anton.core.artifacts.backend_restart import RunningBackend
+    from anton.core.artifacts.backend_restart import AppBackend
     from anton.core.artifacts.page_copies import turn_pages_of
     from anton.core.backends.sandbox import cell_sandbox_of, read_policy_of
     from anton.core.tools.tool_handlers import (
@@ -307,7 +307,7 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
 
     backend = None
     if fullstack and sandbox is None and not published_only:
-        backend = await RunningBackend.find(session, slug, Path(folder))
+        backend = await asyncio.to_thread(AppBackend, session, slug, Path(folder))
 
     screenshots = not render_screenshots_refused(session)
     checker = select_checker(
@@ -350,7 +350,8 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
             remove_created(Path(folder), style_created, policy=read_policy)
         if backend is not None:
             # After a rollback or a cancelled edit too: the app then goes back to its old code.
-            start_error = await backend.sync()
+            # Shielded, so a second cancel does not leave the app stopped.
+            start_error = await asyncio.shield(backend.sync())
 
     with contextlib.suppress(Exception):
         store.rescan_files(slug)
@@ -371,10 +372,13 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
                  f"was before this call. Why: {outcome.error}."]
         lines += _check_lines(outcome, label, published=published_only)
         if start_error is not None:
-            lines.append(f"The app is stopped, and it did not start again on those files: {start_error}")
-        if failed_check:
             lines.append(
-                "The change failed its browser check twice. Do not call edit_artifact for this page again this "
+                f"The app did not start again on those files, so it may be down. Tell the user. {start_error}")
+        if failed_check:
+            failed_at = ("The app did not start on the changed code." if outcome.check.channel == "backend"
+                         else "The change failed its browser check twice.")
+            lines.append(
+                f"{failed_at} Do not call edit_artifact for this page again this "
                 "turn. Tell the user the change could not be made safely, what the check found, and that the "
                 "artifact is unchanged.")
             reason = "edit_check_failed"
@@ -424,9 +428,11 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
     lines += _check_lines(outcome, label, published=published_only)
     lines += live_lines
     if start_error is not None:
+        still_up = await asyncio.to_thread(backend.running)
+        app_state = "the app still runs its old code" if still_up else "the app is stopped"
         lines.append(
-            f"The files are changed, but the app is stopped because its backend did not start: {start_error}\n"
-            "Fix it with edit_artifact, or tell the user the app does not run and why.")
+            f"The files are changed, but {app_state}: the new backend code did not start. {start_error}\n"
+            "Fix it with edit_artifact, or tell the user the change does not work yet and why.")
         yield ToolOutcome("\n".join(lines), ok=False, reason="launch_failed")
         return
     if backend is not None and backend.restarted:
