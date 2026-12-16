@@ -17,7 +17,9 @@ building a parallel one:
 * attribution (`track_edits_since`) and the store's file list
   (`rescan_files`);
 * a running live app is relaunched on its new files (`_relaunch_live_apps`),
-  and its address is what the render check's URL mode loads.
+  and its address is what the render check's URL mode loads;
+* outside app slots, a running backend is restarted when its code changed
+  (`RunningBackend`), before a browser loads the page.
 
 Progress streams while the edit runs: the editor reports by calling a
 `Progress` object, a streaming handler reports by yielding, so a queue sits
@@ -186,6 +188,7 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
     from anton.core.artifact_editor.workspace import ArtifactWorkspace
     from anton.core.artifacts import live_app_slots
     from anton.core.artifacts.backend_launcher import CONNECTIONS_NEED_APPROVAL, app_backends_reachable
+    from anton.core.artifacts.backend_restart import RunningBackend
     from anton.core.artifacts.page_copies import turn_pages_of
     from anton.core.backends.sandbox import cell_sandbox_of, read_policy_of
     from anton.core.tools.tool_handlers import (
@@ -302,12 +305,16 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
             await live_app_slots.relaunch_changed_apps(session, store, [slug])
             return await live_app_slots.running_app_address(session, folder=Path(folder))
 
+    backend = None
+    if fullstack and sandbox is None and not published_only:
+        backend = await RunningBackend.find(session, slug, Path(folder))
+
     screenshots = not render_screenshots_refused(session)
     checker = select_checker(
         kind, slug=slug, cell_sandbox=sandbox, previous_html=previous_html, screenshot=screenshots,
         read_policy=read_policy,
         preview_checker=None if published_only else getattr(session, "_preview_checker", None),
-        live_app_address=live_address, preview_staged=store.is_staged(slug),
+        live_app_address=live_address, preview_staged=store.is_staged(slug), backend=backend,
     )
     settings = getattr(session, "_settings", None)
     queue: asyncio.Queue = asyncio.Queue()
@@ -321,6 +328,7 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
 
     work = asyncio.ensure_future(editor.edit(task))
     kept = False
+    start_error = None
     try:
         try:
             async for line in _run_with_progress(work, queue):
@@ -340,6 +348,9 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
             from anton.core.tools.generate_artifact.attachments import remove_created
 
             remove_created(Path(folder), style_created, policy=read_policy)
+        if backend is not None:
+            # After a rollback or a cancelled edit too: the app then goes back to its old code.
+            start_error = await backend.sync()
 
     with contextlib.suppress(Exception):
         store.rescan_files(slug)
@@ -359,6 +370,8 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
         lines = [f"Error: the edit of “{name}” (`{slug}`) could not be made safely, so every file is back as it "
                  f"was before this call. Why: {outcome.error}."]
         lines += _check_lines(outcome, label, published=published_only)
+        if start_error is not None:
+            lines.append(f"The app is stopped, and it did not start again on those files: {start_error}")
         if failed_check:
             lines.append(
                 "The change failed its browser check twice. Do not call edit_artifact for this page again this "
@@ -410,6 +423,14 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
         lines.append(f"What changed: {outcome.reply}")
     lines += _check_lines(outcome, label, published=published_only)
     lines += live_lines
+    if start_error is not None:
+        lines.append(
+            f"The files are changed, but the app is stopped because its backend did not start: {start_error}\n"
+            "Fix it with edit_artifact, or tell the user the app does not run and why.")
+        yield ToolOutcome("\n".join(lines), ok=False, reason="launch_failed")
+        return
+    if backend is not None and backend.restarted:
+        lines.append("The running app was restarted on the new backend code.")
     if status == "passed":
         lines.append(
             "The change is applied and a browser loaded the page without finding a problem. Do NOT re-read, "

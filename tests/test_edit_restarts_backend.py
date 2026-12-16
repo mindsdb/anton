@@ -1,0 +1,189 @@
+"""edit_artifact restarts a running app when its backend code changed, outside app slots."""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+from anton.core.artifacts import ArtifactStore, backend_record
+from anton.core.tools.tool_handlers import handle_launch_backend
+
+from tests.test_artifact_editor_loop import PAGE, ScriptedLLM, diff, reply
+from tests.test_edit_artifact_tool import FULLSTACK_COLOR_PATCH, _drive, _session
+
+BACKEND = '''import http.server, sys
+
+ANSWER = "v1"
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write((ANSWER + " " + " ".join(sys.argv[3:])).encode())
+
+    def log_message(self, *a):
+        pass
+
+
+http.server.HTTPServer(("127.0.0.1", int(sys.argv[2])), Handler).serve_forever()
+'''
+V2 = '@backend.py\n-ANSWER = "v1"\n+ANSWER = "v2"\n'
+DOES_NOT_START = '@backend.py\n-ANSWER = "v1"\n+ANSWER = missing_name\n'
+STARTS_AGAIN = '@backend.py\n-ANSWER = missing_name\n+ANSWER = "v3"\n'
+
+
+class _Pool:
+    """Scratchpads that run backends on this Python, with no sandbox policy."""
+
+    cell_sandbox = None
+
+    async def venv_python(self, slug):
+        return sys.executable
+
+    async def get_or_create(self, slug):
+        return object()
+
+
+@pytest.fixture(autouse=True)
+def _env(tmp_path, monkeypatch):
+    from anton.core.artifact_editor.records import LOG_ENV_VAR
+
+    monkeypatch.setenv(LOG_ENV_VAR, str(tmp_path / "record.jsonl"))
+    for name in ("ANTON_RENDER_CHECK_URL", "ANTON_ARTIFACT_EDITOR", "ANTON_LIVE_APP_SLOTS"):
+        monkeypatch.delenv(name, raising=False)
+
+
+class _App:
+    def __init__(self, tmp_path: Path) -> None:
+        self.tmp_path = tmp_path
+        self.store = ArtifactStore(tmp_path / "artifacts")
+        self.slug = self.store.create(
+            name="Orders", description="orders app", type="fullstack-stateless-app", primary="static/index.html",
+        ).slug
+        self.folder = self.store.folder_for(self.slug)
+        (self.folder / "static").mkdir(exist_ok=True)
+        (self.folder / "static" / "index.html").write_text(PAGE)
+        (self.folder / "backend.py").write_text(BACKEND)
+
+    def session(self, *steps, **extra):
+        """A new turn's session: it tracks no backend an earlier one started."""
+        return _session(self.tmp_path, ScriptedLLM(list(steps)), _scratchpads=_Pool(), _tracked_backends={}, **extra)
+
+    async def start(self, **tool_input) -> None:
+        outcome = await handle_launch_backend(self.session(), {"slug": self.slug, **tool_input})
+        assert outcome.ok, outcome.content
+
+    async def edit(self, session):
+        return (await _drive(session, {"slug": self.slug, "task": "change it"}))[1]
+
+    def pid(self) -> int | None:
+        found = backend_record.find_recorded_process(self.folder)
+        return None if found is None else found.process.pid
+
+    def answer(self) -> str:
+        """What the app says on the port the preview opens."""
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.store.open(self.slug).port}/", timeout=2) as response:
+            return response.read().decode().strip()
+
+
+@pytest.fixture
+async def app(tmp_path):
+    made = _App(tmp_path)
+    yield made
+    found = backend_record.find_recorded_process(made.folder)
+    if found is not None:
+        await asyncio.to_thread(backend_record.stop_process_tree, found.process, timeout=1)
+
+
+async def test_a_backend_edit_restarts_the_running_app_before_the_preview_is_asked(app):
+    await app.start()
+    old_pid = app.pid()
+    seen = []
+
+    async def preview(slug, timeout_s):
+        seen.append(await asyncio.to_thread(app.answer))
+        return {"status": "passed", "errors": [], "ms": 5}
+
+    outcome = await app.edit(app.session(reply(diff(V2)), _preview_checker=preview))
+
+    assert outcome.ok is True
+    assert seen == ["v2"]
+    assert await asyncio.to_thread(app.answer) == "v2"
+    assert app.pid() != old_pid
+    assert "restarted on the new backend code" in outcome.content
+
+
+async def test_a_backend_edit_restarts_the_app_when_no_preview_is_open(app):
+    await app.start()
+    outcome = await app.edit(app.session(reply(diff(V2))))
+    assert outcome.ok is True
+    assert await asyncio.to_thread(app.answer) == "v2"
+
+
+async def test_a_page_edit_leaves_the_app_running(app):
+    await app.start()
+    old_pid = app.pid()
+    outcome = await app.edit(app.session(reply(diff(FULLSTACK_COLOR_PATCH))))
+    assert outcome.ok is True
+    assert app.pid() == old_pid
+    assert "restarted" not in outcome.content
+
+
+async def test_an_app_that_is_not_running_is_not_started(app):
+    outcome = await app.edit(app.session(reply(diff(V2))))
+    assert outcome.ok is True
+    assert app.pid() is None
+
+
+async def test_the_restart_keeps_the_arguments_the_app_was_started_with(app):
+    await app.start(extra_args=["--team", "north"])
+    await app.edit(app.session(reply(diff(V2))))
+    assert await asyncio.to_thread(app.answer) == "v2 --team north"
+
+
+async def test_a_backend_that_does_not_start_goes_back_to_the_editor(app):
+    await app.start()
+    session = app.session(reply(diff(DOES_NOT_START)), reply(diff(STARTS_AGAIN)))
+    outcome = await app.edit(session)
+    assert outcome.ok is True
+    assert await asyncio.to_thread(app.answer) == "v3"
+    assert "missing_name" in str(session._llm.calls[1]["messages"])
+
+
+async def test_an_edit_given_up_on_leaves_the_old_app_running(app):
+    await app.start()
+    outcome = await app.edit(app.session(reply(diff(DOES_NOT_START)), RuntimeError("boom")))
+    assert outcome.ok is False
+    assert (app.folder / "backend.py").read_text() == BACKEND
+    assert await asyncio.to_thread(app.answer) == "v1"
+    assert "app is stopped" not in outcome.content
+
+
+async def test_a_cancelled_edit_leaves_the_old_app_running(app):
+    await app.start()
+    asked = asyncio.Event()
+
+    async def preview(slug, timeout_s):
+        asked.set()
+        await asyncio.sleep(60)
+
+    edit = asyncio.create_task(app.edit(app.session(reply(diff(V2)), _preview_checker=preview)))
+    await asyncio.wait_for(asked.wait(), 20)
+    edit.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await edit
+    assert (app.folder / "backend.py").read_text() == BACKEND
+    assert await asyncio.to_thread(app.answer) == "v1"
+
+
+async def test_where_the_user_sees_only_the_published_app_nothing_is_restarted(app):
+    await app.start()
+    old_pid = app.pid()
+    outcome = await app.edit(app.session(reply(diff(V2)), _app_backends_reachable=False))
+    assert outcome.ok is True
+    assert app.pid() == old_pid
