@@ -1166,7 +1166,11 @@ _VERIFIER_JUDGMENT_RUBRIC = (
     "When the assistant declines work without asking for input, count the "
     "requested results it actually delivered. One or more delivered alongside "
     "a refusal means PARTIAL_REFUSAL. Only zero delivered means FULL_REFUSAL. "
-    "Preparation or an attempted tool call alone is not a delivered result."
+    "Preparation or an attempted tool call alone is not a delivered result. "
+    "An environment blocker is different: if two approaches failed because "
+    "required system dependencies cannot be installed, choose STUCK even if "
+    "the assistant proposes another workaround. An explicit request for user "
+    "input still takes precedence."
 )
 
 # Opens the block that shows the model text the user added mid-turn (ENG-4194).
