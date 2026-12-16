@@ -882,6 +882,15 @@ def test_known_data_asks_the_outer_agent_to_name_the_scratchpad():
     assert "NAME THE SCRATCHPAD" in GENERATE_ARTIFACT_TOOL.description
 
 
+def test_known_data_takes_the_stated_period_not_a_worked_out_end_date():
+    """An end date the agent works out is often the last week's start, which drops that week."""
+    from anton.core.tools.tool_defs import GENERATE_ARTIFACT_TOOL
+
+    schema_text = GENERATE_ARTIFACT_TOOL.input_schema["properties"]["known_data"]["description"]
+    assert "Give a period as the user or source states it" in schema_text
+    assert "do not work out its end date" in schema_text
+
+
 def test_known_data_asks_for_the_rows_and_says_a_new_request_does_not_inherit_it():
     """The gathering rule counts only the values themselves, and a new
     iteration does not reuse the saved copy: the agent has to know both."""

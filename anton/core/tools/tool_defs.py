@@ -500,8 +500,9 @@ GENERATE_ARTIFACT_TOOL = ToolDef(
                 "description": (
                     "Paste observed rows or values (a few hundred rows at most; a "
                     "description alone does not count) or recalled source access details; "
-                    "name the scratchpad/cell if fetched. A new request does not reuse "
-                    "it: pass it again."
+                    "name the scratchpad/cell if fetched. Give a period as the user or "
+                    "source states it (start and number of weeks or months); do not work "
+                    "out its end date. A new request does not reuse it: pass it again."
                 ),
             },
             "user_preferences": {
