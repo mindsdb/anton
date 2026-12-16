@@ -32,7 +32,9 @@ What the profile allows, measured on macOS 15 (ENG-4907):
   ``.anton``, ``conversations`` or ``skills`` in any letter case (a
   project's memory, chats and skills), where nothing at all is allowed. The
   grant's own entry can't be written, so it can't be moved, removed, cloned
-  or locked, and nothing inside can be carried out from under those names;
+  or locked, and a withheld folder directly in it can't be moved out. A
+  folder deeper in the grant can, with any withheld folder below it, so the
+  host grants no folder that holds another project's folder;
 - the network, and only the Mach services libc, TLS and DNS need.
 
 It denies by default. An allow-by-default profile let a cell ``open`` an app
@@ -269,6 +271,8 @@ class SeatbeltSandbox:
     denied_roots: tuple[Path, ...]
     read_only_dirs: tuple[Path, ...] = ()
     attachment_dirs: tuple[Path, ...] = ()
+    #: Other projects' folders, each holding no further project: see the
+    #: module docstring for why the host checks that.
     project_grants: tuple[Path, ...] = ()
     _writable: tuple[Path, ...] = field(init=False, repr=False, compare=False)
     #: The note for a refused read; a Mac chat can also add another project's folder.
