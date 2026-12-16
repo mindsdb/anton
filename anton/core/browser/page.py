@@ -410,6 +410,13 @@ def _screens(ys: list[int], viewport: int, side: str) -> str:
     return f"{span} {noun} {'down' if side == 'below' else 'up'}"
 
 
+def past_screen(page: Page, el: Element) -> bool:
+    """Whether ``el`` is above or below the screen, from a host that says
+    where its off-screen elements are."""
+    viewport = page.scroll.viewport if page.scroll else 0
+    return viewport > 0 and bool(_side(el, viewport))
+
+
 def _in_full(el: Element) -> Element:
     """An element past the screen as the detailed zone lists it: the markers
     say where the screen ends, so its line drops "(offscreen)"."""

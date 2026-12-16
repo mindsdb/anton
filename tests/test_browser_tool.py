@@ -1157,6 +1157,25 @@ async def test_a_step_that_opens_a_tab_switches_to_it_and_says_so(step):
     assert [t["id"] for t in host.tabs] == ["t1", "t2"]
 
 
+async def test_a_click_on_an_element_below_the_screen_says_the_page_scrolled_to_it():
+    page = results_page(screen_links=3, cards=0)
+    host = FakeHost(pages=[page, page])
+    session = make_session(host)
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "click", "element": 246}})
+    assert result.ok
+    assert result.content.startswith("Done: click [246]. The page scrolled to [246] first.")
+
+
+async def test_a_click_on_screen_that_makes_the_page_jump_says_nothing_of_scrolling():
+    page = results_page(screen_links=3, cards=0)
+    jumped = {**page, "scroll": {**page["scroll"], "y": 2000}}
+    host = FakeHost(pages=[page, jumped])
+    session = make_session(host)
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "click", "element": 1}})
+    assert result.ok
+    assert "scrolled to" not in result.content
+
+
 async def test_a_step_that_opens_no_tab_stays_on_its_page():
     host = FakeHost()
     session = make_session(host)

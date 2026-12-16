@@ -53,7 +53,7 @@ from anton.core.browser.client import (
     cut_reason,
 )
 from anton.core.browser.models import ActionResult, Element, HeldStep, Page, SavedTab, Site, StepKey, Tab, WaitFor
-from anton.core.browser.page import CAPTCHA_NAME, format_diff, format_page, human_check, signature
+from anton.core.browser.page import CAPTCHA_NAME, format_diff, format_page, human_check, past_screen, signature
 from anton.core.browser.policy import (
     StepDecision,
     parse_step,
@@ -705,6 +705,22 @@ def _ends(step: dict) -> list[dict]:
     return [end for end in (step, step.get("from"), step.get("to")) if isinstance(end, dict)]
 
 
+#: Steps on an element that the browser scrolls into view first.
+_SCROLLING_STEPS = frozenset({"click", "type", "select", "hover"})
+
+
+def _scrolled_to(seen: Page, body: dict) -> str:
+    """" The page scrolled to [107] first." when the step's element was past
+    the screen on ``seen``, the page read just before the step. Not from the
+    scroll after it: a sort or an anchor click moves the page too."""
+    if body.get("action") not in _SCROLLING_STEPS or _has_position(body):
+        return ""
+    el = _element(seen, body.get("element"))
+    if el is None or not past_screen(seen, el):
+        return ""
+    return f" The page scrolled to [{el.id}] first."
+
+
 def _has_position(step: dict) -> bool:
     """Whether the step acts at a point. A host takes a point over an element
     when a step names both."""
@@ -1269,7 +1285,7 @@ async def _do_act(session: "ChatSession", tc_input: dict) -> str | ToolOutcome:
             return await _after_tab_change(session, f"Done: {_describe(body)}. It opened new tab {tab.id}{where}, which is the active tab now.")
     page = result.page or await state.client.page(session_id=state.session_id)
     checked = await _unless_human_check(session, page)
-    return f"Done: {_describe(body)}.\n\n{checked or _show(state, page)}"
+    return f"Done: {_describe(body)}.{_scrolled_to(current, body)}\n\n{checked or _show(state, page)}"
 
 
 def _step_alias(action: str) -> Callable[["ChatSession", dict], Awaitable[str | ToolOutcome]]:
