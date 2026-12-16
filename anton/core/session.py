@@ -2318,6 +2318,7 @@ class ChatSession:
         # the client themselves (cowork-server) pass their settings to the
         # session, and this is how the deadline setting reaches their client.
         self._llm.model_call_idle_timeout_s = s.model_call_idle_timeout_s
+        self._llm.model_response_headers_timeout_s = s.model_response_headers_timeout_s
         # The image role's model, by the same route (ENG-4024). The client's
         # own wins: `LLMClient.from_settings` already took it from settings.
         image_model = _named_model(getattr(s, "image_model", None))
