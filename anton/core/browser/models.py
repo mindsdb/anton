@@ -60,6 +60,36 @@ class Grid(_Answer):
     columns: list[str] = []
 
 
+class CardPlace(_Answer):
+    """Which card an element is in: item ``item`` of card group ``group``
+    (``Page.cards``)."""
+
+    group: int
+    item: int
+
+
+class Section(_Answer):
+    """A part of the page under one heading (an ``h2``, a form's legend), or
+    a landmark such as the sidebar when no heading comes before it."""
+
+    id: int
+    title: str = ""
+    #: Where its heading starts, in CSS pixels from the top of the viewport;
+    #: negative above it.
+    y: int = 0
+
+
+class CardGroup(_Answer):
+    """Blocks of the same make repeated side by side, such as a results
+    list's hotels."""
+
+    group: int
+    #: Each card's title, in page order.
+    titles: list[str] = []
+    #: The section the cards are in.
+    section: int | None = None
+
+
 class Element(_Answer):
     """One numbered element of a page, as the agent reads and acts on it."""
 
@@ -85,6 +115,12 @@ class Element(_Answer):
     text: str = ""
     #: Its place in a grid, which the model reads drawn as a grid.
     cell: Cell | None = None
+    #: Where its box starts, in CSS pixels from the top of the viewport;
+    #: negative above it. None from a host that doesn't say.
+    y: int | None = None
+    #: The section it is in (``Page.sections``).
+    section: int | None = None
+    card: CardPlace | None = None
 
     @property
     def secret(self) -> bool:
@@ -112,6 +148,8 @@ class Page(_Answer):
     #: that doesn't say.
     challenges: list[Challenge] | None = None
     grids: list[Grid] = []
+    sections: list[Section] = []
+    cards: list[CardGroup] = []
 
 
 class ActionResult(_Answer):

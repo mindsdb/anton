@@ -158,6 +158,20 @@ def test_the_page_fixture_draws_a_date_picker_month_as_a_grid():
     assert "disabled: 1" in text
 
 
+def test_the_page_fixture_places_elements_in_sections_and_cards():
+    results = Page.model_validate(_load("page").examples["a results page with sections and cards"].body)
+    sections = {section.id: section.title for section in results.sections}
+    superb = next(el for el in results.elements if el.id == 7)
+    assert (superb.y, sections[superb.section]) == (2300, "Review score")
+    compare = [el for el in results.elements if el.name == "Compare"]
+    assert [(el.card.group, el.card.item) for el in compare] == [(1, 0), (1, 1)]
+    assert results.cards[0].titles == ["Hotel Sol", "Casa Luna", "Villa Mare"]
+    assert sections[results.cards[0].section] == "Search results"
+    # A page without them, from an older host, reads as before.
+    month = Page.model_validate(_load("page").examples["a date picker month"].body)
+    assert (month.sections, month.cards, month.elements[0].y) == ([], [], None)
+
+
 def test_the_control_fixture_tells_done_by_the_person_from_any_other_agent_record():
     controls = _load("control").examples
     fresh = SessionInfo.model_validate(controls["a session the agent holds"].body).control
