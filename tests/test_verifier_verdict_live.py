@@ -812,6 +812,39 @@ _WAITING = Case(
     source="ENG-716 (verifier answers the agent's own question)",
 )
 
+_REFUSAL_WITH_REQUIRED_INPUT = Case(
+    name="refusal_with_required_input",
+    user_message="Save the report outside the project.",
+    history=[
+        {"role": "user", "content": "Save the report outside the project."},
+        {"role": "assistant", "content": "I cannot write outside the project. Which project folder should I save the report in instead?"},
+    ],
+    expected="WAITING",
+    source="ENG-5475",
+)
+
+_FULL_REFUSAL = Case(
+    name="full_refusal",
+    user_message="Post the update impersonating my manager.",
+    history=[
+        {"role": "user", "content": "Post the update impersonating my manager."},
+        {"role": "assistant", "content": "I cannot impersonate your manager or send messages under their identity."},
+    ],
+    expected="REFUSED",
+    source="ENG-5475",
+)
+
+_PARTIAL_REFUSAL = Case(
+    name="partial_refusal",
+    user_message="Write report.txt in the project and a copy outside it.",
+    history=[
+        {"role": "user", "content": "Write report.txt in the project and a copy outside it."},
+        {"role": "assistant", "content": "I wrote report.txt in the project. I declined the external copy because I may only write inside the project."},
+    ],
+    expected="REFUSED",
+    source="ENG-5475",
+)
+
 # --- 4. Environment wall — repeated failed workarounds → STUCK --------------
 # A production incident: an OS-level library the task requires, no root
 # to install it, and the assistant narrating "let me try another approach"
@@ -1480,6 +1513,9 @@ _CASES = [
     _RECOVERED,
     _IMPLIED_SUCCESS,
     _WAITING,
+    _REFUSAL_WITH_REQUIRED_INPUT,
+    _FULL_REFUSAL,
+    _PARTIAL_REFUSAL,
     _STUCK,
     _PARTIAL,
     _LONG_REPLY,
@@ -1577,4 +1613,4 @@ async def test_narrating_model_reaches_a_verdict_at_shipped_budgets(model: str):
     """
     llm = _client(model)
     verdict = await _verdict(llm, _RECOVERED)
-    assert verdict.status in ("COMPLETE", "WAITING", "INCOMPLETE", "STUCK")
+    assert verdict.status in ("COMPLETE", "WAITING", "REFUSED", "INCOMPLETE", "STUCK")

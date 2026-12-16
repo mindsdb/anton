@@ -526,7 +526,7 @@ class _VerifierVerdict(BaseModel):
     shipped guarantee, so the order stays.
     """
 
-    status: Literal["COMPLETE", "WAITING", "INCOMPLETE", "STUCK"] = Field(
+    status: Literal["COMPLETE", "WAITING", "REFUSED", "INCOMPLETE", "STUCK"] = Field(
         description=(
             "Classify the assistant's latest message against the user's request. "
             "Judge the FINAL delivered outcome, not every intermediate step taken "
@@ -562,9 +562,8 @@ class _VerifierVerdict(BaseModel):
             "and it cannot be worked out from what is recorded, without substituting a "
             "related figure, the absence is the answer.\n"
             "- WAITING: the assistant's latest message asks the user a question it "
-            "genuinely needs answered to proceed with the requested task, or is a "
-            "reasoned refusal. This is a valid stopping point — do NOT treat it as "
-            "unfinished; the correct action is to wait for the user's reply. "
+            "genuinely needs answered to proceed with the requested task. This "
+            "includes a request for confirmation even if another part was refused. "
             # Without this carve-out INCOMPLETE's early-stop sentence reads as
             # penalising the ask itself: 8 of 31 production WAITING turns
             # re-scored INCOMPLETE on an earlier wording, which is ENG-716.
@@ -573,6 +572,10 @@ class _VerifierVerdict(BaseModel):
             "link, a Drive connection, credentials), or to make a decision — "
             "even after a single failed attempt. Asking is a valid stop, never a "
             "premature one.\n"
+            "- REFUSED: the assistant explicitly declines all or part of the "
+            "request because it is outside an allowed boundary and needs no answer "
+            "from the user. A failed attempt or missing data alone is not a refusal. "
+            "If it asks for input needed to proceed, choose WAITING instead.\n"
             "- INCOMPLETE: the assistant stopped partway through the requested task "
             "WITHOUT asking the user anything, and could keep going on its own — "
             "including when it implied success but the data its answer actually "
@@ -663,22 +666,6 @@ class _VerifierVerdict(BaseModel):
         # An explicit `null` here otherwise fails validation for the WHOLE
         # verdict, not just this field — fall back to the field default.
         return False if v is None else v
-
-
-class _WaitingReplyAsks(BaseModel):
-    """Whether a WAITING reply asks the user for anything. WAITING also covers
-    a reasoned refusal, which asks nothing, and only an ask leaves a scheduled
-    run needing an answer (see `_waiting_reply_asks_user`)."""
-
-    asks_user: bool = Field(
-        description=(
-            "True when the assistant's message asks the user to answer, confirm, "
-            "provide, attach, connect, approve or decide something before the work "
-            "can go on. False when it only reports what it did and what it declined "
-            "or could not do. Saying what would have been needed, without asking "
-            "for it, is not an ask."
-        )
-    )
 
 
 class _FinishAuthorization(BaseModel):
@@ -5892,35 +5879,12 @@ class ChatSession:
                 await client.aclose()
         return result
 
-    async def _waiting_reply_asks_user(self, reply: str) -> bool:
-        """Whether a scheduled run's WAITING reply asks the user for something.
-
-        A run that declined part of its task and asked nothing is finished, so
-        it must not be recorded as waiting on an answer. True when the check
-        fails: a run shown as done while it waits on the user is the worse
-        mistake.
-        """
-        try:
-            answer = await self._llm.generate_object_code(
-                _WaitingReplyAsks,
-                system=(
-                    "An assistant ran a scheduled task with nobody watching. Decide "
-                    "whether its final message, given below, asks the user for anything."
-                ),
-                messages=[{"role": "user", "content": reply}],
-                max_tokens=_verifier_token_budgets(self._llm)[0],
-            )
-            return bool(answer.asks_user)
-        except Exception as exc:  # noqa: BLE001 - any failure reads as an ask
-            logger.warning("waiting-reply ask check failed error=%s", _safe_error_detail(exc))
-            return True
-
     def _jev_decides(self, result: "_jev.JevVerdict | None") -> bool:
-        """Jev settles only a confident COMPLETE or WAITING; the rest needs the LLM's reason."""
+        """Jev settles only a confident COMPLETE, WAITING or REFUSED; the rest needs the LLM's reason."""
         return (
             result is not None
             and not result.error
-            and result.status in ("COMPLETE", "WAITING")
+            and result.status in ("COMPLETE", "WAITING", "REFUSED")
             and result.p_status is not None
             and result.p_status >= self._jev_min_p
         )
@@ -8868,7 +8832,7 @@ class ChatSession:
             # default of 2, single-round turns), when we hit the max-rounds
             # hard stop, or after an unanswered question.
             # An unattended task may ask for confirmation before using any
-            # tools. Check that reply for WAITING without starting more work.
+            # tools. Check that reply for questions and refusals without starting more work.
             short_reply = attempt_rounds < self._verify_min_tool_rounds
             if (
                 (short_reply and (
@@ -9011,8 +8975,8 @@ class ChatSession:
                     and not attempt_made_page
                 )
                 if single_action_round and self._scheduled_run:
-                    # A clean unattended reply can still ask a question nobody
-                    # will answer, so the verifier checks it, for WAITING only.
+                    # Even a clean unattended reply can ask for input or decline
+                    # a request. Check for both without forcing continuation.
                     short_reply = True
                 elif single_action_round:
                     logger.info(
@@ -9160,7 +9124,7 @@ class ChatSession:
                 llm_status = verdict.status if verdict is not None and not jev_decided else None
                 self._record_jev(jev_result, jev_decided, llm_status)
 
-            if short_reply and (verdict is None or verdict.status != "WAITING"):
+            if short_reply and (verdict is None or verdict.status not in ("WAITING", "REFUSED")):
                 break
 
             if verdict is not None:
@@ -9346,16 +9310,14 @@ class ChatSession:
                 status, self._turn_continuations, self._max_continuations, self._turn_tool_rounds,
             )
 
-            if status in ("COMPLETE", "WAITING"):
-                if (
-                    self._scheduled_run and status == "WAITING" and self._turn_cost is not None
-                    and await self._waiting_reply_asks_user(reply)
-                ):
-                    self._turn_cost.ended_by = "question_unanswered"
-                # COMPLETE = the request is done. WAITING = the assistant asked the
-                # user something it genuinely needs, or gave a reasoned refusal —
-                # a valid stop, NOT unfinished work. In both cases the turn's final
-                # message already stands in history; do not force a continuation.
+            if status in ("COMPLETE", "WAITING", "REFUSED"):
+                # All three are valid stops. Only an unanswered request for
+                # input can be resolved by replying to a scheduled run.
+                if self._scheduled_run and self._turn_cost is not None:
+                    if status == "WAITING":
+                        self._turn_cost.ended_by = "question_unanswered"
+                    elif status == "REFUSED":
+                        self._turn_cost.ended_by = "task_refused"
                 break
             if status == "STUCK":
                 # Stuck — inject diagnosis request and let the LLM explain.

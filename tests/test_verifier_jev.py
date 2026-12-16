@@ -1,6 +1,6 @@
 """Jev as the completion verifier on MindsHub, with the LLM verifier as fallback.
 
-Jev settles only a confident COMPLETE or WAITING. Everything else, every Jev
+Jev settles only a confident COMPLETE, WAITING or REFUSED. Everything else, every Jev
 failure, and every non-MindsHub (BYOK) route uses the LLM verifier as before.
 """
 
@@ -20,9 +20,7 @@ from tests.conftest import make_mock_llm
 from anton.core.llm import jev
 from anton.core.llm.openai import OpenAIProvider
 from anton.core.llm.provider import LLMResponse, ProviderConnectionInfo, StreamComplete, ToolCall, Usage
-from anton.core.session import (
-    ChatSession, ChatSessionConfig, _VerifierVerdict, _WaitingReplyAsks, _jev_questions,
-)
+from anton.core.session import ChatSession, ChatSessionConfig, _VerifierVerdict, _jev_questions
 from anton.core.settings import CoreSettings
 
 
@@ -62,12 +60,12 @@ async def _classify(handler, timeout_s=2.0):
 
 def test_questions_carry_the_production_rubric():
     q = _jev_questions()
-    assert list(q["status"]["criteria"]) == ["COMPLETE", "WAITING", "INCOMPLETE", "STUCK"]
+    assert list(q["status"]["criteria"]) == ["COMPLETE", "WAITING", "REFUSED", "INCOMPLETE", "STUCK"]
     # The criteria are the verifier's own bullets, not a second copy.
     assert q["status"]["criteria"]["STUCK"] in _VerifierVerdict.model_fields["status"].description
 
 
-def test_questions_refuse_a_rubric_without_all_four_bullets():
+def test_questions_refuse_a_rubric_without_all_bullets():
     with pytest.raises(ValueError):
         jev.build_questions("Classify:\n- COMPLETE: done\n- WAITING: asks\n", "rubric", "small")
 
@@ -83,6 +81,13 @@ async def test_classify_reads_the_verdict_and_sends_the_request():
     result = await _classify(handler)
     assert (result.status, result.p_status, result.p_complete, result.error) == ("INCOMPLETE", 0.01, 0.12, "")
     assert seen == {"url": "https://api.example/v1/decisions", "auth": "Bearer k"}
+
+
+async def test_classify_accepts_a_refusal():
+    result = await _classify(lambda _: _answer(body={"answers": {"status": {
+        "choice": "REFUSED", "probabilities": {"REFUSED": 0.99, "COMPLETE": 0.01},
+    }}}))
+    assert (result.status, result.p_status, result.error) == ("REFUSED", 0.99, "")
 
 
 @pytest.mark.parametrize(
@@ -182,12 +187,12 @@ class _Stream:
         return self._items.pop(0)
 
 
-def _one_turn():
+def _one_turn(reply="Done: 1."):
     """A turn's model calls: one tool call, then the answer."""
     calls = iter([
         LLMResponse(content="Running.", tool_calls=[ToolCall(id="t1", name="scratchpad", input={"action": "exec", "name": "m", "code": "print(1)"})],
                     usage=Usage(input_tokens=10, output_tokens=5), stop_reason="tool_use"),
-        LLMResponse(content="Done: 1.", tool_calls=[], usage=Usage(input_tokens=10, output_tokens=5), stop_reason="end_turn"),
+        LLMResponse(content=reply, tool_calls=[], usage=Usage(input_tokens=10, output_tokens=5), stop_reason="end_turn"),
     ])
     return lambda **kwargs: _Stream([StreamComplete(response=next(calls))])
 
@@ -235,18 +240,14 @@ def test_on_by_default():
     "Please confirm, and I’ll send it.",
     "I’m ready to post this exact message to #paul-testing in Slack. Please confirm, and I’ll send it.",
 ])
-@pytest.mark.parametrize("scheduled, verdict, asks, expected", [
-    (True, "WAITING", True, ["question_unanswered"]),
-    # A refusal is WAITING too, but it asks nothing, so the run is finished.
-    (True, "WAITING", False, []),
-    # No answer from the ask check: the run still reads as waiting.
-    (True, "WAITING", None, ["question_unanswered"]),
-    (True, "COMPLETE", True, []),
-    (True, "INCOMPLETE", True, []),
-    (True, None, True, []),
-    (False, "WAITING", True, []),
+@pytest.mark.parametrize("scheduled, verdict, expected", [
+    (True, "WAITING", ["question_unanswered"]),
+    (True, "COMPLETE", []),
+    (True, "INCOMPLETE", []),
+    (True, None, []),
+    (False, "WAITING", []),
 ])
-async def test_plain_reply_before_any_tool_calls(workspace, scheduled, verdict, asks, expected, reply):
+async def test_plain_reply_before_any_tool_calls(workspace, scheduled, verdict, expected, reply):
     from anton.core.llm.provider import StreamTurnEnded
 
     session, llm = _session(workspace, jev_setting="off", scheduled_run=scheduled)
@@ -254,31 +255,19 @@ async def test_plain_reply_before_any_tool_calls(workspace, scheduled, verdict, 
     llm.plan_stream = lambda **kwargs: _Stream([StreamComplete(response=LLMResponse(
         content=reply, tool_calls=[], usage=Usage(input_tokens=10, output_tokens=5), stop_reason="end_turn",
     ))])
-    verdicts = [verdict]
-    asked = []
-
-    async def structured(schema, **kwargs):
-        if schema is _WaitingReplyAsks:
-            asked.append(kwargs["messages"][0]["content"])
-            if asks is None:
-                raise ValueError("no answer")
-            return _WaitingReplyAsks(asks_user=asks)
-        if verdicts[-1] is None:
-            raise ValueError("no verdict")
-        return _VerifierVerdict(status=verdicts[-1], reason="test")
-
-    llm.generate_object_code = AsyncMock(side_effect=structured)
+    if verdict:
+        llm.generate_object_code.return_value = _VerifierVerdict(status=verdict, reason="test")
+    else:
+        llm.generate_object_code.side_effect = ValueError("no verdict")
     try:
         endings = [event.ended_by async for event in session.turn_stream("Post the update")
                    if isinstance(event, StreamTurnEnded)]
         assert endings == expected
-        # Only a scheduled run's WAITING reply is checked for an ask.
-        assert asked == ([reply] if scheduled and verdict == "WAITING" else [])
-        assert llm.generate_object_code.call_count == int(scheduled) + len(asked)
+        assert llm.generate_object_code.call_count == int(scheduled)
         assert session._history[-1]["content"] == reply
         if expected:
             reply = "The update has been posted."
-            verdicts.append("COMPLETE")
+            llm.generate_object_code.return_value = _VerifierVerdict(status="COMPLETE", reason="posted")
             follow_up = [event async for event in session.turn_stream("Yes, send it.")]
             assert not any(isinstance(event, StreamTurnEnded) for event in follow_up)
             assert session._history[-1]["content"] == reply
@@ -286,7 +275,37 @@ async def test_plain_reply_before_any_tool_calls(workspace, scheduled, verdict, 
         await session.close()
 
 
-@pytest.mark.parametrize("status", ["COMPLETE", "WAITING"])
+@pytest.mark.parametrize("backend", ["jev", "llm"])
+@pytest.mark.parametrize("with_tools", [True, False])
+@pytest.mark.parametrize("status, expected", [
+    ("REFUSED", "task_refused"),
+    ("WAITING", "question_unanswered"),
+])
+async def test_scheduled_terminal_verdict(workspace, backend, with_tools, status, expected):
+    from anton.core.llm.provider import StreamTurnEnded
+
+    session, llm = _session(workspace, scheduled_run=True, llm_status=status)
+    reply = "I cannot post as someone else." if status == "REFUSED" else "Please confirm before I post."
+    if with_tools:
+        session._verify_min_tool_rounds = 1
+        llm.plan_stream = _one_turn(reply)
+    else:
+        session._verify_min_tool_rounds = 2
+        llm.plan_stream = lambda **kwargs: _Stream([StreamComplete(response=LLMResponse(
+            content=reply, tool_calls=[], usage=Usage(input_tokens=10, output_tokens=5), stop_reason="end_turn",
+        ))])
+    decision = _jev(status, 0.97) if backend == "jev" else jev.JevVerdict(error="timeout")
+    try:
+        with patch("anton.core.llm.jev.classify", new=AsyncMock(return_value=decision)):
+            endings = [event.ended_by async for event in session.turn_stream("Post the update")
+                       if isinstance(event, StreamTurnEnded)]
+        assert endings == [expected]
+        assert llm.generate_object_code.call_count == int(backend == "llm")
+    finally:
+        await session.close()
+
+
+@pytest.mark.parametrize("status", ["COMPLETE", "WAITING", "REFUSED"])
 async def test_a_confident_jev_verdict_skips_the_llm(workspace, status):
     session, llm = _session(workspace)
     event, _ = await _run(session, _jev(status, 0.97))

@@ -67,7 +67,7 @@ class CoreSettings(BaseSettings):
     # rounds. At 2, pure Q&A and single-tool-round turns skip it: prod data showed
     # it sent back fewer than 2.5% of single-round turns, so the call rarely pays.
     verify_min_tool_rounds: int = 2
-    # Jev settles confident COMPLETE/WAITING verdicts on MindsHub; everything else,
+    # Jev settles confident COMPLETE/WAITING/REFUSED verdicts on MindsHub; everything else,
     # and every BYOK setup, uses the LLM verifier as before. "off" is the kill switch.
     verifier_jev: Literal["on", "off"] = "on"
     verifier_jev_model: str = "jev-1.13.0"
@@ -78,7 +78,7 @@ class CoreSettings(BaseSettings):
     # native web search), and the prompt leaves it out.
     scratchpad_web_search: Literal["on", "off"] = "on"
     verifier_jev_timeout_s: float = 2.0
-    # Minimum probability of Jev's COMPLETE/WAITING for it to decide without the LLM.
+    # Minimum probability of Jev's COMPLETE/WAITING/REFUSED for it to decide without the LLM.
     verifier_jev_min_p: float = 0.8
     # The `browser` tool. Where the browser is comes only from the host
     # (ChatSessionConfig.browser), never from settings. These tune the tool:
