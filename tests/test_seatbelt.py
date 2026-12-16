@@ -1183,7 +1183,7 @@ async def test_a_real_refusal_names_the_file_and_what_works(layout):
     from anton.core.backends.local import LocalScratchpadRuntime
 
     other_project = layout.home / "projects" / "q"
-    other_project.mkdir(parents=True)
+    other_project.mkdir(parents=True, exist_ok=True)
     (other_project / "contacts.csv").write_text("name\nx\n")
     pad = LocalScratchpadRuntime(
         "seatbelt-note", coding_provider="openai", coding_model="", coding_api_key="", coding_base_url="",
@@ -1211,7 +1211,7 @@ async def test_a_real_move_names_its_refused_destination(layout, call, into):
 
     if into == "another-project":
         folder = layout.home / "projects" / "q"
-        folder.mkdir(parents=True)
+        folder.mkdir(parents=True, exist_ok=True)
     else:
         folder = layout.other
     pad = LocalScratchpadRuntime(
