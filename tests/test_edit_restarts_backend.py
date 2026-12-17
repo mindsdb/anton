@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import socket
 import sys
 import urllib.request
 from pathlib import Path
@@ -87,9 +88,12 @@ class _App:
         found = backend_record.find_recorded_process(self.folder)
         return None if found is None else found.process.pid
 
+    def port(self) -> int:
+        return self.store.open(self.slug).port
+
     def answer(self) -> str:
         """What the app says on the port the preview opens."""
-        with urllib.request.urlopen(f"http://127.0.0.1:{self.store.open(self.slug).port}/", timeout=2) as response:
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port()}/", timeout=2) as response:
             return response.read().decode().strip()
 
 
@@ -117,7 +121,7 @@ async def test_a_backend_edit_restarts_the_running_app_before_the_preview_is_ask
     assert seen == ["v2"]
     assert await asyncio.to_thread(app.answer) == "v2"
     assert app.pid() != old_pid
-    assert "restarted on the new backend code" in outcome.content
+    assert f"restarted on the new backend code at http://127.0.0.1:{app.port()}" in outcome.content
 
 
 async def test_a_backend_edit_restarts_the_app_when_no_preview_is_open(app):
@@ -293,3 +297,43 @@ async def test_a_second_cancel_still_brings_the_old_app_back(app):
                 return
         await asyncio.sleep(0.1)
     pytest.fail("the old app did not come back")
+
+
+async def test_a_restart_keeps_the_address_the_user_was_given(app):
+    await app.start()
+    given = app.port()
+    # A visit leaves a just-closed connection on the port, as a browser does.
+    assert await asyncio.to_thread(app.answer) == "v1"
+    await app.edit(app.session(reply(diff(V2))))
+    assert app.port() == given
+    assert await asyncio.to_thread(app.answer) == "v2"
+
+
+async def test_an_edit_given_up_on_keeps_the_address(app):
+    await app.start()
+    given = app.port()
+    await app.edit(app.session(reply(diff(DOES_NOT_START)), RuntimeError("boom")))
+    assert app.port() == given
+    assert await asyncio.to_thread(app.answer) == "v1"
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", ""], ids=["loopback", "every-interface"])
+async def test_a_taken_address_is_left_alone_and_the_new_one_is_given(app, host):
+    await app.start()
+    given = app.port()
+    found = backend_record.find_recorded_process(app.folder)
+    await asyncio.to_thread(backend_record.stop_process_tree, found.process)
+    with socket.create_server((host, given)):
+        await app.start()
+        assert app.port() != given
+        outcome = await app.edit(app.session(reply(diff(V2))))
+        assert f"at http://127.0.0.1:{app.port()}" in outcome.content
+        assert await asyncio.to_thread(app.answer) == "v2"
+
+
+@pytest.mark.parametrize("port", [0, -1, 70_000])
+async def test_an_impossible_saved_port_is_ignored(app, port):
+    app.store.update(app.slug, port=port)
+    await app.start()
+    assert app.port() not in (0, port)
+    assert await asyncio.to_thread(app.answer) == "v1"

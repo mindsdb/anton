@@ -435,8 +435,9 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
             "Fix it with edit_artifact, or tell the user the change does not work yet and why.")
         yield ToolOutcome("\n".join(lines), ok=False, reason="launch_failed")
         return
-    if backend is not None and backend.restarted:
-        lines.append("The running app was restarted on the new backend code.")
+    if backend is not None and backend.restarted_at:
+        lines.append(f"The running app was restarted on the new backend code at {backend.restarted_at}. "
+                     "Give the user this address, never an earlier one.")
     if status == "passed":
         lines.append(
             "The change is applied and a browser loaded the page without finding a problem. Do NOT re-read, "

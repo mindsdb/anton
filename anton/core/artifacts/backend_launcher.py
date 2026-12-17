@@ -504,6 +504,7 @@ async def launch_artifact_backend(
     health_timeout: float = 10.0,
     reuse_running: bool = False,
     preview_directory: BackendPreviewDirectory | None = None,
+    preferred_port: int | None = None,
 ) -> dict | str:
     """Launch the artifact's backend script in its scratchpad venv.
 
@@ -520,6 +521,9 @@ async def launch_artifact_backend(
     stopped, installed or spawned. Without it, a preview that waited on the
     folder lock behind the agent's launch would stop the backend the agent
     has just started.
+
+    `preferred_port` is used when it is free once the previous backend has
+    stopped, so the app's links and open tabs keep working.
 
     `tracked_backends` is a dict the caller owns; the launcher stores the
     spawned `asyncio.subprocess.Process` under `slug` and reaps any
@@ -607,6 +611,7 @@ async def launch_artifact_backend(
             preview_directory=preview_directory,
             inherit_server_env=inherits_server_env(pad),
             workspace_overlay=workspace_overlay,
+            preferred_port=preferred_port,
         )
 
 
@@ -639,11 +644,25 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
+def _port_is_free(port: int) -> bool:
+    if _port_accepts(port):
+        return False  # also a server on all interfaces, which the bind below would not notice
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        if os.name == "posix":
+            # As the backend's own server binds: connections the old one just closed don't count.
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind(("127.0.0.1", port))
+        except (OSError, OverflowError):
+            return False
+        return port != 0
+
+
 def _port_accepts(port: int) -> bool:
     try:
         with socket.create_connection(("127.0.0.1", port), timeout=0.5):
             return True
-    except OSError:
+    except (OSError, OverflowError):
         return False
 
 
@@ -706,6 +725,7 @@ async def _relaunch_locked(
     inherit_server_env: bool,
     workspace_overlay: dict[str, str] | None,
     preview_directory: BackendPreviewDirectory | None = None,
+    preferred_port: int | None = None,
 ) -> dict | str:
     """Stop the previous backend, spawn, record and health-check the new one.
 
@@ -715,7 +735,8 @@ async def _relaunch_locked(
     """
     await _stop_previous(slug, folder, tracked_backends)
 
-    port = _free_port()
+    keep_port = preferred_port is not None and await asyncio.to_thread(_port_is_free, preferred_port)
+    port = preferred_port if keep_port else _free_port()
     seatbelt = seatbelt_of(scratchpad_pool)
     # The host can't connect into an AppContainer, so there the backend listens
     # on a port of its own and the launcher relays `port` to it.
