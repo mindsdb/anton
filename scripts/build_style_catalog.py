@@ -27,7 +27,9 @@ Writes, under anton/core/artifacts/styles/:
 - with --previews, card_previews/<app>-<slug>.webp: the top of each style's
   showroom page (`pulse`, a dashboard, and `daily`, a newspaper) at
   1280x800, shrunk to 560 px wide, captured with Playwright in the installed
-  Chrome (`channel="chrome"`), the showroom's own navigation and labels hidden.
+  Chrome (`channel="chrome"`), the showroom's own navigation and labels hidden,
+  its kickers dropped and the source names of renamed styles rewritten to
+  the catalog's names (the build fails if one is left in the page's text).
 
 The source names of styles named after products, companies, people or films
 stay only in the credits; every text the code shows is scrubbed of them.
@@ -614,18 +616,71 @@ def card_font_name(family: str, weight: int, cut: str = "") -> str:
 
 
 # The showroom pages the cards preview, and what hides the showroom's own
-# navigation and labels (some carry a source name the catalog renamed).
+# navigation and frame labels.
 PREVIEW_APPS = ("pulse", "daily")
-_PREVIEW_HIDE = "nav.spec-nav, .outside > *, .colophon { visibility: hidden !important; }"
+_PREVIEW_HIDE = "nav.spec-nav, .outside > *, .colophon, summary.apple svg { visibility: hidden !important; }"
 PREVIEW_WIDTH, PREVIEW_QUALITY = 560, 60
+# The short forms of renamed styles' source names a page's text may carry,
+# besides the full source name and the slug.
+SOURCE_TERMS = {
+    "windows95": ["Windows 95"], "windows31": ["Windows 3.1"], "macintosh": ["Macintosh"], "aqua": ["Aqua"],
+    "amiga": ["Amiga"], "os2": ["OS/2"], "nextstep": ["NeXTSTEP"], "palm": ["Palm"], "atari-st": ["Atari"],
+    "xerox-star": ["Xerox"], "msdos": ["MS-DOS"], "borland": ["Borland", "Turbo Vision"], "hypercard": ["HyperCard"],
+    "unix-workstation": ["Unix Workstation"], "lcars": ["LCARS"], "nosedive": ["Nosedive"], "her": ["Her"],
+    "retro": ["Giscardpunk"], "frutiger-aero": ["Frutiger Aero"], "braun": ["Braun"], "olivetti": ["Olivetti"],
+    "material": ["Material"],
+}
+# Source names that are also plain words: rewritten on their own style's page only.
+_COMMON_WORDS = {"her", "palm", "material", "aqua", "retro"}
+# Showroom kickers, dropped from the text: a "<name> / (independent) study" label whole; the
+# parts of "<name> / Original software interpretation", "08 Dec 2026 /
+# Simulation", "Fictional edition / 01" or "Northbank · fixed fictional readings"
+# that say so.
+_KICKER_LABEL = r"/[^/]*\bstudy\s*$"
+_KICKER_PART = r"original software interpretation|simulation|fictional"
+# Rewrites the page's text (text nodes, placeholders, labels, values), then
+# returns the text a screenshot can show, for the check.
+_REWRITE_JS = r"""([terms, label, part]) => {
+  const word = (t) => new RegExp("(?<![\\w/-])" + t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(?![\\w/-])", "gi");
+  const rules = terms.map(([t, to]) => [word(t), to]);
+  const whole = new RegExp(label, "i"), some = new RegExp(part, "i");
+  const fix = (text) => {
+    for (const [re, to] of rules) text = text.replace(re, to);
+    if (text.length <= 90 && whole.test(text)) return "";
+    if (text.length <= 90 && some.test(text)) {
+      text = text.split(/\s*[\/·|]\s*/).filter((p) => !some.test(p)).join(" / ");
+    }
+    return text;
+  };
+  const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  for (let n = walk.nextNode(); n; n = walk.nextNode()) n.nodeValue = fix(n.nodeValue);
+  for (const e of document.querySelectorAll("[placeholder], [aria-label], [title]"))
+    for (const a of ["placeholder", "aria-label", "title"]) if (e.hasAttribute(a)) e.setAttribute(a, fix(e.getAttribute(a)));
+  for (const e of document.querySelectorAll("input, textarea")) e.value = fix(e.value);
+  const shown = [...document.querySelectorAll("[placeholder], input, textarea")].filter((e) => e.checkVisibility({visibilityProperty: true}));
+  return [document.body.innerText, ...shown.map((e) => (e.getAttribute("placeholder") || "") + " " + (e.value || ""))].join("\n");
+}"""
 
 
 def preview_name(app: str, slug: str) -> str:
     return f"{app}-{slug}.webp"
 
 
-def capture_previews(catalog: dict) -> None:
-    """Each style's showroom pages, top fold, as small webp files."""
+def _source_terms(src: Path, slug: str) -> list[tuple[str, str, str]]:
+    """(term, display name, owner slug) for the renamed styles, longest term first, for `slug`'s page."""
+    terms = []
+    for owner, name in RENAMES.items():
+        source = (src / "md" / f"{owner}.md").read_text(encoding="utf-8").splitlines()[0].lstrip("# ").strip()
+        for term in {source, owner, *SOURCE_TERMS.get(owner, ())}:
+            if owner == slug or term.lower() not in _COMMON_WORDS:
+                terms.append((term, name, owner))
+    return sorted(terms, key=lambda t: -len(t[0]))
+
+
+def capture_previews(catalog: dict, src: Path) -> None:
+    """Each style's showroom pages, top fold, as small webp files, with
+    the source names of renamed styles rewritten to the catalog's names and
+    the showroom's kickers dropped. Fails if a source name is left."""
     import asyncio
     import io
 
@@ -641,9 +696,17 @@ def capture_previews(catalog: dict) -> None:
             browser = await p.chromium.launch(channel="chrome")
             page = await browser.new_page(viewport={"width": 1280, "height": 800})
             for style in catalog["styles"]:
+                terms = _source_terms(src, style["slug"])
                 for app, name in style["card"]["previews"].items():
                     await page.goto(f"{SOURCE}/showroom/{app}-{style['slug']}.html", wait_until="networkidle")
                     await page.add_style_tag(content=_PREVIEW_HIDE)
+                    left = await page.evaluate(_REWRITE_JS, [[[t, n] for t, n, _ in terms], _KICKER_LABEL, _KICKER_PART])
+                    found = sorted({t for t, _, _ in terms
+                                    if re.search(rf"(?<![\w/-]){re.escape(t)}(?![\w/-])", left, re.I)})
+                    if found:
+                        hits = [left[max(0, m.start() - 40):m.end() + 40] for t in found
+                                for m in re.finditer(rf"(?<![\w/-]){re.escape(t)}(?![\w/-])", left, re.I)][:5]
+                        raise SystemExit(f"{app}-{style['slug']}: source names left after the rewrite: {hits}")
                     await page.evaluate("document.fonts.ready")
                     shot = Image.open(io.BytesIO(await page.screenshot())).convert("RGB")
                     shot = shot.resize((PREVIEW_WIDTH, PREVIEW_WIDTH * 800 // 1280), Image.LANCZOS)
@@ -686,7 +749,7 @@ def main(argv: list[str]) -> None:
     if "--card-fonts" in argv:
         cut_card_fonts(catalog, by_name)
     if "--previews" in argv:
-        capture_previews(catalog)
+        capture_previews(catalog, CACHE_DIR)
     weights = sum(len(f["weights"]) for f in trimmed["families"])
     print(f"wrote {len(catalog['styles'])} styles; fonts.json: {len(trimmed['families'])} families, "
           f"{weights} weights, {2 * weights} URLs")

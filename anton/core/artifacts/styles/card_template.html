@@ -60,8 +60,9 @@ h3 { margin: 0; font-size: 15px; font-weight: 600; }
 .card .about { overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 .more { margin-top: 10px; }
 .detail { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 20px; }
-@media (max-width: 640px) { .detail { grid-template-columns: minmax(0, 1fr); } }
-.detail .shot { border-radius: var(--radius); border: 1px solid var(--line); overflow: hidden; align-self: start; background: var(--surface-2); }
+@media (max-width: 559px) { .detail { grid-template-columns: minmax(0, 1fr); } }
+.side { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.detail .shot { border-radius: var(--radius); border: 1px solid var(--line); overflow: hidden; background: var(--surface-2); }
 .detail .shot img { display: block; width: 100%; }
 .info { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 .info h4 { margin: 0; font-size: 22px; line-height: 1.15; font-weight: 600; }
@@ -149,8 +150,8 @@ function tile(o) {  // a card: the preview, its actions on hover or focus, the n
   c.append(thumb, label);
   return c;
 }
-function detail(o) {  // the card opened: what the style does, its type, palette and the title set in it
-  const card = CARDS[o.slug], shot = el("div", "shot"), info = el("div", "info");
+function detail(o) {  // the card opened: the preview, the title set in it and its palette; what it does and its type
+  const card = CARDS[o.slug], side = el("div", "side"), shot = el("div", "shot"), info = el("div", "info");
   shot.append(picture(card, o.name + " preview"));
   const h = el("h4", "", o.name);
   h.style.fontFamily = card.display.stack;
@@ -182,9 +183,10 @@ function detail(o) {  // the card opened: what the style does, its type, palette
   const actions = el("div", "actions");
   actions.append(button("btn primary", "Use this style", o.slug, "use"), button("quiet", "Back", o.slug, "back"));
   actions.firstChild.setAttribute("aria-label", "Use " + o.name);
-  info.append(h, el("p", "about", card.about), moves, type, palette, specimen, actions,
+  side.append(shot, specimen, palette);
+  info.append(h, el("p", "about", card.about), moves, type, actions,
     el("p", "credit", "Preview and style adapted from the interfaces collection (interfaces.apps.jbl2024.com), MIT licence."));
-  return [shot, info];
+  return [side, info];
 }
 function render() {
   document.getElementById("heading").textContent = state.title ? "Pick a style for " + state.title : "Pick a style";
