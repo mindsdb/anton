@@ -2,8 +2,8 @@
 
 `build_page` fills `card_template.html` with the chosen styles' tokens, a
 mock of the page kind, and their display faces cut to basic Latin
-(`card_fonts/`, made by `scripts/build_style_catalog.py --card-fonts` from
-the verified woff2 files) as `data:` URIs: an inline widget makes no network
+(`card_fonts/`, named in each style's `card.font`, made by
+`scripts/build_style_catalog.py --card-fonts` from the verified woff2 files) as `data:` URIs: an inline widget makes no network
 request. No model call: the page is ready in milliseconds.
 
 The widget's state is the readable JSON a voice assistant can read and set:
@@ -39,15 +39,11 @@ _HERE = Path(__file__).parent
 _FONTS_DIR = _HERE / "card_fonts"
 
 
-def _font_file(family: str, weight: int) -> Path:
-    return _FONTS_DIR / (re.sub(r"[^a-z0-9]+", "-", family.lower()).strip("-") + f"-{weight}.woff2")
-
-
 def _face(style: dict) -> tuple[str, str, int]:
     """(@font-face rule or "", CSS family stack, weight) for the style's display type."""
     spec = style["fonts"]["display"]
     weight = max(spec["weights"]) if spec["weights"] else 700
-    path = _font_file(spec["family"], weight) if spec["family"] else None
+    path = _FONTS_DIR / style["card"]["font"] if style["card"]["font"] else None
     if path is None or not path.is_file():
         return "", spec["stack"], weight
     name = f"card-{style['slug']}"
@@ -60,7 +56,7 @@ def _face(style: dict) -> tuple[str, str, int]:
 def _card(style: dict, brand: dict | None, logo: str | None) -> tuple[dict, str]:
     rule, display, weight = _face(style)
     values = tokens(style, brand)
-    trait = style.get("card") or {}
+    trait = style["card"]
     radius = f"{brand['radius']}px" if (brand or {}).get("radius") is not None else trait.get("radius", "")
     css_vars = {
         "bg": values["bg"], "fg": values["fg"], "surface": values["surface"], "accent": values["accent"],

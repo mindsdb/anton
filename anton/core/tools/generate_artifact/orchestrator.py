@@ -1800,7 +1800,7 @@ def _embed_attachments(state: GenState, entry_file: Path) -> None:
 
     With multi-file artifacts on (ENG-5509) the assets sit in `assets/` and
     the page links them: nothing is embedded."""
-    staged = [*state.attachments, *state.style_assets]
+    staged = [*state.attachments, *state.style_assets, *state.brand_assets]
     if not staged or multi_file_artifacts_enabled(state.session):
         return
     try:

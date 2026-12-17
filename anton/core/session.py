@@ -27,6 +27,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from anton.core.artifacts.geography import GeographyRequirement
 from anton.core.artifacts.styles.brand import parse_brand
+from anton.core.tools.show_style_options import SHOW_STYLE_OPTIONS_TOOL, remember_choice
 from anton.core.backends.base import Cell, ScratchpadRuntimeFactory
 from anton.core.backends.local import local_scratchpad_runtime_factory
 from anton.core.backends.sandbox import CellSandbox, cell_sandbox_of
@@ -123,7 +124,6 @@ from anton.core.llm.provider import (
 )
 from anton.core.llm.structured import looks_truncated, truncation_verdict, usable_tool_call
 from anton.core.llm.ui_locale import ui_locale_line, validated_ui_locale
-from anton.core.artifacts.styles.brand import parse_brand
 from anton.core.llm.tracing import (
     JEV_CALL_ROLE,
     VALID_SURFACES,
@@ -3726,7 +3726,7 @@ class ChatSession:
             # (`_settle_image_offer`), so a host may allow it unconditionally.
             withheld = set() if getattr(self, "_image_offer", None) else {GENERATE_IMAGE_TOOL.name}
             # `inspect_artifact` and the style cards are offered only where the chat shows inline pages.
-            withheld |= {INSPECT_ARTIFACT_TOOL.name, "show_style_options"}
+            withheld |= {INSPECT_ARTIFACT_TOOL.name, SHOW_STYLE_OPTIONS_TOOL.name}
             # `edit_artifact` is registered only with the artifact editor on.
             from anton.core.tools.edit_artifact import EDIT_ARTIFACT_TOOL, editor_enabled
 
@@ -3954,8 +3954,6 @@ class ChatSession:
             if inline_pages:
                 self.tool_registry.register_tool(INSPECT_ARTIFACT_TOOL)
                 # Style cards (ENG-5738) are a widget, so only where widgets show.
-                from anton.core.tools.show_style_options import SHOW_STYLE_OPTIONS_TOOL
-
                 self.tool_registry.register_tool(SHOW_STYLE_OPTIONS_TOOL)
             self.tool_registry.register_tool(update)
             if fullstack:
@@ -6728,9 +6726,7 @@ class ChatSession:
         self._reset_user_inputs()
         # A style-cards pick with "don't ask again" is remembered in code,
         # before the model sees it (ENG-5738).
-        from anton.core.tools.show_style_options import remember_choice
-
-        remember_choice(self, user_input)
+        await remember_choice(self, user_input)
         with self._user_input_lock:
             self._user_input_turn_running = True
         if self.on_user_input_ready is not None:

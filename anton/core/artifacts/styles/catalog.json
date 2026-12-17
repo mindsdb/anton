@@ -1,5 +1,111 @@
 {
- "credits": "Adapted from the interfaces collection (https://interfaces.apps.jbl2024.com), MIT licence: its code, writing and art. Fonts are Fontsource packages under the SIL Open Font License, loaded from jsDelivr at pinned versions. Styles named after a product, company, person or film carry a new name; the source name is kept in each style's credits only.",
+ "credits": "Adapted from the interfaces collection (https://interfaces.apps.jbl2024.com), MIT licence: its code, writing and art. Fonts are Fontsource packages under the SIL Open Font License, loaded from jsDelivr at pinned versions. Styles named after a product, company, person or film carry a new name: Blitter Blue (Amiga Workbench), Liquid Gel (Apple Aqua), Stipple Desk (Atari ST / GEM), Text Windows (Borland / Turbo Vision), Quiet Appliance (Braun Functionalism), Skyglass (Frutiger Aero), Tender Machine (Her-inspired Warm Computing), Card Stack (HyperCard), Bridge Console (LCARS-inspired Interfaces), One-Bit (Classic Macintosh), Layered Paper (Material Design), Blue Prompt (MS-DOS TUI), Graphite Cube (NeXTSTEP), Five-Star Pastel (Nosedive-inspired Pastel), Typewriter Modern (Olivetti Modernism), Folder Kingdom (OS/2 Warp), Stylus Green (Palm OS), Teletext Salon (Giscardpunk), Lab Workstation (Unix Workstation Aesthetic), Grey Bureau (Windows 3.1), Teal Desktop (Windows 95), Document Desk (Xerox PARC / Star).",
+ "page_kinds": {
+  "dashboard": {
+   "first": [
+    "dark-industrial",
+    "instrumentation",
+    "swiss",
+    "bento",
+    "post-dashboard",
+    "monochrome",
+    "scientific-rationalism"
+   ],
+   "expressive": [
+    "high-tech",
+    "mechanical-digitalism",
+    "clinical-futurism",
+    "cyberpunk"
+   ]
+  },
+  "report": {
+   "first": [
+    "editorial",
+    "modernist-book",
+    "scientific-publishing",
+    "technical-manual",
+    "institutional-modernism",
+    "quiet-computing"
+   ],
+   "expressive": [
+    "luxury-editorial",
+    "archival-design",
+    "cartographic",
+    "isotype",
+    "academic"
+   ]
+  },
+  "landing": {
+   "first": [
+    "bento",
+    "swiss",
+    "flat",
+    "soft-ui",
+    "glass",
+    "luxury-editorial"
+   ],
+   "expressive": [
+    "brutal",
+    "clay",
+    "y2k",
+    "frutiger-aero",
+    "digital-maximalism",
+    "typographic-maximalism",
+    "space-age",
+    "solarpunk"
+   ]
+  },
+  "deck": {
+   "first": [
+    "swiss",
+    "editorial",
+    "luxury-editorial",
+    "ulm",
+    "bauhaus",
+    "isotype"
+   ],
+   "expressive": [
+    "de-stijl",
+    "constructivism",
+    "new-wave",
+    "art-deco",
+    "memphis",
+    "brutal",
+    "typographic-maximalism"
+   ]
+  },
+  "event": {
+   "first": [
+    "memphis",
+    "art-deco",
+    "letterpress",
+    "bauhaus"
+   ],
+   "expressive": [
+    "punk-zine",
+    "new-wave",
+    "constructivism",
+    "deconstructivism",
+    "anti-design",
+    "arts-crafts"
+   ]
+  },
+  "tool": {
+   "first": [
+    "material",
+    "flat",
+    "soft-ui",
+    "braun",
+    "olivetti",
+    "japanese-minimalism"
+   ],
+   "expressive": [
+    "neumorphism",
+    "domestic-futurism",
+    "spatial-computing"
+   ]
+  }
+ },
  "styles": [
   {
    "slug": "academic",
@@ -14,7 +120,6 @@
    "subjects": [
     "research"
    ],
-   "best_for": "research, paper",
    "summary": "Structured text, citations, numbered sections and reference apparatus.",
    "one_line": "academic: Academic, structured text, citations, numbered sections and reference apparatus; suits research, paper.",
    "tokens": {
@@ -72,20 +177,8 @@
    "card": {
     "radius": "",
     "shadow": "",
-    "border": ""
-   },
-   "dna": {
-    "Structural rigidity": 90,
-    "Ornamentation": 10,
-    "Information density": 90,
-    "Physical materiality": 15,
-    "Visual expressiveness": 30,
-    "Geometric abstraction": 40,
-    "Chromatic richness": 0
-   },
-   "credits": {
-    "source_name": "Academic Publishing",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/academic.md"
+    "border": "",
+    "font": "source-serif-4-700.woff2"
    }
   },
   {
@@ -97,7 +190,6 @@
    "expressive": false,
    "page_kinds": [],
    "subjects": [],
-   "best_for": "",
    "summary": "Blue screen, white stripes, orange selection.",
    "one_line": "amiga: Blitter Blue, blue screen, white stripes, orange selection; suits when asked for by name or look.",
    "tokens": {
@@ -154,20 +246,8 @@
    "card": {
     "radius": "",
     "shadow": "3px 3px #0e2b55",
-    "border": "2px solid #111"
-   },
-   "dna": {
-    "Structural rigidity": 90,
-    "Ornamentation": 30,
-    "Information density": 95,
-    "Physical materiality": 45,
-    "Visual expressiveness": 40,
-    "Geometric abstraction": 75,
-    "Chromatic richness": 40
-   },
-   "credits": {
-    "source_name": "Amiga Workbench",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/amiga.md"
+    "border": "2px solid #111",
+    "font": ""
    }
   },
   {
@@ -181,7 +261,6 @@
     "event"
    ],
    "subjects": [],
-   "best_for": "creative, poster",
    "summary": "Deliberate departures from conventional alignment, typography and visual hierarchy.",
    "one_line": "anti-design: Anti-Design, deliberate departures from conventional alignment, typography and visual hierarchy; suits creative, poster.",
    "tokens": {
@@ -241,20 +320,8 @@
    "card": {
     "radius": "",
     "shadow": "",
-    "border": "3px solid #151515"
-   },
-   "dna": {
-    "Structural rigidity": 30,
-    "Ornamentation": 40,
-    "Information density": 70,
-    "Physical materiality": 20,
-    "Visual expressiveness": 85,
-    "Geometric abstraction": 40,
-    "Chromatic richness": 45
-   },
-   "credits": {
-    "source_name": "Anti-Design",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/anti-design.md"
+    "border": "3px solid #151515",
+    "font": "archivo-black-400.woff2"
    }
   },
   {
@@ -266,7 +333,6 @@
    "expressive": false,
    "page_kinds": [],
    "subjects": [],
-   "best_for": "",
    "summary": "Glossy gel controls and pinstripe translucency.",
    "one_line": "aqua: Liquid Gel, glossy gel controls and pinstripe translucency; suits when asked for by name or look.",
    "tokens": {
@@ -326,20 +392,8 @@
    "card": {
     "radius": "9px",
     "shadow": "inset 0 1px white",
-    "border": "1px solid #8d9bac"
-   },
-   "dna": {
-    "Structural rigidity": 80,
-    "Ornamentation": 50,
-    "Information density": 70,
-    "Physical materiality": 60,
-    "Visual expressiveness": 60,
-    "Geometric abstraction": 65,
-    "Chromatic richness": 30
-   },
-   "credits": {
-    "source_name": "Apple Aqua",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/aqua.md"
+    "border": "1px solid #8d9bac",
+    "font": "nunito-sans-700.woff2"
    }
   },
   {
@@ -355,7 +409,6 @@
    "subjects": [
     "architecture"
    ],
-   "best_for": "architecture, portfolio",
    "summary": "Heavy geometric forms, repetitive structures and raw, restrained surfaces.",
    "one_line": "architectural-brutalism: Architectural Brutalism, heavy geometric forms, repetitive structures and raw, restrained surfaces; suits architecture, portfolio.",
    "tokens": {
@@ -415,20 +468,8 @@
    "card": {
     "radius": "",
     "shadow": "inset 6px 0 #aaa99f",
-    "border": "8px solid #5d655e"
-   },
-   "dna": {
-    "Structural rigidity": 98,
-    "Ornamentation": 5,
-    "Information density": 80,
-    "Physical materiality": 65,
-    "Visual expressiveness": 60,
-    "Geometric abstraction": 80,
-    "Chromatic richness": 0
-   },
-   "credits": {
-    "source_name": "Architectural Brutalism",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/architectural-brutalism.md"
+    "border": "8px solid #5d655e",
+    "font": "archivo-700.woff2"
    }
   },
   {
@@ -444,7 +485,6 @@
    "subjects": [
     "history"
    ],
-   "best_for": "records, catalog",
    "summary": "Organised around records, metadata and their contextual relationships.",
    "one_line": "archival-computing: Archival Computing, organised around records, metadata and their contextual relationships; suits records, catalog.",
    "tokens": {
@@ -498,20 +538,8 @@
    "card": {
     "radius": "",
     "shadow": "",
-    "border": "1px solid #aba68d"
-   },
-   "dna": {
-    "Structural rigidity": 95,
-    "Ornamentation": 10,
-    "Information density": 85,
-    "Physical materiality": 35,
-    "Visual expressiveness": 25,
-    "Geometric abstraction": 70,
-    "Chromatic richness": 0
-   },
-   "credits": {
-    "source_name": "Archival Computing",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/archival-computing.md"
+    "border": "1px solid #aba68d",
+    "font": "source-sans-3-700.woff2"
    }
   },
   {
@@ -527,7 +555,6 @@
    "subjects": [
     "history"
    ],
-   "best_for": "archive, history, catalog",
    "summary": "Catalogue records, index numbers, provenance and documentary annotations.",
    "one_line": "archival-design: Archival Design, catalogue records, index numbers, provenance and documentary annotations; suits archive, history, catalog.",
    "tokens": {
@@ -585,20 +612,8 @@
    "card": {
     "radius": "",
     "shadow": "2px 3px #c5b794",
-    "border": "1px solid #a29173"
-   },
-   "dna": {
-    "Structural rigidity": 95,
-    "Ornamentation": 10,
-    "Information density": 85,
-    "Physical materiality": 35,
-    "Visual expressiveness": 25,
-    "Geometric abstraction": 70,
-    "Chromatic richness": 0
-   },
-   "credits": {
-    "source_name": "Archival Design",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/archival-design.md"
+    "border": "1px solid #a29173",
+    "font": "libre-baskerville-700.woff2"
    }
   },
   {
@@ -615,7 +630,6 @@
    "subjects": [
     "luxury"
    ],
-   "best_for": "event, luxury, deck",
    "summary": "Stepped geometry, symmetry, ornamental rules and architectural lettering.",
    "one_line": "art-deco: Art Deco, stepped geometry, symmetry, ornamental rules and architectural lettering; suits event, luxury, deck.",
    "tokens": {
@@ -673,20 +687,8 @@
    "card": {
     "radius": "",
     "shadow": "",
-    "border": "1px solid #a8915d"
-   },
-   "dna": {
-    "Structural rigidity": 85,
-    "Ornamentation": 65,
-    "Information density": 35,
-    "Physical materiality": 45,
-    "Visual expressiveness": 65,
-    "Geometric abstraction": 90,
-    "Chromatic richness": 25
-   },
-   "credits": {
-    "source_name": "Art Deco",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/art-deco.md"
+    "border": "1px solid #a8915d",
+    "font": ""
    }
   },
   {
@@ -702,7 +704,6 @@
    "subjects": [
     "food"
    ],
-   "best_for": "food, craft, event",
    "summary": "Handcrafted ornament, decorative borders and print-inspired typography.",
    "one_line": "arts-crafts: Arts and Crafts, handcrafted ornament, decorative borders and print-inspired typography; suits food, craft, event.",
    "tokens": {
@@ -762,20 +763,8 @@
    "card": {
     "radius": "",
     "shadow": "",
-    "border": "1px solid #7c845f"
-   },
-   "dna": {
-    "Structural rigidity": 60,
-    "Ornamentation": 70,
-    "Information density": 50,
-    "Physical materiality": 75,
-    "Visual expressiveness": 60,
-    "Geometric abstraction": 45,
-    "Chromatic richness": 40
-   },
-   "credits": {
-    "source_name": "Arts and Crafts",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/arts-crafts.md"
+    "border": "1px solid #7c845f",
+    "font": "alegreya-700.woff2"
    }
   },
   {
@@ -787,7 +776,6 @@
    "expressive": false,
    "page_kinds": [],
    "subjects": [],
-   "best_for": "",
    "summary": "Stippled green desktop and patterned title strips.",
    "one_line": "atari-st: Stipple Desk, stippled green desktop and patterned title strips; suits when asked for by name or look.",
    "tokens": {
@@ -848,20 +836,8 @@
    "card": {
     "radius": "",
     "shadow": "3px 3px #164e3f",
-    "border": "2px solid #111"
-   },
-   "dna": {
-    "Structural rigidity": 90,
-    "Ornamentation": 15,
-    "Information density": 80,
-    "Physical materiality": 15,
-    "Visual expressiveness": 40,
-    "Geometric abstraction": 90,
-    "Chromatic richness": 20
-   },
-   "credits": {
-    "source_name": "Atari ST / GEM",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/atari-st.md"
+    "border": "2px solid #111",
+    "font": ""
    }
   },
   {
@@ -873,7 +849,6 @@
    "expressive": false,
    "page_kinds": [],
    "subjects": [],
-   "best_for": "",
    "summary": "Atomic-age industrial forms, analogue instrumentation and mid-century futurism.",
    "one_line": "atompunk: Atompunk, atomic-age industrial forms, analogue instrumentation and mid-century futurism; suits when asked for by name or look.",
    "tokens": {
@@ -926,20 +901,8 @@
    "card": {
     "radius": "15px",
     "shadow": "",
-    "border": "8px double #81937e"
-   },
-   "dna": {
-    "Structural rigidity": 80,
-    "Ornamentation": 55,
-    "Information density": 45,
-    "Physical materiality": 95,
-    "Visual expressiveness": 75,
-    "Geometric abstraction": 85,
-    "Chromatic richness": 50
-   },
-   "credits": {
-    "source_name": "Atompunk",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/atompunk.md"
+    "border": "8px double #81937e",
+    "font": ""
    }
   },
   {
@@ -955,7 +918,6 @@
     "event"
    ],
    "subjects": [],
-   "best_for": "deck, poster, landing",
    "summary": "Elementary geometry, functional typography and a limited primary-colour palette.",
    "one_line": "bauhaus: Bauhaus, elementary geometry, functional typography and a limited primary-colour palette; suits deck, poster, landing.",
    "tokens": {
@@ -1015,20 +977,8 @@
    "card": {
     "radius": "0 100px 0 0",
     "shadow": "",
-    "border": "8px solid #e5b531"
-   },
-   "dna": {
-    "Structural rigidity": 90,
-    "Ornamentation": 10,
-    "Information density": 65,
-    "Physical materiality": 5,
-    "Visual expressiveness": 50,
-    "Geometric abstraction": 90,
-    "Chromatic richness": 40
-   },
-   "credits": {
-    "source_name": "Bauhaus",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/bauhaus.md"
+    "border": "8px solid #e5b531",
+    "font": "jost-700.woff2"
    }
   },
   {
@@ -1043,7 +993,6 @@
     "landing"
    ],
    "subjects": [],
-   "best_for": "landing, dashboard",
    "summary": "Unequal rectangular modules arranged within a shared grid.",
    "one_line": "bento: Bento, unequal rectangular modules arranged within a shared grid; suits landing, dashboard.",
    "tokens": {
@@ -1103,20 +1052,8 @@
    "card": {
     "radius": "22px",
     "shadow": "",
-    "border": ""
-   },
-   "dna": {
-    "Structural rigidity": 90,
-    "Ornamentation": 10,
-    "Information density": 65,
-    "Physical materiality": 5,
-    "Visual expressiveness": 50,
-    "Geometric abstraction": 90,
-    "Chromatic richness": 40
-   },
-   "credits": {
-    "source_name": "Bento UI",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/bento.md"
+    "border": "",
+    "font": "dm-sans-700.woff2"
    }
   },
   {
@@ -1128,7 +1065,6 @@
    "expressive": false,
    "page_kinds": [],
    "subjects": [],
-   "best_for": "",
    "summary": "Character windows and command strips.",
    "one_line": "borland: Text Windows, character windows and command strips; suits when asked for by name or look.",
    "tokens": {
@@ -1191,20 +1127,8 @@
    "card": {
     "radius": "",
     "shadow": "8px 8px 0 #0007",
-    "border": "4px double #222"
-   },
-   "dna": {
-    "Structural rigidity": 95,
-    "Ornamentation": 20,
-    "Information density": 95,
-    "Physical materiality": 15,
-    "Visual expressiveness": 55,
-    "Geometric abstraction": 80,
-    "Chromatic richness": 40
-   },
-   "credits": {
-    "source_name": "Borland / Turbo Vision",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/borland.md"
+    "border": "4px double #222",
+    "font": "vt323-400.woff2"
    }
   },
   {
@@ -1219,7 +1143,6 @@
     "tool"
    ],
    "subjects": [],
-   "best_for": "tool, product page",
    "summary": "Pale housing, recessed displays, paired keys.",
    "one_line": "braun: Quiet Appliance, pale housing, recessed displays, paired keys; suits tool, product page.",
    "tokens": {
@@ -1279,20 +1202,8 @@
    "card": {
     "radius": "4px",
     "shadow": "inset 0 4px 8px #1119",
-    "border": "1px solid #b1aa9c"
-   },
-   "dna": {
-    "Structural rigidity": 90,
-    "Ornamentation": 40,
-    "Information density": 65,
-    "Physical materiality": 90,
-    "Visual expressiveness": 45,
-    "Geometric abstraction": 60,
-    "Chromatic richness": 25
-   },
-   "credits": {
-    "source_name": "Braun Functionalism",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/braun.md"
+    "border": "1px solid #b1aa9c",
+    "font": "barlow-700.woff2"
    }
   },
   {
@@ -1308,7 +1219,6 @@
     "event"
    ],
    "subjects": [],
-   "best_for": "landing, deck, creative tools",
    "summary": "Heavy outlines, high-contrast colour, bold typography and hard-edged shadows.",
    "one_line": "brutal: Neo-Brutalism, heavy outlines, high-contrast colour, bold typography and hard-edged shadows; suits landing, deck, creative tools.",
    "tokens": {
@@ -1372,20 +1282,8 @@
    "card": {
     "radius": "",
     "shadow": "4px 4px 0",
-    "border": "2px solid"
-   },
-   "dna": {
-    "Structural rigidity": 60,
-    "Ornamentation": 25,
-    "Information density": 65,
-    "Physical materiality": 10,
-    "Visual expressiveness": 90,
-    "Geometric abstraction": 80,
-    "Chromatic richness": 65
-   },
-   "credits": {
-    "source_name": "Neo-Brutalism",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/brutal.md"
+    "border": "2px solid",
+    "font": "archivo-black-400.woff2"
    }
   },
   {
@@ -1401,7 +1299,6 @@
    "subjects": [
     "maps"
    ],
-   "best_for": "maps, geo reports",
    "summary": "Legends, layered information, spatial hierarchy and map-inspired visual conventions.",
    "one_line": "cartographic: Cartographic, legends, layered information, spatial hierarchy and map-inspired visual conventions; suits maps, geo reports.",
    "tokens": {
@@ -1465,20 +1362,8 @@
    "card": {
     "radius": "4px",
     "shadow": "3px 3px #303e4222",
-    "border": "1px solid #b9b29a"
-   },
-   "dna": {
-    "Structural rigidity": 70,
-    "Ornamentation": 40,
-    "Information density": 80,
-    "Physical materiality": 25,
-    "Visual expressiveness": 70,
-    "Geometric abstraction": 90,
-    "Chromatic richness": 45
-   },
-   "credits": {
-    "source_name": "Cartographic Design",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/cartographic.md"
+    "border": "1px solid #b9b29a",
+    "font": "ibm-plex-sans-condensed-700.woff2"
    }
   },
   {
@@ -1490,7 +1375,6 @@
    "expressive": false,
    "page_kinds": [],
    "subjects": [],
-   "best_for": "",
    "summary": "Modular hardware, recessed displays and controls inspired by late analogue electronics.",
    "one_line": "cassette: Cassette Futurism, modular hardware, recessed displays and controls inspired by late analogue electronics; suits when asked for by name or look.",
    "tokens": {
@@ -1549,20 +1433,8 @@
    "card": {
     "radius": "2px",
     "shadow": "inset 0 0 0 3px #111c14",
-    "border": "8px inset #697260"
-   },
-   "dna": {
-    "Structural rigidity": 85,
-    "Ornamentation": 55,
-    "Information density": 70,
-    "Physical materiality": 80,
-    "Visual expressiveness": 55,
-    "Geometric abstraction": 70,
-    "Chromatic richness": 35
-   },
-   "credits": {
-    "source_name": "Cassette Futurism",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/cassette.md"
+    "border": "8px inset #697260",
+    "font": "rajdhani-700.woff2"
    }
   },
   {
@@ -1576,7 +1448,6 @@
    "subjects": [
     "government"
    ],
-   "best_for": "civic, public data",
    "summary": "Applying public-information design to speculative civic technology.",
    "one_line": "civic-futurism: Civic Futurism, applying public-information design to speculative civic technology; suits civic, public data.",
    "tokens": {
@@ -1636,20 +1507,8 @@
    "card": {
     "radius": "3px",
     "shadow": "",
-    "border": "1px solid #91b0ad"
-   },
-   "dna": {
-    "Structural rigidity": 85,
-    "Ornamentation": 30,
-    "Information density": 70,
-    "Physical materiality": 15,
-    "Visual expressiveness": 65,
-    "Geometric abstraction": 75,
-    "Chromatic richness": 55
-   },
-   "credits": {
-    "source_name": "Civic Futurism",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/civic-futurism.md"
+    "border": "1px solid #91b0ad",
+    "font": "barlow-700.woff2"
    }
   },
   {
@@ -1666,7 +1525,6 @@
     "kids",
     "consumer"
    ],
-   "best_for": "kids, consumer landing",
    "summary": "Rounded volumes, soft shading and tactile, sculpted-looking surfaces.",
    "one_line": "clay: Claymorphism, rounded volumes, soft shading and tactile, sculpted-looking surfaces; suits kids, consumer landing.",
    "tokens": {
@@ -1726,20 +1584,8 @@
    "card": {
     "radius": "20px",
     "shadow": "inset 0 3px 3px #fff9,0 3px 0 #aa7e5d",
-    "border": "1px solid #b59072"
-   },
-   "dna": {
-    "Structural rigidity": 45,
-    "Ornamentation": 85,
-    "Information density": 55,
-    "Physical materiality": 90,
-    "Visual expressiveness": 85,
-    "Geometric abstraction": 85,
-    "Chromatic richness": 80
-   },
-   "credits": {
-    "source_name": "Claymorphism",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/clay.md"
+    "border": "1px solid #b59072",
+    "font": "fredoka-700.woff2"
    }
   },
   {
@@ -1756,7 +1602,6 @@
     "health",
     "research"
    ],
-   "best_for": "health, lab dashboard",
    "summary": "Sparse scientific displays, precise alignment and restrained status indicators.",
    "one_line": "clinical-futurism: Clinical Futurism, sparse scientific displays, precise alignment and restrained status indicators; suits health, lab dashboard.",
    "tokens": {
@@ -1815,20 +1660,8 @@
    "card": {
     "radius": "",
     "shadow": "",
-    "border": "1px solid #aac5c8"
-   },
-   "dna": {
-    "Structural rigidity": 95,
-    "Ornamentation": 5,
-    "Information density": 85,
-    "Physical materiality": 5,
-    "Visual expressiveness": 25,
-    "Geometric abstraction": 65,
-    "Chromatic richness": 10
-   },
-   "credits": {
-    "source_name": "Clinical Futurism",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/clinical-futurism.md"
+    "border": "1px solid #aac5c8",
+    "font": "space-grotesk-700.woff2"
    }
   },
   {
@@ -1843,7 +1676,6 @@
     "event"
    ],
    "subjects": [],
-   "best_for": "deck, poster, campaign",
    "summary": "Diagonal composition, bold geometric shapes and directional typography.",
    "one_line": "constructivism: Constructivism, diagonal composition, bold geometric shapes and directional typography; suits deck, poster, campaign.",
    "tokens": {
@@ -1898,20 +1730,8 @@
    "card": {
     "radius": "",
     "shadow": "",
-    "border": ""
-   },
-   "dna": {
-    "Structural rigidity": 60,
-    "Ornamentation": 30,
-    "Information density": 85,
-    "Physical materiality": 10,
-    "Visual expressiveness": 85,
-    "Geometric abstraction": 75,
-    "Chromatic richness": 40
-   },
-   "credits": {
-    "source_name": "Constructivism",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/constructivism.md"
+    "border": "",
+    "font": ""
    }
   },
   {
@@ -1923,7 +1743,6 @@
    "expressive": false,
    "page_kinds": [],
    "subjects": [],
-   "best_for": "",
    "summary": "Institutional signage, rigid layouts, sparse controls and restrained colour.",
    "one_line": "corporate-dystopian: Corporate Dystopian, institutional signage, rigid layouts, sparse controls and restrained colour; suits when asked for by name or look.",
    "tokens": {
@@ -1983,20 +1802,8 @@
    "card": {
     "radius": "",
     "shadow": "",
-    "border": "1px solid #aebfb4"
-   },
-   "dna": {
-    "Structural rigidity": 98,
-    "Ornamentation": 5,
-    "Information density": 45,
-    "Physical materiality": 20,
-    "Visual expressiveness": 20,
-    "Geometric abstraction": 65,
-    "Chromatic richness": 10
-   },
-   "credits": {
-    "source_name": "Corporate Dystopian",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/corporate-dystopian.md"
+    "border": "1px solid #aebfb4",
+    "font": "barlow-condensed-700.woff2"
    }
   },
   {
@@ -2010,7 +1817,6 @@
     "landing"
    ],
    "subjects": [],
-   "best_for": "SaaS landing, onboarding",
    "summary": "Simplified geometric illustrations, bright accents and approachable graphic forms.",
    "one_line": "corporate-memphis: Corporate Memphis, simplified geometric illustrations, bright accents and approachable graphic forms; suits SaaS landing, onboarding.",
    "tokens": {
@@ -2070,20 +1876,8 @@
    "card": {
     "radius": "30px",
     "shadow": "",
-    "border": "2px solid #6f3a73"
-   },
-   "dna": {
-    "Structural rigidity": 55,
-    "Ornamentation": 75,
-    "Information density": 60,
-    "Physical materiality": 30,
-    "Visual expressiveness": 80,
-    "Geometric abstraction": 60,
-    "Chromatic richness": 85
-   },
-   "credits": {
-    "source_name": "Corporate Memphis",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/corporate-memphis.md"
+    "border": "2px solid #6f3a73",
+    "font": "plus-jakarta-sans-700.woff2"
    }
   },
   {
@@ -2100,7 +1894,6 @@
     "security",
     "gaming"
    ],
-   "best_for": "security, gaming",
    "summary": "Dense technical information, sharp contrasts and strongly marked alert states.",
    "one_line": "cyberpunk: Cyberpunk, dense technical information, sharp contrasts and strongly marked alert states; suits security, gaming.",
    "tokens": {
@@ -2160,20 +1953,8 @@
    "card": {
     "radius": "",
     "shadow": "",
-    "border": "1px solid #859559"
-   },
-   "dna": {
-    "Structural rigidity": 60,
-    "Ornamentation": 30,
-    "Information density": 85,
-    "Physical materiality": 10,
-    "Visual expressiveness": 85,
-    "Geometric abstraction": 75,
-    "Chromatic richness": 40
-   },
-   "credits": {
-    "source_name": "Cyberpunk",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/cyberpunk.md"
+    "border": "1px solid #859559",
+    "font": "oxanium-700.woff2"
    }
   },
   {
@@ -2187,7 +1968,6 @@
     "dashboard"
    ],
    "subjects": [],
-   "best_for": "ops dashboard",
    "summary": "Dark technical workspaces, compact controls and clearly separated operational states.",
    "one_line": "dark-industrial: Dark Industrial, dark technical workspaces, compact controls and clearly separated operational states; suits ops dashboard.",
    "tokens": {
@@ -2247,20 +2027,8 @@
    "card": {
     "radius": "2px",
     "shadow": "inset 0 1px #8fa19b33",
-    "border": "1px solid #697e7c"
-   },
-   "dna": {
-    "Structural rigidity": 95,
-    "Ornamentation": 30,
-    "Information density": 90,
-    "Physical materiality": 55,
-    "Visual expressiveness": 55,
-    "Geometric abstraction": 85,
-    "Chromatic richness": 40
-   },
-   "credits": {
-    "source_name": "Dark Industrial",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/dark-industrial.md"
+    "border": "1px solid #697e7c",
+    "font": "ibm-plex-sans-condensed-700.woff2"
    }
   },
   {
@@ -2275,7 +2043,6 @@
     "event"
    ],
    "subjects": [],
-   "best_for": "deck, poster",
    "summary": "Orthogonal divisions, rectangular planes and primary-colour accents.",
    "one_line": "de-stijl: De Stijl, orthogonal divisions, rectangular planes and primary-colour accents; suits deck, poster.",
    "tokens": {
@@ -2330,20 +2097,8 @@
    "card": {
     "radius": "",
     "shadow": "",
-    "border": "8px solid #141414"
-   },
-   "dna": {
-    "Structural rigidity": 90,
-    "Ornamentation": 20,
-    "Information density": 55,
-    "Physical materiality": 5,
-    "Visual expressiveness": 80,
-    "Geometric abstraction": 100,
-    "Chromatic richness": 65
-   },
-   "credits": {
-    "source_name": "De Stijl",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/de-stijl.md"
+    "border": "8px solid #141414",
+    "font": ""
    }
   },
   {
@@ -2358,7 +2113,6 @@
     "event"
    ],
    "subjects": [],
-   "best_for": "creative, portfolio",
    "summary": "Fragmented composition, competing alignments and intentionally disrupted geometry.",
    "one_line": "deconstructivism: Deconstructivism, fragmented composition, competing alignments and intentionally disrupted geometry; suits creative, portfolio.",
    "tokens": {
@@ -2418,20 +2172,8 @@
    "card": {
     "radius": "",
     "shadow": "",
-    "border": ""
-   },
-   "dna": {
-    "Structural rigidity": 40,
-    "Ornamentation": 50,
-    "Information density": 70,
-    "Physical materiality": 25,
-    "Visual expressiveness": 90,
-    "Geometric abstraction": 55,
-    "Chromatic richness": 50
-   },
-   "credits": {
-    "source_name": "Deconstructivism",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/deconstructivism.md"
+    "border": "",
+    "font": "barlow-condensed-700.woff2"
    }
   },
   {
@@ -2449,7 +2191,6 @@
     "gaming",
     "music"
    ],
-   "best_for": "launch, music, gaming",
    "summary": "Dense compositions, layered graphics and strong contrasts of scale and colour.",
    "one_line": "digital-maximalism: Digital Maximalism, dense compositions, layered graphics and strong contrasts of scale and colour; suits launch, music, gaming.",
    "tokens": {
@@ -2509,20 +2250,8 @@
    "card": {
     "radius": "",
     "shadow": "",
-    "border": "4px solid #f3b84e"
-   },
-   "dna": {
-    "Structural rigidity": 50,
-    "Ornamentation": 55,
-    "Information density": 95,
-    "Physical materiality": 5,
-    "Visual expressiveness": 95,
-    "Geometric abstraction": 65,
-    "Chromatic richness": 35
-   },
-   "credits": {
-    "source_name": "Digital Maximalism",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/digital-maximalism.md"
+    "border": "4px solid #f3b84e",
+    "font": "unbounded-700.woff2"
    }
   },
   {
@@ -2539,7 +2268,6 @@
    "subjects": [
     "consumer"
    ],
-   "best_for": "consumer product, home",
    "summary": "Informed by household electronics and retro-futuristic domestic design.",
    "one_line": "domestic-futurism: Domestic Futurism, informed by household electronics and retro-futuristic domestic design; suits consumer product, home.",
    "tokens": {
@@ -2599,20 +2327,8 @@
    "card": {
     "radius": "8px",
     "shadow": "0 8px 20px #49372125",
-    "border": "8px ridge #a89a7e"
-   },
-   "dna": {
-    "Structural rigidity": 70,
-    "Ornamentation": 45,
-    "Information density": 60,
-    "Physical materiality": 80,
-    "Visual expressiveness": 55,
-    "Geometric abstraction": 50,
-    "Chromatic richness": 30
-   },
-   "credits": {
-    "source_name": "Domestic Futurism",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/domestic-futurism.md"
+    "border": "8px ridge #a89a7e",
+    "font": "jost-700.woff2"
    }
   },
   {
@@ -2624,7 +2340,6 @@
    "expressive": false,
    "page_kinds": [],
    "subjects": [],
-   "best_for": "",
    "summary": "Linked documents, visible hyperlinks, native controls and document-first navigation.",
    "one_line": "early-web: Early Web, linked documents, visible hyperlinks, native controls and document-first navigation; suits when asked for by name or look.",
    "tokens": {
@@ -2679,20 +2394,8 @@
    "card": {
     "radius": "",
     "shadow": "",
-    "border": "1px solid #777"
-   },
-   "dna": {
-    "Structural rigidity": 40,
-    "Ornamentation": 0,
-    "Information density": 65,
-    "Physical materiality": 0,
-    "Visual expressiveness": 20,
-    "Geometric abstraction": 20,
-    "Chromatic richness": 10
-   },
-   "credits": {
-    "source_name": "Early Web / Hypertext",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/early-web.md"
+    "border": "1px solid #777",
+    "font": ""
    }
   },
   {
@@ -2709,7 +2412,6 @@
    "subjects": [
     "finance"
    ],
-   "best_for": "report, deck, newsletter",
    "summary": "Columns, serif headlines, fine rules and a clear hierarchy of stories.",
    "one_line": "editorial: Newspaper Editorial, columns, serif headlines, fine rules and a clear hierarchy of stories; suits report, deck, newsletter.",
    "tokens": {
@@ -2773,20 +2475,8 @@
    "card": {
     "radius": "",
     "shadow": "",
-    "border": "1px solid #9a917c"
-   },
-   "dna": {
-    "Structural rigidity": 90,
-    "Ornamentation": 20,
-    "Information density": 90,
-    "Physical materiality": 30,
-    "Visual expressiveness": 60,
-    "Geometric abstraction": 60,
-    "Chromatic richness": 10
-   },
-   "credits": {
-    "source_name": "Newspaper Editorial",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/editorial.md"
+    "border": "1px solid #9a917c",
+    "font": "newsreader-700.woff2"
    }
   },
   {
@@ -2801,7 +2491,6 @@
     "tool"
    ],
    "subjects": [],
-   "best_for": "landing, tool",
    "summary": "Solid colours, simplified shapes and minimal representation of physical depth.",
    "one_line": "flat: Flat, solid colours, simplified shapes and minimal representation of physical depth; suits landing, tool.",
    "tokens": {
@@ -2861,20 +2550,8 @@
    "card": {
     "radius": "",
     "shadow": "",
-    "border": "2px solid #006573"
-   },
-   "dna": {
-    "Structural rigidity": 90,
-    "Ornamentation": 10,
-    "Information density": 65,
-    "Physical materiality": 5,
-    "Visual expressiveness": 50,
-    "Geometric abstraction": 90,
-    "Chromatic richness": 40
-   },
-   "credits": {
-    "source_name": "Flat Design",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/flat.md"
+    "border": "2px solid #006573",
+    "font": "lato-700.woff2"
    }
   },
   {
@@ -2890,7 +2567,6 @@
    "subjects": [
     "consumer"
    ],
-   "best_for": "consumer, nostalgic landing",
    "summary": "Glossy optimism, sky and water imagery.",
    "one_line": "frutiger-aero: Skyglass, glossy optimism, sky and water imagery; suits consumer, nostalgic landing.",
    "tokens": {
@@ -2945,20 +2621,8 @@
    "card": {
     "radius": "12px",
     "shadow": "inset 0 1px 0 rgba(255,255,255,.8)",
-    "border": "1px solid rgba(255,255,255,.9)"
-   },
-   "dna": {
-    "Structural rigidity": 50,
-    "Ornamentation": 80,
-    "Information density": 50,
-    "Physical materiality": 65,
-    "Visual expressiveness": 85,
-    "Geometric abstraction": 45,
-    "Chromatic richness": 80
-   },
-   "credits": {
-    "source_name": "Frutiger Aero",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/frutiger-aero.md"
+    "border": "1px solid rgba(255,255,255,.9)",
+    "font": ""
    }
   },
   {
@@ -2972,7 +2636,6 @@
     "landing"
    ],
    "subjects": [],
-   "best_for": "landing over imagery",
    "summary": "Translucent panels, blurred backgrounds and visually separated layers.",
    "one_line": "glass: Glassmorphism, translucent panels, blurred backgrounds and visually separated layers; suits landing over imagery.",
    "tokens": {
@@ -3032,20 +2695,8 @@
    "card": {
     "radius": "16px",
     "shadow": "0 5px 15px #1c3e4d22",
-    "border": "1px solid #d5f1f3"
-   },
-   "dna": {
-    "Structural rigidity": 60,
-    "Ornamentation": 45,
-    "Information density": 55,
-    "Physical materiality": 45,
-    "Visual expressiveness": 60,
-    "Geometric abstraction": 60,
-    "Chromatic richness": 60
-   },
-   "credits": {
-    "source_name": "Glassmorphism",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/glass.md"
+    "border": "1px solid #d5f1f3",
+    "font": "inter-700.woff2"
    }
   },
   {
@@ -3057,7 +2708,6 @@
    "expressive": false,
    "page_kinds": [],
    "subjects": [],
-   "best_for": "",
    "summary": "Warm vermilion framing and soft type.",
    "one_line": "her: Tender Machine, warm vermilion framing and soft type; suits when asked for by name or look.",
    "tokens": {
@@ -3117,20 +2767,8 @@
    "card": {
     "radius": "",
     "shadow": "",
-    "border": ""
-   },
-   "dna": {
-    "Structural rigidity": 60,
-    "Ornamentation": 35,
-    "Information density": 35,
-    "Physical materiality": 65,
-    "Visual expressiveness": 65,
-    "Geometric abstraction": 40,
-    "Chromatic richness": 60
-   },
-   "credits": {
-    "source_name": "Her-inspired Warm Computing",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/her.md"
+    "border": "",
+    "font": "lato-700.woff2"
    }
   },
   {
@@ -3146,7 +2784,6 @@
    "subjects": [
     "engineering"
    ],
-   "best_for": "ops dashboard, engineering",
    "summary": "Exposed structural relationships, visible services and modular functional zones.",
    "one_line": "high-tech: High-Tech, exposed structural relationships, visible services and modular functional zones; suits ops dashboard, engineering.",
    "tokens": {
@@ -3206,20 +2843,8 @@
    "card": {
     "radius": "",
     "shadow": "",
-    "border": "1px solid #64808a"
-   },
-   "dna": {
-    "Structural rigidity": 95,
-    "Ornamentation": 30,
-    "Information density": 90,
-    "Physical materiality": 55,
-    "Visual expressiveness": 55,
-    "Geometric abstraction": 85,
-    "Chromatic richness": 40
-   },
-   "credits": {
-    "source_name": "High-Tech Architecture",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/high-tech.md"
+    "border": "1px solid #64808a",
+    "font": "barlow-condensed-700.woff2"
    }
   },
   {
@@ -3231,7 +2856,6 @@
    "expressive": false,
    "page_kinds": [],
    "subjects": [],
-   "best_for": "",
    "summary": "Linked cards and stack navigation.",
    "one_line": "hypercard: Card Stack, linked cards and stack navigation; suits when asked for by name or look.",
    "tokens": {
@@ -3291,20 +2915,8 @@
    "card": {
     "radius": "6px",
     "shadow": "6px 6px #181818",
-    "border": "2px solid #181818"
-   },
-   "dna": {
-    "Structural rigidity": 90,
-    "Ornamentation": 30,
-    "Information density": 55,
-    "Physical materiality": 50,
-    "Visual expressiveness": 45,
-    "Geometric abstraction": 70,
-    "Chromatic richness": 0
-   },
-   "credits": {
-    "source_name": "HyperCard",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/hypercard.md"
+    "border": "2px solid #181818",
+    "font": "ibm-plex-sans-700.woff2"
    }
   },
   {
@@ -3320,7 +2932,6 @@
    "subjects": [
     "government"
    ],
-   "best_for": "government, public report",
    "summary": "Combining public signage, systematic typography and functional information design.",
    "one_line": "institutional-modernism: Institutional Modernism, combining public signage, systematic typography and functional information design; suits government, public report.",
    "tokens": {
@@ -3379,20 +2990,8 @@
    "card": {
     "radius": "",
     "shadow": "",
-    "border": "2px solid #005d87"
-   },
-   "dna": {
-    "Structural rigidity": 95,
-    "Ornamentation": 10,
-    "Information density": 75,
-    "Physical materiality": 10,
-    "Visual expressiveness": 45,
-    "Geometric abstraction": 80,
-    "Chromatic richness": 40
-   },
-   "credits": {
-    "source_name": "Institutional Modernism",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/institutional-modernism.md"
+    "border": "2px solid #005d87",
+    "font": "public-sans-700.woff2"
    }
   },
   {
@@ -3406,7 +3005,6 @@
     "dashboard"
    ],
    "subjects": [],
-   "best_for": "ops dashboard, monitoring",
    "summary": "Calibrated readouts, operational indicators and controls grouped by function.",
    "one_line": "instrumentation: Instrumentation, calibrated readouts, operational indicators and controls grouped by function; suits ops dashboard, monitoring.",
    "tokens": {
@@ -3466,20 +3064,8 @@
    "card": {
     "radius": "3px",
     "shadow": "inset 0 1px #d6dac155",
-    "border": "1px solid #939984"
-   },
-   "dna": {
-    "Structural rigidity": 85,
-    "Ornamentation": 35,
-    "Information density": 65,
-    "Physical materiality": 85,
-    "Visual expressiveness": 40,
-    "Geometric abstraction": 55,
-    "Chromatic richness": 20
-   },
-   "credits": {
-    "source_name": "Instrumentation Design",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/instrumentation.md"
+    "border": "1px solid #939984",
+    "font": "barlow-condensed-700.woff2"
    }
   },
   {
@@ -3496,7 +3082,6 @@
    "subjects": [
     "quantities"
    ],
-   "best_for": "quantities, explainer, deck",
    "summary": "Pictograms, repeated visual units and systematic presentation of quantities.",
    "one_line": "isotype: ISOTYPE, pictograms, repeated visual units and systematic presentation of quantities; suits quantities, explainer, deck.",
    "tokens": {
@@ -3556,20 +3141,8 @@
    "card": {
     "radius": "",
     "shadow": "",
-    "border": "2px solid #252a27"
-   },
-   "dna": {
-    "Structural rigidity": 90,
-    "Ornamentation": 15,
-    "Information density": 80,
-    "Physical materiality": 10,
-    "Visual expressiveness": 50,
-    "Geometric abstraction": 75,
-    "Chromatic richness": 45
-   },
-   "credits": {
-    "source_name": "Infographic Modernism / ISOTYPE",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/isotype.md"
+    "border": "2px solid #252a27",
+    "font": "barlow-700.woff2"
    }
   },
   {
@@ -3586,7 +3159,6 @@
    "subjects": [
     "health"
    ],
-   "best_for": "tool, wellness, product",
    "summary": "Quiet typography, purposeful space and the understated precision of everyday Japanese objects..",
    "one_line": "japanese-minimalism: Japanese Minimalism, quiet typography, purposeful space and the understated precision of everyday Japanese objects; suits tool, wellness, product.",
    "tokens": {
@@ -3645,20 +3217,8 @@
    "card": {
     "radius": "",
     "shadow": "",
-    "border": ""
-   },
-   "dna": {
-    "Structural rigidity": 85,
-    "Ornamentation": 5,
-    "Information density": 45,
-    "Physical materiality": 20,
-    "Visual expressiveness": 30,
-    "Geometric abstraction": 65,
-    "Chromatic richness": 20
-   },
-   "credits": {
-    "source_name": "Japanese Functional Minimalism",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/japanese-minimalism.md"
+    "border": "",
+    "font": ""
    }
   },
   {
@@ -3670,7 +3230,6 @@
    "expressive": false,
    "page_kinds": [],
    "subjects": [],
-   "best_for": "",
    "summary": "Continuous coloured bars and labelled zones.",
    "one_line": "lcars: Bridge Console, continuous coloured bars and labelled zones; suits when asked for by name or look.",
    "tokens": {
@@ -3728,20 +3287,8 @@
    "card": {
     "radius": "35px 0 0 0",
     "shadow": "",
-    "border": ""
-   },
-   "dna": {
-    "Structural rigidity": 95,
-    "Ornamentation": 55,
-    "Information density": 80,
-    "Physical materiality": 20,
-    "Visual expressiveness": 80,
-    "Geometric abstraction": 95,
-    "Chromatic richness": 65
-   },
-   "credits": {
-    "source_name": "LCARS-inspired Interfaces",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/lcars.md"
+    "border": "",
+    "font": ""
    }
   },
   {
@@ -3757,7 +3304,6 @@
    "subjects": [
     "food"
    ],
-   "best_for": "invitation, menu, poster",
    "summary": "Ink-like surfaces, restricted colour, letterforms and print-based spacing.",
    "one_line": "letterpress: Letterpress, ink-like surfaces, restricted colour, letterforms and print-based spacing; suits invitation, menu, poster.",
    "tokens": {
@@ -3817,20 +3363,8 @@
    "card": {
     "radius": "",
     "shadow": "",
-    "border": "2px solid #39382d"
-   },
-   "dna": {
-    "Structural rigidity": 70,
-    "Ornamentation": 60,
-    "Information density": 55,
-    "Physical materiality": 80,
-    "Visual expressiveness": 55,
-    "Geometric abstraction": 50,
-    "Chromatic richness": 25
-   },
-   "credits": {
-    "source_name": "Letterpress",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/letterpress.md"
+    "border": "2px solid #39382d",
+    "font": "alegreya-700.woff2"
    }
   },
   {
@@ -3848,7 +3382,6 @@
    "subjects": [
     "luxury"
    ],
-   "best_for": "luxury, brand deck, landing",
    "summary": "High-contrast serif type, restrained palettes and generous editorial spacing.",
    "one_line": "luxury-editorial: Luxury Editorial, high-contrast serif type, restrained palettes and generous editorial spacing; suits luxury, brand deck, landing.",
    "tokens": {
@@ -3908,20 +3441,8 @@
    "card": {
     "radius": "",
     "shadow": "",
-    "border": ""
-   },
-   "dna": {
-    "Structural rigidity": 85,
-    "Ornamentation": 65,
-    "Information density": 35,
-    "Physical materiality": 45,
-    "Visual expressiveness": 65,
-    "Geometric abstraction": 90,
-    "Chromatic richness": 25
-   },
-   "credits": {
-    "source_name": "Luxury Editorial",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/luxury-editorial.md"
+    "border": "",
+    "font": "bodoni-moda-700.woff2"
    }
   },
   {
@@ -3933,7 +3454,6 @@
    "expressive": false,
    "page_kinds": [],
    "subjects": [],
-   "best_for": "",
    "summary": "Monochrome desktop and pixel icons.",
    "one_line": "macintosh: One-Bit, monochrome desktop and pixel icons; suits when asked for by name or look.",
    "tokens": {
@@ -3991,20 +3511,8 @@
    "card": {
     "radius": "4px",
     "shadow": "3px 3px #111",
-    "border": "2px solid #111"
-   },
-   "dna": {
-    "Structural rigidity": 85,
-    "Ornamentation": 30,
-    "Information density": 80,
-    "Physical materiality": 50,
-    "Visual expressiveness": 45,
-    "Geometric abstraction": 80,
-    "Chromatic richness": 5
-   },
-   "credits": {
-    "source_name": "Classic Macintosh",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/macintosh.md"
+    "border": "2px solid #111",
+    "font": ""
    }
   },
   {
@@ -4018,7 +3526,6 @@
     "tool"
    ],
    "subjects": [],
-   "best_for": "tool, app",
    "summary": "Layered surfaces and explicit component roles.",
    "one_line": "material: Layered Paper, layered surfaces and explicit component roles; suits tool, app.",
    "tokens": {
@@ -4077,20 +3584,8 @@
    "card": {
     "radius": "16px",
     "shadow": "0 1px 2px rgba(28,27,34,.08)",
-    "border": ""
-   },
-   "dna": {
-    "Structural rigidity": 85,
-    "Ornamentation": 35,
-    "Information density": 65,
-    "Physical materiality": 45,
-    "Visual expressiveness": 55,
-    "Geometric abstraction": 75,
-    "Chromatic richness": 40
-   },
-   "credits": {
-    "source_name": "Material Design",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/material.md"
+    "border": "",
+    "font": "roboto-700.woff2"
    }
   },
   {
@@ -4106,7 +3601,6 @@
    "subjects": [
     "engineering"
    ],
-   "best_for": "ops, hardware",
    "summary": "Applying instrument-like controls and readouts to digital tasks.",
    "one_line": "mechanical-digitalism: Mechanical Digitalism, applying instrument-like controls and readouts to digital tasks; suits ops, hardware.",
    "tokens": {
@@ -4166,20 +3660,8 @@
    "card": {
     "radius": "",
     "shadow": "",
-    "border": "3px outset #939f8d"
-   },
-   "dna": {
-    "Structural rigidity": 85,
-    "Ornamentation": 40,
-    "Information density": 65,
-    "Physical materiality": 85,
-    "Visual expressiveness": 50,
-    "Geometric abstraction": 70,
-    "Chromatic richness": 15
-   },
-   "credits": {
-    "source_name": "Mechanical Digitalism",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/mechanical-digitalism.md"
+    "border": "3px outset #939f8d",
+    "font": "barlow-condensed-700.woff2"
    }
   },
   {
@@ -4198,7 +3680,6 @@
     "kids",
     "consumer"
    ],
-   "best_for": "event, kids, consumer",
    "summary": "Asymmetric geometry, saturated colours and contrasting patterns.",
    "one_line": "memphis: Memphis, asymmetric geometry, saturated colours and contrasting patterns; suits event, kids, consumer.",
    "tokens": {
@@ -4262,20 +3743,8 @@
    "card": {
     "radius": "80px 0 0 0",
     "shadow": "6px 6px #232428",
-    "border": "3px solid #232428"
-   },
-   "dna": {
-    "Structural rigidity": 40,
-    "Ornamentation": 80,
-    "Information density": 55,
-    "Physical materiality": 45,
-    "Visual expressiveness": 90,
-    "Geometric abstraction": 90,
-    "Chromatic richness": 75
-   },
-   "credits": {
-    "source_name": "Memphis Design",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/memphis.md"
+    "border": "3px solid #232428",
+    "font": "fredoka-700.woff2"
    }
   },
   {
@@ -4289,7 +3758,6 @@
     "report"
    ],
    "subjects": [],
-   "best_for": "long report, essay",
    "summary": "Measured text columns, consistent typographic hierarchy and page-like composition.",
    "one_line": "modernist-book: Modernist Book, measured text columns, consistent typographic hierarchy and page-like composition; suits long report, essay.",
    "tokens": {
@@ -4349,20 +3817,8 @@
    "card": {
     "radius": "",
     "shadow": "",
-    "border": ""
-   },
-   "dna": {
-    "Structural rigidity": 80,
-    "Ornamentation": 15,
-    "Information density": 55,
-    "Physical materiality": 40,
-    "Visual expressiveness": 30,
-    "Geometric abstraction": 40,
-    "Chromatic richness": 5
-   },
-   "credits": {
-    "source_name": "Modernist Book Design",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/modernist-book.md"
+    "border": "",
+    "font": "literata-700.woff2"
    }
   },
   {
@@ -4377,7 +3833,6 @@
     "report"
    ],
    "subjects": [],
-   "best_for": "dashboard, docs",
    "summary": "Hierarchy established through type, contrast and spacing rather than hue.",
    "one_line": "monochrome: Monochrome, hierarchy established through type, contrast and spacing rather than hue; suits dashboard, docs.",
    "tokens": {
@@ -4437,20 +3892,8 @@
    "card": {
     "radius": "",
     "shadow": "",
-    "border": "2px solid black"
-   },
-   "dna": {
-    "Structural rigidity": 95,
-    "Ornamentation": 10,
-    "Information density": 85,
-    "Physical materiality": 35,
-    "Visual expressiveness": 25,
-    "Geometric abstraction": 70,
-    "Chromatic richness": 0
-   },
-   "credits": {
-    "source_name": "Monochrome UI",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/monochrome.md"
+    "border": "2px solid black",
+    "font": "geist-700.woff2"
    }
   },
   {
@@ -4462,7 +3905,6 @@
    "expressive": false,
    "page_kinds": [],
    "subjects": [],
-   "best_for": "",
    "summary": "Character cells on deep blue.",
    "one_line": "msdos: Blue Prompt, character cells on deep blue; suits when asked for by name or look.",
    "tokens": {
@@ -4522,20 +3964,8 @@
    "card": {
     "radius": "",
     "shadow": "3px 3px black",
-    "border": "3px double #aaaadd"
-   },
-   "dna": {
-    "Structural rigidity": 90,
-    "Ornamentation": 40,
-    "Information density": 85,
-    "Physical materiality": 90,
-    "Visual expressiveness": 60,
-    "Geometric abstraction": 65,
-    "Chromatic richness": 25
-   },
-   "credits": {
-    "source_name": "MS-DOS TUI",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/msdos.md"
+    "border": "3px double #aaaadd",
+    "font": "vt323-400.woff2"
    }
   },
   {
@@ -4549,7 +3979,6 @@
     "tool"
    ],
    "subjects": [],
-   "best_for": "tool, widget",
    "summary": "Raised and inset controls modelled with subtle surface shadows.",
    "one_line": "neumorphism: Neumorphism, raised and inset controls modelled with subtle surface shadows; suits tool, widget.",
    "tokens": {
@@ -4609,20 +4038,8 @@
    "card": {
     "radius": "24px",
     "shadow": "6px 6px 14px #aab8af,-6px -6px 14px #fff",
-    "border": "1px solid #b7c5bc"
-   },
-   "dna": {
-    "Structural rigidity": 75,
-    "Ornamentation": 55,
-    "Information density": 55,
-    "Physical materiality": 75,
-    "Visual expressiveness": 55,
-    "Geometric abstraction": 60,
-    "Chromatic richness": 25
-   },
-   "credits": {
-    "source_name": "Neumorphism",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/neumorphism.md"
+    "border": "1px solid #b7c5bc",
+    "font": "dm-sans-700.woff2"
    }
   },
   {
@@ -4637,7 +4054,6 @@
     "event"
    ],
    "subjects": [],
-   "best_for": "poster, creative deck",
    "summary": "Layered type, disrupted grids and unconventional spacing.",
    "one_line": "new-wave: New Wave, layered type, disrupted grids and unconventional spacing; suits poster, creative deck.",
    "tokens": {
@@ -4697,20 +4113,8 @@
    "card": {
     "radius": "",
     "shadow": "",
-    "border": ""
-   },
-   "dna": {
-    "Structural rigidity": 30,
-    "Ornamentation": 65,
-    "Information density": 80,
-    "Physical materiality": 20,
-    "Visual expressiveness": 95,
-    "Geometric abstraction": 65,
-    "Chromatic richness": 55
-   },
-   "credits": {
-    "source_name": "New Wave Typography",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/new-wave.md"
+    "border": "",
+    "font": "space-grotesk-700.woff2"
    }
   },
   {
@@ -4722,7 +4126,6 @@
    "expressive": false,
    "page_kinds": [],
    "subjects": [],
-   "best_for": "",
    "summary": "Grayscale bevels and inspectors.",
    "one_line": "nextstep: Graphite Cube, grayscale bevels and inspectors; suits when asked for by name or look.",
    "tokens": {
@@ -4782,20 +4185,8 @@
    "card": {
     "radius": "",
     "shadow": "4px 4px #29292b",
-    "border": "3px outset #ddd"
-   },
-   "dna": {
-    "Structural rigidity": 90,
-    "Ornamentation": 20,
-    "Information density": 90,
-    "Physical materiality": 55,
-    "Visual expressiveness": 35,
-    "Geometric abstraction": 70,
-    "Chromatic richness": 10
-   },
-   "credits": {
-    "source_name": "NeXTSTEP",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/nextstep.md"
+    "border": "3px outset #ddd",
+    "font": "arimo-700.woff2"
    }
   },
   {
@@ -4807,7 +4198,6 @@
    "expressive": false,
    "page_kinds": [],
    "subjects": [],
-   "best_for": "",
    "summary": "Matte pastels and circular framing.",
    "one_line": "nosedive: Five-Star Pastel, matte pastels and circular framing; suits when asked for by name or look.",
    "tokens": {
@@ -4864,20 +4254,8 @@
    "card": {
     "radius": "",
     "shadow": "",
-    "border": ""
-   },
-   "dna": {
-    "Structural rigidity": 65,
-    "Ornamentation": 35,
-    "Information density": 25,
-    "Physical materiality": 15,
-    "Visual expressiveness": 55,
-    "Geometric abstraction": 70,
-    "Chromatic richness": 55
-   },
-   "credits": {
-    "source_name": "Nosedive-inspired Pastel",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/nosedive.md"
+    "border": "",
+    "font": ""
    }
   },
   {
@@ -4893,7 +4271,6 @@
     "tool"
    ],
    "subjects": [],
-   "best_for": "tool, product, report",
    "summary": "Italian office-machine humanism.",
    "one_line": "olivetti: Typewriter Modern, italian office-machine humanism; suits tool, product, report.",
    "tokens": {
@@ -4953,20 +4330,8 @@
    "card": {
     "radius": "50px",
     "shadow": "0 4px 0 #b9b3a5",
-    "border": ""
-   },
-   "dna": {
-    "Structural rigidity": 80,
-    "Ornamentation": 20,
-    "Information density": 60,
-    "Physical materiality": 55,
-    "Visual expressiveness": 50,
-    "Geometric abstraction": 50,
-    "Chromatic richness": 25
-   },
-   "credits": {
-    "source_name": "Olivetti Modernism",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/olivetti.md"
+    "border": "",
+    "font": "figtree-700.woff2"
    }
   },
   {
@@ -4978,7 +4343,6 @@
    "expressive": false,
    "page_kinds": [],
    "subjects": [],
-   "best_for": "",
    "summary": "Object desktop, folders and workplace views.",
    "one_line": "os2: Folder Kingdom, object desktop, folders and workplace views; suits when asked for by name or look.",
    "tokens": {
@@ -5038,20 +4402,8 @@
    "card": {
     "radius": "",
     "shadow": "3px 4px #344f58",
-    "border": "3px outset #edf2eb"
-   },
-   "dna": {
-    "Structural rigidity": 85,
-    "Ornamentation": 20,
-    "Information density": 60,
-    "Physical materiality": 60,
-    "Visual expressiveness": 35,
-    "Geometric abstraction": 75,
-    "Chromatic richness": 5
-   },
-   "credits": {
-    "source_name": "OS/2 Warp",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/os2.md"
+    "border": "3px outset #edf2eb",
+    "font": "ibm-plex-sans-700.woff2"
    }
   },
   {
@@ -5063,7 +4415,6 @@
    "expressive": false,
    "page_kinds": [],
    "subjects": [],
-   "best_for": "",
    "summary": "Small green-grey screens and simple forms.",
    "one_line": "palm: Stylus Green, small green-grey screens and simple forms; suits when asked for by name or look.",
    "tokens": {
@@ -5123,20 +4474,8 @@
    "card": {
     "radius": "14px",
     "shadow": "inset 0 0 0 2px #4e6148",
-    "border": "1px solid #52634a"
-   },
-   "dna": {
-    "Structural rigidity": 90,
-    "Ornamentation": 15,
-    "Information density": 70,
-    "Physical materiality": 35,
-    "Visual expressiveness": 25,
-    "Geometric abstraction": 65,
-    "Chromatic richness": 10
-   },
-   "credits": {
-    "source_name": "Palm OS",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/palm.md"
+    "border": "1px solid #52634a",
+    "font": "silkscreen-700.woff2"
    }
   },
   {
@@ -5150,7 +4489,6 @@
     "report"
    ],
    "subjects": [],
-   "best_for": "notes, documents",
    "summary": "Organised around document-like surfaces and print-derived navigation.",
    "one_line": "paper-computing: Paper Computing, organised around document-like surfaces and print-derived navigation; suits notes, documents.",
    "tokens": {
@@ -5210,20 +4548,8 @@
    "card": {
     "radius": "",
     "shadow": "0 3px 0 #b8af97",
-    "border": "1px solid #9d947d"
-   },
-   "dna": {
-    "Structural rigidity": 85,
-    "Ornamentation": 20,
-    "Information density": 60,
-    "Physical materiality": 60,
-    "Visual expressiveness": 35,
-    "Geometric abstraction": 75,
-    "Chromatic richness": 5
-   },
-   "credits": {
-    "source_name": "Paper Computing",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/paper-computing.md"
+    "border": "1px solid #9d947d",
+    "font": "literata-700.woff2"
    }
   },
   {
@@ -5238,7 +4564,6 @@
     "report"
    ],
    "subjects": [],
-   "best_for": "executive dashboard, briefing",
    "summary": "Promotes active notices ahead of routine dashboard readings.",
    "one_line": "post-dashboard: Post-Dashboard, promotes active notices ahead of routine dashboard readings; suits executive dashboard, briefing.",
    "tokens": {
@@ -5298,20 +4623,8 @@
    "card": {
     "radius": "2px",
     "shadow": "6px 6px 0 rgba(162,67,39,.25)",
-    "border": "1px solid #a6b6ac"
-   },
-   "dna": {
-    "Structural rigidity": 70,
-    "Ornamentation": 10,
-    "Information density": 70,
-    "Physical materiality": 5,
-    "Visual expressiveness": 60,
-    "Geometric abstraction": 45,
-    "Chromatic richness": 25
-   },
-   "credits": {
-    "source_name": "Post-Dashboard",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/post-dashboard.md"
+    "border": "1px solid #a6b6ac",
+    "font": "newsreader-700.woff2"
    }
   },
   {
@@ -5327,7 +4640,6 @@
    "subjects": [
     "music"
    ],
-   "best_for": "poster, music, zine",
    "summary": "Photocopy-inspired textures, collage and deliberately irregular typography.",
    "one_line": "punk-zine: Punk Zine, photocopy-inspired textures, collage and deliberately irregular typography; suits poster, music, zine.",
    "tokens": {
@@ -5384,20 +4696,8 @@
    "card": {
     "radius": "",
     "shadow": "",
-    "border": "3px dashed #161716"
-   },
-   "dna": {
-    "Structural rigidity": 35,
-    "Ornamentation": 70,
-    "Information density": 75,
-    "Physical materiality": 35,
-    "Visual expressiveness": 90,
-    "Geometric abstraction": 70,
-    "Chromatic richness": 60
-   },
-   "credits": {
-    "source_name": "Punk Zine",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/punk-zine.md"
+    "border": "3px dashed #161716",
+    "font": "archivo-black-400.woff2"
    }
   },
   {
@@ -5413,7 +4713,6 @@
    "subjects": [
     "health"
    ],
-   "best_for": "health, accessibility, calm tools",
    "summary": "Using restrained visual emphasis and low-distraction information display.",
    "one_line": "quiet-computing: Quiet Computing, using restrained visual emphasis and low-distraction information display; suits health, accessibility, calm tools.",
    "tokens": {
@@ -5473,20 +4772,8 @@
    "card": {
     "radius": "2px",
     "shadow": "",
-    "border": "1px solid #bdc5b6"
-   },
-   "dna": {
-    "Structural rigidity": 70,
-    "Ornamentation": 5,
-    "Information density": 25,
-    "Physical materiality": 10,
-    "Visual expressiveness": 15,
-    "Geometric abstraction": 35,
-    "Chromatic richness": 5
-   },
-   "credits": {
-    "source_name": "Quiet Computing",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/quiet-computing.md"
+    "border": "1px solid #bdc5b6",
+    "font": "manrope-700.woff2"
    }
   },
   {
@@ -5501,7 +4788,6 @@
     "tool"
    ],
    "subjects": [],
-   "best_for": "portfolio, simple tool",
    "summary": "Essential information and controls with minimal decoration or interface chrome.",
    "one_line": "radical-minimalism: Radical Minimalism, essential information and controls with minimal decoration or interface chrome; suits portfolio, simple tool.",
    "tokens": {
@@ -5560,20 +4846,8 @@
    "card": {
     "radius": "",
     "shadow": "",
-    "border": ""
-   },
-   "dna": {
-    "Structural rigidity": 80,
-    "Ornamentation": 0,
-    "Information density": 20,
-    "Physical materiality": 5,
-    "Visual expressiveness": 25,
-    "Geometric abstraction": 40,
-    "Chromatic richness": 0
-   },
-   "credits": {
-    "source_name": "Radical Minimalism",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/radical-minimalism.md"
+    "border": "",
+    "font": "geist-700.woff2"
    }
   },
   {
@@ -5585,7 +4859,6 @@
    "expressive": false,
    "page_kinds": [],
    "subjects": [],
-   "best_for": "",
    "summary": "Ivory housing and an amber character display.",
    "one_line": "retro: Teletext Salon, ivory housing and an amber character display; suits when asked for by name or look.",
    "tokens": {
@@ -5648,20 +4921,8 @@
    "card": {
     "radius": "",
     "shadow": "",
-    "border": "2px solid #111"
-   },
-   "dna": {
-    "Structural rigidity": 85,
-    "Ornamentation": 40,
-    "Information density": 75,
-    "Physical materiality": 90,
-    "Visual expressiveness": 65,
-    "Geometric abstraction": 85,
-    "Chromatic richness": 25
-   },
-   "credits": {
-    "source_name": "Giscardpunk",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/retro.md"
+    "border": "2px solid #111",
+    "font": "vt323-400.woff2"
    }
   },
   {
@@ -5677,7 +4938,6 @@
    "subjects": [
     "research"
    ],
-   "best_for": "research, analysis",
    "summary": "Structured figures, captions, units, observations and research-oriented typography.",
    "one_line": "scientific-publishing: Scientific Publishing, structured figures, captions, units, observations and research-oriented typography; suits research, analysis.",
    "tokens": {
@@ -5731,20 +4991,8 @@
    "card": {
     "radius": "",
     "shadow": "",
-    "border": "1px solid #a5b1b8"
-   },
-   "dna": {
-    "Structural rigidity": 95,
-    "Ornamentation": 5,
-    "Information density": 85,
-    "Physical materiality": 5,
-    "Visual expressiveness": 25,
-    "Geometric abstraction": 65,
-    "Chromatic richness": 10
-   },
-   "credits": {
-    "source_name": "Scientific Publishing",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/scientific-publishing.md"
+    "border": "1px solid #a5b1b8",
+    "font": "stix-two-text-700.woff2"
    }
   },
   {
@@ -5761,7 +5009,6 @@
    "subjects": [
     "research"
    ],
-   "best_for": "metrics, lab report",
    "summary": "Centred on measurements, units, relationships and precise presentation.",
    "one_line": "scientific-rationalism: Scientific Rationalism, centred on measurements, units, relationships and precise presentation; suits metrics, lab report.",
    "tokens": {
@@ -5821,20 +5068,8 @@
    "card": {
     "radius": "",
     "shadow": "",
-    "border": "1px solid #9fb5bd"
-   },
-   "dna": {
-    "Structural rigidity": 95,
-    "Ornamentation": 5,
-    "Information density": 85,
-    "Physical materiality": 5,
-    "Visual expressiveness": 25,
-    "Geometric abstraction": 65,
-    "Chromatic richness": 10
-   },
-   "credits": {
-    "source_name": "Scientific Rationalism",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/scientific-rationalism.md"
+    "border": "1px solid #9fb5bd",
+    "font": "ibm-plex-sans-700.woff2"
    }
   },
   {
@@ -5846,7 +5081,6 @@
    "expressive": false,
    "page_kinds": [],
    "subjects": [],
-   "best_for": "",
    "summary": "Digital controls modelled on familiar physical objects and materials.",
    "one_line": "skeuo: Skeuomorphism, digital controls modelled on familiar physical objects and materials; suits when asked for by name or look.",
    "tokens": {
@@ -5910,20 +5144,8 @@
    "card": {
     "radius": "4px",
     "shadow": "0 1px #fff8",
-    "border": "1px solid #a89570"
-   },
-   "dna": {
-    "Structural rigidity": 75,
-    "Ornamentation": 70,
-    "Information density": 60,
-    "Physical materiality": 95,
-    "Visual expressiveness": 60,
-    "Geometric abstraction": 65,
-    "Chromatic richness": 30
-   },
-   "credits": {
-    "source_name": "Skeuomorphism",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/skeuo.md"
+    "border": "1px solid #a89570",
+    "font": "lora-700.woff2"
    }
   },
   {
@@ -5940,7 +5162,6 @@
    "subjects": [
     "health"
    ],
-   "best_for": "tool, wellness",
    "summary": "Gentle surface contrasts, rounded forms and understated visual transitions.",
    "one_line": "soft-ui: Soft UI, gentle surface contrasts, rounded forms and understated visual transitions; suits tool, wellness.",
    "tokens": {
@@ -6000,20 +5221,8 @@
    "card": {
     "radius": "22px",
     "shadow": "0 5px 15px #3d4d3612",
-    "border": "1px solid #c6cdbd"
-   },
-   "dna": {
-    "Structural rigidity": 65,
-    "Ornamentation": 30,
-    "Information density": 45,
-    "Physical materiality": 35,
-    "Visual expressiveness": 45,
-    "Geometric abstraction": 60,
-    "Chromatic richness": 35
-   },
-   "credits": {
-    "source_name": "Soft UI",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/soft-ui.md"
+    "border": "1px solid #c6cdbd",
+    "font": "dm-sans-700.woff2"
    }
   },
   {
@@ -6029,7 +5238,6 @@
    "subjects": [
     "climate"
    ],
-   "best_for": "climate, energy, ESG",
    "summary": "Organic forms, ecological themes, natural colours and environmental information.",
    "one_line": "solarpunk: Solarpunk, organic forms, ecological themes, natural colours and environmental information; suits climate, energy, ESG.",
    "tokens": {
@@ -6085,20 +5293,8 @@
    "card": {
     "radius": "30px",
     "shadow": "",
-    "border": "1px solid #a8b48e"
-   },
-   "dna": {
-    "Structural rigidity": 45,
-    "Ornamentation": 65,
-    "Information density": 45,
-    "Physical materiality": 50,
-    "Visual expressiveness": 70,
-    "Geometric abstraction": 40,
-    "Chromatic richness": 65
-   },
-   "credits": {
-    "source_name": "Solarpunk",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/solarpunk.md"
+    "border": "1px solid #a8b48e",
+    "font": ""
    }
   },
   {
@@ -6114,7 +5310,6 @@
    "subjects": [
     "research"
    ],
-   "best_for": "launch, science outreach",
    "summary": "Rounded geometric enclosures, light surfaces and space-age instrumentation.",
    "one_line": "space-age: Space Age, rounded geometric enclosures, light surfaces and space-age instrumentation; suits launch, science outreach.",
    "tokens": {
@@ -6178,20 +5373,8 @@
    "card": {
     "radius": "50px",
     "shadow": "inset 0 1px white",
-    "border": "2px solid #8b9b9f"
-   },
-   "dna": {
-    "Structural rigidity": 75,
-    "Ornamentation": 40,
-    "Information density": 40,
-    "Physical materiality": 85,
-    "Visual expressiveness": 85,
-    "Geometric abstraction": 90,
-    "Chromatic richness": 55
-   },
-   "credits": {
-    "source_name": "Space Age Modernism",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/space-age.md"
+    "border": "2px solid #8b9b9f",
+    "font": "michroma-400.woff2"
    }
   },
   {
@@ -6208,7 +5391,6 @@
    "subjects": [
     "maps"
    ],
-   "best_for": "maps, planning, explainer",
    "summary": "Arranging information through position and spatial relationships.",
    "one_line": "spatial-computing: Spatial Computing, arranging information through position and spatial relationships; suits maps, planning, explainer.",
    "tokens": {
@@ -6267,20 +5449,8 @@
    "card": {
     "radius": "18px",
     "shadow": "0 8px 20px #29473718",
-    "border": "1px solid #97ada1"
-   },
-   "dna": {
-    "Structural rigidity": 60,
-    "Ornamentation": 30,
-    "Information density": 75,
-    "Physical materiality": 20,
-    "Visual expressiveness": 65,
-    "Geometric abstraction": 80,
-    "Chromatic richness": 35
-   },
-   "credits": {
-    "source_name": "Spatial Computing",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/spatial-computing.md"
+    "border": "1px solid #97ada1",
+    "font": "space-grotesk-700.woff2"
    }
   },
   {
@@ -6299,7 +5469,6 @@
    "subjects": [
     "finance"
    ],
-   "best_for": "dashboard, deck, report, landing",
    "summary": "Modular grids, asymmetric composition, sans-serif typography and strong alignment.",
    "one_line": "swiss: Swiss, modular grids, asymmetric composition, sans-serif typography and strong alignment; suits dashboard, deck, report, landing.",
    "tokens": {
@@ -6363,20 +5532,8 @@
    "card": {
     "radius": "",
     "shadow": "",
-    "border": ""
-   },
-   "dna": {
-    "Structural rigidity": 95,
-    "Ornamentation": 10,
-    "Information density": 80,
-    "Physical materiality": 10,
-    "Visual expressiveness": 40,
-    "Geometric abstraction": 90,
-    "Chromatic richness": 30
-   },
-   "credits": {
-    "source_name": "Swiss Style",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/swiss.md"
+    "border": "",
+    "font": "archivo-700.woff2"
    }
   },
   {
@@ -6392,7 +5549,6 @@
    "subjects": [
     "engineering"
    ],
-   "best_for": "docs, how-to, runbook",
    "summary": "Numbered procedures, functional diagrams, labels and structured reference information.",
    "one_line": "technical-manual: Technical Manual, numbered procedures, functional diagrams, labels and structured reference information; suits docs, how-to, runbook.",
    "tokens": {
@@ -6452,20 +5608,8 @@
    "card": {
     "radius": "",
     "shadow": "",
-    "border": "1px solid #9faab0"
-   },
-   "dna": {
-    "Structural rigidity": 95,
-    "Ornamentation": 10,
-    "Information density": 85,
-    "Physical materiality": 20,
-    "Visual expressiveness": 25,
-    "Geometric abstraction": 55,
-    "Chromatic richness": 10
-   },
-   "credits": {
-    "source_name": "Technical Manual",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/technical-manual.md"
+    "border": "1px solid #9faab0",
+    "font": "ibm-plex-sans-700.woff2"
    }
   },
   {
@@ -6481,7 +5625,6 @@
    "subjects": [
     "engineering"
    ],
-   "best_for": "engineering story, deck",
    "summary": "Using engineering annotations and technical drawing as visual references.",
    "one_line": "technical-romanticism: Technical Romanticism, using engineering annotations and technical drawing as visual references; suits engineering story, deck.",
    "tokens": {
@@ -6540,20 +5683,8 @@
    "card": {
     "radius": "",
     "shadow": "",
-    "border": "1px solid #9aafb0"
-   },
-   "dna": {
-    "Structural rigidity": 95,
-    "Ornamentation": 10,
-    "Information density": 85,
-    "Physical materiality": 20,
-    "Visual expressiveness": 25,
-    "Geometric abstraction": 55,
-    "Chromatic richness": 10
-   },
-   "credits": {
-    "source_name": "Technical Romanticism",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/technical-romanticism.md"
+    "border": "1px solid #9aafb0",
+    "font": "cormorant-garamond-700.woff2"
    }
   },
   {
@@ -6565,7 +5696,6 @@
    "expressive": false,
    "page_kinds": [],
    "subjects": [],
-   "best_for": "",
    "summary": "Monospaced text, command-oriented interaction and compact status readouts.",
    "one_line": "terminal: Terminal, monospaced text, command-oriented interaction and compact status readouts; suits when asked for by name or look.",
    "tokens": {
@@ -6629,20 +5759,8 @@
    "card": {
     "radius": "",
     "shadow": "",
-    "border": ""
-   },
-   "dna": {
-    "Structural rigidity": 90,
-    "Ornamentation": 5,
-    "Information density": 95,
-    "Physical materiality": 0,
-    "Visual expressiveness": 30,
-    "Geometric abstraction": 75,
-    "Chromatic richness": 10
-   },
-   "credits": {
-    "source_name": "Terminal UI",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/terminal.md"
+    "border": "",
+    "font": "share-tech-mono-400.woff2"
    }
   },
   {
@@ -6656,7 +5774,6 @@
     "report"
    ],
    "subjects": [],
-   "best_for": "essay, manifesto",
    "summary": "Using text, scale and typographic alignment as primary interface elements.",
    "one_line": "typographic-computing: Typographic Computing, using text, scale and typographic alignment as primary interface elements; suits essay, manifesto.",
    "tokens": {
@@ -6716,20 +5833,8 @@
    "card": {
     "radius": "",
     "shadow": "",
-    "border": ""
-   },
-   "dna": {
-    "Structural rigidity": 50,
-    "Ornamentation": 55,
-    "Information density": 95,
-    "Physical materiality": 5,
-    "Visual expressiveness": 95,
-    "Geometric abstraction": 65,
-    "Chromatic richness": 35
-   },
-   "credits": {
-    "source_name": "Typographic Computing",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/typographic-computing.md"
+    "border": "",
+    "font": "newsreader-700.woff2"
    }
   },
   {
@@ -6744,7 +5849,6 @@
     "deck"
    ],
    "subjects": [],
-   "best_for": "landing, manifesto deck",
    "summary": "Large type, dramatic scale contrasts and densely composed text.",
    "one_line": "typographic-maximalism: Typographic Maximalism, large type, dramatic scale contrasts and densely composed text; suits landing, manifesto deck.",
    "tokens": {
@@ -6804,20 +5908,8 @@
    "card": {
     "radius": "",
     "shadow": "",
-    "border": ""
-   },
-   "dna": {
-    "Structural rigidity": 50,
-    "Ornamentation": 55,
-    "Information density": 95,
-    "Physical materiality": 5,
-    "Visual expressiveness": 95,
-    "Geometric abstraction": 65,
-    "Chromatic richness": 35
-   },
-   "credits": {
-    "source_name": "Typographic Maximalism",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/typographic-maximalism.md"
+    "border": "",
+    "font": "unbounded-700.woff2"
    }
   },
   {
@@ -6834,7 +5926,6 @@
    "subjects": [
     "maps"
    ],
-   "best_for": "deck, wayfinding, report",
    "summary": "Modular systems, pictograms, functional colour coding and rational layouts.",
    "one_line": "ulm: Ulm, modular systems, pictograms, functional colour coding and rational layouts; suits deck, wayfinding, report.",
    "tokens": {
@@ -6898,20 +5989,8 @@
    "card": {
     "radius": "2px",
     "shadow": "",
-    "border": "1px solid #d8dcd4"
-   },
-   "dna": {
-    "Structural rigidity": 95,
-    "Ornamentation": 25,
-    "Information density": 75,
-    "Physical materiality": 15,
-    "Visual expressiveness": 55,
-    "Geometric abstraction": 85,
-    "Chromatic richness": 50
-   },
-   "credits": {
-    "source_name": "Ulm School / Systematic Design",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/ulm.md"
+    "border": "1px solid #d8dcd4",
+    "font": "barlow-700.woff2"
    }
   },
   {
@@ -6923,7 +6002,6 @@
    "expressive": false,
    "page_kinds": [],
    "subjects": [],
-   "best_for": "",
    "summary": "Dense technical workstation-era workspaces.",
    "one_line": "unix-workstation: Lab Workstation, dense technical workstation-era workspaces; suits when asked for by name or look.",
    "tokens": {
@@ -6987,20 +6065,8 @@
    "card": {
     "radius": "",
     "shadow": "4px 4px #243a40",
-    "border": "4px outset #dedbd1"
-   },
-   "dna": {
-    "Structural rigidity": 85,
-    "Ornamentation": 35,
-    "Information density": 75,
-    "Physical materiality": 60,
-    "Visual expressiveness": 55,
-    "Geometric abstraction": 70,
-    "Chromatic richness": 50
-   },
-   "credits": {
-    "source_name": "Unix Workstation Aesthetic",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/unix-workstation.md"
+    "border": "4px outset #dedbd1",
+    "font": "arimo-700.woff2"
    }
   },
   {
@@ -7012,7 +6078,6 @@
    "expressive": false,
    "page_kinds": [],
    "subjects": [],
-   "best_for": "",
    "summary": "Exposed document structure, raw web conventions and minimal cosmetic styling.",
    "one_line": "web-brutalism: Web Brutalism, exposed document structure, raw web conventions and minimal cosmetic styling; suits when asked for by name or look.",
    "tokens": {
@@ -7067,20 +6132,8 @@
    "card": {
     "radius": "",
     "shadow": "",
-    "border": "2px solid black"
-   },
-   "dna": {
-    "Structural rigidity": 40,
-    "Ornamentation": 0,
-    "Information density": 65,
-    "Physical materiality": 0,
-    "Visual expressiveness": 20,
-    "Geometric abstraction": 20,
-    "Chromatic richness": 10
-   },
-   "credits": {
-    "source_name": "Web Brutalism",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/web-brutalism.md"
+    "border": "2px solid black",
+    "font": ""
    }
   },
   {
@@ -7092,7 +6145,6 @@
    "expressive": false,
    "page_kinds": [],
    "subjects": [],
-   "best_for": "",
    "summary": "Program groups and framed grey windows.",
    "one_line": "windows31: Grey Bureau, program groups and framed grey windows; suits when asked for by name or look.",
    "tokens": {
@@ -7155,20 +6207,8 @@
    "card": {
     "radius": "",
     "shadow": "1px 1px #333",
-    "border": "3px outset #ddd"
-   },
-   "dna": {
-    "Structural rigidity": 90,
-    "Ornamentation": 30,
-    "Information density": 85,
-    "Physical materiality": 40,
-    "Visual expressiveness": 45,
-    "Geometric abstraction": 85,
-    "Chromatic richness": 15
-   },
-   "credits": {
-    "source_name": "Windows 3.1",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/windows31.md"
+    "border": "3px outset #ddd",
+    "font": "arimo-700.woff2"
    }
   },
   {
@@ -7180,7 +6220,6 @@
    "expressive": false,
    "page_kinds": [],
    "subjects": [],
-   "best_for": "",
    "summary": "Teal ground, grey bevels, navy title bars.",
    "one_line": "windows95: Teal Desktop, teal ground, grey bevels, navy title bars; suits when asked for by name or look.",
    "tokens": {
@@ -7240,20 +6279,8 @@
    "card": {
     "radius": "",
     "shadow": "4px 4px #003d3d",
-    "border": "3px outset #ddd"
-   },
-   "dna": {
-    "Structural rigidity": 90,
-    "Ornamentation": 35,
-    "Information density": 75,
-    "Physical materiality": 55,
-    "Visual expressiveness": 50,
-    "Geometric abstraction": 75,
-    "Chromatic richness": 15
-   },
-   "credits": {
-    "source_name": "Windows 95",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/windows95.md"
+    "border": "3px outset #ddd",
+    "font": "arimo-700.woff2"
    }
   },
   {
@@ -7265,7 +6292,6 @@
    "expressive": false,
    "page_kinds": [],
    "subjects": [],
-   "best_for": "",
    "summary": "The first document-centred desktop.",
    "one_line": "xerox-star: Document Desk, the first document-centred desktop; suits when asked for by name or look.",
    "tokens": {
@@ -7325,20 +6351,8 @@
    "card": {
     "radius": "",
     "shadow": "4px 4px #101410",
-    "border": "2px solid #101410"
-   },
-   "dna": {
-    "Structural rigidity": 90,
-    "Ornamentation": 30,
-    "Information density": 65,
-    "Physical materiality": 60,
-    "Visual expressiveness": 40,
-    "Geometric abstraction": 80,
-    "Chromatic richness": 5
-   },
-   "credits": {
-    "source_name": "Xerox PARC / Star",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/xerox-star.md"
+    "border": "2px solid #101410",
+    "font": "ibm-plex-sans-700.woff2"
    }
   },
   {
@@ -7356,7 +6370,6 @@
     "luxury",
     "music"
    ],
-   "best_for": "launch, fashion, music",
    "summary": "Metallic surfaces, fluid geometry and translucent consumer-electronics forms.",
    "one_line": "y2k: Y2K, metallic surfaces, fluid geometry and translucent consumer-electronics forms; suits launch, fashion, music.",
    "tokens": {
@@ -7416,20 +6429,8 @@
    "card": {
     "radius": "40px 4px 40px 4px",
     "shadow": "inset 0 2px white,0 6px 0 #596d70",
-    "border": "3px ridge #b9d1d1"
-   },
-   "dna": {
-    "Structural rigidity": 65,
-    "Ornamentation": 75,
-    "Information density": 75,
-    "Physical materiality": 90,
-    "Visual expressiveness": 85,
-    "Geometric abstraction": 95,
-    "Chromatic richness": 50
-   },
-   "credits": {
-    "source_name": "Y2K Futurism",
-    "url": "https://interfaces.apps.jbl2024.com/docs/styles/y2k.md"
+    "border": "3px ridge #b9d1d1",
+    "font": "michroma-400.woff2"
    }
   }
  ]

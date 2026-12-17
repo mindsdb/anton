@@ -2501,18 +2501,12 @@ async def handle_generate_artifact(session: "ChatSession", tc_input: dict):
             )
             return
 
-    style = ""
-    raw_catalog_style = tc_input.get("style")
-    if isinstance(raw_catalog_style, str) and raw_catalog_style.strip():
-        from anton.core.artifacts.styles import catalog
+    from anton.core.artifacts.styles.catalog import requested_style
 
-        style = raw_catalog_style.strip().lower()
-        if not catalog.is_slug(style):
-            yield (
-                f"Error: `{raw_catalog_style.strip()[:80]}` is not a catalog style. Pass a slug from the style "
-                "cards or `show_style_options`, or omit `style` to let the build choose."
-            )
-            return
+    catalog_style, style_error = requested_style(tc_input)
+    if style_error:
+        yield style_error
+        return
 
     folder = store.folder_for(slug)
     from anton.core.llm.client import model_route
@@ -2622,7 +2616,7 @@ async def handle_generate_artifact(session: "ChatSession", tc_input: dict):
                     progress=queue,
                     attachments=attachments,
                     style_reference=style_ref,
-                    style=style,
+                    catalog_style=catalog_style,
                     previous_page=previous_page,
                     page_lock=page_lock,
                     abandoned=abandoned,

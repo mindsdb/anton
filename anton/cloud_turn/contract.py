@@ -234,7 +234,6 @@ from dataclasses import dataclass, field
 
 from pydantic import BaseModel, ConfigDict
 
-from anton.core.artifacts.styles.brand import parse_brand
 from anton.core.browser.config import BrowserConfig
 from anton.core.tools.skill_format import validate_name
 
@@ -1043,9 +1042,10 @@ class TurnRequestV1:
     #: The organization's brand (ENG-5738): an object whose keys are all
     #: optional (name, accent, background_light, background_dark, font,
     #: radius, logo_data_uri, guidelines, house_style, allowed_styles).
-    #: Parsed defensively (`artifacts.styles.brand.parse_brand`): a key of
-    #: the wrong type, a colour that is not hex or an unknown style is
-    #: dropped; absent, or nothing valid, is None.
+    #: Passed on as sent (None when not an object), like `ui_locale`; the
+    #: session reads it defensively (`artifacts.styles.brand.parse_brand`): a
+    #: key of the wrong type, a colour that is not hex or an unknown style is
+    #: dropped.
     brand: dict | None = None
     #: Whether the host answers `artifact_check` events with `check_result`
     #: stdin lines (the user's open artifact preview, ENG-4227). Only a JSON
@@ -1131,7 +1131,7 @@ class TurnRequestV1:
             web_search=d.get("web_search", True) is True,
             multi_file_artifacts=d.get("multi_file_artifacts") is True,
             ui_locale=d.get("ui_locale") if isinstance(d.get("ui_locale"), str) else None,
-            brand=parse_brand(d.get("brand")),
+            brand=d.get("brand") if isinstance(d.get("brand"), dict) else None,
             preview_checks=d.get("preview_checks") is True,
             # Same defensive isinstance check as oauth/trace.
             connectors=(

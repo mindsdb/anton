@@ -69,13 +69,15 @@ def parse_brand(raw: object) -> dict | None:
     guidelines = raw.get("guidelines")
     if isinstance(guidelines, str) and guidelines.strip():
         out["guidelines"] = guidelines.strip()[:GUIDELINES_MAX_CHARS]
-    if catalog.is_slug(raw.get("house_style")):
-        out["house_style"] = raw["house_style"]
     allowed = raw.get("allowed_styles")
     if isinstance(allowed, list):
         kept = list(dict.fromkeys(s for s in allowed if catalog.is_slug(s)))
         if kept:
             out["allowed_styles"] = kept
+    # Stored settings can disagree: a house style outside the allowed list is unset.
+    house = raw.get("house_style")
+    if catalog.is_slug(house) and house in out.get("allowed_styles", (house,)):
+        out["house_style"] = house
     return out or None
 
 
@@ -85,10 +87,8 @@ def allowed_styles(brand: dict | None) -> list[str]:
 
 
 def house_style(brand: dict | None) -> str | None:
-    """The org's house style when it may be used (inside its own allowed list)."""
-    slug = (brand or {}).get("house_style")
-    allowed = allowed_styles(brand)
-    return slug if slug and (not allowed or slug in allowed) else None
+    """The org's house style, or None."""
+    return (brand or {}).get("house_style")
 
 
 __all__ = ["GUIDELINES_MAX_CHARS", "LOGO_MAX_BYTES", "allowed_styles", "house_style", "logo_bytes", "parse_brand"]

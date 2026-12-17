@@ -12,6 +12,7 @@
 - `cards`: the style cards widget (`show_style_options`).
 
 Adapted from the interfaces collection (https://interfaces.apps.jbl2024.com),
-MIT; fonts are Fontsource packages under the SIL Open Font License. See
-`catalog.credits()`.
+MIT; fonts are Fontsource packages under the SIL Open Font License. The
+licence note and the source names of renamed styles are `catalog.json`'s
+`credits`.
 """

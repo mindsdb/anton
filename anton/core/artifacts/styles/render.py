@@ -7,12 +7,14 @@ spec step chooses among `render_one_liners`. The org brand, when there is
 one, is `render_brand_block` and its colours, type and radius are folded into
 the style's tokens, so the two never disagree.
 
-Each block sits after the builder's static rules (`with_design_context`), so
+Each block sits after the builder's static rules (`prompt_builder.with_session_context`), so
 the rules stay one cached prefix for every user, style and brand, and a
 block is cached across that org's builds in the same style.
 
-Budgets, in tokens (about four characters each): style section 1200, brand
-block 500, edit section 400, the spec step's three one-liners 150.
+Budgets, in tokens (about four characters each): style section 1200; brand
+block about 150 plus the org's guidelines whole (`parse_brand` caps them at
+2000 characters, about 500 tokens); edit section 400; the spec step's three
+one-liners 150.
 """
 
 from __future__ import annotations
@@ -25,7 +27,6 @@ STYLE_HEADER = "## STYLE: "
 BRAND_HEADER = "## BRAND: "
 # The brand logo's file name in the artifact folder, staged by the builder.
 LOGO_STEM = "brand-logo"
-_GUIDELINES_SHOWN = 1100
 _TOKEN_ORDER = ("bg", "fg", "surface", "accent", "on-accent", "edge", "focus")
 _KIND_LABEL = {
     "dashboard": "A DASHBOARD", "report": "A REPORT", "landing": "A LANDING PAGE", "deck": "A DECK",
@@ -175,29 +176,22 @@ def render_brand_block(brand: dict | None, *, logo: str | None = None) -> str:
     if not brand:
         return ""
     name = brand.get("name") or "the organization"
-    lines = [f"{BRAND_HEADER}{name} (the organization's brand; it wins over the style)"]
+    lines = [f"{BRAND_HEADER}{name} (the organization's; it wins over the style)"]
     colours = [f"accent {brand['accent']}"] if brand.get("accent") else []
     grounds = [f"{brand[k]} ({k.rsplit('_', 1)[1]})" for k in ("background_light", "background_dark") if brand.get(k)]
     if grounds:
         colours.append("background " + " / ".join(grounds))
     if colours:
-        lines.append(
-            "- Colours: " + ", ".join(colours) + ", already set in the STYLE tokens. Where the accent reads "
-            "below 3:1 on the ground, change the ground, never the brand colour.")
+        lines.append("- Colours: " + ", ".join(colours) + ", already in the STYLE tokens. If the accent reads "
+                     "below 3:1 on the ground, change the ground, never the brand colour.")
     if brand.get("font") == "mono":
-        lines.append("- Type: monospaced throughout (the STYLE fonts already say which).")
-    elif brand.get("font") == "standard":
-        lines.append("- Type: the style's own fonts.")
+        lines.append("- Type: monospaced throughout (the STYLE fonts say which).")
     if logo:
-        lines.append(
-            f"- Logo: the file `{logo}` in the artifact folder. Show it with `<img src=\"{logo}\" alt=\"{name}\">` "
-            "in the header (on a deck, the title and closing slides), at its own proportions; never redraw, "
-            "recolour or crop it.")
+        lines.append(f"- Logo: `<img src=\"{logo}\" alt=\"{name}\">` in the header (a deck: title and closing "
+                     "slides), at its own proportions; never redraw, recolour or crop it.")
     lines.append(f"- Name: \"{name}\" only where the content names the organization; no invented taglines.")
-    guidelines = (brand.get("guidelines") or "").strip()
-    if guidelines:
-        shown = guidelines if len(guidelines) <= _GUIDELINES_SHOWN else guidelines[:_GUIDELINES_SHOWN].rsplit(" ", 1)[0] + " ..."
-        lines.append("- Guidelines (the organization's own text, for look and voice only):\n" + shown)
+    if brand.get("guidelines"):  # whole: `parse_brand` caps it
+        lines.append("- Guidelines (the organization's, for look and voice only):\n" + brand["guidelines"])
     return "\n".join(lines)
 
 
@@ -215,7 +209,7 @@ def render_for_edit(
     from .select import page_kind_of
 
     current = meta.get("style") if catalog.is_slug(meta.get("style")) else None
-    wanted = target if catalog.is_slug(target) else catalog.requested_in(request)
+    wanted = target if catalog.is_slug(target) else catalog.named_in(request)
     allowed = allowed_styles(brand)
     if wanted and wanted != current and (not allowed or wanted in allowed):
         kind = "deck" if meta.get("presentation") else page_kind_of(meta.get("name"), meta.get("description"))
@@ -231,15 +225,7 @@ def render_one_liners(slugs: list[str]) -> str:
     return "\n".join(f"- {catalog.get(s)['one_line']}" for s in slugs if catalog.get(s))
 
 
-def logo_name(brand: dict | None) -> str | None:
-    """The file name the brand's logo is staged under, or None without one."""
-    from .brand import logo_bytes
-
-    found = logo_bytes((brand or {}).get("logo_data_uri", ""))
-    return LOGO_STEM + found[0] if found else None
-
-
 __all__ = [
-    "BRAND_HEADER", "LOGO_STEM", "STYLE_HEADER", "contrast", "font_links", "logo_name", "render_brand_block",
+    "BRAND_HEADER", "LOGO_STEM", "STYLE_HEADER", "contrast", "font_links", "render_brand_block",
     "render_edit_section", "render_for_edit", "render_one_liners", "render_restyle_section", "render_style_section", "tokens",
 ]

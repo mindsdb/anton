@@ -2019,6 +2019,17 @@ def test_a_minds_cloud_turn_does_not_import_the_anthropic_sdk(tmp_path):
     assert result.returncode == 0, result.stderr
 
 
+def test_the_session_reads_the_brand_and_drops_its_bad_keys(tmp_path, monkeypatch):
+    """ENG-5738: parsed once, in the session; a bad key never fails the turn."""
+    session = _real_cloud_session(tmp_path, monkeypatch, brand={
+        "name": "Acme", "accent": "#00AA77", "background_light": "white", "font": "mono", "radius": 8,
+        "house_style": "swiss", "allowed_styles": ["swiss", "nope"], "logo_data_uri": "https://x/logo.png",
+    })
+    assert session._brand == {"name": "Acme", "accent": "#00aa77", "font": "mono", "radius": 8,
+                              "house_style": "swiss", "allowed_styles": ["swiss"]}
+    assert _real_cloud_session(tmp_path, monkeypatch, brand={"accent": 3})._brand is None
+
+
 # ── ENG-4684: inspect_artifact only where the request sets inline_visuals ─────
 
 def test_an_inline_visuals_turn_registers_inspect_artifact(tmp_path, monkeypatch):

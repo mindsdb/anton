@@ -420,7 +420,7 @@ async def generate(
     progress: "asyncio.Queue[str | None] | None" = None,
     attachments: "list[str] | tuple[str, ...]" = (),
     style_reference: "StyleReference | None" = None,
-    style: str = "",
+    catalog_style: str = "",
     previous_page: "tuple[PageKey, str] | None" = None,
     page_lock: "threading.Lock | None" = None,
     abandoned: "threading.Event | None" = None,
@@ -449,7 +449,7 @@ async def generate(
     (`capture_site_style`, ENG-5524): its files go into the artifact and its
     CSS and screenshot to the builder.
 
-    ``style`` is the catalog style the user chose or named (ENG-5738, a slug
+    ``catalog_style`` is the catalog style the user chose (ENG-5738, a slug
     from `artifacts.styles`); "" lets the build choose (`design.settle`).
 
     ``previous_page`` is the artifact's main page as the turn found it, which
@@ -521,7 +521,7 @@ async def generate(
     )
     state.attachments = kept
     state.style_reference = style_reference
-    state.style_slug = style
+    state.catalog_style_requested = catalog_style
     if kept or dropped:
         state.record(
             "attachments", "done" if kept else "skipped",
@@ -572,11 +572,14 @@ async def generate(
         raise
     finally:
         session._artifact_progress = None
-        # The site's files the page does not keep (ENG-5524): copies of the
-        # embedded ones, or every one when the run built no page.
-        from . import style
+        # The site's files and the brand logo the page does not keep
+        # (ENG-5524, ENG-5738): copies of the embedded ones, or every one
+        # when the run built no page.
+        from . import design, style
 
-        style.cleanup(state, failed=not isinstance(result, (dict, BrowserCheckFailed)))
+        failed = not isinstance(result, (dict, BrowserCheckFailed))
+        style.cleanup(state, failed=failed)
+        design.cleanup(state, failed=failed)
     # The one place every ending of the run passes, so none drops a skipped step.
     result = with_skipped_steps(state=state, result=result)
     if isinstance(result, str):

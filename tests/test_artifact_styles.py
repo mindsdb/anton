@@ -56,8 +56,24 @@ def test_source_names_are_renamed(slug, name):
     assert catalog.get(slug)["name"] == name
 
 
-def test_the_credits_name_the_licences():
-    assert "MIT" in catalog.credits() and "OFL" in catalog.credits().replace("Open Font License", "OFL")
+def test_the_catalog_carries_its_licences_and_no_build_only_fields():
+    data = json.loads(Path(catalog.__file__).with_name("catalog.json").read_text())
+    assert "MIT" in data["credits"] and "Open Font License" in data["credits"]
+    assert list(data["page_kinds"]) == list(PAGE_KINDS)
+    for style in data["styles"]:
+        assert not {"dna", "best_for", "credits"} & set(style), style["slug"]
+
+
+def test_fonts_json_carries_only_the_weights_a_page_loads():
+    from anton.core.artifacts import web_fonts
+
+    loaded = set()
+    for slug in catalog.slugs():
+        for brand in (None, {"font": "mono"}):
+            for tag in render.font_links(render._fonts(catalog.get(slug), brand)):
+                loaded.add(re.search(r'href="([^"]+)"', tag).group(1))
+    listed = {f.css for files in web_fonts._fonts().values() for f in files}
+    assert loaded == listed
 
 
 def _prose(text: str, slug: str) -> str:
@@ -89,7 +105,11 @@ def test_a_section_links_only_verified_font_stylesheets(slug):
 
 @pytest.mark.parametrize(("text", "slug"), [
     ("make it bauhaus", "bauhaus"), ("in the Swiss style", "swiss"), ("restyle it as Neo-Brutalism", "brutal"),
+    ("switch to Newspaper Editorial", "editorial"),
     ("a flat price", None), ("use flat colours", None), ("a report on churn", None),
+    # Everyday words that are slugs or names: only a style request matches.
+    ("put the totals in her report", None), ("draw the logo in aqua", None),
+    ("in material colors", None), ("written in academic tone", None), ("make it her", None),
 ])
 def test_a_style_asked_for_by_name(text, slug):
     assert catalog.named_in(text) == slug
@@ -130,6 +150,9 @@ def test_the_brand_is_parsed_defensively():
     assert brand_mod.parse_brand({"accent": "#00AA77"}) == {"accent": "#00aa77"}
     for junk in (None, "x", [], {}, {"accent": 3}, {"logo_data_uri": "data:text/html;base64,PGI+"}):
         assert brand_mod.parse_brand(junk) is None, junk
+    # Stored settings can disagree: a house style the allowed list leaves out is unset.
+    assert "house_style" not in brand_mod.parse_brand({"house_style": "terminal", "allowed_styles": ["swiss"]})
+    assert brand_mod.parse_brand({"house_style": "swiss", "allowed_styles": ["swiss"]})["house_style"] == "swiss"
 
 
 def test_brand_tokens_win_and_the_block_fits():
@@ -137,7 +160,9 @@ def test_brand_tokens_win_and_the_block_fits():
     values = render.tokens(catalog.get("swiss"), parsed)
     assert values["accent"] == "#00aa77" and values["bg"] == "#fbfbf8"
     block = render.render_brand_block(parsed, logo="brand-logo.png")
-    assert block.startswith(render.BRAND_HEADER) and _tokens(block) <= 500
+    # The guidelines whole (parse_brand caps them at 2000 characters), and the rest in about 150 tokens.
+    assert parsed["guidelines"] in block
+    assert _tokens(block.replace(parsed["guidelines"], "")) <= 150
     assert "brand-logo.png" in block and "base64" not in block  # referenced, never inlined
 
 
@@ -188,10 +213,10 @@ async def test_dont_ask_again_is_remembered_in_code_and_stops_the_cards():
     tasks = []
     session = SimpleNamespace(_cortex=cortex, _track_memory_write=tasks.append)
     state = {"page_kind": "deck", "title": "", "options": [], "chosen": None, "dont_ask_again": "global"}
-    assert remember_choice(session, _submission(state, "Just pick for me — don't ask again (everywhere)"))
+    assert await remember_choice(session, _submission(state, "Just pick for me — don't ask again (everywhere)"))
     await asyncio.gather(*tasks)
     assert [(e.text, e.kind, e.scope) for e in encoded] == [(cards.DONT_ASK_TEXT, "never", "global")]
-    assert not remember_choice(session, _submission({**state, "dont_ask_again": None}))
+    assert not await remember_choice(session, _submission({**state, "dont_ask_again": None}))
     assert not cards_off(session)
     assert cards_off(SimpleNamespace(_cortex=_cortex(f"- never: {cards.DONT_ASK_TEXT}")[0]))
 
@@ -212,10 +237,14 @@ async def test_show_style_options_writes_a_widget_with_its_state(tmp_path, monke
     meta = store.read_metadata(slug)
     assert meta.display == "widget" and meta.primary == "index.html"
     shown = json.loads((store.folder_for(slug) / "state.json").read_text())["options"]
-    more = await tool.handle_show_style_options(session, {"request": "a pitch deck", "more": True})
-    again = json.loads((store.folder_for(re.search(r"`(style-options-[^`]+)`", more.content).group(1))
-                        / "state.json").read_text())["options"]
-    assert not {o["slug"] for o in shown} & {o["slug"] for o in again}
+    # "More styles" fills the same widget with the next styles down.
+    more = await tool.handle_show_style_options(session, {"request": "a pitch deck", "more": True, "slug": slug})
+    assert f"`{slug}`" in more.content
+    assert [a.slug for a in store.list()] == [slug]
+    again = json.loads((store.folder_for(slug) / "state.json").read_text())["options"]
+    assert again and not {o["slug"] for o in shown} & {o["slug"] for o in again}
+    bad = await tool.handle_show_style_options(session, {"request": "a deck", "more": True, "slug": "sales-1"})
+    assert bad.ok is False
 
     off = SimpleNamespace(_cortex=_cortex(cards.DONT_ASK_TEXT)[0], _brand=None, _scratchpads=None)
     assert "not to be shown" in (await tool.handle_show_style_options(off, {"request": "a deck"})).content
@@ -234,7 +263,7 @@ def _state(tmp_path: Path, request: str, *, brand=None, style: str = ""):
 
     session = SimpleNamespace(_brand=brand, history=[])
     return GenState(session=session, artifact_type="html-app", artifact_path=tmp_path, slug="page",
-                    user_request=request, style_slug=style)
+                    user_request=request, catalog_style_requested=style)
 
 
 def test_settle_and_choose_pick_one_style(tmp_path, monkeypatch):
@@ -244,23 +273,78 @@ def test_settle_and_choose_pick_one_style(tmp_path, monkeypatch):
     monkeypatch.setattr(tool_handlers, "resolve_artifact_store", lambda session: None)
     state = _state(tmp_path, "Make a presentation about Q3")
     design.settle(state)
-    assert state.page_kind == "deck" and not state.style_slug and len(state.style_choices) >= 3
+    choices = state.catalog_style_choices
+    assert state.catalog_style_kind == "deck" and not state.catalog_style and len(choices) >= 3
     assert "`Style: <slug>`" in design.spec_instruction(state)
-    design.choose(state, f"## Design\nPage kind: deck\nStyle: {state.style_choices[2]}\n")
-    assert state.style_slug == state.style_choices[2]
+    # The kind the request's words gave stays; the spec's style is taken.
+    design.choose(state, f"## Design\nPage kind: report\nStyle: {choices[2]}\n")
+    assert state.catalog_style == choices[2] and state.catalog_style_kind == "deck"
 
-    named = _state(tmp_path, "a deck in the Sheet and biro palette")
+    # Without a kind in the words, the spec's line decides it.
+    open_kind = _state(tmp_path, "something for the Q3 numbers")
+    design.settle(open_kind)
+    assert open_kind.catalog_style_kind == ""
+    design.choose(open_kind, "## Design\nPage kind: event\n")
+    assert open_kind.catalog_style_kind == "event" and open_kind.catalog_style == open_kind.catalog_style_choices[0]
+
+    # An automatic pick is not the user's: a second settle (the fast path's
+    # fallback to the pipeline) shortlists again.
+    open_kind.catalog_style_choices = []
+    design.settle(open_kind)
+    assert not open_kind.catalog_style and open_kind.catalog_style_choices
+
+    named = _state(tmp_path, "a deck in the Swiss style")
     design.settle(named)
-    assert named.style_slug == "swiss" and "already chosen" in design.spec_instruction(named)
+    assert named.catalog_style == "swiss" and "already chosen" in design.spec_instruction(named)
 
     house = _state(tmp_path, "a report", brand=brand_mod.parse_brand({"house_style": "editorial"}))
     design.settle(house)
-    assert house.style_slug == "editorial"
+    assert house.catalog_style == "editorial"
 
     refused = _state(tmp_path, "a report", style="terminal",
                      brand=brand_mod.parse_brand({"allowed_styles": ["swiss", "editorial"]}))
     design.settle(refused)
-    assert refused.style_slug in ("", "swiss", "editorial") and "terminal" not in refused.style_choices
+    assert refused.catalog_style in ("", "swiss", "editorial") and "terminal" not in refused.catalog_style_choices
+
+
+def test_the_logo_is_staged_beside_others_and_cleaned_up(tmp_path, monkeypatch):
+    from anton.core.tools import tool_handlers
+    from anton.core.tools.generate_artifact import design
+
+    monkeypatch.setattr(tool_handlers, "resolve_artifact_store", lambda session: None)
+    (tmp_path / "brand-logo.png").write_bytes(b"someone else's file")
+    state = _state(tmp_path, "a report", brand=brand_mod.parse_brand(BRAND))
+    design.stage_logo(state)
+    assert [a.staged for a in state.brand_assets] == ["brand-logo-2.png"] == state.brand_created
+    assert not state.style_assets and not state.style_created
+    design.cleanup(state, failed=False)  # a single-file page has it embedded
+    assert not (tmp_path / "brand-logo-2.png").exists() and (tmp_path / "brand-logo.png").exists()
+
+    app = _state(tmp_path, "an app", brand=brand_mod.parse_brand(BRAND))
+    app.is_fullstack = True
+    design.stage_logo(app)
+    assert app.brand_created == ["static/brand-logo.png"]
+    design.cleanup(app, failed=False)
+    assert (tmp_path / "static/brand-logo.png").exists()
+    design.cleanup(app, failed=True)
+    assert not (tmp_path / "static/brand-logo.png").exists()
+
+
+def test_mark_records_and_clears_the_style(tmp_path, monkeypatch):
+    from anton.core.artifacts.store import ArtifactStore
+    from anton.core.tools import tool_handlers
+    from anton.core.tools.generate_artifact import design
+
+    store = ArtifactStore(tmp_path)
+    monkeypatch.setattr(tool_handlers, "resolve_artifact_store", lambda session: store)
+    slug = store.create(name="Q3", description="d", type="html-app").slug
+    state = _state(store.folder_for(slug), "a report")
+    state.slug, state.catalog_style = slug, "swiss"
+    design.mark(state)
+    assert store.read_metadata(slug).style == "swiss"
+    state.catalog_style = ""  # a component page
+    design.mark(state)
+    assert store.read_metadata(slug).style is None
 
 
 @pytest.mark.parametrize("fullstack", [False, True])
@@ -270,9 +354,8 @@ def test_each_builder_prompt_has_one_style_section_after_an_identical_static_pre
     build = prompts.build_frontend_system_prompt if fullstack else prompts.build_subagent_system_prompt
     rendered = []
     for slug, brand in (("swiss", None), ("terminal", brand_mod.parse_brand(BRAND))):
-        state = _state(tmp_path, "a report", brand=brand, style=slug)
-        state.page_kind = "report"
-        state.brand_logo = "brand-logo.png" if brand else ""
+        state = _state(tmp_path, "a report", brand=brand)
+        state.catalog_style, state.catalog_style_kind = slug, "report"
         system = build(tmp_path, design=design.system_section(state))
         assert system.count(render.STYLE_HEADER) == 1
         assert system.count(render.BRAND_HEADER) == (1 if brand else 0)
@@ -289,4 +372,6 @@ def test_the_editor_gets_the_pages_style_or_the_restyle_target():
     assert restyled == "bauhaus" and "RESTYLE" in move
     fixed, restyled = render.render_for_edit(meta, "make it Bauhaus", brand={"allowed_styles": ["swiss"]})
     assert restyled is None
+    # Only a style request restyles: words in passing do not.
+    assert render.render_for_edit(meta, "add a note in her words")[1] is None
     assert render.render_for_edit({}, "fix the typo") == ("", None)

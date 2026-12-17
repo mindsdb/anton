@@ -1,9 +1,10 @@
 """The web fonts an artifact page may load (ENG-5497, ENG-5738).
 
-The verified list is `styles/fonts.json`: 44 Fontsource families, each at one
+The verified list is `styles/fonts.json`: Fontsource families, each at one
 exact package version on jsDelivr, latin subset, one stylesheet per weight
 with its sha384 SRI hash (and its woff2 file's), all under the SIL Open Font
-License. A page loads a weight with one
+License, trimmed to the weights the style catalog loads. A page loads a
+weight with one
 `<link rel="stylesheet" href=... integrity=... crossorigin="anonymous">`; the
 stylesheet names its woff2 beside it in the same pinned package. The style
 section (`styles.render`) gives the builder the exact tags for the weights
@@ -30,7 +31,6 @@ from functools import lru_cache
 from pathlib import Path
 from typing import NamedTuple
 
-FONT_HOST = "https://cdn.jsdelivr.net/npm/"
 FONTS_PATH = Path(__file__).with_name("styles") / "fonts.json"
 
 
@@ -46,16 +46,12 @@ class FontFile(NamedTuple):
 @lru_cache(maxsize=1)
 def _fonts() -> dict[str, list[FontFile]]:
     out: dict[str, list[FontFile]] = {}
-    for entry in json.loads(FONTS_PATH.read_text(encoding="utf-8")):
+    for entry in json.loads(FONTS_PATH.read_text(encoding="utf-8"))["families"]:
         out[entry["family"]] = [
             FontFile(entry["family"], int(w["weight"]), w["css"], w["css_sri"], w["woff2"], w["woff2_sri"])
             for w in entry["weights"]
         ]
     return out
-
-
-def families() -> list[str]:
-    return list(_fonts())
 
 
 def weights(family: str) -> list[int]:

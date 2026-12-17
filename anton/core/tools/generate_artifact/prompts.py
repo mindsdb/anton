@@ -19,7 +19,9 @@ from typing import TYPE_CHECKING
 from anton.core.artifacts.geography_guidance import GEOGRAPHY_GUIDANCE
 from anton.core.artifacts.live_data_guidance import LIVE_DATA_BACKEND, LIVE_DATA_PAGE, LIVE_DATA_POLLING
 from anton.core.artifacts.presentation_guidance import CRAFT_GUIDANCE, PRESENTATION_GUIDANCE
+from anton.core.artifacts.styles.select import PAGE_KINDS
 from anton.core.artifacts.web_fonts import WEB_FONTS_GUIDANCE
+from anton.core.llm.prompt_builder import with_session_context
 from anton.utils.datasources import DATASOURCES_HEADER
 
 from .discovery.notes import EXEC_OUTPUT_MAX
@@ -1002,19 +1004,6 @@ raw strings. Writing the text directly in `content` avoids this.\
 """
 
 
-def with_session_context(static: list[str], session: list[str]) -> str:
-    """The builder's system prompt: the static rules, byte for byte the same
-    for every user, style and brand, then `SESSION_CONTEXT_MARKER` and what
-    is this project's or org's (project rules, artifact skills, the BRAND
-    block and the STYLE section, the UI language), each part its own cache
-    breakpoint (`core/llm/anthropic.py`, `openai.py`). "" parts drop out."""
-    from anton.core.llm.prompt_builder import SESSION_CONTEXT_MARKER
-
-    head = "\n\n".join(part for part in static if part)
-    tail = "\n\n".join(part for part in session if part)
-    return head + (SESSION_CONTEXT_MARKER + tail if tail else "")
-
-
 def build_subagent_system_prompt(
     artifact_path: Path,
     *,
@@ -1047,19 +1036,20 @@ def build_subagent_system_prompt(
     # `artifact_path` is deliberately not quoted: every path the model writes
     # is relative to the artifact root, and an absolute path in the prompt is
     # only something to misuse. The parameter stays for signature stability.
+    static = [
+        _gen_html_task(target),
+        _gen_html_inputs(),
+        _gen_html_workflow(target),
+        _gen_html_output_protocol(target),
+        _GEN_SIZE_RULES,
+        _verifier_contract(served=False),
+        "## Design rules\n" + _DESIGN_RULES + "\n" + LIVE_DATA_PAGE,
+        _GEN_TOOLS,
+        ("## Slide presentation\n" + PRESENTATION_GUIDANCE) if presentation else "",
+    ]
     return with_session_context(
-        [
-            _gen_html_task(target),
-            _gen_html_inputs(),
-            _gen_html_workflow(target),
-            _gen_html_output_protocol(target),
-            _GEN_SIZE_RULES,
-            _verifier_contract(served=False),
-            "## Design rules\n" + _DESIGN_RULES + "\n" + LIVE_DATA_PAGE,
-            _GEN_TOOLS,
-            ("## Slide presentation\n" + PRESENTATION_GUIDANCE) if presentation else "",
-        ],
-        [project_rules, artifact_skills, design, _ui_language(user_language)],
+        "\n\n".join(part for part in static if part),
+        project_rules, artifact_skills, design, _ui_language(user_language),
     )
 
 
@@ -1480,7 +1470,9 @@ def build_frontend_system_prompt(
         # Right after the contract it tightens. Without live apps the prompt
         # is as it was, byte for byte.
         sections.insert(sections.index(contract) + 1, _LIVE_APP_SCRIPTS)
-    return with_session_context(sections, [project_rules, artifact_skills, design, _ui_language(user_language)])
+    return with_session_context(
+        "\n\n".join(sections), project_rules, artifact_skills, design, _ui_language(user_language),
+    )
 
 
 def build_frontend_kickoff(
@@ -1782,8 +1774,9 @@ _TECH_SPEC_CONTENT = (
     "details, timings, edge cases, exact UI strings. Terse bullets. Skip what "
     "the frontend's own design rules already decide (theme, fonts, chart "
     "library); name only what is specific to this artifact.\n"
-    "- `## Design`: first line `Page kind: dashboard | report | landing page "
-    "or website | deck`, which picks the design direction. Then, only when "
+    f"- `## Design`: first line `Page kind: {' | '.join(PAGE_KINDS)}` (a "
+    "website is a landing page, a poster an event page), "
+    "which picks how the style lays the page out. Then, only when "
     "the user gave them, the design inputs verbatim: exact colours, font "
     "names, the logo or asset file path or URL, and each reference site with "
     "what to reproduce from it (sections in order, layout, type scale, "
@@ -1816,7 +1809,7 @@ _TECH_SPEC_EXCLUSIONS = (
 def _tech_spec_style(state) -> str:
     """The `Style:` line under `## Design` (ENG-5738), or "" for a state
     that carries no style (a bare object)."""
-    if not hasattr(state, "style_choices"):
+    if not hasattr(state, "catalog_style_choices"):
         return ""
     from .design import spec_instruction
 

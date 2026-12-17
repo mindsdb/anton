@@ -1,25 +1,29 @@
 """Build the artifact style catalog (ENG-5738) from the source guides.
 
-  python scripts/build_style_catalog.py SOURCE_DIR FONTS_JSON
-  uv run --no-project --with fonttools --with brotli \\
-      python scripts/build_style_catalog.py SOURCE_DIR FONTS_JSON --card-fonts
+From the repository root:
 
-SOURCE_DIR holds the 85 guides of the interfaces collection
-(https://interfaces.apps.jbl2024.com, MIT) as `md/<slug>.md`, and the site's
-stylesheets `specimen.css`, `studies.css` and `refinements.css`, whose
-`.<slug>{--bg:..}` rules carry each style's tokens. FONTS_JSON is the verified
-font list (`catalog-fonts.json`: Fontsource packages on jsDelivr at exact
-versions, with sha384 SRI per file).
+  python scripts/build_style_catalog.py
+  uv run --no-project --with fonttools --with brotli python scripts/build_style_catalog.py --card-fonts
+
+Downloads the 85 guides of the interfaces collection
+(https://interfaces.apps.jbl2024.com, MIT) as `docs/styles/<slug>.md`, and the
+site's stylesheets `assets/{specimen,studies,refinements}.css`, whose
+`.<slug>{--bg:..}` rules carry each style's tokens, into `.cache/style-catalog/`
+(gitignored; delete it to fetch again). Fonts come from the committed
+`anton/core/artifacts/styles/fonts.json`: Fontsource packages on jsDelivr at
+exact versions, with sha384 SRI per file.
 
 Writes, under anton/core/artifacts/styles/:
-- catalog.json: one record per style, the only form the code reads;
-- fonts.json: the verified font list, as given;
+- catalog.json: one record per style plus the page-kind table and the
+  credits, the only form the code reads;
+- fonts.json: trimmed to the weights the catalog loads (and the weights a
+  brand that asks for monospaced type loads);
 - with --card-fonts, card_fonts/<family>-<weight>.woff2: each display face
   cut to basic Latin with pyftsubset, from the verified woff2 (its SRI is
   checked first), for the style cards, which make no network request.
 
 The source names of styles named after products, companies, people or films
-stay only in `credits`; every text the code shows is scrubbed of them.
+stay only in the credits; every text the code shows is scrubbed of them.
 """
 
 from __future__ import annotations
@@ -35,6 +39,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT_DIR = ROOT / "anton/core/artifacts/styles"
+CACHE_DIR = ROOT / ".cache/style-catalog"
+FONTS_PATH = OUT_DIR / "fonts.json"
+STYLESHEETS = ("specimen", "studies", "refinements")
 
 SOURCE = "https://interfaces.apps.jbl2024.com"
 
@@ -310,29 +317,24 @@ def _families(stack: str) -> list[str]:
     return [p.strip().strip("'\"") for p in stack.split(",") if p.strip()]
 
 
-def _font(stack: str, role: str, fonts: dict[str, dict]) -> dict:
+def _nearest(have: list[int], weight: int) -> int:
+    """The nearest weight a family has, heavier first on a tie."""
+    return min(have, key=lambda h: (abs(h - weight), -h))
+
+
+def _font(stack: str, role: str, fonts: dict[str, dict], unlisted: set[str]) -> dict:
     """{stack, family, weights}: `family` is the catalog web font the stack leads with, or ""."""
     names = _families(stack)
     web = next((n for n in names if n in fonts), "")
     # Faces the list cannot load leave the stack: the page falls to the next one.
-    kept = [n for n in names if n in fonts or n not in _unlisted_web_faces()]
+    kept = [n for n in names if n in fonts or n not in unlisted]
     stack = ", ".join(f"'{n}'" if " " in n or n in fonts else n for n in kept)
     weights: list[int] = []
     if web:
         have = [w["weight"] for w in fonts[web]["weights"]]
         wanted = {"display": [700], "body": [400, 600], "mono": [400]}[role]
-        for w in wanted:
-            # The nearest weight the family has, heavier first on a tie.
-            weights.append(min(have, key=lambda h: (abs(h - w), -h)))
-        weights = sorted(set(weights))
+        weights = sorted({_nearest(have, w) for w in wanted})
     return {"stack": stack, "family": web, "weights": weights}
-
-
-_UNLISTED: set[str] = set()
-
-
-def _unlisted_web_faces() -> set[str]:
-    return _UNLISTED
 
 
 # ── page kinds, subjects, translations ───────────────────────────────────
@@ -447,21 +449,32 @@ def _signature(grammar: str, dos: list[str]) -> list[str]:
 # ── main ─────────────────────────────────────────────────────────────────
 
 
-def build(src: Path, fonts_path: Path) -> dict:
-    fonts_list = json.loads(fonts_path.read_text(encoding="utf-8"))
-    fonts = {f["family"]: f for f in fonts_list}
-    css = {n: (src / f"{n}.css").read_text(encoding="utf-8") for n in ("specimen", "studies", "refinements")}
+def _fetch(url: str) -> bytes:
+    request = urllib.request.Request(url, headers={"User-Agent": "anton-style-catalog"})
+    with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310 — fixed https URLs
+        return response.read()
+
+
+def fetch_sources(cache: Path) -> None:
+    """The guides and stylesheets into `cache`, each fetched once."""
+    wanted = {f"md/{slug}.md": f"{SOURCE}/docs/styles/{slug}.md" for slug in TABLE}
+    wanted |= {f"{name}.css": f"{SOURCE}/assets/{name}.css" for name in STYLESHEETS}
+    for rel, url in wanted.items():
+        target = cache / rel
+        if not target.is_file():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(_fetch(url))
+
+
+def build(src: Path, fonts: dict[str, dict]) -> dict:
+    css = {n: (src / f"{n}.css").read_text(encoding="utf-8") for n in STYLESHEETS}
     # Families some stack names that the verified list does not carry: dropped from stacks.
-    for text in css.values():
-        for stack in re.findall(r"--font[\w-]*\s*:\s*([^;}]+)", text):
-            for name in _families(stack):
-                if name not in fonts and name[0].isupper() and name not in _SYSTEM_FACES:
-                    _UNLISTED.add(name)
-    slugs = sorted(p.stem for p in (src / "md").glob("*.md"))
-    if set(slugs) != set(TABLE):
-        raise SystemExit(f"table and guides differ: {sorted(set(slugs) ^ set(TABLE))}")
-    styles = []
-    for slug in slugs:
+    unlisted = {
+        name for text in css.values() for stack in re.findall(r"--font[\w-]*\s*:\s*([^;}]+)", text)
+        for name in _families(stack) if name not in fonts and name[0].isupper() and name not in _SYSTEM_FACES
+    }
+    styles, renamed = [], []
+    for slug in sorted(TABLE):
         md = (src / "md" / f"{slug}.md").read_text(encoding="utf-8")
         p = _parse_md(md)
         source_name = md.splitlines()[0].lstrip("# ").strip()
@@ -475,9 +488,9 @@ def build(src: Path, fonts_path: Path) -> dict:
         )
         mono_stack = raw.get("font-mono") or f"'IBM Plex Mono', {SYSTEM_MONO}"
         fonts_rec = {
-            "display": _font(display_stack, "display", fonts),
-            "body": _font(body_stack, "body", fonts),
-            "mono": _font(mono_stack, "mono", fonts),
+            "display": _font(display_stack, "display", fonts, unlisted),
+            "body": _font(body_stack, "body", fonts, unlisted),
+            "mono": _font(mono_stack, "mono", fonts, unlisted),
         }
         dna = p.get("dna") or {}
         overview = re.sub(r"^Original study (?:that )?", "", _section(md, "Overview").split("\n\n")[0])
@@ -510,27 +523,32 @@ def build(src: Path, fonts_path: Path) -> dict:
         kinds = _page_kinds(slug, best_for) if tier != Q else []
         suits = best_for or "when asked for by name or look"
         one_line = f"{slug}: {name}, {summary[0].lower() + summary[1:].rstrip('.')}; suits {suits}."
+        display = fonts_rec["display"]
         styles.append({
             "slug": slug, "name": name, "family": p.get("family") or "", "scheme": "dark" if dark else "light",
             "tier": "asked" if tier == Q else "auto", "expressive": tier == E,
             "page_kinds": kinds, "subjects": _subjects(slug, best_for) if tier != Q else [],
-            "best_for": best_for, "summary": summary, "one_line": one_line, "tokens": tokens,
+            "summary": summary, "one_line": one_line, "tokens": tokens,
             "fonts": fonts_rec, "grammar": grammar, "signature": signature, "do": dos, "dont": donts,
             "motion": motion, "translations": translations,
             "card": {
                 "radius": _css_trait(css, slug, "border-radius"),
                 "shadow": _css_trait(css, slug, "box-shadow"),
                 "border": _css_trait(css, slug, "border"),
+                # The display face cut for the cards (`--card-fonts`), or "".
+                "font": card_font_name(display["family"], max(display["weights"])) if display["family"] else "",
             },
-            "dna": dna, "credits": {"source_name": source_name, "url": f"{SOURCE}/docs/styles/{slug}.md"},
         })
+        if slug in RENAMES:
+            renamed.append(f"{RENAMES[slug]} ({source_name})")
     return {
         "credits": (
             f"Adapted from the interfaces collection ({SOURCE}), MIT licence: its code, writing and art. "
             "Fonts are Fontsource packages under the SIL Open Font License, loaded from jsDelivr at pinned "
-            "versions. Styles named after a product, company, person or film carry a new name; the source "
-            "name is kept in each style's credits only."
+            "versions. Styles named after a product, company, person or film carry a new name: "
+            + ", ".join(renamed) + "."
         ),
+        "page_kinds": {kind: {"first": first, "expressive": more} for kind, (first, more) in KIND_TABLE.items()},
         "styles": styles,
     }
 
@@ -548,24 +566,23 @@ def _sri(data: bytes) -> str:
     return "sha384-" + base64.b64encode(hashlib.sha384(data).digest()).decode()
 
 
-def cut_card_fonts(catalog: dict, fonts_path: Path) -> None:
+def cut_card_fonts(catalog: dict, fonts: dict[str, dict]) -> None:
     """Each display face the catalog uses, cut to basic Latin for the style cards."""
     from fontTools import subset
 
-    fonts = {f["family"]: f for f in json.loads(fonts_path.read_text(encoding="utf-8"))}
     out = OUT_DIR / "card_fonts"
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True)
-    wanted = sorted({(s["fonts"]["display"]["family"], max(s["fonts"]["display"]["weights"]))
-                     for s in catalog["styles"] if s["fonts"]["display"]["family"]})
-    for family, weight in wanted:
+    wanted = sorted({(s["fonts"]["display"]["family"], max(s["fonts"]["display"]["weights"]), s["card"]["font"])
+                     for s in catalog["styles"] if s["card"]["font"]})
+    for family, weight, name in wanted:
         entry = next(w for w in fonts[family]["weights"] if w["weight"] == weight)
-        data = urllib.request.urlopen(entry["woff2"], timeout=30).read()  # noqa: S310 — pinned https URL
+        data = _fetch(entry["woff2"])
         if _sri(data) != entry["woff2_sri"]:
             raise SystemExit(f"{entry['woff2']}: hash differs from the verified list")
         source = out / "_source.woff2"
         source.write_bytes(data)
-        target = out / f"{card_font_name(family, weight)}"
+        target = out / name
         subset.main([
             str(source), "--unicodes=U+0020-007E", "--flavor=woff2", "--layout-features=kern,liga",
             "--no-hinting", "--desubroutinize", f"--output-file={target}",
@@ -577,18 +594,41 @@ def card_font_name(family: str, weight: int) -> str:
     return re.sub(r"[^a-z0-9]+", "-", family.lower()).strip("-") + f"-{weight}.woff2"
 
 
+def trim_fonts(fonts: dict, catalog: dict) -> dict:
+    """`fonts` (fonts.json) with only the weights a page can load: each style's,
+    and for its monospaced family the display and body weights a brand that
+    asks for monospaced type uses (`styles.render`)."""
+    used: dict[str, set[int]] = {}
+    for style in catalog["styles"]:
+        for spec in style["fonts"].values():
+            if spec["family"]:
+                used.setdefault(spec["family"], set()).update(spec["weights"])
+        mono = style["fonts"]["mono"]["family"]
+        if mono:
+            have = [w["weight"] for w in fonts["families_by_name"][mono]["weights"]]
+            used[mono].update(_nearest(have, w) for w in (700, 400))
+    kept = []
+    for family in fonts["families"]:
+        weights = [w for w in family["weights"] if w["weight"] in used.get(family["family"], ())]
+        if weights:
+            kept.append({**family, "weights": weights})
+    return {"note": fonts["note"], "families": kept}
+
+
 def main(argv: list[str]) -> None:
-    if len(argv) < 2:
-        raise SystemExit(__doc__)
-    src, fonts_path = Path(argv[0]), Path(argv[1])
-    catalog = build(src, fonts_path)
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    fonts = json.loads(FONTS_PATH.read_text(encoding="utf-8"))
+    by_name = {f["family"]: f for f in fonts["families"]}
+    fetch_sources(CACHE_DIR)
+    catalog = build(CACHE_DIR, by_name)
     (OUT_DIR / "catalog.json").write_text(
         json.dumps(catalog, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
-    shutil.copyfile(fonts_path, OUT_DIR / "fonts.json")
+    trimmed = trim_fonts({**fonts, "families_by_name": by_name}, catalog)
+    FONTS_PATH.write_text(json.dumps(trimmed, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
     if "--card-fonts" in argv:
-        cut_card_fonts(catalog, fonts_path)
-    print(f"wrote {len(catalog['styles'])} styles to {OUT_DIR}")
+        cut_card_fonts(catalog, by_name)
+    weights = sum(len(f["weights"]) for f in trimmed["families"])
+    print(f"wrote {len(catalog['styles'])} styles; fonts.json: {len(trimmed['families'])} families, "
+          f"{weights} weights, {2 * weights} URLs")
 
 
 if __name__ == "__main__":

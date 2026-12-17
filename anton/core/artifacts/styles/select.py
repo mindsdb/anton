@@ -12,26 +12,9 @@ import re
 
 from . import catalog
 
-PAGE_KINDS = ("dashboard", "report", "landing", "deck", "event", "tool")
 MAX_SHORTLIST = 6
-
-# The ticket's starting points per page kind: first choices, then the
-# expressive ones, which lead only when the request has energy.
-_KIND_TABLE: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
-    "dashboard": (("dark-industrial", "instrumentation", "swiss", "bento", "post-dashboard", "monochrome",
-                   "scientific-rationalism"), ("high-tech", "mechanical-digitalism", "clinical-futurism", "cyberpunk")),
-    "report": (("editorial", "modernist-book", "scientific-publishing", "technical-manual", "institutional-modernism",
-                "quiet-computing"), ("luxury-editorial", "archival-design", "cartographic", "isotype", "academic")),
-    "landing": (("bento", "swiss", "flat", "soft-ui", "glass", "luxury-editorial"),
-                ("brutal", "clay", "y2k", "frutiger-aero", "digital-maximalism", "typographic-maximalism",
-                 "space-age", "solarpunk")),
-    "deck": (("swiss", "editorial", "luxury-editorial", "ulm", "bauhaus", "isotype"),
-             ("de-stijl", "constructivism", "new-wave", "art-deco", "memphis", "brutal", "typographic-maximalism")),
-    "event": (("memphis", "art-deco", "letterpress", "bauhaus"),
-              ("punk-zine", "new-wave", "constructivism", "deconstructivism", "anti-design", "arts-crafts")),
-    "tool": (("material", "flat", "soft-ui", "braun", "olivetti", "japanese-minimalism"),
-             ("neumorphism", "domestic-futurism", "spatial-computing")),
-}
+# The page kinds a style is translated for, from the catalog's table.
+PAGE_KINDS = tuple(catalog.page_kinds())
 
 # A request's subject, from its words. The `expressive` tag is the request's
 # energy, which lets the expressive styles lead.
@@ -70,8 +53,8 @@ _KIND_WORDS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
-def page_kind_of(*texts: str | None) -> str:
-    """The request's page kind, from its words; a report when nothing says otherwise."""
+def page_kind_of(*texts: str | None, default: str = "report") -> str:
+    """The request's page kind, from its words; `default` when nothing names one."""
     from anton.core.artifacts.presentation_guidance import is_presentation_request
 
     if is_presentation_request(*texts):
@@ -80,7 +63,7 @@ def page_kind_of(*texts: str | None) -> str:
     for kind, pattern in _KIND_WORDS:
         if pattern.search(text):
             return kind
-    return "report"
+    return default
 
 
 def subjects_of(*texts: str | None) -> list[str]:
@@ -104,7 +87,8 @@ def shortlist(
     """
     allow = [s for s in (allowed or ()) if catalog.is_slug(s)]
     pool = allow or catalog.slugs()
-    first, more = _KIND_TABLE.get(page_kind, ((), ()))
+    table = catalog.page_kinds().get(page_kind, {})
+    first, more = table.get("first", []), table.get("expressive", [])
     loud = "expressive" in subjects
     recency: dict[str, int] = {}
     for i, slug in enumerate(recent):

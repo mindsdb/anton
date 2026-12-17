@@ -161,18 +161,14 @@ def _brand_request(value):
     return TurnRequestV1.from_json(json.dumps(body))
 
 
-def test_the_brand_is_read_and_its_bad_keys_dropped():
-    """ENG-5738: the org's brand, parsed defensively, never failing the turn."""
-    brand = _brand_request({
-        "name": "Acme", "accent": "#00AA77", "background_light": "white", "font": "mono", "radius": 8,
-        "house_style": "swiss", "allowed_styles": ["swiss", "nope"], "logo_data_uri": "https://x/logo.png",
-    }).brand
-    assert brand == {"name": "Acme", "accent": "#00aa77", "font": "mono", "radius": 8,
-                     "house_style": "swiss", "allowed_styles": ["swiss"]}
+def test_the_brand_is_passed_on_as_sent():
+    """ENG-5738: like `ui_locale`, the session reads it (`parse_brand`)."""
+    raw = {"name": "Acme", "accent": "teal", "allowed_styles": ["swiss", "nope"]}
+    assert _brand_request(raw).brand == raw
 
 
-@pytest.mark.parametrize("value", [..., None, "acme", [], {}, {"accent": 3}])
-def test_no_usable_brand_is_none(value):
+@pytest.mark.parametrize("value", [..., None, "acme", [], 3])
+def test_a_brand_that_is_not_an_object_is_none(value):
     assert _brand_request(value).brand is None
 
 

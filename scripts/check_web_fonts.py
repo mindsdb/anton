@@ -50,7 +50,7 @@ def check_weight(family: str, weight: dict) -> list[str]:
 
 def main(argv: list[str]) -> int:
     path = Path(argv[0]) if argv else DEFAULT
-    fonts = json.loads(path.read_text(encoding="utf-8"))
+    fonts = json.loads(path.read_text(encoding="utf-8"))["families"]
     jobs = [(f["family"], w) for f in fonts for w in f["weights"]]
     with ThreadPoolExecutor(max_workers=16) as pool:
         problems = [p for found in pool.map(lambda job: check_weight(*job), jobs) for p in found]

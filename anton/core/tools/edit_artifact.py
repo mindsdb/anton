@@ -248,6 +248,13 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
             "turn: tell the user what its last browser check found.", ok=False, reason="out_of_repairs")
         return
 
+    from anton.core.artifacts.styles.catalog import requested_style
+
+    catalog_style, style_error = requested_style(tc_input)
+    if style_error:
+        yield ToolOutcome(style_error, ok=False, reason="invalid_type")
+        return
+
     folder = store.folder_for(slug)
     sandbox = cell_sandbox_of(getattr(session, "_scratchpads", None))
     read_policy = read_policy_of(getattr(session, "_scratchpads", None))
@@ -321,9 +328,9 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
     # The page's catalog style and the org brand (ENG-5738): edits stay in
     # the style; `style`, or "make it <style>" in the task, restyles.
     from anton.core.artifacts.styles.render import render_for_edit
+    from anton.core.tools.generate_artifact.design import brand_of
 
-    design, restyled = render_for_edit(
-        artifact.model_dump(), task, brand=getattr(session, "_brand", None), target=tc_input.get("style"))
+    design, restyled = render_for_edit(artifact.model_dump(), task, brand=brand_of(session), target=catalog_style)
     editor = ArtifactEditor(
         ws, getattr(session, "_llm"), checker, _QueueProgress(queue), role=editor_role(settings), slug=slug,
         name=artifact.name, images=screenshots and not images_refused(session),

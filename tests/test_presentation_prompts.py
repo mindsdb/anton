@@ -169,26 +169,6 @@ def test_the_deck_rules_are_a_starting_kit_not_a_cage():
         assert idea in PRESENTATION_GUIDANCE, idea
 
 
-# cowork-server's `presentations` skill (cowork/skills_builtin/presentations)
-# has the agent name a palette and a pairing, and says the generator holds
-# the values. Every name it uses must still lead to a catalog style.
-COWORK_PRESENTATIONS_SKILL_PALETTES = (
-    "Sheet and biro", "Frost and slate", "Stone and blueprint",
-    "Oxblood and grey", "Charcoal and sage", "Graphite and orange",
-)
-COWORK_PRESENTATIONS_SKILL_PAIRINGS = ("Editorial", "Classic", "Modern", "Bold")
-
-
-def test_every_palette_and_pairing_the_cowork_skill_names_maps_to_a_style():
-    """Dropping one would leave the agent asking for a look the generator no
-    longer knows: each old name now picks the nearest catalog style."""
-    for name in COWORK_PRESENTATIONS_SKILL_PALETTES:
-        assert catalog.is_slug(catalog.requested_in(f"a deck in the {name} palette")), name
-    for name in COWORK_PRESENTATIONS_SKILL_PAIRINGS:
-        assert catalog.is_slug(catalog.requested_in(f"with the {name} pairing")), name
-    assert catalog.requested_in("Sheet and biro, Editorial pairing") == "swiss"  # the palette wins
-
-
 def test_deck_controls_and_titles_never_cover_text():
     """A deck's controls sat on its footer and a two-line title ran into the
     subtitle under it."""
@@ -209,7 +189,7 @@ def test_the_design_direction_follows_the_page_kind(tmp_path):
     assert "#0d1117" not in rules
     assert "customise background to #0d1117" not in rules
     assert "LAYOUT SAFETY: text never lands on other text" in rules
-    assert "Page kind: dashboard | report | landing page" in prompts._TECH_SPEC_CONTENT
+    assert "Page kind: dashboard | report | landing | deck | event | tool" in prompts._TECH_SPEC_CONTENT
     assert "landing page, product page, website or editorial" in component_page.SYSTEM
 
 

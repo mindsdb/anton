@@ -339,11 +339,11 @@ class ArtifactEditor:
         self._has_cowork_page = False
 
     def _system(self, *, cowork_page: bool = False) -> str:
-        from anton.core.llm.prompt_builder import SESSION_CONTEXT_MARKER
+        from anton.core.llm.prompt_builder import with_session_context
 
         if cowork_page:  # the component runtime keeps its own theme
             return self._base_system + prompts.COWORK_PAGE_API
-        return self._base_system + (SESSION_CONTEXT_MARKER + self.design if self.design else "")
+        return with_session_context(self._base_system, self.design)
 
     # ── the run ──────────────────────────────────────────────────────
 

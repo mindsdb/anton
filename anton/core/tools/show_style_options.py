@@ -4,14 +4,14 @@ The cards are an inline widget (`artifacts.styles.cards`) built in code, with
 no model call. A pick reaches the agent as an ordinary widget Submit ("Use
 Swiss", then the widget's state); the agent passes the chosen slug as
 `style` to `generate_artifact`. "Don't ask me again" is remembered here, in
-code, before the turn runs (`remember_choice`): a `never` rule carrying
-`cards.MARKER`, globally or for this project, and `cards_off` checks for it
-before any cards are shown.
+code, before the turn runs (`remember_choice`, through `memorize`): a
+`never` rule carrying `cards.MARKER`, globally or for this project, and
+`cards_off` checks for it before any cards are shown. "More styles" puts the
+next styles into the same widget.
 """
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 from typing import TYPE_CHECKING
@@ -30,7 +30,7 @@ the user gave no style, brand, site or template and the look is open. Otherwise 
 you may offer cards afterwards to restyle.
 - After it, end your turn. The pick arrives as "Use <name>" with the widget state: pass its \
 `chosen` slug as `style` to `generate_artifact` (`edit_artifact` to restyle). "Just pick for \
-me": build without `style`. "Show me more styles": call it again with `more`."""
+me": build without `style`. "Show me more styles": call it again with `more` and the cards' `slug`."""
 
 
 def cards_off(session: "ChatSession") -> bool:
@@ -49,47 +49,32 @@ def cards_off(session: "ChatSession") -> bool:
     return False
 
 
-def remember_choice(session: "ChatSession", user_input: object) -> bool:
+async def remember_choice(session: "ChatSession", user_input: object) -> bool:
     """Remember "don't ask again" from a style-cards Submit; True when written.
 
-    Deterministic, so it never depends on the model noticing: the rule is
-    the exact `cards.DONT_ASK_TEXT`, at the scope the person picked."""
+    Deterministic, so it never depends on the model noticing: `memorize`
+    stores the exact `cards.DONT_ASK_TEXT` at the scope the person picked."""
     from anton.core.artifacts.styles.cards import DONT_ASK_TEXT, parse_submission
+    from anton.core.tools.tool_handlers import handle_memorize
 
     text = user_input if isinstance(user_input, str) else "\n".join(
         b.get("text", "") for b in user_input if isinstance(b, dict) and b.get("type") == "text"
     ) if isinstance(user_input, list) else ""
-    state = parse_submission(text)
-    scope = (state or {}).get("dont_ask_again")
-    cortex = getattr(session, "_cortex", None)
-    if scope not in ("global", "project") or cortex is None or getattr(cortex, "mode", "") == "off":
+    scope = (parse_submission(text) or {}).get("dont_ask_again")
+    if scope not in ("global", "project"):
         return False
-    from anton.core.memory.base import Engram
-
-    engram = Engram(text=DONT_ASK_TEXT, kind="never", scope=scope, confidence="high", source="user")
-
-    async def _encode() -> None:
-        try:
-            await cortex.encode([engram])
-        except Exception:  # noqa: BLE001 — best effort, like `memorize`
-            _log.warning("the style cards preference was not saved", exc_info=True)
-
-    session._track_memory_write(asyncio.create_task(_encode()))
-    return True
+    outcome = await handle_memorize(session, {"entries": [{"text": DONT_ASK_TEXT, "kind": "never", "scope": scope}]})
+    return isinstance(outcome, ToolOutcome) and outcome.ok is True
 
 
-def _already_shown(store) -> list[str]:
-    """The styles earlier cards in this store offered (their `state.json`)."""
+def _offered(store, slug: str) -> list[str]:
+    """The styles the cards artifact `slug` shows now (its `state.json`)."""
     from anton.core.artifacts.internal_files import INLINE_STATE_FILENAME
     from anton.core.artifacts.page_state import read_page_file
-    from anton.core.artifacts.styles.cards import SLUG_PREFIX
 
-    shown: list[str] = []
-    for slug, folder in store.iter_folders():
-        page = read_page_file(folder, INLINE_STATE_FILENAME) if slug.startswith(SLUG_PREFIX) else None
-        options = page.data.get("options") if page is not None and isinstance(page.data, dict) else None
-        shown += [o["slug"] for o in options or () if isinstance(o, dict) and isinstance(o.get("slug"), str)]
-    return shown
+    page = read_page_file(store.folder_for(slug), INLINE_STATE_FILENAME)
+    options = page.data.get("options") if page is not None and isinstance(page.data, dict) else None
+    return [o["slug"] for o in options or () if isinstance(o, dict) and isinstance(o.get("slug"), str)]
 
 
 async def handle_show_style_options(session: "ChatSession", tc_input: dict) -> ToolOutcome:
@@ -97,7 +82,7 @@ async def handle_show_style_options(session: "ChatSession", tc_input: dict) -> T
     from anton.core.artifacts.internal_files import INLINE_STATE_FILENAME
     from anton.core.artifacts.styles import catalog
     from anton.core.artifacts.styles.brand import house_style
-    from anton.core.artifacts.styles.cards import ARTIFACT_NAME, MAX_CARDS, build_page
+    from anton.core.artifacts.styles.cards import ARTIFACT_NAME, MAX_CARDS, SLUG_PREFIX, build_page
     from anton.core.artifacts.styles.select import PAGE_KINDS, page_kind_of
     from anton.core.tools.generate_artifact.design import brand_of, candidates
     from anton.core.tools.tool_handlers import _track_artifact, resolve_artifact_store
@@ -115,43 +100,51 @@ async def handle_show_style_options(session: "ChatSession", tc_input: dict) -> T
     request = str(tc_input.get("request") or "").strip()
     kind = str(tc_input.get("page_kind") or "").strip().lower()
     kind = kind if kind in PAGE_KINDS else page_kind_of(request)
-    fresh = bool(tc_input.get("more"))
-    shown = _already_shown(store) if fresh else []
     ranked = candidates(session, page_kind=kind, texts=(request,))
-    if fresh:  # "More styles": the next ones down, then any not yet shown
+    # "More styles": the same widget, in place, with the next styles down.
+    slug = str(tc_input.get("slug") or "").strip() if tc_input.get("more") else ""
+    if slug:
+        if not slug.startswith(SLUG_PREFIX) or store.read_metadata(slug) is None:
+            return ToolOutcome(f"Error: `{slug[:80]}` is not a style cards artifact here: pass the cards' slug.",
+                               ok=False, reason="artifact_not_found")
+        shown = _offered(store, slug)
         ranked += [s for s in catalog.slugs() if s not in ranked]
-    picks = [s for s in ranked if s not in shown][:MAX_CARDS]
+        start = max((ranked.index(s) + 1 for s in shown if s in ranked), default=0)
+        ranked = [s for s in ranked[start:] if s not in shown]
+    picks = ranked[:MAX_CARDS]
     if not picks:
         return ToolOutcome("Every style has been shown: ask the user which they prefer, or build now.", ok=True)
     html, state = build_page(picks, page_kind=kind, title=str(tc_input.get("title") or ""), brand=brand)
-    artifact = store.create(name=ARTIFACT_NAME, description=f"Style options for a {kind}", type="html-app",
-                            primary="index.html", display="widget")
-    # The state too, so `inspect_artifact` and a later `more` see what was offered.
-    folder, pool = store.folder_for(artifact.slug), getattr(session, "_scratchpads", None)
+    if not slug:
+        slug = store.create(name=ARTIFACT_NAME, description=f"Style options for a {kind}", type="html-app",
+                            primary="index.html", display="widget").slug
+    # The state too, so `inspect_artifact` and a later `more` see what is offered.
+    folder, pool = store.folder_for(slug), getattr(session, "_scratchpads", None)
     write_artifact_text(folder, "index.html", html, pool)
     write_artifact_text(folder, INLINE_STATE_FILENAME, json.dumps(state, ensure_ascii=False), pool)
-    _track_artifact(session, store, artifact.slug, summary=f"Showed style options for a {kind}")
+    _track_artifact(session, store, slug, summary=f"Showed style options for a {kind}")
     names = ", ".join(f"{o['name']} ({o['slug']})" for o in state["options"])
-    return ToolOutcome(f"Showed style cards `{artifact.slug}`: {names}. End your turn and wait for the pick.",
-                       ok=True)
+    return ToolOutcome(f"Showed style cards `{slug}`: {names}. End your turn and wait for the pick.", ok=True)
 
 
 def _tool():
+    from anton.core.artifacts.styles.select import PAGE_KINDS
     from anton.core.tools.tool_defs import ToolDef
 
     return ToolDef(
         name="show_style_options",
         description=(
             "Show up to 4 catalog styles as live cards in the chat for the user to pick a look before a "
-            "page is built. No model call. `more` shows styles not yet shown."
+            "page is built. No model call. `more` with the cards' `slug` shows the next styles in place."
         ),
         input_schema={
             "type": "object",
             "properties": {
                 "request": {"type": "string", "description": "What the user wants built, in their words."},
-                "page_kind": {"type": "string", "enum": ["dashboard", "report", "tool", "deck", "landing", "event"]},
+                "page_kind": {"type": "string", "enum": list(PAGE_KINDS)},
                 "title": {"type": "string", "description": "Short title of the page, shown on the cards."},
                 "more": {"type": "boolean", "description": "True when the user asked for more styles."},
+                "slug": {"type": "string", "description": "With `more`: the slug of the cards shown."},
             },
             "required": ["request"],
         },
