@@ -802,11 +802,11 @@ def test_the_prompt_says_to_pick_a_suggestion_by_clicking_it_and_check_the_place
     assert "check that the results title names the place you picked" in prompt
 
 
-def test_the_prompt_keeps_filters_in_an_address_to_the_form_the_site_showed_and_unticks_them_on_the_page():
+def test_the_prompt_checks_results_opened_by_address_and_changes_them_by_clicks():
     prompt = browser_tool.BROWSER_TOOL_PROMPT
     assert "Add filter parameters to an address only in the form this site already showed in this conversation" in prompt
-    assert "check the page's form and ticked filters, not only the address" in prompt
-    assert "Remove a filter by unticking it on the page, never by editing the address" in prompt
+    assert "check the place, dates and filters against the results title and the filter chips; if they differ, go back to the form" in prompt
+    assert "Once the results are open, change filters and search values by clicking the page (untick a filter to remove it), never by editing the address" in prompt
 
 
 def test_shortlist_ranks_goal_words_and_drops_disabled():
