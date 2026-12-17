@@ -1980,7 +1980,9 @@ class WorkspaceReadOnlyError(ConnectionError):
     """403 with the ``workspace_read_only`` deny detail: the key's owner may only view its workspace.
 
     Not a model problem, so not a :class:`ModelUnavailableError`, and not a bad credential, so not
-    a :class:`ProviderAuthError`. Its class NAME is what a hosted turn's ``_scrub`` carries to cowork-server.
+    a :class:`ProviderAuthError`. With no shared base, it is listed by name wherever a permanent
+    refusal must not be retried: the turn loop, the verifier's denied set and the CLI's default action.
+    Its class NAME is what a hosted turn's ``_scrub`` carries to cowork-server.
     """
 
     def __init__(self, message: str) -> None:
