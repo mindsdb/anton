@@ -1,0 +1,551 @@
+"""The `computer` tool against a fake bridge (httpx MockTransport), a fake
+decider and a fake planner: the fixtures through the client, observe's
+element table, act and do's ordered dispatch with concurrent risk checks,
+skip-after-reject, confirmations (a no stops, a timeout is a no, a yes
+covers one line), the user's stop, the settle and the repeat guard."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx2 as httpx
+import pytest
+from pydantic import ValidationError
+
+from anton.core.browser.config import DecisionsTarget
+from anton.core.computer import tool as computer_tool
+from anton.core.computer.client import ComputerClient, ComputerError
+from anton.core.computer.commands import parse_all
+from anton.core.computer.config import ComputerConfig
+from anton.core.computer.decide import DoneCheck, decider_for, risk_score
+from anton.core.computer.gate import Gate
+from anton.core.computer.models import ActAnswer, ConfirmAnswer, Health, Observation
+from anton.core.llm.provider import StreamComplete, StreamTextDelta
+
+FIXTURES = Path(__file__).parent / "fixtures" / "computer-contract"
+URL = "http://127.0.0.1:53111"
+KEY = "0" * 64
+
+
+def fixture(name: str) -> dict:
+    return json.loads((FIXTURES / name).read_text())
+
+
+class FakeBridge:
+    def __init__(self):
+        self.calls: list[tuple[str, dict | None, float]] = []
+        self.seq = 42
+        self.changed = True
+        self.confirm_answers: list = []
+        self.act_answer = None  # a function (body) -> dict, or None for all ok
+        self.auth: set[str] = set()
+
+    def paths(self, path: str) -> list[dict]:
+        return [body for p, body, _ in self.calls if p == path]
+
+    def acts(self) -> list[dict]:
+        return [c for body in self.paths("/act") for c in body["commands"]]
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content) if request.content else None
+        path = request.url.path
+        self.calls.append((path, body, time.monotonic()))
+        self.auth.add(request.headers.get("authorization", ""))
+        if path == "/healthz":
+            return httpx.Response(200, json=fixture("healthz.json"))
+        if path == "/observe":
+            obs = fixture("observe.json")
+            if body.get("after_seq") is not None:
+                self.seq += 1 if self.changed else 0
+            obs["frame"]["seq"] = self.seq
+            obs["frame"]["changed"] = self.changed if body.get("after_seq") is not None else True
+            return httpx.Response(200, json=obs)
+        if path == "/act":
+            if self.act_answer is not None:
+                return httpx.Response(200, json=self.act_answer(body))
+            results = [{"i": i, "ok": True, "via": "hid-events", "observed": None, "at": 1.0} for i in range(len(body["commands"]))]
+            return httpx.Response(200, json={"ok": True, "results": results, "stopped": None, "last_seq": self.seq + 1})
+        if path == "/confirm":
+            answer = self.confirm_answers.pop(0) if self.confirm_answers else False
+            if answer == "timeout":
+                raise httpx.ReadTimeout("no answer")
+            return httpx.Response(200, json={"ok": True, "approved": answer, "reason": "approve" if answer else "cancel"})
+        if path in ("/overlay", "/stop"):
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(404, json={"ok": False, "error": "not_found", "message": path})
+
+
+class FakeLLM:
+    """The planner: one scripted reply per call, streamed chunk by chunk."""
+
+    def __init__(self, replies, *, coding_model="fast-model", pause=0.0):
+        self.replies = list(replies)
+        self.coding_model = coding_model
+        self.pause = pause
+        self.calls: list[dict] = []
+        self.ended: list[float] = []
+
+    def _stream(self, role, **kw):
+        self.calls.append({"role": role, **kw})
+        reply = self.replies.pop(0) if self.replies else 'done "nothing left"\n'
+
+        async def gen():
+            for chunk in reply if isinstance(reply, list) else [reply]:
+                if chunk == "PAUSE":
+                    await asyncio.sleep(self.pause)
+                    continue
+                yield StreamTextDelta(text=chunk)
+            self.ended.append(time.monotonic())
+            yield StreamComplete(response=SimpleNamespace(usage=None))
+
+        return gen()
+
+    def code_stream(self, **kw):
+        return self._stream("coding", **kw)
+
+    def plan_stream(self, **kw):
+        return self._stream("planning", **kw)
+
+
+class FakeDecider:
+    def __init__(self, score=0.0, delays=None, done=None):
+        self.score = score
+        self.delays = delays or {}
+        self.risk_calls: list[tuple[str, float]] = []
+        self.done = list(done or [])
+
+    async def risk(self, cmd, target, context):
+        self.risk_calls.append((cmd.raw, time.monotonic()))
+        await asyncio.sleep(self.delays.get(cmd.raw, 0))
+        return self.score
+
+    async def step_done(self, *, task, summary, screen):
+        return self.done.pop(0) if self.done else DoneCheck(done=0.9)
+
+    async def aclose(self):
+        pass
+
+
+def make_session(bridge: FakeBridge, *, llm=None, decider=None):
+    config = ComputerConfig(url=URL, key=KEY)
+    client = ComputerClient(url=URL, key=KEY, http=httpx.AsyncClient(transport=httpx.MockTransport(bridge.handler)))
+    gate = Gate(decider.risk if decider else None)
+    state = computer_tool._ComputerState(client=client, gate=gate, decider=decider)
+    return SimpleNamespace(_computer_config=config, _computer_state=state, _llm=llm or FakeLLM([]), _settings=SimpleNamespace())
+
+
+def run(session, **tc_input):
+    return asyncio.run(computer_tool.handle_computer(session, tc_input))
+
+
+def text_of(outcome) -> str:
+    content = outcome.content
+    if isinstance(content, str):
+        return content
+    return "\n".join(b["text"] for b in content if b["type"] == "text")
+
+
+# ── config, client and fixtures ────────────────────────────────────────────
+
+
+def test_config_is_loopback_only_and_hides_its_key():
+    config = ComputerConfig(url=URL + "/", key=KEY)
+    assert config.url == URL and config.version == 1 and config.decisions is None and config.decisions_proxy is None
+    assert KEY not in repr(config)
+    for url in ("http://localhost:1", "https://127.0.0.1:1", "http://127.0.0.1", "http://127.0.0.1:1/x", "http://u@127.0.0.1:1"):
+        with pytest.raises(ValidationError):
+            ComputerConfig(url=url, key=KEY)
+    with pytest.raises(ValidationError) as err:
+        ComputerConfig(url=URL, key="has space")
+    assert "has space" not in str(err.value)
+    with pytest.raises(ValidationError):
+        ComputerConfig(url=URL, key=KEY, version=2)
+    assert not hasattr(ComputerConfig, "from_dict")
+
+
+def test_runtime_credential_fixture_builds_a_config():
+    cred = fixture("runtime-credential.json")
+    config = ComputerConfig(url=cred["url"], key=cred["key"], version=cred["version"])
+    assert config.url == URL
+
+
+def test_fixtures_round_trip_through_the_models():
+    assert Health.model_validate(fixture("healthz.json")).helper == "ready"
+    obs = Observation.model_validate(fixture("observe.json"))
+    assert obs.frame.seq == 42 and [el.name for el in obs.elements.items] == ["Send", "To", "Search"]
+    act = ActAnswer.model_validate(fixture("act-response.json"))
+    assert [r.ok for r in act.results] == [True, True, False, False] and act.results[2].error == "stale_target"
+    assert ConfirmAnswer.model_validate(fixture("confirm-response.json")).approved is False
+
+
+def test_act_request_fixture_is_what_our_lines_send():
+    obs = Observation.model_validate(fixture("observe.json"))
+    lines = (
+        'type #3 "invoice"\npress return\nclick 640 400\nscroll 640 400 0 -400\ntype "hello"\n'
+        'drag 10 10 200 200\nmove 5 5\nwait 300\nopen "Safari"\npress #1\nfocus #2\n'
+    )
+    parsed, prose = parse_all(lines, width=obs.frame.width, height=obs.frame.height, elements=obs.elements)
+    assert prose == []
+    assert [p.wire() for p in parsed] == fixture("act-request.json")["commands"]
+
+
+def test_the_client_sends_the_contract_bodies_with_the_bearer_key():
+    bridge = FakeBridge()
+
+    async def go():
+        client = ComputerClient(url=URL, key=KEY, http=httpx.AsyncClient(transport=httpx.MockTransport(bridge.handler)))
+        await client.healthz()
+        await client.observe(after_seq=41, timeout_ms=1500)
+        request = fixture("act-request.json")
+        await client.act(frame_seq=request["frame_seq"], table_id=request["table_id"], commands=request["commands"], confirmed=request["confirmed"])
+        confirm = fixture("confirm-request.json")
+        answer = await client.confirm(**confirm)
+        await client.overlay("state", state="working", label="x")
+        await client.stop()
+        return answer
+
+    answer = asyncio.run(go())
+    assert bridge.auth == {f"Bearer {KEY}"}
+    assert bridge.paths("/act") == [fixture("act-request.json")]
+    assert bridge.paths("/confirm") == [fixture("confirm-request.json")]
+    assert bridge.paths("/observe")[0] == {"elements": True, "max_edge": 1280, "after_seq": 41, "timeout_ms": 1500}
+    assert answer.approved is False
+
+
+def test_errors_never_carry_the_key():
+    def refuse(request):
+        return httpx.Response(401, json={"ok": False, "error": "unauthorized", "message": "bad key"})
+
+    async def go():
+        client = ComputerClient(url=URL, key=KEY, http=httpx.AsyncClient(transport=httpx.MockTransport(refuse)))
+        with pytest.raises(ComputerError) as err:
+            await client.healthz()
+        return err.value
+
+    err = asyncio.run(go())
+    assert err.code == "unauthorized" and KEY not in str(err) and KEY not in repr(ComputerClient(url=URL, key=KEY))
+
+
+# ── observe ────────────────────────────────────────────────────────────────
+
+
+def test_observe_returns_the_image_and_a_fenced_element_table():
+    session = make_session(FakeBridge())
+    out = run(session, action="observe")
+    assert out.ok and out.content[0]["type"] == "image"
+    text = text_of(out)
+    assert computer_tool.ELEMENTS_HEADING in text
+    assert '#1 button "Send" @700,120' in text
+    assert '#2 textfield "To" = "ana@example.com" @500,180' in text
+    assert "```" in text and "Frontmost app: Mail (com.apple.mail)" in text
+
+
+def test_a_withheld_screen_says_why():
+    bridge = FakeBridge()
+    original = bridge.handler
+
+    def held(request):
+        if request.url.path == "/observe":
+            obs = fixture("observe.json")
+            obs["frame"] = None
+            obs["frames_held"] = {"reason": "password_field_unbounded", "since": 1.0}
+            return httpx.Response(200, json=obs)
+        return original(request)
+
+    bridge.handler = held
+    session = make_session(bridge)
+    assert "withheld (password_field_unbounded)" in text_of(run(session, action="observe"))
+    out = run(session, action="act", lines="click 1 1")
+    assert not out.ok and bridge.paths("/act") == []
+
+
+# ── act ────────────────────────────────────────────────────────────────────
+
+
+def test_act_needs_an_observe_first():
+    bridge = FakeBridge()
+    session = make_session(bridge)
+    out = run(session, action="act", lines="click 10 10")
+    assert not out.ok and out.reason == "computer_no_screen" and bridge.paths("/act") == []
+
+
+def test_lines_run_in_order_even_when_a_later_risk_check_finishes_first():
+    bridge = FakeBridge()
+    decider = FakeDecider(delays={"click 10 10": 0.2})
+    session = make_session(bridge, decider=decider)
+    run(session, action="observe")
+    out = run(session, action="act", lines="click 10 10\nclick 20 20\nscroll 30 30 0 100")
+    assert [(c["x"], c["y"]) for c in bridge.acts()] == [(10, 10), (20, 20), (30, 30)]
+    # Both clicks were assessed at once, not one after the other.
+    assert decider.risk_calls[1][1] - decider.risk_calls[0][1] < 0.1
+    assert "ok 'click 10 10'" in text_of(out) and out.content[0]["type"] == "image"
+
+
+def test_a_rejected_line_skips_the_rest_of_the_reply():
+    bridge = FakeBridge()
+    session = make_session(bridge, decider=FakeDecider())
+    run(session, action="observe")
+    out = run(session, action="act", lines="click 10 10\nclick 5000 5\ntype #3 \"x\"\npress return")
+    assert [c["op"] for c in bridge.acts()] == ["click"]
+    text = text_of(out)
+    assert "rejected 'click 5000 5'" in text and "did not run" in text and "press return" in text
+
+
+def test_act_takes_at_most_twelve_commands():
+    bridge = FakeBridge()
+    session = make_session(bridge, decider=FakeDecider())
+    run(session, action="observe")
+    out = run(session, action="act", lines="\n".join(f"move {i} {i}" for i in range(13)))
+    assert not out.ok and "at most 12" in text_of(out) and bridge.paths("/act") == []
+
+
+def test_a_denied_line_is_never_sent_and_stops_the_rest():
+    bridge = FakeBridge()
+    session = make_session(bridge, decider=FakeDecider())
+    run(session, action="observe")
+    out = run(session, action="act", lines='type "sudo rm -rf /"\nclick 1 1')
+    assert bridge.paths("/act") == [] and bridge.paths("/confirm") == []
+    assert "refused" in text_of(out)
+
+
+def test_a_yes_covers_one_line_only():
+    bridge = FakeBridge()
+    bridge.confirm_answers = [True, True]
+    session = make_session(bridge, decider=FakeDecider())
+    run(session, action="observe")
+    run(session, action="act", lines="press #1\npress #1")
+    assert len(bridge.paths("/confirm")) == 2
+    assert [body["confirmed"] for body in bridge.paths("/act")] == [[0], [0]]
+    pill = bridge.paths("/confirm")[0]
+    assert pill["summary"] == 'Click "Send" in Mail?' and pill["target"] == {"x": 700, "y": 120, "frame_seq": 42}
+    assert pill["countdown_s"] == 10
+    assert any(b["op"] == "preview" for b in bridge.paths("/overlay"))
+
+
+def test_a_no_in_act_skips_the_rest():
+    bridge = FakeBridge()
+    bridge.confirm_answers = [False]
+    session = make_session(bridge, decider=FakeDecider())
+    run(session, action="observe")
+    out = run(session, action="act", lines="press #1\nclick 10 10")
+    assert bridge.paths("/act") == []
+    assert "declined by the user" in text_of(out) and "Don't take it another way" in text_of(out)
+
+
+def test_a_failed_command_stops_the_rest():
+    bridge = FakeBridge()
+    bridge.act_answer = lambda body: {"ok": True, "results": [{"i": 0, "ok": False, "error": "stale_target", "message": "moved"}], "last_seq": 43}
+    session = make_session(bridge, decider=FakeDecider())
+    run(session, action="observe")
+    out = run(session, action="act", lines="focus #2\nclick 10 10")
+    assert len(bridge.paths("/act")) == 1 and "failed 'focus #2': stale_target (moved)" in text_of(out)
+
+
+def test_no_visible_change_is_reported():
+    bridge = FakeBridge()
+    bridge.changed = False
+    session = make_session(bridge, decider=FakeDecider())
+    run(session, action="observe")
+    out = run(session, action="act", lines="click 10 10")
+    assert "no visible change" in text_of(out)
+    settle = bridge.paths("/observe")[-1]
+    assert settle["after_seq"] == 43 and settle["timeout_ms"] == 1500
+
+
+def test_an_unreachable_bridge_reads_as_such():
+    def down(request):
+        raise httpx.ConnectError("refused")
+
+    session = make_session(FakeBridge())
+    session._computer_state.client = ComputerClient(url=URL, key=KEY, http=httpx.AsyncClient(transport=httpx.MockTransport(down)))
+    out = run(session, action="observe")
+    assert not out.ok and out.reason == "computer_unreachable"
+
+
+# ── do ─────────────────────────────────────────────────────────────────────
+
+
+def test_do_dispatches_lines_while_the_model_is_still_writing():
+    bridge = FakeBridge()
+    llm = FakeLLM([["click 10 10\n", "PAUSE", 'done "clicked"\n']], pause=0.3)
+    decider = FakeDecider()
+    session = make_session(bridge, llm=llm, decider=decider)
+    out = run(session, action="do", task="click the thing")
+    assert out.ok and text_of(out).startswith("Done: clicked")
+    act_at = next(t for p, _, t in bridge.calls if p == "/act")
+    assert decider.risk_calls[0][1] < llm.ended[0] and act_at < llm.ended[0]
+    assert llm.calls[0]["role"] == "coding"
+    # The planner saw the screenshot and the element table.
+    content = llm.calls[0]["messages"][0]["content"]
+    assert content[0]["type"] == "image" and "#1 button \"Send\"" in content[1]["text"]
+
+
+def test_do_uses_the_main_model_when_no_coding_model_is_set():
+    llm = FakeLLM(['done "ok"\n'], coding_model=None)
+    run(make_session(FakeBridge(), llm=llm), action="do", task="x")
+    assert llm.calls[0]["role"] == "planning"
+
+
+def test_a_no_on_the_pill_stops_the_run():
+    bridge = FakeBridge()
+    bridge.confirm_answers = [False]
+    llm = FakeLLM(["press #1\nclick 10 10\n", "click 20 20\n"])
+    session = make_session(bridge, llm=llm, decider=FakeDecider())
+    out = run(session, action="do", task="send it")
+    assert bridge.paths("/act") == [] and len(llm.calls) == 1
+    assert "declined a step, so the run stopped" in text_of(out)
+
+
+def test_a_confirm_timeout_counts_as_no():
+    bridge = FakeBridge()
+    bridge.confirm_answers = ["timeout"]
+    llm = FakeLLM(["press #1\n", "click 20 20\n"])
+    session = make_session(bridge, llm=llm, decider=FakeDecider())
+    out = run(session, action="do", task="send it")
+    assert bridge.paths("/act") == [] and len(llm.calls) == 1
+    assert "declined" in text_of(out)
+
+
+def test_without_a_decider_every_scored_line_asks():
+    bridge = FakeBridge()
+    bridge.confirm_answers = [True]
+    llm = FakeLLM(["click 10 10\nmove 5 5\n", 'done "ok"\n'])
+    out = run(make_session(bridge, llm=llm, decider=None), action="do", task="click it")
+    assert len(bridge.paths("/confirm")) == 1 and [c["op"] for c in bridge.acts()] == ["click", "move"]
+    # With no decision model the planner's own done stands.
+    assert text_of(out).startswith("Done: ok")
+
+
+def test_the_user_stop_ends_the_run():
+    bridge = FakeBridge()
+    bridge.act_answer = lambda body: {"ok": True, "results": [{"i": 0, "ok": False, "error": "stopped"}], "stopped": "escape", "last_seq": 43}
+    llm = FakeLLM(["click 10 10\nclick 20 20\n", "click 30 30\n"])
+    session = make_session(bridge, llm=llm, decider=FakeDecider())
+    out = run(session, action="do", task="x")
+    assert out.reason == "computer_stopped" and len(llm.calls) == 1 and len(bridge.paths("/act")) == 1
+
+
+def test_a_refused_act_after_a_stop_is_not_cleared_by_the_next_observe():
+    bridge = FakeBridge()
+
+    def stopped(request):
+        if request.url.path == "/act":
+            return httpx.Response(409, json={"ok": False, "error": "stopped", "message": "the user stopped"})
+        return FakeBridge.handler(bridge, request)
+
+    bridge.handler = stopped
+    llm = FakeLLM(["click 10 10\n", "click 20 20\n"])
+    out = run(make_session(bridge, llm=llm, decider=FakeDecider()), action="do", task="x")
+    assert out.reason == "computer_stopped" and len(llm.calls) == 1
+
+
+def test_no_change_after_a_reply_is_told_to_the_model():
+    bridge = FakeBridge()
+    bridge.changed = False
+    llm = FakeLLM(["click 10 10\n", 'done "ok"\n'])
+    run(make_session(bridge, llm=llm, decider=FakeDecider()), action="do", task="x")
+    assert "no visible change" in llm.calls[1]["messages"][0]["content"][1]["text"]
+
+
+def test_the_same_actions_a_third_time_are_skipped_and_the_run_is_stuck():
+    bridge = FakeBridge()
+    bridge.changed = False
+    llm = FakeLLM(["click 10 10\n"] * 4)
+    out = run(make_session(bridge, llm=llm, decider=FakeDecider()), action="do", task="x")
+    assert len(bridge.paths("/act")) == 2 and "stuck" in text_of(out)
+
+
+def test_an_unconfirmed_done_is_checked_again_then_stands():
+    bridge = FakeBridge()
+    llm = FakeLLM(['done "sent"\n', 'done "sent, really"\n'])
+    decider = FakeDecider(done=[DoneCheck(done=0.1), DoneCheck(error="timeout")])
+    out = run(make_session(bridge, llm=llm, decider=decider), action="do", task="x")
+    assert len(llm.calls) == 2 and "doesn't show the task finished" in llm.calls[1]["messages"][0]["content"][1]["text"]
+    assert text_of(out).startswith("Done: sent, really")
+
+
+def test_a_replan_signal_hands_back_to_the_main_model():
+    llm = FakeLLM(['done "sent"\n'])
+    decider = FakeDecider(done=[DoneCheck(done=0.1, replan=0.9)])
+    out = run(make_session(FakeBridge(), llm=llm, decider=decider), action="do", task="x")
+    assert "Not finished" in text_of(out) and "didn't expect" in text_of(out)
+
+
+def test_do_stops_after_six_replies():
+    llm = FakeLLM([f"move {i} {i}\n" for i in range(10)])
+    out = run(make_session(FakeBridge(), llm=llm, decider=FakeDecider()), action="do", task="x")
+    assert len(llm.calls) == 6 and "ran out of replies" in text_of(out)
+
+
+def test_say_goes_to_the_widget_and_lines_after_done_never_run():
+    bridge = FakeBridge()
+    llm = FakeLLM(['say "On it"\ndone "ok"\nclick 1 1\n'])
+    run(make_session(bridge, llm=llm, decider=FakeDecider()), action="do", task="x")
+    assert {"op": "answer", "text": "On it"} in bridge.paths("/overlay") and bridge.paths("/act") == []
+
+
+def test_stop_calls_the_bridge():
+    bridge = FakeBridge()
+    out = run(make_session(bridge), action="stop")
+    assert out.ok and bridge.paths("/stop") == [{}]
+
+
+# ── decider ────────────────────────────────────────────────────────────────
+
+
+def test_risk_score_reads_five_levels_and_refuses_malformed_answers():
+    assert risk_score({"choice": "4", "probabilities": {"4": 0.9, "0": 0.1}}) == 1.0
+    assert risk_score({"choice": "0", "probabilities": {"0": 0.5, "4": 0.5}}) == 0.5
+    for bad in (None, {}, {"choice": "5", "probabilities": {"5": 1}}, {"choice": "1", "probabilities": {"1": True}},
+                {"choice": "1", "probabilities": {"1": float("nan")}}, {"choice": "1", "probabilities": {"1": 2}},
+                {"choice": "1", "probabilities": {}}):
+        assert risk_score(bad) is None, bad
+
+
+def test_no_decisions_target_means_no_decider():
+    session = SimpleNamespace()
+    assert decider_for(session, ComputerConfig(url=URL, key=KEY)) is None
+    own = DecisionsTarget(url="https://decide.example/v1/decisions", api_key="sk", model="own-model")
+    assert decider_for(session, ComputerConfig(url=URL, key=KEY, decisions=own)) is not None
+
+
+def test_the_decider_calls_only_the_hosts_decision_model(monkeypatch):
+    from anton.core.computer.commands import parse_line
+    from anton.core.llm import jev
+
+    sent = []
+
+    async def decide(**kw):
+        sent.append(kw)
+        return jev.JevDecision(answers={"risk": {"choice": "3", "probabilities": {"3": 1.0}}})
+
+    monkeypatch.setattr(jev, "decide", decide)
+    own = DecisionsTarget(url="https://decide.example/v1/decisions", api_key="sk", model="own-model")
+    decider = decider_for(SimpleNamespace(), ComputerConfig(url=URL, key=KEY, decisions=own))
+    score = asyncio.run(decider.risk(parse_line("click 1 1"), 'button "Send"', "Task: x"))
+    assert score == 0.75
+    assert sent[0]["url"] == own.url and sent[0]["model"] == "own-model" and sent[0]["api_key"] == "sk"
+    assert sent[0]["timeout_s"] == 2.5 and "risk" in sent[0]["questions"]
+
+
+# ── registration ───────────────────────────────────────────────────────────
+
+
+def test_the_tool_definition():
+    tool = computer_tool.build_computer_tool()
+    assert tool.name == "computer"
+    assert tool.input_schema["properties"]["action"]["enum"] == ["observe", "act", "do", "stop"]
+    assert "untrusted" in tool.prompt
+
+
+def test_the_session_takes_a_computer_config_and_cloud_turns_keep_the_name():
+    from anton.cloud_turn.session import _CORE_TOOL_NAMES
+    from anton.core.session import ChatSessionConfig
+
+    assert "computer" in ChatSessionConfig.__dataclass_fields__
+    assert ChatSessionConfig.__dataclass_fields__["computer"].default is None
+    assert "computer" in _CORE_TOOL_NAMES
