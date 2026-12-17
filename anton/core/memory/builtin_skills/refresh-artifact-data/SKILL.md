@@ -18,7 +18,7 @@ Use this procedure for chat and scheduled data refreshes. Use the page editor fo
    undo_refresh = refresh_data(artifact_folder, fresh)
    ```
 
-   Use the folder from step 1 for `artifact_folder`. The helper preserves the existing data key and page code, refreshes derived map and figure data, and writes the page and canonical data file together. It refuses incompatible data and pages with zero or multiple embedded datasets. Report refusals; ask before proposing a rebuild that could change the layout. In a scheduled run nobody can answer: rebuild with `generate_artifact` on the existing slug and say the layout may have changed.
+   Use the folder from step 1 for `artifact_folder`. Pass only the value stored under the page's data key, in the same shape, not `{key: value}`. The helper preserves the existing data key and page code, refreshes derived map and figure data, and writes the page and canonical data file together. It refuses incompatible data and pages with zero or multiple embedded datasets. Report refusals; ask before proposing a rebuild that could change the layout. In a scheduled run nobody can answer: rebuild with `generate_artifact` on the existing slug and say the layout may have changed.
 4. Read the scratchpad’s artifact lint result. If the browser check fails, call `undo_refresh()` in the same scratchpad and report the failure. If no browser check was available, say the page is unverified. On success, report the artifact and the period its new figures cover.
 
 ## A page that holds its figures as text
