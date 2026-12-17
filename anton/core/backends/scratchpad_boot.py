@@ -1827,6 +1827,74 @@ from anton.core.backends.wire import (
 # line would corrupt the parent's line-oriented protocol.
 _wire_lock = threading.Lock()
 
+_STDERR_MAX = 10_000
+
+# The running cell's buffers for bytes written to fd 1 and fd 2; None between cells.
+_fd_bufs: dict = {1: None, 2: None}
+
+
+def _capture_fd(fd: int):
+    """Point `fd` at a pipe a thread reads into the running cell's output.
+    Returns a function that waits until what was written so far has been read."""
+    import codecs
+    import secrets
+
+    read_fd, write_fd = os.pipe()
+    os.dup2(write_fd, fd)
+    os.close(write_fd)
+    mark = b"\0anton-sync-" + secrets.token_hex(8).encode() + b"\0"
+    reached = threading.Event()
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+
+    def emit(data: bytes) -> None:
+        text = decoder.decode(data)
+        buf = _fd_bufs[fd]
+        if text and buf is not None:
+            buf.write(text)
+
+    def pump() -> None:
+        held = b""
+        while True:
+            try:
+                data = os.read(read_fd, 65536)
+            except OSError:
+                return
+            if not data:
+                return
+            data = held + data
+            while mark in data:
+                before, data = data.split(mark, 1)
+                emit(before)
+                reached.set()
+            # Keep back an end that may be the start of the mark.
+            keep = next((n for n in range(min(len(mark) - 1, len(data)), 0, -1) if mark.startswith(data[-n:])), 0)
+            held = data[len(data) - keep:]
+            emit(data[: len(data) - keep])
+
+    threading.Thread(target=pump, daemon=True).start()
+
+    def sync() -> None:
+        reached.clear()
+        try:
+            os.write(fd, mark)
+        except OSError:
+            return
+        reached.wait(2)
+
+    return sync
+
+
+# A program a cell starts with no capture writes to the pad's fd 1 and fd 2.
+# The host drops such lines from its pipe, so they go to the cell's output
+# and the host's pipe moves to a descriptor no child inherits.
+_fd_syncs: tuple = ()
+if sys.platform != "win32":
+    sys.stdout.flush()
+    _real_stdout = open(os.dup(sys.stdout.fileno()), "w", buffering=1 if sys.stdout.line_buffering else -1,
+                        encoding=sys.stdout.encoding, errors=sys.stdout.errors, newline="\n")
+    sys.stdout = sys.__stdout__ = _real_stdout
+    _fd_syncs = (_capture_fd(1), _capture_fd(2))
+
 # Env override exists for tests only; <= 0 disables the heartbeat entirely
 # (restoring pre-heartbeat watchdog behavior). Same guard as SESSION_MAX_BYTES:
 # a malformed override must never stop the scratchpad from booting.
@@ -2256,6 +2324,7 @@ while True:
 
         sys.stdout = out_buf
         sys.stderr = err_buf
+        _fd_bufs[1], _fd_bufs[2] = out_buf, err_buf
         try:
             compiled = compile(code, CELL_FILENAME, "exec")
             exec(compiled, namespace)
@@ -2272,6 +2341,9 @@ while True:
             error = traceback.format_exc()
             stopped_at = cell_stopped_at(_exc.__traceback__, compiled)
         finally:
+            for _sync in _fd_syncs:
+                _sync()
+            _fd_bufs[1] = _fd_bufs[2] = None
             sys.stdout = _real_stdout
             sys.stderr = sys.__stderr__
             _cell_log_handler.buf = None
@@ -2334,9 +2406,13 @@ while True:
             _hb_thread.join(timeout=2)
         _cell_out["buf"] = None
 
+    stderr_val = err_buf.getvalue()
+    if len(stderr_val) > _STDERR_MAX:
+        # More than any reader shows, and one result line has to fit the host's read.
+        stderr_val = stderr_val[: _STDERR_MAX // 2] + "\n... (stderr truncated)\n" + stderr_val[-(_STDERR_MAX // 2):]
     result = {
         "stdout": stdout_val,
-        "stderr": err_buf.getvalue(),
+        "stderr": stderr_val,
         "logs": logs_val,
         "error": error,
         "stopped_at": stopped_at,
