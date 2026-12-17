@@ -705,6 +705,16 @@ def test_format_diff_names_a_summary_section_whose_control_changed():
     assert "No element changed" not in diff
 
 
+def test_format_diff_reports_a_numbered_summary_control_that_went():
+    before = results_page()
+    after = json.loads(json.dumps(before))
+    after["elements"] = [el for el in after["elements"] if el["id"] != 246]
+    diff = format_diff(model(before), model(after))
+    assert diff is not None
+    assert "Removed:" in diff and '[246] checkbox "Превосходно: 9+: 2117 вариантов жилья"' in diff
+    assert "No element changed" not in diff
+
+
 def test_a_page_whose_loading_was_stopped_says_so_in_the_full_page_and_in_both_diffs():
     stopped = model({**hotels({"id": 4, "role": "button", "name": "Sort: rating"}), "stopped": True})
     assert format_page(stopped).split("\n")[:3] == ["URL: https://hotels.example/results", "Title: Results", STOPPED_LINE]

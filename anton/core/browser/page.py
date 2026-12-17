@@ -657,6 +657,8 @@ def _zone_diff(before: Page, page: Page, *, max_text: int) -> str | None:
 
     left = [present[i] for i in seen if i not in shown and i in present and not crossed_edge(seen[i], present[i])]
     gone = [el for el in seen.values() if el.id not in present]
+    # The model may act on a control numbered in a summary block, so it hears when one goes.
+    gone_numbered = [el for side in ("above", "below") for el in was.numbered(side) if el.id not in present]
     changed = [
         (seen[i], el) for i, el in shown.items()
         if i in seen and element_line(_in_full(seen[i])) != element_line(_in_full(el))
@@ -684,16 +686,16 @@ def _zone_diff(before: Page, page: Page, *, max_text: int) -> str | None:
         lines += [_placed_line(el, now.side(el)) for el in added if el.offscreen]
     if left:
         lines += ["Left the view (still on the page):", *(element_line(el) for el in left)]
-    if gone:
+    if gone or gone_numbered:
         heading = "No longer listed:" if before.truncated or page.truncated else "Removed:"
-        lines += [heading, *_gone_lines(before, gone)]
+        lines += [heading, *_gone_lines(before, gone + gone_numbered)]
     if changed:
         lines.append("Changed:")
         for old, new in changed:
             side = now.side(new)
             lines.append(_changed_line(_in_full(old), _in_full(new)) + (f" ({side} the screen)" if side else ""))
     lines += summary
-    if not (added or left or gone or changed or summary):
+    if not (added or left or gone or gone_numbered or changed or summary):
         lines.append("No element changed.")
     text = page.text[:max_text]
     if text and text != before.text[:max_text]:
