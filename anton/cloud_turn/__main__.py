@@ -442,10 +442,12 @@ async def _stream_turn(
                 # tell a consumer whether the text that follows replaces the
                 # answer or adds to it, and dropping either corrupts the answer
                 # in one direction or the other. Both fire at most once per
-                # continuation, so exempting them cannot flood.
+                # continuation, so exempting them cannot flood. `tool_status`
+                # is a browser call's wait status: a few per step, and a dropped
+                # one has no later send, so the user would read a stale wait.
                 always = step_line or phase in (
                     "scratchpad_start", "scratchpad_done", "tool_done",
-                    "continuation", "handback")
+                    "continuation", "handback", "tool_status")
                 now = time.monotonic()
                 if always or now - last_progress_wire >= PROGRESS_WIRE_INTERVAL:
                     if not always:

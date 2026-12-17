@@ -29,6 +29,12 @@ Events written back on stdout (JSONL):
       it took, at most `browser_max_steps`, and only when the request set
       `browser_step_lines`), `phase: "tool_done"` closes
       that step and carries `ok` and `eta_seconds`.
+      `phase: "tool_status"` — what a browser call waits for now, `id` its
+      tool_use id, `message` a code: `opening`, `loading`, `reading`,
+      `choosing`, or empty to clear it. Each one replaces the last, the next
+      `tool_progress` line or `tool_done` clears it, and a consumer keeps
+      none. Never rate limited, and sent only when the request set
+      `browser_step_lines`.
       `phase: "tool_peek"` — the live tail of what a streaming tool is
       writing, each one replacing the last, an empty `message` clearing it —
       does NOT appear on this wire: `ToolRegistry.dispatch_tool` relays it

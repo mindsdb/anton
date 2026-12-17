@@ -156,12 +156,8 @@ class ToolRegistry:
                     continue
                 is_peek = item.kind == "peek"
                 if emitter is not None and (peek_wanted or not is_peek):
-                    await emitter.emit(
-                        StreamTaskProgress(
-                            phase="tool_peek" if is_peek else "tool_progress",
-                            message=item.text, id=tool_call_id,
-                        )
-                    )
+                    phase = "tool_peek" if is_peek else "tool_status" if item.kind == "status" else "tool_progress"
+                    await emitter.emit(StreamTaskProgress(phase=phase, message=item.text, id=tool_call_id))
             else:
                 result = item
         if isinstance(result, ToolOutcome):

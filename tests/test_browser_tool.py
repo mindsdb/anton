@@ -3119,17 +3119,53 @@ def test_a_step_label_for_a_missing_element_or_an_address_shows_no_detail():
 # ── step lines ─────────────────────────────────────────────────────────────
 
 
-async def _lines_of(session, tc_input, *, kind="step"):
-    """The call's lines of ``kind`` through the tool's own handler, and its result."""
+async def _items_of(session, tc_input):
+    """The call's (kind, text) lines through the tool's own handler, and its result."""
     session.browser_step_lines = True
-    lines, result = [], None
+    items, result = [], None
     async for item in browser_tool._browser_with_lines(session, tc_input):
         if isinstance(item, ToolProgress):
-            if item.kind == kind:
-                lines.append(item.text)
+            items.append((item.kind, item.text))
         else:
             result = item
-    return lines, result
+    return items, result
+
+
+async def _lines_of(session, tc_input):
+    items, result = await _items_of(session, tc_input)
+    return [text for kind, text in items if kind == "step"], result
+
+
+async def test_a_run_says_what_it_waits_for_between_its_steps(fake_jev):
+    clicked = {**PAGE, "url": "https://shop.example/s"}
+    session = make_session(FakeHost(pages=[PAGE, clicked]))
+    fake_jev.queue += [jev_answers("click", target="e2"), jev_answers("done")]
+    items, _ = await _items_of(session, {"action": "run", "goal": "search"})
+    assert items == [
+        ("status", "opening"), ("status", "reading"), ("status", "choosing"), ("status", "loading"),
+        ("step", 'click "Search"'), ("status", "choosing"),
+    ]
+
+
+async def test_the_status_clears_before_a_card_waits_on_the_user(fake_jev, elicit_answers):
+    held = make_session(FakeHost(pages=[CHECKOUT]), elicitor=FakeElicitor())
+    elicit_answers.answers.append("cancel")
+    fake_jev.queue.append(jev_answers("click", target="e7"))
+    items, _ = await _items_of(held, {"action": "run", "goal": "buy it"})
+    assert items[-2:] == [("status", "loading"), ("status", "")]
+    risky = make_session(FakeHost(), elicitor=FakeElicitor())
+    elicit_answers.answers.append("cancel")
+    fake_jev.queue.append(jev_answers("click", target="e2", risky=0.9))
+    items, _ = await _items_of(risky, {"action": "run", "goal": "buy it"})
+    assert items[-2:] == [("status", "choosing"), ("status", "")]
+
+
+async def test_the_status_clears_before_a_hand_over(elicit_answers):
+    session = make_session(FakeHost(pages=[PAGE]), elicitor=FakeElicitor())
+    elicit_answers.answers.append("later")
+    await browser_tool.handle_browser(session, {"action": "page"})
+    items, _ = await _items_of(session, {"action": "hand_to_user", "reason": "Please sign in"})
+    assert ("status", "") in items and all(kind == "status" for kind, _ in items)
 
 
 async def test_a_run_sends_one_line_per_step_it_took_in_order_without_typed_text(fake_jev):

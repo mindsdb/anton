@@ -458,6 +458,7 @@ async def _jev(session: "ChatSession", *, jev_state: dict, questions: dict):
     turn, whose pod never holds the model's key). Otherwise Jev on the
     session's MindsHub connection, for either browser, unless Jev is turned
     off. None too once the endpoint refused (403)."""
+    _send_status("choosing")
     if _jev_mode(session) == "off":
         return None
     config = session._browser_config
@@ -619,8 +620,10 @@ async def _ensure_open(session: "ChatSession", url: str | None = None) -> None:
         # The host relaunches the browser on the same profile by itself if it
         # was reaped for idleness, so only a new URL needs a call here.
         if url:
+            _send_status("loading")
             await state.client.act(session_id=state.session_id, step={"action": "navigate", "url": url, "include_page": False})
         return
+    _send_status("opening")
     await state.client.open_session(session_id=state.session_id, url=url)
     state.opened = True
     from anton.core.llm.provider import StreamBrowserSession
@@ -680,6 +683,7 @@ async def _do_open(session: "ChatSession", tc_input: dict) -> str:
     state = _state(session)
     url = tc_input.get("url") or None
     await _ensure_open(session, url)
+    _send_status("reading")
     page = await state.client.page(session_id=state.session_id)
     if url:
         _note_load(state, url, page.url)
@@ -694,6 +698,7 @@ async def _do_open(session: "ChatSession", tc_input: dict) -> str:
 async def _do_page(session: "ChatSession", tc_input: dict) -> str:
     state = _state(session)
     await _ensure_open(session)
+    _send_status("reading")
     page = await state.client.page(session_id=state.session_id)
     return await _unless_human_check(session, page) or _show(state, page, full=True)
 
@@ -1089,6 +1094,12 @@ def _send_line(text: str, kind: str = "step") -> None:
         queue.put_nowait(ToolProgress(text, kind))
 
 
+def _send_status(code: Literal["opening", "loading", "reading", "choosing", ""]) -> None:
+    """What the call waits for now, as a code the host words; "" clears it
+    before the call waits on the user under a row of its own."""
+    _send_line(code, "status")
+
+
 def _label_text(text: str) -> str:
     text = " ".join(text.split())
     if len(text) > _LABEL_NAME_CHARS:
@@ -1250,6 +1261,7 @@ async def _gate(session: "ChatSession", *, state: _BrowserState, body: dict, pag
         approve = "Take this step once"
     else:
         return None
+    _send_status("")
     cause = await ask_approval_card(
         session, _card_prompt(hold=hold, url=page.url, step=_step_words(body, element)),
         approve_detail=approve, cancel_detail="Leave the page as it is", log_label="browser step",
@@ -1309,6 +1321,7 @@ async def _send_step(session: "ChatSession", *, state: _BrowserState, body: dict
     raises as usual."""
     from anton.core.interaction.elicit import AskOption
 
+    _send_status("loading")
     try:
         return await _act_once(state, body)
     except BrowserError as exc:
@@ -1322,6 +1335,7 @@ async def _send_step(session: "ChatSession", *, state: _BrowserState, body: dict
     # With no readable held, a step by position may land on a commit control
     # the tool can't see, so its card says it may commit something.
     hold: Hold = held.kind if held is not None else ("position" if _has_position(body) else "commit")
+    _send_status("")
     choice = await ask_approval_choice(
         session,
         _card_prompt(
@@ -1341,6 +1355,7 @@ async def _send_step(session: "ChatSession", *, state: _BrowserState, body: dict
     if choice.cause is not None:
         state.refused[(page.url, _step_key(body))] = refusal_why(choice.cause)
         return _not_approved(body, refusal_why(choice.cause))
+    _send_status("loading")
     try:
         return await _act_once(state, {**body, "pending_id": refusal.pending_id})
     except BrowserError as exc:
@@ -1354,6 +1369,7 @@ async def _do_act(session: "ChatSession", tc_input: dict) -> str | ToolOutcome:
     body = _step_body(tc_input)
     await _ensure_open(session)
     # The page as it is now, which is what the host would act on.
+    _send_status("reading")
     current = await state.client.page(session_id=state.session_id)
     moved = _moved_element(seen=state.page, current=current, body=body)
     if moved is not None:
@@ -1551,6 +1567,7 @@ async def _hand_over(session: "ChatSession", *, reason: str, wait_for: WaitFor |
     """
     state = _state(session)
     await _ensure_open(session)
+    _send_status("")
     # The card names the page's host, as the browser's own banner does, so
     # a lookalike page can't pass its words off as this site's request.
     # It reads the page the browser shows now: a step or a new tab can land on
@@ -1809,6 +1826,7 @@ async def _do_run(session: "ChatSession", tc_input: dict) -> str:
     min_p = float(_setting(session, "browser_jev_min_p", DEFAULT_MIN_P))
     limit = int(_setting(session, "browser_max_steps", DEFAULT_MAX_STEPS))
     max_steps = max(1, min(int(tc_input.get("max_steps") or limit), limit))
+    _send_status("reading")
     page = await state.client.page(session_id=state.session_id)
     if url:
         _note_load(state, url, page.url)
