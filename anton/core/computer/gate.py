@@ -40,6 +40,12 @@ Six tiers, in this order (contract §4):
    confirms, and so does every such line when the session has no decision
    model. The decider never sees the screen, so the offline word check is a
    floor under its score, and no score removes a floor.
+Link taint (tier 2) guards against accidental and naive leaks: a value
+from the screen pasted into a link, split, dashed or encoded once. It is not
+a defence against a deliberate encoder, which can always reorder or
+re-encode data past a pattern check; that, labels' plain words, prefixes of
+long values and data hidden in the registrable domain are phase-2 work.
+
 6. Typed line: the gate models the line a Return runs (typed text, Backspace,
    home/end and the arrow keys) and checks it whole with tier 1 when Return
    goes down.
@@ -630,28 +636,82 @@ def url_like(text: str) -> bool:
     return bool(_URL_LIKE.match(text.strip()))
 
 
+def compact(text: str) -> str:
+    """``text`` as the taint check compares it: URL-decoded, normalized,
+    lowercased, with every separator dropped, so a value split by dashes,
+    dots, spaces or parameters still reads as one."""
+    return re.sub(r"[^0-9a-z]", "", normalize(unquote_url(text)).casefold())
+
+
+def _decoded_parts(text: str) -> list[str]:
+    """Query values and path segments of 12+ characters, decoded from base64
+    or hex when they decode to printable text: data can hide in either."""
+    import base64
+    import binascii
+
+    out = []
+    for part in re.split(r"[/?&=#.]", unquote_url(text)):
+        if len(part) < 12:
+            continue
+        candidates = []
+        if re.fullmatch(r"[0-9a-fA-F]+", part) and len(part) % 2 == 0:
+            try:
+                candidates.append(binascii.unhexlify(part))
+            except (binascii.Error, ValueError):
+                pass
+        if re.fullmatch(r"[A-Za-z0-9+/_-]+=*", part):
+            padded = part.rstrip("=") + "=" * (-len(part.rstrip("=")) % 4)
+            for decode in (base64.b64decode, base64.urlsafe_b64decode):
+                try:
+                    candidates.append(decode(padded))
+                except (binascii.Error, ValueError):
+                    pass
+        for raw in candidates:
+            try:
+                decoded = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            if decoded.isprintable():
+                out.append(decoded)
+    return out
+
+
 def taint(text: str, *, request: str | None, seen: set[str]) -> str:
     """Why ``text`` (a link, or a line typed into an address bar) may carry
-    data out of the computer, or "". Tainted: a word read off the screen in
-    this run that the user's request doesn't hold, a run of 12+ digits, or a
-    long run that looks like a key or secret. With no request to compare
-    against, any 6+ character word with a digit counts as data too."""
-    plain = normalize(unquote_url(_carried_part(text.strip())))
-    asked = normalize(request or "").lower()
-    for token in _TOKEN.findall(plain):
-        low = token.lower()
-        if low in asked:
-            continue
-        if low in seen:
-            return f"it carries {quote(token[:40])}, read off the screen and not in your request"
-        if request is None and any(ch.isdigit() for ch in token):
-            return f"it carries {quote(token[:40])}, which looks like data"
-    for run in _LONG_DIGITS.findall(plain):
-        if run.lower() not in asked:
-            return "it carries a long number"
-    for run in _SECRETISH.findall(plain):
-        if run.lower() not in asked and any(c.isdigit() for c in run) and any(c.isalpha() for c in run) and _entropy(run) >= 3.5:
-            return "it carries something that looks like a key or token"
+    data out of the computer, or "".
+
+    Only the parts that can carry data count (subdomain, path, query,
+    fragment, user name), compared with separators dropped (``compact``) and
+    also base64- or hex-decoded. Tainted: a word this run read off the screen
+    that the user's request doesn't hold, a run of 12+ digits, or a long run
+    that looks like a key. With no request to compare against, any 6+
+    character word with a digit counts as data too.
+
+    This guards against accidental and naive leaks (a value pasted into a
+    link, split, dashed or encoded once), not a deliberate encoder: a model
+    set on smuggling data out can reorder or re-encode it past any such check.
+    """
+    carried = _carried_part(text.strip())
+    readings = [carried, *_decoded_parts(carried)]
+    asked = compact(request or "")
+    for reading in readings:
+        flat = compact(reading)
+        digits = re.sub(r"\D", "", flat)
+        for token in sorted(seen, key=len, reverse=True):
+            if token in asked:
+                continue
+            if token in flat or (token.isdigit() and token in digits):
+                return f"it carries {quote(token[:40])}, read off the screen and not in your request"
+        if request is None:
+            for token in _TOKEN.findall(normalize(unquote_url(reading))):
+                if any(ch.isdigit() for ch in token) and compact(token) not in asked:
+                    return f"it carries {quote(token[:40])}, which looks like data"
+        for run in re.findall(r"\d{12,}", flat):
+            if run not in asked:
+                return "it carries a long number"
+        for run in _SECRETISH.findall(normalize(unquote_url(reading))):
+            if compact(run) not in asked and any(c.isdigit() for c in run) and any(c.isalpha() for c in run) and _entropy(run) >= 3.5:
+                return "it carries something that looks like a key or token"
     return ""
 
 
@@ -736,6 +796,10 @@ class Gate:
         #: screen (``saw``), for the link taint check.
         self.request: str | None = None
         self.seen: set[str] = set()
+        #: The line each text field held when focus left it (None: unknown),
+        #: by element number, until the next settled screenshot shows the
+        #: fields' real values.
+        self.field_lines: dict[int, str | None] = {}
 
     @property
     def typed_line(self) -> str:
@@ -894,15 +958,18 @@ class Gate:
     def address_check(self, cmd: Command) -> Verdict | None:
         """A Return that loads what the agent typed into an address bar or a
         URL field, or any line that reads as a link: the link taint check."""
-        typed = self.line.typed + (cmd.args["text"] if cmd.verb in TEXT_VERBS else "")
+        own = cmd.args["text"] if cmd.verb in TEXT_VERBS else ""
         focus = self.focus if self.focus_known else None
         name = (focus.name or "").strip().casefold() if focus is not None else ""
         address = focus is not None and (name in ADDRESS_BAR_NAMES or re.search(r"\b(url|address|link|website)\b", name))
-        if not typed.strip() or not (address or url_like(typed)):
-            return None
-        why = taint(typed, request=self.request, seen=self.seen)
-        if why:
-            return Verdict("confirm", f"Return loads {quote(typed.strip()[:300])}: {why}", always=True)
+        # What the agent typed on this line, and the whole field as the gate
+        # knows it: a link typed earlier, left and come back to, still counts.
+        for line in dict.fromkeys((self.line.typed + own, self.line.text + own)):
+            if not line.strip() or not (address or url_like(line)):
+                continue
+            why = taint(line, request=self.request, seen=self.seen)
+            if why:
+                return Verdict("confirm", f"Return loads {quote(line.strip()[:300])}: {why}", always=True)
         return None
 
     # -- tier 5 --
@@ -1075,10 +1142,18 @@ class Gate:
             if in_field and field.n == before.n and cmd.verb == "click":
                 self.line.unknown = True  # a caret move inside the field
             elif not (in_field and field.n == before.n):
-                value = field.value or ""
-                self.line.reset(value)
-                # The bridge caps values at 60 characters: a full-length one may be cut off.
-                self.line.unknown = len(value) >= 60
+                if in_field:
+                    self.field_lines[before.n] = None if self.line.unknown else self.line.text
+                if field.n in self.field_lines:
+                    # Back to a field this reply typed into: it holds that text.
+                    kept = self.field_lines[field.n]
+                    self.line.reset(kept or "")
+                    self.line.unknown = kept is None
+                else:
+                    value = field.value or ""
+                    self.line.reset(value)
+                    # The bridge caps values at 60 characters: a full-length one may be cut off.
+                    self.line.unknown = len(value) >= 60
             return
         if cmd.verb == "el_press" or "menu" in role(hit[-1] if hit else cmd.element or Element(n=0, role="", x=0, y=0)):
             if in_field or self.line.text or self.line.unknown:
@@ -1095,6 +1170,7 @@ class Gate:
         if settled:
             self.table_stale = False
             self.app_uncertain = False
+            self.field_lines = {}
 
     def _track_line(self, cmd: Command) -> None:
         line = self.line

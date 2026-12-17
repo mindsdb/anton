@@ -223,14 +223,10 @@ def _begin(state: _ComputerState, request: str | None) -> None:
 
 
 def _turn_request(session: "ChatSession") -> str | None:
-    """The user's message this turn, or None when it can't be found."""
-    from anton.core.browser.tool import _last_exchange
-
-    try:
-        request = _last_exchange(session)[0]
-    except Exception:
-        return None
-    return request or None
+    """The user's own message this turn, as the session recorded it when the
+    turn started; None (the strict link check) when there is none."""
+    text = getattr(session, "_turn_user_text", None)
+    return text.strip() or None if isinstance(text, str) else None
 
 
 async def _stopped(state: _ComputerState, reason: str, *, history: list[str] | None = None, obs: Observation | None = None) -> ToolOutcome:
