@@ -621,6 +621,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         # disposed of its launch descriptors, including subprocess creation.
         self._pending_starts: set[asyncio.Future[object]] = set()
         self._proc: asyncio.subprocess.Process | None = None
+        self._stderr_drain: asyncio.Task | None = None
         # The code of the cell the process runs now, which a cancel records
         # as the cell it stopped; None between cells.
         self._running_code: str | None = None
@@ -1600,7 +1601,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         async def spawn() -> asyncio.subprocess.Process:
             if policy is None:
                 cell_argv, cell_env = self._confined(argv, env)
-                return await asyncio.create_subprocess_exec(
+                proc = await asyncio.create_subprocess_exec(
                     *cell_argv,
                     stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.PIPE,
@@ -1609,6 +1610,8 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                     cwd=proc_cwd,
                     start_new_session=(sys.platform != "win32"),
                 )
+                self._drain_stderr(proc)
+                return proc
             launch: SandboxedSpawn | None = None
             launch_lock = threading.Lock()
             launch_abandoned = False
@@ -1649,6 +1652,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                     launch.close()
             self._release_cell_launch()
             self._cell_launch = launch
+            self._drain_stderr(proc)
             return proc
 
         if policy is not None:
@@ -2571,7 +2575,28 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                 self._installed_packages.add(p.lower())
             return output
 
+    def _drain_stderr(self, proc: asyncio.subprocess.Process) -> None:
+        """Read and drop the pad's stderr, so a program a cell starts can't
+        fill the pipe and block on its next write."""
+        stream = getattr(proc, "stderr", None)
+        if stream is None:
+            return
+
+        async def drain() -> None:
+            try:
+                while await stream.read(65536):
+                    pass
+            except (OSError, ValueError):
+                pass
+
+        if self._stderr_drain is not None:
+            self._stderr_drain.cancel()
+        self._stderr_drain = asyncio.create_task(drain())
+
     async def _stop_process(self) -> None:
+        if self._stderr_drain is not None:
+            self._stderr_drain.cancel()
+            self._stderr_drain = None
         if self._proc is not None and self._proc.returncode is None:
             try:
                 self._kill_tree()
