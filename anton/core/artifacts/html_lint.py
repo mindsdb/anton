@@ -301,7 +301,9 @@ def page_check_exists(*, sandboxed: bool) -> bool:
     """Whether this deployment has any browser to check a page with: the
     render-check service, or a configured local browser where agent code runs
     unlocked. A configured browser that fails still counts: that failure is
-    news, while a deployment with neither (the cloud pod) has nothing to say."""
+    news, while a deployment with neither (the cloud pod) has nothing to say.
+    So it reads the setting, where `verifiers.browser_can_load` asks whether a
+    load will start and needs the browser found."""
     if render_check.configured_url() is not None:
         return True
     return not sandboxed and bool(os.environ.get(BROWSER_ENV_VAR))

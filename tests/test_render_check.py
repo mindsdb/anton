@@ -1588,24 +1588,31 @@ async def test_an_unverified_page_lets_the_agent_fix_what_the_check_still_found(
     assert "otherwise act only on problems the user actually reports" in instruction
 
 
-async def test_a_page_on_a_deployment_with_no_browser_check_is_not_called_unverified(tmp_path, monkeypatch):
+@pytest.mark.parametrize("skipped", [
+    "browser load of the page: no headless browser configured (ANTON_HTML_LINT_BROWSER unset)",
+    "no headless browser configured (ANTON_HTML_LINT_BROWSER unset)",
+])
+async def test_a_page_on_a_deployment_with_no_browser_check_is_not_called_unverified(
+    tmp_path, monkeypatch, skipped
+):
     """With no render-check service and no browser (the cloud pod) every page
     is unchecked, so telling the user each one may not display correctly is a
-    false alarm. The agent still never calls the page tested."""
+    false alarm. The generator's skip line, prefixed or bare, is dropped so
+    the agent has nothing to relay; other skipped checks stay. The agent
+    still never calls the page tested."""
     monkeypatch.delenv("ANTON_RENDER_CHECK_URL", raising=False)
     monkeypatch.delenv("ANTON_HTML_LINT_BROWSER", raising=False)
     _, out = await _handler_result(tmp_path, monkeypatch, {
         "status": "generated", "files_written": ["index.html"], "warnings": [],
-        "checks_skipped": [
-            "browser load of the page: no headless browser configured (ANTON_HTML_LINT_BROWSER unset)"
-        ],
+        "checks_skipped": [skipped, "deck fit: the page could not be rewritten"],
         "verified_in_browser": False,
     })
-    instruction = json.loads(out.content)["instruction"]
+    payload = json.loads(out.content)
+    instruction = payload["instruction"]
     assert "unverified in a browser" not in instruction
     assert "Do not tell the user the page is unverified or may not display correctly" in instruction
     assert "never say it works, was tested or renders correctly" in instruction
-    assert "leave out the `checks_skipped` line about the browser load" in instruction
+    assert payload["checks_skipped"] == ["deck fit: the page could not be rewritten"]
 
 
 async def test_a_configured_browser_that_failed_still_makes_the_agent_say_unverified(tmp_path, monkeypatch):
@@ -2146,7 +2153,8 @@ def test_the_record_keeps_each_pages_latest_check(tmp_path):
     tool_handlers.record_page_checks(SimpleNamespace(), checks={key("a", "index.html"): "failed"})
 
 
-def test_page_lines_name_each_artifact_with_a_page_that_did_not_pass(tmp_path):
+def test_page_lines_name_each_artifact_with_a_page_that_did_not_pass(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANTON_RENDER_CHECK_URL", "http://render-check:8000")
     store = ArtifactStore(tmp_path / "artifacts")
     shipped = store.create(name="Shipments map", description="d", type="html-app").slug
     broken = store.create(name="Sales globe", description="d", type="html-app").slug
@@ -2161,6 +2169,21 @@ def test_page_lines_name_each_artifact_with_a_page_that_did_not_pass(tmp_path):
         "“Shipments map” was not verified in a browser, so it may not display correctly in the preview.",
         "“Sales globe” failed the browser check, so it may not display correctly in the preview.",
     ]
+
+
+def test_page_lines_say_nothing_of_an_unverified_page_with_no_browser_check(tmp_path, monkeypatch):
+    """A sandboxed host with no render-check service checks no page: the
+    agent is told to keep quiet about it, and the end lines agree."""
+    monkeypatch.delenv("ANTON_RENDER_CHECK_URL", raising=False)
+    store = ArtifactStore(tmp_path / "artifacts")
+    shipped = store.create(name="Shipments map", description="d", type="html-app").slug
+    broken = store.create(name="Sales globe", description="d", type="html-app").slug
+    key = tool_handlers.PageKey
+    lines = tool_handlers.page_check_lines(store, checks={
+        key(shipped, "index.html"): "unverified",
+        key(broken, "index.html"): "failed",
+    })
+    assert lines == ["“Sales globe” failed the browser check, so it may not display correctly in the preview."]
 
 
 def test_a_later_pass_of_another_page_keeps_the_failed_one(service, tmp_path):

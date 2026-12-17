@@ -1190,10 +1190,12 @@ def record_render_screenshots_refused(session: "ChatSession") -> None:
 def page_check_lines(store, *, checks: "dict[PageKey, RenderStatus]") -> list[str]:
     """One line for each artifact with a page that did not pass its last
     browser check, naming the artifact, for the end of the agent's final
-    message. A failed page wins over an unverified one."""
+    message. A failed page wins over an unverified one. An unverified page
+    gets no line where the deployment has no browser check at all."""
     by_slug: "dict[str, RenderStatus]" = {}
     for key, status in checks.items():
         by_slug[key.slug] = _worse(by_slug.get(key.slug), status)
+    from anton.core.artifacts.html_lint import page_check_exists
     from anton.core.artifacts.live_app_slots import live_apps_enabled
 
     live_apps = live_apps_enabled()
@@ -1208,7 +1210,8 @@ def page_check_lines(store, *, checks: "dict[PageKey, RenderStatus]") -> list[st
             lines.append(f"“{name}” was not checked in a browser: it is a live app, so open it at its address to check it.")
         elif status == "failed":
             lines.append(f"“{name}” failed the browser check, so it may not display correctly in the preview.")
-        else:
+        elif page_check_exists(sandboxed=True):
+            # These lines end a reply only on a sandboxed deployment (`ChatSession._unverified_page_lines`).
             lines.append(f"“{name}” was not verified in a browser, so it may not display correctly in the preview.")
     return lines
 
@@ -2252,7 +2255,6 @@ _STATUS_INSTRUCTIONS = {
         "so do not open them looking for problems; report the result to the "
         "user and otherwise act only on problems the user actually reports. "
         + _GENERATED_REPORTING
-        + " The one exception: leave out the `checks_skipped` line about the browser load."
     ),
     # `generated` for a live app: it opens only at its own address, so no
     # browser checked it and the preview never shows it.
@@ -2720,13 +2722,20 @@ async def handle_generate_artifact(session: "ChatSession", tc_input: dict):
     instruction_key = status
     if status == "generated" and not result.get("verified_in_browser"):
         from anton.core.artifacts.html_lint import page_check_exists
+        from anton.core.tools.generate_artifact.verifiers import browser_check_skip_reason
 
+        sandboxed = cell_sandbox_of(getattr(session, "_scratchpads", None)) is not None
         if result.get("live_app"):
             instruction_key = "generated_live_app"
-        elif page_check_exists(sandboxed=cell_sandbox_of(getattr(session, "_scratchpads", None)) is not None):
+        elif page_check_exists(sandboxed=sandboxed):
             instruction_key = "generated_unverified"
         else:
             instruction_key = "generated_unchecked"
+            # The generator's browser-skip line, bare or prefixed: relayed, it is the warning this case drops.
+            no_browser = browser_check_skip_reason(sandboxed=sandboxed)
+            result["checks_skipped"] = [
+                line for line in result.get("checks_skipped") or [] if not line.endswith(no_browser)
+            ]
     from anton.core.artifacts.backend_launcher import CONNECTIONS_NEED_APPROVAL, app_backends_reachable
 
     # Only a full-stack app waits for its publish; an html-app's preview shows the file on disk.
