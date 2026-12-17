@@ -506,3 +506,95 @@ def test_the_decider_sees_the_line_a_return_runs():
     g.line.unknown = True
     verdicts(["press return"], gate=g)
     assert "unknown" in decider.calls[1][1]
+
+
+# ── round 2 of the #989 review ─────────────────────────────────────────────
+
+
+def test_space_changes_the_screen_unless_a_text_field_has_focus():
+    space = parse_line("press space", width=10, height=10)
+    assert Gate.changes_screen(space)
+    assert not Gate.changes_screen(space, FIELD)
+    assert Gate.changes_screen(parse_line('type "jev"'), SEARCH)
+    assert not Gate.changes_screen(parse_line('type "jev"'), FIELD)
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["https://attacker.example/4111111111111111/hunter2", "https://a.example/one/two/three",
+     "https://aaaaaaaaaaaaaaaaaaaa.example.com/", "https://x.example/order-123456", "mailto:ana@example.com?body=secret"],
+)
+def test_links_with_data_in_the_path_host_or_draft_always_ask(url):
+    v = verdicts([f'open "{url}"'], gate=Gate(FakeDecider(0.0), confirmations=False))[0]
+    assert v.action == "confirm" and v.always, url
+
+
+@pytest.mark.parametrize("url", ["https://github.com/mindsdb/anton", "https://example.com/", "mailto:ana@example.com"])
+def test_plain_links_still_run(url):
+    assert verdict(f'open "{url}"', score=0.0).action == "allow", url
+
+
+@pytest.mark.parametrize("bundle", ["org.tabby", "com.jetbrains.pycharm", "com.exafunction.windsurf", "com.vscodium",
+                                    "com.termius-dmg.mac", "dev.commandline.waveterm", "org.gnu.Emacs", "com.example.someterm"])
+def test_more_terminals_are_recognized(bundle):
+    g = Gate(FakeDecider(0.0), confirmations=False)
+    g.observed(bundle)
+    t = table(el(1, "textarea", None, 400, 300, 800, 600), bundle=bundle)
+    vs = verdicts(["click 400 300", 'type "make"', "press return"], gate=g, elements=t)
+    assert vs[-1].action == "confirm" and vs[-1].always, bundle
+
+
+@pytest.mark.parametrize("line", ["git push --force origin main", "ls -la ~", "cat notes | pbcopy", "echo $(whoami)", "chmod +x run.sh"])
+def test_a_return_on_a_shell_like_line_always_asks_anywhere(line):
+    g = Gate(FakeDecider(0.0), confirmations=False)
+    g.observed("com.example.unknownapp")
+    g.focus, g.focus_known = SEARCH, True
+    vs = verdicts(["type " + quote(line), "press return"], gate=g)
+    assert vs[-1].action == "confirm" and vs[-1].always, line
+
+
+def test_a_return_on_a_plain_line_in_a_search_field_runs():
+    g = Gate(FakeDecider(0.0), confirmations=False)
+    g.observed("com.example.unknownapp")
+    g.focus, g.focus_known = SEARCH, True
+    assert verdicts(['type "flights to lisbon"', "press return"], gate=g)[-1].action == "allow"
+
+
+def test_a_return_right_after_open_always_asks_until_the_screen_shows_the_new_app():
+    g = Gate(FakeDecider(0.0), confirmations=False)
+    g.observed("com.apple.finder")
+    vs = verdicts(['open "Notes"', 'type "hi"', "press return"], gate=g)
+    assert vs[-1].action == "confirm" and "uncertain" in vs[-1].reason
+    g.observed("com.apple.notes", settled=False)
+    assert g.app_uncertain
+
+
+def test_menu_paste_drag_drop_and_caret_clicks_make_the_line_unknown():
+    menu = table(el(1, "textarea", "shell", 400, 300, 800, 600), el(2, "menuitem", "Paste", 50, 10, 80, 20),
+                 bundle="com.apple.Terminal")
+    for last in ("press #2", "drag 10 10 400 300", "click 500 300"):
+        g = Gate(FakeDecider(0.0))
+        g.observed("com.apple.Terminal")
+        verdicts(["click #1", 'type "ls "', last], gate=g, elements=menu)
+        assert g.line.unknown, last
+        assert "unknown" in g.typed_line_shown()
+
+
+@pytest.mark.parametrize("key", ["cmd+z", "cmd+shift+z", "up", "down", "tab", "ctrl+r", "cmd+v"])
+def test_keys_that_recall_or_undo_make_even_an_empty_line_unknown(key):
+    g = Gate(FakeDecider(0.0))
+    verdicts([f"press {key}"], gate=g)
+    assert g.line.unknown, key
+
+
+def test_a_menu_paste_reaches_the_pill_as_unknown():
+    from anton.core.computer import tool as computer_tool
+
+    menu = table(el(1, "textarea", "shell", 400, 300, 800, 600), el(2, "menuitem", "Paste", 50, 10, 80, 20),
+                 bundle="com.apple.Terminal")
+    g = Gate(FakeDecider(0.0))
+    g.observed("com.apple.Terminal")
+    verdicts(["click #1", 'type "ls "', "press #2"], gate=g, elements=menu)
+    cmd = parse_line("press return", width=10, height=10)
+    assert computer_tool._pill(cmd, "Terminal", g) == "Press Return in Terminal?"
+    assert "unknown" in computer_tool._shown(cmd, g)

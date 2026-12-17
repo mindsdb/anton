@@ -15,15 +15,19 @@ Six tiers, in this order (contract §4):
 2. Always confirm, even with confirmations off: quit, close and delete
    shortcuts, send shortcuts (cmd+return, cmd+shift+d), multi-line text,
    typing a command that starts another agent (anton, cowork, claude,
-   codex), opening a link that carries data (a query, a data fragment, a
-   user name), Return in any form in a terminal (Terminal, iTerm2, Ghostty,
-   Warp, kitty, Alacritty, WezTerm, Hyper, or an editor's terminal), and
-   Return on a line the gate can't read (edited or pasted into).
+   codex), opening a link with anything beyond a scheme, a host and a short
+   path (or a mailto draft with a subject or body), and Return in any form
+   when it may run a command: in a terminal (by bundle, any bundle with
+   "term", an editor's or IDE's terminal), on a line that reads like a shell
+   command anywhere, right after an ``open`` before the screen shows the
+   new app, or on a line the gate can't read (pasted, recalled, undone,
+   clicked into).
 3. Name floor: the element a line lands on, by its name or the dialog it
    sits in, reads as send, delete, pay, buy, sign in, unsubscribe… in any of
    the listed languages. A button that backs out of the dialog (Cancel, No)
    is exempt from the dialog rule. A click by position after a line that
-   may have changed the screen, before a new element table, asks too.
+   may have changed the screen asks too, until an element table read after
+   a changed frame describes the screen again.
 4. Focus floor: Return in any form (Return, ctrl+m, ctrl+j) or Space when
    the focused element is unknown, or Return in a text field where it may
    send. Clicking anything but a text field leaves the focus unknown: the
@@ -509,16 +513,57 @@ def destroys(text: str) -> bool:
 # ── terminals ──────────────────────────────────────────────────────────────
 
 #: Terminal apps, by bundle id (lowercase): Return there runs a command line.
+#: Any bundle id with "term" in it counts too (iTerm, Termius, Wave's
+#: waveterm, …). The list is a first line only: a Return that runs a line
+#: that looks like a shell command always asks wherever it is (``shell_like``).
 TERMINAL_BUNDLES = frozenset({
     "com.apple.terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty", "dev.warp.warp-stable", "dev.warp.warp",
     "net.kovidgoyal.kitty", "org.alacritty", "io.alacritty", "com.github.wez.wezterm", "co.zeit.hyper",
+    "org.tabby", "com.termius-dmg.mac", "com.termius.mac", "com.raphaelamorim.rio", "dev.commandline.waveterm",
 })
 #: Editors with a built-in terminal: there, an element that reads like a
-#: terminal, or one the gate can't see, counts as a terminal.
+#: terminal, or one the gate can't see, counts as a terminal. JetBrains IDEs
+#: count by prefix.
 TERMINAL_EDITOR_BUNDLES = frozenset({
     "com.microsoft.vscode", "com.microsoft.vscodeinsiders", "com.todesktop.230313mzl4w4u92", "dev.zed.zed",
-    "dev.zed.zed-preview", "com.visualstudio.code.oss",
+    "dev.zed.zed-preview", "com.visualstudio.code.oss", "com.vscodium", "com.exafunction.windsurf",
+    "org.gnu.emacs", "org.gnu.aquamacs",
 })
+TERMINAL_EDITOR_PREFIXES = ("com.jetbrains.", "com.google.android.studio")
+
+
+def terminal_bundle(bundle: str | None) -> bool:
+    b = (bundle or "").lower()
+    return b in TERMINAL_BUNDLES or "term" in b
+
+
+def terminal_editor_bundle(bundle: str | None) -> bool:
+    b = (bundle or "").lower()
+    return b in TERMINAL_EDITOR_BUNDLES or b.startswith(TERMINAL_EDITOR_PREFIXES)
+
+
+#: A line that reads like a shell command: shell operators, or a command word
+#: that runs things, or a first word followed by flags or a path.
+_SHELL_META = re.compile(r"\|\||&&|\||;|>|<|\$\(|`")
+_SHELL_WORDS = frozenset({
+    "sudo", "git", "curl", "wget", "rm", "mv", "cp", "chmod", "chown", "ssh", "scp", "docker", "kubectl", "npm",
+    "npx", "pnpm", "yarn", "pip", "pip3", "brew", "python", "python3", "node", "bash", "sh", "zsh", "eval",
+    "exec", "source", "kill", "killall", "launchctl", "defaults", "osascript", "open", "dd", "diskutil", "make",
+    "cargo", "go", "terraform", "aws", "gcloud", "az", "psql", "mysql", "redis-cli", "uv", "uvx", "pipx",
+})
+
+
+def shell_like(line: str) -> bool:
+    text = line.strip()
+    if not text:
+        return False
+    if _SHELL_META.search(text):
+        return True
+    words = text.split()
+    first = words[0].lower().lstrip("\\")
+    if first.rsplit("/", 1)[-1] in _SHELL_WORDS or first.startswith(("/", "./", "../", "~/")):
+        return True
+    return any(re.match(r"^(?:--?[A-Za-z]|/|~/|\./|\.\./)", w) for w in words[1:3])
 
 
 def terminal_like(el: Element | None) -> bool:
@@ -531,8 +576,19 @@ def terminal_like(el: Element | None) -> bool:
 # ── open: links that carry data out ────────────────────────────────────────
 
 
+#: A link is plain when it is a scheme, a host and a short path: at most
+#: this many path segments, each shorter than this, and no long digit run.
+_MAX_SEGMENTS = 2
+_LONG_PART = 16
+
+
 def link_carries_data(target: str) -> str:
-    """Why opening ``target`` may send screen data out in the link, or ""."""
+    """Why opening ``target`` may send screen data out in the link, or "".
+    Anything beyond a scheme, a host and a short path counts: a query, a
+    data fragment, a user name, a long or numbered path, a long subdomain;
+    and a mailto draft with a subject or a body."""
+    if re.match(r"(?i)^mailto:", target):
+        return "the mail draft carries a subject or body" if "?" in target else ""
     if not re.match(r"(?i)^https?:", target):
         return ""
     try:
@@ -546,6 +602,12 @@ def link_carries_data(target: str) -> str:
     fragment = url.fragment
     if fragment and (len(fragment) > 32 or re.search(r"[=&]|\d{6,}", fragment)):
         return "the link carries data in its fragment"
+    host = url.hostname or ""
+    if any(len(label) >= _LONG_PART for label in host.split(".")) or re.search(r"\d{6,}", host):
+        return "the link carries data in its host name"
+    segments = [seg for seg in url.path.split("/") if seg]
+    if len(segments) > _MAX_SEGMENTS or any(len(seg) >= _LONG_PART or re.search(r"\d{6,}", seg) for seg in segments):
+        return "the link carries data in its path"
     return ""
 
 
@@ -559,6 +621,10 @@ _STEP_LEFT = ({"left"}, {"ctrl", "b"})
 _STEP_RIGHT = ({"right"}, {"ctrl", "f"})
 #: Keys that change nothing on the line.
 _LINE_NEUTRAL = ({"shift"}, {"escape"}, set())
+#: Keys that put text on the line the gate can't see, even on an empty line:
+#: undo and redo, history recall and search, completion, paste.
+_LINE_UNKNOWABLE = ({"cmd", "z"}, {"cmd", "shift", "z"}, {"up"}, {"down"}, {"tab"}, {"ctrl", "r"}, {"cmd", "v"},
+                    {"ctrl", "p"}, {"ctrl", "n"}, {"ctrl", "y"})
 
 
 @dataclass
@@ -607,6 +673,9 @@ class Gate:
         #: A line that may have changed the screen ran since the element
         #: table was read: positions in it may point at something else now.
         self.table_stale = False
+        #: An ``open`` ran since the last observe: the frontmost app the gate
+        #: knows may not be the one in front now.
+        self.app_uncertain = False
 
     @property
     def typed_line(self) -> str:
@@ -713,19 +782,29 @@ class Gate:
         return ""
 
     def in_terminal(self) -> bool:
-        bundle = (self.bundle or "").lower()
-        if bundle in TERMINAL_BUNDLES:
+        if terminal_bundle(self.bundle):
             return True
         focus = self.focus if self.focus_known else None
-        if bundle in TERMINAL_EDITOR_BUNDLES and focus is None:
+        if terminal_editor_bundle(self.bundle) and focus is None:
             return True
         return terminal_like(focus)
 
     def terminal_check(self, cmd: Command) -> Verdict | None:
-        """Return in a terminal always asks: it runs whatever the line holds."""
-        if self.enters_line(cmd) and self.in_terminal():
-            return Verdict("confirm", f"Return runs a command in a terminal: {self.typed_line_shown()}", always=True)
-        return None
+        """Return always asks in a terminal, on a line that reads like a shell
+        command wherever it is, and while the app in front is uncertain (an
+        ``open`` ran since the last screenshot): it runs whatever the line holds."""
+        if not self.enters_line(cmd):
+            return None
+        typed = self.line.text + (cmd.args["text"] if cmd.verb in TEXT_VERBS else "")
+        if self.in_terminal():
+            where = "in a terminal"
+        elif shell_like(typed):
+            where = "on a line that reads like a shell command"
+        elif self.app_uncertain:
+            where = "while the app in front is uncertain (an app was just opened)"
+        else:
+            return None
+        return Verdict("confirm", f"Return runs a command {where}: {self.typed_line_shown()}", always=True)
 
     # -- tier 5 --
 
@@ -835,19 +914,40 @@ class Gate:
         return v
 
     @staticmethod
-    def changes_screen(cmd: Command) -> bool:
+    def changes_screen(cmd: Command, focus: Element | None = None) -> bool:
         """Whether a line may change what is on screen, so the element table
-        read before it may no longer describe the screen. Plain typing keys don't."""
+        read before it may no longer describe the screen. ``focus`` is the
+        focused element when known. Plain typing keys into a known text field
+        don't; Space presses a focused button, so it counts unless the focus
+        is a known text field; typing into a search or combo field shows
+        results or a list, so it counts."""
         if cmd.verb in ("click", "drag", "scroll", "open", "el_press"):
             return True
+        field = focus is not None and role(focus) in TEXT_INPUT_ROLES
         if cmd.verb == "press":
             keys = keys_of(cmd) - {"shift"}
+            if keys == {"space"}:
+                return not field
             return not (len(keys) == 1 and (next(iter(keys)) in _TYPING_KEYS))
+        if cmd.verb in TEXT_VERBS:
+            target = cmd.element if cmd.verb == "el_type" else focus
+            return target is None or role(target) in {"searchfield", "combobox"}
         return False
 
     def ran(self, cmd: Command, elements: Elements | None = None) -> None:
         """Note what a line that ran (or that the user approved) did to the
         focus, the typed line and the element table."""
+        focus_before = self.focus if self.focus_known else None
+        if self.changes_screen(cmd, focus_before):
+            self.table_stale = True
+        if cmd.verb in ("click", "drag", "el_press") and (
+            (focus_before is not None and role(focus_before) in TEXT_INPUT_ROLES) or self.line.text or self.line.unknown
+        ):
+            # A click can paste from a menu, drop text, or move the caret: the
+            # line the gate knows is no longer what Return would run.
+            self.line.unknown = True
+        if cmd.verb == "open":
+            self.app_uncertain = True
         if cmd.verb in ("el_focus", "el_type") and cmd.element is not None:
             self.focus, self.focus_known = cmd.element, True
         elif cmd.verb in ("el_press", "click", "drag"):
@@ -858,16 +958,19 @@ class Gate:
             self.focus, self.focus_known = field, field is not None
         elif cmd.verb == "open" or (cmd.verb == "press" and keys_of(cmd) - {"shift", "space", "delete"} - _CHAR_KEYS):
             self.focus, self.focus_known = None, False
-        if self.changes_screen(cmd):
-            self.table_stale = True
         self._track_line(cmd)
 
-    def observed(self, bundle: str | None) -> None:
-        """A new screenshot and element table: the frontmost app may have changed."""
+    def observed(self, bundle: str | None, *, settled: bool = True) -> None:
+        """A new screenshot and element table: the frontmost app may have
+        changed. ``settled`` False: the screen showed no change yet after a
+        line that may change it (a sheet can animate in late), so the table
+        stays stale and the app in front stays uncertain."""
         if bundle != self.bundle:
             self.focus, self.focus_known = None, False
         self.bundle = bundle
-        self.table_stale = False
+        if settled:
+            self.table_stale = False
+            self.app_uncertain = False
 
     def _track_line(self, cmd: Command) -> None:
         line = self.line
@@ -909,7 +1012,7 @@ class Gate:
             line.insert(ch.upper() if "shift" in keys else ch)
         elif keys in _LINE_NEUTRAL:
             pass
-        elif {"cmd", "v"} <= keys or line.text or line.unknown:
+        elif keys in _LINE_UNKNOWABLE or {"cmd", "v"} <= keys or line.text or line.unknown:
             # A paste, a word delete, history recall, completion, a jump by
             # word: the line now holds text the gate can't follow.
             line.unknown = True
