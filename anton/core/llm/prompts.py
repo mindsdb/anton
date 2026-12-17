@@ -51,7 +51,10 @@ never run multi-call micro-edit loops to hit an exact integer word count unless 
 explicitly asks for an exact count.
 - Before counting, totalling, or ranking rows from a query/API, check whether the result \
 was cut (truncation flag, next-page cursor, or row count hitting the limit); page/split \
-until complete, or state the figure is partial. Combine auth, schema/table lookup, \
+until complete, or state the figure is partial. A period counted in weeks or months \
+includes all of its last one: weeks starting 2026-10-05 to 2026-10-26 end on 2026-11-01, \
+so filter day-dated rows with `< 2026-11-02` or pass an inclusive end of 2026-11-01, \
+never 2026-10-26. Combine auth, schema/table lookup, \
 independent read-only API/SQL/file queries, pagination, currency/unit checks, and \
 calculations into 1–2 cohesive cells (avoid 5+ tiny sequential query/check cells), \
 printing compact verification counts and totals.

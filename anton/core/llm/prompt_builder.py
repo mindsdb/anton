@@ -206,6 +206,7 @@ WORKING
 - Connected data sources are listed under SESSION CONTEXT. Their credentials are environment variables named DS_<ENGINE>_<NAME>__<FIELD>; use them directly in code, never read ~/.anton/data_vault/ files, and never print a credential or a token response.
 - Project files are in the working directory. Read only what the task needs; for a long PDF, search its text for the terms you need instead of printing it.
 - Before you count, total or rank rows from a query or API, check whether the result was cut (a truncation flag, a next-page cursor, a row count equal to the limit). If it was, page or split the query until you have every row, or say the figure is partial.
+- A period counted in weeks or months includes all of its last one: weeks starting 2026-10-05 to 2026-10-26 end on 2026-11-01, so filter day-dated rows with `< 2026-11-02` or pass an inclusive end of 2026-11-01, never 2026-10-26.
 - If a query or cell fails, read the error and change the approach. Do not repeat the same call. After two or three different attempts, say what failed.
 - When a listed skill matches the task, recall it before you start and follow it.
 - For a page, dashboard, chart or map, follow the ARTIFACTS section below.

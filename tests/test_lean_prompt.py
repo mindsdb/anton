@@ -43,6 +43,14 @@ async def test_a_lean_session_keeps_every_tool_and_schema_with_shorter_texts(mak
     assert len(await lean._build_system_prompt("hi")) < len(await full._build_system_prompt("hi"))
 
 
+@pytest.mark.parametrize("lean", [False, True])
+@pytest.mark.parametrize("act_first", [False, True])
+def test_the_prompt_runs_a_period_through_the_end_of_its_last_week(lean, act_first):
+    prompt = _build(lean=lean, act_first=act_first)
+    assert "A period counted in weeks or months includes all of its last one" in prompt
+    assert "end on 2026-11-01" in prompt
+
+
 def test_a_session_without_settings_keeps_the_full_texts(make_session):
     session = make_session()
     assert not session._lean_prompt_enabled()
