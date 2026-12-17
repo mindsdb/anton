@@ -1238,6 +1238,40 @@ async def test_a_step_that_opens_a_tab_switches_to_it_and_says_so(step):
     assert [t["id"] for t in host.tabs] == ["t1", "t2"]
 
 
+@pytest.mark.parametrize("failing", ["tabs", "activate"])
+async def test_a_click_whose_new_tab_cannot_be_read_or_activated_still_says_it_ran(failing):
+    host = FakeHost(pages=[PAGE, PAGE, HOTEL_PAGE])
+    host.opens_tab = {"id": "t2", "url": HOTEL_PAGE["url"], "title": "Hotel Sol"}
+    handler, tab_reads = host.handler, []
+
+    def flaky(request: httpx.Request) -> httpx.Response:
+        path = request.url.path.removeprefix("/browser")
+        if path == f"/sessions/{SID}/tabs" and request.method == "GET":
+            tab_reads.append(path)
+            if failing == "tabs" and len(tab_reads) == 2:
+                return httpx.Response(502, json={"error": "browser_unavailable", "message": "the browser did not answer"})
+        if failing == "activate" and path.endswith("/activate"):
+            return httpx.Response(502, json={"error": "browser_unavailable", "message": "the browser did not answer"})
+        return handler(request)
+
+    host.handler = flaky
+    session = make_session(host)
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "click", "element": 2}})
+    assert result.ok
+    assert result.content.startswith("Done: click [2].")
+    assert "switch to a new tab it may have opened failed" in result.content
+    assert "URL: " in result.content
+
+
+async def test_a_click_that_opens_no_tab_stays_on_its_tab():
+    host = FakeHost(pages=[PAGE, PAGE])
+    session = make_session(host)
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "click", "element": 2}})
+    assert result.ok
+    assert "new tab" not in result.content
+    assert not any(path.endswith("/activate") for _, path, _, _ in host.calls)
+
+
 def _suggestions_page(field_role: str, options: list[str], value: str | None = None) -> dict:
     field = {"id": 1, "role": field_role, "name": "Where are you going?", **({"value": value} if value is not None else {})}
     shown = [{"id": 10 + i, "role": "option", "name": name} for i, name in enumerate(options)]
