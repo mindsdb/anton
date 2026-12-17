@@ -112,6 +112,33 @@ async def test_the_connections_are_listed_with_how_to_call_them(
     assert [kw.arg for kw in call.keywords] == ["query"]
 
 
+async def test_a_name_not_listed_is_never_checked_through_another_and_is_asked_about(
+    tmp_path, monkeypatch, skills_tmp
+):
+    """A failed connector is never saved, so it is absent from the list; asked
+    about it by a name sharing a word with a listed one, the agent once checked
+    that other connection and reported its success as the named one's. A
+    connected one may be named by a display label the turn never receives, so
+    an unmatched name gets a question, never a "not connected" verdict."""
+    prompt = await _system_prompt(tmp_path, monkeypatch, _request())
+    block = _configured_block(prompt)
+
+    match_rule = _bullet_with(block, "all the custom API connections this turn has")
+    for words in ("display name", "ignoring case, spaces, hyphens and underscores"):
+        assert words in match_rule, words
+    unlisted_rule = _bullet_with(block, "matches none of them")
+    for words in (
+        "names a custom API connector or connection that matches none of them",
+        "call no connection to answer about it",
+        "not among this chat's custom API connections",
+        "name it and ask before calling it",
+        "never evidence about another",
+    ):
+        assert words in unlisted_rule, words
+    assert "not connected" not in unlisted_rule
+    assert prompt.index("matches none of them") < prompt.index("CUSTOM API USAGE NOTES\n")
+
+
 async def test_the_error_result_is_described_truly_for_codes_after_the_call_was_sent(
     tmp_path, monkeypatch, skills_tmp
 ):
