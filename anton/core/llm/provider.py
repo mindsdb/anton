@@ -1671,11 +1671,12 @@ def _budget_what(scope: str | None, period: str | None, model: str | None = None
 
 def mindshub_model_restriction(
     *, exc: BaseException, body: Any, status_code: int, model: str,
-) -> ModelRestrictedError | ZdrRestrictedError | None:
+) -> ModelRestrictedError | ZdrRestrictedError | WorkspaceReadOnlyError | None:
     """The typed error for a gateway 403 caused by an org admin's model rule, or ``None``.
 
     A ``zdr_restricted`` detail (zero data retention rules the model out) gets
-    :class:`ZdrRestrictedError` the same way.
+    :class:`ZdrRestrictedError` the same way, and a ``workspace_read_only`` detail
+    (the key's owner may only view its workspace) gets :class:`WorkspaceReadOnlyError`.
 
     Shared by both provider mappers, so the carriers, the copy and the origin
     gate are decided in one place. The caller raises the result ``from exc``.
@@ -1703,6 +1704,11 @@ def mindshub_model_restriction(
         parsed.top.deny_detail,
         parsed.envelope.deny_detail,
     )
+    if _WORKSPACE_READ_ONLY in carriers:
+        return WorkspaceReadOnlyError(
+            "You can only view the MindsHub workspace this key belongs to, so it can't run models. "
+            "Ask a workspace Admin for access, or switch to another workspace."
+        )
     if _ZDR_RESTRICTED in carriers:
         return ZdrRestrictedError(
             f"Zero data retention is on for your organization, so the model '{model}' "
@@ -1964,6 +1970,22 @@ class ZdrRestrictedError(ModelUnavailableError):
 
     def __init__(self, message: str, *, model: str) -> None:
         super().__init__(message, code=_ZDR_RESTRICTED, model=model)
+
+
+# The gateway's deny detail for a key whose owner may only view its workspace.
+_WORKSPACE_READ_ONLY = "workspace_read_only"
+
+
+class WorkspaceReadOnlyError(ConnectionError):
+    """403 with the ``workspace_read_only`` deny detail: the key's owner may only view its workspace.
+
+    Not a model problem, so not a :class:`ModelUnavailableError`, and not a bad credential, so not
+    a :class:`ProviderAuthError`. Its class NAME is what a hosted turn's ``_scrub`` carries to cowork-server.
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.code = _WORKSPACE_READ_ONLY
 
 
 class ContentValidationError(ConnectionError):
@@ -2583,6 +2605,7 @@ CURATED_PROVIDER_ERRORS: tuple[type[BaseException], ...] = (
     # ContentTooLargeError below.
     ModelRestrictedError,
     ZdrRestrictedError,
+    WorkspaceReadOnlyError,
     ContentValidationError,
     # Subclass of ContentValidationError, so isinstance() already covered
     # it — listed anyway because the triage test compares NAMES, which is
