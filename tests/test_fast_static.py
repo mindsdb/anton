@@ -314,6 +314,7 @@ async def test_discovery_gets_the_general_analysis_rules(tmp_path, monkeypatch):
         assert "filter `col < '2026-11-02'`" in sys_prompt
         assert "day before that next period's start" in sys_prompt
         assert "work out the window from those instead of copying it" in sys_prompt
+        assert "If the user or the source states an end date, use it." in sys_prompt
         assert "retrieve every page of paginated endpoints" in sys_prompt
         assert "unrequested date cut" in sys_prompt
         received.gathering_complete = True
