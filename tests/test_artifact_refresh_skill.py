@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 
 from anton.core.artifacts import ArtifactStore
+from anton.core.artifacts import report_tools as rt
 from anton.core.artifacts.refresh_data import refresh_data
 from anton.core.memory import skills
 from anton.core.tools.generate_artifact import observed_data
@@ -108,8 +109,6 @@ def test_a_field_only_some_old_rows_carry_stays_optional(tmp_path):
 
 
 async def test_a_report_with_its_figures_as_text_is_refreshed_in_place(make_session, tmp_path, monkeypatch):
-    from anton.core.artifacts import report_tools as rt
-
     monkeypatch.setattr(skills, "_BUILTIN_SKILLS_ROOT", Path(skills.__file__).parent / "builtin_skills")
     monkeypatch.delenv("ANTON_RENDER_CHECK_URL", raising=False)
     workspace = Workspace(tmp_path)
@@ -119,6 +118,7 @@ async def test_a_report_with_its_figures_as_text_is_refreshed_in_place(make_sess
     folder = store.folder_for(artifact.slug)
     page = folder / "weekly.html"
     rt.save(page, rt.page("Weekly", rt.section("Total", rt.para("The total is 12.")),
+                          rt.section("Days", rt.table(["Day", "Count"], [["Monday", 12]], id="days")),
                           rt.section("Method", rt.para("Counted by hand."))))
     original = page.read_text()
     with pytest.raises(ValueError, match="exactly one"):
@@ -133,10 +133,11 @@ async def test_a_report_with_its_figures_as_text_is_refreshed_in_place(make_sess
             "action": "exec", "name": "report",
             "code": "from pathlib import Path\nfrom anton.core.artifacts import report_tools as rt\n"
                     f"page = Path({str(page)!r})\noriginal = page.read_bytes()\n"
-                    "rt.update(page, {'total-section': rt.para('The total is 24.')})",
+                    "rt.update(page, {'total-section': rt.para('The total is 24.'), "
+                    "'days': rt.table(['Day', 'Count'], [['Monday', 24]], id='days')})",
         })
         assert result.ok, result.content
-        assert page.read_text() == original.replace("The total is 12.", "The total is 24.")
+        assert page.read_text() == original.replace("is 12.", "is 24.").replace(">12<", ">24<")
         assert folder.name in session._artifacts_touched
         undone = await handle_scratchpad(session, {
             "action": "exec", "name": "report", "code": "page.write_bytes(original)"})

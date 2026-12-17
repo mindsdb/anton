@@ -1,13 +1,13 @@
 ---
 name: refresh-artifact-data
-description: Refresh an existing dashboard’s numbers while preserving its page and layout.
+description: Refresh the numbers in an existing dashboard or report while preserving its page and layout.
 metadata:
-  display_name: Refresh dashboard data
+  display_name: Refresh dashboard or report data
   provenance: builtin
 ---
 Use this procedure for chat and scheduled data refreshes. Use the page editor for changes to appearance or behavior. For both kinds of changes, finish the refresh before editing the page.
 
-1. Find the existing artifact with `list_artifacts(match=[name_or_slug])`. Use the returned root and slug to locate its folder. A fullstack app reads live backend data; follow its backend workflow. For an HTML dashboard inspect the shape of its embedded data or its `observed-data.json`. A page with neither, such as a written report, holds its figures as text: do steps 2 and 4, with the section below in place of step 3.
+1. Find the existing artifact with `list_artifacts(match=[name_or_slug])`. Use the returned root and slug to locate its folder. A fullstack app reads live backend data; follow its backend workflow. For an HTML dashboard inspect the shape of its embedded data or its `observed-data.json`. If a page has neither and its figures are text in the HTML, as in a written report, do steps 2 and 4, with the section below in place of step 3. If its figures are set in script code, do not patch the script: treat it as a refusal in step 3.
 2. Query the source for the requested period in one named scratchpad. Keep the result as a JSON-compatible Python dict or list named `fresh` in that scratchpad. Check the period, fields, types and units. An empty result would blank the page: refresh with it only when the source really has no rows for the period, never after a failed or partial query. Omit credentials. Keep intermediate results in memory.
 
    If a download is unavoidable, use `with tempfile.TemporaryDirectory() as run_dir:` in the scratchpad. Download into that directory and load the data into `fresh` inside the block. Exiting the block removes the directory and its contents on success or failure. Leave existing project files alone.
@@ -23,16 +23,28 @@ Use this procedure for chat and scheduled data refreshes. Use the page editor fo
 
 ## A page that holds its figures as text
 
-`refresh_data` refuses these pages. Change the figures in place instead, in the same scratchpad:
+`refresh_data` refuses these pages. Change the figures in place instead, in the same scratchpad. Save the page once, in a cell of its own, and never run that cell again, or the undo is lost:
 
 ```python
 from pathlib import Path
 from anton.core.artifacts import report_tools as rt
 page = Path(artifact_folder) / primary_file
 original = page.read_bytes()
-rt.update(page, {text_id: rt.para(text), table_id: rt.table(columns, rows, caption=caption)})
 ```
 
-- `rt.update` replaces the content of the elements with those ids, keeps a section's heading, and leaves every other byte alone. To put several blocks in one element, pass `rt.inline(block, block)`. Give `rt.table` numbers as numbers, not text, or the column loses its alignment. Where an element has no id, replace its exact text in the file.
-- Update every figure the new data changes, not only the table: totals, shares, rankings, dates, captions and the sentences that quote them. Recompute each one. Keep the wording and layout otherwise.
+Then change the figures:
+
+```python
+rt.update(page, {
+    paragraph_id: "New text",
+    table_id: rt.table(columns, rows, caption=caption, id=table_id),
+    section_id: rt.inline(rt.para(text), rt.bar_chart(labels, values, name=name), rt.table(columns, rows)),
+})
+```
+
+- For the id of a paragraph or other text element, pass plain text. For the id of a table, pass `rt.table` with that same `id`, or the new table lands inside the old one.
+- For the id of a section, pass every block it holds, charts included: all of its content except the heading is replaced.
+- Give `rt.table` numbers as numbers, not text, or the column loses its alignment.
+- Where an element has no id, replace its exact text in the file. Pass text from the source through `html.escape` first.
+- Update every figure the new data changes: tables, charts, totals, shares, rankings, dates, captions and the sentences that quote them. Recompute each one. Keep the wording and layout otherwise.
 - Read the page again and check that no old figure is left. If the browser check in step 4 fails, undo with `page.write_bytes(original)`.
