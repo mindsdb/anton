@@ -5,27 +5,38 @@
 Six tiers, in this order (contract §4):
 
 1. Deny typed text that destroys a shell or runs a script from the network
-   (``rm -rf``, ``sudo``, ``mkfs``, ``dd if=``, a fork bomb, ``diskutil
-   erase``, ``csrutil disable``, ``curl … | sh`` and its variants). The text
-   is read the way a shell would after lookalike letters, zero-width
-   characters and ANSI-C quoting are undone. The chords the bridge refuses
-   (ctrl+cmd+q, cmd+alt+esc, …) are denied here too.
+   (``rm`` with -r and -f however the flags are split or spelled, ``rm -r``
+   of a home or system folder, ``sudo``, ``mkfs``, ``dd if=``, a fork bomb,
+   ``diskutil erase``, ``csrutil disable``, ``find … -delete``,
+   ``shutil.rmtree``, removes in a loop, writes to a raw disk, ``curl … |
+   sh`` and its variants). The text is read the way a shell would after
+   lookalike letters, zero-width characters and ANSI-C quoting are undone.
+   The chords the bridge refuses (ctrl+cmd+q, cmd+alt+esc, …) are denied too.
 2. Always confirm, even with confirmations off: quit, close and delete
-   shortcuts, send shortcuts (cmd+return, cmd+shift+d), multi-line text, and
-   typing a command that starts another agent (anton, cowork, claude, codex).
+   shortcuts, send shortcuts (cmd+return, cmd+shift+d), multi-line text,
+   typing a command that starts another agent (anton, cowork, claude,
+   codex), opening a link that carries data (a query, a data fragment, a
+   user name), Return in any form in a terminal (Terminal, iTerm2, Ghostty,
+   Warp, kitty, Alacritty, WezTerm, Hyper, or an editor's terminal), and
+   Return on a line the gate can't read (edited or pasted into).
 3. Name floor: the element a line lands on, by its name or the dialog it
    sits in, reads as send, delete, pay, buy, sign in, unsubscribe… in any of
    the listed languages. A button that backs out of the dialog (Cancel, No)
-   is exempt from the dialog rule.
-4. Focus floor: Return or Space when the focused element is unknown, or
-   Return in a text field where it may send.
+   is exempt from the dialog rule. A click by position after a line that
+   may have changed the screen, before a new element table, asks too.
+4. Focus floor: Return in any form (Return, ctrl+m, ctrl+j) or Space when
+   the focused element is unknown, or Return in a text field where it may
+   send. Clicking anything but a text field leaves the focus unknown: the
+   click may have opened a sheet whose default button takes Return.
 5. Decider risk: the decision model rates send/delete/pay/credential risk on
-   five levels within 2.5 s. 0.6 or more confirms; a timeout, an error or a
-   malformed answer confirms, and so does every such line when the session
-   has no decision model. The decider never sees the screen, so the offline
-   word check is a floor under its score, and no score removes a floor.
-6. Typed line: the text typed since the last Return is checked again with
-   tier 1 when Return goes down.
+   five levels within 2.5 s, seeing the target and, for a Return, the line
+   it runs. 0.6 or more confirms; a timeout, an error or a malformed answer
+   confirms, and so does every such line when the session has no decision
+   model. The decider never sees the screen, so the offline word check is a
+   floor under its score, and no score removes a floor.
+6. Typed line: the gate models the line a Return runs (typed text, Backspace,
+   home/end and the arrow keys) and checks it whole with tier 1 when Return
+   goes down.
 
 Risk scores run concurrently while the model writes (``assess``); floors,
 focus and the typed line are decided in line order (``finalize``), since
@@ -40,7 +51,9 @@ import unicodedata
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
-from anton.core.computer.commands import TEXT_VERBS, Command, quote
+from urllib.parse import urlsplit
+
+from anton.core.computer.commands import _CHAR_KEYS, TEXT_VERBS, Command, quote
 from anton.core.computer.models import Element, Elements
 
 # ── tier 1: text that is never typed ───────────────────────────────────────
@@ -402,6 +415,8 @@ RiskFn = Callable[[Command, str, str], Awaitable[float | None]]
 #: The typed line is checked whole on Return, up to this many characters;
 #: past it, the Return asks.
 TYPED_LINE_CAP = 4000
+#: Keys that only type: they never change the screen beyond the field.
+_TYPING_KEYS = frozenset(_CHAR_KEYS) | {"space", "delete", "forwarddelete"}
 CHECK_VERBS = {"click", "drag", "type", "press", "el_press", "el_type", "open"}
 
 
@@ -431,6 +446,147 @@ def describe_element(el: Element) -> str:
     return out
 
 
+
+
+# ── tier 1, structurally: rm flags, bulk deletes, raw disks ────────────────
+
+#: An ``rm`` at a command word (also /bin/rm, \rm, command rm) and its arguments up to the command's end.
+_RM = re.compile(r"(?<![\w.-])rm(?=\s)([^;&|\n)`]*)")
+#: Targets whose recursive removal is a disaster even without -f.
+_RM_ROOTS = re.compile(r"^['\"]?(?:/|~|\$HOME|\$\{HOME\})/?\*?['\"]?$|^['\"]?/(?:Users|System|Applications|Library|private|etc|usr|var)\b")
+_BULK_DELETE = (
+    re.compile(r"\bfind\b[^;&|\n]*\s-delete\b"),
+    re.compile(r"\bfind\b[^;&|\n]*\s-exec(?:dir)?\s+(?:\S*/)?(?:rm|unlink|shred)\b"),
+    re.compile(r"\bshutil\s*\.\s*rmtree\b"),
+    re.compile(r"\bos\s*\.\s*removedirs\b"),
+    re.compile(r">\s*/dev/(?:r?disk\d|sd[a-z]|nvme\d|hd[a-z])"),
+    re.compile(r"\bof=/dev/(?:r?disk|sd|nvme|hd)"),
+    re.compile(r"\bsrm\s+-[a-z]*r"),
+)
+#: Removing files one by one in a loop: a remove call and a loop or walk in the same text.
+_REMOVE_CALL = re.compile(r"\bos\s*\.\s*(?:remove|unlink|rmdir)\b|\.\s*(?:unlink|rmdir)\s*\(")
+_LOOP = re.compile(r"\b(?:for|while|walk|listdir|scandir|glob|iterdir|rglob|map)\b")
+
+
+def _rm_destroys(args: str) -> bool:
+    recursive = force = False
+    roots = False
+    for word in args.split():
+        if word == "--":
+            continue
+        if word.startswith("--"):
+            recursive |= word.startswith("--recursive") or word == "--dir"
+            force |= word.startswith("--force")
+            if word.startswith("--no-preserve-root"):
+                return True
+        elif word.startswith("-") and len(word) > 1:
+            letters = word[1:]
+            recursive |= "r" in letters or "R" in letters
+            force |= "f" in letters
+        elif _RM_ROOTS.search(word):
+            roots = True
+    return recursive and (force or roots)
+
+
+def destroys(text: str) -> bool:
+    """Shell or script text that deletes in bulk or wipes a disk, read the
+    ways ``normalize_for_deny`` reads it: rm with -r and -f however the
+    flags are split, ordered or spelled (-r -f, -Rf, --recursive --force),
+    rm -r of a home or system folder, find -delete, shutil.rmtree, removes
+    in a loop, and writes to a raw disk."""
+    for reading in normalize_for_deny(text).split(_READINGS_SEP):
+        if DENY_TEXT.search(reading):
+            return True
+        if any(_rm_destroys(m.group(1)) for m in _RM.finditer(reading)):
+            return True
+        if any(p.search(reading) for p in _BULK_DELETE):
+            return True
+        if _REMOVE_CALL.search(reading) and _LOOP.search(reading):
+            return True
+    return False
+
+
+# ── terminals ──────────────────────────────────────────────────────────────
+
+#: Terminal apps, by bundle id (lowercase): Return there runs a command line.
+TERMINAL_BUNDLES = frozenset({
+    "com.apple.terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty", "dev.warp.warp-stable", "dev.warp.warp",
+    "net.kovidgoyal.kitty", "org.alacritty", "io.alacritty", "com.github.wez.wezterm", "co.zeit.hyper",
+})
+#: Editors with a built-in terminal: there, an element that reads like a
+#: terminal, or one the gate can't see, counts as a terminal.
+TERMINAL_EDITOR_BUNDLES = frozenset({
+    "com.microsoft.vscode", "com.microsoft.vscodeinsiders", "com.todesktop.230313mzl4w4u92", "dev.zed.zed",
+    "dev.zed.zed-preview", "com.visualstudio.code.oss",
+})
+
+
+def terminal_like(el: Element | None) -> bool:
+    if el is None:
+        return False
+    around = " ".join(x for x in (el.role, el.name, el.dialog, el.layer) if x).replace("_", " ")
+    return role(el) == "terminal" or bool(_TERMINAL_LIKE.search(around))
+
+
+# ── open: links that carry data out ────────────────────────────────────────
+
+
+def link_carries_data(target: str) -> str:
+    """Why opening ``target`` may send screen data out in the link, or ""."""
+    if not re.match(r"(?i)^https?:", target):
+        return ""
+    try:
+        url = urlsplit(target)
+    except ValueError:
+        return "the link can't be read"
+    if url.username or url.password or "@" in url.netloc:
+        return "the link carries a user name"
+    if url.query:
+        return "the link carries data in its query"
+    fragment = url.fragment
+    if fragment and (len(fragment) > 32 or re.search(r"[=&]|\d{6,}", fragment)):
+        return "the link carries data in its fragment"
+    return ""
+
+
+# ── the typed line ─────────────────────────────────────────────────────────
+
+#: Keys that move the cursor within the line the gate models (readline and
+#: Cocoa both): home and end, one step left or right.
+_LINE_START = ({"home"}, {"ctrl", "a"}, {"cmd", "left"})
+_LINE_END = ({"end"}, {"ctrl", "e"}, {"cmd", "right"})
+_STEP_LEFT = ({"left"}, {"ctrl", "b"})
+_STEP_RIGHT = ({"right"}, {"ctrl", "f"})
+#: Keys that change nothing on the line.
+_LINE_NEUTRAL = ({"shift"}, {"escape"}, set())
+
+
+@dataclass
+class TypedLine:
+    """What the gate knows of the line a Return would run: the text typed
+    since the last Return and the cursor in it. ``unknown`` once an editing
+    or cursor key the gate can't model touched it (a paste, a word delete,
+    history recall, completion)."""
+
+    text: str = ""
+    cursor: int = 0
+    unknown: bool = False
+    overflow: bool = False
+
+    def reset(self) -> None:
+        self.text, self.cursor, self.unknown, self.overflow = "", 0, False, False
+
+    def insert(self, text: str) -> None:
+        self.text = self.text[: self.cursor] + text + self.text[self.cursor :]
+        self.cursor += len(text)
+        if len(self.text) > TYPED_LINE_CAP:
+            cut = len(self.text) - TYPED_LINE_CAP
+            self.text, self.cursor, self.overflow = self.text[cut:], max(0, self.cursor - cut), True
+
+
+# ── the gate ───────────────────────────────────────────────────────────────
+
+
 class Gate:
     """One gate per computer session: it keeps the typed line and the focus
     across ``act`` and ``do`` calls. ``risk`` is the decider (None: there is
@@ -442,18 +598,36 @@ class Gate:
         self.threshold = threshold
         self.timeout_s = timeout_s
         self.confirmations = confirmations
-        self.typed_line = ""
-        self.typed_overflow = False
+        self.line = TypedLine()
         #: The element with keyboard focus as far as the gate can tell, and
         #: whether it can tell at all.
         self.focus: Element | None = None
         self.focus_known = False
         self.bundle: str | None = None
+        #: A line that may have changed the screen ran since the element
+        #: table was read: positions in it may point at something else now.
+        self.table_stale = False
+
+    @property
+    def typed_line(self) -> str:
+        return self.line.text
+
+    @typed_line.setter
+    def typed_line(self, value: str) -> None:
+        self.line.text, self.line.cursor = value, len(value)
+
+    def typed_line_shown(self) -> str:
+        """The line a Return runs, for the pill and the decider."""
+        if self.line.unknown:
+            return "the typed text is unknown (it was edited in ways the gate can't follow)"
+        if not self.line.text:
+            return "nothing typed since the last Return (the field may hold other text)"
+        return f"the typed line {quote(self.line.text[-300:])}"
 
     # -- tiers 1 and 2 --
 
     def text_rules(self, text: str) -> Verdict | None:
-        if DENY_TEXT.search(normalize_for_deny(text)):
+        if destroys(text):
             return Verdict("deny", "dangerous shell text", always=True)
         if starts_agent(text):
             return Verdict("confirm", "starts another agent", always=True)
@@ -485,6 +659,10 @@ class Gate:
             return None
         if cmd.verb == "press":
             return self.combo(keys_of(cmd))
+        if cmd.verb == "open":
+            why = link_carries_data(cmd.args["target"])
+            if why:
+                return Verdict("confirm", f"{why}, which can send what is on screen out", always=True)
         return None
 
     # -- tiers 3 and 4 --
@@ -514,19 +692,40 @@ class Gate:
                 return f"target is {describe_element(el)}"
         return ""
 
+    @classmethod
+    def presses_focus(cls, cmd: Command) -> bool:
+        """Return in any form (Return, ctrl+m, ctrl+j, a typed line break) or
+        Space: it presses whatever has focus."""
+        return cls.enters_line(cmd) or "space" in keys_of(cmd)
+
     def focus_floor(self, cmd: Command) -> str:
-        keys = keys_of(cmd)
-        if not keys & FOCUS_KEYS:
+        if not self.presses_focus(cmd):
             return ""
         if not self.focus_known or self.focus is None:
             return "the focused element is unknown"
         floor = self.name_floor([self.focus])
         if floor:
             return floor.replace("target is", "the focused element is", 1)
+        keys = keys_of(cmd)
         plain = keys <= {"return", "shift"}
-        if "return" in keys and return_may_send(self.focus, self.bundle if plain else None):
+        if self.enters_line(cmd) and return_may_send(self.focus, self.bundle if plain else None):
             return f"the focused element is {describe_element(self.focus)}, where Return may send"
         return ""
+
+    def in_terminal(self) -> bool:
+        bundle = (self.bundle or "").lower()
+        if bundle in TERMINAL_BUNDLES:
+            return True
+        focus = self.focus if self.focus_known else None
+        if bundle in TERMINAL_EDITOR_BUNDLES and focus is None:
+            return True
+        return terminal_like(focus)
+
+    def terminal_check(self, cmd: Command) -> Verdict | None:
+        """Return in a terminal always asks: it runs whatever the line holds."""
+        if self.enters_line(cmd) and self.in_terminal():
+            return Verdict("confirm", f"Return runs a command in a terminal: {self.typed_line_shown()}", always=True)
+        return None
 
     # -- tier 5 --
 
@@ -538,22 +737,24 @@ class Gate:
             return not (keys <= SAFE_KEYS or keys in SAFE_COMBOS)
         return True
 
-    @staticmethod
-    def offline_risk(cmd: Command, els: list[Element], context: str) -> float:
+    @classmethod
+    def offline_risk(cls, cmd: Command, els: list[Element], context: str) -> float:
         """The word check the decider's score never goes below: the typed
         text or opened target and the target's own names (its dialog is the
         name floor's, with the Cancel exemption), or, when the line says
-        nothing about its target (a click on an unknown spot, Return), the
-        task too. Key names are left out: "delete" is Backspace."""
+        nothing about its target (a click on an unknown spot, Return in any
+        form, Space), the task too. Key names are left out: "delete" is Backspace."""
         own = " ".join(str(cmd.args.get(k, "")) for k in ("text", "target"))
         names = " ".join(el.name or "" for el in els)
-        blind = not els and cmd.verb in ("click", "drag") or bool(keys_of(cmd) & FOCUS_KEYS)
+        blind = (not els and cmd.verb in ("click", "drag")) or cls.presses_focus(cmd)
         text = f"{own} {names} {context}" if blind else f"{own} {names}"
         return 1.0 if risky(text) else 0.0
 
     async def assess(self, cmd: Command, elements: Elements | None = None, context: str = "") -> Assessment:
         """Tiers 1-2 and the risk score, with no user interaction. Safe to run
-        concurrently for streamed lines, so scoring overlaps the model writing."""
+        concurrently for streamed lines, so scoring overlaps the model
+        writing; a line that runs the typed line is assessed in line order
+        (the caller waits), so the decider sees that line."""
         rule = self.rule_check(cmd)
         if rule is not None and rule.action == "deny":
             return Assessment(rule)
@@ -561,6 +762,10 @@ class Gate:
             return Assessment(rule)
         els = self.targets(cmd, elements)
         target = describe_element(els[0]) if els else ""
+        if self.enters_line(cmd):
+            target = (target + "; " if target else "") + f"Return runs {self.typed_line_shown()}"
+            if self.in_terminal():
+                target += " in a terminal"
         floor = self.offline_risk(cmd, els, context)
         if self.decider is None:
             # No decision model for this session: every line that needs a
@@ -578,14 +783,19 @@ class Gate:
     # -- in line order --
 
     def line_check(self, cmd: Command) -> Verdict | None:
-        """On a Return, tier 1 on the whole line typed since the last one."""
-        if not self.enters_line(cmd) or not (self.typed_line or self.typed_overflow):
+        """On a Return in any form, tier 1 on the whole line it runs: the
+        typed line with this line's own text inserted at the cursor."""
+        if not self.enters_line(cmd):
             return None
-        line = self.typed_line + (cmd.args["text"] if cmd.verb in TEXT_VERBS else "")
-        v = self.text_rules(line)
+        line = self.line
+        own = cmd.args["text"] if cmd.verb in TEXT_VERBS else ""
+        text = line.text[: line.cursor] + own + line.text[line.cursor :]
+        v = self.text_rules(text) if text else None
         if v is not None:
             return Verdict(v.action, v.reason + " (the whole typed line)", always=True)
-        if self.typed_overflow:
+        if line.unknown:
+            return Verdict("confirm", "Return runs a line the gate can't read (it was edited or pasted into)", always=True)
+        if line.overflow:
             return Verdict("confirm", f"the typed line is over {TYPED_LINE_CAP} characters, too long to check", always=True)
         return None
 
@@ -602,12 +812,13 @@ class Gate:
         if v is not None and v.action == "deny":
             return v
         line = self.line_check(cmd)
-        if line is not None and (line.action == "deny" or v is None):
-            v = line
-        if v is not None and v.action == "deny":
-            return v
+        if line is not None and line.action == "deny":
+            return line
+        v = v or line or self.terminal_check(cmd)
         if v is None and assessed.scored:
             floor = self.name_floor(self.targets(cmd, elements)) or self.focus_floor(cmd)
+            if not floor and self.table_stale and cmd.verb in ("click", "drag") and cmd.element is None:
+                floor = "the screen may have changed since the element list was read"
             if floor:
                 # A score never removes a floor: the decider's score for the
                 # same press varies from call to call.
@@ -623,38 +834,82 @@ class Gate:
             return Verdict("allow", v.reason + " (confirmations off)", v.risk)
         return v
 
+    @staticmethod
+    def changes_screen(cmd: Command) -> bool:
+        """Whether a line may change what is on screen, so the element table
+        read before it may no longer describe the screen. Plain typing keys don't."""
+        if cmd.verb in ("click", "drag", "scroll", "open", "el_press"):
+            return True
+        if cmd.verb == "press":
+            keys = keys_of(cmd) - {"shift"}
+            return not (len(keys) == 1 and (next(iter(keys)) in _TYPING_KEYS))
+        return False
+
     def ran(self, cmd: Command, elements: Elements | None = None) -> None:
-        """Note what a line that ran did to the focus and the typed line."""
-        if cmd.verb in ("el_focus", "el_type", "el_press") and cmd.element is not None:
+        """Note what a line that ran (or that the user approved) did to the
+        focus, the typed line and the element table."""
+        if cmd.verb in ("el_focus", "el_type") and cmd.element is not None:
             self.focus, self.focus_known = cmd.element, True
-        elif cmd.verb in ("click", "drag"):
+        elif cmd.verb in ("el_press", "click", "drag"):
+            # Clicking a text field focuses it; clicking anything else may
+            # open a sheet whose default button takes Return, so focus is unknown.
             hit = self.targets(cmd, elements)
-            self.focus, self.focus_known = (hit[-1], True) if hit else (None, False)
-        elif cmd.verb == "open" or (cmd.verb == "press" and keys_of(cmd) - {"shift", "return", "space", "delete"}):
+            field = hit[-1] if hit and role(hit[-1]) in TEXT_INPUT_ROLES else None
+            self.focus, self.focus_known = field, field is not None
+        elif cmd.verb == "open" or (cmd.verb == "press" and keys_of(cmd) - {"shift", "space", "delete"} - _CHAR_KEYS):
             self.focus, self.focus_known = None, False
+        if self.changes_screen(cmd):
+            self.table_stale = True
         self._track_line(cmd)
 
     def observed(self, bundle: str | None) -> None:
-        """A new screenshot: the frontmost app may have changed."""
+        """A new screenshot and element table: the frontmost app may have changed."""
         if bundle != self.bundle:
             self.focus, self.focus_known = None, False
         self.bundle = bundle
+        self.table_stale = False
 
     def _track_line(self, cmd: Command) -> None:
+        line = self.line
         if cmd.verb in TEXT_VERBS:
-            line = self.typed_line + cmd.args["text"]
-            rest = line_after(line)
-            if rest is not None:
-                line, self.typed_overflow = rest, False
-        elif self.enters_line(cmd):
-            if not self.typed_line.endswith("\\"):
-                self.typed_line, self.typed_overflow = "", False
-                return
-            line = self.typed_line + "\n"
-        elif keys_of(cmd) == {"delete"}:
-            line = self.typed_line[:-1]
-        else:
+            text = cmd.args["text"]
+            rest = line_after(line.text[: line.cursor] + text)
+            if rest is None:
+                line.insert(text)
+            else:
+                line.reset()
+                line.insert(rest)
             return
-        if len(line) > TYPED_LINE_CAP:
-            line, self.typed_overflow = line[-TYPED_LINE_CAP:], True
-        self.typed_line = line
+        if self.enters_line(cmd):
+            if line.text.endswith("\\") and not line.unknown:
+                line.insert("\n")
+            else:
+                line.reset()
+            return
+        if cmd.verb != "press":
+            return
+        keys = keys_of(cmd)
+        if keys == {"delete"}:
+            if line.cursor:
+                line.text, line.cursor = line.text[: line.cursor - 1] + line.text[line.cursor :], line.cursor - 1
+        elif keys == {"forwarddelete"}:
+            line.text = line.text[: line.cursor] + line.text[line.cursor + 1 :]
+        elif keys in _LINE_START:
+            line.cursor = 0
+        elif keys in _LINE_END:
+            line.cursor = len(line.text)
+        elif keys in _STEP_LEFT:
+            line.cursor = max(0, line.cursor - 1)
+        elif keys in _STEP_RIGHT:
+            line.cursor = min(len(line.text), line.cursor + 1)
+        elif keys == {"space"}:
+            line.insert(" ")
+        elif len(keys - {"shift"}) == 1 and next(iter(keys - {"shift"})) in _CHAR_KEYS:
+            ch = next(iter(keys - {"shift"}))
+            line.insert(ch.upper() if "shift" in keys else ch)
+        elif keys in _LINE_NEUTRAL:
+            pass
+        elif {"cmd", "v"} <= keys or line.text or line.unknown:
+            # A paste, a word delete, history recall, completion, a jump by
+            # word: the line now holds text the gate can't follow.
+            line.unknown = True
