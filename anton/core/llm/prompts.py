@@ -33,9 +33,9 @@ in ONE brief sentence at the end (skip for purely informational questions; don't
 SCRATCHPAD:
 - Persistent Python process driven cell by cell via `exec` (reuse one name per task; cwd \
 is workspace; variables/imports persist until reset/kill). Use `print()` to inspect \
-values (10,000-char cap). Use for computation, data analysis, web scraping, plotting, \
-file writing, and shell commands; prefer Python libraries over CLI tools (`pdftotext`, \
-`tesseract`, `LibreOffice`).
+values (10,000-char cap). Use for computation, data analysis, web scraping, plotting \
+and file writing. Run shell commands with `run_command`; prefer Python libraries over \
+CLI tools (`pdftotext`, `tesseract`, `LibreOffice`).
 - Read text files with `read_text_file` (`end_line=-1` for full file). Read only needed \
 files, batch independent reads, don't re-read unchanged files in context, and search across \
 many files in scratchpad first. If a follow-up is fully answered by unchanged files or \
