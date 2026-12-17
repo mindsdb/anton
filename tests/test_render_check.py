@@ -1819,7 +1819,7 @@ def test_a_cell_that_changes_only_a_file_the_page_loads_checks_the_page(service,
         f"{slug}/index.html — separate_file (desktop): dashboard_data.js",
         f"{slug}/index.html — {tool_handlers._repairs_left_line(tool_handlers.REPAIR_CELLS)}",
     ]
-    assert tool_handlers.page_check_lines(store, checks=session._page_checks) == [
+    assert tool_handlers.page_check_lines(store, checks=session._page_checks, sandboxed=True) == [
         "“Map” failed the browser check, so it may not display correctly in the preview."
     ]
 
@@ -2164,7 +2164,7 @@ def test_page_lines_name_each_artifact_with_a_page_that_did_not_pass(tmp_path, m
         key(broken, "index.html"): "failed",
         key(broken, "details.html"): "passed",
         key("ok", "index.html"): "passed",
-    })
+    }, sandboxed=True)
     assert lines == [
         "“Shipments map” was not verified in a browser, so it may not display correctly in the preview.",
         "“Sales globe” failed the browser check, so it may not display correctly in the preview.",
@@ -2182,8 +2182,23 @@ def test_page_lines_say_nothing_of_an_unverified_page_with_no_browser_check(tmp_
     lines = tool_handlers.page_check_lines(store, checks={
         key(shipped, "index.html"): "unverified",
         key(broken, "index.html"): "failed",
-    })
+    }, sandboxed=True)
     assert lines == ["“Sales globe” failed the browser check, so it may not display correctly in the preview."]
+
+
+def test_page_lines_keep_an_unverified_page_where_an_unsandboxed_browser_check_exists(tmp_path, monkeypatch):
+    """A desktop's browser check that timed out is news: it keeps its line,
+    whatever deployment the end lines are written for."""
+    monkeypatch.delenv("ANTON_RENDER_CHECK_URL", raising=False)
+    monkeypatch.setenv("ANTON_HTML_LINT_BROWSER", "electron")
+    store = ArtifactStore(tmp_path / "artifacts")
+    shipped = store.create(name="Shipments map", description="d", type="html-app").slug
+    checks = {tool_handlers.PageKey(shipped, "index.html"): "unverified"}
+
+    assert tool_handlers.page_check_lines(store, checks=checks, sandboxed=False) == [
+        "“Shipments map” was not verified in a browser, so it may not display correctly in the preview.",
+    ]
+    assert tool_handlers.page_check_lines(store, checks=checks, sandboxed=True) == []
 
 
 def test_a_later_pass_of_another_page_keeps_the_failed_one(service, tmp_path):
@@ -2211,7 +2226,7 @@ def test_a_later_pass_of_another_page_keeps_the_failed_one(service, tmp_path):
     tool_handlers.record_page_checks(session, checks=checks)
 
     assert [r["body"]["html"] for r in service.requests] == [_PAGE.replace("hi", "index.html"), _PAGE]
-    assert tool_handlers.page_check_lines(store, checks=session._page_checks) == [
+    assert tool_handlers.page_check_lines(store, checks=session._page_checks, sandboxed=True) == [
         "“Map” failed the browser check, so it may not display correctly in the preview."
     ]
 
@@ -3602,7 +3617,7 @@ async def test_a_passing_repair_of_the_page_the_build_wrote_ends_the_turn_withou
     assert session._page_checks == {key: "passed"}
     assert session._repair_cells == {key: 1}
     assert session._failed_views == {}
-    assert tool_handlers.page_check_lines(store, checks=session._page_checks) == []
+    assert tool_handlers.page_check_lines(store, checks=session._page_checks, sandboxed=True) == []
 
 
 async def test_the_second_failed_repair_lists_no_findings_and_says_none_are_left(service, tmp_path):
@@ -3625,7 +3640,7 @@ async def test_the_second_failed_repair_lists_no_findings_and_says_none_are_left
     assert second.screenshot is None
     assert (first.out_of_repairs, second.out_of_repairs) == (frozenset(), frozenset({key}))
     assert session._repair_cells == {key: 2}
-    assert tool_handlers.page_check_lines(store, checks=session._page_checks) == [
+    assert tool_handlers.page_check_lines(store, checks=session._page_checks, sandboxed=True) == [
         "“Map” failed the browser check, so it may not display correctly in the preview."
     ]
 

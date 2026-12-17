@@ -1187,11 +1187,12 @@ def record_render_screenshots_refused(session: "ChatSession") -> None:
     session._builder_screenshots_refused = {*getattr(session, "_builder_screenshots_refused", ()), builder}
 
 
-def page_check_lines(store, *, checks: "dict[PageKey, RenderStatus]") -> list[str]:
+def page_check_lines(store, *, checks: "dict[PageKey, RenderStatus]", sandboxed: bool) -> list[str]:
     """One line for each artifact with a page that did not pass its last
     browser check, naming the artifact, for the end of the agent's final
     message. A failed page wins over an unverified one. An unverified page
-    gets no line where the deployment has no browser check at all."""
+    gets no line where the deployment has no browser check at all;
+    `sandboxed` says whether agent code runs under a cell sandbox here."""
     by_slug: "dict[str, RenderStatus]" = {}
     for key, status in checks.items():
         by_slug[key.slug] = _worse(by_slug.get(key.slug), status)
@@ -1210,8 +1211,7 @@ def page_check_lines(store, *, checks: "dict[PageKey, RenderStatus]") -> list[st
             lines.append(f"“{name}” was not checked in a browser: it is a live app, so open it at its address to check it.")
         elif status == "failed":
             lines.append(f"“{name}” failed the browser check, so it may not display correctly in the preview.")
-        elif page_check_exists(sandboxed=True):
-            # These lines end a reply only on a sandboxed deployment (`ChatSession._unverified_page_lines`).
+        elif page_check_exists(sandboxed=sandboxed):
             lines.append(f"“{name}” was not verified in a browser, so it may not display correctly in the preview.")
     return lines
 
