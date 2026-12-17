@@ -69,12 +69,28 @@ async def test_a_child_that_floods_stderr_does_not_block_the_cell(tmp_path: Path
 
 
 @posix_only
-async def test_output_a_child_left_running_prints_later_is_not_a_later_cells_result(tmp_path: Path):
+async def test_a_program_left_running_prints_into_no_later_cell(tmp_path: Path):
     child = "import time\nfor i in range(40):\n    print('tick', i, flush=True)\n    time.sleep(0.1)\n"
-    started, after = await _run(
+    started, after, later = await _run(
         tmp_path,
-        f"import subprocess, sys\nchild = subprocess.Popen([sys.executable, '-c', {child!r}])\n",
-        "print('next')",
+        f"import subprocess, sys, time\nchild = subprocess.Popen([sys.executable, '-c', {child!r}])\ntime.sleep(1)\n",
+        "import time\ntime.sleep(1)\nprint('next')",
+        "print(child.wait(timeout=30))",
     )
-    assert started.error is None and after.error is None
-    assert "next" in after.stdout.split("\n")
+    assert "tick 0" in started.stdout
+    assert after.stdout == "next\n" and after.stderr == ""
+    assert later.stdout == "0\n"
+
+
+async def test_a_long_stderr_comes_back_as_its_end(tmp_path: Path):
+    lines, one_line = await _run(
+        tmp_path,
+        "import sys\nsys.stderr.write('first\\n' + 'warning: x\\n' * 30_000 + 'last')\n",
+        "import sys\nsys.stderr.write('x' * 300_000)\n",
+    )
+    assert lines.error is None and one_line.error is None
+    assert lines.stderr.startswith("(stderr cut to its last ") and "of 330,010 characters)" in lines.stderr
+    assert lines.stderr.endswith("warning: x\nlast") and "first" not in lines.stderr
+    assert len(lines.stderr) < 11_000
+    # With no line to cut at, none of it is safe to show.
+    assert one_line.stderr == "... (stderr withheld: it could not be scrubbed safely, 300000 chars total)"

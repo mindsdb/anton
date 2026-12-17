@@ -178,6 +178,18 @@ def _salvage_tail(chunks: list[str], dropped: bool) -> str:
     return tail
 
 
+def _stderr_end(raw: str, total: object) -> str:
+    """A cell's stderr. When the pad sent only its end (`total` is the whole
+    length), the cut start may hold part of a secret, so that edge goes."""
+    if not isinstance(total, int) or isinstance(total, bool) or not isinstance(raw, str) or total <= len(raw):
+        return raw
+    scrubbed = scrub_output(raw)
+    scrubbed = _without_orphan_region(scrubbed[exact_secret_suffix_at_start(scrubbed) :])
+    if not scrubbed:
+        return f"... (stderr withheld: it could not be scrubbed safely, {total} chars total)"
+    return f"(stderr cut to its last {len(scrubbed):,} of {total:,} characters)\n{scrubbed}"
+
+
 def _without_orphan_region(text: str) -> str:
     """Drop the partial first line and the next two non-blank lines.
 
@@ -2067,7 +2079,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         cell = Cell(
             code=code,
             stdout=stdout,
-            stderr=result_data.get("stderr", ""),
+            stderr=_stderr_end(result_data.get("stderr", ""), result_data.get("stderr_total")),
             error=result_data.get("error"),
             description=description,
             estimated_time=estimated_time,

@@ -1827,73 +1827,55 @@ from anton.core.backends.wire import (
 # line would corrupt the parent's line-oriented protocol.
 _wire_lock = threading.Lock()
 
-_STDERR_MAX = 10_000
-
-# The running cell's buffers for bytes written to fd 1 and fd 2; None between cells.
-_fd_bufs: dict = {1: None, 2: None}
-
-
-def _capture_fd(fd: int):
-    """Point `fd` at a pipe a thread reads into the running cell's output.
-    Returns a function that waits until what was written so far has been read."""
+def _capture_fd(fd: int, buf):
+    """Point `fd` at a new pipe a thread reads into `buf`. Returns a function
+    that ends the capture: what is written after it is read and dropped."""
     import codecs
-    import secrets
 
     read_fd, write_fd = os.pipe()
     os.dup2(write_fd, fd)
     os.close(write_fd)
-    mark = b"\0anton-sync-" + secrets.token_hex(8).encode() + b"\0"
-    reached = threading.Event()
+    target = [buf]
     decoder = codecs.getincrementaldecoder("utf-8")("replace")
 
-    def emit(data: bytes) -> None:
-        text = decoder.decode(data)
-        buf = _fd_bufs[fd]
-        if text and buf is not None:
-            buf.write(text)
-
     def pump() -> None:
-        held = b""
         while True:
             try:
                 data = os.read(read_fd, 65536)
             except OSError:
-                return
+                break
             if not data:
-                return
-            data = held + data
-            while mark in data:
-                before, data = data.split(mark, 1)
-                emit(before)
-                reached.set()
-            # Keep back an end that may be the start of the mark.
-            keep = next((n for n in range(min(len(mark) - 1, len(data)), 0, -1) if mark.startswith(data[-n:])), 0)
-            held = data[len(data) - keep:]
-            emit(data[: len(data) - keep])
+                break
+            dest = target[0]
+            if dest is not None:
+                dest.write(decoder.decode(data))
+        os.close(read_fd)
 
-    threading.Thread(target=pump, daemon=True).start()
+    thread = threading.Thread(target=pump, daemon=True)
+    thread.start()
 
-    def sync() -> None:
-        reached.clear()
-        try:
-            os.write(fd, mark)
-        except OSError:
-            return
-        reached.wait(2)
+    def end(deadline: float) -> None:
+        # The pad's end of the pipe closes here. The thread then reads to the
+        # end, unless a program the cell left running still holds the pipe.
+        os.dup2(_null_out, fd)
+        thread.join(max(0.0, deadline - time.monotonic()))
+        target[0] = None
 
-    return sync
+    return end
 
 
 # A program a cell starts with no capture writes to the pad's fd 1 and fd 2.
-# The host drops such lines from its pipe, so they go to the cell's output
-# and the host's pipe moves to a descriptor no child inherits.
-_fd_syncs: tuple = ()
-if sys.platform != "win32":
+# The host drops such lines from its pipe, so while a cell runs they go to
+# its output, and the host's pipe moves to a descriptor no child inherits.
+_capture_fds = sys.platform != "win32"
+if _capture_fds:
+    import time
+
     sys.stdout.flush()
     _real_stdout = open(os.dup(sys.stdout.fileno()), "w", buffering=1 if sys.stdout.line_buffering else -1,
                         encoding=sys.stdout.encoding, errors=sys.stdout.errors, newline="\n")
     sys.stdout = sys.__stdout__ = _real_stdout
-    _fd_syncs = (_capture_fd(1), _capture_fd(2))
+    _null_out = os.open(os.devnull, os.O_WRONLY)
 
 # Env override exists for tests only; <= 0 disables the heartbeat entirely
 # (restoring pre-heartbeat watchdog behavior). Same guard as SESSION_MAX_BYTES:
@@ -2324,7 +2306,12 @@ while True:
 
         sys.stdout = out_buf
         sys.stderr = err_buf
-        _fd_bufs[1], _fd_bufs[2] = out_buf, err_buf
+        _fd_ends = []
+        if _capture_fds:
+            try:
+                _fd_ends = [_capture_fd(1, out_buf), _capture_fd(2, err_buf)]
+            except OSError:
+                pass
         try:
             compiled = compile(code, CELL_FILENAME, "exec")
             exec(compiled, namespace)
@@ -2341,9 +2328,9 @@ while True:
             error = traceback.format_exc()
             stopped_at = cell_stopped_at(_exc.__traceback__, compiled)
         finally:
-            for _sync in _fd_syncs:
-                _sync()
-            _fd_bufs[1] = _fd_bufs[2] = None
+            _fd_deadline = time.monotonic() + 0.5 if _fd_ends else 0.0
+            for _end in _fd_ends:
+                _end(_fd_deadline)
             sys.stdout = _real_stdout
             sys.stderr = sys.__stderr__
             _cell_log_handler.buf = None
@@ -2406,18 +2393,18 @@ while True:
             _hb_thread.join(timeout=2)
         _cell_out["buf"] = None
 
-    stderr_val = err_buf.getvalue()
-    if len(stderr_val) > _STDERR_MAX:
-        # More than any reader shows, and one result line has to fit the host's read.
-        stderr_val = stderr_val[: _STDERR_MAX // 2] + "\n... (stderr truncated)\n" + stderr_val[-(_STDERR_MAX // 2):]
+    stderr_full = err_buf.getvalue()
     result = {
         "stdout": stdout_val,
-        "stderr": stderr_val,
+        # One result line has to fit the host's read, so only the end of a long stderr goes.
+        "stderr": stderr_full[-MAX_OUTPUT:],
         "logs": logs_val,
         "error": error,
         "stopped_at": stopped_at,
         "explainability_queries": list(namespace.get(EXPLAINABILITY_QUERIES_NAME, [])),
     }
+    if len(stderr_full) > MAX_OUTPUT:
+        result["stderr_total"] = len(stderr_full)
     if len(stdout_full) > MAX_OUTPUT:
         # For LocalScratchpadRuntime, which scrubs before it cuts. Only for cut
         # output: every reader of this result gets it, and "stdout" is unchanged.
