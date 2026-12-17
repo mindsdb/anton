@@ -1,8 +1,9 @@
 """Which styles fit a request: pure code, no model (ENG-5738).
 
-`shortlist` ranks the catalog for a page kind and its subjects, inside the
-org's allowed styles and away from the styles recent artifacts got, so two
-requests of the same kind don't come out alike. `page_kind_of` and
+`shortlist` ranks the catalog for a page kind, its subjects and any look the
+user named (`query_score`), inside the org's allowed styles and away from the
+styles recent artifacts got, so two requests of the same kind don't come out
+alike; `ranking` puts every other style after it. `page_kind_of` and
 `subjects_of` read those inputs from the request's own words.
 """
 
@@ -72,19 +73,30 @@ def subjects_of(*texts: str | None) -> list[str]:
     return [k for k, pattern in _SUBJECT_RES.items() if pattern.search(text)]
 
 
-def shortlist(
-    page_kind: str,
-    subjects: "list[str] | tuple[str, ...]" = (),
-    allowed: "list[str] | tuple[str, ...] | None" = None,
-    recent: "list[str] | tuple[str, ...]" = (),
-) -> list[str]:
-    """At most `MAX_SHORTLIST` slugs for `page_kind`, best first. Deterministic.
+def _words(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9]+", text.lower())
 
-    `allowed` is the org's list ([] or None: every style); `recent` the
-    styles of the latest artifacts, newest first, which rank lower the more
-    recently they were used. Styles only shown when asked for by name never
-    appear, unless the org allows nothing else.
-    """
+
+def query_score(style: dict, query: str) -> int:
+    """How well `style` matches the search words in `query`: 0 unless every
+    word starts a word of its name (3), moods (2), or summary, family, page
+    kinds or subjects (1); the best field per word, summed. The cards'
+    search box scores the same way."""
+    fields = (
+        (3, set(_words(style["name"]))), (2, set(style["moods"])),
+        (1, set(_words(" ".join([style["summary"], style["family"], *style["page_kinds"], *style["subjects"]])))),
+    )
+    total = 0
+    for word in _words(query):
+        best = max((weight for weight, words in fields if any(w.startswith(word) for w in words)), default=0)
+        if not best:
+            return 0
+        total += best
+    return total
+
+
+def _scored(page_kind: str, subjects, allowed, recent, query: str) -> list[tuple[str, bool]]:
+    """(slug, fit to shortlist) for every style the org allows, best first."""
     allow = [s for s in (allowed or ()) if catalog.is_slug(s)]
     pool = allow or catalog.slugs()
     table = catalog.page_kinds().get(page_kind, {})
@@ -93,10 +105,10 @@ def shortlist(
     recency: dict[str, int] = {}
     for i, slug in enumerate(recent):
         recency[slug] = recency.get(slug, 0) + max(10, 45 - 8 * i)
-    scored: list[tuple[int, int, str]] = []
+    scored: list[tuple[int, int, str, bool]] = []
     for order, slug in enumerate(pool):
         style = catalog.get(slug)
-        if style is None or (style["tier"] == "asked" and not allow):
+        if style is None:
             continue
         score = 0
         if slug in first:
@@ -108,10 +120,41 @@ def shortlist(
         for subject in subjects:
             if subject in style["subjects"]:
                 score += 60
-        if score <= 0 and not allow:
-            continue
-        scored.append((-(score - recency.get(slug, 0)), order, slug))
-    return [slug for _, _, slug in sorted(scored)[:MAX_SHORTLIST]]
+        if query:
+            score += 40 * query_score(style, query)
+        fits = (score > 0 or bool(allow)) and (style["tier"] != "asked" or bool(allow))
+        scored.append((-(score - recency.get(slug, 0)), order, slug, fits))
+    return [(slug, fits) for _, _, slug, fits in sorted(scored)]
 
 
-__all__ = ["MAX_SHORTLIST", "PAGE_KINDS", "page_kind_of", "shortlist", "subjects_of"]
+def shortlist(
+    page_kind: str,
+    subjects: "list[str] | tuple[str, ...]" = (),
+    allowed: "list[str] | tuple[str, ...] | None" = None,
+    recent: "list[str] | tuple[str, ...]" = (),
+    query: str = "",
+) -> list[str]:
+    """At most `MAX_SHORTLIST` slugs for `page_kind`, best first. Deterministic.
+
+    `allowed` is the org's list ([] or None: every style); `recent` the
+    styles of the latest artifacts, newest first, which rank lower the more
+    recently they were used; `query` the words of a look the user asked for
+    (`query_score`). Styles only shown when asked for by name never appear,
+    unless the org allows nothing else.
+    """
+    return [slug for slug, fits in _scored(page_kind, subjects, allowed, recent, query) if fits][:MAX_SHORTLIST]
+
+
+def ranking(
+    page_kind: str,
+    subjects: "list[str] | tuple[str, ...]" = (),
+    allowed: "list[str] | tuple[str, ...] | None" = None,
+    recent: "list[str] | tuple[str, ...]" = (),
+    query: str = "",
+) -> list[str]:
+    """Every style the org allows: the shortlist first, then the rest by the same score."""
+    short = shortlist(page_kind, subjects, allowed, recent, query)
+    return short + [slug for slug, _ in _scored(page_kind, subjects, allowed, recent, query) if slug not in short]
+
+
+__all__ = ["MAX_SHORTLIST", "PAGE_KINDS", "page_kind_of", "query_score", "ranking", "shortlist", "subjects_of"]

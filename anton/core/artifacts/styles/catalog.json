@@ -112,6 +112,14 @@
    "name": "Academic",
    "family": "Publishing",
    "scheme": "light",
+   "moods": [
+    "minimal",
+    "serious",
+    "corporate",
+    "technical",
+    "warm",
+    "editorial"
+   ],
    "tier": "auto",
    "expressive": false,
    "page_kinds": [
@@ -191,6 +199,13 @@
    "name": "Blitter Blue",
    "family": "Digital archaeology",
    "scheme": "dark",
+   "moods": [
+    "serious",
+    "technical",
+    "geometric",
+    "dark",
+    "retro"
+   ],
    "tier": "asked",
    "expressive": false,
    "page_kinds": [],
@@ -265,6 +280,11 @@
    "name": "Anti-Design",
    "family": "Digital-native",
    "scheme": "light",
+   "moods": [
+    "expressive",
+    "warm",
+    "bold"
+   ],
    "tier": "auto",
    "expressive": true,
    "page_kinds": [
@@ -344,6 +364,11 @@
    "name": "Liquid Gel",
    "family": "Digital archaeology",
    "scheme": "light",
+   "moods": [
+    "technical",
+    "tactile",
+    "retro"
+   ],
    "tier": "asked",
    "expressive": false,
    "page_kinds": [],
@@ -421,6 +446,14 @@
    "name": "Architectural Brutalism",
    "family": "Physical & industrial",
    "scheme": "light",
+   "moods": [
+    "minimal",
+    "technical",
+    "tactile",
+    "geometric",
+    "bold",
+    "warm"
+   ],
    "tier": "auto",
    "expressive": true,
    "page_kinds": [
@@ -502,6 +535,13 @@
    "name": "Archival Computing",
    "family": "Original Studies",
    "scheme": "light",
+   "moods": [
+    "minimal",
+    "serious",
+    "corporate",
+    "technical",
+    "warm"
+   ],
    "tier": "auto",
    "expressive": false,
    "page_kinds": [
@@ -577,6 +617,14 @@
    "name": "Archival Design",
    "family": "Publishing",
    "scheme": "light",
+   "moods": [
+    "minimal",
+    "serious",
+    "corporate",
+    "technical",
+    "warm",
+    "editorial"
+   ],
    "tier": "auto",
    "expressive": false,
    "page_kinds": [
@@ -656,6 +704,14 @@
    "name": "Art Deco",
    "family": "Modernism",
    "scheme": "dark",
+   "moods": [
+    "expressive",
+    "geometric",
+    "bold",
+    "dark",
+    "luxury",
+    "elegant"
+   ],
    "tier": "auto",
    "expressive": true,
    "page_kinds": [
@@ -736,6 +792,11 @@
    "name": "Arts and Crafts",
    "family": "Publishing",
    "scheme": "light",
+   "moods": [
+    "tactile",
+    "warm",
+    "editorial"
+   ],
    "tier": "auto",
    "expressive": true,
    "page_kinds": [
@@ -817,6 +878,13 @@
    "name": "Stipple Desk",
    "family": "Digital archaeology",
    "scheme": "light",
+   "moods": [
+    "minimal",
+    "serious",
+    "technical",
+    "geometric",
+    "retro"
+   ],
    "tier": "asked",
    "expressive": false,
    "page_kinds": [],
@@ -895,6 +963,16 @@
    "name": "Atompunk",
    "family": "Speculative futurism",
    "scheme": "dark",
+   "moods": [
+    "expressive",
+    "tactile",
+    "geometric",
+    "bold",
+    "warm",
+    "dark",
+    "retro",
+    "futuristic"
+   ],
    "tier": "asked",
    "expressive": false,
    "page_kinds": [],
@@ -965,6 +1043,10 @@
    "name": "Bauhaus",
    "family": "Modernism",
    "scheme": "light",
+   "moods": [
+    "geometric",
+    "warm"
+   ],
    "tier": "auto",
    "expressive": false,
    "page_kinds": [
@@ -1046,6 +1128,11 @@
    "name": "Bento",
    "family": "Digital-native",
    "scheme": "light",
+   "moods": [
+    "geometric",
+    "expressive",
+    "minimal"
+   ],
    "tier": "auto",
    "expressive": false,
    "page_kinds": [
@@ -1126,6 +1213,12 @@
    "name": "Text Windows",
    "family": "Digital archaeology",
    "scheme": "dark",
+   "moods": [
+    "technical",
+    "geometric",
+    "dark",
+    "retro"
+   ],
    "tier": "asked",
    "expressive": false,
    "page_kinds": [],
@@ -1206,6 +1299,10 @@
    "name": "Quiet Appliance",
    "family": "Physical & industrial",
    "scheme": "light",
+   "moods": [
+    "tactile",
+    "warm"
+   ],
    "tier": "auto",
    "expressive": false,
    "page_kinds": [
@@ -1286,6 +1383,13 @@
    "name": "Neo-Brutalism",
    "family": "Digital-native",
    "scheme": "light",
+   "moods": [
+    "playful",
+    "expressive",
+    "geometric",
+    "bold",
+    "warm"
+   ],
    "tier": "auto",
    "expressive": true,
    "page_kinds": [
@@ -1371,6 +1475,14 @@
    "name": "Cartographic",
    "family": "Publishing",
    "scheme": "light",
+   "moods": [
+    "expressive",
+    "technical",
+    "geometric",
+    "bold",
+    "warm",
+    "editorial"
+   ],
    "tier": "auto",
    "expressive": false,
    "page_kinds": [
@@ -1456,6 +1568,13 @@
    "name": "Cassette Futurism",
    "family": "Speculative futurism",
    "scheme": "dark",
+   "moods": [
+    "technical",
+    "tactile",
+    "dark",
+    "retro",
+    "futuristic"
+   ],
    "tier": "asked",
    "expressive": false,
    "page_kinds": [],
@@ -1532,6 +1651,12 @@
    "name": "Civic Futurism",
    "family": "Original Studies",
    "scheme": "light",
+   "moods": [
+    "expressive",
+    "technical",
+    "geometric",
+    "bold"
+   ],
    "tier": "auto",
    "expressive": false,
    "page_kinds": [],
@@ -1611,6 +1736,15 @@
    "name": "Claymorphism",
    "family": "Digital-native",
    "scheme": "light",
+   "moods": [
+    "playful",
+    "expressive",
+    "tactile",
+    "geometric",
+    "colourful",
+    "bold",
+    "warm"
+   ],
    "tier": "auto",
    "expressive": true,
    "page_kinds": [
@@ -1693,6 +1827,14 @@
    "name": "Clinical Futurism",
    "family": "Speculative futurism",
    "scheme": "light",
+   "moods": [
+    "minimal",
+    "serious",
+    "corporate",
+    "technical",
+    "retro",
+    "futuristic"
+   ],
    "tier": "auto",
    "expressive": false,
    "page_kinds": [
@@ -1774,6 +1916,13 @@
    "name": "Constructivism",
    "family": "Modernism",
    "scheme": "light",
+   "moods": [
+    "expressive",
+    "technical",
+    "geometric",
+    "bold",
+    "warm"
+   ],
    "tier": "auto",
    "expressive": true,
    "page_kinds": [
@@ -1849,6 +1998,14 @@
    "name": "Corporate Dystopian",
    "family": "Speculative futurism",
    "scheme": "light",
+   "moods": [
+    "calm",
+    "minimal",
+    "serious",
+    "corporate",
+    "retro",
+    "futuristic"
+   ],
    "tier": "asked",
    "expressive": false,
    "page_kinds": [],
@@ -1926,6 +2083,14 @@
    "name": "Corporate Memphis",
    "family": "Digital-native",
    "scheme": "light",
+   "moods": [
+    "playful",
+    "expressive",
+    "colourful",
+    "bold",
+    "warm",
+    "corporate"
+   ],
    "tier": "auto",
    "expressive": true,
    "page_kinds": [
@@ -2005,6 +2170,15 @@
    "name": "Cyberpunk",
    "family": "Speculative futurism",
    "scheme": "dark",
+   "moods": [
+    "expressive",
+    "technical",
+    "geometric",
+    "bold",
+    "dark",
+    "retro",
+    "futuristic"
+   ],
    "tier": "auto",
    "expressive": true,
    "page_kinds": [
@@ -2087,6 +2261,11 @@
    "name": "Dark Industrial",
    "family": "Digital-native",
    "scheme": "dark",
+   "moods": [
+    "technical",
+    "geometric",
+    "dark"
+   ],
    "tier": "auto",
    "expressive": false,
    "page_kinds": [
@@ -2166,6 +2345,13 @@
    "name": "De Stijl",
    "family": "Modernism",
    "scheme": "light",
+   "moods": [
+    "playful",
+    "expressive",
+    "geometric",
+    "bold",
+    "warm"
+   ],
    "tier": "auto",
    "expressive": true,
    "page_kinds": [
@@ -2241,6 +2427,10 @@
    "name": "Deconstructivism",
    "family": "Modernism",
    "scheme": "light",
+   "moods": [
+    "expressive",
+    "warm"
+   ],
    "tier": "auto",
    "expressive": true,
    "page_kinds": [
@@ -2321,6 +2511,10 @@
    "name": "Digital Maximalism",
    "family": "Digital-native",
    "scheme": "dark",
+   "moods": [
+    "expressive",
+    "dark"
+   ],
    "tier": "auto",
    "expressive": true,
    "page_kinds": [
@@ -2404,6 +2598,10 @@
    "name": "Domestic Futurism",
    "family": "Original Studies",
    "scheme": "light",
+   "moods": [
+    "tactile",
+    "warm"
+   ],
    "tier": "auto",
    "expressive": true,
    "page_kinds": [
@@ -2486,6 +2684,10 @@
    "name": "Early Web",
    "family": "Digital archaeology",
    "scheme": "light",
+   "moods": [
+    "minimal",
+    "retro"
+   ],
    "tier": "asked",
    "expressive": false,
    "page_kinds": [],
@@ -2558,6 +2760,13 @@
    "name": "Newspaper Editorial",
    "family": "Publishing",
    "scheme": "light",
+   "moods": [
+    "minimal",
+    "technical",
+    "warm",
+    "editorial",
+    "elegant"
+   ],
    "tier": "auto",
    "expressive": false,
    "page_kinds": [
@@ -2644,6 +2853,11 @@
    "name": "Flat",
    "family": "Digital-native",
    "scheme": "light",
+   "moods": [
+    "geometric",
+    "expressive",
+    "minimal"
+   ],
    "tier": "auto",
    "expressive": false,
    "page_kinds": [
@@ -2724,6 +2938,14 @@
    "name": "Skyglass",
    "family": "Digital archaeology",
    "scheme": "light",
+   "moods": [
+    "playful",
+    "expressive",
+    "tactile",
+    "colourful",
+    "bold",
+    "retro"
+   ],
    "tier": "auto",
    "expressive": true,
    "page_kinds": [
@@ -2800,6 +3022,11 @@
    "name": "Glassmorphism",
    "family": "Digital-native",
    "scheme": "light",
+   "moods": [
+    "bold",
+    "expressive",
+    "tactile"
+   ],
    "tier": "auto",
    "expressive": true,
    "page_kinds": [
@@ -2879,6 +3106,14 @@
    "name": "Tender Machine",
    "family": "Speculative futurism",
    "scheme": "light",
+   "moods": [
+    "expressive",
+    "tactile",
+    "bold",
+    "warm",
+    "retro",
+    "futuristic"
+   ],
    "tier": "asked",
    "expressive": false,
    "page_kinds": [],
@@ -2956,6 +3191,10 @@
    "name": "High-Tech",
    "family": "Physical & industrial",
    "scheme": "light",
+   "moods": [
+    "technical",
+    "geometric"
+   ],
    "tier": "auto",
    "expressive": true,
    "page_kinds": [
@@ -3037,6 +3276,10 @@
    "name": "Card Stack",
    "family": "Digital archaeology",
    "scheme": "light",
+   "moods": [
+    "calm",
+    "retro"
+   ],
    "tier": "asked",
    "expressive": false,
    "page_kinds": [],
@@ -3114,6 +3357,11 @@
    "name": "Institutional Modernism",
    "family": "Original Studies",
    "scheme": "light",
+   "moods": [
+    "technical",
+    "geometric",
+    "corporate"
+   ],
    "tier": "auto",
    "expressive": false,
    "page_kinds": [
@@ -3194,6 +3442,11 @@
    "name": "Instrumentation",
    "family": "Physical & industrial",
    "scheme": "dark",
+   "moods": [
+    "serious",
+    "tactile",
+    "dark"
+   ],
    "tier": "auto",
    "expressive": false,
    "page_kinds": [
@@ -3273,6 +3526,12 @@
    "name": "ISOTYPE",
    "family": "Publishing",
    "scheme": "light",
+   "moods": [
+    "technical",
+    "geometric",
+    "warm",
+    "editorial"
+   ],
    "tier": "auto",
    "expressive": false,
    "page_kinds": [
@@ -3355,6 +3614,14 @@
    "name": "Japanese Minimalism",
    "family": "Physical & industrial",
    "scheme": "light",
+   "moods": [
+    "calm",
+    "minimal",
+    "serious",
+    "corporate",
+    "warm",
+    "elegant"
+   ],
    "tier": "auto",
    "expressive": false,
    "page_kinds": [
@@ -3436,6 +3703,17 @@
    "name": "Bridge Console",
    "family": "Speculative futurism",
    "scheme": "dark",
+   "moods": [
+    "playful",
+    "expressive",
+    "technical",
+    "geometric",
+    "bold",
+    "warm",
+    "dark",
+    "retro",
+    "futuristic"
+   ],
    "tier": "asked",
    "expressive": false,
    "page_kinds": [],
@@ -3511,6 +3789,12 @@
    "name": "Letterpress",
    "family": "Publishing",
    "scheme": "light",
+   "moods": [
+    "tactile",
+    "warm",
+    "editorial",
+    "elegant"
+   ],
    "tier": "auto",
    "expressive": true,
    "page_kinds": [
@@ -3592,6 +3876,15 @@
    "name": "Luxury Editorial",
    "family": "Publishing",
    "scheme": "light",
+   "moods": [
+    "expressive",
+    "geometric",
+    "bold",
+    "warm",
+    "editorial",
+    "luxury",
+    "elegant"
+   ],
    "tier": "auto",
    "expressive": false,
    "page_kinds": [
@@ -3675,6 +3968,11 @@
    "name": "One-Bit",
    "family": "Digital archaeology",
    "scheme": "light",
+   "moods": [
+    "technical",
+    "geometric",
+    "retro"
+   ],
    "tier": "asked",
    "expressive": false,
    "page_kinds": [],
@@ -3750,6 +4048,11 @@
    "name": "Layered Paper",
    "family": "Digital-native",
    "scheme": "light",
+   "moods": [
+    "geometric",
+    "expressive",
+    "tactile"
+   ],
    "tier": "auto",
    "expressive": false,
    "page_kinds": [
@@ -3828,6 +4131,10 @@
    "name": "Mechanical Digitalism",
    "family": "Original Studies",
    "scheme": "dark",
+   "moods": [
+    "tactile",
+    "dark"
+   ],
    "tier": "auto",
    "expressive": true,
    "page_kinds": [
@@ -3909,6 +4216,14 @@
    "name": "Memphis",
    "family": "Physical & industrial",
    "scheme": "light",
+   "moods": [
+    "playful",
+    "expressive",
+    "geometric",
+    "colourful",
+    "bold",
+    "warm"
+   ],
    "tier": "auto",
    "expressive": true,
    "page_kinds": [
@@ -3997,6 +4312,15 @@
    "name": "Modernist Book",
    "family": "Publishing",
    "scheme": "light",
+   "moods": [
+    "calm",
+    "minimal",
+    "serious",
+    "corporate",
+    "warm",
+    "editorial",
+    "elegant"
+   ],
    "tier": "auto",
    "expressive": false,
    "page_kinds": [
@@ -4076,6 +4400,12 @@
    "name": "Monochrome",
    "family": "Digital-native",
    "scheme": "light",
+   "moods": [
+    "minimal",
+    "serious",
+    "corporate",
+    "technical"
+   ],
    "tier": "auto",
    "expressive": false,
    "page_kinds": [
@@ -4156,6 +4486,12 @@
    "name": "Blue Prompt",
    "family": "Digital archaeology",
    "scheme": "dark",
+   "moods": [
+    "technical",
+    "tactile",
+    "dark",
+    "retro"
+   ],
    "tier": "asked",
    "expressive": false,
    "page_kinds": [],
@@ -4233,6 +4569,10 @@
    "name": "Neumorphism",
    "family": "Digital-native",
    "scheme": "light",
+   "moods": [
+    "tactile",
+    "expressive"
+   ],
    "tier": "auto",
    "expressive": true,
    "page_kinds": [
@@ -4312,6 +4652,10 @@
    "name": "New Wave",
    "family": "Modernism",
    "scheme": "light",
+   "moods": [
+    "expressive",
+    "warm"
+   ],
    "tier": "auto",
    "expressive": true,
    "page_kinds": [
@@ -4392,6 +4736,13 @@
    "name": "Graphite Cube",
    "family": "Digital archaeology",
    "scheme": "light",
+   "moods": [
+    "minimal",
+    "serious",
+    "corporate",
+    "technical",
+    "retro"
+   ],
    "tier": "asked",
    "expressive": false,
    "page_kinds": [],
@@ -4469,6 +4820,11 @@
    "name": "Five-Star Pastel",
    "family": "Speculative futurism",
    "scheme": "light",
+   "moods": [
+    "warm",
+    "retro",
+    "futuristic"
+   ],
    "tier": "asked",
    "expressive": false,
    "page_kinds": [],
@@ -4543,6 +4899,11 @@
    "name": "Typewriter Modern",
    "family": "Physical & industrial",
    "scheme": "light",
+   "moods": [
+    "calm",
+    "minimal",
+    "warm"
+   ],
    "tier": "auto",
    "expressive": false,
    "page_kinds": [
@@ -4624,6 +4985,15 @@
    "name": "Folder Kingdom",
    "family": "Digital archaeology",
    "scheme": "light",
+   "moods": [
+    "calm",
+    "minimal",
+    "serious",
+    "corporate",
+    "tactile",
+    "geometric",
+    "retro"
+   ],
    "tier": "asked",
    "expressive": false,
    "page_kinds": [],
@@ -4701,6 +5071,13 @@
    "name": "Stylus Green",
    "family": "Digital archaeology",
    "scheme": "light",
+   "moods": [
+    "minimal",
+    "serious",
+    "corporate",
+    "technical",
+    "retro"
+   ],
    "tier": "asked",
    "expressive": false,
    "page_kinds": [],
@@ -4778,6 +5155,15 @@
    "name": "Paper Computing",
    "family": "Original Studies",
    "scheme": "light",
+   "moods": [
+    "calm",
+    "minimal",
+    "serious",
+    "corporate",
+    "tactile",
+    "geometric",
+    "warm"
+   ],
    "tier": "auto",
    "expressive": false,
    "page_kinds": [
@@ -4857,6 +5243,11 @@
    "name": "Post-Dashboard",
    "family": "Original Studies",
    "scheme": "light",
+   "moods": [
+    "minimal",
+    "technical",
+    "warm"
+   ],
    "tier": "auto",
    "expressive": false,
    "page_kinds": [
@@ -4937,6 +5328,13 @@
    "name": "Punk Zine",
    "family": "Publishing",
    "scheme": "light",
+   "moods": [
+    "playful",
+    "expressive",
+    "bold",
+    "warm",
+    "editorial"
+   ],
    "tier": "auto",
    "expressive": true,
    "page_kinds": [
@@ -5015,6 +5413,13 @@
    "name": "Quiet Computing",
    "family": "Original Studies",
    "scheme": "light",
+   "moods": [
+    "calm",
+    "minimal",
+    "serious",
+    "corporate",
+    "warm"
+   ],
    "tier": "auto",
    "expressive": false,
    "page_kinds": [
@@ -5096,6 +5501,12 @@
    "name": "Radical Minimalism",
    "family": "Digital-native",
    "scheme": "light",
+   "moods": [
+    "calm",
+    "minimal",
+    "serious",
+    "corporate"
+   ],
    "tier": "auto",
    "expressive": false,
    "page_kinds": [
@@ -5175,6 +5586,16 @@
    "name": "Teletext Salon",
    "family": "Speculative futurism",
    "scheme": "light",
+   "moods": [
+    "expressive",
+    "technical",
+    "tactile",
+    "geometric",
+    "bold",
+    "warm",
+    "retro",
+    "futuristic"
+   ],
    "tier": "asked",
    "expressive": false,
    "page_kinds": [],
@@ -5255,6 +5676,13 @@
    "name": "Scientific Publishing",
    "family": "Publishing",
    "scheme": "light",
+   "moods": [
+    "minimal",
+    "serious",
+    "corporate",
+    "technical",
+    "editorial"
+   ],
    "tier": "auto",
    "expressive": false,
    "page_kinds": [
@@ -5330,6 +5758,12 @@
    "name": "Scientific Rationalism",
    "family": "Original Studies",
    "scheme": "light",
+   "moods": [
+    "minimal",
+    "serious",
+    "corporate",
+    "technical"
+   ],
    "tier": "auto",
    "expressive": false,
    "page_kinds": [
@@ -5412,6 +5846,10 @@
    "name": "Skeuomorphism",
    "family": "Physical & industrial",
    "scheme": "light",
+   "moods": [
+    "tactile",
+    "expressive"
+   ],
    "tier": "asked",
    "expressive": false,
    "page_kinds": [],
@@ -5493,6 +5931,10 @@
    "name": "Soft UI",
    "family": "Digital-native",
    "scheme": "light",
+   "moods": [
+    "calm",
+    "warm"
+   ],
    "tier": "auto",
    "expressive": false,
    "page_kinds": [
@@ -5575,6 +6017,14 @@
    "name": "Solarpunk",
    "family": "Speculative futurism",
    "scheme": "light",
+   "moods": [
+    "playful",
+    "expressive",
+    "bold",
+    "warm",
+    "retro",
+    "futuristic"
+   ],
    "tier": "auto",
    "expressive": true,
    "page_kinds": [
@@ -5652,6 +6102,15 @@
    "name": "Space Age",
    "family": "Speculative futurism",
    "scheme": "light",
+   "moods": [
+    "expressive",
+    "tactile",
+    "geometric",
+    "bold",
+    "warm",
+    "retro",
+    "futuristic"
+   ],
    "tier": "auto",
    "expressive": true,
    "page_kinds": [
@@ -5737,6 +6196,12 @@
    "name": "Spatial Computing",
    "family": "Original Studies",
    "scheme": "light",
+   "moods": [
+    "expressive",
+    "technical",
+    "geometric",
+    "bold"
+   ],
    "tier": "auto",
    "expressive": true,
    "page_kinds": [
@@ -5818,6 +6283,12 @@
    "name": "Swiss",
    "family": "Modernism",
    "scheme": "light",
+   "moods": [
+    "minimal",
+    "serious",
+    "technical",
+    "geometric"
+   ],
    "tier": "auto",
    "expressive": false,
    "page_kinds": [
@@ -5906,6 +6377,14 @@
    "name": "Technical Manual",
    "family": "Publishing",
    "scheme": "light",
+   "moods": [
+    "minimal",
+    "serious",
+    "corporate",
+    "technical",
+    "warm",
+    "editorial"
+   ],
    "tier": "auto",
    "expressive": false,
    "page_kinds": [
@@ -5987,6 +6466,13 @@
    "name": "Technical Romanticism",
    "family": "Original Studies",
    "scheme": "light",
+   "moods": [
+    "minimal",
+    "serious",
+    "corporate",
+    "technical",
+    "warm"
+   ],
    "tier": "auto",
    "expressive": true,
    "page_kinds": [
@@ -6067,6 +6553,15 @@
    "name": "Terminal",
    "family": "Digital archaeology",
    "scheme": "dark",
+   "moods": [
+    "minimal",
+    "serious",
+    "corporate",
+    "technical",
+    "geometric",
+    "dark",
+    "retro"
+   ],
    "tier": "asked",
    "expressive": false,
    "page_kinds": [],
@@ -6148,6 +6643,10 @@
    "name": "Typographic Computing",
    "family": "Original Studies",
    "scheme": "light",
+   "moods": [
+    "expressive",
+    "warm"
+   ],
    "tier": "auto",
    "expressive": true,
    "page_kinds": [
@@ -6227,6 +6726,11 @@
    "name": "Typographic Maximalism",
    "family": "Publishing",
    "scheme": "light",
+   "moods": [
+    "expressive",
+    "warm",
+    "editorial"
+   ],
    "tier": "auto",
    "expressive": true,
    "page_kinds": [
@@ -6307,6 +6811,10 @@
    "name": "Ulm",
    "family": "Modernism",
    "scheme": "light",
+   "moods": [
+    "technical",
+    "geometric"
+   ],
    "tier": "auto",
    "expressive": false,
    "page_kinds": [
@@ -6393,6 +6901,12 @@
    "name": "Lab Workstation",
    "family": "Digital archaeology",
    "scheme": "light",
+   "moods": [
+    "technical",
+    "tactile",
+    "warm",
+    "retro"
+   ],
    "tier": "asked",
    "expressive": false,
    "page_kinds": [],
@@ -6474,6 +6988,10 @@
    "name": "Web Brutalism",
    "family": "Digital-native",
    "scheme": "light",
+   "moods": [
+    "minimal",
+    "calm"
+   ],
    "tier": "asked",
    "expressive": false,
    "page_kinds": [],
@@ -6546,6 +7064,11 @@
    "name": "Grey Bureau",
    "family": "Digital archaeology",
    "scheme": "light",
+   "moods": [
+    "technical",
+    "geometric",
+    "retro"
+   ],
    "tier": "asked",
    "expressive": false,
    "page_kinds": [],
@@ -6626,6 +7149,11 @@
    "name": "Teal Desktop",
    "family": "Digital archaeology",
    "scheme": "light",
+   "moods": [
+    "technical",
+    "geometric",
+    "retro"
+   ],
    "tier": "asked",
    "expressive": false,
    "page_kinds": [],
@@ -6703,6 +7231,13 @@
    "name": "Document Desk",
    "family": "Digital archaeology",
    "scheme": "light",
+   "moods": [
+    "serious",
+    "tactile",
+    "geometric",
+    "warm",
+    "retro"
+   ],
    "tier": "asked",
    "expressive": false,
    "page_kinds": [],
@@ -6780,6 +7315,16 @@
    "name": "Y2K",
    "family": "Digital archaeology",
    "scheme": "light",
+   "moods": [
+    "expressive",
+    "technical",
+    "tactile",
+    "geometric",
+    "bold",
+    "retro",
+    "playful",
+    "futuristic"
+   ],
    "tier": "auto",
    "expressive": true,
    "page_kinds": [

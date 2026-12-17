@@ -5,6 +5,7 @@ From the repository root:
   python scripts/build_style_catalog.py
   uv run --no-project --with fonttools --with brotli python scripts/build_style_catalog.py --card-fonts
   uv run --no-project --with playwright --with pillow python scripts/build_style_catalog.py --previews
+  uv run --no-project --with pillow python scripts/build_style_catalog.py --thumbs
 
 Downloads the 85 guides of the interfaces collection
 (https://interfaces.apps.jbl2024.com, MIT) as `docs/styles/<slug>.md`, and the
@@ -29,7 +30,9 @@ Writes, under anton/core/artifacts/styles/:
   1280x800, shrunk to 560 px wide, captured with Playwright in the installed
   Chrome (`channel="chrome"`), the showroom's own navigation and labels hidden,
   its kickers dropped and the source names of renamed styles rewritten to
-  the catalog's names (the build fails if one is left in the page's text).
+  the catalog's names (the build fails if one is left in the page's text);
+- with --thumbs, card_thumbs/<app>-<slug>.webp: each preview at 240 px wide,
+  for the cards' browser of every style.
 
 The source names of styles named after products, companies, people or films
 stay only in the credits; every text the code shows is scrubbed of them.
@@ -458,6 +461,45 @@ def _signature(grammar: str, dos: list[str]) -> list[str]:
 # ── main ─────────────────────────────────────────────────────────────────
 
 
+# Mood words, for the cards' search: from each style's visual DNA (0-100),
+# family and colours, plus a curated few. About 18 words in all.
+MOODS_CURATED = {
+    "luxury-editorial": ["luxury", "elegant"], "art-deco": ["luxury", "elegant"], "letterpress": ["elegant", "warm"],
+    "modernist-book": ["elegant"], "editorial": ["elegant"], "japanese-minimalism": ["calm", "elegant"],
+    "corporate-memphis": ["playful", "corporate"], "memphis": ["playful"], "y2k": ["playful", "futuristic"],
+    "punk-zine": ["bold"], "anti-design": ["bold"], "cyberpunk": ["futuristic", "bold"],
+    "institutional-modernism": ["corporate"], "clinical-futurism": ["futuristic"],
+}
+_MOOD_FAMILIES = {
+    "Digital archaeology": ["retro"], "Speculative futurism": ["retro", "futuristic"], "Publishing": ["editorial"],
+}
+
+
+def _warm(hex_colour: str, lean: int) -> bool:
+    """Whether a colour leans red-yellow by at least `lean` (0-255)."""
+    r, g, b = (int(hex_colour[i:i + 2], 16) for i in (1, 3, 5))
+    return r - b >= lean and r >= g
+
+
+def _moods(slug: str, family: str, dna: dict, tokens: dict, dark: bool) -> list[str]:
+    """Two or more mood words, in a fixed order."""
+    rigid, ornate, dense = (dna.get(k, 50) for k in ("Structural rigidity", "Ornamentation", "Information density"))
+    tactile, loud, geometric, colourful = (dna.get(k, 50) for k in (
+        "Physical materiality", "Visual expressiveness", "Geometric abstraction", "Chromatic richness"))
+    rules = {
+        "playful": loud >= 70 and colourful >= 60, "expressive": loud >= 65,
+        "calm": ornate <= 30 and dense <= 60 and loud < 60, "minimal": ornate <= 20 and colourful <= 35,
+        "serious": rigid >= 70 and loud <= 40, "corporate": rigid >= 70 and loud <= 35 and colourful <= 45,
+        "technical": dense >= 70 and rigid >= 60, "tactile": tactile >= 60, "geometric": geometric >= 75,
+        "colourful": colourful >= 70, "bold": loud >= 60 and (colourful >= 60 or geometric >= 70),
+        "warm": _warm(tokens["bg"], 10) or (_warm(tokens["accent"], 60) and colourful >= 50), "dark": dark,
+    }
+    moods = [m for m, ok in rules.items() if ok] + _MOOD_FAMILIES.get(family, []) + MOODS_CURATED.get(slug, [])
+    if len(set(moods)) < 2:
+        moods += ["expressive" if loud >= 50 else "calm", "tactile" if tactile >= 40 else "minimal"]
+    return sorted(set(moods), key=moods.index)
+
+
 def _fetch(url: str) -> bytes:
     request = urllib.request.Request(url, headers={"User-Agent": "anton-style-catalog"})
     with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310 — fixed https URLs
@@ -535,6 +577,7 @@ def build(src: Path, fonts: dict[str, dict]) -> dict:
         display, body = fonts_rec["display"], fonts_rec["body"]
         styles.append({
             "slug": slug, "name": name, "family": p.get("family") or "", "scheme": "dark" if dark else "light",
+            "moods": _moods(slug, p.get("family") or "", dna, tokens, dark),
             "tier": "asked" if tier == Q else "auto", "expressive": tier == E,
             "page_kinds": kinds, "subjects": _subjects(slug, best_for) if tier != Q else [],
             "summary": summary, "one_line": one_line, "tokens": tokens,
@@ -549,7 +592,8 @@ def build(src: Path, fonts: dict[str, dict]) -> dict:
                 # The body face cut to the letters of its name (`--card-fonts`), or "".
                 "body_font": card_font_name(body["family"], _nearest(body["weights"], 400), "name")
                 if body["family"] else "",
-                # The showroom screenshots (`--previews`), by app.
+                # The showroom screenshots (`--previews`), by app; the same names
+                # under card_thumbs/ at 240 px (`--thumbs`).
                 "previews": {app: preview_name(app, slug) for app in PREVIEW_APPS},
             },
         })
@@ -677,6 +721,23 @@ def _source_terms(src: Path, slug: str) -> list[tuple[str, str, str]]:
     return sorted(terms, key=lambda t: -len(t[0]))
 
 
+THUMB_WIDTH, THUMB_QUALITY = 240, 45
+
+
+def make_thumbs(catalog: dict) -> None:
+    """Each preview at `THUMB_WIDTH`, for the cards' browser of every style."""
+    from PIL import Image
+
+    out = OUT_DIR / "card_thumbs"
+    shutil.rmtree(out, ignore_errors=True)
+    out.mkdir(parents=True)
+    for style in catalog["styles"]:
+        for name in style["card"]["previews"].values():
+            with Image.open(OUT_DIR / "card_previews" / name) as preview:
+                thumb = preview.convert("RGB").resize((THUMB_WIDTH, THUMB_WIDTH * 800 // 1280), Image.LANCZOS)
+            thumb.save(out / name, "WEBP", quality=THUMB_QUALITY, method=6)
+
+
 def capture_previews(catalog: dict, src: Path) -> None:
     """Each style's showroom pages, top fold, as small webp files, with
     the source names of renamed styles rewritten to the catalog's names and
@@ -750,6 +811,8 @@ def main(argv: list[str]) -> None:
         cut_card_fonts(catalog, by_name)
     if "--previews" in argv:
         capture_previews(catalog, CACHE_DIR)
+    if "--thumbs" in argv or "--previews" in argv:
+        make_thumbs(catalog)
     weights = sum(len(f["weights"]) for f in trimmed["families"])
     print(f"wrote {len(catalog['styles'])} styles; fonts.json: {len(trimmed['families'])} families, "
           f"{weights} weights, {2 * weights} URLs")

@@ -6,8 +6,10 @@ Swiss", then the widget's state); the agent passes the chosen slug as
 `style` to `generate_artifact`. "Don't ask me again" is remembered here, in
 code, before the turn runs (`remember_choice`, through `memorize`): a
 `never` rule carrying `cards.MARKER`, globally or for this project, and
-`cards_off` checks for it before any cards are shown. "More styles" and
-"Learn more" happen in the widget itself, with no turn.
+`cards_off` checks for it before any cards are shown. Browsing, searching
+and "Learn more" happen in the widget itself, with no turn; a search with no
+result can ask for styles like its words, which `query` ranks first in a
+fresh widget.
 """
 
 from __future__ import annotations
@@ -30,7 +32,8 @@ the user gave no style, brand, site or template and the look is open. Otherwise 
 you may offer cards afterwards to restyle.
 - After it, end your turn. The pick arrives as "Use <name>" with the widget state: pass its \
 `chosen` slug as `style` to `generate_artifact` (`edit_artifact` to restyle). "Just pick for \
-me": build without `style`."""
+me": build without `style`. `Show me styles like "<words>"`: call it again with those words \
+as `query`."""
 
 
 def cards_off(session: "ChatSession") -> bool:
@@ -89,10 +92,11 @@ async def handle_show_style_options(session: "ChatSession", tc_input: dict) -> T
     request = str(tc_input.get("request") or "").strip()
     kind = str(tc_input.get("page_kind") or "").strip().lower()
     kind = kind if kind in PAGE_KINDS else page_kind_of(request)
-    picks = candidates(session, page_kind=kind, texts=(request,))
-    if not picks:
+    query = str(tc_input.get("query") or "").strip()[:120]
+    order = candidates(session, page_kind=kind, texts=(request,), query=query, every=True)
+    if not order:
         return ToolOutcome("No catalog style fits here: build now without `style`.", ok=True)
-    html, state = build_page(picks, page_kind=kind, title=str(tc_input.get("title") or ""), brand=brand)
+    html, state = build_page(order, page_kind=kind, title=str(tc_input.get("title") or ""), brand=brand)
     slug = store.create(name=ARTIFACT_NAME, description=f"Style options for a {kind}", type="html-app",
                         primary="index.html", display="widget").slug
     # The state too, so `inspect_artifact` sees what is offered.
@@ -120,6 +124,7 @@ def _tool():
                 "request": {"type": "string", "description": "What the user wants built, in their words."},
                 "page_kind": {"type": "string", "enum": list(PAGE_KINDS)},
                 "title": {"type": "string", "description": "Short title of the page, shown on the cards."},
+                "query": {"type": "string", "description": "Words for a look the user asked for, ranked first."},
             },
             "required": ["request"],
         },

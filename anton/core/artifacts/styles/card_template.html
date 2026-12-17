@@ -54,16 +54,35 @@ h3 { margin: 0; font-size: 15px; font-weight: 600; }
 .btn.ghost { background: rgba(255, 255, 255, 0.92); color: #0e0f10; }
 .btn.ghost:hover { background: #ffffff; }
 .overlay .btn:focus-visible { outline-color: #ffffff; }
-.label { display: flex; flex-direction: column; gap: 1px; padding: 0 2px; }
+.small .btn { min-width: 112px; padding: 5px 10px; font-size: 12.5px; }
+.label { display: flex; flex-direction: column; gap: 1px; padding: 0 2px; min-width: 0; }
 .name { font-weight: 600; }
 .about { color: var(--ink-3); font-size: 12.5px; }
 .card .about { overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.small .about { display: block; white-space: nowrap; text-overflow: ellipsis; }
 .more { margin-top: 10px; }
+.tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-bottom: 10px; }
+.tools input { flex: 1 1 200px; min-width: 0; padding: 6px 10px; border: 1px solid var(--line-2); border-radius: 8px; background: var(--surface); color: var(--ink); font: inherit; }
+.tools input::placeholder { color: var(--ink-3); }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+.chip { padding: 3px 10px; border: 1px solid var(--line-2); border-radius: 999px; background: none; color: var(--ink-2); font-size: 12.5px; cursor: pointer; }
+.chip:hover { background: var(--surface-2); }
+.chip[aria-pressed="true"] { background: var(--solid); border-color: var(--solid); color: var(--solid-ink); }
+.count { margin: 0 0 8px; color: var(--ink-3); font-size: 12px; }
+/* The host caps the frame at 640 px and hides the rest, so the browser and an
+   opened card keep the page within it and scroll inside their own box
+   (`fit`): the one place this page breaks the no-inner-scroll rule of
+   widgets, because 85 styles cannot fit a message. */
+.scroll { overflow-y: auto; overscroll-behavior: contain; }
+.scroll > .grid { padding: 2px; }
+.none { padding: 24px 4px; text-align: center; color: var(--ink-3); display: flex; flex-direction: column; align-items: center; gap: 12px; }
 .detail { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 20px; }
 @media (max-width: 559px) { .detail { grid-template-columns: minmax(0, 1fr); } }
 .side { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 .detail .shot { border-radius: var(--radius); border: 1px solid var(--line); overflow: hidden; background: var(--surface-2); }
 .detail .shot img { display: block; width: 100%; }
+.detail .shot.natural { align-self: start; }
+.detail .shot.natural img { width: auto; max-width: 100%; }
 .info { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 .info h4 { margin: 0; font-size: 22px; line-height: 1.15; font-weight: 600; }
 .info p { margin: 0; }
@@ -71,6 +90,7 @@ h3 { margin: 0; font-size: 15px; font-weight: 600; }
 .kicker { color: var(--ink-3); font-size: 11.5px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; }
 .type { display: grid; grid-template-columns: auto 1fr; gap: 4px 14px; align-items: baseline; }
 .type .face { font-size: 19px; line-height: 1.2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.moods { color: var(--ink-3); font-size: 12.5px; }
 .palette { display: flex; flex-wrap: wrap; gap: 10px 14px; }
 .swatch { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ink-3); }
 .swatch i { width: 18px; height: 18px; border-radius: 5px; border: 1px solid var(--line-2); }
@@ -99,8 +119,28 @@ h3 { margin: 0; font-size: 15px; font-weight: 600; }
   <h3 id="heading"></h3>
   <button type="button" class="quiet" id="pick">Just pick for me</button>
 </div>
-<div class="grid" id="cards"></div>
-<button type="button" class="quiet more" id="more">More styles</button>
+<section id="top">
+  <div class="grid" id="cards"></div>
+  <button type="button" class="quiet more" id="browse"></button>
+</section>
+<section id="browser" hidden>
+  <div class="tools">
+    <label for="q" hidden>Search styles</label>
+    <input type="search" id="q" placeholder="Search by name, mood or family" autocomplete="off">
+    <button type="button" class="quiet" id="surprise">Surprise me</button>
+    <button type="button" class="quiet" id="back-top">Back to top picks</button>
+  </div>
+  <div class="chips" id="chips" role="group" aria-label="Filter styles"></div>
+  <p class="count" id="count" aria-live="polite"></p>
+  <div class="scroll" id="scroller">
+    <div class="grid small" id="all"></div>
+    <div id="sentinel"></div>
+    <div class="none" id="none" hidden>
+      <p id="none-text"></p>
+      <button type="button" class="btn primary" id="ask"></button>
+    </div>
+  </div>
+</section>
 <section class="detail" id="detail" hidden></section>
 <div class="foot">
   <label class="check" for="again"><input type="checkbox" id="again"> Don't ask me again</label>
@@ -111,13 +151,18 @@ h3 { margin: 0; font-size: 15px; font-weight: 600; }
 </div>
 </main>
 <script>
-const CARDS = /*__CARDS__*/;
+const STYLES = /*__STYLES__*/;  // every style, best first
+const TOP = /*__TOP__*/;  // the top picks' previews and faces
 const LOGO = /*__LOGO__*/;
 let state = /*__STATE__*/;
 const api = window.anton;
 const AGAIN = {global: "everywhere", project: "in this project"};
-const FIRST = 3;
-let shown = FIRST, open = null;
+const PALETTE = ["Background", "Surface", "Ink", "Accent", "Rule"];
+const BY = Object.fromEntries(STYLES.map((s, i) => [s.slug, Object.assign(s, {rank: i})]));
+const BATCH = 18, MAX_HEIGHT = 640;
+let mode = "top", open = null, results = STYLES, shown = 0;
+const filters = {scheme: new Set(), family: new Set()};
+const $ = (id) => document.getElementById(id);
 function el(tag, cls, text) {
   const n = document.createElement(tag);
   if (cls) n.className = cls;
@@ -131,84 +176,123 @@ function button(cls, text, slug, action) {
   b.dataset.action = action;
   return b;
 }
-function picture(card, alt) {
-  const img = el("img");
-  img.alt = alt;
-  if (card.preview) img.src = card.preview;
+function picture(s, large) {
+  const img = el("img"), top = TOP[s.slug];
+  img.alt = s.name + " preview";
+  img.decoding = "async";
+  const src = top ? top.preview : s.thumb;
+  if (src) img.src = src;
+  if (!large && !top) { img.width = 240; img.height = 150; }
   return img;
 }
-function tile(o) {  // a card: the preview, its actions on hover or focus, the name
-  const card = CARDS[o.slug], c = el("article", "card"), thumb = el("div", "thumb"), ov = el("div", "overlay");
-  c.dataset.slug = o.slug;
-  ov.append(button("btn primary", "Use this style", o.slug, "use"), button("btn ghost", "Learn more", o.slug, "learn"));
-  ov.firstChild.setAttribute("aria-label", "Use " + o.name);
-  ov.lastChild.setAttribute("aria-label", "Learn more about " + o.name);
-  thumb.append(picture(card, o.name + " preview"), ov);
-  const label = el("div", "label"), name = el("span", "name", o.name);
-  name.style.fontFamily = card.display.stack;
-  label.append(name, el("span", "about", card.about));
+function tile(s) {  // a card: the picture, its actions on hover or focus, the name
+  const top = TOP[s.slug], c = el("article", "card"), thumb = el("div", "thumb"), ov = el("div", "overlay");
+  c.dataset.slug = s.slug;
+  ov.append(button("btn primary", "Use this style", s.slug, "use"), button("btn ghost", "Learn more", s.slug, "learn"));
+  ov.firstChild.setAttribute("aria-label", "Use " + s.name);
+  ov.lastChild.setAttribute("aria-label", "Learn more about " + s.name);
+  thumb.append(picture(s, false), ov);
+  const label = el("div", "label"), name = el("span", "name", s.name);
+  if (top && mode === "top") name.style.fontFamily = top.display;
+  label.append(name, el("span", "about", s.about));
   c.append(thumb, label);
   return c;
 }
-function detail(o) {  // the card opened: the preview, the title set in it and its palette; what it does and its type
-  const card = CARDS[o.slug], side = el("div", "side"), shot = el("div", "shot"), info = el("div", "info");
-  shot.append(picture(card, o.name + " preview"));
-  const h = el("h4", "", o.name);
-  h.style.fontFamily = card.display.stack;
-  h.style.fontWeight = card.display.weight;
+function detail(s) {  // a style opened: its picture, title and palette; what it does and its type
+  const top = TOP[s.slug], side = el("div", "side"), shot = el("div", top ? "shot" : "shot natural"), info = el("div", "info");
+  shot.append(picture(s, true));
+  const h = el("h4", "", s.name);
+  if (top) { h.style.fontFamily = top.display; h.style.fontWeight = top.weight; }
   const moves = el("ul", "moves");
-  card.moves.forEach((m) => moves.append(el("li", "", m)));
+  s.moves.forEach((m) => moves.append(el("li", "", m)));
   const type = el("div", "type");
-  for (const [role, face] of [["Display", card.display], ["Body", card.body]]) {
-    const f = el("span", "face", face.family);
-    f.style.fontFamily = face.stack;
-    if (face.weight) f.style.fontWeight = face.weight;
+  for (const [role, family, stack] of [["Display", s.display, top && top.display], ["Body", s.body, top && top.body]]) {
+    const f = el("span", "face", family);
+    if (stack) { f.style.fontFamily = stack; if (role === "Display") f.style.fontWeight = top.weight; }
     type.append(el("span", "kicker", role), f);
   }
   const palette = el("div", "palette");
-  card.palette.forEach((p) => {
-    const s = el("span", "swatch"), chip = el("i");
-    chip.style.background = p.value;
-    s.append(chip, el("b", "", p.label), document.createTextNode(p.value));
-    palette.append(s);
+  s.palette.forEach((value, i) => {
+    const sw = el("span", "swatch"), chip = el("i");
+    chip.style.background = value;
+    sw.append(chip, el("b", "", PALETTE[i]), document.createTextNode(value));
+    palette.append(sw);
   });
-  const bg = card.palette.find((p) => p.label === "Background").value, ink = card.palette.find((p) => p.label === "Ink").value;
-  const specimen = el("div", "specimen"), words = el("span", "", state.title || o.name);
-  specimen.style.background = bg;
-  specimen.style.color = ink;
-  words.style.fontFamily = card.display.stack;
-  words.style.fontWeight = card.display.weight;
+  const specimen = el("div", "specimen"), words = el("span", "", state.title || s.name);
+  specimen.style.background = s.palette[0];
+  specimen.style.color = s.palette[2];
+  if (top) { words.style.fontFamily = top.display; words.style.fontWeight = top.weight; }
   specimen.append(words);
   if (LOGO) { const img = el("img"); img.src = LOGO; img.alt = ""; specimen.append(img); }
   const actions = el("div", "actions");
-  actions.append(button("btn primary", "Use this style", o.slug, "use"), button("quiet", "Back", o.slug, "back"));
-  actions.firstChild.setAttribute("aria-label", "Use " + o.name);
+  actions.append(button("btn primary", "Use this style", s.slug, "use"), button("quiet", "Back", s.slug, "back"));
+  actions.firstChild.setAttribute("aria-label", "Use " + s.name);
   side.append(shot, specimen, palette);
-  info.append(h, el("p", "about", card.about), moves, type, actions,
+  info.append(h, el("p", "about", s.about), el("p", "moods", s.family + " · " + s.moods.join(", ")), moves, type, actions,
     el("p", "credit", "Preview and style adapted from the interfaces collection (interfaces.apps.jbl2024.com), MIT licence."));
   return [side, info];
 }
+function words(text) { return text.toLowerCase().match(/[a-z0-9]+/g) || []; }
+function score(s, query) {  // as `select.query_score`: every word starts a word of the name (3), moods (2) or the rest (1)
+  const fields = [[3, words(s.name)], [2, s.moods], [1, words([s.about, s.family, ...s.tags].join(" "))]];
+  let total = 0;
+  for (const w of query) {
+    const best = Math.max(0, ...fields.filter(([, ws]) => ws.some((x) => x.startsWith(w))).map(([n]) => n));
+    if (!best) return 0;
+    total += best;
+  }
+  return total;
+}
+function search() {  // the filtered styles, best match first, else in ranked order
+  const query = words($("q").value);
+  results = STYLES.filter((s) => (!filters.scheme.size || filters.scheme.has(s.scheme))
+    && (!filters.family.size || filters.family.has(s.family)));
+  if (query.length) {
+    const scored = results.map((s) => [score(s, query), s]).filter(([n]) => n > 0);
+    results = scored.sort((a, b) => b[0] - a[0] || a[1].rank - b[1].rank).map(([, s]) => s);
+  }
+  const q = $("q").value.trim();
+  $("count").textContent = results.length === STYLES.length ? "" : results.length + " of " + STYLES.length + " styles";
+  $("none").hidden = results.length > 0;
+  $("none-text").textContent = "No style matches “" + q + "”" + (filters.scheme.size || filters.family.size ? " with these filters." : ".");
+  $("ask").textContent = "Ask Anton for ‘" + q + "’";
+  $("ask").hidden = !q;
+  $("all").replaceChildren();
+  shown = 0;
+  more();
+  fit($("scroller"));
+  $("scroller").scrollTop = 0;
+}
+function more() {  // the next batch of tiles, as the sentinel scrolls into view
+  $("all").append(...results.slice(shown, shown + BATCH).map(tile));
+  shown = Math.min(results.length, shown + BATCH);
+}
+function fit(box) {  // keep the page within the host's 640 px frame, `box` scrolling inside
+  box.style.maxHeight = "";
+  const over = document.documentElement.scrollHeight - MAX_HEIGHT;
+  if (over > 0) box.style.maxHeight = Math.max(200, box.offsetHeight - over) + "px";
+  box.classList.toggle("scroll", over > 0 || box === $("scroller"));
+}
 function render() {
-  document.getElementById("heading").textContent = state.title ? "Pick a style for " + state.title : "Pick a style";
-  const opened = state.options.find((o) => o.slug === open);
-  const grid = document.getElementById("cards"), more = document.getElementById("more"), pane = document.getElementById("detail");
-  grid.hidden = !!opened;
-  pane.hidden = !opened;
-  more.hidden = !!opened || state.options.length <= shown;
-  if (opened) pane.replaceChildren(...detail(opened));
-  else grid.replaceChildren(...state.options.slice(0, shown).map(tile));
-  const again = document.getElementById("again"), scope = document.getElementById("scope");
+  $("heading").textContent = state.title ? "Pick a style for " + state.title : "Pick a style";
+  const opened = open && BY[open];
+  $("top").hidden = !!opened || mode !== "top";
+  $("browser").hidden = !!opened || mode !== "browse";
+  $("detail").hidden = !opened;
+  if (opened) { $("detail").replaceChildren(...detail(opened)); fit($("detail")); }
+  else if (mode === "top") $("cards").replaceChildren(...state.options.map((o) => BY[o.slug]).filter(Boolean).map(tile));
+  const again = $("again"), scope = $("scope");
   again.checked = !!state.dont_ask_again;
   scope.hidden = !state.dont_ask_again;
   for (const r of scope.querySelectorAll("input")) r.checked = r.value === state.dont_ask_again;
 }
 function apply(s) {  // any valid state, from the user or pushed from outside
   if (!s || !Array.isArray(s.options)) return;
-  const known = s.options.filter((o) => o && CARDS[o.slug]);
+  const known = s.options.filter((o) => o && TOP[o.slug]);
   state = {
     title: typeof s.title === "string" ? s.title : state.title,
     options: known.length ? known : state.options,
-    chosen: CARDS[s.chosen] ? s.chosen : null,
+    chosen: BY[s.chosen] ? s.chosen : null,
     dont_ask_again: AGAIN[s.dont_ask_again] ? s.dont_ask_again : null,
   };
   render();
@@ -219,9 +303,11 @@ function send(message) {
   if (api) { api.setState(state); api.submit(state, message); }
 }
 function focus(selector) { const n = document.querySelector(selector); if (n) n.focus(); }
+let scrolled = 0;
+function show(slug) { scrolled = $("scroller").scrollTop; open = slug; render(); focus("#detail .btn"); }
 document.getElementById("options").addEventListener("click", (e) => {
   const b = e.target.closest("button[data-action]");
-  if (!b) {  // a tap on a preview shows its actions (touch has no hover)
+  if (!b) {  // a tap on a picture shows its actions (touch has no hover)
     const card = e.target.closest(".card");
     if (card) card.classList.toggle("show");
     return;
@@ -229,29 +315,49 @@ document.getElementById("options").addEventListener("click", (e) => {
   const slug = b.dataset.slug;
   if (b.dataset.action === "use") {
     state.chosen = slug;
-    send("Use " + CARDS[slug].name);
+    send("Use " + BY[slug].name);
   } else if (b.dataset.action === "learn") {
-    open = slug;
-    render();
-    focus("#detail .btn");
+    show(slug);
   } else {
     open = null;
     render();
+    $("scroller").scrollTop = scrolled;
     focus('.card[data-slug="' + CSS.escape(slug) + '"] .btn');
   }
 });
-document.getElementById("more").addEventListener("click", () => {
-  shown = state.options.length;
-  render();
-  focus('.card:nth-child(' + (FIRST + 1) + ') .btn');
+$("browse").textContent = "Browse all " + STYLES.length + " styles";
+$("browse").addEventListener("click", () => { mode = "browse"; render(); search(); $("q").focus(); });
+$("back-top").addEventListener("click", () => { mode = "top"; render(); focus("#cards .btn"); });
+$("surprise").addEventListener("click", () => {
+  const pool = STYLES.filter((s) => !TOP[s.slug]);
+  if (pool.length) show(pool[Math.floor(Math.random() * pool.length)].slug);
 });
-document.getElementById("pick").addEventListener("click", () => { state.chosen = null; send("Just pick for me"); });
-document.getElementById("again").addEventListener("change", (e) => {
+$("q").addEventListener("input", search);
+$("ask").addEventListener("click", () => { if (api) api.submit(state, "Show me styles like \"" + $("q").value.trim() + "\""); });
+const chips = [["scheme", "light", "Light"], ["scheme", "dark", "Dark"],
+  ...[...new Set(STYLES.map((s) => s.family))].map((f) => ["family", f, f])];
+$("chips").append(...chips.map(([group, value, text]) => {
+  const c = el("button", "chip", text);
+  c.type = "button";
+  c.setAttribute("aria-pressed", "false");
+  c.addEventListener("click", () => {
+    const on = !filters[group].has(value);
+    if (on) filters[group].add(value); else filters[group].delete(value);
+    c.setAttribute("aria-pressed", String(on));
+    search();
+  });
+  return c;
+}));
+new IntersectionObserver((seen) => { if (seen.some((x) => x.isIntersecting) && shown < results.length) more(); },
+  {root: $("scroller"), rootMargin: "300px"}).observe($("sentinel"));
+window.addEventListener("resize", () => { if (open) fit($("detail")); else if (mode === "browse") fit($("scroller")); });
+$("pick").addEventListener("click", () => { state.chosen = null; send("Just pick for me"); });
+$("again").addEventListener("change", (e) => {
   state.dont_ask_again = e.target.checked ? "global" : null;
   render();
   save();
 });
-document.getElementById("scope").addEventListener("change", (e) => {
+$("scope").addEventListener("change", (e) => {
   if (AGAIN[e.target.value]) state.dont_ask_again = e.target.value;
   save();
 });
