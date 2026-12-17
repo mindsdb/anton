@@ -9,4 +9,5 @@
    ]},
  "frontmost": {"app": "Mail", "bundle": "com.apple.mail", "pid": 501},
  "pointer": {"x": 640, "y": 416},
- "frames_held": null}
+ "frames_held": null,
+ "stopped": null}

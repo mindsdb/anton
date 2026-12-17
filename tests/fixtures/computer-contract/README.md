@@ -79,8 +79,11 @@ Response:
                          "x": 734, "y": 144, "w": 60, "h": 24, "secure": false}]} | null,
  "frontmost": {"app": "Safari", "bundle": "com.apple.Safari", "pid": 123},
  "pointer": {"x": 600, "y": 400},
- "frames_held": null | {"reason": "password_field_unbounded" | "accessibility_off" | "ax_read_failed", "since": 1734450000.0}}
+ "frames_held": null | {"reason": "password_field_unbounded" | "accessibility_off" | "ax_read_failed", "since": 1734450000.0},
+ "stopped": null | "escape" | "user_input" | "stop_request"}
 ```
+
+`stopped` (contract v1, review fix): the stop state that was pending when this observe began. This observe clears it. When it is non-null, anton MUST end the current `do` run or `act` and report "stopped by you". It must not keep acting.
 
 Rules for `frame` and `elements`:
 
@@ -193,7 +196,7 @@ The helper runs a listen-only event tap at session level.
 - **Esc twice within 1.0 s** sets the stop state to `escape`.
 - **Takeover.** While `busy`, real user input other than our tagged events sets the stop state to `user_input`. Real input means any of: a key down, a mouse down, a scroll, a changed modifier state, or 3 mouse moves within 0.25 s.
 
-Either one stops the current `/act`. The next `/act` call is refused with `stopped` until anton calls `/observe` again. That `/observe` clears the stop state, so anton has to look at the screen before it acts again.
+Either one stops the current `/act`. The next `/act` call is refused with `stopped` until anton calls `/observe` again. That `/observe` clears the stop state and **reports it in its `stopped` field**, so a stop can never be lost silently. Anton ends the run when it sees a stopped value.
 
 ## 2. Runtime credential: desktop to server
 

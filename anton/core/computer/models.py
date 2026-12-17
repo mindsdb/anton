@@ -117,6 +117,9 @@ class Observation(_Answer):
     frontmost: App | None = None
     pointer: Point | None = None
     frames_held: FramesHeld | None = None
+    #: The stop the user made (Esc twice, taking over, /stop) that was
+    #: pending when this observe began; this observe cleared it.
+    stopped: Literal["escape", "user_input", "stop_request"] | None = None
 
 
 class CommandResult(_Answer):
