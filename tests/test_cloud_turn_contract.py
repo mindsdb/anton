@@ -154,6 +154,28 @@ def test_interactive_is_false_unless_a_real_true(value):
     assert _interactive_request(value).interactive is False
 
 
+def _brand_request(value):
+    body = {"protocol_version": 1, "conversation_id": "c", "input": "hi"}
+    if value is not ...:
+        body["brand"] = value
+    return TurnRequestV1.from_json(json.dumps(body))
+
+
+def test_the_brand_is_read_and_its_bad_keys_dropped():
+    """ENG-5738: the org's brand, parsed defensively, never failing the turn."""
+    brand = _brand_request({
+        "name": "Acme", "accent": "#00AA77", "background_light": "white", "font": "mono", "radius": 8,
+        "house_style": "swiss", "allowed_styles": ["swiss", "nope"], "logo_data_uri": "https://x/logo.png",
+    }).brand
+    assert brand == {"name": "Acme", "accent": "#00aa77", "font": "mono", "radius": 8,
+                     "house_style": "swiss", "allowed_styles": ["swiss"]}
+
+
+@pytest.mark.parametrize("value", [..., None, "acme", [], {}, {"accent": 3}])
+def test_no_usable_brand_is_none(value):
+    assert _brand_request(value).brand is None
+
+
 def _connector_drafts_request(value):
     body = {"protocol_version": 1, "conversation_id": "c", "input": "hi"}
     if value is not ...:
