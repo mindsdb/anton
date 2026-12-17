@@ -194,13 +194,19 @@ def _with_screen(text: str, obs: Observation | None) -> ToolOutcome:
     return ToolOutcome(content=[*_image(obs), {"type": "text", "text": f"{text}\n\n{screen_text(obs)}"}], ok=True)
 
 
-async def _observe(state: _ComputerState, *, after_seq: int | None = None, timeout_ms: int | None = None) -> Observation:
+async def _observe(
+    state: _ComputerState, *, after_seq: int | None = None, timeout_ms: int | None = None, require_change: bool = False,
+) -> Observation:
     """A new screenshot and element table. Raises UserStopped when the
     observe reports a stop the user made: it cleared that stop, so nothing
-    may act again in this run."""
+    may act again in this run. ``require_change``: only a changed frame
+    settles the gate's stale table (a sheet can animate in after the wait)."""
     obs = await state.client.observe(elements=True, max_edge=MAX_EDGE, after_seq=after_seq, timeout_ms=timeout_ms)
     state.obs = obs
-    state.gate.observed(obs.elements.bundle if obs.elements else (obs.frontmost.bundle if obs.frontmost else None))
+    settled = not require_change or bool(obs.frame is not None and obs.frame.changed)
+    state.gate.observed(
+        obs.elements.bundle if obs.elements else (obs.frontmost.bundle if obs.frontmost else None), settled=settled,
+    )
     if obs.stopped:
         raise UserStopped(obs.stopped, obs)
     return obs
@@ -446,7 +452,9 @@ class _Reply:
         the next line is gated. False when the reply must end here."""
         self.dirty = False
         try:
-            fresh = await _observe(self.state, after_seq=self.last_seq, timeout_ms=RECHECK_MS)
+            # No change yet keeps the table stale: the next click by position
+            # then asks, since a sheet may still be on its way.
+            fresh = await _observe(self.state, after_seq=self.last_seq, timeout_ms=RECHECK_MS, require_change=True)
         except UserStopped as stop:
             self.stopped = stop.reason
             self.report.append(f"{STOPPED_BY_YOU} ({stop.reason})")
@@ -646,6 +654,8 @@ async def _stream_reply(session: "ChatSession", reply: _Reply, parser: LineParse
                         if reply.halted:
                             return True
     except TimeoutError:
+        # Lines still queued never run: drop them, as the reply ran out of time.
+        reply._halt("timeout")
         return False
     reply.feed(parser.flush())
     return True

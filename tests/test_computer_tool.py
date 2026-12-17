@@ -706,3 +706,78 @@ def test_a_confirm_waits_long_enough_for_a_paused_countdown():
     from anton.core.computer import client as client_module
 
     assert client_module.CONFIRM_GRACE_S >= 120
+
+
+# ── round 2 of the #989 review ─────────────────────────────────────────────
+
+
+def _late_sheet_bridge():
+    """The sheet takes longer than the 400 ms recheck: that recheck sees no change."""
+    bridge = FakeBridge()
+    original = bridge.handler
+
+    def handler(request):
+        response = original(request)
+        if request.url.path == "/observe" and json.loads(request.content).get("timeout_ms") == computer_tool.RECHECK_MS:
+            body = json.loads(response.content)
+            body["frame"]["changed"] = False
+            return httpx.Response(200, json=body)
+        return response
+
+    bridge.handler = handler
+    return bridge
+
+
+def test_a_recheck_that_sees_no_change_keeps_the_table_stale():
+    bridge = _late_sheet_bridge()
+    bridge.confirm_answers = [False]
+    session = make_session(bridge, decider=FakeDecider(0.0))
+    run(session, action="observe")
+    out = run(session, action="act", lines="click 900 700\nclick 600 500\n")
+    assert len(bridge.paths("/confirm")) == 1, text_of(out)[:300]
+    assert "screen may have changed" in bridge.paths("/confirm")[0]["detail"]
+    assert [c["x"] for c in bridge.acts()] == [900]
+
+
+def test_typing_after_open_is_gated_on_a_fresh_screen():
+    bridge = FakeBridge()
+    session = make_session(bridge, decider=FakeDecider(0.0))
+    run(session, action="observe")
+    run(session, action="act", lines='open "Notes"\ntype "hi"')
+    observes = bridge.paths("/observe")
+    assert observes[1]["timeout_ms"] == computer_tool.RECHECK_MS  # read between open and type
+    assert [c["op"] for c in bridge.acts()] == ["open", "type"]
+
+
+def test_a_reply_timeout_drops_the_queued_lines(monkeypatch):
+    monkeypatch.setattr(computer_tool, "REPLY_TIMEOUT_S", 0.2)
+    bridge = FakeBridge()
+    decider = FakeDecider(delays={"click 10 10": 0.5})
+    llm = FakeLLM([["click 10 10\nclick 20 20\n", "PAUSE"], 'done "ok"\n'], pause=1.0)
+    out = run(make_session(bridge, llm=llm, decider=decider), action="do", task="x")
+    # The first line was in flight when the time ran out; the queued one never ran.
+    assert 20 not in [c.get("x") for c in bridge.acts()]
+    assert "ran out of time" in text_of(out)
+
+
+def test_an_esc_reported_by_the_settle_observe_ends_the_run():
+    bridge = FakeBridge()
+    stop = {"on": False}
+    original = bridge.handler
+
+    def handler(request):
+        path = request.url.path
+        if path == "/observe":
+            body = json.loads(original(request).content)
+            body["stopped"], stop["on"] = ("escape" if stop["on"] else None), False
+            return httpx.Response(200, json=body)
+        if path == "/act":
+            response = original(request)
+            stop["on"] = True
+            return response
+        return original(request)
+
+    bridge.handler = handler
+    llm = FakeLLM(["click 10 10\n", "click 20 20\n", 'done "ok"\n'])
+    out = run(make_session(bridge, llm=llm, decider=FakeDecider()), action="do", task="x")
+    assert out.reason == "computer_stopped" and len(bridge.paths("/act")) == 1
