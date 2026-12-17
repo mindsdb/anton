@@ -5,7 +5,7 @@ import pytest
 
 from anton.core.artifacts import ArtifactStore
 from anton.core.artifacts import report_tools as rt
-from anton.core.artifacts.refresh_data import refresh_data
+from anton.core.artifacts.refresh_data import refresh_data, typed_figures
 from anton.core.memory import skills
 from anton.core.tools.generate_artifact import observed_data
 from anton.core.tools.recall_skill import handle_recall_skill
@@ -173,3 +173,30 @@ async def test_a_page_with_a_dataset_and_figures_as_text_is_refreshed_and_undone
         assert [page.read_bytes(), data.read_bytes()] == before
     finally:
         await session.close()
+
+
+TYPED = '''const all = rows.concat([{ day: "2026-12-12", running: 2248 }]);
+title("Updated Sat Dec 12");
+lead("2,248");
+const bars=[2101,2248];
+const TARGET = 2500, WIDTH = 24, SHADE = "#224800";'''
+
+
+@pytest.mark.parametrize("compiled", [True, False])
+def test_a_refresh_lists_figures_typed_into_the_script(tmp_path, capsys, compiled):
+    folder, _, code = dashboard(tmp_path)
+    page = folder / "counts.html"
+    runtime = "const build = '2020-01-01';"
+    script = (f"<script>{runtime}\n/* cowork-presentation-begin */\n{TYPED}\n/* cowork-presentation-end */</script>"
+              if compiled else f"<script>\n{TYPED}\n</script>")
+    page.write_text(page.read_text().replace(code, script))
+    refresh_data(folder, {"rows": [{"count": 2248, "label": "Saturday"}]})
+    assert typed_figures(folder) == TYPED.splitlines()[:4]
+    out = capsys.readouterr().out
+    assert all(line in out for line in TYPED.splitlines()[:4]) and "#224800" not in out
+
+
+def test_a_page_that_reads_its_dataset_gets_no_warning(tmp_path, capsys):
+    folder, _, _ = dashboard(tmp_path)
+    refresh_data(folder, {"rows": [{"count": 2248, "label": "2026-12-12"}]})
+    assert typed_figures(folder) == [] and capsys.readouterr().out == ""

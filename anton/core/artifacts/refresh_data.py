@@ -88,6 +88,51 @@ def _shape_gaps(old, new, path: str = "data", depth: int = 0) -> list[str]:
     return []
 
 
+_INLINE_SCRIPT = re.compile(r"<script\b([^>]*)>(.*?)</script\b[^>]*>", re.S | re.I)
+_PROGRAM = re.compile(r"/\* cowork-presentation-begin \*/(.*?)/\* cowork-presentation-end \*/", re.S)
+_MONTH = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?"
+_TYPED_DATE = re.compile(
+    rf"\b(?:19|20)\d\d-\d\d(?:-\d\d)?\b|\b{_MONTH} \d{{1,2}}\b|\b\d{{1,2}} {_MONTH}(?![a-z])", re.I)
+_TYPED_NUMBER = re.compile(r"(?<![\w.#])\d[\d,_]*(?:\.\d+)?(?![\w%])")
+
+
+def _figures(value) -> set[float]:
+    """The dataset's numbers of three digits or more; shorter ones also occur as sizes and indexes."""
+    if isinstance(value, dict):
+        return set().union(*map(_figures, value.values()))
+    if isinstance(value, list):
+        return set().union(*map(_figures, value))
+    return {float(value)} if _kind(value) == "number" and abs(value) >= 100 else set()
+
+
+def typed_figures(folder: str | Path) -> list[str]:
+    """Lines of the page's script that hold a date or one of the dataset's figures.
+
+    A refresh keeps the script, so values typed into it go stale. Some hits are
+    fine, such as the date of an annotation: the caller decides.
+    """
+    folder = Path(folder).absolute()
+    artifact = ArtifactStore(folder.parent).read_metadata(folder.name)
+    workspace = ArtifactWorkspace(folder, kind="html-app", primary=artifact.primary if artifact else None)
+    page = workspace._read_raw(workspace.primary) if workspace.primary else None
+    if page is None:
+        raise ValueError("The primary HTML page is missing.")
+    html = page[0].decode("utf-8")
+    # A compiled page also inlines its runtime; only the program is the page's own.
+    scripts = _PROGRAM.findall(html) or [
+        body for attrs, body in _INLINE_SCRIPT.findall(html) if observed_data.MARKER not in attrs]
+    figures = _figures(observed_data.read_handoff(folder))
+    found = []
+    for line in "\n".join(scripts).splitlines():
+        # "2,248" is one number and the minified [2248,2403] is two, so try both readings.
+        hit = _TYPED_DATE.search(line) or next(
+            (m for m in _TYPED_NUMBER.finditer(line)
+             if figures & {float(n) for n in (re.sub("[,_]", "", m.group()), *re.split("[,_]+", m.group())) if n}), None)
+        if hit:
+            found.append(line[max(0, hit.start() - 80):hit.end() + 80].strip())
+    return found
+
+
 def refresh_data(folder: str | Path, data: dict | list) -> Callable[[], None]:
     """Replace one registered page's bound dataset. Return an undo function for a failed page check."""
     folder = Path(folder).absolute()
@@ -153,6 +198,10 @@ def refresh_data(folder: str | Path, data: dict | list) -> Callable[[], None]:
             originals[rel] = workspace._read_raw(rel)
             changes[rel] = (text.encode("utf-8"), originals[rel][1] if originals[rel] else 0o644)
     workspace._commit(changes)
+    if typed := typed_figures(folder):
+        print("The refresh kept these dates and figures typed into the page's script:", *typed[:20], sep="\n  ")
+        print("If the dataset supplies any, have edit_artifact read them from it, then run "
+              "typed_figures(folder) here: the editor can report a line as changed when it is not.")
 
     def undo():
         """Restore the original files only while both still hold this refresh."""

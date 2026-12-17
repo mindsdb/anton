@@ -18,7 +18,7 @@ Use this procedure for chat and scheduled data refreshes. Use the page editor fo
    undo_refresh = refresh_data(artifact_folder, fresh)
    ```
 
-   Use the folder from step 1 for `artifact_folder`. Pass only the value stored under the page's data key, in the same shape, not `{key: value}`. The helper preserves the existing data key and page code, refreshes derived map and figure data, and writes the page and canonical data file together. It refuses incompatible data and pages with zero or multiple embedded datasets. Report refusals; ask before proposing a rebuild that could change the layout. In a scheduled run nobody can answer: rebuild with `generate_artifact` on the existing slug and say the layout may have changed.
+   Use the folder from step 1 for `artifact_folder`. Pass only the value stored under the page's data key, in the same shape, not `{key: value}`. The helper preserves the existing data key and page code, refreshes derived map and figure data, and writes the page and canonical data file together. If it prints dates and figures typed into the page's script, use the last section below after step 4. It refuses incompatible data and pages with zero or multiple embedded datasets. Report refusals; ask before proposing a rebuild that could change the layout. In a scheduled run nobody can answer: rebuild with `generate_artifact` on the existing slug and say the layout may have changed.
 4. Read the scratchpad’s artifact lint result. If the browser check fails, undo in the same scratchpad and report the failure: first `page.write_bytes(original)` if you changed figures written as text, then `undo_refresh()` if you ran step 3. If no browser check was available, say the page is unverified. On success, report the artifact and the period its new figures cover.
 
 ## A page that holds its figures as text
@@ -48,3 +48,18 @@ rt.update(page, {
 - Where an element has no id, replace its exact text in the file. Pass text from the source through `html.escape` first.
 - Update every figure the new data changes: tables, charts, totals, shares, rankings, dates, captions and the sentences that quote them. Recompute each one. Keep the wording and layout otherwise.
 - Read the page again and check that no old figure is left, then do step 4.
+
+## A page with a dataset and figures typed into its script
+
+`refresh_data` prints the lines of the script that hold a date or one of the dataset's figures. An earlier edit may have typed them in. They stay after a refresh: a day shows twice, or the headline and the "Updated" date are old.
+
+Leave lines the dataset does not supply, such as targets and dated notes. For the rest, call `edit_artifact` once, after step 4; do not patch the script yourself. Quote each line in the task. Ask for the page to read those values from `window.ARTIFACT_DATA` and to drop rows typed in beside the dataset. Ask for dates to be formatted without a time zone shift, which can show the day before. Put no new figures in the task: typed in, they would be old at the next refresh.
+
+After every `edit_artifact` call, check the script in the same scratchpad, whatever the editor reported:
+
+```python
+from anton.core.artifacts.refresh_data import typed_figures
+print(typed_figures(artifact_folder))
+```
+
+If a line you asked to change is still there, call `edit_artifact` once more for that line alone and check again. If it is still there after that, do not report the page as refreshed: treat it as a refusal in step 3.
