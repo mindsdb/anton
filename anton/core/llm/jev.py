@@ -16,7 +16,7 @@ import time
 from dataclasses import dataclass
 from .call_usage import CallStart, ProviderUsageRecord, current_usage_observer
 
-STATUSES = ("COMPLETE", "WAITING", "INCOMPLETE", "STUCK")
+STATUSES = ("COMPLETE", "WAITING", "PARTIAL_REFUSAL", "FULL_REFUSAL", "INCOMPLETE", "STUCK")
 
 
 @dataclass(frozen=True)
@@ -36,9 +36,9 @@ class JevVerdict:
 
 
 def build_questions(status_description: str, rubric: str, close_to_done_description: str) -> dict:
-    """The verifier's rubric as one Choice over the four statuses, plus the extra yes/no field."""
+    """The verifier's rubric as one Choice over the statuses, plus the extra yes/no field."""
     preamble = status_description[: status_description.index("- COMPLETE:")].strip()
-    bullets = dict(re.findall(r"^- (COMPLETE|WAITING|INCOMPLETE|STUCK): (.*)$", status_description, re.M))
+    bullets = dict(re.findall(r"^- ([A-Z_]+): (.*)$", status_description, re.M))
     if set(bullets) != set(STATUSES):
         raise ValueError("status description no longer has one bullet per status")
     return {
