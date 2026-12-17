@@ -6,6 +6,7 @@ import pytest
 from anton.core.backends.base import Cell
 from anton.core.backends.wire import (
     MAX_OUTPUT,
+    TAIL_OUTPUT,
     TRUNCATION_END_PREFIX,
     TRUNCATION_PREFIX,
     WHOLE_OUTPUT_MAX,
@@ -54,7 +55,16 @@ def test_the_notes_count_what_is_shown_and_point_at_the_gap():
 ], ids=["system-prompt", "lean-prompt", "tool", "lean-tool", "reading-files-skill"])
 def test_what_the_model_is_told_matches_the_limit(text):
     assert f"{WHOLE_OUTPUT_MAX:,}" in text
-    assert "stops at 10,000" not in text
+
+
+@pytest.mark.parametrize("text", [
+    CHAT_SYSTEM_PROMPT,
+    SCRATCHPAD_TOOL.description,
+    lean_scratchpad_description(),
+], ids=["system-prompt", "tool", "lean-tool"])
+def test_what_the_model_is_told_matches_the_split(text):
+    assert f"{MAX_OUTPUT - TAIL_OUTPUT:,}" in text
+    assert f"{TAIL_OUTPUT:,}" in text
 
 
 def test_output_already_cut_reaches_the_model_as_it_is():

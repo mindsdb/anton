@@ -2318,6 +2318,7 @@ while True:
                 "",
                 omitted=len(stdout_full) - MAX_OUTPUT,
                 rest=(MAX_OUTPUT, min(2 * MAX_OUTPUT, len(stdout_full))) if last_output_saved else None,
+                partial=len(stdout_full) > 2 * MAX_OUTPUT,
             )
 
         # Warn-only chdir visibility (ENG-578 fix #5): a cell's os.chdir

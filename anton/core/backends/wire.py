@@ -71,25 +71,30 @@ LAST_OUTPUT_NAME = "last_output"
 
 
 # How the note at a cut and the one after the kept end start. cowork-server
-# drops both notes from what a cell printed by this text
+# drops both notes from what a cell printed by this text, and links a slice back
+# to its query by "available in the variable `last_output`" in the pointer
+# `cut_output` writes, so rewording that phrase breaks the link
 # (cowork/harnesses/anton_harness/figure_sources.py).
 TRUNCATION_PREFIX = "Attention! The output has been truncated because it reached the "
 TRUNCATION_END_PREFIX = "Attention! The output was truncated because it reached the "
 
 
-def cut_output(head: str, tail: str, *, omitted: int, rest: tuple[int, int] | None) -> str:
+def cut_output(head: str, tail: str, *, omitted: int, rest: tuple[int, int] | None, partial: bool = False) -> str:
     """Join the kept start and end of stdout, with a note at the gap and another after the end.
 
     `omitted` is how many characters are left out. `rest` is the slice of
     `LAST_OUTPUT_NAME` that shows them, or their start when there are many;
     None when the pad did not save the output, because the agent's code keeps
-    a value of its own under that name.
+    a value of its own under that name. `partial` says that slice ends before
+    the omitted text does.
     """
     if rest is not None:
         pointer = (
             f"The full output is saved and available in the variable `{LAST_OUTPUT_NAME}` until other output is "
             f"cut: search it or print a slice, e.g. print({LAST_OUTPUT_NAME}[{rest[0]}:{rest[1]}])"
         )
+        if partial:
+            pointer += f"; that slice shows only part of the omitted text, so go on from {rest[1]}"
     else:
         pointer = (
             f"The full output is not saved: `{LAST_OUTPUT_NAME}` holds a value your code set. "

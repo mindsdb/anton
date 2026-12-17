@@ -372,12 +372,17 @@ def _clip_stdout(raw: str, total: int, cwd_note: str, raw_tail: str, *, saved: b
             shown_to, line_start = _cut_in_raw(raw, head)
             tail_from = _tail_start_in_raw(raw_tail, tail, total)
             rest = _next_slice(raw, line_start, tail_from) if saved else None
-            text = cut_output(head, tail, omitted=tail_from - shown_to, rest=rest)
+            text = cut_output(head, tail, omitted=tail_from - shown_to, rest=rest, partial=bool(rest) and rest[1] < tail_from)
         else:
             text = f"... (output withheld: it could not be scrubbed safely, {total} chars total)"
     if cwd_note:
         text += ("\n" if text and not text.endswith("\n") else "") + cwd_note
     return text
+
+
+def _redact_cut_secrets(text: str) -> str:
+    """Scrub `text` a cell printed or raised from a slice of `LAST_OUTPUT_NAME`, where a cut can split a secret."""
+    return redact_cut_exact_secrets(scrub_output(text))
 
 
 def _cut_in_raw(raw: str, head: str) -> tuple[int, int]:
@@ -415,12 +420,16 @@ def _tail_start_in_raw(raw_tail: str, tail: str, total: int) -> int:
 def _next_slice(raw: str, start: int, tail_from: int) -> tuple[int, int]:
     """Return the slice from `start` to the kept end, or when that is over `MAX_OUTPUT`, to the last line that fits.
 
-    Whole lines, so the slice after it does not start between a key and its value.
+    Whole lines, so the slice after it does not start between a key and its value,
+    unless that would leave under half of `MAX_OUTPUT`; then the whole limit.
     """
     end = start + MAX_OUTPUT
     if tail_from <= end:
         return start, tail_from
-    return start, raw.rfind("\n", start, end) + 1 or end
+    # `raw` holds only part of the output, so a very long line after the cut
+    # can leave a line break just after `start`: a slice that short is no use.
+    line_end = raw.rfind("\n", start, end) + 1
+    return start, line_end if line_end - start >= MAX_OUTPUT // 2 else end
 
 
 def _inherited_requirements(requirements: list[str]) -> list[str]:
@@ -2030,6 +2039,8 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
             # leads with its cause like every other kill.
             error_msg = f"{str(exc) or 'Cancelled'}. {state_note}"
             salvaged = _salvage_tail(self._salvage, self._salvage_dropped)
+            if LAST_OUTPUT_NAME in code:
+                salvaged = _redact_cut_secrets(salvaged)
             if salvaged:
                 error_msg += (
                     "\n\nPartial output from before the kill was recovered "
@@ -2118,13 +2129,16 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                 result_data["stdout_tail"],
                 saved=result_data["last_output_saved"],
             )
+        error = result_data.get("error")
         if LAST_OUTPUT_NAME in code:
-            stdout = redact_cut_exact_secrets(scrub_output(stdout))
+            stdout = _redact_cut_secrets(stdout)
+            if error:
+                error = _redact_cut_secrets(error)
         cell = Cell(
             code=code,
             stdout=stdout,
             stderr=result_data.get("stderr", ""),
-            error=result_data.get("error"),
+            error=error,
             description=description,
             estimated_time=estimated_time,
             logs=logs,

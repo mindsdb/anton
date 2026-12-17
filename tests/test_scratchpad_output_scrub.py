@@ -740,3 +740,48 @@ def test_a_shared_replay_list_stays_correct_across_pads():
     assert shared == after_first
     assert shared[0].stdout == '{"access_token": "[REDACTED_TOKEN]"}'
     assert shared[0].code == "fetch()"
+
+
+_TIMEOUT_ENV = {
+    "ANTON_CELL_INACTIVITY_TIMEOUT": "1",
+    "ANTON_CELL_INACTIVITY_MAX": "1",
+    "ANTON_CELL_INACTIVITY_AFTER_PROGRESS": "1",
+    "ANTON_CELL_TIMEOUT_DEFAULT": "2",
+    "ANTON_SCRATCHPAD_HEARTBEAT_INTERVAL": "0.2",
+}
+
+
+async def test_an_error_raised_from_a_slice_of_the_saved_output_does_not_show_half_a_secret(tmp_path):
+    secret = _secret_of(40)
+    cell = await _print_saved_secret(
+        tmp_path, secret, "'x ' * 6000 + secret + ' y' * 6000", "raise ValueError(last_output[12020:12100])",
+    )
+
+    assert cell.error and "ValueError" in cell.error
+    assert "[REDACTED_TOKEN]" in cell.error
+    for start in range(len(secret) - 7):
+        assert secret[start : start + 8] not in cell.error
+
+
+async def test_a_killed_cell_that_printed_a_slice_does_not_show_half_a_secret(tmp_path, monkeypatch):
+    for key, value in _TIMEOUT_ENV.items():
+        monkeypatch.setenv(key, value)
+    secret = _secret_of(40)
+    cell = await _print_saved_secret(
+        tmp_path, secret, "'x ' * 6000 + secret + ' y' * 6000",
+        "print(last_output[12020:12100], flush=True)\nimport time; time.sleep(30)\n",
+    )
+
+    assert "timed out" in cell.error.lower()
+    assert "[REDACTED_TOKEN]" in cell.stdout
+    for start in range(len(secret) - 7):
+        assert secret[start : start + 8] not in cell.stdout
+
+
+async def test_the_suggested_slice_is_not_cut_short_by_a_line_break_just_after_the_cut(tmp_path):
+    """A very long line after the cut leaves a line break near its start in the part the parent sees."""
+    cut = await _print_saved_secret(tmp_path, "acme-corp", "'x' * 6059 + chr(10) + 'y' * 30000")
+    start, end = map(int, re.search(r"last_output\[(\d+):(\d+)\]", cut.stdout).groups())
+
+    assert end - start > 5_000
+    assert "shows only part of the omitted text" in cut.stdout
