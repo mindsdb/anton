@@ -691,7 +691,9 @@ async def _do_do(session: "ChatSession", tc_input: dict) -> ToolOutcome:
         raise ValueError("do needs `task`: one short task, e.g. \"reply 'on my way' to Ana's last message in Messages\"")
     task = task.strip()[:1000]
     state = _state(session)
-    _begin(state, task)
+    # The user's own message, never the task: the model writes the task, so
+    # a task carrying screen data must not make that data look requested.
+    _begin(state, _turn_request(session))
     client = state.client
     deadline = time.monotonic() + RUN_DEADLINE_S
     history: list[str] = []

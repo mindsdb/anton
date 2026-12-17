@@ -803,7 +803,7 @@ class Gate:
         return taint(text, request=self.request, seen=self.seen)
 
     def set_request(self, request: str | None) -> None:
-        """The user's request for this run: the ``do`` task or the turn's message.
+        """The user's request for this run: the user's own message this turn (never a task the model wrote).
         None when it can't be found, which makes the link check stricter."""
         self.request = request
 
