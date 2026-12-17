@@ -72,13 +72,13 @@ async def test_a_cells_prints_and_its_programs_output_keep_their_order(tmp_path:
 @posix_only
 async def test_a_forked_child_that_prints_takes_none_of_the_cells_output(tmp_path: Path):
     (cell,) = await _run(tmp_path, (
-        "import os\nfor i in range(50):\n"
-        "    os.write(1, b'line %d\\n' % i)\n"
-        "    pid = os.fork()\n"
-        "    if pid == 0:\n        print('in the child')\n        os._exit(0)\n"
-        "    os.waitpid(pid, 0)\n"
+        "import os, signal, time\npid = os.fork()\n"
+        "if pid == 0:\n    while True:\n        print('in the child')\n"
+        "for i in range(300):\n    time.sleep(0.001)\n    os.write(1, b'line %d\\n' % i)\n"
+        "os.kill(pid, signal.SIGKILL)\nos.waitpid(pid, 0)\n"
     ))
-    assert cell.stdout == "".join(f"line {i}\n" for i in range(50))
+    assert cell.error is None
+    assert cell.stdout == "".join(f"line {i}\n" for i in range(300))
 
 
 async def test_a_child_that_floods_stderr_does_not_block_the_cell(tmp_path: Path):
