@@ -174,27 +174,30 @@ async def test_a_command_runs_in_the_folder_it_names_and_reads_nothing_from_stdi
     assert "read-done" in lines and "[exit code: 0]" in lines
 
 
+async def _gone(pid: int) -> None:
+    for _ in range(50):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        await asyncio.sleep(0.1)
+    os.kill(pid, 9)
+    pytest.fail("a program the command started outlived the stop")
+
+
 @pytest.mark.slow
 @posix_only
-async def test_a_command_past_its_timeout_is_stopped_with_the_programs_it_started(tmp_path: Path):
+@pytest.mark.parametrize("after", ["wait)", "); sleep 300"], ids=["waited for", "left by its parent"])
+async def test_a_command_past_its_timeout_is_stopped_with_the_programs_it_started(tmp_path: Path, after: str):
     pid_file = tmp_path / "child.pid"
-    command = f"echo started; (sleep 300 & echo $! > {pid_file}; wait)"
+    command = f"echo started; (sleep 300 & echo $! > {pid_file}; {after}"
     began = time.monotonic()
     (cell,) = await _run(tmp_path, command_cell(command=command, cwd=None, timeout_s=2))
     assert time.monotonic() - began < 60
     assert cell.error is None, cell
     assert "started" in cell.stdout.split("\n")
     assert "[timed out after 2 s and was stopped]" in cell.stdout
-    child = int(pid_file.read_text())
-    for _ in range(50):
-        try:
-            os.kill(child, 0)
-        except ProcessLookupError:
-            break
-        await asyncio.sleep(0.1)
-    else:
-        os.kill(child, 9)
-        pytest.fail("the command's child outlived the stop")
+    await _gone(int(pid_file.read_text()))
 
 
 @pytest.mark.slow
@@ -249,14 +252,58 @@ async def test_stopping_the_scratchpad_stops_a_running_command(tmp_path: Path):
     finally:
         await pad.close()
         running.cancel()
-    for _ in range(50):
-        try:
-            os.kill(shell, 0)
-        except ProcessLookupError:
-            return
-        await asyncio.sleep(0.1)
-    os.kill(shell, 9)
-    pytest.fail("the command outlived its scratchpad")
+    await _gone(shell)
+
+
+@pytest.mark.slow
+@posix_only
+async def test_stopping_the_scratchpad_stops_a_program_a_finished_command_left(tmp_path: Path):
+    pid_file = tmp_path / "left.pid"
+    (cell,) = await _run(tmp_path, command_cell(command=f"sleep 300 & echo $! > {pid_file}", cwd=None, timeout_s=20))
+    assert "[exit code: 0]" in cell.stdout
+    await _gone(int(pid_file.read_text()))
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(sys.platform != "darwin", reason="Seatbelt is macOS only")
+async def test_the_mac_sandbox_does_not_keep_a_commands_programs_alive(tmp_path: Path):
+    from anton.core.backends.seatbelt import SeatbeltSandbox
+
+    project = tmp_path / "home" / "project"
+    project.mkdir(parents=True)
+    pad = LocalScratchpadRuntime(
+        "main", coding_provider="anthropic", coding_model="", coding_api_key="", coding_base_url="",
+        workspace_path=project, seatbelt_sandbox=SeatbeltSandbox(
+            project_dir=project, private_dir=tmp_path / "private", denied_roots=(tmp_path / "home",)),
+    )
+    await pad.start()
+    try:
+        timed_out = await pad.execute(
+            command_cell(command=f"sleep 300 & echo $! > {project}/a.pid; wait", cwd=None, timeout_s=2))
+        assert "[timed out after 2 s and was stopped]" in timed_out.stdout, timed_out
+        await _gone(int((project / "a.pid").read_text()))
+        await pad.execute(command_cell(command=f"sleep 300 & echo $! > {project}/b.pid", cwd=None, timeout_s=20))
+    finally:
+        await pad.close()
+    await _gone(int((project / "b.pid").read_text()))
+
+
+@pytest.mark.slow
+@posix_only
+async def test_a_command_leaves_no_process_of_its_own_behind(tmp_path: Path):
+    count = (
+        "import os, subprocess\n"
+        "rows = subprocess.run(['ps', '-A', '-o', 'ppid='], capture_output=True, text=True).stdout.split()\n"
+        "print(rows.count(str(os.getpid())))"
+    )
+    _, children = await _run(tmp_path, command_cell(command="true", cwd=None, timeout_s=20), count)
+    assert children.stdout == "1\n"  # the ps itself
+
+
+@posix_only
+def test_output_that_ends_inside_a_character_shows_that_it_was_cut(capsys):
+    exec(compile(command_cell(command="printf 'caf\\303'", cwd=None, timeout_s=20), "cell", "exec"), {})
+    assert capsys.readouterr().out == "caf\ufffd\n[exit code: 0]\n"
 
 
 @posix_only

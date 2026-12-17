@@ -19,19 +19,41 @@ DEFAULT_PAD = "main"
 #: How much of a command's output the cell holds from each end, above what a cell result shows.
 _KEEP_CHARS = 20_000
 
+# Reads the command's group, then waits: a second line dismisses it, a closed pipe means the pad is gone.
+_WATCH = 'read group && { read done || kill -s KILL -- "-$group"; }'
+
 # The command and cwd go in as literals, so the write check reads the real
 # command. Output is copied as it arrives, so a stopped command shows its part.
 _CELL = '''\
 def _anton_run_command():
-    import codecs, os, signal, subprocess, sys, threading
+    import codecs, contextlib, os, signal, subprocess, sys, threading
 
     out = sys.stdout
+    posix = sys.platform != "win32"
+    if posix:
+        # The command gets its own process group, so a timeout can stop all of it.
+        # Stopping the pad doesn't reach that group: this shell does, when the pad's end of its pipe closes.
+        gone, alive = os.pipe()
+        watcher = subprocess.Popen(["/bin/sh", "-c", {watch!r}], stdin=gone, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, start_new_session=True)
+        os.close(gone)
+
+    def dismiss():
+        if posix:
+            with contextlib.suppress(OSError):
+                os.write(alive, b"done\\n")
+            os.close(alive)
+            watcher.wait()
+
     try:
         proc = subprocess.Popen({command!r}, shell=True, cwd={cwd!r}, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=posix)
     except OSError as exc:
+        dismiss()
         out.write("[could not start: " + str(exc) + "]\\n")
         return
+    if posix:
+        os.write(alive, (str(proc.pid) + "\\n").encode())
     keep = {keep!r}
     tail = [""]
     dropped = [0]
@@ -41,59 +63,37 @@ def _anton_run_command():
         shown = 0
         while True:
             data = proc.stdout.read1(65536)
-            if not data:
-                return
-            text = decode(data)
+            text = decode(data, not data)
             head = text[: keep - shown]
             out.write(head)
             shown += len(head)
             rest = tail[0] + text[len(head):]
             dropped[0] += max(0, len(rest) - keep)
             tail[0] = rest[-keep:]
-
-    def started_by(root):
-        # The command stays in the pad's process group, which stopping the pad
-        # kills, so a timeout finds its programs by parent instead.
-        pairs = []
-        try:
-            if os.path.isdir("/proc/self"):
-                for name in os.listdir("/proc"):
-                    if name.isdigit():
-                        try:
-                            with open("/proc/" + name + "/stat") as stat:
-                                pairs.append((int(name), int(stat.read().rsplit(")", 1)[1].split()[1])))
-                        except (OSError, ValueError, IndexError):
-                            pass
-            else:
-                listed = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True).stdout
-                for row in listed.splitlines():
-                    if len(row.split()) == 2 and row.replace(" ", "").isdigit():
-                        pairs.append((int(row.split()[0]), int(row.split()[1])))
-        except OSError:
-            pass
-        found, todo = [], [root]
-        while todo:
-            pid = todo.pop()
-            found.append(pid)
-            todo += [child for child, parent in pairs if parent == pid and child not in found]
-        return found
+            if not data:
+                return
 
     reader = threading.Thread(target=copy, daemon=True)
     reader.start()
     try:
         note = "exit code: " + str(proc.wait(timeout={timeout!r}))
     except subprocess.TimeoutExpired:
-        if sys.platform == "win32":
-            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
+        if posix:
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
         else:
-            for pid in started_by(proc.pid):
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except OSError:
-                    pass
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
         proc.wait()
         note = "timed out after {timeout!r} s and was stopped"
     reader.join(2)
+    if posix:
+        try:
+            os.killpg(proc.pid, 0)
+        except ProcessLookupError:
+            dismiss()
+        except OSError:
+            pass
+        # Otherwise it left a program running, and the watcher stays for that.
     if dropped[0]:
         out.write("\\n[... " + str(dropped[0]) + " characters not shown ...]\\n")
     out.write(tail[0] + "\\n[" + note + "]\\n")
@@ -107,7 +107,7 @@ finally:
 
 def command_cell(*, command: str, cwd: str | None, timeout_s: int) -> str:
     """The cell that runs `command` and prints its output and exit code."""
-    return _CELL.format(command=command, cwd=cwd, timeout=timeout_s, keep=_KEEP_CHARS)
+    return _CELL.format(command=command, cwd=cwd, timeout=timeout_s, keep=_KEEP_CHARS, watch=_WATCH)
 
 
 def _timeout(value: object) -> int | None:
@@ -188,7 +188,7 @@ RUN_COMMAND_TOOL = ToolDef(
             "timeout_s": {
                 "type": "integer",
                 "description": f"Stop the command after this many seconds. Default {DEFAULT_TIMEOUT_S}, "
-                               f"at most {MAX_TIMEOUT_S}.",
+                               f"at most {MAX_TIMEOUT_S}. A program it detached into its own session keeps running.",
             },
         },
         "required": ["command"],
