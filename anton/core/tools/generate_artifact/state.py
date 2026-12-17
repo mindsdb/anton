@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from anton.core.artifacts.live_app_slots import LiveAppLaunchError, LiveAppLaunchResult
     from anton.core.artifacts.render_check import CheckedView, Comparison, RenderScreenshot, RenderStatus, ViewCoverage
     from anton.core.tools.tool_handlers import PageKey
+    from anton.core.artifacts.style_reference import StyleReference
     from anton.utils.datasources import DatasourceCatalog
 
 # ── Budgets (see design spec) ────────────────────────────────────────────────
@@ -80,12 +81,16 @@ SPEC_MAX_TOKENS_RETRY: int = 20480
 # failures out of 4 at 131-143s, measured 2026-08-28. The client default of
 # 8192 turned that into a plain truncation, which the loop survives.
 #
-# The body is streamed text since the text-then-tool protocol, so there is no
-# silence left to survive and the low cap only cost rounds: measured
-# 2026-09-15, round 0 hit exactly 8192 output tokens in the middle of a body.
-# The planning model is also less token-efficient on this content (1.57
-# characters per token against the coding model's 2.62), so 8192 bought it
-# ~12 800 characters — under the size of an average artifact.
+# A file body is a tool argument again (`write_file`'s `content`), and the lock
+# was revisited for it: arguments stream now (`eager_input_streaming` on
+# Anthropic, natively on OpenAI) and the gateway keeps a quiet stream alive
+# with SSE keepalives, so there is no silence left to survive and the low cap
+# only cost rounds: measured 2026-09-15, round 0 hit exactly 8192 output tokens
+# in the middle of a body. The planning model is also less token-efficient on
+# this content (1.57 characters per token against the coding model's 2.62,
+# measured 2026-09-15 on a body sent as text; a body in `content` measures
+# 1.35-1.70 for Claude, see REPLY_BODY_CHARS), so 8192 bought it ~12 800
+# characters — under the size of an average artifact.
 #
 # A top effort's larger streamed budget replaces it (engine._budget_for_effort).
 GEN_WRITE_MAX_TOKENS: int = 20480
@@ -97,13 +102,12 @@ GEN_WRITE_MAX_TOKENS: int = 20480
 # condition by following the concrete splitting recipe underneath it instead,
 # cutting a 33 687-character file that would have fit.
 #
-# Derived from the ratios measured on real bodies: the planning model, which
-# writes round 0, ran 1.57 / 1.78 / 1.99 characters per token across three runs;
-# the coding model 2.62 and 2.91. Taken at the planning model's worst,
-# 20480 * 1.57 is about 32 100, rounded down for the preamble and the tool call.
-# Deliberately conservative: overshooting costs the whole part (a body with no
-# end marker writes nothing), undershooting costs one extra round.
-REPLY_BODY_CHARS: int = 30_000
+# Measured 2026-12-02 through the gateway with the body in `write_file`'s
+# `content` argument, where JSON escaping costs tokens: Claude wrote 1.35-1.70
+# characters per output token, luna 2.93-3.10. 20480 * 1.35 is about 27 600;
+# rounded down with ~13% margin. Overshooting costs the whole part (a cut
+# `write_file` writes nothing), undershooting costs one extra round.
+REPLY_BODY_CHARS: int = 24_000
 
 # The builder's own model and effort, which the host passes in the process
 # environment.
@@ -283,6 +287,16 @@ def language_name(user_language: str | None) -> str:
     return " ".join((user_language or "").split()) or DEFAULT_USER_LANGUAGE
 
 
+def scratchpad_switches(session: "ChatSession | Any") -> dict[str, bool]:
+    """The session's scratchpad switches, as `scratchpad_tool` kwargs. A session
+    object without an attribute (a test double) keeps that helper."""
+    return {
+        "internet_research": getattr(session, "_internet_research_enabled", True) is not False,
+        "classify": getattr(session, "_classify_enabled", True) is not False,
+        "web_search": getattr(session, "_scratchpad_web_search_enabled", True) is not False,
+    }
+
+
 def settled_artifact_type(state) -> str:
     """The type gathering settled on, or the registered one before it ran."""
     return state.final_artifact_type or state.artifact_type
@@ -375,6 +389,17 @@ class GenState:
     # them (S-01). Data files are read by the gathering step; assets are
     # copied into the artifact by `orchestrator._stage_attachments`.
     attachments: list["Attachment"] = field(default_factory=list)
+    # The look of a site the user pointed at (ENG-5524, `capture_site_style`):
+    # its files are copied into the artifact by `_stage_style_reference`, which
+    # records them in `style_assets` (staged paths) and `style_staged`
+    # (reference file name -> path the page uses). `style_checked` is set once
+    # the built page was compared with the reference's screenshot.
+    style_reference: "StyleReference | None" = None
+    style_assets: list["Attachment"] = field(default_factory=list)
+    style_staged: dict[str, str] = field(default_factory=dict)
+    # The paths staging created (not reused), removed when the page does not keep them (`style.cleanup`).
+    style_created: list[str] = field(default_factory=list)
+    style_checked: bool = False
     # Where the launched backend answers (fullstack only, set by `run_app`).
     # Reported as the app's entry point: `static/index.html` opened from disk
     # cannot reach its `/api/*`, so the file path is not one.
@@ -478,6 +503,10 @@ class GenState:
     known_data_verified: list[str] = field(default_factory=list)
     # Raw material for the deterministic renderers in discovery/notes.py.
     scratchpad_execs: list[dict] = field(default_factory=list)
+    # True while the latest scratchpad exec of this gathering failed. A later
+    # successful exec clears it. Automatic recovery from a fresh
+    # `observed-data.json` is refused while it is set.
+    last_exec_failed: bool = False
     web_calls: list[dict] = field(default_factory=list)
     web_notes: str = ""
     # True when a repeat call arrived with changed soft fields, i.e. the user
@@ -517,6 +546,7 @@ class GenState:
     _pipeline_system: str = ""
     _pipeline_tools: "list[dict] | None" = None
     _pipeline_kickoff_evidence: str = ""
+    _pipeline_cached_skill_tool_ids: frozenset[str] = field(default_factory=frozenset)
 
     @property
     def datasource_context(self) -> str:
@@ -540,7 +570,8 @@ class GenState:
 
             self._pipeline_tools = pipeline_tool_schemas(
                 self.buildable_types, internet_research=self.internet_research,
-                classify=self.classify,
+                web_tools=self.web_tools,
+                classify=self.classify, web_search=self.web_search,
             )
         return self._pipeline_tools
 
@@ -550,12 +581,29 @@ class GenState:
         (`ChatSessionConfig.internet_research_enabled`): no web tools and no
         public-data-sources catalog in this run. A session object without the
         attribute (a test double) keeps them."""
-        return getattr(self.session, "_internet_research_enabled", True) is not False
+        return scratchpad_switches(self.session)["internet_research"]
+
+    @property
+    def web_tools(self) -> frozenset[str]:
+        """The web tools the session offers the agent: its native and fallback
+        sets, which already fold in the web tool flags and internet research.
+        A session object without them (a test double) offers both tools when
+        internet research is on."""
+        native = getattr(self.session, "_native_web_tools", None)
+        fallback = getattr(self.session, "_fallback_web_tools", None)
+        if isinstance(native, (set, frozenset)) and isinstance(fallback, (set, frozenset)):
+            return frozenset(native) | frozenset(fallback)
+        return frozenset({"web_search", "web_fetch"}) if self.internet_research else frozenset()
 
     @property
     def classify(self) -> bool:
         """False when the session's scratchpad has no classify() to offer."""
-        return getattr(self.session, "_classify_enabled", True) is not False
+        return scratchpad_switches(self.session)["classify"]
+
+    @property
+    def web_search(self) -> bool:
+        """False when the session's scratchpad has no web_search() to offer."""
+        return scratchpad_switches(self.session)["web_search"]
 
     @property
     def buildable_types(self) -> tuple[str, ...]:

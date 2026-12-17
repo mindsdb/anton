@@ -285,11 +285,9 @@ class TestAnthropicReaderIsGuardedToo:
         with patch("anton.core.llm.anthropic.anthropic") as mock_anthropic:
             client = AsyncMock()
             mock_anthropic.AsyncAnthropic.return_value = client
-            # Reuses the canonical stand-in: `messages.stream()` is NOT
-            # awaited, it is used as `async with ... as stream`.
             from tests.test_provider import _FakeAnthropicStream
 
-            client.messages.stream = MagicMock(return_value=_FakeAnthropicStream(events))
+            client.messages.create = AsyncMock(return_value=_FakeAnthropicStream(events))
             provider = AnthropicProvider(api_key="k")
             out = [e async for e in provider.stream(
                 model="claude", system="s", messages=[{"role": "user", "content": "hi"}])]
@@ -851,3 +849,49 @@ class TestPlaceholdersCarryWhatTheyReplace:
         first_tool = roles.index("tool")
         last_assistant = max(i for i, r in enumerate(roles[:first_tool]) if r == "assistant")
         assert "user" not in roles[last_assistant + 1:first_tool], roles
+
+
+def _item_added(index=0, call_id="call_1", name="write_file"):
+    return SimpleNamespace(
+        type="response.output_item.added",
+        output_index=index,
+        item=SimpleNamespace(type="function_call", call_id=call_id, name=name),
+    )
+
+
+async def test_a_call_still_open_when_the_stream_is_cut_is_finalized():
+    from anton.core.llm.provider import StreamToolUseEnd
+
+    events = [
+        _item_added(),
+        SimpleNamespace(
+            type="response.function_call_arguments.delta",
+            output_index=0,
+            delta='{"path": "index.html", "content": "<html><div',
+        ),
+        SimpleNamespace(
+            type="response.incomplete",
+            response=SimpleNamespace(
+                usage=None, status="incomplete", model="gpt-5",
+                incomplete_details=SimpleNamespace(reason="max_output_tokens"),
+            ),
+        ),
+    ]
+    out = await _run_responses_stream(events)
+    response = _completed(out)
+    assert len(response.tool_calls) == 1
+    call = response.tool_calls[0]
+    assert call.id == "call_1" and call.name == "write_file"
+    assert call.repaired or call.parse_error
+    assert response.stop_reason == "length"
+    assert [e.id for e in out if isinstance(e, StreamToolUseEnd)] == ["call_1"]
+
+
+async def test_a_call_finalized_on_done_is_not_appended_twice():
+    from anton.core.llm.provider import StreamToolUseEnd
+
+    out = await _run_responses_stream([_item_added(), *_args_events()])
+    response = _completed(out)
+    assert len(response.tool_calls) == 1
+    assert response.tool_calls[0].input == {"action": "exec"}
+    assert len([e for e in out if isinstance(e, StreamToolUseEnd)]) == 1

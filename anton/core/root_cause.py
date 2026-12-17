@@ -131,6 +131,7 @@ _WALL_TYPES = {
 _SENTINEL_REASONS = {
     # The agent passed bad or missing arguments — it can fix these itself.
     "scratchpad_empty_code": (TIER_SELF, "empty_code"),
+    "scratchpad_missing_code": (TIER_SELF, "missing_argument"),
     "scratchpad_missing_name": (TIER_SELF, "missing_name"),
     # No `action` and no `code`, or an action the tool does not have.
     "scratchpad_unknown_action": (TIER_SELF, "invalid_argument"),
@@ -150,7 +151,14 @@ _SENTINEL_REASONS = {
     "out_of_repairs": (TIER_SELF, "invalid_argument"),
     "invalid_type": (TIER_SELF, "invalid_argument"),
     "invalid_port": (TIER_SELF, "invalid_argument"),
+    # `update_artifact` refuses `port` where the user cannot reach a backend
+    # (cloud turns): the agent's own argument, and the message says why.
+    "port_not_allowed": (TIER_SELF, "invalid_argument"),
     "invalid_display": (TIER_SELF, "invalid_argument"),
+    # `update_artifact`: a doc renames through its own rename_doc op, and a
+    # blank or too long name is the agent's own argument.
+    "doc_rename": (TIER_SELF, "invalid_argument"),
+    "invalid_name": (TIER_SELF, "invalid_argument"),
     "invalid_health_timeout": (TIER_SELF, "invalid_argument"),
     "invalid_datasources": (TIER_SELF, "invalid_argument"),
     # A refused package spec (flag/URL/path-shaped entry) is the agent's own
@@ -170,6 +178,7 @@ _SENTINEL_REASONS = {
     # with no card because the page builder only reads. The builder's own
     # choice of step, never an environment wall; it is told not to retry.
     "write_refused_read_only": (TIER_SELF, "invalid_argument"),
+    "artifact_read_only": (TIER_SELF, "invalid_argument"),
     # `read_image`, ENG-2248: both are the agent's own file choice, and both
     # messages tell it what to do instead (use a real image / resize).
     "not_an_image": (TIER_SELF, "invalid_argument"),
@@ -205,6 +214,17 @@ _SENTINEL_REASONS = {
     # template in one turn. The message says which field or the cap.
     "invalid_draft": (TIER_SELF, "invalid_argument"),
     "draft_limit": (TIER_SELF, "invalid_argument"),
+    # `capture_site_style` (ENG-5524). A missing address or an id the
+    # conversation never got is the agent's own argument to fix.
+    "missing_url": (TIER_SELF, "missing_argument"),
+    "unknown_style_reference": (TIER_SELF, "unknown_resource"),
+    # The site could not be read (refused, down, not a page, private), or its
+    # HTML is an empty shell its scripts fill in. Ambiguous between the site
+    # and the agent's choice of address, and the message tells the agent to
+    # ask the user instead of retrying, so it stays out of every trip rung.
+    "capture_failed": (TIER_UNCLASSIFIED, "unclassified"),
+    "site_is_js_shell": (TIER_UNCLASSIFIED, "unclassified"),
+    "capture_crashed": (TIER_UNCLASSIFIED, "unclassified"),
     # Genuine walls: the environment is missing something the agent cannot add.
     "package_install_failed": (TIER_WALL, "missing_dependency"),
     "store_unavailable": (TIER_WALL, "service_unavailable"),

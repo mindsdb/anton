@@ -68,6 +68,22 @@ _BUILTIN_SKILLS_ROOT = Path(__file__).parent / "builtin_skills"
 _APPLIES_TO_VALUE_RE = re.compile(r"[a-z0-9_-]+")
 
 
+def _has_markdown_sections(md: str) -> bool:
+    """True when `md` has at least two level-2 (`## `) headings outside fences."""
+    in_fence = False
+    count = 0
+    for line in md.splitlines():
+        stripped = line.lstrip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if not in_fence and stripped.startswith("## ") and len(stripped) > 3:
+            count += 1
+            if count >= 2:
+                return True
+    return False
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Data classes
 # ─────────────────────────────────────────────────────────────────────────────
@@ -549,6 +565,14 @@ class SkillStore:
             return skill
         return None
 
+    def builtin_labels(self) -> frozenset[str]:
+        """Labels currently served unmodified from anton's packaged `builtin_root`."""
+        return frozenset(
+            child.name
+            for child in self._iter_skill_dirs()
+            if child.parent == self.builtin_root
+        )
+
     def list_summaries(self) -> list[dict]:
         """Lightweight listing for prompt-building.
 
@@ -566,6 +590,28 @@ class SkillStore:
                 "description": fm.description,
             })
         out.sort(key=lambda s: s["label"])
+        return out
+
+    def list_queryable_large_skills(self, min_chars: int = 8192) -> dict[str, int]:
+        """Return `{label: body_chars}` for structured markdown skills over `min_chars`.
+
+        Used by the prompt builder to advertise `recall_skill(..., query=...)`
+        on large reference catalogs without changing `list_summaries()`'s shape.
+        """
+        out: dict[str, int] = {}
+        for child in self._iter_skill_dirs():
+            skill_md = child / "SKILL.md"
+            try:
+                if skill_md.stat().st_size <= min_chars:
+                    continue
+            except OSError:
+                continue
+            fm = parse_skill_dir(child)
+            if fm is None:
+                continue
+            body = fm.instructions or ""
+            if len(body) > min_chars and _has_markdown_sections(body):
+                out[fm.name] = len(body)
         return out
 
     def _readonly_dirs(self) -> list[Path]:

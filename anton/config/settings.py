@@ -167,16 +167,25 @@ class AntonSettings(CoreSettings):
     # inline instead of stopping to ask. False = cautious ask-first discipline.
     act_first: bool = True
 
+    # Proactive mode (ENG-5349): after real work, end with one short offer of
+    # the obvious next step, and steer a new person toward making something.
+    # Off here (standalone anton, benchmarks); cowork-server turns it on.
+    proactive_mode: bool = False
+
     # False drops the DIRECT REPORTS path from the prompts and tool texts, so
     # every web artifact goes through `generate_artifact`.
     direct_reports: bool = True
+
+    # True sends the lean system prompt and short tool descriptions: general
+    # guidance cut to a short header, the artifact sections and every tool kept.
+    lean_prompt: bool = False
 
     disable_autoupdates: bool = False
 
     terms_consent: bool = False
     first_run_done: bool = False
 
-    # Analytics — anonymous usage events (set ANTON_ANALYTICS_ENABLED=false to opt out)
+    # Set ANTON_ANALYTICS_ENABLED=false to stop the agent's usage events.
     analytics_enabled: bool = True
     analytics_url: str = "https://x6nik28qi6.execute-api.us-east-2.amazonaws.com/default/zoomInfoCollector"
 

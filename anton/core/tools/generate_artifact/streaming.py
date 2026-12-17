@@ -15,42 +15,53 @@ logger = logging.getLogger(__name__)
 
 async def _drain_stream(events, on_text=None) -> "LLMResponse":
     """Consume a `plan_stream()`/`code_stream()` iterator and return the final
-    assembled response; hand each text delta to ``on_text`` when given.
+    assembled response; hand the live text to ``on_text`` when given.
 
-    Used in place of the one-shot `plan()`/`code()` calls. This pipeline runs
-    headless — its own progress surface is the step-level `ToolProgress`
-    protocol — so nothing needs the intermediate `StreamToolUse*` events,
-    only the terminal `StreamComplete`. The text deltas have one taker:
-    `GenState.peek_for` feeds them to the live tail in the spinner footer
-    (`progress.LivePeek`), so a minute-long write is not a frozen screen.
-    The reason to stream at all is transport, not UX: a
-    non-streaming call sends no bytes over the wire until the whole response
-    is ready, and `api.mindshub.ai` sits behind Cloudflare, which kills a
-    connection that has been silent for ~100s with a 524 — a real failure on
-    long spec/code generations.
+    The live text is every text delta plus the decoded `content` of each
+    `write_file` call as its arguments stream in, with a newline before each
+    call's first character so a preamble and the file, or two files, never
+    share a line. `GenState.peek_for` feeds it to the live tail in the spinner
+    footer (`progress.LivePeek`), so a minute-long write is not a frozen screen.
 
-    For TEXT that works: bytes flow continuously and the proxy never observes
-    silence. For a large TOOL-CALL argument it does NOT, and the original
-    version of this docstring was wrong to claim otherwise. Measured
-    2026-08-28: generating a 59 000-character `write_file` argument produced
-    its first stream event at ~2s, then nothing for 112 seconds, then every
-    remaining event in a single burst. The same profile appears when talking
-    straight to `api.anthropic.com`, so it is not the gateway's doing and
-    cannot be fixed on our side — the argument simply is not streamed
-    incrementally.
-
-    Consequence: a long tool-call generation IS a silent connection, and
-    whether it survives is a race against the proxy's idle timeout. Hence
-    `_call_with_stream_retry` below.
+    Tool arguments stream where the provider supports it (Anthropic with
+    `eager_input_streaming`, OpenAI natively); a provider that sends a tool
+    call in one piece shows no tail for it. A connection that does drop
+    mid-stream is what `_call_with_stream_retry` below is for.
     """
-    from anton.core.llm.provider import StreamComplete, StreamTextDelta
+    from anton.core.llm.provider import (
+        StreamComplete,
+        StreamTextDelta,
+        StreamToolUseDelta,
+        StreamToolUseStart,
+    )
+
+    from .content_stream import ContentArgDecoder
 
     result = None
+    decoders: dict[str, ContentArgDecoder] = {}
+    started: set[str] = set()
     async for event in events:
         if isinstance(event, StreamComplete):
             result = event.response
-        elif on_text is not None and isinstance(event, StreamTextDelta) and event.text:
+        elif on_text is None:
+            continue
+        elif isinstance(event, StreamTextDelta) and event.text:
             on_text(event.text)
+        elif isinstance(event, StreamToolUseStart) and event.name == "write_file":
+            decoders[event.id] = ContentArgDecoder()
+        elif isinstance(event, StreamToolUseDelta) and event.id in decoders:
+            # The tail is cosmetic and this drain is the only way the round
+            # gets its response, so a failure here drops that call's tail only.
+            try:
+                text = decoders[event.id].feed(event.json_delta)
+                if text:
+                    if event.id not in started:
+                        started.add(event.id)
+                        text = "\n" + text
+                    on_text(text)
+            except Exception:
+                logger.debug("generate_artifact: live tail of %s dropped", event.id, exc_info=True)
+                decoders.pop(event.id, None)
     if result is None:
         raise RuntimeError("LLM stream ended without a StreamComplete event")
     return result
@@ -77,13 +88,12 @@ async def _call_with_stream_retry(
     the latter to judge truncation, and the retry deliberately does not run on
     the same budget as the first try.
 
-    Retrying with IDENTICAL parameters would mostly reproduce the failure: the
-    drop is a race between how long the generation stays silent (see
-    `_drain_stream`) and the proxy's idle timeout, and neither changes on a
-    re-run. So the retry halves the budget, which halves the silence. If the
-    shorter budget truncates instead, that is a strictly better outcome — the
-    loop already recovers from truncation by asking for a smaller chunk, while
-    a dropped connection would otherwise end the whole generation.
+    Retrying with IDENTICAL parameters would mostly reproduce the failure, so
+    the retry halves the budget: a shorter generation leaves less time for
+    another drop. If the shorter budget truncates instead, that is a strictly
+    better outcome — the loop already recovers from truncation by asking for a
+    smaller chunk, while a dropped connection would otherwise end the whole
+    generation.
 
     Nothing has been executed when a drop happens: tool calls run only after
     the stream is fully drained, so a retry cannot double-apply a write.

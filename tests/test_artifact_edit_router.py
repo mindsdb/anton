@@ -298,6 +298,13 @@ async def test_with_allow_reply_edit_and_agent_still_route_as_before():
     assert (await route(FakeJev(answer("agent", 0.95)), "add last quarter", allow_reply=True)).route == "agent"
 
 
+def test_renaming_the_artifact_itself_goes_to_the_agent():
+    # The quick editor can only change the page; the artifact's name lives in its metadata.
+    for criteria in (CRITERIA, REPLY_CRITERIA):
+        assert "renaming the artifact itself" in criteria["agent"]
+        assert "renam" not in criteria["edit"]
+
+
 def test_the_outline_shows_what_the_page_contains():
     from anton.core.artifact_editor.router import artifact_outline
 

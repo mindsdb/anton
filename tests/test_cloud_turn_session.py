@@ -282,10 +282,13 @@ def test_cloud_prompt_carries_artifact_delivery_guidance(tmp_path, monkeypatch):
     assert "127.0.0.1" in suffix
     assert "never repeat a path" in suffix
     # The base ARTIFACTS prompt tells the agent to include the primary file's
-    # path and to prefer launch_backend's (loopback) url — the cloud block must
-    # override both by name, not just coexist (review note on #461).
+    # path — the cloud block must override that instruction by name, not just
+    # coexist (review note on #461).
     assert "OVERRIDES the ARTIFACTS workflow instruction" in suffix
-    assert "launch_backend" in suffix
+    # The backend-URL instructions are removed by the session flag, so the block no longer names them.
+    assert "launch_backend" not in suffix
+    assert "opens in the artifact card's preview once it is published" in suffix
+    assert "published only after the user approves them" in suffix
 
 
 def test_cloud_workspace_does_not_create_anton_md(tmp_path, monkeypatch):
@@ -358,6 +361,8 @@ def test_config_uses_explicit_tool_allowlist(tmp_path, monkeypatch):
     assert cfg.tool_allowlist == CLOUD_TOOL_ALLOWLIST
     assert "launch_backend" not in cfg.tool_allowlist
     assert "scratchpad" in cfg.tool_allowlist
+    assert {"generate_artifact", "edit_artifact"} <= cfg.tool_allowlist
+    assert cfg.app_backends_reachable is False
 
 
 def test_model_override_applied(tmp_path, monkeypatch):
@@ -378,6 +383,15 @@ def test_jev_classify_sets_the_scratchpad_classify(tmp_path, monkeypatch, jev_cl
     monkeypatch.delenv("ANTON_CLASSIFY_JEV", raising=False)
     _, cfg = _build(tmp_path, monkeypatch, jev_classify=jev_classify)
     assert cfg.settings.classify_jev == classify_jev
+
+
+@pytest.mark.parametrize(("web_search", "scratchpad_web_search"), [(False, "off"), (True, "on")])
+def test_web_search_sets_the_scratchpad_web_search(tmp_path, monkeypatch, web_search, scratchpad_web_search):
+    monkeypatch.delenv("ANTON_SCRATCHPAD_WEB_SEARCH", raising=False)
+    _, cfg = _build(tmp_path, monkeypatch, web_search=web_search)
+    assert cfg.settings.scratchpad_web_search == scratchpad_web_search
+    # The pod's native web tools stay as they were; only the scratchpad helper follows the flag.
+    assert cfg.web_search_enabled is False
 
 
 @pytest.mark.parametrize("ui_locale", ["es", None])
@@ -763,6 +777,15 @@ async def test_the_clock_is_only_the_fallback(tmp_path, monkeypatch):
     assert pinned_today in fallback
 
 
+async def test_the_start_date_is_the_utc_date_and_says_so(tmp_path, monkeypatch):
+    """4:49 PM Pacific is already tomorrow in UTC. Unlabelled, that date read
+    as the user's today, and an evening report covered a day not yet over."""
+    pacific = await _real_cloud_session(
+        tmp_path, monkeypatch, started_at="2026-11-30T16:49:00-08:00",
+    )._build_system_prompt()
+    assert "Conversation started: Tuesday, December 01, 2026 (UTC)" in pacific
+
+
 def test_final_tool_set_equals_allowlist_after_real_build(tmp_path, monkeypatch):
     """The registry is built LAZILY at turn time, so the allowlist must be
     enforced by the real _build_tools() - assert the EXACT final tool set."""
@@ -796,8 +819,36 @@ def test_the_tool_list_without_extra_tools_has_one_order_and_the_same_bytes_each
     assert first == second
     assert [tool["name"] for tool in json.loads(first)] == [
         "scratchpad", "read_image", "read_text_file", "memorize", "recall_skill", "create_skill_draft",
-        "create_artifact", "list_artifacts", "update_artifact",
+        "create_artifact", "list_artifacts", "update_artifact", "edit_artifact", "generate_artifact",
+        "capture_site_style",
     ]
+
+
+async def test_a_cloud_turn_builds_artifacts_with_the_pipeline_and_no_backend_url(tmp_path, monkeypatch):
+    session = _real_cloud_session(tmp_path, monkeypatch)
+
+    session._build_tools()
+    tools = {t.name: t for t in session.tool_registry.get_tool_defs()}
+    prompt = await session._build_system_prompt()
+
+    assert {"generate_artifact", "edit_artifact"} <= set(tools)
+    assert "launch_backend" not in tools
+    assert "port" not in tools["update_artifact"].input_schema["properties"]
+    assert "call generate_artifact(name, user_request" in prompt
+    assert "use the running backend URL" not in prompt
+    assert "the entry point is the `url`" not in prompt
+    assert "launch_backend" not in prompt
+    assert not [name for name, tool in tools.items() if "launch_backend" in tool.description]
+
+
+def test_a_cloud_turn_with_the_editor_off_builds_without_it(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANTON_ARTIFACT_EDITOR", "off")
+    session = _real_cloud_session(tmp_path, monkeypatch)
+
+    session._build_tools()
+
+    names = {t.name for t in session.tool_registry.get_tool_defs()}
+    assert "edit_artifact" not in names and "generate_artifact" in names
 
 
 def test_connector_drafts_add_only_the_draft_tool(tmp_path, monkeypatch):
@@ -1738,7 +1789,7 @@ def test_the_credential_context_states_parity_with_its_caveat(tmp_path, monkeypa
 #: sha256 of the credential block and the whole suffix as they read before a
 #: turn could build connector templates. A turn without the tool keeps them.
 _CREDENTIAL_CONTEXT_SHA256 = "196e8bd8c4c555fd1f5b99a0771454a40cd3a46fb52ffa2802c9573be5929552"
-_POD_SUFFIX_SHA256 = "a61d2d5379b5dd2b4d5252931a8049cc116de52a5c5dfc8a16a0d863394408f0"
+_POD_SUFFIX_SHA256 = "c5cce3dfec00358a98374853dbf2c84fb78ffeb37df2121ed023ec2ff8b6ba74"
 
 
 def test_without_connector_drafts_the_credential_text_is_unchanged(tmp_path, monkeypatch):
@@ -1811,6 +1862,13 @@ def test_no_pod_tool_can_capture_a_credential(tmp_path, monkeypatch):
         "generate_image",
         # Takes an artifact slug and reads two page files: no credential field.
         "inspect_artifact",
+        # Take an artifact slug or name and free-text request fields: no field a credential is asked for.
+        "generate_artifact",
+        "edit_artifact",
+        # Takes a public site's address (and a screenshot path): the address
+        # goes to that site only, and nothing keeps its query or credentials
+        # (`style_reference.display_url`); no field asks for a credential.
+        "capture_site_style",
     }
 
 
@@ -1932,10 +1990,64 @@ def test_a_minds_cloud_turn_does_not_import_the_anthropic_sdk(tmp_path):
     assert result.returncode == 0, result.stderr
 
 
-# ── ENG-4684: inspect_artifact only on a Cowork surface ──────────────────────
+# ── ENG-4684: inspect_artifact only where the request sets inline_visuals ─────
 
-def test_a_web_turn_registers_inspect_artifact(tmp_path, monkeypatch):
-    session = _real_cloud_session(tmp_path, monkeypatch, trace={"surface": "web"})
+def test_an_inline_visuals_turn_registers_inspect_artifact(tmp_path, monkeypatch):
+    session = _real_cloud_session(tmp_path, monkeypatch, trace={"surface": "web"}, inline_visuals=True)
     session._build_tools()
     names = {t.name for t in session.tool_registry.get_tool_defs()}
     assert names == set(CLOUD_TOOL_ALLOWLIST) - {"generate_image"}
+
+
+def test_a_web_turn_without_inline_visuals_has_none_of_it(tmp_path, monkeypatch):
+    session = _real_cloud_session(tmp_path, monkeypatch, trace={"surface": "web"})
+    session._build_tools()
+    tools = {t.name: t for t in session.tool_registry.get_tool_defs()}
+    assert "inspect_artifact" not in tools
+    assert "display" not in tools["create_artifact"].input_schema["properties"]
+
+
+def test_the_contract_reads_inline_visuals_only_as_a_json_true():
+    base = dict(protocol_version=1, conversation_id="c", input="hi")
+
+    def parse(**extra):
+        return TurnRequestV1.from_json(json.dumps({**base, **extra})).inline_visuals
+
+    assert parse(inline_visuals=True) is True
+    for value in (False, "true", 1, None):
+        assert parse(inline_visuals=value) is False
+    assert parse() is False
+
+
+# ── ENG-5349: proactive mode and the person's progress from the request ──────
+
+def test_the_contract_reads_proactive_mode_only_as_a_json_true():
+    base = dict(protocol_version=1, conversation_id="c", input="hi")
+
+    def parse(**extra):
+        return TurnRequestV1.from_json(json.dumps({**base, **extra}))
+
+    assert parse(proactive_mode=True).proactive_mode is True
+    for value in (False, "true", 1, None):
+        assert parse(proactive_mode=value).proactive_mode is False
+    assert parse(user_progress={"schedules_total": 1}).user_progress == {"schedules_total": 1}
+    assert parse(user_progress="nope").user_progress is None
+
+
+@pytest.mark.asyncio
+async def test_a_proactive_turn_tells_the_agent_where_the_person_is(tmp_path, monkeypatch):
+    session = _real_cloud_session(
+        tmp_path, monkeypatch, proactive_mode=True,
+        user_progress={"artifacts_total": 0, "schedules_total": 0, "plan": "free"},
+    )
+    prompt = await session._build_system_prompt("hi")
+    assert "PROACTIVE NEXT STEPS" in prompt
+    assert "NEW PERSON rule applies" in prompt
+
+
+@pytest.mark.parametrize("multi_file", [False, True])
+def test_multi_file_artifacts_sets_the_setting(tmp_path, monkeypatch, multi_file):
+    # ENG-5509: the host's setting, forwarded by the controller.
+    monkeypatch.delenv("ANTON_MULTI_FILE_ARTIFACTS", raising=False)
+    _, cfg = _build(tmp_path, monkeypatch, multi_file_artifacts=multi_file)
+    assert cfg.settings.multi_file_artifacts is multi_file

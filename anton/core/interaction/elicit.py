@@ -147,6 +147,11 @@ class ApprovalRequest(AskRequest):
     """
 
     allow_custom: bool = False
+    # The change in one line, such as "delete `report.pdf`", for a host that
+    # reports an unanswered card after the turn, as a scheduled run's record
+    # does. Empty where the card has no short form or its words could hold
+    # what the person typed.
+    summary: str = ""
 
 
 @dataclass(frozen=True, slots=True)

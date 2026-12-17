@@ -586,6 +586,20 @@ async def test_preview_checker_times_out_to_unverified(app):
     assert result.status == "unverified"
 
 
+async def test_preview_checker_for_a_staged_artifact_is_unverified_without_asking(app):
+    ws = ArtifactWorkspace(app, kind="html-app")
+    asked = []
+
+    async def ask(slug, timeout):
+        asked.append(slug)
+        return {"status": "passed", "errors": [], "ms": 1}
+
+    result = await PreviewChecker(ask, slug="sales", staged=True).check(ws, ["index.html"])
+
+    assert (result.status, result.channel, result.note) == ("unverified", "preview", "new artifact, visible after the turn")
+    assert asked == []
+
+
 async def test_static_only_chain_is_unverified_never_passed(app):
     ws = ArtifactWorkspace(app, kind="html-app")
     result = await ChainChecker([StaticChecker(node=None)]).check(ws, ["index.html"])
@@ -623,7 +637,44 @@ async def test_static_checker_finds_json_python_and_script_errors(tmp_path):
         assert any("inline script" in f.message for f in result.findings)
 
 
+async def test_static_checker_honors_file_read_policy(app):
+    class Policy:
+        def allows_read(self, path):
+            return path.name != "backend.py"
+
+    (app / "backend.py").write_text("invalid syntax here!")
+    ws = ArtifactWorkspace(app, kind="html-app")
+    result = await StaticChecker(node=None, read_policy=Policy()).check(ws, ["backend.py"])
+    assert result.status == "failed"
+    assert [finding.kind for finding in result.findings] == ["unreadable_file"]
+    assert "invalid syntax" not in result.describe()
+
+
 async def test_static_checker_passes_a_good_page(app):
+    ws = ArtifactWorkspace(app, kind="html-app")
+    assert (await StaticChecker().check(ws, ["index.html"])).status == "passed"
+
+
+async def test_static_checker_fails_an_edit_that_calls_a_data_service(app):
+    """ENG-5126: an edit added a 10-second CoinGecko poll to a deck; the preview and a
+    published page block it, so the page showed nothing."""
+    page = app / "index.html"
+    page.write_text(page.read_text().replace(
+        "</body>",
+        "<script>setInterval(() => fetch('https://api.coingecko.com/api/v3/simple/price?ids=bitcoin'), 10000);</script></body>",
+    ))
+    ws = ArtifactWorkspace(app, kind="html-app")
+    result = await StaticChecker().check(ws, ["index.html"])
+    assert result.status == "failed"
+    assert any(f.kind == "data_service" and "api.coingecko.com" in f.line() for f in result.findings)
+
+
+async def test_static_checker_passes_a_page_whose_bound_data_names_an_api_source(app):
+    """The editor reads the file with the host's data block in it; a source URL there is no browser call."""
+    from anton.core.tools.generate_artifact import observed_data
+
+    page = app / "index.html"
+    page.write_text(observed_data.bind(page.read_text(), {"source": "https://api.coingecko.com/api/v3/simple/price"}))
     ws = ArtifactWorkspace(app, kind="html-app")
     assert (await StaticChecker().check(ws, ["index.html"])).status == "passed"
 
@@ -681,3 +732,124 @@ async def test_a_header_glued_to_a_separator_is_read_as_the_header(tmp_path):
     llm = ScriptedLLM([reply(diff(patch))])
     outcome = await editor(folder, llm, kind="fullstack-stateless-app").edit("navy")
     assert outcome.status == "applied" and outcome.model_calls == 1
+
+
+# ── an edit that would break the page ────────────────────────────────
+
+NEW_PAGE = "<!doctype html>\n<html><head><style>\nh1 { color: teal; }\n</style></head>\n<body><h1>Run 5</h1></body></html>\n"
+
+# A whole-page replacement whose old lines lose their "-" partway through.
+_OLD = PAGE.splitlines()
+HALF_MARKED = "\n".join(["@index.html", *("-" + line for line in _OLD[:5]), *_OLD[5:],
+                         *("+" + line for line in NEW_PAGE.splitlines())]) + "\n"
+
+
+async def test_old_lines_without_their_minus_are_not_saved_and_the_repair_lands(app, tmp_path):
+    seen: list[str] = []
+
+    def repair(messages):
+        seen.append((app / "index.html").read_text())
+        return reply(diff("@+index.html\n" + NEW_PAGE))
+
+    llm = ScriptedLLM([reply(diff(HALF_MARKED, note="Updated.")), repair])
+    outcome = await editor(app, llm).edit("refresh the page")
+    assert seen == [PAGE]
+    told = tool_results(llm.calls[1]["messages"])[-1]
+    assert "Nothing was changed" in told and "before the page starts" in told and "'-'" in told
+    assert outcome.status == "applied" and outcome.reply != "Updated."
+    assert (app / "index.html").read_text() == NEW_PAGE
+    [rejected] = [r for r in records(tmp_path) if r["kind"] == "patch_rejected"]
+    assert [r["kind"] for r in rejected["reasons"]] == ["broken_page"]
+
+
+async def test_a_page_that_loses_its_opening_is_not_saved(app):
+    cut_head = "@index.html\n" + "".join(f"-{line}\n" for line in PAGE.splitlines()[:5])
+    llm = ScriptedLLM([reply(diff(cut_head, note="Updated.")), reply(text="I could not do it.", stop="stop"),
+                       reply(text="{}", stop="stop")])
+    outcome = await editor(app, llm).edit("drop the title")
+    assert "without its opening" in tool_results(llm.calls[1]["messages"])[-1]
+    assert outcome.status != "applied"
+    assert (app / "index.html").read_text() == PAGE
+
+
+async def test_the_sound_files_of_a_patch_that_breaks_a_page_are_saved(app):
+    (app / "app.css").write_text("a { color: red; }\n")
+    both = "@app.css\n-a { color: red; }\n+a { color: blue; }\n\n" + HALF_MARKED
+    llm = ScriptedLLM([reply(diff(both)), reply(diff("@+index.html\n" + NEW_PAGE))])
+    outcome = await editor(app, llm).edit("refresh")
+    assert "Part of the patch applied" in tool_results(llm.calls[1]["messages"])[-1]
+    assert outcome.status == "applied" and set(outcome.files) == {"app.css", "index.html"}
+    assert (app / "app.css").read_text() == "a { color: blue; }\n"
+
+
+async def test_a_whole_file_rewrite_holding_two_pages_is_restored(app):
+    llm = ScriptedLLM([
+        *[reply(diff(BAD_PATCH)) for _ in range(QUOTA["apply_diff"])],
+        reply(text="I could not place the edit.", stop="stop"),
+        reply(text=json.dumps({"summary": "Updated.", "content": PAGE + NEW_PAGE}), stop="stop"),
+    ])
+    outcome = await editor(app, llm).edit("refresh")
+    assert outcome.status == "restored" and "second page" in outcome.error
+    assert (app / "index.html").read_text() == PAGE
+
+
+async def test_old_lines_left_after_the_new_page_are_not_saved(app):
+    old = PAGE.splitlines()
+    patch = "\n".join(["@index.html", *("-" + line for line in old[:9]), *("+" + line for line in NEW_PAGE.splitlines())])
+    llm = ScriptedLLM([reply(diff(patch, note="Updated.")), reply(diff("@+index.html\n" + NEW_PAGE))])
+    outcome = await editor(app, llm).edit("refresh")
+    assert "after the page's closing" in tool_results(llm.calls[1]["messages"])[-1]
+    assert outcome.status == "applied" and (app / "index.html").read_text() == NEW_PAGE
+
+
+async def test_the_reply_names_a_page_whose_edit_was_not_saved(app):
+    (app / "app.css").write_text("a { color: red; }\n")
+    both = "@app.css\n-a { color: red; }\n+a { color: blue; }\n\n" + HALF_MARKED
+    llm = ScriptedLLM([reply(diff(both)), reply(text="Updated the page.", stop="stop")])
+    outcome = await editor(app, llm).edit("refresh")
+    assert outcome.files == ["app.css"]
+    assert outcome.reply == "Updated the page. Not saved: the last edit to index.html."
+
+
+async def test_a_refused_whole_page_is_not_told_about_line_prefixes(app):
+    llm = ScriptedLLM([reply(diff("@+index.html\n" + PAGE + NEW_PAGE)), reply(diff("@+index.html\n" + NEW_PAGE))])
+    outcome = await editor(app, llm).edit("refresh")
+    told = tool_results(llm.calls[1]["messages"])[-1]
+    assert "second page" in told and "prefix" not in told
+    assert outcome.status == "applied"
+
+
+async def test_broken_patches_fall_back_to_a_whole_file_rewrite(app):
+    llm = ScriptedLLM([
+        *[reply(diff(HALF_MARKED)) for _ in range(QUOTA["apply_diff"])],
+        reply(text="I could not place the edit.", stop="stop"),
+        reply(text=json.dumps({"summary": "Refreshed.", "content": NEW_PAGE}), stop="stop"),
+    ])
+    outcome = await editor(app, llm).edit("refresh")
+    assert outcome.status == "applied" and outcome.rewrote
+    assert outcome.reply == "Refreshed." and (app / "index.html").read_text() == NEW_PAGE
+
+
+async def test_a_presentation_program_may_write_documents_to_print_windows(app):
+    from anton.core.tools.generate_artifact import component_page
+
+    first = "const rows=[{a:1}];"
+    program = first + "\nawait CoworkPage({title:'Revenue',lang:'en',sections:[{type:'text',title:'A',text:'one'}]});\n"
+    (app / "index.html").write_text(component_page.document(program))
+    added = "+const print=t=>open().document.write('<!doctype html><html><body>'+t);\n"
+    patch = f"@index.html\n {first}\n{added}{added.replace('print', 'preview')}"
+    outcome = await editor(app, ScriptedLLM([reply(diff(patch))])).edit("add print windows")
+    assert outcome.status == "applied" and "const preview=" in (app / "index.html").read_text()
+
+
+async def test_the_deck_fit_script_does_not_hide_an_edit_that_was_not_saved(app):
+    deck = PAGE.replace("<h1>Sales</h1>", '<section class="slide"><h1>Sales</h1></section>\n<section class="slide"><h2>Next</h2></section>')
+    deck = deck.replace("<style>", "<style>\n  .stage { width: 1920px; height: 1080px; }")
+    (app / "index.html").write_text(deck)
+    (app / "app.css").write_text("a { color: red; }\n")
+    broken = "@index.html\n" + "".join(f"-{line}\n" for line in deck.splitlines()[:5])
+    llm = ScriptedLLM([reply(diff("@app.css\n-a { color: red; }\n+a { color: blue; }\n\n" + broken)),
+                       reply(text="Updated the deck.", stop="stop")])
+    outcome = await editor(app, llm).edit("refresh")
+    assert "index.html" in outcome.files  # the fit script landed
+    assert outcome.reply.endswith("Not saved: the last edit to index.html.")

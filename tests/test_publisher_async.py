@@ -9,13 +9,12 @@ from __future__ import annotations
 import io
 import json
 import urllib.error
-import urllib.request
 from pathlib import Path
 from unittest import mock
 
 import pytest
 
-from anton import publisher
+from anton import minds_client, publisher
 from anton.publisher import PublishJobFailed, PublishJobTimeout, publish
 
 
@@ -90,7 +89,7 @@ def test_fullstack_sends_async_flag_and_polls_until_done(tmp_path):
         (200, {"job_id": "a" * 32, "status": "done", "result": {"report_id": "rid", "view_url": "https://v/a/rid"}}),
     ])
     sleeps = []
-    with mock.patch.object(urllib.request, "urlopen", fake), \
+    with mock.patch.object(minds_client, "open_same_origin_request", fake), \
             mock.patch.object(publisher, "_collect_datasource_secrets", return_value=({}, [])), \
             mock.patch.object(publisher.time, "sleep", sleeps.append):
         result = publish(_fullstack(tmp_path), api_key="k", publish_url="https://pub.test")
@@ -108,7 +107,7 @@ def test_fullstack_sends_async_flag_and_polls_until_done(tmp_path):
 
 def test_static_does_not_send_async_flag_and_handles_200(tmp_path):
     fake, calls = _urlopen([(200, {"report_id": "r8", "view_url": "https://v/view/u/r8"})])
-    with mock.patch.object(urllib.request, "urlopen", fake):
+    with mock.patch.object(minds_client, "open_same_origin_request", fake):
         result = publish(_static(tmp_path), api_key="k", publish_url="https://pub.test")
     assert result["report_id"] == "r8"
     assert "async" not in _body(calls[0])
@@ -117,7 +116,7 @@ def test_static_does_not_send_async_flag_and_handles_200(tmp_path):
 
 def test_fullstack_200_from_old_server_is_returned_as_is(tmp_path):
     fake, calls = _urlopen([(200, {"report_id": "rid", "view_url": "u"})])
-    with mock.patch.object(urllib.request, "urlopen", fake), \
+    with mock.patch.object(minds_client, "open_same_origin_request", fake), \
             mock.patch.object(publisher, "_collect_datasource_secrets", return_value=({}, [])):
         assert publish(_fullstack(tmp_path), api_key="k", publish_url="https://pub.test")["report_id"] == "rid"
     assert len(calls) == 1
@@ -129,7 +128,7 @@ def test_failed_job_raises_publish_job_failed_with_server_code_and_text(tmp_path
         (200, {"job_id": "b" * 32, "status": "failed",
                "error": {"status_code": 400, "message": "pip install failed: no wheel"}}),
     ])
-    with mock.patch.object(urllib.request, "urlopen", fake), \
+    with mock.patch.object(minds_client, "open_same_origin_request", fake), \
             mock.patch.object(publisher, "_collect_datasource_secrets", return_value=({}, [])), \
             mock.patch.object(publisher.time, "sleep", lambda s: None), \
             pytest.raises(PublishJobFailed) as ei:
@@ -144,7 +143,7 @@ def _failed_job_exc(tmp_path, error):
         (202, {"job_id": "b" * 32, "report_id": "rid", "status": "queued", "poll_after_s": 3}),
         (200, {"job_id": "b" * 32, "status": "failed", "error": error}),
     ])
-    with mock.patch.object(urllib.request, "urlopen", fake), \
+    with mock.patch.object(minds_client, "open_same_origin_request", fake), \
             mock.patch.object(publisher, "_collect_datasource_secrets", return_value=({}, [])), \
             mock.patch.object(publisher.time, "sleep", lambda s: None), \
             pytest.raises(PublishJobFailed) as ei:
@@ -170,7 +169,7 @@ def test_budget_exhausted_raises_publish_job_timeout(tmp_path):
     fake, calls = _urlopen([(202, {"job_id": "c" * 32, "report_id": "rid", "status": "queued", "poll_after_s": 3})]
                            + [running] * 100)
     clock = iter(range(0, 10_000, 30))  # each monotonic() read advances 30s
-    with mock.patch.object(urllib.request, "urlopen", fake), \
+    with mock.patch.object(minds_client, "open_same_origin_request", fake), \
             mock.patch.object(publisher, "_collect_datasource_secrets", return_value=({}, [])), \
             mock.patch.object(publisher.time, "sleep", lambda s: None), \
             mock.patch.object(publisher, "_monotonic", lambda: next(clock)), \
@@ -187,7 +186,7 @@ def test_transient_poll_error_is_retried_within_budget(tmp_path):
         urllib.error.URLError("timed out"),
         (200, {"job_id": "d" * 32, "status": "done", "result": {"report_id": "rid"}}),
     ])
-    with mock.patch.object(urllib.request, "urlopen", fake), \
+    with mock.patch.object(minds_client, "open_same_origin_request", fake), \
             mock.patch.object(publisher, "_collect_datasource_secrets", return_value=({}, [])), \
             mock.patch.object(publisher.time, "sleep", lambda s: None):
         assert publish(_fullstack(tmp_path), api_key="k", publish_url="https://pub.test")["report_id"] == "rid"
@@ -199,7 +198,7 @@ def test_poll_404_fails_fast_without_waiting_the_budget(tmp_path):
         (202, {"job_id": "f" * 32, "report_id": "rid", "status": "queued", "poll_after_s": 3}),
         urllib.error.HTTPError("u", 404, "Not Found", {}, io.BytesIO(b'{"error":"Job not found"}')),
     ])
-    with mock.patch.object(urllib.request, "urlopen", fake), \
+    with mock.patch.object(minds_client, "open_same_origin_request", fake), \
             mock.patch.object(publisher, "_collect_datasource_secrets", return_value=({}, [])), \
             mock.patch.object(publisher.time, "sleep", lambda s: None), \
             pytest.raises(PublishJobFailed) as ei:
@@ -214,7 +213,7 @@ def test_poll_5xx_is_retried(tmp_path):
         urllib.error.HTTPError("u", 502, "Bad Gateway", {}, io.BytesIO(b"")),
         (200, {"job_id": "9" * 32, "status": "done", "result": {"report_id": "rid"}}),
     ])
-    with mock.patch.object(urllib.request, "urlopen", fake), \
+    with mock.patch.object(minds_client, "open_same_origin_request", fake), \
             mock.patch.object(publisher, "_collect_datasource_secrets", return_value=({}, [])), \
             mock.patch.object(publisher.time, "sleep", lambda s: None):
         assert publish(_fullstack(tmp_path), api_key="k", publish_url="https://pub.test")["report_id"] == "rid"
@@ -236,7 +235,7 @@ def test_poll_interval_is_clamped_and_never_exceeds_budget(tmp_path):
         sleeps.append(s)
         clock["t"] += s
 
-    with mock.patch.object(urllib.request, "urlopen", fake), \
+    with mock.patch.object(minds_client, "open_same_origin_request", fake), \
             mock.patch.object(publisher, "_collect_datasource_secrets", return_value=({}, [])), \
             mock.patch.object(publisher.time, "sleep", fake_sleep), \
             mock.patch.object(publisher, "_monotonic", lambda: clock["t"]), \
@@ -254,7 +253,7 @@ def test_negative_or_garbage_poll_after_s_falls_back(tmp_path, bad_poll_after_s)
         (200, {"job_id": "2" * 32, "status": "done", "result": {"report_id": "rid"}}),
     ])
     sleeps = []
-    with mock.patch.object(urllib.request, "urlopen", fake), \
+    with mock.patch.object(minds_client, "open_same_origin_request", fake), \
             mock.patch.object(publisher, "_collect_datasource_secrets", return_value=({}, [])), \
             mock.patch.object(publisher.time, "sleep", sleeps.append):
         publish(_fullstack(tmp_path), api_key="k", publish_url="https://pub.test")
@@ -268,7 +267,7 @@ def test_poll_interval_updates_from_status_body(tmp_path):
         (200, {"job_id": "3" * 32, "status": "done", "result": {"report_id": "rid"}}),
     ])
     sleeps = []
-    with mock.patch.object(urllib.request, "urlopen", fake), \
+    with mock.patch.object(minds_client, "open_same_origin_request", fake), \
             mock.patch.object(publisher, "_collect_datasource_secrets", return_value=({}, [])), \
             mock.patch.object(publisher.time, "sleep", sleeps.append):
         publish(_fullstack(tmp_path), api_key="k", publish_url="https://pub.test")
@@ -284,7 +283,7 @@ def test_timeout_checked_before_sleeping(tmp_path):
         (200, {"job_id": "4" * 32, "status": "running"}),
     ])
     clock = iter([0, 0, 0, 1000])
-    with mock.patch.object(urllib.request, "urlopen", fake), \
+    with mock.patch.object(minds_client, "open_same_origin_request", fake), \
             mock.patch.object(publisher, "_collect_datasource_secrets", return_value=({}, [])), \
             mock.patch.object(publisher.time, "sleep", lambda s: None), \
             mock.patch.object(publisher, "_monotonic", lambda: next(clock)), \
@@ -299,7 +298,7 @@ def test_on_job_accepted_callback_receives_202_body(tmp_path):
         (200, {"job_id": "e" * 32, "status": "done", "result": {"report_id": "rid"}}),
     ])
     seen = []
-    with mock.patch.object(urllib.request, "urlopen", fake), \
+    with mock.patch.object(minds_client, "open_same_origin_request", fake), \
             mock.patch.object(publisher, "_collect_datasource_secrets", return_value=({}, [])), \
             mock.patch.object(publisher.time, "sleep", lambda s: None):
         publish(_fullstack(tmp_path), api_key="k", publish_url="https://pub.test", on_job_accepted=seen.append)

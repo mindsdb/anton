@@ -90,7 +90,7 @@ class _DyingAnthropicStream(_FakeAnthropicStream):
 async def test_anthropic_stream_drop(error):
     with patch("anton.core.llm.anthropic.anthropic.AsyncAnthropic") as client_cls:
         client = MagicMock()
-        client.messages.stream = MagicMock(return_value=_DyingAnthropicStream(error))
+        client.messages.create = AsyncMock(return_value=_DyingAnthropicStream(error))
         client_cls.return_value = client
         provider = AnthropicProvider(api_key="k")
         with pytest.raises(TransientProviderError) as info:

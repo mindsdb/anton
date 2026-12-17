@@ -37,6 +37,7 @@ from urllib.parse import urlsplit
 
 from anton.cloud_turn.contract import TurnRequestV1, TurnSkillEntry, parse_turn_skills
 from anton.cloud_turn.host_tools import CloudHostTools, proxy_tool_defs
+from anton.cloud_turn.scheduled_connectors import blocked_connector_tool
 from anton.core.llm.tracing import HARNESS_ANTON
 from anton.core.memory.always_on_skills import AlwaysOnSkill, render_always_on_skills
 from anton.core.tools.connector_draft import ConnectorDraftBox, connector_draft_tool
@@ -96,9 +97,20 @@ CLOUD_TOOL_ALLOWLIST = frozenset(
         # unknown-name check when it withholds the tool.
         "generate_image",
         # Read-only over one artifact folder's state.json / snapshot.json.
-        # Core registers it only on a Cowork surface (web for a pod), so the
+        # Core registers it only where the host declared `inline_visuals`, so the
         # session exempts it from the unknown-name check when withheld.
         "inspect_artifact",
+        # The artifact pipeline and the artifact editor write only into an
+        # artifact folder. A full-stack app's backend starts only inside this
+        # pod, for the pipeline's own health check; the user opens the app
+        # through its published preview (app_backends_reachable=False below).
+        "generate_artifact",
+        "edit_artifact",
+        # A website's look for an artifact to follow (ENG-5524): GETs of a
+        # public site through web_fetch's private-address guard, saved into a
+        # host temp folder and then into an artifact folder; no site script
+        # is ever saved. Core registers it wherever the artifact tools are.
+        "capture_site_style",
     }
 )
 
@@ -118,8 +130,6 @@ _CORE_TOOL_NAMES = frozenset(
         "web_search",
         "web_fetch",
         "launch_backend",
-        "generate_artifact",
-        "edit_artifact",
         "browser",
         # Host tools of other surfaces that the session's dispatch treats specially.
         "connect_new_datasource",
@@ -918,14 +928,16 @@ def build_turn_content(base: Path, user_text: str) -> "str | list[dict]":
 # "AFTER FINISHING" workflow step — numbered 4 when this shipped, 6 since the
 # artifact pipeline became a single tool) instructs the OPPOSITE for the CLI
 # case — "include the primary
-# file's path … so it is clickable/openable in a plain CLI", and for
-# fullstack apps to prefer launch_backend's (loopback) url — so this block
-# overrides both BY NAME rather than merely contradicting them; suffix order
+# file's path … so it is clickable/openable in a plain CLI" — so this block
+# overrides it BY NAME rather than merely contradicting it; suffix order
 # gives it the last word, and naming the overridden rule is what makes the
 # model treat it as a deployment exception instead of a conflict (review
 # note from pnewsam on #461). When the pod is driven outside cowork (dev, CI) the panel it
 # names does not exist; that run has no end user reading prose, so the wrong
 # half of the trade is the one where a real user is told to click a dead path.
+# The backend-URL instructions are not overridden here: the session's
+# app_backends_reachable=False removes them, and this block says how a
+# full-stack app reaches the user instead.
 CLOUD_ARTIFACT_DELIVERY_GUIDANCE = (
     "Files you create as artifacts appear automatically in the Live Artifacts "
     "panel beside the chat, where the user previews them and uses the Download "
@@ -939,11 +951,12 @@ CLOUD_ARTIFACT_DELIVERY_GUIDANCE = (
     "never invent a download URL such as sandbox:/mnt/data/...; no link of "
     "that form works. This OVERRIDES the ARTIFACTS workflow instruction to "
     "include the primary file's path in your final message: here, point to "
-    "the artifact by name only — the panel is the pointer. It also overrides "
-    "the fullstack-app instruction to prefer the launch_backend url as the "
-    "pointer: that url is loopback inside this workspace and dead in the "
-    "user's browser; the artifact card's preview is how the user opens the "
-    "app. HTML and Markdown artifacts are shared to a live URL "
+    "the artifact by name only — the panel is the pointer. A full-stack app "
+    "opens in the artifact card's preview once it is published, a few "
+    "minutes after the turn ends; after a change, the preview shows the "
+    "previous version until then. An app that uses saved connections is "
+    "published only after the user approves them. HTML and Markdown "
+    "artifacts are shared to a live URL "
     "automatically at the end of the turn and that link appears on the "
     "artifact card — you do not know the link, so point at the card rather "
     "than guessing one. If the user says they cannot find, open, or download "
@@ -959,6 +972,16 @@ _POD_PROMPT_SUFFIX = "\n\n".join(
 #: The same, for a turn that has `create_connector_draft`.
 _POD_PROMPT_SUFFIX_WITH_TEMPLATES = "\n\n".join(
     (CLOUD_ARTIFACT_DELIVERY_GUIDANCE, _CREDENTIAL_CONTEXT_WITH_TEMPLATES)
+)
+
+_FOREIGN_ARTIFACTS_RULE = (
+    "Some artifacts in this project are read-only for you in this turn. `list_artifacts` marks each one "
+    "`access: read-only for you`. You may read them, but never change, rename or delete their files, "
+    "with a tool or in the scratchpad. If the user asks you to change one, say that you can't change it in "
+    "this turn and that nothing in it changed, and offer to build a copy as a new artifact. Build the copy only when "
+    "the user asks for it. Make the copy a new artifact with `create_artifact` (or `generate_artifact` with a "
+    "new `name`) and copy only its content files into it: never `metadata.json`, `README.md`, or a "
+    "file or folder whose name starts with a dot."
 )
 
 
@@ -1046,6 +1069,21 @@ def build_cloud_chat_session(
     artifacts_root = resolve_trusted_artifacts_root()
     if artifacts_root is not None:
         settings.artifacts_dir = str(artifacts_root)
+    # A read-only shared root (the controller mounts each of the user's own
+    # artifacts writable inside it) sends new artifacts to the staging folder.
+    from anton.core.artifacts.staging import any_read_only_artifact, cloud_staging_root
+
+    artifact_staging_root = cloud_staging_root()
+    # Only with staging: an execution-only turn's root is read-only as a
+    # whole, and there the rule's offer of a copy as a new artifact cannot be
+    # kept. The rule names no artifact, so its text is the same on every turn that has it.
+    read_only_rule = (
+        f"\n\n{_FOREIGN_ARTIFACTS_RULE}"
+        if artifact_staging_root is not None
+        and artifacts_root is not None
+        and any_read_only_artifact(artifacts_root)
+        else ""
+    )
     settings.resolve_workspace(str(base))
     if request.model:
         settings.planning_model = request.model
@@ -1060,6 +1098,12 @@ def build_cloud_chat_session(
     if not request.jev_classify:
         # The organization turned off labelling texts with Jev.
         settings.classify_jev = "off"
+    if not request.web_search:
+        # Zero data retention: the scratchpad offers no web_search().
+        settings.scratchpad_web_search = "off"
+    if request.multi_file_artifacts:
+        # The host builds HTML artifacts as folders (ENG-5509).
+        settings.multi_file_artifacts = True
     # The tenant's limits replace anton's own defaults, as the desktop harness
     # overlays them for an in-process turn. Without them a web turn stopped at
     # the defaults whatever the tenant set.
@@ -1170,6 +1214,11 @@ def build_cloud_chat_session(
         draft_tool = connector_draft_tool(connector_drafts)
         extra_tools.append(draft_tool)
         tool_allowlist |= {draft_tool.name}
+    if request.scheduled_excluded_connectors and not request.interactive:
+        report_tool = blocked_connector_tool(request.scheduled_excluded_connectors)
+        if report_tool.name not in tool_allowlist:
+            extra_tools.append(report_tool)
+            tool_allowlist |= {report_tool.name}
 
     # Tools the host runs, offered only with a bridge to carry their answers.
     # A name another tool of this turn has, or one core may register, is
@@ -1186,6 +1235,7 @@ def build_cloud_chat_session(
 
     custom_api_notes = render_custom_api_notes(request.custom_api, request.connectors)
     config = ChatSessionConfig(
+        scheduled_run=request.scheduled and not request.interactive,
         llm_client=llm_client,
         settings=settings,
         workspace=workspace,
@@ -1219,6 +1269,7 @@ def build_cloud_chat_session(
             suffix=(
                 (f"{custom_api_notes}\n\n" if custom_api_notes else "")
                 + (_POD_PROMPT_SUFFIX_WITH_TEMPLATES if connector_drafts is not None else _POD_PROMPT_SUFFIX)
+                + read_only_rule
                 + render_always_on_skills(_always_on_skills(turn_skills))
             ),
         ),
@@ -1238,15 +1289,26 @@ def build_cloud_chat_session(
         console=None,                       # headless
         elicitor=elicitor,                  # interactive turns only; None = no ask_user
         preview_checker=preview_checker,    # requests with preview_checks only; None = unverified
+        artifact_staging_root=artifact_staging_root,  # None: new artifacts go to the shared root
         # Whether cowork renders a tool's message to the user (UI turns do,
         # channel turns do not); only the request can say.
         tool_messages=request.tool_messages,
+        # Whether the client draws chart blocks, inline artifacts and widgets
+        # (ENG-4684); off, none of it reaches the session.
+        inline_visuals=request.inline_visuals,
+        proactive_mode=request.proactive_mode,
+        user_progress=request.user_progress,
         # The user's UI language (ENG-4149); the session drops a bad value.
         ui_locale=request.ui_locale,
         cortex=cortex,                      # org memory; writes are reported, not stored
         episodic=None,
         self_awareness=None,
         data_vault=data_vault,              # connectors ON iff request.oauth is set
+        # Database and custom API connections ride by reference, outside the vault.
+        has_datasources=bool(
+            (request.datasource and request.datasource.connections)
+            or (request.custom_api and request.custom_api.connections)
+        ),
         connector_usage_notes=_connector_usage_notes(request.connectors),
         history_store=None,                 # disk history OFF (DB authoritative)
         tools=extra_tools,                   # this turn's MCP and custom MCP tools, the connector draft tool and host tool proxies
@@ -1261,6 +1323,8 @@ def build_cloud_chat_session(
         workspace_env_overlay=_cloud_turn_workspace_env(request, settings),
         web_search_enabled=False,
         web_fetch_enabled=False,
+        # The user's browser cannot reach a backend in this pod.
+        app_backends_reachable=False,
         browser=request.browser,
     )
 

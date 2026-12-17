@@ -8,6 +8,7 @@ import pytest
 
 from anton.core.artifact_editor.records import LOG_ENV_VAR
 from anton.core.artifacts import ArtifactStore
+from anton.core.artifacts.models import DatasourceRef
 from anton.core.settings import CoreSettings
 from anton.core.tools.edit_artifact import (
     SECTION_ROUTES,
@@ -153,16 +154,33 @@ def test_flag(monkeypatch):
 
 def test_every_artifacts_section_routes_edits_to_the_editor():
     from anton.core.llm import prompts
-    from anton.core.llm.static_artifact_prompt import ARTIFACTS, STATIC_ARTIFACTS
+    from anton.core.llm.static_artifact_prompt import ARTIFACTS, ARTIFACTS_PUBLISHED_APPS, STATIC_ARTIFACTS
 
     sections = [ARTIFACTS, STATIC_ARTIFACTS, prompts.ARTIFACTS_PROMPT, prompts.NO_DIRECT_REPORTS_ARTIFACTS_PROMPT,
-                prompts.STATIC_ARTIFACTS_PROMPT, prompts.NO_DIRECT_REPORTS_STATIC_ARTIFACTS_PROMPT]
+                prompts.STATIC_ARTIFACTS_PROMPT, prompts.NO_DIRECT_REPORTS_STATIC_ARTIFACTS_PROMPT,
+                ARTIFACTS_PUBLISHED_APPS, prompts.ARTIFACTS_PROMPT_PUBLISHED_APPS,
+                prompts.NO_DIRECT_REPORTS_ARTIFACTS_PROMPT_PUBLISHED_APPS]
     for section in sections:
         routed = route_section_to_editor(section)
         assert routed != section
         assert "edit_artifact" in routed
         for old, _new in SECTION_ROUTES:
             assert old not in routed
+
+
+def test_a_data_refresh_is_sent_to_its_skill_wherever_edits_are_routed_to_the_editor():
+    from anton.core.llm import prompts
+    from anton.core.llm.static_artifact_prompt import ARTIFACTS, ARTIFACTS_PUBLISHED_APPS, STATIC_ARTIFACTS
+    from anton.core.tools.edit_artifact import DATA_REFRESH_RULE, EDIT_ARTIFACT_TOOL
+
+    assert 'recall_skill("refresh-artifact-data")' in DATA_REFRESH_RULE
+    assert DATA_REFRESH_RULE in EDIT_ARTIFACT_TOOL.prompt
+    assert "refresh-artifact-data" in EDIT_ARTIFACT_TOOL.description
+    for section in (ARTIFACTS, STATIC_ARTIFACTS, ARTIFACTS_PUBLISHED_APPS, prompts.ARTIFACTS_PROMPT,
+                    prompts.STATIC_ARTIFACTS_PROMPT, prompts.ARTIFACTS_PROMPT_PUBLISHED_APPS):
+        routed = route_section_to_editor(section)
+        if "do not patch in scratchpad" in routed:
+            assert DATA_REFRESH_RULE in routed
 
 
 def _tool_names(session) -> list[str]:
@@ -187,6 +205,26 @@ async def test_session_offers_the_editor_and_routes_generate(make_session, tmp_p
     off = make_session(workspace=workspace, settings=CoreSettings(artifact_editor="off"))
     assert "edit_artifact" not in _tool_names(off)
     assert not editor_offered(off)
+    off_prompt = await off._build_system_prompt("make the chart blue")
+    assert "edit_artifact" not in off_prompt
+    assert "directly in the scratchpad" in off_prompt
+    assert "never for plain project files" in prompt
+
+
+def test_base_artifacts_prompts_keep_plain_project_files_out_of_artifact_tools_without_leaking_editor():
+    from anton.core.llm import prompts
+    from anton.core.llm.static_artifact_prompt import ARTIFACTS, STATIC_ARTIFACTS
+
+    for section in (
+        ARTIFACTS,
+        STATIC_ARTIFACTS,
+        prompts.ARTIFACTS_PROMPT,
+        prompts.NO_DIRECT_REPORTS_ARTIFACTS_PROMPT,
+        prompts.STATIC_ARTIFACTS_PROMPT,
+        prompts.NO_DIRECT_REPORTS_STATIC_ARTIFACTS_PROMPT,
+    ):
+        assert "edit_artifact" not in section
+        assert "directly in the scratchpad" in section
 
 
 async def test_browser_check_failed_routes_the_repair_to_the_editor(tmp_path):
@@ -227,3 +265,139 @@ async def test_a_loose_name_finds_the_artifact_and_a_wrong_one_lists_them(tmp_pa
     assert outcome.ok is True
     _, outcome = await _drive(_session(tmp_path, ScriptedLLM([])), {"slug": "Inventory", "task": "navy"})
     assert outcome.ok is False and f"`{slug}` (Sales)" in outcome.content
+
+
+FULLSTACK_COLOR_PATCH = COLOR_PATCH.replace("@index.html", "@static/index.html")
+
+
+def _fullstack_artifact(tmp_path):
+    store = ArtifactStore(tmp_path / "artifacts")
+    artifact = store.create(name="Orders", description="orders app", type="fullstack-stateless-app",
+                            primary="static/index.html")
+    folder = store.folder_for(artifact.slug)
+    (folder / "static").mkdir(parents=True, exist_ok=True)
+    (folder / "static" / "index.html").write_text(PAGE)
+    (folder / "backend.py").write_text("def total():\n    return 1\n")
+    (folder / "requirements.txt").write_text("fastapi\n")
+    return store, artifact.slug
+
+
+def _recording_preview(asked):
+    async def preview(slug, timeout_s):
+        asked.append(slug)
+        return {"status": "passed", "errors": [], "ms": 5}
+
+    return preview
+
+
+async def test_a_published_only_fullstack_edit_skips_the_preview_and_says_when_it_shows(tmp_path):
+    store, slug = _fullstack_artifact(tmp_path)
+    asked = []
+    session = _session(tmp_path, ScriptedLLM([reply(diff(FULLSTACK_COLOR_PATCH, note="Heading is navy."))]),
+                       _app_backends_reachable=False, _preview_checker=_recording_preview(asked))
+
+    _, outcome = await _drive(session, {"slug": slug, "task": "make the heading navy"})
+
+    assert asked == []
+    assert isinstance(outcome, ToolOutcome) and outcome.ok is True
+    assert "The app's preview shows its published version" in outcome.content
+    # Neither the result line nor the internal check line may promise a reloading viewer.
+    assert "open viewer" not in outcome.content
+    assert "could not be checked in a browser here" in outcome.content
+    assert "saved connections" not in outcome.content
+
+
+async def test_a_published_only_fullstack_edit_with_connections_mentions_the_approval(tmp_path):
+    store, slug = _fullstack_artifact(tmp_path)
+    store.update(slug, datasources=[DatasourceRef(engine="postgres", name="sales")])
+    asked = []
+    session = _session(tmp_path, ScriptedLLM([reply(diff(FULLSTACK_COLOR_PATCH))]),
+                       _app_backends_reachable=False, _preview_checker=_recording_preview(asked))
+
+    _, outcome = await _drive(session, {"slug": slug, "task": "make the heading navy"})
+
+    assert asked == []
+    assert "This app uses saved connections." in outcome.content
+
+
+async def test_a_published_only_html_edit_still_asks_the_preview(tmp_path, monkeypatch):
+    # A local Electron would pass first and the chain would stop before the preview.
+    monkeypatch.delenv("ANTON_HTML_LINT_BROWSER", raising=False)
+    store, slug = _artifact(tmp_path)
+    asked = []
+
+    async def preview(checked_slug, timeout_s):
+        asked.append(checked_slug)
+        return {"status": "passed", "errors": [], "ms": 5}
+
+    session = _session(tmp_path, ScriptedLLM([reply(diff(COLOR_PATCH))]),
+                       _app_backends_reachable=False, _preview_checker=preview)
+
+    _, outcome = await _drive(session, {"slug": slug, "task": "make the heading navy"})
+
+    assert asked == [slug]
+    assert "The app's preview shows its published version" not in outcome.content
+
+
+def test_the_editor_sends_a_rename_to_update_artifact():
+    from anton.core.tools.edit_artifact import EDIT_ARTIFACT_PROMPT, EDIT_ARTIFACT_TOOL, RENAME_HINT
+    from anton.core.tools.tool_defs import LEAN_TOOL_DESCRIPTIONS
+
+    assert RENAME_HINT in EDIT_ARTIFACT_TOOL.description
+    assert RENAME_HINT in EDIT_ARTIFACT_PROMPT
+    assert "update_artifact" in LEAN_TOOL_DESCRIPTIONS["edit_artifact"]
+
+
+def test_every_artifacts_section_with_the_editor_names_the_rename():
+    from anton.core.llm import prompts
+    from anton.core.tools.edit_artifact import RENAME_HINT
+    from anton.core.llm.static_artifact_prompt import ARTIFACTS, ARTIFACTS_PUBLISHED_APPS, STATIC_ARTIFACTS
+
+    sections = [ARTIFACTS, STATIC_ARTIFACTS, prompts.ARTIFACTS_PROMPT, prompts.NO_DIRECT_REPORTS_ARTIFACTS_PROMPT,
+                prompts.STATIC_ARTIFACTS_PROMPT, prompts.NO_DIRECT_REPORTS_STATIC_ARTIFACTS_PROMPT,
+                ARTIFACTS_PUBLISHED_APPS, prompts.ARTIFACTS_PROMPT_PUBLISHED_APPS,
+                prompts.NO_DIRECT_REPORTS_ARTIFACTS_PROMPT_PUBLISHED_APPS]
+    for section in sections:
+        assert RENAME_HINT in route_section_to_editor(section)
+
+
+async def test_an_edit_of_a_staged_artifact_does_not_ask_the_preview(tmp_path, monkeypatch):
+    monkeypatch.delenv("ANTON_HTML_LINT_BROWSER", raising=False)
+    staging = tmp_path / "ws" / ".anton" / "artifact-staging"
+    store = ArtifactStore(tmp_path / "artifacts", staging_root=staging)
+    slug = store.create(name="Sales", description="sales page", type="html-app", primary="index.html").slug
+    (store.folder_for(slug) / "index.html").write_text(PAGE)
+    asked = []
+    session = _session(tmp_path, ScriptedLLM([reply(diff(COLOR_PATCH))]),
+                       _preview_checker=_recording_preview(asked), _artifact_staging_root=staging)
+
+    _, outcome = await _drive(session, {"slug": slug, "task": "make the heading navy"})
+
+    assert asked == []
+    assert isinstance(outcome, ToolOutcome) and outcome.ok is True
+    assert "color: navy" in (staging / slug / "index.html").read_text()
+
+
+async def test_an_edit_of_a_shared_artifact_still_asks_the_preview_in_a_staging_turn(tmp_path, monkeypatch):
+    monkeypatch.delenv("ANTON_HTML_LINT_BROWSER", raising=False)
+    store, slug = _artifact(tmp_path)
+    asked = []
+    session = _session(tmp_path, ScriptedLLM([reply(diff(COLOR_PATCH))]),
+                       _preview_checker=_recording_preview(asked),
+                       _artifact_staging_root=tmp_path / "ws" / ".anton" / "artifact-staging")
+
+    _, outcome = await _drive(session, {"slug": slug, "task": "make the heading navy"})
+
+    assert asked == [slug]
+    assert outcome.ok is True
+
+
+def test_a_whole_page_redesign_is_a_rebuild_not_an_edit():
+    """A redesign sent to the editor came back as narrow patches on the old
+    layout. Parts go to edit_artifact; the whole page is rebuilt."""
+    from anton.core.tools.edit_artifact import EDIT_ARTIFACT_PROMPT, EDIT_ARTIFACT_TOOL, _GENERATE_EDIT_WITH_EDITOR
+
+    assert 'A whole-page redesign, new structure or "match <site>" is a rebuild' in EDIT_ARTIFACT_PROMPT
+    assert "unless asked" not in EDIT_ARTIFACT_PROMPT
+    assert "not a whole-page redesign" in EDIT_ARTIFACT_TOOL.description
+    assert "(a whole-page redesign)" in _GENERATE_EDIT_WITH_EDITOR

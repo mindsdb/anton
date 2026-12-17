@@ -13,6 +13,15 @@ CELL_DELIM = "__ANTON_CELL_END__"
 CELL_TRACE_MARKER = "__ANTON_CELL_TRACE__"
 RESULT_START = "__ANTON_RESULT__"
 RESULT_END = "__ANTON_RESULT_END__"
+# Optional first line of a cell, host to pad: a token the host makes for the
+# cell, which the pad writes after the start and end lines of the cell's
+# result (`result_markers`). A child process the cell starts writes to the
+# pad's stdout too, so the host reads only the result block that carries
+# the cell's token: a block a child prints, or the one the pad wrote for an
+# earlier cell, can't end the cell's read early or stand in for its result,
+# whose error and `stopped_at` the write check reads. Code that reads the
+# token out of the pad's own process can still write one.
+CELL_TOKEN_MARKER = "__ANTON_CELL_TOKEN__"
 PROGRESS_MARKER = "__ANTON_PROGRESS__"
 HEARTBEAT_MARKER = "__ANTON_HEARTBEAT__"
 STDOUT_CHUNK_MARKER = "__ANTON_STDOUT_CHUNK__"
@@ -27,6 +36,10 @@ INTERNET_RESEARCH_ENV = "ANTON_SCRATCHPAD_INTERNET_RESEARCH"
 # "off" when the session does not label texts with Jev: the pad's classify()
 # and classify_yes_no() then raise instead of calling it.
 CLASSIFY_ENV = "ANTON_SCRATCHPAD_CLASSIFY"
+# "off" when the organization has zero data retention: the pad's web_search()
+# then raises. Other internet access from the pad stays allowed. Named apart from
+# the `scratchpad_web_search` setting's env, which a nested Anton would inherit.
+WEB_SEARCH_ENV = "ANTON_SCRATCHPAD_WEB_SEARCH_HELPER"
 # The image model the pad's generate_image() asks for (ENG-4024). Unset: the
 # pad resolves it itself, from ANTON_IMAGE_MODEL or the MindsHub catalogue.
 IMAGE_MODEL_ENV = "ANTON_SCRATCHPAD_IMAGE_MODEL"
@@ -39,6 +52,9 @@ IMAGE_MARKER = "__ANTON_IMAGE__"
 # The project's artifacts folder when it is not <workspace>/.anton/artifacts
 # (a cloud pod's mount), where generate_image() saves an image by default.
 ARTIFACTS_ROOT_ENV = "ANTON_SCRATCHPAD_ARTIFACTS_ROOT"
+# The conversation's staging folder when a cloud turn creates new artifacts
+# there: `.anton/artifacts/<slug>` of a slug staged there maps into it.
+ARTIFACTS_STAGING_ENV = "ANTON_SCRATCHPAD_ARTIFACTS_STAGING"
 # A cell's stdout limit, and how much more the worker sends for the parent to
 # scrub before it cuts, so a secret across the limit can still match whole.
 MAX_OUTPUT = 10_000
@@ -84,7 +100,8 @@ MISSING_MODULE_HINT = (
 INJECTED_HELPER_NAMES = frozenset(
     {
         "get_llm", "agentic_loop", "classify", "classify_yes_no", "web_search",
-        "generate_image", "query_minds_data", "call_minds_api", "progress", "sample",
+        "generate_image", "query_minds_data", "list_minds_schema", "call_minds_api", "progress",
+        "sample",
     }
 )
 # The list the boot binds in the cell namespace for the data helpers to
@@ -105,6 +122,15 @@ BOOT_IMPORTS = frozenset({"anton", "contextlib", "dill", "io", "json", "logging"
 # line, so the host's write check (`_Reader.ran_before_stop`) reads none of
 # its names as bound, nor those of a cell that doesn't compile.
 NOTHING_KEPT = 1
+
+
+def result_markers(token: str | None) -> tuple[str, str]:
+    """The start and end lines of a cell's result block: each with the
+    cell's `token` after it (`CELL_TOKEN_MARKER`), or bare for a cell sent
+    without one."""
+    if not token:
+        return RESULT_START, RESULT_END
+    return f"{RESULT_START} {token}", f"{RESULT_END} {token}"
 
 
 def cell_stopped_at(tb: TracebackType | None, code: CodeType | None) -> int | None:

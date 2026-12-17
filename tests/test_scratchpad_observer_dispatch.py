@@ -148,6 +148,9 @@ def _fake_session(
     pad.install_packages = AsyncMock(return_value="installed")
 
     session._scratchpads = MagicMock()
+    # An unconfined pool: a MagicMock policy is refused as no policy.
+    session._scratchpads.cell_sandbox = None
+    session._scratchpads.seatbelt_sandbox = None
     session._scratchpads.get_or_create = AsyncMock(return_value=pad)
     session._scratchpads.pads = {"main": pad}
     session._scratchpads.remove = AsyncMock(return_value="removed 'main'.")

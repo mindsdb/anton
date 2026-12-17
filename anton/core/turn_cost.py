@@ -112,6 +112,8 @@ class TurnCost:
     peak_context_tokens: int = 0
     rounds: int = 0
     continuations: int = 0
+    # (role, requested model, answering model) per call, latest last (ENG-5543).
+    served_calls: list[tuple[str, str, str]] = field(default_factory=list)
     # Terminal path of the turn. Default holds unless the session marks a
     # specific exit; ``_emit_turn_cost`` overrides with cancelled/error when
     # the turn didn't end on its own terms.
@@ -136,6 +138,7 @@ class TurnCost:
     # their ended_by already distinguishes them. Also stamped when a page ran
     # out of repair cells and the check was skipped (`ChatSession._out_of_repairs`),
     # with `verifier_failure="out_of_repairs"`; an earlier round may have had a verdict.
+    # Also stamped on the single-action fast path (`verifier_failure="fast_path_single_action_round"`).
     verification_skipped: bool = False
     # A model call this turn ended with the provider's content filter. The
     # turn books ended_by="content_filter" unless it was cancelled or failed.
@@ -308,6 +311,13 @@ class TurnCost:
     # dollars are only computable from (model, tokens) pairs, which this
     # provides. Also the only place the router model is recorded at all.
     by_role: dict[str, RoleCost] = field(default_factory=dict)
+
+    def record_served(self, role: str, model: str, served: str) -> None:
+        """Note which model answered a call of ``role`` sent to ``model``; a repeat moves to the end."""
+        entry = (role, model, served)
+        if entry in self.served_calls:
+            self.served_calls.remove(entry)
+        self.served_calls.append(entry)
 
     def add(self, role: str, model: str, usage: Usage) -> None:
         """Count one LLM call. Installed as ``LLMClient.usage_listener``.

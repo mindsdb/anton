@@ -302,18 +302,26 @@ def test_a_runtime_page_is_sized_by_its_program(tmp_path):
 
 
 async def test_discovery_gets_the_general_analysis_rules(tmp_path, monkeypatch):
+    from anton.core.tools.generate_artifact import component_page
     from anton.core.tools.generate_artifact.discovery import engine
     state = GenState(session=SimpleNamespace(history=[]), artifact_type="html-app", artifact_path=tmp_path,
                      slug="r", act_first=True)
 
     async def gather(received):
-        assert "check which values in the data belong to it" in received.pipeline_system
-        assert "compared against" in received.pipeline_system
+        sys_prompt = received.pipeline_system
+        assert "check which values in the data belong to it" in sys_prompt
+        assert "compared against" in sys_prompt
+        assert "filter `col < '2026-11-02'`" in sys_prompt
+        assert "day before that next period's start" in sys_prompt
+        assert "retrieve every page of paginated endpoints" in sys_prompt
+        assert "unrequested date cut" in sys_prompt
         received.gathering_complete = True
         received.final_artifact_type = "html-app"
 
     monkeypatch.setattr(engine, "run_gathering_loop", gather)
     assert await fast_static.prepare(state)
+    assert "displayed status labels and short annotations" in component_page.SYSTEM
+    assert "Do not invent currency or translate\nsource identifiers" in component_page.SYSTEM
 
 
 @pytest.mark.parametrize("known_data, prepared", [
@@ -496,3 +504,53 @@ async def test_an_edit_whose_gathering_marks_nothing_keeps_the_pages_data(tmp_pa
     assert (await fast_static.run(state))["status"] == "generated"
     assert observed_data.previous_data((tmp_path / "index.html").read_text()) == {observed_data.identity(bound): bound}
     assert not any("replaces that data with the caller-provided data" in call["system"] for call in calls)
+
+
+@pytest.mark.parametrize("last_exec_failed", [False, True], ids=["last exec passed", "last exec failed"])
+async def test_recovery_from_a_fresh_hand_off_needs_the_last_exec_to_have_passed(tmp_path, monkeypatch, last_exec_failed):
+    """A cell that wrote observed-data.json but then failed its own checks
+    leaves a fresh, valid-looking file. The gathering stopped without
+    completing: recovery must not bind that data unless the last exec ran."""
+    import json
+
+    from anton.core.tools.generate_artifact.discovery import engine
+
+    async def gather(received):
+        (tmp_path / "observed-data.json").write_text(json.dumps({"sites": [{"site": "Toronto", "qty": 4}]}))
+        received.scratchpad_execs.append({"name": "main", "code": "load()", "output": "2 sites"})
+        received.last_exec_failed = last_exec_failed
+
+    monkeypatch.setattr(engine, "run_gathering_loop", gather)
+    state = GenState(session=SimpleNamespace(history=[]), artifact_type="html-app", artifact_path=tmp_path,
+                     slug="sites", act_first=True, agent_understanding="Map the sites")
+    assert await fast_static.prepare(state) is (not last_exec_failed)
+
+
+async def test_a_rebuild_keeps_data_refreshed_under_the_original_key(tmp_path, monkeypatch):
+    import json
+    from anton.core.tools.generate_artifact import component_page, observed_data, static_gathering
+
+    old = {"rows": [{"amount": 1}]}
+    fresh = {"rows": [{"amount": 2}]}
+    key = observed_data.identity(old)
+    page = ('<!doctype html><html lang="en"><head><meta name="viewport" content="width=device-width">'
+            '</head><body>Totals</body></html>')
+    (tmp_path / "index.html").write_text(observed_data.bind(page, {key: fresh}))
+    (tmp_path / "observed-data.json").write_text(json.dumps(fresh))
+    calls = []
+
+    async def stream(**kwargs):
+        calls.append(kwargs)
+        yield StreamComplete(LLMResponse(content=component_page.FALLBACK if len(calls) == 1 else page))
+
+    session = SimpleNamespace(_llm=SimpleNamespace(code_stream=stream), history=[])
+    state = GenState(session=session, artifact_type="html-app", artifact_path=tmp_path,
+                     slug="totals", act_first=True, agent_understanding="Change the heading")
+    state.handoff_before = static_gathering.fingerprint(tmp_path)
+    monkeypatch.setattr(fast_static.verifiers, "verify_frontend_live",
+                        lambda *args, **kwargs: BrowserCheck(status="passed"))
+    result = await fast_static.run(state)
+    assert isinstance(result, dict), result
+    assert result["status"] == "generated"
+    html = (tmp_path / "index.html").read_text()
+    assert observed_data.previous_data(html, observed_data.read_handoff(tmp_path)) == {key: fresh}

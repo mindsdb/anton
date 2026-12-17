@@ -621,7 +621,7 @@ async def test_installs_run_pip_through_the_launcher_and_never_uv(project, polic
     monkeypatch.setattr(local.asyncio, "create_subprocess_exec", capture)
     assert await pad.install_packages(["pandas"]) == "installed"
     args, kwargs = seen["args"], seen["kwargs"]
-    assert _launcher_argv(args, kwargs) == [pad._venv_python, "-m", "pip", "install", "--no-input", "pandas"]
+    assert _launcher_argv(args, kwargs) == [pad._venv_python, "-m", "pip", "install", "--no-input", "--client-cert", "", "pandas"]
     assert kwargs == {
         "stdout": asyncio.subprocess.PIPE,
         "stderr": asyncio.subprocess.STDOUT,
@@ -703,8 +703,9 @@ async def test_both_verifier_checks_run_through_the_launcher(tmp_path, project, 
     assert not any(k.startswith("DS_") for k in compile_payload["env"])
 
 
-async def test_the_compile_check_has_a_timeout_under_the_sandbox(tmp_path, policy, monkeypatch):
-    artifact = tmp_path / "artifact"
+async def test_the_compile_check_has_a_timeout_under_the_sandbox(tmp_path, project, policy, monkeypatch):
+    # In the project, where the policy lets the host read the artifact.
+    artifact = project / "artifact"
     artifact.mkdir()
     (artifact / "backend.py").write_text("app = None\n", encoding="utf-8")
     killed: list[bool] = []
@@ -791,8 +792,9 @@ async def test_the_launch_backend_tool_relays_the_refusal(tmp_path, policy, monk
     folder = tmp_path / "artifacts" / "app"
     folder.mkdir(parents=True)
     store = SimpleNamespace(
-        open=lambda slug: SimpleNamespace(datasources=[]),
+        open=lambda slug: SimpleNamespace(datasources=[], slug=slug, name=slug),
         folder_for=lambda slug: folder,
+        is_read_only=lambda slug: False,
     )
     monkeypatch.setattr(tool_handlers, "resolve_artifact_store", lambda session: store)
     session = SimpleNamespace(_scratchpads=_Pool("/venv/bin/python", policy), _data_vault=None)
@@ -889,6 +891,12 @@ def test_each_browser_and_office_check_refuses_under_a_policy_before_it_spawns(t
 class _Store:
     def __init__(self, root: Path) -> None:
         self.root = root
+
+    def folder_for(self, slug: str) -> Path:
+        return self.root / slug
+
+    def iter_folders(self):
+        return ((child.name, child) for child in self.root.iterdir() if child.is_dir())
 
     def read_metadata(self, slug: str) -> None:
         return None
@@ -1130,3 +1138,12 @@ def test_a_venv_folder_that_resolves_outside_the_venvs_is_never_deleted(project,
     with pytest.raises(ValueError, match="outside"):
         pad._ensure_venv()
     assert _unchanged(victim)
+
+
+def test_a_pip_config_reader_that_fails_leaves_the_install_unrouted(monkeypatch):
+    runtime = object.__new__(local.LocalScratchpadRuntime)
+    runtime._venv_dir = "unused"
+    monkeypatch.setattr(runtime, "_unsandboxed_check_env", lambda: {})
+    for script in ("raise SystemExit(1)", "print('not json')", "print('[]')"):
+        monkeypatch.setattr(runtime, "_confined", lambda argv, env, script=script: ([sys.executable, "-c", script], env))
+        assert runtime._installer_pip_settings() == {}

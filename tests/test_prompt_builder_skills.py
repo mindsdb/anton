@@ -173,6 +173,13 @@ def test_system_prompt_has_no_volatile_clock():
     assert "prefixed with the time they were sent" in prompt
 
 
+def test_the_system_prompt_says_message_stamps_are_utc():
+    """A bare stamp read as local time made an evening report in the Americas
+    take tomorrow for today; the prompt names the zone once."""
+    prompt = _build_prompt(ChatSystemPromptBuilder())
+    assert "sent, in UTC, not the user's local time" in prompt
+
+
 def test_a_tool_prompt_starts_its_own_paragraph():
     from anton.core.tools.tool_defs import ToolDef
 

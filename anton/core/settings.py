@@ -46,6 +46,14 @@ class CoreSettings(BaseSettings):
     # Which of the client's models edits: "planning" (the agent's own) or
     # "coding" (ANTON_ARTIFACT_EDITOR_ROLE).
     artifact_editor_role: Literal["planning", "coding"] = "planning"
+    # Multi-file HTML artifacts (ENG-5509, ANTON_MULTI_FILE_ARTIFACTS): an
+    # html-app may be a folder (its page plus assets/, data/, styles/ files,
+    # see `anton.core.artifacts.bundle`). On, the builder writes attachments
+    # into `assets/` and links them, bound data goes to `data/<name>.json` and
+    # `.js`, the editor may write the folder's text files, and the publisher
+    # sends the bundle. Off, anton builds single-file pages as before; the
+    # render check and the publisher still handle a folder that has siblings.
+    multi_file_artifacts: bool = False
     # The decisions model (MindsHub's /v1/decisions) that routes a message typed
     # in the artifact viewer's quick-edit bar (ENG-4227): ANTON_DECISIONS_MODEL.
     # Unset (None) means automatic: "jev-1.13.0" when the LLM is MindsHub
@@ -66,6 +74,9 @@ class CoreSettings(BaseSettings):
     # "off": the scratchpad's classify() and classify_yes_no() are not offered,
     # and the prompt leaves them out. They also need the coding model on MindsHub.
     classify_jev: Literal["on", "off"] = "on"
+    # "off": the scratchpad's web_search() is not offered (zero data retention drops
+    # native web search), and the prompt leaves it out.
+    scratchpad_web_search: Literal["on", "off"] = "on"
     verifier_jev_timeout_s: float = 2.0
     # Minimum probability of Jev's COMPLETE/WAITING for it to decide without the LLM.
     verifier_jev_min_p: float = 0.8

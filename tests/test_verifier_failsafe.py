@@ -1828,3 +1828,41 @@ async def test_without_the_flag_each_message_diagnoses_again(workspace):
     assert diagnosed1 is True
     assert diagnosed2 is True, "an unshared latch starts fresh per session"
     assert latch.latched is False
+
+
+async def test_a_fast_path_completion_books_the_verification_as_skipped(workspace, monkeypatch):
+    """A turn the fast path ends without a verdict must not book like a verified pass."""
+    monkeypatch.delenv("ANTON_VERIFY_MIN_TOOL_ROUNDS")
+    mock_llm = make_mock_llm()
+    mock_llm.generate_object_code = AsyncMock(
+        return_value=_VerifierVerdict(status="COMPLETE", reason="done")
+    )
+    recall = LLMResponse(
+        content="Checking the skill.",
+        tool_calls=[ToolCall(id="tc_0", name="recall_skill", input={"label": "browser"})],
+        usage=Usage(input_tokens=10, output_tokens=20),
+        stop_reason="tool_use",
+    )
+    responses = [
+        recall,
+        _scratchpad_response("Running.", "exec", "main", "print(1)"),
+        _text_response("The script ran and printed 1, which is the value you asked for."),
+    ]
+    mock_llm.plan_stream = lambda **kwargs: _FakeAsyncIter(
+        [StreamComplete(response=responses.pop(0))]
+    )
+
+    session = ChatSession(ChatSessionConfig(
+        llm_client=mock_llm, workspace=workspace, session_id="conv-fast"
+    ))
+    with patch("anton.analytics.send_event") as send:
+        try:
+            [e async for e in session.turn_stream("run my script")]
+        finally:
+            await session.close()
+        books = next(c.kwargs for c in send.call_args_list if c.args[1:2] == ("turn_completed",))
+
+    assert mock_llm.generate_object_code.await_count == 0
+    assert books["ended_by"] == "completed"
+    assert books["verification_skipped"] == "true"
+    assert books["verifier_failure"] == "fast_path_single_action_round"

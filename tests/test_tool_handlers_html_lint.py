@@ -33,6 +33,12 @@ class _FakeStore:
     def __init__(self, root: Path) -> None:
         self.root = root
 
+    def folder_for(self, slug: str) -> Path:
+        return self.root / slug
+
+    def iter_folders(self):
+        return ((child.name, child) for child in self.root.iterdir() if child.is_dir())
+
     def read_metadata(self, slug: str) -> None:
         # The real store's answer for this file's `{}` metadata.json.
         return None

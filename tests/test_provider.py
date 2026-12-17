@@ -10,6 +10,7 @@ from anton.core.llm.anthropic import AnthropicProvider
 from anton.core.llm.openai import _parse_response_object
 from anton.core.llm.provider import (
     LLMResponse,
+    StreamComplete,
     ToolCall,
     TransientProviderError,
     compute_context_pressure,
@@ -336,17 +337,18 @@ class TestAnthropicProvider:
 
 
 class _FakeAnthropicStream:
-    """Minimal async-context-manager + async-iterator stand-in for the
-    object `client.messages.stream(**kwargs)` returns (NOT awaited itself
-    — used via `async with ... as stream: async for event in stream:`)."""
+    """Stand-in for the stream `await client.messages.create(..., stream=True)`
+    returns: an async context manager and async iterator."""
 
     def __init__(self, events):
         self._events = events
+        self.closed = False
 
     async def __aenter__(self):
         return self
 
     async def __aexit__(self, *_exc):
+        self.closed = True
         return False
 
     def __aiter__(self):
@@ -402,7 +404,7 @@ class TestAnthropicProviderReasoningStream:
 
         with patch("anton.core.llm.anthropic.anthropic") as mock_anthropic:
             mock_client = AsyncMock()
-            mock_client.messages.stream = MagicMock(return_value=_FakeAnthropicStream(events))
+            mock_client.messages.create = AsyncMock(return_value=_FakeAnthropicStream(events))
             mock_anthropic.AsyncAnthropic.return_value = mock_client
 
             provider = AnthropicProvider(api_key="test-key", reasoning_effort="medium")
@@ -419,10 +421,80 @@ class TestAnthropicProviderReasoningStream:
         assert reasoning_events == [StreamReasoningDelta(text="Let me check that first.")]
         assert text_events == [StreamTextDelta(text="The real answer.")]
 
+    async def test_stream_asks_for_eager_tool_input_on_custom_tools_only(self):
+        with patch("anton.core.llm.anthropic.anthropic") as mock_anthropic:
+            mock_client = AsyncMock()
+            mock_client.messages.create = AsyncMock(return_value=_FakeAnthropicStream([
+                SimpleNamespace(
+                    type="message_delta",
+                    delta=SimpleNamespace(stop_reason="end_turn"),
+                    usage=SimpleNamespace(output_tokens=0),
+                ),
+            ]))
+            mock_anthropic.AsyncAnthropic.return_value = mock_client
+            tool = {"name": "write_file", "description": "d", "input_schema": {"type": "object"}}
+
+            provider = AnthropicProvider(api_key="k")
+            async for _ in provider.stream(
+                model="claude-sonnet-4-6", system="s", messages=[{"role": "user", "content": "hi"}],
+                tools=[tool], native_web_tools={"web_search"},
+            ):
+                pass
+
+            call_kwargs = mock_client.messages.create.call_args.kwargs
+            assert call_kwargs["stream"] is True
+            custom, web = call_kwargs["tools"]
+            assert custom["eager_input_streaming"] is True
+            assert "eager_input_streaming" not in web
+            assert "eager_input_streaming" not in tool  # the caller's dict is untouched
+
+    async def test_a_malformed_tool_input_stream_yields_a_parse_error_instead_of_raising(self):
+        events = [
+            SimpleNamespace(type="content_block_start", index=0,
+                            content_block=SimpleNamespace(type="tool_use", id="t1", name="write_file")),
+            SimpleNamespace(type="content_block_delta", index=0,
+                            delta=SimpleNamespace(type="input_json_delta", partial_json='{"path": }}')),
+            SimpleNamespace(type="content_block_stop", index=0),
+            SimpleNamespace(type="message_delta", delta=SimpleNamespace(stop_reason="tool_use"),
+                            usage=SimpleNamespace(output_tokens=3)),
+        ]
+        with patch("anton.core.llm.anthropic.anthropic") as mock_anthropic:
+            mock_client = AsyncMock()
+            mock_client.messages.create = AsyncMock(return_value=_FakeAnthropicStream(events))
+            mock_anthropic.AsyncAnthropic.return_value = mock_client
+            provider = AnthropicProvider(api_key="k")
+            out = [e async for e in provider.stream(
+                model="m", system="s", messages=[{"role": "user", "content": "hi"}],
+            )]
+        (done,) = [e for e in out if isinstance(e, StreamComplete)]
+        (call,) = done.response.tool_calls
+        assert call.parse_error or call.repaired
+
+    async def test_the_stream_is_closed_when_the_consumer_stops_early(self):
+        fake = _FakeAnthropicStream([
+            SimpleNamespace(type="content_block_start", index=0, content_block=SimpleNamespace(type="text")),
+            SimpleNamespace(type="content_block_delta", index=0,
+                            delta=SimpleNamespace(type="text_delta", text="a")),
+            SimpleNamespace(type="content_block_delta", index=0,
+                            delta=SimpleNamespace(type="text_delta", text="b")),
+        ])
+        # Only the client class is patched: the `except` clauses need the SDK's
+        # real exception types when the generator is closed.
+        with patch("anton.core.llm.anthropic.anthropic.AsyncAnthropic") as client_cls:
+            mock_client = AsyncMock()
+            mock_client.messages.create = AsyncMock(return_value=fake)
+            client_cls.return_value = mock_client
+            provider = AnthropicProvider(api_key="k")
+            gen = provider.stream(model="m", system="s", messages=[{"role": "user", "content": "hi"}])
+            async for _ in gen:
+                break
+            await gen.aclose()
+        assert fake.closed
+
     async def test_stream_passes_effort_via_extra_body(self):
         with patch("anton.core.llm.anthropic.anthropic") as mock_anthropic:
             mock_client = AsyncMock()
-            mock_client.messages.stream = MagicMock(
+            mock_client.messages.create = AsyncMock(
                 return_value=_FakeAnthropicStream([
                     SimpleNamespace(
                         type="message_delta",
@@ -439,7 +511,7 @@ class TestAnthropicProviderReasoningStream:
             ):
                 pass
 
-            call_kwargs = mock_client.messages.stream.call_args[1]
+            call_kwargs = mock_client.messages.create.call_args[1]
             assert call_kwargs["extra_body"] == {"output_config": {"effort": "high"}}
 
 
@@ -610,13 +682,13 @@ async def _stream_kwargs(*, system: str, messages: list[dict], events: list | No
     """Request kwargs of one stream() call, and its last event."""
     with patch("anton.core.llm.anthropic.anthropic") as mock_anthropic:
         mock_client = AsyncMock()
-        mock_client.messages.stream = MagicMock(return_value=_FakeAnthropicStream(events or _stream_events()))
+        mock_client.messages.create = AsyncMock(return_value=_FakeAnthropicStream(events or _stream_events()))
         mock_anthropic.AsyncAnthropic.return_value = mock_client
         provider = AnthropicProvider(api_key="k")
         final = None
         async for event in provider.stream(model="claude-sonnet-4-6", system=system, messages=messages):
             final = event
-        return mock_client.messages.stream.call_args[1], final
+        return mock_client.messages.create.call_args[1], final
 
 
 class TestAnthropicPromptCaching:

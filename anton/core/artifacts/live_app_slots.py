@@ -45,7 +45,7 @@ import httpx2 as httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from anton.core.artifacts.store import BACKEND_LOG_FILENAME
-from anton.core.backends.sandbox import CellSandbox, cell_sandbox_of
+from anton.core.backends.sandbox import CellSandbox, read_policy_of
 from anton.core.utils.scratchpad import RefusalCause, refusal_why
 from anton.utils.datasources import scrub_output
 from anton.utils.nofollow import read_bytes_nofollow, write_text_nofollow
@@ -1301,7 +1301,7 @@ async def launch_live_app(
     # This process reads the files outside the sandbox, so under a policy it
     # reads only what the person's own cells may read, as the render check
     # does: the folder's resolved path is approved, then read without links.
-    policy = cell_sandbox_of(getattr(session, "_scratchpads", None))
+    policy = read_policy_of(getattr(session, "_scratchpads", None))
     try:
         # Inside the try: resolving a name that agent code is swapping can
         # itself fail, in realpath and in the policy's own resolve.

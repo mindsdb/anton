@@ -165,7 +165,10 @@ def test_the_agent_pads_record_never_writes_through_a_link(project, victim, kind
     manager.record_agent_pad("main")
     assert _unchanged(victim)
     assert json.loads((record / "_agent_pads.json").read_text()) == ["main"]
-    assert not (record / "_agent_pads.json.tmp").exists()
+    # Each writer owns a unique temporary file. A pre-existing sibling is untouched.
+    if name.endswith(".tmp"):
+        assert (record / name).samefile(victim / "private.txt")
+    assert not list(record.glob(".anton-*.tmp"))
 
 
 def test_a_refused_link_is_named_with_its_full_path(project, victim):
@@ -472,3 +475,84 @@ async def test_a_linked_artifact_folder_still_launches_its_backend(tmp_path):
     )
     assert isinstance(result, str) and "exited early" in result and "backend output" in result
     assert "backend output" in (real / "backend.log").read_text()
+
+
+def _seatbelt(tmp_path):
+    from anton.core.backends.seatbelt import SeatbeltSandbox
+
+    project = tmp_path / "project"
+    (project / "artifacts" / "page").mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    return SeatbeltSandbox(project, tmp_path / "cache", (tmp_path / "private",)), project / "artifacts" / "page", outside
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX links")
+@pytest.mark.parametrize("mode", ["w", "a"])
+def test_the_generators_write_file_never_follows_a_swapped_artifact_folder(tmp_path, mode):
+    """A cell can replace the artifact folder with a link; the host's write must not land behind it."""
+    from anton.core.tools.generate_artifact import sub_tools
+
+    policy, folder, outside = _seatbelt(tmp_path)
+    folder.rmdir()
+    folder.symlink_to(outside, target_is_directory=True)
+
+    result = sub_tools.write_file(folder, "agent.plist", "planted", mode=mode, policy=policy)
+
+    assert result["ok"] is False
+    assert list(outside.iterdir()) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX links")
+@pytest.mark.parametrize("mode", ["w", "a"])
+def test_the_generators_write_file_never_writes_through_a_linked_file(tmp_path, mode):
+    from anton.core.tools.generate_artifact import sub_tools
+
+    policy, folder, outside = _seatbelt(tmp_path)
+    victim = outside / "victim.txt"
+    victim.write_text("original")
+    os.link(victim, folder / "hard.html")
+
+    result = sub_tools.write_file(folder, "hard.html", "planted", mode=mode, policy=policy)
+
+    assert result["ok"] is False
+    assert victim.read_text() == "original"
+
+
+def test_the_generators_write_file_still_writes_and_appends_under_a_policy(tmp_path):
+    from anton.core.tools.generate_artifact import sub_tools
+
+    policy, folder, _ = _seatbelt(tmp_path)
+    first = sub_tools.write_file(folder, "static/app.js", "one\n", policy=policy)
+    second = sub_tools.write_file(folder, "static/app.js", "two\n", mode="a", policy=policy)
+
+    assert first["ok"] and second["ok"] and second["written"] == "static/app.js"
+    assert (folder / "static" / "app.js").read_text() == "one\ntwo\n"
+    assert "lines 2-2" in second["message"]
+
+
+def test_seatbelt_conversation_records_use_the_project_grant(project, tmp_path):
+    from anton.core.backends.seatbelt import SeatbeltSandbox
+
+    policy = SeatbeltSandbox(project, tmp_path / "cache", (tmp_path / "private",))
+
+    def manager(workspace):
+        return ScratchpadManager(
+            runtime_factory=local.local_scratchpad_runtime_factory,
+            coding_provider="anthropic", coding_model="", coding_api_key="", coding_base_url="",
+            workspace_path=workspace, session_id="conv-1", seatbelt_sandbox=policy,
+        )
+
+    inside = manager(project)
+    inside.write_conversation_text("_pin.json", "first")
+    inside.write_conversation_text("_pin.json", "second")
+    assert inside.read_conversation_text("_pin.json") == "second"
+
+    outside = manager(tmp_path / "elsewhere")
+    outside.write_conversation_text("_pin.json", "unused")
+    assert outside.read_conversation_text("_pin.json") is None
+    assert not (tmp_path / "elsewhere").exists()
+
+    project.rename(tmp_path / "moved-project")
+    inside.write_conversation_text("_pin.json", "unused")
+    assert not project.exists()

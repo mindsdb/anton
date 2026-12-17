@@ -55,11 +55,18 @@ def test_the_system_prompt_carries_no_mutable_values():
     assert "Questions you may still ask" not in system
 
 
-def test_the_system_prompt_carries_the_immutable_addressing():
+def test_the_system_prompt_omits_per_artifact_addressing_and_the_kickoff_has_it():
+    """The slug and folder differ per artifact, so they live in the kickoff
+    user message; keeping them out of the system prompt lets the cached
+    prefix be shared across artifacts."""
     state = _state()
     system = p.build_pipeline_system_prompt(state)
-    assert state.slug in system
-    assert str(state.artifact_path) in system
+    assert "Artifact slug:" not in system
+    assert "Artifact folder:" not in system
+    assert str(state.artifact_path) not in system
+    kickoff = p.build_call_kickoff(state)
+    assert f"Artifact slug: {state.slug}" in kickoff
+    assert str(state.artifact_path) in kickoff
 
 
 def test_every_step_has_a_user_message_carrying_its_instruction():

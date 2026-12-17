@@ -101,6 +101,7 @@ def _tool_session(tmp_path, policy, monkeypatch):
         open=lambda slug: SimpleNamespace(slug=slug, datasources=["declared"]),
         folder_for=lambda slug: folder,
         update=lambda slug, **kw: updates.append(kw),
+        is_read_only=lambda slug: False,
     )
     monkeypatch.setattr(tool_handlers, "resolve_artifact_store", lambda session: store)
     session = SimpleNamespace(_scratchpads=_Pool(policy), _data_vault=None)
@@ -251,7 +252,8 @@ async def test_with_live_apps_off_the_tool_refuses_as_before(tmp_path, policy, l
 
 def _gen_state(tmp_path, policy, **fields) -> GenState:
     session = SimpleNamespace(_scratchpads=SimpleNamespace(cell_sandbox=policy), _data_vault=None)
-    return GenState(session=session, artifact_type="fullstack-stateless-app", artifact_path=tmp_path,
+    folder = policy.project_dir if policy else tmp_path
+    return GenState(session=session, artifact_type="fullstack-stateless-app", artifact_path=folder,
                     slug="app", brief="b", is_fullstack=True, **fields)
 
 
@@ -429,7 +431,7 @@ async def test_a_run_that_gives_up_stops_the_app_it_launched(tmp_path, policy, l
     assert error.count("Traceback: boom") == 1
     assert ("may still be running" in error) is (left is not None)
     assert error.endswith(f"\n\n{_STILL_RUNS}") is (left is not None)
-    assert stopped == [tmp_path]
+    assert stopped == [state.artifact_path]
     assert state.app_url is None and state.live_app is None
 
 
@@ -455,7 +457,7 @@ async def test_a_regeneration_that_ends_the_run_stops_the_app_it_launched(tmp_pa
     monkeypatch.setattr(orchestrator, "_gen_verify_backend", regenerate)
     state = _gen_state(tmp_path, policy)
     returned = await orchestrator._run_and_verify_app(state)
-    assert stopped == [tmp_path]
+    assert stopped == [state.artifact_path]
     result = orchestrator._stopped_over_budget(state, "the backend could not be rebuilt in time")
     assert "url" not in result and "live_app" not in result
     note = f"\n\n{_STILL_RUNS}" if left is not None else ""
@@ -539,7 +541,7 @@ async def test_any_other_relaunch_failure_stops_the_earlier_app(tmp_path, policy
     monkeypatch.setattr(las, "running_app_address", must_not_ask)
     state = _gen_state(tmp_path, policy)
     assert await orchestrator._run_and_verify_app(state) is orchestrator.NOT_LAUNCHED
-    assert stopped == [tmp_path]
+    assert stopped == [state.artifact_path]
     result = orchestrator._not_launched(state)
     assert result["cause"] == cause and "url" not in result and "live_app" not in result
     assert result["detail"] == (
@@ -730,14 +732,14 @@ async def _verify_frontend_live_app(tmp_path, policy, monkeypatch, seen: dict | 
 
     async def fake_loop(**kw):
         seen["system"] = kw["system"]
-        (tmp_path / "static").mkdir(exist_ok=True)
-        (tmp_path / "static" / "index.html").write_text(
+        (policy.project_dir / "static").mkdir(exist_ok=True)
+        (policy.project_dir / "static" / "index.html").write_text(
             '<html><head><meta name="viewport" content="width=device-width"></head><body><div id="a"></div></body>'
             "</html>", encoding="utf-8",
         )
         return {"files_written": ["static/index.html"], "rounds_used": 1, "summary": "s"}
 
-    def fake_verify(html, *, is_fullstack, api_paths=None, live_app=False, geography=None):
+    def fake_verify(html, *, is_fullstack, api_paths=None, live_app=False, geography=None, presentation=False):
         seen["live_app"] = live_app
         return VerifyResult(errors=[])
 
@@ -825,8 +827,10 @@ def test_only_a_live_apps_frontend_prompt_carries_its_script_rule(tmp_path):
 
 
 async def test_a_live_apps_backend_installs_nothing_and_names_what_it_lacks(tmp_path, policy):
-    (tmp_path / "backend.py").write_text("app = None\n", encoding="utf-8")
-    (tmp_path / "requirements.txt").write_text("pydantic\nsurely-not-installed-pkg-29>=1\n", encoding="utf-8")
+    # The artifact sits in the project, where the policy lets the host read it.
+    artifact = policy.project_dir
+    (artifact / "backend.py").write_text("app = None\n", encoding="utf-8")
+    (artifact / "requirements.txt").write_text("pydantic\nsurely-not-installed-pkg-29>=1\n", encoding="utf-8")
 
     class _NoInstallPool(_Pool):
         async def get_or_create(self, name):
@@ -835,7 +839,7 @@ async def test_a_live_apps_backend_installs_nothing_and_names_what_it_lacks(tmp_
             return SimpleNamespace(install_packages=install_packages)
 
     verdict, _ = await verifiers.verify_backend(
-        scratchpad_pool=_NoInstallPool(policy), slug="app", artifact_path=tmp_path, live_app=True,
+        scratchpad_pool=_NoInstallPool(policy), slug="app", artifact_path=artifact, live_app=True,
     )
     (error,) = verdict.errors
     assert "`surely-not-installed-pkg-29`" in error and "pydantic" not in error
@@ -900,7 +904,7 @@ async def test_a_cell_that_edits_a_running_app_relaunches_it(tmp_path, policy, l
     (folder / "metadata.json").write_text("{}", encoding="utf-8")
     (folder / "static" / "index.html").write_text("v1", encoding="utf-8")
     (folder / "prd.md").write_text("p", encoding="utf-8")
-    store = SimpleNamespace(root=root)
+    store = ArtifactStore(root)
     before = tool_handlers.snapshot_existing_artifacts(store)
     (folder / "static" / "index.html").write_text("version two", encoding="utf-8")
     asked: list[list[str]] = []
@@ -927,7 +931,7 @@ async def test_a_cell_that_edits_only_the_prd_relaunches_nothing(tmp_path, polic
     folder.mkdir(parents=True)
     (folder / "metadata.json").write_text("{}", encoding="utf-8")
     (folder / "prd.md").write_text("p", encoding="utf-8")
-    store = SimpleNamespace(root=root)
+    store = ArtifactStore(root)
     before = tool_handlers.snapshot_existing_artifacts(store)
     (folder / "prd.md").write_text("a longer prd", encoding="utf-8")
     asked: list[list[str]] = []
@@ -1095,7 +1099,7 @@ async def test_a_put_back_whose_read_after_fails_still_relaunches_the_cells_own_
 async def test_a_cell_inside_a_generation_leaves_its_app_alone(tmp_path, policy, live_apps_on, monkeypatch):
     root = tmp_path / "artifacts"
     slug, folder = _running_app(root)
-    store = SimpleNamespace(root=root)
+    store = ArtifactStore(root)
     before = tool_handlers.snapshot_existing_artifacts(store)
     (folder / "static" / "index.html").write_text("half written", encoding="utf-8")
     asked: list[list[str]] = []

@@ -67,6 +67,9 @@ dependencies = [
     # replaced the old in-memory test helper; pin the major version.
     "mcp>=2,<3",
     "structlog==26.1.0",
+    # Finds and stops an artifact backend a previous session launched, with its
+    # child processes, on Linux, macOS and Windows (core/artifacts/backend_record.py).
+    "psutil>=7.0",
 ]
 
 [project.optional-dependencies]
@@ -95,6 +98,13 @@ dev = [
     "pytest-asyncio>=0.24",
     "pytest-xdist>=3.6",
     "uvicorn>=0.40",
+]
+# What a generated app's backend imports. The backend verifier's integration
+# tests load such a backend in this interpreter, so CI's sandbox-packages job
+# installs the group; without it those tests skip.
+app-backend = [
+    "fastapi>=0.115",
+    "mangum>=0.19",
 ]
 
 [project.urls]

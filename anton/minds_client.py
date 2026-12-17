@@ -13,6 +13,7 @@ import io
 import json as _json
 import ssl
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -62,6 +63,39 @@ def minds_v1_base(base_url: str) -> str:
 DEFAULT_REQUEST_TIMEOUT_S = 30
 
 
+def _http_origin(url: str) -> tuple[str, str, int] | None:
+    try:
+        parts = urllib.parse.urlsplit(url)
+        if parts.scheme not in {"http", "https"} or not parts.hostname or parts.username is not None:
+            return None
+        port = parts.port
+    except ValueError:
+        return None
+    if port is None:
+        port = 443 if parts.scheme == "https" else 80
+    return parts.scheme, parts.hostname, port
+
+
+class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # urllib resolves relative locations before this call. Check each hop
+        # before urllib constructs another request with the original headers.
+        origin = _http_origin(req.full_url)
+        if origin is None or origin != _http_origin(newurl):
+            raise urllib.error.HTTPError(
+                req.full_url, code, "MindsHub refused a redirect to a different origin", headers, fp
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def open_same_origin_request(request: urllib.request.Request, *, context: ssl.SSLContext, timeout: int):
+    """Open a MindsHub request, permitting redirects within its original HTTP origin."""
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPSHandler(context=context), _SameOriginRedirectHandler()
+    )
+    return opener.open(request, timeout=timeout)
+
+
 def minds_request_with_status(
     url: str,
     api_key: str,
@@ -101,7 +135,7 @@ def minds_request_with_status(
         ctx.verify_mode = ssl.CERT_NONE
 
     try:
-        with urllib.request.urlopen(req, context=ctx, timeout=timeout) as resp:
+        with open_same_origin_request(req, context=ctx, timeout=timeout) as resp:
             return resp.status, resp.read()
     except urllib.error.HTTPError as err:
         raise MindsHTTPError(err, method=method) from err
