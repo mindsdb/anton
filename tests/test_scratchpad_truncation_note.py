@@ -1,32 +1,143 @@
+import re
+
+import pytest
+
 from anton.core.backends.base import Cell
-from anton.core.backends.wire import TRUNCATION_PREFIX, truncation_note
+from anton.core.backends.wire import (
+    MAX_OUTPUT,
+    TRUNCATION_END_PREFIX,
+    TRUNCATION_PREFIX,
+    WHOLE_OUTPUT_MAX,
+    cut_output,
+)
 from anton.core.utils.scratchpad import format_cell_result
+from tests.test_scratchpad import make_scratchpad
+
+ROWS = "print(''.join(f\"('id{i:06d}', 'Article title number {i:03d}')\\n\" for i in range(1, %d)), end='')"
 
 
-def test_long_output_is_cut_once_with_its_total():
-    result = format_cell_result(Cell(code="x", stdout="a" * 12_001, stderr="", error=None))
-
-    assert result.count(TRUNCATION_PREFIX) == 1
-    assert "12001 chars total" in result
+def _cell(stdout: str, *, code: str = "x") -> Cell:
+    return Cell(code=code, stdout=stdout, stderr="", error=None)
 
 
-def test_output_already_cut_keeps_its_note_after_scrubbing_shortened_it():
-    """Scrubbing can leave the note starting before the limit and ending after it."""
-    stdout = "a" * 9_900 + truncation_note(30_000) + "\n(cwd is the project folder)"
+@pytest.fixture
+async def pad():
+    pad = make_scratchpad(name="long-output")
+    await pad.start()
+    try:
+        yield pad
+    finally:
+        await pad.close()
 
-    result = format_cell_result(Cell(code="x", stdout=stdout, stderr="", error=None))
 
-    assert result.count(TRUNCATION_PREFIX) == 1
-    assert "30000 chars total" in result
-    assert "(cwd is the project folder)" in result
+def test_the_notes_count_what_is_shown_and_point_at_the_gap():
+    cut = cut_output("h" * 6_000, "t" * 4_000, total=14_867, saved=True)
+
+    middle, end = cut.split("t" * 4_000)
+    assert TRUNCATION_PREFIX in middle and TRUNCATION_END_PREFIX in end
+    for note in (middle, end):
+        assert "4,867 characters between them have been omitted" in note
+        assert "print(last_output[6000:10867])" in note
 
 
-def test_output_already_cut_reaches_the_model_whole():
-    """The backend's cut and its note stand; nothing is cut a second time."""
-    body = "".join(f"row {i}: value {i * 7}\n" for i in range(500))[:9_900]
-    stdout = body + truncation_note(30_000)
+def test_the_suggested_slice_is_never_cut_itself():
+    cut = cut_output("h" * 6_000, "t" * 4_000, total=500_000, saved=True)
 
-    result = format_cell_result(Cell(code="x", stdout=stdout, stderr="", error=None))
+    assert f"print(last_output[6000:{6_000 + MAX_OUTPUT}])" in cut
+    assert MAX_OUTPUT + len("\n") <= WHOLE_OUTPUT_MAX
 
-    assert body in result
-    assert result.count(TRUNCATION_PREFIX) == 1
+
+def test_output_no_pad_saved_does_not_name_the_variable():
+    result = format_cell_result(_cell("a" * 12_001))
+
+    assert result.count(TRUNCATION_PREFIX) == result.count(TRUNCATION_END_PREFIX) == 1
+    assert "2,001 characters between them have been omitted" in result
+    assert "last_output" not in result
+
+
+def test_output_already_cut_reaches_the_model_as_it_is():
+    """The pad's cut and its notes stand, however long the line at the start is."""
+    line = "[" + ", ".join(f'{{"id": {i}}}' for i in range(2_000))
+    stdout = cut_output(line[:MAX_OUTPUT], "", total=len(line), saved=True) + "(cwd is the project folder)"
+
+    assert format_cell_result(_cell(stdout)) == f"[output]\n{stdout}"
+
+
+def test_a_slice_of_the_saved_output_is_not_compacted():
+    line = "[" + ", ".join(f'{{"id": {i}}}' for i in range(1_000))[:9_000] + "\n"
+
+    assert line in format_cell_result(_cell(line, code="print(last_output[6000:15000])"))
+    assert line not in format_cell_result(_cell(line))
+
+
+async def test_output_up_to_the_flexible_limit_is_shown_whole(pad):
+    whole = await pad.execute(f"print('x' * {WHOLE_OUTPUT_MAX - 1})")
+    cut = await pad.execute(f"print('x' * {WHOLE_OUTPUT_MAX})")
+
+    assert whole.stdout == "x" * (WHOLE_OUTPUT_MAX - 1) + "\n"
+    assert TRUNCATION_PREFIX in cut.stdout
+
+
+async def test_the_suggested_slice_shows_exactly_what_was_left_out(pad):
+    cut = await pad.execute(ROWS % 351)
+    suggested = re.search(r"print\(last_output\[\d+:\d+\]\)", cut.stdout)[0]
+    middle = await pad.execute(suggested)
+
+    shown = cut.stdout.split("\n...\n")
+    tail = shown[2].split(f"\n\n{TRUNCATION_END_PREFIX}")[0]
+    head = shown[0][: shown[0].rfind("\n") + 1]
+    rows = "".join(f"('id{i:06d}', 'Article title number {i:03d}')\n" for i in range(1, 351))
+    assert head + middle.stdout[:-1] + tail == rows
+
+
+async def test_reading_the_saved_output_keeps_it(pad):
+    await pad.execute(ROWS % 351)
+    found = await pad.execute("print([l for l in last_output.splitlines() if 'id000200' in l])")
+    await pad.execute(f"print(last_output[2000:{2_000 + MAX_OUTPUT}])")
+    last = await pad.execute("print(last_output.count('\\n'))")
+
+    assert "Article title number 200" in found.stdout
+    assert last.stdout == "350\n"
+
+
+async def test_a_failed_cell_keeps_its_long_output_too(pad):
+    failed = await pad.execute("print('line\\n' * 5000)\nraise ValueError('stop')")
+    saved = await pad.execute("print(len(last_output))")
+
+    assert "ValueError: stop" in failed.error
+    assert saved.stdout == "25001\n"
+
+
+async def test_the_agents_own_variable_of_that_name_is_left_alone(pad):
+    await pad.execute("last_output = 'mine'")
+    cut = await pad.execute("print('x\\n' * 9000)")
+    own = await pad.execute("print(last_output)")
+
+    assert TRUNCATION_PREFIX in cut.stdout
+    assert "last_output" not in cut.stdout
+    assert own.stdout == "mine\n"
+
+
+async def test_very_long_lines_give_the_start_the_whole_limit(pad):
+    """The end is dropped there, and an end of one line break must not count as kept."""
+    cut = await pad.execute("print(('word ' * 700 + '\\n\\n') * 60)")
+
+    assert f"Only the first {MAX_OUTPUT:,} characters are shown" in cut.stdout
+    assert len(cut.stdout) > MAX_OUTPUT
+
+
+async def test_the_saved_output_stays_out_of_the_session_snapshot(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANTON_SCRATCHPAD_PERSIST_SESSION", "true")
+    first = make_scratchpad(name="kept", _venvs_base=tmp_path / "venvs", session_id="c")
+    await first.start()
+    await first.execute("kept = 1\nprint('x\\n' * 9000)")
+    await first.close()
+
+    second = make_scratchpad(name="kept", _venvs_base=tmp_path / "venvs", session_id="c")
+    await second.start()
+    names = await second.execute("print(kept, 'last_output' in globals())")
+    again = await second.execute("print('x\\n' * 9000)")
+    await second.close()
+
+    assert names.stdout == "1 False\n"
+    assert "available in the variable `last_output`" in again.stdout

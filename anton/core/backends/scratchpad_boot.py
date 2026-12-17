@@ -1814,13 +1814,27 @@ import threading
 
 from anton.core.backends.wire import (
     HEARTBEAT_MARKER,
+    LAST_OUTPUT_NAME,
     MAX_OUTPUT,
     TAIL_OUTPUT,
-    truncation_note,
+    WHOLE_OUTPUT_MAX,
+    cut_output,
     PROGRESS_MARKER,
     STDOUT_CHUNK_MARKER,
     STDOUT_SCRUB_MARGIN,
 )
+
+
+def _save_last_output(text: str) -> bool:
+    """Bind `text` to `LAST_OUTPUT_NAME` for later cells; False when the agent has its own value there.
+
+    Recorded as an injected object, so it stays out of the session snapshot.
+    """
+    if LAST_OUTPUT_NAME in namespace and namespace[LAST_OUTPUT_NAME] is not _INJECTED_HELPERS.get(LAST_OUTPUT_NAME):
+        return False
+    _INJECTED_HELPERS[LAST_OUTPUT_NAME] = namespace[LAST_OUTPUT_NAME] = text
+    return True
+
 
 # All _real_stdout writes go through this lock: the heartbeat thread writes
 # concurrently with the main thread's progress()/result emission, and a torn
@@ -2287,11 +2301,13 @@ while True:
                 "or ranking them.\n" + stdout_full
             )
         stdout_val = stdout_full
-        if len(stdout_val) > MAX_OUTPUT:
-            stdout_val = (
-                stdout_val[:MAX_OUTPUT]
-                + truncation_note(len(stdout_val))
-            )
+        last_output_saved = False
+        if len(stdout_full) > WHOLE_OUTPUT_MAX:
+            last_output_saved = _save_last_output(stdout_full)
+            # For readers other than LocalScratchpadRuntime. They scrub after
+            # this cut, so only the start is kept: a cut start of the end could
+            # open with the rest of a secret.
+            stdout_val = cut_output(stdout_full[:MAX_OUTPUT], "", total=len(stdout_full), saved=last_output_saved)
 
         # Warn-only chdir visibility (ENG-578 fix #5): a cell's os.chdir
         # silently persists into every later cell of this pad — tell the
@@ -2342,9 +2358,10 @@ while True:
         "stopped_at": stopped_at,
         "explainability_queries": list(namespace.get(EXPLAINABILITY_QUERIES_NAME, [])),
     }
-    if len(stdout_full) > MAX_OUTPUT:
+    if len(stdout_full) > WHOLE_OUTPUT_MAX:
         # For LocalScratchpadRuntime, which scrubs before it cuts. Only for cut
         # output: every reader of this result gets it, and "stdout" is unchanged.
+        result["last_output_saved"] = last_output_saved
         result["stdout_head"] = stdout_full[: MAX_OUTPUT + STDOUT_SCRUB_MARGIN]
         result["stdout_tail"] = stdout_full[-(TAIL_OUTPUT + STDOUT_SCRUB_MARGIN) :]
         result["stdout_total"] = len(stdout_full)

@@ -206,11 +206,13 @@ def _secret_of(length: int) -> str:
 
 
 @pytest.mark.parametrize("length, printed", [
-    (33, "'x' * 9967 + ' ' + secret"),
+    (33, "'x' * 5980 + ' ' + secret + ' ' + 'y' * 8000"),
+    (33, "'x' * 9000 + ' ' + secret + ' ' + 'y' * 3980"),
     (101, "(' ' + secret + chr(10)) * 130 + 'x' * 655 + ' ' + secret + 'y' * 100"),
     (6000, "'x' * 9095 + ' ' + secret + 'y' * 100"),
     (6000, "'x' * 20000 + ' ' + secret + chr(10) + ('y' + chr(10)) * 1547"),
-], ids=["at-the-output-limit", "at-the-worker-cut-after-text-the-scrub-shrinks", "longer-than-the-margin",
+], ids=["at-the-end-of-the-kept-start", "at-the-start-of-the-kept-end-sent-whole",
+        "at-the-worker-cut-after-text-the-scrub-shrinks", "longer-than-the-margin",
         "at-the-start-of-the-kept-end"])
 async def test_a_saved_secret_cut_by_the_output_limit_is_still_redacted(tmp_path, length, printed):
     """Long output is cut to its limit; a saved secret across a cut must not
@@ -218,9 +220,9 @@ async def test_a_saved_secret_cut_by_the_output_limit_is_still_redacted(tmp_path
     secret = _secret_of(length)
     cell = await _print_saved_secret(tmp_path, secret, printed)
 
-    assert "chars total)" in cell.stdout
-    # The cut output plus the truncation note, which points at read_text_file.
-    assert len(cell.stdout) < 10_300
+    assert "truncated" in cell.stdout
+    # The cut output plus the two truncation notes.
+    assert len(cell.stdout) < 12_000
     for start in range(len(secret) - 7):
         assert secret[start : start + 8] not in cell.stdout
 
@@ -231,8 +233,30 @@ async def test_the_kept_end_shows_its_safe_text_but_not_a_secret_at_its_edge(tmp
         tmp_path, secret, "'x' * 20000 + ' ' + secret + chr(10) + ('y' + chr(10)) * 1547",
     )
 
-    tail = cell.stdout.split("characters of the output follow.")[1]
+    tail = cell.stdout.split("\n...\n")[2]
     assert "y\n" * 1500 in tail
+    for start in range(len(secret) - 7):
+        assert secret[start : start + 8] not in cell.stdout
+
+
+@pytest.mark.parametrize("cut", ["[12020:13000]", "[11000:12020]"], ids=["its-end", "its-start"])
+async def test_a_slice_of_the_saved_output_does_not_show_half_a_secret(tmp_path, cut):
+    secret = _secret_of(40)
+    vault = LocalDataVault(tmp_path / "vault")
+    vault.save("postgres", "prod", {"host": "db.example.com", "password": secret})
+    secret_file = tmp_path / "secret.txt"
+    secret_file.write_text(secret)
+    begin_ds_turn_scope()
+    restore_namespaced_env(vault)
+    pad = LocalScratchpadRuntime(name="sliced-secret", **_DEFAULTS)
+    await pad.start()
+    try:
+        await pad.execute(f"secret = open({str(secret_file)!r}).read()\nprint('x ' * 6000 + secret + ' y' * 6000)\n")
+        cell = await pad.execute(f"print(last_output{cut})\n")
+    finally:
+        await pad.close()
+
+    assert "[REDACTED]" in cell.stdout
     for start in range(len(secret) - 7):
         assert secret[start : start + 8] not in cell.stdout
 
@@ -268,22 +292,22 @@ async def test_a_long_saved_value_that_is_not_secret_does_not_withhold_output(tm
 
 async def test_short_and_cut_output_both_read_as_printed():
     """Output under the limit comes back as printed; output over it keeps its
-    start and its end, with a note giving the full length."""
+    start and its end, with a note saying how much is missing."""
     pad = LocalScratchpadRuntime(name="uncut-field-cell", **_DEFAULTS)
     await pad.start()
     try:
         short = await pad.execute("print('short')\n")
-        long = await pad.execute("print('x' * 12000)\n")
+        long = await pad.execute("print('x' * 13000)\n")
         longer = await pad.execute("print('start\\n' + 'x\\n' * 30000 + 'FAILED test_end')\n")
     finally:
         await pad.close()
 
     assert short.stdout == "short\n"
     assert long.stdout.startswith("x" * 6_000)
-    assert "(truncated, 12001 chars total)" in long.stdout
-    assert long.stdout.endswith("\n" + "x" * 3_999 + "\n")
+    assert "3,001 characters between them have been omitted" in long.stdout
+    assert "\n...\n" + "x" * 3_999 + "\n" in long.stdout
     assert longer.stdout.startswith("start\n")
-    assert longer.stdout.rstrip().endswith("FAILED test_end")
+    assert "FAILED test_end\n\n\nAttention!" in longer.stdout
 
 
 def test_cells_replayed_from_stored_history_are_scrubbed():

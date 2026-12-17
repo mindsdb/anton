@@ -53,10 +53,11 @@ from anton.core.backends.wire import (
     CLASSIFY_ENV,
     INTERNET_RESEARCH_ENV,
     WEB_SEARCH_ENV,
-    HEAD_OUTPUT,
+    LAST_OUTPUT_NAME,
     MAX_OUTPUT,
     TAIL_OUTPUT,
-    truncation_note,
+    WHOLE_OUTPUT_MAX,
+    cut_output,
     NOTHING_KEPT,
     PROGRESS_MARKER,
     STDOUT_CHUNK_MARKER,
@@ -332,40 +333,70 @@ def _replace_ds_env(env: dict[str, str], *, ds_env: dict[str, str]) -> None:
     env.update(ds_env)
 
 
-def _clip_stdout(raw: str, total: int, cwd_note: str, raw_tail: str | None = None) -> str:
-    """Scrub a cell's stdout, cut it to `MAX_OUTPUT`, then append the cwd note.
+def _clip_stdout(raw: str, total: int, cwd_note: str, raw_tail: str, *, saved: bool) -> str:
+    """Scrub a cell's stdout over `WHOLE_OUTPUT_MAX`, cut it to `MAX_OUTPUT`, then append the cwd note.
 
-    When `total` is longer, the worker cut `raw` at `MAX_OUTPUT +
+    When `total` is longer than `raw`, the worker cut `raw` at `MAX_OUTPUT +
     STDOUT_SCRUB_MARGIN`, which can split a secret the scrub then cannot match.
     That piece is in the last margin, or the longest exact-match secret if
     longer, of the scrubbed text; measured from the end because the scrub
     changes lengths, so it goes. `raw_tail`, the output's end, gets the same
-    care at its cut start as `_salvage_tail`, and fills the last `TAIL_OUTPUT`.
+    care at its cut start as `_salvage_tail`, which leaves little or none of
+    it when lines are long; the start of the output then fills the limit.
+    `saved` says whether the pad kept the whole output in `LAST_OUTPUT_NAME`.
     """
     text = scrub_output(raw)
-    if total > MAX_OUTPUT:
-        whole = total <= len(raw)
-        tail = ""
-        if raw_tail is not None:
-            if whole:
-                tail = text[HEAD_OUTPUT:][-TAIL_OUTPUT:]
-            else:
-                tail = scrub_output(raw_tail)
-                tail = tail[exact_secret_suffix_at_start(tail) :]
-                tail = _without_orphan_region(tail)[-TAIL_OUTPUT:]
-        keep = HEAD_OUTPUT if tail else MAX_OUTPUT
+    whole = total <= len(raw)
+    if whole:
+        total = len(text)
+    if total > WHOLE_OUTPUT_MAX:
+        if whole:
+            tail = text[-TAIL_OUTPUT:]
+        else:
+            tail = scrub_output(raw_tail)
+            tail = tail[exact_secret_suffix_at_start(tail) :]
+            tail = _without_orphan_region(tail)[-TAIL_OUTPUT:]
+        if not tail.strip():
+            tail = ""
+        keep = MAX_OUTPUT - len(tail)
         if not whole:
             unsafe_tail = max(STDOUT_SCRUB_MARGIN, longest_exact_secret())
             keep = min(keep, max(len(text) - unsafe_tail, 0))
         if keep:
-            text = text[:keep] + truncation_note(total)
-            if tail:
-                text += f"\nThe last {len(tail):,} characters of the output follow.\n{tail}"
+            text = cut_output(text[:keep], tail, total=total, saved=saved, resume=_resume_index(raw, keep))
         else:
             text = f"... (output withheld: it could not be scrubbed safely, {total} chars total)"
     if cwd_note:
         text += ("\n" if text and not text.endswith("\n") else "") + cwd_note
     return text
+
+
+# A shorter match at the edge of a slice is more likely ordinary text than part of a secret.
+_PARTIAL_SECRET_MIN = 8
+
+
+def _hide_partial_secrets_at_edges(text: str) -> str:
+    """Scrub a printed slice of the saved output, hiding a saved secret the slice cut in two."""
+    text = scrub_output(text)
+    lead = exact_secret_suffix_at_start(text)
+    if lead >= _PARTIAL_SECRET_MIN:
+        text = "[REDACTED]" + text[lead:]
+    body = text.rstrip("\n")
+    rest = exact_secret_prefix_at_end(body)
+    if rest >= _PARTIAL_SECRET_MIN:
+        text = body[:-rest] + "[REDACTED]" + text[len(body):]
+    return text
+
+
+def _resume_index(raw: str, keep: int) -> int:
+    """Return where in the whole stdout a slice should start to show what comes after its first `keep` characters.
+
+    That is the start of the line the cut fell in, so the slice repeats it
+    whole: a row stays readable, and a token on it keeps the key the scrub
+    knows it by. A line longer than `STDOUT_SCRUB_MARGIN` is not repeated.
+    """
+    line_start = raw.rfind("\n", 0, keep) + 1
+    return line_start if keep - line_start <= STDOUT_SCRUB_MARGIN else keep
 
 
 def _inherited_requirements(requirements: list[str]) -> list[str]:
@@ -2058,8 +2089,11 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                 result_data["stdout_head"],
                 result_data["stdout_total"],
                 result_data.get("cwd_note", ""),
-                result_data.get("stdout_tail"),
+                result_data["stdout_tail"],
+                saved=result_data.get("last_output_saved") is True,
             )
+        if LAST_OUTPUT_NAME in code:
+            stdout = _hide_partial_secrets_at_edges(stdout)
         cell = Cell(
             code=code,
             stdout=stdout,
