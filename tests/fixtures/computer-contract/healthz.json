@@ -1,0 +1,4 @@
+{"ok": true, "version": 1, "helper": "ready",
+ "permissions": {"screen": true, "accessibility": true, "microphone": true},
+ "displays": [{"id": 1, "x": 0, "y": 0, "width_pt": 1512, "height_pt": 982, "scale": 2, "main": true}],
+ "busy": false}
