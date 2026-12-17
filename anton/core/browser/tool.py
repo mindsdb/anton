@@ -1074,6 +1074,59 @@ def _step_key(body: dict) -> str:
         return json.dumps(body, sort_keys=True, default=str)
 
 
+#: How much of a page-given name a step label shows: names are page text.
+_LABEL_NAME_CHARS = 60
+
+
+def _label_text(text: str) -> str:
+    text = " ".join(text.split())
+    if len(text) > _LABEL_NAME_CHARS:
+        text = text[: _LABEL_NAME_CHARS - 1].rstrip() + "…"
+    return json.dumps(text, ensure_ascii=False)
+
+
+def _label_target(el: Element) -> str:
+    """The element as a step label names it: its name, never what is written
+    in a text field, which an unlabelled editable box is named by."""
+    if _is_text_entry(el):
+        name = " ".join(el.name.split())
+        value = " ".join((el.value or "").split())
+        if not name or (value and (value in name or name in value)):
+            return el.role or "field"
+        return _label_text(name)
+    for text in (el.name, el.text, el.context):
+        if text.strip():
+            return _label_text(text)
+    return el.role or "element"
+
+
+def _step_label(body: dict, element: Element | None) -> str:
+    """The step as the chat shows it while it runs: never the text it types,
+    the value it picks or a full address."""
+    action = str(body.get("action", ""))
+    if action == "navigate":
+        host = urlparse(str(body.get("url", ""))).hostname
+        return f"open {host}" if host else "open a page"
+    if action == "scroll" and element is None:
+        return f"scroll {body.get('direction', 'down')}"
+    if action == "press" and element is None:
+        key = str(body.get("key", ""))
+        return "press a key" if _is_editing_key(key) or not key else f"press {key}"
+    if element is None or _has_position(body) or action == "drag":
+        return action
+    target = _label_target(element)
+    if action == "type":
+        return f"type into {target}"
+    if action == "select":
+        return f"choose in {target}"
+    if action == "press":
+        key = str(body.get("key", ""))
+        return f"press {'a key' if _is_editing_key(key) or not key else key} in {target}"
+    if action == "scroll":
+        return f"scroll {body.get('direction', 'down')} in {target}"
+    return f"{action} {target}"
+
+
 def _step_words(body: dict, element: Element | None, held: HeldStep | None = None) -> str:
     """The step as the approval card says it: on the names the browser holds it
     on when it gave them, else on the element's role and name."""
