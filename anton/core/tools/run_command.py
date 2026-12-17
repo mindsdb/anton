@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from anton.core.settings import CoreSettings
 from anton.core.tools.registry import ToolOutcome
 from anton.core.tools.tool_defs import ToolDef
 
@@ -15,49 +16,98 @@ DEFAULT_TIMEOUT_S = 60
 MAX_TIMEOUT_S = 1800
 #: The pad a command runs in when the conversation has none yet.
 DEFAULT_PAD = "main"
+#: How much of a command's output the cell holds from each end, above what a cell result shows.
+_KEEP_CHARS = 20_000
 
 # The command and cwd go in as literals, so the write check reads the real
 # command. Output is copied as it arrives, so a stopped command shows its part.
 _CELL = '''\
-import os as _os, signal as _signal, subprocess as _subprocess, sys as _sys, threading as _threading
-
 def _anton_run_command():
-    out = _sys.stdout
-    own_group = ({{"creationflags": _subprocess.CREATE_NEW_PROCESS_GROUP}} if _sys.platform == "win32"
-                 else {{"start_new_session": True}})
-    proc = _subprocess.Popen({command!r}, shell=True, cwd={cwd!r}, stdin=_subprocess.DEVNULL,
-                             stdout=_subprocess.PIPE, stderr=_subprocess.STDOUT, text=True, errors="replace",
-                             **own_group)
+    import codecs, os, signal, subprocess, sys, threading
+
+    out = sys.stdout
+    try:
+        proc = subprocess.Popen({command!r}, shell=True, cwd={cwd!r}, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    except OSError as exc:
+        out.write("[could not start: " + str(exc) + "]\\n")
+        return
+    keep = {keep!r}
+    tail = [""]
+    dropped = [0]
 
     def copy():
-        for line in proc.stdout:
-            out.write(line)
+        decode = codecs.getincrementaldecoder("utf-8")("replace").decode
+        shown = 0
+        while True:
+            data = proc.stdout.read1(65536)
+            if not data:
+                return
+            text = decode(data)
+            head = text[: keep - shown]
+            out.write(head)
+            shown += len(head)
+            rest = tail[0] + text[len(head):]
+            dropped[0] += max(0, len(rest) - keep)
+            tail[0] = rest[-keep:]
 
-    reader = _threading.Thread(target=copy, daemon=True)
+    def started_by(root):
+        # The command stays in the pad's process group, which stopping the pad
+        # kills, so a timeout finds its programs by parent instead.
+        pairs = []
+        try:
+            if os.path.isdir("/proc/self"):
+                for name in os.listdir("/proc"):
+                    if name.isdigit():
+                        try:
+                            with open("/proc/" + name + "/stat") as stat:
+                                pairs.append((int(name), int(stat.read().rsplit(")", 1)[1].split()[1])))
+                        except (OSError, ValueError, IndexError):
+                            pass
+            else:
+                listed = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True).stdout
+                for row in listed.splitlines():
+                    if len(row.split()) == 2 and row.replace(" ", "").isdigit():
+                        pairs.append((int(row.split()[0]), int(row.split()[1])))
+        except OSError:
+            pass
+        found, todo = [], [root]
+        while todo:
+            pid = todo.pop()
+            found.append(pid)
+            todo += [child for child, parent in pairs if parent == pid and child not in found]
+        return found
+
+    reader = threading.Thread(target=copy, daemon=True)
     reader.start()
     try:
         note = "exit code: " + str(proc.wait(timeout={timeout!r}))
-    except _subprocess.TimeoutExpired:
-        if _sys.platform == "win32":
-            _subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
+    except subprocess.TimeoutExpired:
+        if sys.platform == "win32":
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
         else:
-            try:
-                _os.killpg(proc.pid, _signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            for pid in started_by(proc.pid):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
         proc.wait()
         note = "timed out after {timeout!r} s and was stopped"
     reader.join(2)
-    out.write("\\n[" + note + "]\\n")
+    if dropped[0]:
+        out.write("\\n[... " + str(dropped[0]) + " characters not shown ...]\\n")
+    out.write(tail[0] + "\\n[" + note + "]\\n")
 
-_anton_run_command()
-del _anton_run_command
+try:
+    _anton_run_command()
+finally:
+    del _anton_run_command
 '''
 
 
 def command_cell(*, command: str, cwd: str | None, timeout_s: int) -> str:
     """The cell that runs `command` and prints its output and exit code."""
-    return _CELL.format(command=command, cwd=cwd, timeout=timeout_s)
+    return _CELL.format(command=command, cwd=cwd, timeout=timeout_s, keep=_KEEP_CHARS)
 
 
 def _timeout(value: object) -> int | None:
@@ -82,7 +132,12 @@ def _pad_name(session: ChatSession) -> str:
             known |= set(manager.agent_pads())
         except Exception:
             pass
-    return min(known) if known else DEFAULT_PAD
+    if not known:
+        return DEFAULT_PAD
+    pads = getattr(manager, "pads", None)
+    live = [name for name in pads if name in known] if isinstance(pads, dict) else []
+    # The one started last in this turn, else any the conversation used.
+    return live[-1] if live else min(known)
 
 
 async def handle_run_command(session: ChatSession, tc_input: dict) -> str | ToolOutcome:
@@ -100,6 +155,10 @@ async def handle_run_command(session: ChatSession, tc_input: dict) -> str | Tool
         return ToolOutcome(
             content="Not run: `timeout_s` must be a number of seconds.", ok=False, reason="run_command_bad_input"
         )
+    cell_cap = CoreSettings().cell_total_max
+    if cell_cap > 0:
+        # A cell gets its estimate plus 30 s at least, up to this cap.
+        timeout_s = max(1, min(timeout_s, cell_cap - 30))
 
     from anton.core.tools.tool_handlers import handle_scratchpad
 
@@ -108,7 +167,7 @@ async def handle_run_command(session: ChatSession, tc_input: dict) -> str | Tool
         "name": _pad_name(session),
         "code": command_cell(command=command, cwd=cwd or None, timeout_s=timeout_s),
         "one_line_description": "Run: " + " ".join(command.split())[:80],
-        # The cell's own budget comes from this, and is always above the command's.
+        # The cell's own budget comes from this, and is above the command's.
         "estimated_execution_time_seconds": timeout_s,
     })
 

@@ -92,6 +92,21 @@ async def test_it_runs_in_a_scratchpad_the_agent_already_has(monkeypatch):
     assert (await _sent(monkeypatch, {"command": "ls"}, _session(persisted={"earlier"})))["name"] == "earlier"
 
 
+async def test_with_several_scratchpads_it_runs_in_the_one_started_last_this_turn(monkeypatch):
+    session = _session(seen={"alpha", "zeta"}, persisted={"older"})
+    session._scratchpads.pads = {"system-pad": object(), "zeta": object(), "alpha": object()}
+    assert (await _sent(monkeypatch, {"command": "ls"}, session))["name"] == "alpha"
+    session._scratchpads.pads = {"system-pad": object()}
+    assert (await _sent(monkeypatch, {"command": "ls"}, session))["name"] == "alpha"
+
+
+async def test_the_timeout_stays_under_the_longest_a_cell_may_run(monkeypatch):
+    monkeypatch.setenv("ANTON_CELL_TOTAL_MAX", "100")
+    sent = await _sent(monkeypatch, {"command": "ls", "timeout_s": 600})
+    assert sent["estimated_execution_time_seconds"] == 70
+    assert repr(70) in sent["code"]
+
+
 def test_the_tool_asks_only_for_the_command():
     assert RUN_COMMAND_TOOL.name == "run_command"
     assert RUN_COMMAND_TOOL.input_schema["required"] == ["command"]
@@ -194,12 +209,71 @@ async def test_a_command_that_leaves_a_program_running_does_not_hold_the_cell(tm
 @pytest.mark.slow
 @posix_only
 async def test_a_command_leaves_no_names_behind_for_later_cells(tmp_path: Path):
-    _, names = await _run(
+    names = "print(sorted(n for n in globals() if not n.startswith('__')))"
+    before, _, _, after = await _run(
         tmp_path,
+        names,
         command_cell(command="true", cwd=None, timeout_s=20),
-        "print(sorted(n for n in globals() if 'anton_run_command' in n))",
+        command_cell(command="true", cwd=str(tmp_path / "missing"), timeout_s=20),
+        names,
     )
-    assert names.stdout.strip() == "[]"
+    assert before.stdout and after.stdout == before.stdout
+
+
+@pytest.mark.slow
+@posix_only
+async def test_a_command_in_a_folder_that_is_missing_says_it_could_not_start(tmp_path: Path):
+    (cell,) = await _run(tmp_path, command_cell(command="ls", cwd=str(tmp_path / "missing"), timeout_s=20))
+    assert cell.error is None, cell
+    assert cell.stdout.startswith("[could not start: ")
+
+
+@pytest.mark.slow
+@posix_only
+async def test_stopping_the_scratchpad_stops_a_running_command(tmp_path: Path):
+    pid_file = tmp_path / "command.pid"
+    pad = LocalScratchpadRuntime(
+        "main", coding_provider="anthropic", coding_model="", coding_api_key="", coding_base_url="",
+        workspace_path=tmp_path, _venvs_base=tmp_path / "venvs",
+    )
+    await pad.start()
+    running = asyncio.create_task(pad.execute(
+        command_cell(command=f"echo $$ > {pid_file}; sleep 300", cwd=None, timeout_s=200), estimated_seconds=200,
+    ))
+    try:
+        for _ in range(200):
+            if pid_file.exists() and pid_file.read_text().strip():
+                break
+            await asyncio.sleep(0.05)
+        shell = int(pid_file.read_text())
+    finally:
+        await pad.close()
+        running.cancel()
+    for _ in range(50):
+        try:
+            os.kill(shell, 0)
+        except ProcessLookupError:
+            return
+        await asyncio.sleep(0.1)
+    os.kill(shell, 9)
+    pytest.fail("the command outlived its scratchpad")
+
+
+@posix_only
+def test_a_flood_of_output_is_held_only_at_both_ends(monkeypatch):
+    import io
+
+    out = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", out)
+    try:
+        exec(compile(command_cell(command="head -c 3000000 /dev/zero | tr '\\0' x; echo; echo the-end",
+                                  cwd=None, timeout_s=30), "cell", "exec"), {})
+    finally:
+        monkeypatch.undo()
+    printed = out.getvalue()
+    assert len(printed) < 60_000
+    assert printed.startswith("x" * 1000) and "characters not shown ...]" in printed
+    assert printed.endswith("the-end\n\n[exit code: 0]\n")
 
 
 class _FakeAsyncIter:
