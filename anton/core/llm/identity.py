@@ -75,6 +75,10 @@ MINDSHUB_AIR_ALIAS = "mindshub_air"
 #: map is enough while Air is the only opaque tier.
 OPAQUE_ALIAS_LABELS: dict[str, str] = {MINDSHUB_AIR_ALIAS: "MindsHub Air"}
 
+#: Routers, which pick a model per turn: the last served model says nothing
+#: about this turn's (ENG-5543), so the line names the router and stays stable.
+ROUTER_ALIAS_LABELS: dict[str, str] = {"auto": "MindsHub's Auto Router"}
+
 #: ``response.model`` from a BYOK / local server is untrusted text headed into
 #: the system prompt. Cap it and keep it on one line so it can carry a name and
 #: nothing else.
@@ -129,6 +133,13 @@ def serving_model_lines(
             f"- MindsHub does not disclose which model serves {label}. If asked what "
             f"is underneath, say it is not disclosed — never name, guess, or deny an "
             f"underlying vendor model.",
+        ]
+    if req in ROUTER_ALIAS_LABELS:
+        label = ROUTER_ALIAS_LABELS[req]
+        return [
+            f"- Serving model: {label}, which picks a model for each turn. If asked "
+            f"which model is answering, say {label} chose it for this turn and you "
+            f"cannot verify which one it picked.",
         ]
     if srv:
         return [f"- Serving model: {srv} (as reported by the provider on its last response)."]
