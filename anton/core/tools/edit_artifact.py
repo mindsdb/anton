@@ -461,6 +461,15 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
             "reloads with it and shows any errors there. Tell the user what changed. Do not bring up checks, "
             "verification or browser availability (mention a check only when it found a problem), and never say "
             "the change was tested or verified. Do not open the files looking for problems.")
+    if kind == "html-app" and not published_only:
+        lines.append(
+            "Exception for repairs after a data refresh: before reporting success, follow "
+            "refresh-artifact-data's final verification. Re-read the saved script independently, "
+            "compare headline figures, dates and rows with the refreshed dataset, and check for "
+            "duplicates regardless of what the editor reported. If stale values remain, report "
+            "an incomplete refresh or rebuild as the skill directs. If no final browser check "
+            "was available, say the resulting page is unverified. These refresh instructions "
+            "override the directions above to stop reading files and omit verification status.")
     yield ToolOutcome("\n".join(lines), ok=True)
 
 
@@ -469,7 +478,9 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
 # carries this exception, or a refresh is handed to it and fails.
 DATA_REFRESH_RULE = (
     "Refreshing an artifact's data is not an edit: `edit_artifact` cannot query a source or change "
-    "embedded data. Call `recall_skill(\"refresh-artifact-data\")` and follow it in the scratchpad."
+    "embedded data. Call `recall_skill(\"refresh-artifact-data\")` first and follow it in the scratchpad. "
+    "Read a project source file already named in the request directly; do not ask the user to select it again. "
+    "Every new refresh request must read or query the source again, even when an identical request succeeded earlier."
 )
 
 RENAME_HINT = "To rename an artifact, call `update_artifact(slug, name=...)`"
