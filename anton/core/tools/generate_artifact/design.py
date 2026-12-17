@@ -36,7 +36,7 @@ from anton.core.artifacts.styles.render import (
     render_one_liners,
     render_style_section,
 )
-from anton.core.artifacts.styles.select import MAX_SHORTLIST, page_kind_of, shortlist, subjects_of
+from anton.core.artifacts.styles.select import page_kind_of, shortlist, subjects_of
 
 if TYPE_CHECKING:
     from .state import GenState
@@ -84,11 +84,10 @@ def _stored_style(state: "GenState") -> str:
     return (meta.style if meta is not None else None) or ""
 
 
-def candidates(session, *, page_kind: str, texts: tuple[str, ...], exclude_slug: str = "",
-               limit: int = MAX_SHORTLIST) -> list[str]:
+def candidates(session, *, page_kind: str, texts: tuple[str, ...], exclude_slug: str = "") -> list[str]:
     brand = brand_of(session)
     return shortlist(page_kind, subjects_of(*texts), allowed_styles(brand),
-                     recent_styles(session, exclude=exclude_slug), limit=limit)
+                     recent_styles(session, exclude=exclude_slug))
 
 
 def settle(state: "GenState") -> None:

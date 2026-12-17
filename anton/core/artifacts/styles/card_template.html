@@ -39,9 +39,9 @@ button { font: inherit; color: inherit; }
 h3 { margin: 0; font-size: 15px; font-weight: 600; }
 .quiet { padding: 2px 4px; border: 0; border-radius: 6px; background: none; color: var(--ink-3); font-size: 13px; cursor: pointer; }
 .quiet:hover { color: var(--ink); text-decoration: underline; text-underline-offset: 3px; }
-.grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
-@media (min-width: 960px) { .grid { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
-@media (max-width: 380px) { .grid { grid-template-columns: minmax(0, 1fr); } }
+.grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
+@media (min-width: 420px) { .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (min-width: 640px) { .grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 .card { position: relative; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .thumb { position: relative; aspect-ratio: 16 / 10; overflow: hidden; border-radius: var(--radius); border: 1px solid var(--line); background: var(--surface-2); cursor: pointer; }
 .thumb img { display: block; width: 100%; height: 100%; object-fit: cover; object-position: top left; }
@@ -116,7 +116,7 @@ const LOGO = /*__LOGO__*/;
 let state = /*__STATE__*/;
 const api = window.anton;
 const AGAIN = {global: "everywhere", project: "in this project"};
-const FIRST = 4;
+const FIRST = 3;
 let shown = FIRST, open = null;
 function el(tag, cls, text) {
   const n = document.createElement(tag);

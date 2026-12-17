@@ -71,7 +71,7 @@ async def handle_show_style_options(session: "ChatSession", tc_input: dict) -> T
     from anton.core.artifacts.file_io import write_artifact_text
     from anton.core.artifacts.internal_files import INLINE_STATE_FILENAME
     from anton.core.artifacts.styles.brand import house_style
-    from anton.core.artifacts.styles.cards import ARTIFACT_NAME, MAX_OPTIONS, build_page
+    from anton.core.artifacts.styles.cards import ARTIFACT_NAME, build_page
     from anton.core.artifacts.styles.select import PAGE_KINDS, page_kind_of
     from anton.core.tools.generate_artifact.design import brand_of, candidates
     from anton.core.tools.tool_handlers import _track_artifact, resolve_artifact_store
@@ -89,7 +89,7 @@ async def handle_show_style_options(session: "ChatSession", tc_input: dict) -> T
     request = str(tc_input.get("request") or "").strip()
     kind = str(tc_input.get("page_kind") or "").strip().lower()
     kind = kind if kind in PAGE_KINDS else page_kind_of(request)
-    picks = candidates(session, page_kind=kind, texts=(request,), limit=MAX_OPTIONS)
+    picks = candidates(session, page_kind=kind, texts=(request,))
     if not picks:
         return ToolOutcome("No catalog style fits here: build now without `style`.", ok=True)
     html, state = build_page(picks, page_kind=kind, title=str(tc_input.get("title") or ""), brand=brand)

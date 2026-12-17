@@ -1,7 +1,7 @@
 """The style cards widget (ENG-5738): a few catalog styles to pick a look from.
 
-`build_page` fills `card_template.html` with up to `MAX_OPTIONS` styles: four
-shown, the next four revealed in the page itself. Each carries a screenshot
+`build_page` fills `card_template.html` with the shortlist, up to six styles:
+three shown, the next three revealed in the page itself. Each carries a screenshot
 of the style's showroom page (`card_previews/`, a dashboard for a dashboard
 or tool, a newspaper otherwise), its palette with the brand applied, its
 signature moves, and its display face cut to basic Latin and body face cut to
@@ -30,14 +30,15 @@ from pathlib import Path
 from . import catalog
 from .brand import logo_bytes
 from .render import tokens
+from .select import MAX_SHORTLIST
 
 SLUG_PREFIX = "style-options-"
 ARTIFACT_NAME = "Style options"
 MARKER = "[style-cards:off]"
 DONT_ASK_TEXT = f"Don't ask me to choose a style before building an artifact; pick one yourself. {MARKER}"
-# Styles the widget carries; it shows the first four and reveals the rest itself.
-MAX_OPTIONS = 8
 PAGE_MAX_BYTES = 200 * 1024
+# The styles shown at first (`FIRST` in the template); "More styles" reveals the rest.
+_SHOWN = 3
 _HERE = Path(__file__).parent
 _FONTS_DIR = _HERE / "card_fonts"
 _PREVIEWS_DIR = _HERE / "card_previews"
@@ -102,11 +103,11 @@ def _fill(template: str, options: dict, faces: dict[str, str], state: dict, logo
 
 
 def build_page(slugs: list[str], *, page_kind: str, title: str = "", brand: dict | None = None) -> tuple[str, dict]:
-    """(the widget's HTML, its initial state) for these styles, at most `MAX_OPTIONS`.
+    """(the widget's HTML, its initial state) for these styles, at most `MAX_SHORTLIST`.
 
     Within `PAGE_MAX_BYTES`: past it the brand logo goes first, then the
-    last styles, down to four."""
-    styles = [s for s in (catalog.get(slug) for slug in slugs) if s][:MAX_OPTIONS]
+    last styles, down to three."""
+    styles = [s for s in (catalog.get(slug) for slug in slugs) if s][:MAX_SHORTLIST]
     if not styles:
         raise ValueError("no known style to show")
     uri = (brand or {}).get("logo_data_uri")
@@ -125,7 +126,7 @@ def build_page(slugs: list[str], *, page_kind: str, title: str = "", brand: dict
             return page, state
         if logo:
             logo = None
-        elif len(styles) > 4:
+        elif len(styles) > _SHOWN:
             styles.pop()
         else:
             raise ValueError("the style cards would exceed the widget size limit")
@@ -149,5 +150,5 @@ def parse_submission(text: str) -> dict | None:
 
 
 __all__ = [
-    "ARTIFACT_NAME", "DONT_ASK_TEXT", "MARKER", "MAX_OPTIONS", "SLUG_PREFIX", "build_page", "parse_submission",
+    "ARTIFACT_NAME", "DONT_ASK_TEXT", "MARKER", "SLUG_PREFIX", "build_page", "parse_submission",
 ]

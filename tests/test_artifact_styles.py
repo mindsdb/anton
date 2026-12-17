@@ -182,7 +182,7 @@ def test_every_style_has_its_card_previews_and_fonts():
 
 @pytest.mark.parametrize("kind", PAGE_KINDS)
 def test_the_cards_are_small_offline_and_self_describing(kind):
-    picks = shortlist(kind, limit=cards.MAX_OPTIONS)
+    picks = shortlist(kind)
     html, state = cards.build_page(picks, page_kind=kind, title="Q3 </script> results",
                                    brand=brand_mod.parse_brand(BRAND))
     assert len(html.encode()) <= cards.PAGE_MAX_BYTES
@@ -199,6 +199,7 @@ def test_the_cards_are_small_offline_and_self_describing(kind):
     assert 'send("Use " + CARDS[slug].name)' in html and 'send("Just pick for me")' in html
     assert 'message += " — don\'t ask again (" + AGAIN[state.dont_ask_again] + ")"' in html
     assert "Show me more" not in html
+    assert f"const FIRST = {cards._SHOWN};" in html
 
 
 def test_the_cards_drop_the_logo_then_styles_to_fit_the_widget_limit():
@@ -206,11 +207,11 @@ def test_the_cards_drop_the_logo_then_styles_to_fit_the_widget_limit():
         card = catalog.get(slug)["card"]
         return sum((cards._PREVIEWS_DIR / n).stat().st_size for n in card["previews"].values())
 
-    heaviest = sorted(catalog.slugs(), key=weight)[-cards.MAX_OPTIONS:]
+    heaviest = sorted(catalog.slugs(), key=weight)[-MAX_SHORTLIST:]
     logo = "data:image/png;base64," + base64.b64encode(b"\x89PNG\r\n\x1a\n" + bytes(150_000)).decode()
     html, state = cards.build_page(heaviest, page_kind="dashboard", brand={"logo_data_uri": logo})
     assert len(html.encode()) <= cards.PAGE_MAX_BYTES
-    assert 4 <= len(state["options"]) and "data:image/png" not in html
+    assert cards._SHOWN <= len(state["options"]) and "data:image/png" not in html
 
 
 def _submission(state: dict, message: str = "Use Swiss", slug: str = "style-options-a1b2c3d4") -> str:
@@ -267,9 +268,9 @@ async def test_show_style_options_writes_a_widget_with_its_state(tmp_path, monke
     slug = re.search(r"`(style-options-[^`]+)`", first.content).group(1)
     meta = store.read_metadata(slug)
     assert meta.display == "widget" and meta.primary == "index.html"
-    # Eight styles in the one widget: it shows four and reveals the rest itself.
+    # Six styles in the one widget: it shows three and reveals the rest itself.
     shown = json.loads((store.folder_for(slug) / "state.json").read_text())["options"]
-    assert len(shown) == cards.MAX_OPTIONS
+    assert len(shown) == MAX_SHORTLIST
     assert "more" not in tool.SHOW_STYLE_OPTIONS_TOOL.input_schema["properties"]
 
     off = SimpleNamespace(_cortex=_cortex(cards.DONT_ASK_TEXT)[0], _brand=None, _scratchpads=None)
