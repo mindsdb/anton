@@ -1825,14 +1825,20 @@ from anton.core.backends.wire import (
 )
 
 
-def _save_last_output(text: str) -> bool:
-    """Bind `text` to `LAST_OUTPUT_NAME` for later cells; False when the agent has its own value there.
+_saved_output: str | None = None
 
-    Recorded as an injected object, so it stays out of the session snapshot.
-    """
-    if LAST_OUTPUT_NAME in namespace and namespace[LAST_OUTPUT_NAME] is not _INJECTED_HELPERS.get(LAST_OUTPUT_NAME):
+
+def _holds_saved_output() -> bool:
+    """Whether `LAST_OUTPUT_NAME` is the output saved there, not a value the agent's code set."""
+    return _saved_output is not None and namespace.get(LAST_OUTPUT_NAME) is _saved_output
+
+
+def _save_last_output(text: str) -> bool:
+    """Bind `text` to `LAST_OUTPUT_NAME` for later cells; False when the agent has its own value there."""
+    global _saved_output
+    if LAST_OUTPUT_NAME in namespace and not _holds_saved_output():
         return False
-    _INJECTED_HELPERS[LAST_OUTPUT_NAME] = namespace[LAST_OUTPUT_NAME] = text
+    _saved_output = namespace[LAST_OUTPUT_NAME] = text
     return True
 
 
@@ -2308,7 +2314,10 @@ while True:
             # this cut, so only the start is kept: a cut start of the end could
             # open with the rest of a secret.
             stdout_val = cut_output(
-                stdout_full[:MAX_OUTPUT], "", total=len(stdout_full), resume=MAX_OUTPUT if last_output_saved else None,
+                stdout_full[:MAX_OUTPUT],
+                "",
+                omitted=len(stdout_full) - MAX_OUTPUT,
+                rest=(MAX_OUTPUT, min(2 * MAX_OUTPUT, len(stdout_full))) if last_output_saved else None,
             )
 
         # Warn-only chdir visibility (ENG-578 fix #5): a cell's os.chdir
@@ -2332,7 +2341,13 @@ while True:
 
         # Persist session after each cell. Keep the return value: a swallowed failure here
         # is exactly how ENG-1124 stayed invisible for two months.
-        _session_dump_note = _dump_namespace(namespace)
+        # Out of the namespace meanwhile: dill stores a function with all its globals.
+        _kept_output = namespace.pop(LAST_OUTPUT_NAME) if _holds_saved_output() else None
+        try:
+            _session_dump_note = _dump_namespace(namespace)
+        finally:
+            if _kept_output is not None:
+                namespace[LAST_OUTPUT_NAME] = _kept_output
         if _session_dump_note:
             _session_notes.append(_session_dump_note)
 

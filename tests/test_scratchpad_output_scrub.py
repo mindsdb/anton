@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -212,8 +213,8 @@ def _secret_of(length: int) -> str:
 @pytest.mark.parametrize("length, printed", [
     (33, "'x' * 5980 + ' ' + secret + ' ' + 'y' * 8000"),
     (33, "'x' * 9000 + ' ' + secret + ' ' + 'y' * 3980"),
-    (101, "(' ' + secret + chr(10)) * 130 + 'x' * 655 + ' ' + secret + 'y' * 100"),
-    (6000, "'x' * 9095 + ' ' + secret + 'y' * 100"),
+    (101, "(' ' + secret + chr(10)) * 130 + 'x' * 655 + ' ' + secret + 'y' * 9000"),
+    (6000, "'x' * 9095 + ' ' + secret + 'y' * 9000"),
     (6000, "'x' * 20000 + ' ' + secret + chr(10) + ('y' + chr(10)) * 1547"),
 ], ids=["at-the-end-of-the-kept-start", "at-the-start-of-the-kept-end-sent-whole",
         "at-the-worker-cut-after-text-the-scrub-shrinks", "longer-than-the-margin",
@@ -243,16 +244,50 @@ async def test_the_kept_end_shows_its_safe_text_but_not_a_secret_at_its_edge(tmp
         assert secret[start : start + 8] not in cell.stdout
 
 
-@pytest.mark.parametrize("cut", ["[12020:13000]", "[11000:12020]"], ids=["its-end", "its-start"])
-async def test_a_slice_of_the_saved_output_does_not_show_half_a_secret(tmp_path, cut):
+@pytest.mark.parametrize("reading", [
+    "print(last_output[12020:13000])",
+    "print(last_output[11000:12020])",
+    "print('part:', last_output[12020:13000])",
+    "print(len(last_output))\nprint(last_output[12020:13000])",
+    "print(last_output[11000:12020])\nprint('done')",
+    "print(last_output[:12020])",
+], ids=["its-end", "its-start", "after-a-label", "on-a-later-line", "before-another-line", "cut-again"])
+async def test_a_slice_of_the_saved_output_does_not_show_half_a_secret(tmp_path, reading):
     secret = _secret_of(40)
     cell = await _print_saved_secret(
-        tmp_path, secret, "'x ' * 6000 + secret + ' y' * 6000", f"print(last_output{cut})\n",
+        tmp_path, secret, "'x ' * 6000 + secret + ' y' * 6000", reading,
     )
 
     assert "[REDACTED_TOKEN]" in cell.stdout
     for start in range(len(secret) - 7):
         assert secret[start : start + 8] not in cell.stdout
+
+
+async def test_ordinary_text_that_starts_like_a_secret_is_kept(tmp_path):
+    cell = await _print_saved_secret(
+        tmp_path, "https://hooks.example.com/T0/B0/Q8Q8Q8", "'x ' * 7000",
+        "print('https://docs.example.com', len(last_output))",
+    )
+
+    assert cell.stdout == "https://docs.example.com 14001\n"
+
+
+@pytest.mark.parametrize("rows", [300, 600], ids=["sent-whole", "start-and-end-sent"])
+async def test_the_suggested_slice_skips_no_row_when_the_scrub_changes_lengths(tmp_path, rows):
+    """The placeholder is longer than the secret, so places in the shown text are not places in the saved one."""
+    cut = await _print_saved_secret(
+        tmp_path, "acme-corp", f"''.join(f'row{{i:05d}},https://git.example/{{secret}}/x' + chr(10) for i in range({rows}))",
+    )
+    head, note, tail = cut.stdout.split("\n...\n")
+    start, end = map(int, re.search(r"last_output\[(\d+):(\d+)\]", note).groups())
+    width = len("row00000,https://git.example/acme-corp/x\n")
+
+    assert "acme-corp" not in cut.stdout
+    assert start == head.count("\n") * width
+    if rows == 300:
+        assert end == int(re.search(r"row(\d{5})", tail)[1]) * width
+    else:
+        assert end % width == 0
 
 
 async def test_output_that_scrubs_away_entirely_says_it_was_withheld(tmp_path):

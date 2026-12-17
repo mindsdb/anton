@@ -81,6 +81,7 @@ from anton.utils.datasources import (
     exact_secret_prefix_at_end,
     exact_secret_suffix_at_start,
     longest_exact_secret,
+    redact_cut_exact_secrets,
     scrub_output,
 )
 from anton.core.backends.utils import compute_timeouts
@@ -105,6 +106,9 @@ _SALVAGE_MAX = MAX_OUTPUT
 
 # Raw salvage kept for the scrub, past which the oldest whole chunks are dropped.
 _SALVAGE_RAW_MAX = 4 * _SALVAGE_MAX
+# The longest line read from a pad. A cell's result is one JSON line, where a
+# character outside ASCII takes 6 or 12 bytes, so asyncio's 64 KiB is too short.
+_PAD_LINE_MAX = 16 * 1024 * 1024
 
 
 def _add_salvage_chunk(chunks: list[str], chunk: str) -> bool:
@@ -336,20 +340,21 @@ def _replace_ds_env(env: dict[str, str], *, ds_env: dict[str, str]) -> None:
 def _clip_stdout(raw: str, total: int, cwd_note: str, raw_tail: str, *, saved: bool) -> str:
     """Scrub a cell's stdout over `WHOLE_OUTPUT_MAX`, cut it to `MAX_OUTPUT`, then append the cwd note.
 
-    When `total` is longer than `raw`, the worker cut `raw` at `MAX_OUTPUT +
-    STDOUT_SCRUB_MARGIN`, which can split a secret the scrub then cannot match.
-    That piece is in the last margin, or the longest exact-match secret if
-    longer, of the scrubbed text; measured from the end because the scrub
-    changes lengths, so it goes. `raw_tail`, the output's end, gets the same
+    The worker sends the start and the end of the output. When they do not
+    make up all of it, the cut at the end of `raw` can split a secret the
+    scrub then cannot match. That piece is in the last margin, or the longest
+    exact-match secret if longer, of the scrubbed text; measured from the end
+    because the scrub changes lengths, so it goes. `raw_tail` gets the same
     care at its cut start as `_salvage_tail`, which leaves little or none of
     it when lines are long; the start of the output then fills the limit.
     `saved` says whether the pad kept the whole output in `LAST_OUTPUT_NAME`.
     """
+    if total <= len(raw) + len(raw_tail):
+        raw += raw_tail[len(raw) - total :] if total > len(raw) else ""
+        raw_tail = raw
+    whole = total == len(raw)
     text = scrub_output(raw)
-    whole = total <= len(raw)
-    if whole:
-        total = len(text)
-    if total > WHOLE_OUTPUT_MAX:
+    if not whole or len(text) > WHOLE_OUTPUT_MAX:
         if whole:
             tail = text[-TAIL_OUTPUT:]
         else:
@@ -363,7 +368,11 @@ def _clip_stdout(raw: str, total: int, cwd_note: str, raw_tail: str, *, saved: b
             unsafe_tail = max(STDOUT_SCRUB_MARGIN, longest_exact_secret())
             keep = min(keep, max(len(text) - unsafe_tail, 0))
         if keep:
-            text = cut_output(text[:keep], tail, total=total, resume=_resume_index(raw, keep) if saved else None)
+            head = text[:keep]
+            shown_to, line_start = _cut_in_raw(raw, head)
+            tail_from = _tail_start_in_raw(raw_tail, tail, total)
+            rest = _next_slice(raw, line_start, tail_from) if saved else None
+            text = cut_output(head, tail, omitted=tail_from - shown_to, rest=rest)
         else:
             text = f"... (output withheld: it could not be scrubbed safely, {total} chars total)"
     if cwd_note:
@@ -371,32 +380,47 @@ def _clip_stdout(raw: str, total: int, cwd_note: str, raw_tail: str, *, saved: b
     return text
 
 
-# A shorter match at the edge of a slice is more likely ordinary text than part of a secret.
-_PARTIAL_SECRET_MIN = 8
+def _cut_in_raw(raw: str, head: str) -> tuple[int, int]:
+    """Return where in `raw` its scrubbed start `head` ends, and where a slice that goes on from there starts.
 
-
-def _hide_partial_secrets_at_edges(text: str) -> str:
-    """Scrub a printed slice of the saved output, hiding a saved secret the slice cut in two."""
-    text = scrub_output(text)
-    lead = exact_secret_suffix_at_start(text)
-    if lead >= _PARTIAL_SECRET_MIN:
-        text = "[REDACTED_TOKEN]" + text[lead:]
-    body = text.rstrip("\n")
-    rest = exact_secret_prefix_at_end(body)
-    if rest >= _PARTIAL_SECRET_MIN:
-        text = body[:-rest] + "[REDACTED_TOKEN]" + text[len(body):]
-    return text
-
-
-def _resume_index(raw: str, keep: int) -> int:
-    """Return where in the whole stdout a slice should start to show what comes after its first `keep` characters.
-
-    That is the start of the line the cut fell in, so the slice repeats it
-    whole: a row stays readable, and a token on it keeps the key the scrub
-    knows it by. A line longer than `STDOUT_SCRUB_MARGIN` is not repeated.
+    The slice starts with the line the cut fell in, so a row stays readable
+    and a token on it keeps the key the scrub knows it by. A line longer than
+    `STDOUT_SCRUB_MARGIN` is not repeated. The scrub changes lengths but adds
+    no line breaks, so counting those finds the line. Where the exact place in
+    it is unknown, both positions are at or before it: the slice can repeat
+    text, not skip it.
     """
-    line_start = raw.rfind("\n", 0, keep) + 1
-    return line_start if keep - line_start <= STDOUT_SCRUB_MARGIN else keep
+    line_start = 0
+    for _ in range(head.count("\n")):
+        line_start = raw.index("\n", line_start) + 1
+    if raw.startswith(head):
+        end = len(head)
+    else:
+        last = head[head.rfind("\n") + 1 :][-64:]
+        found = raw.find(last, line_start)
+        end = found + len(last) if found != -1 else line_start
+    return end, line_start if end - line_start <= STDOUT_SCRUB_MARGIN else end
+
+
+def _tail_start_in_raw(raw_tail: str, tail: str, total: int) -> int:
+    """Return where in the whole stdout its scrubbed end `tail` starts, or a later place when the scrub changed it."""
+    if not raw_tail.endswith(tail):
+        start = len(raw_tail)
+        for _ in range(tail.count("\n")):
+            start = raw_tail.rindex("\n", 0, start)
+        tail = raw_tail[start + 1 :]
+    return total - len(tail)
+
+
+def _next_slice(raw: str, start: int, tail_from: int) -> tuple[int, int]:
+    """Return the slice from `start` to the kept end, or when that is over `MAX_OUTPUT`, to the last line that fits.
+
+    Whole lines, so the slice after it does not start between a key and its value.
+    """
+    end = start + MAX_OUTPUT
+    if tail_from <= end:
+        return start, tail_from
+    return start, raw.rfind("\n", start, end) + 1 or end
 
 
 def _inherited_requirements(requirements: list[str]) -> list[str]:
@@ -1636,6 +1660,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                     stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
+                    limit=_PAD_LINE_MAX,
                     env=cell_env,
                     cwd=proc_cwd,
                     start_new_session=(sys.platform != "win32"),
@@ -1664,6 +1689,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                     stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
+                    limit=_PAD_LINE_MAX,
                     env=launch.env,
                     cwd=proc_cwd,
                     start_new_session=(sys.platform != "win32"),
@@ -2093,7 +2119,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                 saved=result_data["last_output_saved"],
             )
         if LAST_OUTPUT_NAME in code:
-            stdout = _hide_partial_secrets_at_edges(stdout)
+            stdout = redact_cut_exact_secrets(scrub_output(stdout))
         cell = Cell(
             code=code,
             stdout=stdout,

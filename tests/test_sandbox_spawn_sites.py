@@ -511,6 +511,7 @@ async def test_the_cell_runs_the_installed_boot_script_through_the_launcher(
         "stdin": asyncio.subprocess.PIPE,
         "stdout": asyncio.subprocess.PIPE,
         "stderr": asyncio.subprocess.PIPE,
+        "limit": local._PAD_LINE_MAX,
         "env": _LAUNCHER_ENV,
         "cwd": str(project),
         "start_new_session": sys.platform != "win32",

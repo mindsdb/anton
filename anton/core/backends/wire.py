@@ -77,22 +77,24 @@ TRUNCATION_PREFIX = "Attention! The output has been truncated because it reached
 TRUNCATION_END_PREFIX = "Attention! The output was truncated because it reached the "
 
 
-def cut_output(head: str, tail: str, *, total: int, resume: int | None) -> str:
+def cut_output(head: str, tail: str, *, omitted: int, rest: tuple[int, int] | None) -> str:
     """Join the kept start and end of stdout, with a note at the gap and another after the end.
 
-    `total` is the length of the whole stdout. `resume` is where in
-    `LAST_OUTPUT_NAME` a slice that shows the omitted part starts, or None
-    when the pad did not save the output there.
+    `omitted` is how many characters are left out. `rest` is the slice of
+    `LAST_OUTPUT_NAME` that shows them, or their start when there are many;
+    None when the pad did not save the output, because the agent's code keeps
+    a value of its own under that name.
     """
-    omitted = total - len(head) - len(tail)
-    if resume is not None:
-        end = min(resume + MAX_OUTPUT, total - len(tail))
+    if rest is not None:
         pointer = (
-            f"The full output is saved and available in the variable `{LAST_OUTPUT_NAME}`: "
-            f"search it or print a slice, e.g. print({LAST_OUTPUT_NAME}[{resume}:{end}])"
+            f"The full output is saved and available in the variable `{LAST_OUTPUT_NAME}` until other output is "
+            f"cut: search it or print a slice, e.g. print({LAST_OUTPUT_NAME}[{rest[0]}:{rest[1]}])"
         )
     else:
-        pointer = "To see them, filter the data or print it in parts."
+        pointer = (
+            f"The full output is not saved: `{LAST_OUTPUT_NAME}` holds a value your code set. "
+            "Filter the data or print it in parts."
+        )
     limit = f"{MAX_OUTPUT:,}-character limit."
     if not tail:
         return (
