@@ -50,8 +50,11 @@ Every error response looks like this:
  "helper": "ready" | "starting" | "missing" | "crashed",
  "permissions": {"screen": true, "accessibility": true, "microphone": true},
  "displays": [{"id": 1, "x": 0, "y": 0, "width_pt": 1512, "height_pt": 982, "scale": 2, "main": true}],
- "busy": false}
+ "busy": false,
+ "stop_controls": true}
 ```
+
+`stop_controls` tells you whether the listen-only tap is running, which is what makes Esc twice and takeover work. While it is `false`, `/act` is refused with `permission_missing`.
 
 ### POST /observe
 
@@ -79,7 +82,7 @@ Response:
                          "x": 734, "y": 144, "w": 60, "h": 24, "secure": false}]} | null,
  "frontmost": {"app": "Safari", "bundle": "com.apple.Safari", "pid": 123},
  "pointer": {"x": 600, "y": 400},
- "frames_held": null | {"reason": "password_field_unbounded" | "accessibility_off" | "ax_read_failed", "since": 1734450000.0},
+ "frames_held": null | {"reason": "password_field_unbounded" | "accessibility_off" | "ax_read_failed" | "mask_scan_incomplete", "since": 1734450000.0},
  "stopped": null | "escape" | "user_input" | "stop_request"}
 ```
 
