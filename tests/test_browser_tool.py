@@ -671,6 +671,18 @@ def test_format_diff_reports_no_element_that_only_crossed_the_detail_edge(monkey
     assert "New in view" not in diff
 
 
+def test_format_diff_reports_a_renamed_element_that_the_detail_edge_moved_past(monkeypatch):
+    monkeypatch.setattr(page_module, "DETAIL_BYTES", 300)
+    on_screen = [{"id": n, "role": "button", "name": f"Button {n}"} for n in range(1, 4)]
+    near = {"id": 100, "role": "link", "name": "Old name", "offscreen": True, "y": VIEWPORT + 50}
+    before = {"url": "https://x.example/", "title": "X", "elements": [*on_screen, near], "scroll": {"y": 0, "height": 3000, "viewport": VIEWPORT}}
+    big = {"id": 4, "role": "button", "name": "B" * 250}
+    after = {**before, "elements": [*on_screen, big, {**near, "name": "New name"}]}
+    diff = format_diff(model(before), model(after))
+    assert diff is not None
+    assert '[100] link "New name"' in diff and 'was "Old name"' in diff
+
+
 def test_format_diff_reports_what_a_scroll_took_out_of_view(monkeypatch):
     monkeypatch.setattr(page_module, "DETAIL_BYTES", 400)
     before = results_page(screen_links=10, cards=0)

@@ -653,7 +653,10 @@ def _zone_diff(before: Page, page: Page, *, max_text: int) -> str | None:
     scrolled = (before.scroll.y if before.scroll else 0) != (page.scroll.y if page.scroll else 0)
 
     def crossed_edge(was_el: Element | None, now_el: Element) -> bool:
-        return not scrolled and was_el is not None and bool(was.side(was_el)) and bool(now.side(now_el))
+        return (
+            not scrolled and was_el is not None and bool(was.side(was_el)) and bool(now.side(now_el))
+            and element_line(_in_full(was_el)) == element_line(_in_full(now_el))
+        )
 
     left = [present[i] for i in seen if i not in shown and i in present and not crossed_edge(seen[i], present[i])]
     gone = [el for el in seen.values() if el.id not in present]
@@ -685,7 +688,7 @@ def _zone_diff(before: Page, page: Page, *, max_text: int) -> str | None:
         lines += ["New in view:", *_element_lines(page, on_screen)]
         lines += [_placed_line(el, now.side(el)) for el in added if el.offscreen]
     if left:
-        lines += ["Left the view (still on the page):", *(element_line(el) for el in left)]
+        lines += ["Left the view (still on the page):", *(_changed_line(seen[el.id], el) for el in left)]
     if gone or gone_numbered:
         heading = "No longer listed:" if before.truncated or page.truncated else "Removed:"
         lines += [heading, *_gone_lines(before, gone + gone_numbered)]
