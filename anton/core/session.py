@@ -9399,6 +9399,8 @@ class ChatSession:
                 and not self._verifier_latch.latched
                 and self._turn_continuations == 0
                 and not self._scheduled_run
+                # A threshold of 1 asks for a check on every tool-using turn.
+                and self._verify_min_tool_rounds >= 2
                 and not short_reply
                 and not attempt_had_error
                 and not attempt_had_held_write
