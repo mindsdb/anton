@@ -105,6 +105,7 @@ from anton.core.llm.provider import (
     StreamTaskProgress,
     StreamTextDelta,
     StreamToolResult,
+    StreamServedModels,
     StreamTurnEnded,
     StructuredOutputError,
     TokenLimitExceeded,
@@ -126,6 +127,7 @@ from anton.core.llm.tracing import (
     VALID_SURFACES,
     TraceContext,
     call_role,
+    call_subpipeline,
     detached_from_session,
     reset_trace_context,
     set_trace_context,
@@ -2177,6 +2179,21 @@ class ChatSessionConfig:
     # folder is read-only for this turn: new artifacts are created there
     # (`anton/core/artifacts/staging.py`). None creates them in place.
     artifact_staging_root: "Path | None" = None
+    # Whether the turn has data sources the host keeps outside a vault (the cloud
+    # pod carries database and custom API connections by reference, not in one).
+    # True marks the turn as having some; the vault's own answer still counts.
+    # None says nothing (ENG-5543 router header).
+    has_datasources: bool | None = None
+
+
+def _vault_has_connections(vault) -> bool | None:
+    """Whether the vault holds a connection; None when there is no vault or it can't be read."""
+    if vault is None:
+        return None
+    try:
+        return bool(vault.list_connections())
+    except Exception:
+        return None
 
 
 class ChatSession:
@@ -2360,6 +2377,7 @@ class ChatSession:
         self._browser_state = None
         self._tidy_browser = False
         self._data_vault = config.data_vault
+        self._has_datasources_hint = config.has_datasources
         self._connector_usage_notes = config.connector_usage_notes
         # Kept so an artifact backend can be given the same project .env the
         # scratchpad gets; it is never applied to this process.
@@ -4901,6 +4919,19 @@ class ChatSession:
         self.hard_truncate_history()
         return await self._llm.plan(messages=factory_validated(), **kwargs)
 
+    def _turn_has_datasources(self) -> bool | None:
+        """Whether this turn has data sources, for the router's trace header.
+
+        The vault's answer, raised to True by the host's own (a cloud turn's
+        database and custom API connections never enter a vault). None when
+        neither side knows.
+        """
+        has = _vault_has_connections(self._data_vault)
+        hint = self._has_datasources_hint
+        if hint:
+            return True
+        return hint if has is None else has
+
     def _emit_turn_cost(
         self,
         expected: TurnCost | None = None,
@@ -4947,6 +4978,7 @@ class ChatSession:
             self._turn_cost = None
             try:
                 self._llm.usage_listener = None
+                self._llm.served_listener = None
             except Exception:
                 pass
 
@@ -6849,6 +6881,7 @@ class ChatSession:
             surface=self._surface,
             tags=tuple(trace_tags or ()),
             metadata=trace_metadata or None,
+            has_datasources=self._turn_has_datasources(),
         )
         _trace_token = set_trace_context(_turn_trace)
 
@@ -6866,6 +6899,7 @@ class ChatSession:
         )
         _turn_cost_books = self._turn_cost
         self._llm.usage_listener = self._turn_cost.add
+        self._llm.served_listener = self._turn_cost.record_served
         # The turn's open model calls, armed at the same narrow waist. Every
         # call this turn issues registers here, and the first one that runs
         # out its idle deadline latches so later calls fail at once.
@@ -7498,6 +7532,9 @@ class ChatSession:
                 _BACKGROUND_MARKERS.add(marker)
                 marker.add_done_callback(_BACKGROUND_MARKERS.discard)
 
+        # The models that answered, so a host can name the one behind a router (ENG-5543).
+        if _turn_cost_books.served_calls and _turn_cost_books.ended_by not in ("cancelled", "error"):
+            yield StreamServedModels(calls=tuple(_turn_cost_books.served_calls))
         # The books are closed, so ended_by is final. A clean exit can still book
         # "cancelled" (the CLI's cancel flag); that is a Stop, not a hand-back.
         if _turn_cost_books.ended_by not in ("completed", "cancelled", "error"):
@@ -9017,12 +9054,13 @@ class ChatSession:
             verdict_budgets = () if jev_decided else _verifier_token_budgets(self._llm)
             for attempt, budget in enumerate(verdict_budgets):
                 try:
-                    verdict = await self._llm.generate_object_code(
-                        _VerifierVerdict,
-                        system=verifier_system,
-                        messages=verify_messages,
-                        max_tokens=budget,
-                    )
+                    with call_subpipeline("completion_verifier"):
+                        verdict = await self._llm.generate_object_code(
+                            _VerifierVerdict,
+                            system=verifier_system,
+                            messages=verify_messages,
+                            max_tokens=budget,
+                        )
                     break
                 except StructuredOutputError as exc:
                     # A truncated verdict is a budget problem, not a verdict: the

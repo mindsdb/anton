@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import logging
 import os
 import re
@@ -28,6 +29,7 @@ import tempfile
 import urllib.error
 import urllib.request
 import weakref
+from collections.abc import AsyncIterator
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Protocol
@@ -53,6 +55,12 @@ from anton.utils.nofollow import open_append_nofollow, read_bytes_nofollow, rela
 
 
 _log = logging.getLogger(__name__)
+
+# Browsers refuse to open some ports up to 10080, so an app saved on one of those gets a new port.
+_LOWEST_KEPT_PORT = 10081
+# Ports an app is starting on again, so a second app saved with the same port doesn't start there too.
+_PORTS_HELD: set[int] = set()
+_EXITED_EARLY = "Error: backend exited early"
 
 # Told to the agent about a full-stack app that declares saved connections,
 # where the app reaches the user only once published: the publisher sends a
@@ -369,8 +377,8 @@ _FOLDER_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, a
 LOG_TAIL_WINDOW = 256 * 1024
 
 
-def _scrubbed_log_tail(log_fd: int) -> str:
-    """Return the last 2000 characters of the backend log, scrubbed first.
+def _scrubbed_log_tail(log_fd: int, since: int = 0) -> str:
+    """Return the last 2000 characters of the backend log from offset `since`, scrubbed first.
 
     Read from the descriptor the launcher validated, never by name. Scrubbed
     before the cut, so a cut between a key and its token cannot strip the key;
@@ -378,9 +386,9 @@ def _scrubbed_log_tail(log_fd: int) -> str:
     thread.
     """
     size = os.fstat(log_fd).st_size
-    start = max(0, size - LOG_TAIL_WINDOW)
+    start = max(0, since, size - LOG_TAIL_WINDOW)
     if hasattr(os, "pread"):
-        data = os.pread(log_fd, size - start, start)
+        data = os.pread(log_fd, max(0, size - start), start)
     else:
         # Windows has no pread. This descriptor shares its offset with the
         # backend's stdout, so it is moved only here, once the backend has
@@ -504,6 +512,7 @@ async def launch_artifact_backend(
     health_timeout: float = 10.0,
     reuse_running: bool = False,
     preview_directory: BackendPreviewDirectory | None = None,
+    preferred_port: int | None = None,
 ) -> dict | str:
     """Launch the artifact's backend script in its scratchpad venv.
 
@@ -520,6 +529,9 @@ async def launch_artifact_backend(
     stopped, installed or spawned. Without it, a preview that waited on the
     folder lock behind the agent's launch would stop the backend the agent
     has just started.
+
+    The new backend keeps the port of the one it replaces, or `preferred_port`
+    when none is running, if that port is free: the app's links keep working.
 
     `tracked_backends` is a dict the caller owns; the launcher stores the
     spawned `asyncio.subprocess.Process` under `slug` and reaps any
@@ -592,7 +604,8 @@ async def launch_artifact_backend(
         )
         if install_error is not None:
             return install_error
-        return await _relaunch_locked(
+        relaunch = functools.partial(
+            _relaunch_locked,
             slug=slug,
             folder=folder,
             script=script,
@@ -608,6 +621,16 @@ async def launch_artifact_backend(
             inherit_server_env=inherits_server_env(pad),
             workspace_overlay=workspace_overlay,
         )
+        running_port = await _recorded_port(slug, folder)
+        await _stop_previous(slug, folder, tracked_backends)
+        async with _kept_port(preferred_port if running_port is None else running_port) as port:
+            if port is not None:
+                result = await relaunch(port=port)
+                # A server without SO_REUSEADDR can't bind a port that was just visited.
+                if not (isinstance(result, str) and result.startswith(_EXITED_EARLY)
+                        and "already in use" in result.lower()):
+                    return result
+        return await relaunch(port=_free_port())
 
 
 async def _running_recorded_backend(slug: str, folder: Path) -> dict | None:
@@ -639,11 +662,48 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
+async def _recorded_port(slug: str, folder: Path) -> int | None:
+    try:
+        recorded = await asyncio.to_thread(backend_record.find_recorded_process, folder)
+    except Exception as exc:
+        _log.warning("could not look up the port of %s: %s", slug, exc)
+        return None
+    return None if recorded is None else recorded.port
+
+
+@contextlib.asynccontextmanager
+async def _kept_port(port: int | None) -> AsyncIterator[int | None]:
+    """`port` if a backend can start on it, else None. Held, so no other launch here keeps it meanwhile."""
+    usable = port is not None and port >= _LOWEST_KEPT_PORT and await asyncio.to_thread(_port_is_free, port)
+    if not usable or port in _PORTS_HELD:
+        yield None
+        return
+    _PORTS_HELD.add(port)
+    try:
+        yield port
+    finally:
+        _PORTS_HELD.discard(port)
+
+
+def _port_is_free(port: int) -> bool:
+    if _port_accepts(port):
+        return False  # also a server on all interfaces, which the bind below would not notice
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        if os.name == "posix":
+            # As most servers bind: connections the old backend just closed don't count.
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind(("127.0.0.1", port))
+        except (OSError, OverflowError):
+            return False
+        return True
+
+
 def _port_accepts(port: int) -> bool:
     try:
         with socket.create_connection(("127.0.0.1", port), timeout=0.5):
             return True
-    except OSError:
+    except (OSError, OverflowError):
         return False
 
 
@@ -705,23 +765,23 @@ async def _relaunch_locked(
     scratchpad_pool: ScratchpadPoolLike,
     inherit_server_env: bool,
     workspace_overlay: dict[str, str] | None,
+    port: int,
     preview_directory: BackendPreviewDirectory | None = None,
 ) -> dict | str:
-    """Stop the previous backend, spawn, record and health-check the new one.
+    """Spawn, record and health-check the new backend; the previous one is stopped.
 
     Runs under the folder lock through the health check: a second launch of the
     same folder waits, then stops this backend and starts its own, so exactly
     one runs at the end even though two were started.
     """
-    await _stop_previous(slug, folder, tracked_backends)
-
-    port = _free_port()
     seatbelt = seatbelt_of(scratchpad_pool)
     # The host can't connect into an AppContainer, so there the backend listens
     # on a port of its own and the launcher relays `port` to it.
     relayed = isinstance(seatbelt, AppContainerSandbox)
     backend_port = _free_port() if relayed else port
 
+    # Read before the start: a file changed while it starts then counts as not running yet.
+    code = await asyncio.to_thread(backend_record.code_digest, folder, script)
     cmd = [venv_python, str(script), "--port", str(backend_port), *extra_args]
     env = build_backend_env(
         extra_env,
@@ -747,6 +807,7 @@ async def _relaunch_locked(
         return f"Error: could not open the backend log: {exc}"
     # The failure tail is read from this validated file, not reopened by name.
     tail_fd = os.dup(log_fd.fileno())
+    log_start = os.fstat(tail_fd).st_size  # an earlier run's error is not this one's
     try:
 
         # PR_SET_PDEATHSIG so the backend dies with the parent on Linux. macOS
@@ -786,7 +847,8 @@ async def _relaunch_locked(
 
         try:
             await asyncio.to_thread(
-                backend_record.write_record, folder, pid=proc.pid, port=port, script=script
+                backend_record.write_record, folder, pid=proc.pid, port=port, script=script,
+                extra_args=extra_args, code=code, health_timeout=health_timeout,
             )
         except (OSError, psutil.Error) as exc:
             _log.warning("could not record backend of %s (pid %s): %s", slug, proc.pid, exc)
@@ -804,11 +866,11 @@ async def _relaunch_locked(
                 backend_record.remove_record(folder)
                 tail = ""
                 try:
-                    tail = await asyncio.to_thread(_scrubbed_log_tail, tail_fd)
+                    tail = await asyncio.to_thread(_scrubbed_log_tail, tail_fd, log_start)
                 except OSError:
                     pass
                 return (
-                    f"Error: backend exited early (rc={proc.returncode}) before "
+                    f"{_EXITED_EARLY} (rc={proc.returncode}) before "
                     f"binding to :{port}.\nLog tail:\n{tail}"
                 )
             url = f"http://127.0.0.1:{port}{health_path}"
@@ -842,7 +904,7 @@ async def _relaunch_locked(
             await _discard_failed(slug, folder, proc, port)
             tail = ""
             try:
-                tail = await asyncio.to_thread(_scrubbed_log_tail, tail_fd)
+                tail = await asyncio.to_thread(_scrubbed_log_tail, tail_fd, log_start)
             except OSError:
                 pass
             return (

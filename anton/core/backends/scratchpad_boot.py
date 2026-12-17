@@ -1357,20 +1357,31 @@ if _cloud_turn and os.environ.get("ANTON_CLOUD_DATASOURCE_CONNECTIONS"):
             "unauthorized", "gateway_disabled", "invalid_request", "invalid_connection",
             "adapter_unavailable", "timed_out", "execution_failed", "authorization_unavailable",
             "capability_denied", "capability_conflict", "concurrency_limited",
+            "connection_busy", "access_removed",
             "authentication_failed", "connection_failed", "destination_forbidden",
             "insufficient_privileges", "operation_refused", "parameters_too_large",
             "query_too_large", "tls_failed", "unsupported_server",
         })
 
-        def _gateway_error_code(body):
-            """The gateway's own code when the body carries one of its codes; any
-            other body, including a proxy's page, is an outage to the agent."""
+        def _gateway_refusal(body):
+            """The agent's error for a refused operation: {'type': 'error', 'error_code'}
+            with the gateway's own code when the body carries one of its codes, plus
+            'retry_after' (whole seconds, 1 to 60) when a connection_busy body gives
+            one. Any other body, including a proxy's page, is an outage to the agent."""
+            unavailable = {"type": "error", "error_code": "datasource_unavailable"}
             try:
                 error = json.loads(body.decode("utf-8")) if len(body) <= 65_536 else None
             except ValueError:
-                return "datasource_unavailable"
+                return unavailable
             code = error.get("code") if isinstance(error, dict) else None
-            return code if code in _cloud_gateway_codes else "datasource_unavailable"
+            if not isinstance(code, str) or code not in _cloud_gateway_codes:
+                return unavailable
+            refusal = {"type": "error", "error_code": code}
+            retry_after = error.get("retry_after")
+            # type(), not isinstance(): a JSON true must not pass as one second.
+            if code == "connection_busy" and type(retry_after) is int and 1 <= retry_after <= 60:
+                refusal["retry_after"] = retry_after
+            return refusal
 
         def _gateway_base_is_safe():
             """Whether the turn key may go to the configured inference base: https,
@@ -1431,11 +1442,12 @@ if _cloud_turn and os.environ.get("ANTON_CLOUD_DATASOURCE_CONNECTIONS"):
             and the operation sent ('query' or 'schema'). Output: the rows as
             {'type': operation, ...} only when the body
             echoes this binding and stays inside every bound; otherwise
-            {'type': 'error', 'error_code'} with no text from the body. Raises
-            ValueError on a body that is not JSON, which the caller maps.
+            {'type': 'error', 'error_code'} with no text from the body, plus
+            'retry_after' for a busy connection. Raises ValueError on a body that
+            is not JSON, which the caller maps.
             """
             if status != 200:
-                return {"type": "error", "error_code": _gateway_error_code(body)}
+                return _gateway_refusal(body)
             if len(body) > 8_388_608:
                 return {"type": "error", "error_code": "result_too_large"}
             result = json.loads(body.decode("utf-8"))
