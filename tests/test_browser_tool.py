@@ -773,6 +773,12 @@ def test_the_prompt_and_the_skill_close_cookie_banners_and_leave_terms_to_the_us
     assert rule[0].upper() + rule[1:] in _browser_skill()
 
 
+def test_the_prompt_says_to_pick_a_suggestion_by_clicking_it_and_check_the_place():
+    prompt = browser_tool.BROWSER_TOOL_PROMPT
+    assert "pick one by clicking its option in the list, not by pressing ArrowDown or Enter blind" in prompt
+    assert "check that the results title names the place you picked" in prompt
+
+
 def test_shortlist_ranks_goal_words_and_drops_disabled():
     ranked = shortlist(model(PAGE).elements, "open today's deals")
     assert ranked[0].id == 3
