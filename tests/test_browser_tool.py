@@ -1264,7 +1264,7 @@ async def test_a_click_whose_new_tab_cannot_be_read_or_activated_still_says_it_r
     if failing == "page":
         # The new tab is active, so the old tab's page would mislead.
         assert "It opened new tab t2: hotels.example/hotel/sol, which is the active tab now." in result.content
-        assert "its page could not be read" in result.content
+        assert "Its page could not be read" in result.content
         assert "URL: " not in result.content and "still the active one" not in result.content
     else:
         assert "switch to a new tab it may have opened failed" in result.content
