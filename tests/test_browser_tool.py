@@ -1238,7 +1238,7 @@ async def test_a_step_that_opens_a_tab_switches_to_it_and_says_so(step):
     assert [t["id"] for t in host.tabs] == ["t1", "t2"]
 
 
-@pytest.mark.parametrize("failing", ["tabs", "activate"])
+@pytest.mark.parametrize("failing", ["tabs", "activate", "page"])
 async def test_a_click_whose_new_tab_cannot_be_read_or_activated_still_says_it_ran(failing):
     host = FakeHost(pages=[PAGE, PAGE, HOTEL_PAGE])
     host.opens_tab = {"id": "t2", "url": HOTEL_PAGE["url"], "title": "Hotel Sol"}
@@ -1252,6 +1252,8 @@ async def test_a_click_whose_new_tab_cannot_be_read_or_activated_still_says_it_r
                 return httpx.Response(502, json={"error": "browser_unavailable", "message": "the browser did not answer"})
         if failing == "activate" and path.endswith("/activate"):
             return httpx.Response(502, json={"error": "browser_unavailable", "message": "the browser did not answer"})
+        if failing == "page" and path.endswith("/page") and any(p.endswith("/activate") for _, p, _, _ in host.calls):
+            return httpx.Response(502, json={"error": "browser_unavailable", "message": "the browser did not answer"})
         return handler(request)
 
     host.handler = flaky
@@ -1259,8 +1261,14 @@ async def test_a_click_whose_new_tab_cannot_be_read_or_activated_still_says_it_r
     result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "click", "element": 2}})
     assert result.ok
     assert result.content.startswith("Done: click [2].")
-    assert "switch to a new tab it may have opened failed" in result.content
-    assert "URL: " in result.content
+    if failing == "page":
+        # The new tab is active, so the old tab's page would mislead.
+        assert "It opened new tab t2: hotels.example/hotel/sol, which is the active tab now." in result.content
+        assert "its page could not be read" in result.content
+        assert "URL: " not in result.content and "still the active one" not in result.content
+    else:
+        assert "switch to a new tab it may have opened failed" in result.content
+        assert "URL: " in result.content
 
 
 async def test_a_click_that_opens_no_tab_stays_on_its_tab():

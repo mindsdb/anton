@@ -1307,18 +1307,24 @@ async def _do_act(session: "ChatSession", tc_input: dict) -> str | ToolOutcome:
         return result
     state.steps.append(_describe(body, typed=False))
     tab_failed = ""
+    switched: Tab | None = None
     if opens_tabs:
         # The host opens it behind the active tab, which the step left as it was.
         # The step ran either way, so a failed switch must not read as a failed step.
         try:
             opened = [tab for tab in await state.client.tabs(session_id=state.session_id) if tab.id not in tabs_before]
             if opened:
-                tab = opened[-1]
-                await state.client.activate_tab(session_id=state.session_id, tab_id=tab.id)
-                where = f": {_host_and_path(tab.url)}" if tab.url and tab.url != "about:blank" else ""
-                return await _after_tab_change(session, f"Done: {_describe(body)}. It opened new tab {tab.id}{where}, which is the active tab now.")
+                await state.client.activate_tab(session_id=state.session_id, tab_id=opened[-1].id)
+                switched = opened[-1]
         except BrowserError as exc:
             tab_failed = f" The switch to a new tab it may have opened failed ({exc}); this tab is still the active one, and action=tabs lists them."
+    if switched is not None:
+        where = f": {_host_and_path(switched.url)}" if switched.url and switched.url != "about:blank" else ""
+        lead = f"Done: {_describe(body)}. It opened new tab {switched.id}{where}, which is the active tab now."
+        try:
+            return await _after_tab_change(session, lead)
+        except BrowserError as exc:
+            return f"{lead} Its page could not be read yet ({exc}); read it with action=page."
     page = result.page or await state.client.page(session_id=state.session_id)
     checked = await _unless_human_check(session, page)
     stale = f" {STALE_SUGGESTIONS}" if _stale_suggestions(body, current, page) else ""
