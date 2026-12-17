@@ -541,7 +541,8 @@ class ChatSystemPromptBuilder:
             else:
                 artifacts_section = ARTIFACTS if app_backends_reachable else ARTIFACTS_PUBLISHED_APPS
         # With the artifact editor offered (ENG-4207), changes and repairs go to it.
-        if any(getattr(tool, "name", "") == "edit_artifact" for tool in tool_defs or []):
+        editor_offered = any(getattr(tool, "name", "") == "edit_artifact" for tool in tool_defs or [])
+        if editor_offered:
             from anton.core.tools.edit_artifact import route_section_to_editor
 
             artifacts_section = route_section_to_editor(artifacts_section)
@@ -607,7 +608,10 @@ class ChatSystemPromptBuilder:
             )
 
         # Concise Earth geography rule (full CDN/script recipe stays inside HTML writers and build-html-dashboard).
-        prompt += "\n\n" + GEOGRAPHY_MAIN_CHAT_RULE
+        geography = GEOGRAPHY_MAIN_CHAT_RULE
+        if editor_offered:
+            geography = geography.replace("`generate_artifact`.", "`generate_artifact`/`edit_artifact`.")
+        prompt += "\n\n" + geography
 
         # Fixed for the session, so cache-stable like the discipline above.
         if proactive_mode:
@@ -637,7 +641,8 @@ class ChatSystemPromptBuilder:
                 "extract/parse needed endpoints, credentials, and schemas in ONE cell and query immediately in the "
                 "same cell; NEVER slice or print a skill across multiple cells (print full text only for workspace prose you edit).\n"
                 "- For a new web dashboard, chart, map, or app, call top-level `generate_artifact` directly on turn 1 "
-                "— NEVER pre-fetch data or geocode in outer `scratchpad` first; for edits to existing web artifacts, call `edit_artifact`."
+                "— NEVER pre-fetch data or geocode in outer `scratchpad` first"
+                + ("; for edits to existing web artifacts, call `edit_artifact`." if editor_offered else ".")
             )
 
         # Static note (cache-stable): the current time is no longer in the

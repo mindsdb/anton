@@ -31,7 +31,7 @@ Keep library names, CDN URLs, and loading steps out of the user-facing brief.\
 GEOGRAPHY_MAIN_CHAT_RULE = (
     "- MAPS & GLOBES (Earth geography only): render real coastlines/country geometry (never hand-draw "
     "outlines or blank spheres; keep supplied GeoJSON; non-geographic/schematic maps stay as asked). "
-    "Never pre-fetch atlases or geocode in scratchpad — delegate to `generate_artifact`/`edit_artifact`."
+    "Never pre-fetch atlases or geocode in scratchpad — delegate to `generate_artifact`."
 )
 
 GEOGRAPHY_DISCOVERY_RULE = (
