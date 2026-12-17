@@ -97,6 +97,7 @@ from anton.core.llm.provider import (
     ModelUnavailableError,
     ProviderAuthError,
     ProviderOverloadedError,
+    WorkspaceReadOnlyError,
     RequestRefusedError,
     StreamComplete,
     StreamContextCompacted,
@@ -865,6 +866,7 @@ _TRANSIENT_VERDICT_ERRORS: tuple[type[BaseException], ...] = (
 _DENIED_VERDICT_ERRORS: tuple[type[BaseException], ...] = (
     TokenLimitExceeded,
     ModelUnavailableError,
+    WorkspaceReadOnlyError,
 )
 
 # Verdict-call outcomes that count toward the latch: a provider that rejects
@@ -6986,7 +6988,12 @@ class ChatSession:
                     # loop / server map them to their cards.
                     if isinstance(
                         _agent_exc,
-                        (TokenLimitExceeded, ModelUnavailableError, EndpointConfigurationError),
+                        (
+                            TokenLimitExceeded,
+                            ModelUnavailableError,
+                            EndpointConfigurationError,
+                            WorkspaceReadOnlyError,
+                        ),
                     ):
                         raise
 
