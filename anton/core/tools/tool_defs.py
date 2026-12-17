@@ -666,7 +666,7 @@ def ask_user_tool(act_first: bool) -> ToolDef:
 
 APPROVE_HELD_WRITE_TOOL = ToolDef(
     name="approve_held_write",
-    description="Request approval for HTTP 428 `held_for_approval` write (call once per `pending_id`; never retry/bypass).",
+    description="Request approval for HTTP 428 `held_for_approval` write (nothing was written; only user Approve sends it; call once per `pending_id`; never retry/bypass).",
     input_schema={
         "type": "object",
         "properties": {"pending_id": {"type": "string"}},
