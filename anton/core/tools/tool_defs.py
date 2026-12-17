@@ -134,8 +134,8 @@ def lean_tool_description(tool: dict, tools: dict[str, dict]) -> str | None:
                  + (", and launches fullstack backends" if fullstack else "") + ". Do not fetch data first"
                  + (" or call create_artifact" if single else "") + ". Follow its returned instruction.")
         if editor:
-            text += (" Pass existing slug only to rebuild; for page edits use edit_artifact." if single
-                     else " For page edits use edit_artifact.")
+            text += (" Pass existing slug only to rebuild (a whole-page redesign); for page edits use edit_artifact." if single
+                     else " For page edits use edit_artifact; a whole-page redesign rebuilds here.")
         return text
     if name == "create_artifact":
         direct = "fully specified" in tool["description"]
@@ -327,10 +327,11 @@ GENERATE_ARTIFACT_TOOL = ToolDef(
             "slug": {"type": "string"},
             "user_request": {"type": "string", "description": "Verbatim request."},
             "user_language": {"type": "string", "maxLength": 40, "description": "User's language (English name)."},
-            "agent_understanding": {"type": "string", "description": "1-2 sentences of intent (only what they said; Do not add features)."},
+            "agent_understanding": {"type": "string", "description": "1-2 sentences of intent (only what they said; Do not add features; a site's look goes in `style_reference`)."},
             "known_data": {"type": "string", "description": "Optional: ONLY rows or values already fetched earlier (a few hundred rows at most; name the scratchpad; never pre-fetch; a new request does not inherit it) or recalled source notes."},
             "user_preferences": {"type": "string", "description": "Only preferences the user stated themselves. Never infer a preference from an artifact you built before."},
             "attachments": {"type": "array", "items": {"type": "string"}, "description": "Only files the user actually provided (never paths outside the workspace, `.anton/`, or images you generated)."},
+            "style_reference": {"type": "string", "description": "Id from `capture_site_style` when the user wants a site's look. Pass it on every call of this build."},
         },
         "required": ["slug", "user_request", "user_language", "agent_understanding"],
     },

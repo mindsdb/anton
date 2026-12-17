@@ -60,14 +60,38 @@ def _record(folder: Path, **fields) -> None:
 def test_write_record_stores_the_process_identity(folder, spawn):
     script = (folder / "backend.py").resolve()
     proc = spawn(script, cwd=folder)
-    write_record(folder, pid=proc.pid, port=4321, script=script)
+    write_record(folder, pid=proc.pid, port=4321, script=script, extra_args=["--team", "north"], code="abc", health_timeout=45)
     data = json.loads(record_path(folder).read_text())
     assert data == {
         "pid": proc.pid,
         "start_time": _start_time(psutil.Process(proc.pid)),
         "port": 4321,
         "script": str(script),
+        "extra_args": ["--team", "north"],
+        "code": "abc",
+        "health_timeout": 45,
     }
+    found = find_recorded_process(folder)
+    assert (found.extra_args, found.code, found.health_timeout) == (("--team", "north"), "abc", 45)
+
+
+def test_an_older_record_still_finds_the_backend(folder, spawn):
+    """Records written before the arguments and the code were kept have no such fields."""
+    script = (folder / "backend.py").resolve()
+    proc = spawn(script, cwd=folder)
+    _record(folder, pid=proc.pid, start_time=_start_time(psutil.Process(proc.pid)), port=4321, script=str(script))
+    found = find_recorded_process(folder)
+    assert (found.extra_args, found.code, found.health_timeout) == ((), "", 0)
+
+
+@pytest.mark.parametrize("length, kept", [(5_000, True), (100_000, False)])
+def test_long_arguments_never_hide_the_backend(folder, spawn, length, kept):
+    script = (folder / "backend.py").resolve()
+    proc = spawn(script, cwd=folder)
+    write_record(folder, pid=proc.pid, port=4321, script=script, extra_args=["x" * length])
+    found = find_recorded_process(folder)
+    assert found.process.pid == proc.pid
+    assert bool(found.extra_args) is kept
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="psutil derives create_time from /proc/stat btime on Linux only")

@@ -146,6 +146,7 @@ async def run_quick_edit(
     name: str = "",
     role: Literal["planning", "coding"] = "planning",
     images: bool = True,
+    multi_file: bool = False,
 ) -> QuickEditResult:
     """Make the change MESSAGE asks for in the artifact at FOLDER, check it, fix it, or hand it back.
 
@@ -154,6 +155,8 @@ async def run_quick_edit(
     ``on_progress`` gets ``{"stage": "reading" | "writing" | "checking" |
     "fixing", ...}`` as the edit moves on ("fixing" carries ``round`` and
     ``findings``). ``primary`` / ``name`` default to the folder's metadata.
+    ``multi_file`` is the host's ``multi_file_artifacts`` setting: an html-app
+    may then gain text files next to its page (ENG-5509).
     """
     from anton.core.artifact_editor.checkers import select_checker
     from anton.core.artifact_editor.editor import ArtifactEditor
@@ -176,7 +179,7 @@ async def run_quick_edit(
         candidate = meta.get("primary")
         primary = candidate if isinstance(candidate, str) and candidate and (folder / candidate).is_file() else None
     try:
-        ws = ArtifactWorkspace(folder, kind=kind, primary=primary)
+        ws = ArtifactWorkspace(folder, kind=kind, primary=primary, multi_file=multi_file)
     except (ValueError, OSError) as exc:
         return result("failed", "This artifact can't be edited from the bar.", error=str(exc))
     if checker is None:

@@ -214,6 +214,17 @@ _SENTINEL_REASONS = {
     # template in one turn. The message says which field or the cap.
     "invalid_draft": (TIER_SELF, "invalid_argument"),
     "draft_limit": (TIER_SELF, "invalid_argument"),
+    # `capture_site_style` (ENG-5524). A missing address or an id the
+    # conversation never got is the agent's own argument to fix.
+    "missing_url": (TIER_SELF, "missing_argument"),
+    "unknown_style_reference": (TIER_SELF, "unknown_resource"),
+    # The site could not be read (refused, down, not a page, private), or its
+    # HTML is an empty shell its scripts fill in. Ambiguous between the site
+    # and the agent's choice of address, and the message tells the agent to
+    # ask the user instead of retrying, so it stays out of every trip rung.
+    "capture_failed": (TIER_UNCLASSIFIED, "unclassified"),
+    "site_is_js_shell": (TIER_UNCLASSIFIED, "unclassified"),
+    "capture_crashed": (TIER_UNCLASSIFIED, "unclassified"),
     # Genuine walls: the environment is missing something the agent cannot add.
     "package_install_failed": (TIER_WALL, "missing_dependency"),
     "store_unavailable": (TIER_WALL, "service_unavailable"),

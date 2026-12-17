@@ -1767,7 +1767,11 @@ def test_a_cell_that_changes_only_a_file_the_page_loads_checks_the_page(service,
     lint = tool_handlers.lint_changed_artifact_files(store, before)
     tool_handlers.record_page_checks(session, checks=lint.page_checks)
 
-    assert [r["body"]["html"] for r in service.requests] == [(store.root / slug / "index.html").read_text()]
+    page = (store.root / slug / "index.html").read_text()
+    if cell == "rewrite":
+        # A file in the page's bundle goes to the service inlined (ENG-5509).
+        page = page.replace('<script src="dashboard_data.js"></script>', "<script>window.DATA = [4, 5, 6, 7];</script>")
+    assert [r["body"]["html"] for r in service.requests] == [page]
     assert lint.page_checks == {(slug, "index.html"): "failed"}
     assert lint.messages == [
         f"{slug}/index.html — separate_file (desktop): dashboard_data.js",

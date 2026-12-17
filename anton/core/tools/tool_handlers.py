@@ -2487,6 +2487,19 @@ async def handle_generate_artifact(session: "ChatSession", tc_input: dict):
     attachments = [str(p).strip() for p in raw_attachments if str(p or "").strip()] \
         if isinstance(raw_attachments, list) else []
 
+    style_ref = None
+    raw_style = tc_input.get("style_reference")
+    if isinstance(raw_style, str) and raw_style.strip():
+        from anton.core.artifacts.style_reference import lookup as lookup_style
+
+        style_ref = lookup_style(session, raw_style)
+        if style_ref is None:
+            yield (
+                f"Error: no style reference `{raw_style.strip()[:80]}` in this conversation. Call "
+                "`capture_site_style` with the site's address again, then pass the id it returns."
+            )
+            return
+
     folder = store.folder_for(slug)
     from anton.core.llm.client import model_route
     from anton.core.tools.generate_artifact import generate
@@ -2594,6 +2607,7 @@ async def handle_generate_artifact(session: "ChatSession", tc_input: dict):
                     primary=artifact.primary,
                     progress=queue,
                     attachments=attachments,
+                    style_reference=style_ref,
                     previous_page=previous_page,
                     page_lock=page_lock,
                     abandoned=abandoned,
