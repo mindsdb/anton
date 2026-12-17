@@ -1552,6 +1552,7 @@ async def test_the_result_names_the_page_the_generator_wrote(service, project, p
 async def test_an_unverified_page_changes_what_the_agent_is_told(tmp_path, monkeypatch):
     """The old instruction said every file was verified and not to re-verify,
     which a sandboxed agent relayed as a working page."""
+    monkeypatch.setenv("ANTON_RENDER_CHECK_URL", "http://render-check:8000")
     _, out = await _handler_result(tmp_path, monkeypatch, {
         "status": "generated", "files_written": ["index.html"], "warnings": [],
         "checks_skipped": ["browser load of the page: unverified: the render-check service is busy"],
@@ -1568,6 +1569,7 @@ async def test_an_unverified_page_lets_the_agent_fix_what_the_check_still_found(
     a blank map measured before the deadline. The instruction must not tell
     the agent to leave it for the user to report, nor to keep editing a page
     that may already work while no check can vouch for it."""
+    monkeypatch.setenv("ANTON_RENDER_CHECK_URL", "http://render-check:8000")
     _, out = await _handler_result(tmp_path, monkeypatch, {
         "status": "generated", "files_written": ["index.html"], "warnings": [],
         "checks_skipped": [
@@ -1584,6 +1586,39 @@ async def test_an_unverified_page_lets_the_agent_fix_what_the_check_still_found(
         "unverified instead of editing it again"
     ) in instruction
     assert "otherwise act only on problems the user actually reports" in instruction
+
+
+async def test_a_page_on_a_deployment_with_no_browser_check_is_not_called_unverified(tmp_path, monkeypatch):
+    """With no render-check service and no browser (the cloud pod) every page
+    is unchecked, so telling the user each one may not display correctly is a
+    false alarm. The agent still never calls the page tested."""
+    monkeypatch.delenv("ANTON_RENDER_CHECK_URL", raising=False)
+    monkeypatch.delenv("ANTON_HTML_LINT_BROWSER", raising=False)
+    _, out = await _handler_result(tmp_path, monkeypatch, {
+        "status": "generated", "files_written": ["index.html"], "warnings": [],
+        "checks_skipped": [
+            "browser load of the page: no headless browser configured (ANTON_HTML_LINT_BROWSER unset)"
+        ],
+        "verified_in_browser": False,
+    })
+    instruction = json.loads(out.content)["instruction"]
+    assert "unverified in a browser" not in instruction
+    assert "Do not tell the user the page is unverified or may not display correctly" in instruction
+    assert "never say it works, was tested or renders correctly" in instruction
+    assert "leave out the `checks_skipped` line about the browser load" in instruction
+
+
+async def test_a_configured_browser_that_failed_still_makes_the_agent_say_unverified(tmp_path, monkeypatch):
+    """A desktop whose browser check failed to run is news: the user hears it."""
+    monkeypatch.delenv("ANTON_RENDER_CHECK_URL", raising=False)
+    monkeypatch.setenv("ANTON_HTML_LINT_BROWSER", str(tmp_path / "no-such-browser"))
+    _, out = await _handler_result(tmp_path, monkeypatch, {
+        "status": "generated", "files_written": ["index.html"], "warnings": [],
+        "checks_skipped": ["browser load of the page: ANTON_HTML_LINT_BROWSER names no executable"],
+        "verified_in_browser": False,
+    })
+    instruction = json.loads(out.content)["instruction"]
+    assert "unverified in a browser" in instruction
 
 
 async def test_a_verified_page_keeps_the_do_not_reverify_instruction(tmp_path, monkeypatch):
@@ -4054,6 +4089,7 @@ async def test_on_desktop_a_page_out_of_repair_cells_skips_the_check_with_no_end
     from anton.core.artifacts.html_lint import HtmlFinding
 
     monkeypatch.delenv("ANTON_RENDER_CHECK_URL", raising=False)
+    monkeypatch.setenv("ANTON_HTML_LINT_BROWSER", "electron")
     monkeypatch.setattr(
         "anton.core.artifacts.html_lint.lint_html",
         lambda path, *, cell_sandbox: [HtmlFinding(kind="console_error", detail="boom")],
