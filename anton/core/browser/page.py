@@ -320,10 +320,10 @@ def _section_line(title: str, elements: list[Element]) -> tuple[str, list[Elemen
     return f"  {title}: " + ", ".join(items), controls[:SECTION_CONTROLS]
 
 
-def _card_line(title: str, titles: list[str], elements: list[Element]) -> str:
+def _card_line(title: str, titles: list[str], elements: list[Element], max_titles: int = CARD_TITLES) -> str:
     """A card group's summary: how many cards, a few titles, repeated names."""
     items = sorted({el.card.item for el in elements if el.card is not None})
-    named = [titles[i] for i in items if i < len(titles) and titles[i]][:CARD_TITLES]
+    named = [titles[i] for i in items if i < len(titles) and titles[i]][:max_titles]
     more = ", …" if len(items) > len(named) else ""
     line = f"  {title}: {len(items)} cards"
     if named:
@@ -333,13 +333,15 @@ def _card_line(title: str, titles: list[str], elements: list[Element]) -> str:
 
 
 class _Block:
-    """One summary line: a section's or a card group's elements."""
+    """One summary line: a section's or a card group's elements. ``shorter``
+    are shorter lines for the same block, longest first."""
 
-    def __init__(self, section: int | None, line: str, elements: list[Element], numbered: list[Element]):
+    def __init__(self, section: int | None, line: str, elements: list[Element], numbered: list[Element], shorter: list[str] | None = None):
         self.section = section
         self.line = line
         self.elements = elements
         self.numbered = numbered
+        self.shorter = shorter or []
 
 
 def _blocks(page: Page, elements: list[Element]) -> list[_Block]:
@@ -364,7 +366,8 @@ def _blocks(page: Page, elements: list[Element]) -> list[_Block]:
             group = groups[ref]
             section = sections.get(group.section) if group.section is not None else None
             title = section.title if section and section.title else "Cards"
-            blocks.append(_Block(group.section, _card_line(title, group.titles, members[(kind, ref)]), members[(kind, ref)], []))
+            lines = [_card_line(title, group.titles, members[(kind, ref)], count) for count in range(CARD_TITLES, -1, -1)]
+            blocks.append(_Block(group.section, lines[0], members[(kind, ref)], [], [line for line in lines[1:] if line != lines[0]]))
         else:
             section = sections.get(ref) if ref is not None else None
             title = section.title if section and section.title else "Other"
@@ -374,16 +377,30 @@ def _blocks(page: Page, elements: list[Element]) -> list[_Block]:
 
 
 def _fit(blocks: list[_Block], budget: int) -> list[_Block]:
-    """The blocks nearest the zone that fit in ``budget`` bytes."""
-    kept: list[_Block] = []
+    """The blocks that fit in ``budget`` bytes, in their order. Blocks with
+    numbered controls come first, nearest the zone first, up to the first
+    that doesn't fit. The others share what is left: a card group's line is
+    cut to fit, any other block that doesn't fit is left out."""
+    kept: set[int] = set()
     used = 0
-    for block in blocks:
+    for index, block in enumerate(blocks):
+        if not block.numbered:
+            continue
         cost = len(block.line.encode()) + 1
         if used + cost > budget:
             break
-        kept.append(block)
+        kept.add(index)
         used += cost
-    return kept
+    for index, block in enumerate(blocks):
+        if block.numbered:
+            continue
+        line = next((line for line in [block.line, *block.shorter] if used + len(line.encode()) + 1 <= budget), None)
+        if line is None:
+            continue
+        block.line = line
+        kept.add(index)
+        used += len(line.encode()) + 1
+    return [block for index, block in enumerate(blocks) if index in kept]
 
 
 def _further(label: str, sections: list[Section]) -> list[str]:

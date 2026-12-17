@@ -613,6 +613,21 @@ def test_format_page_sums_up_cards_in_one_line_with_no_numbers():
     assert "[501]" not in text
 
 
+def test_format_page_gives_the_summary_budget_to_filter_groups_first_and_cuts_the_card_line_to_fit(monkeypatch):
+    monkeypatch.setattr(page_module, "PERIPHERY_BYTES", 1300)
+    page = results_page()
+    page["cards"][0]["titles"] = [f"Апартаменты у моря и парка номер {n + 1}" for n in range(20)]
+    below = _block(format_page(model(page)), "Below (")
+    # Every filter group is listed with numbers, the farthest included.
+    assert "  Оценка по отзывам: [246] Превосходно: 9+, [247] Очень хорошо: 8+ (checked)" in below
+    assert "  Удобства в номере: [236]" in below
+    card_lines = [line for line in below.split("\n") if line.startswith("  Результаты поиска:")]
+    assert len(card_lines) == 1
+    assert card_lines[0].startswith("  Результаты поиска: 20 cards (Апартаменты у моря и парка номер 1, ")
+    assert "номер 4" not in card_lines[0]
+    assert sum(len(line.encode()) + 1 for line in below.split("\n")[1:]) <= 1300
+
+
 def test_format_page_lists_a_screen_over_the_detail_budget_in_full_and_no_more():
     page = results_page()
     screen_lines = [f'[{n}] link "Ссылка на карточку отеля номер {n} в центре"' for n in range(1, 81)]
