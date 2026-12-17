@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import socket
 import sys
 import urllib.request
@@ -312,7 +313,8 @@ async def test_a_restart_keeps_the_address_the_user_was_given(app):
 async def test_an_edit_given_up_on_keeps_the_address(app):
     await app.start()
     given = app.port()
-    await app.edit(app.session(reply(diff(DOES_NOT_START)), RuntimeError("boom")))
+    outcome = await app.edit(app.session(reply(diff(DOES_NOT_START)), RuntimeError("boom")))
+    assert f"restarted on its current files at http://127.0.0.1:{given}" in outcome.content
     assert app.port() == given
     assert await asyncio.to_thread(app.answer) == "v1"
 
@@ -331,9 +333,56 @@ async def test_a_taken_address_is_left_alone_and_the_new_one_is_given(app, host)
         assert await asyncio.to_thread(app.answer) == "v2"
 
 
-@pytest.mark.parametrize("port", [0, -1, 70_000])
-async def test_an_impossible_saved_port_is_ignored(app, port):
+@pytest.mark.parametrize("port", [0, -1, 6000, 70_000])
+async def test_a_saved_port_no_browser_can_open_is_ignored(app, port):
     app.store.update(app.slug, port=port)
     await app.start()
     assert app.port() not in (0, port)
+    assert await asyncio.to_thread(app.answer) == "v1"
+
+
+async def test_a_server_that_cannot_reuse_a_visited_port_starts_on_a_new_one(app):
+    strict = BACKEND.replace(
+        "http.server.HTTPServer((", "import socketserver\nsocketserver.TCPServer((")
+    (app.folder / "backend.py").write_text(strict)
+    await app.start()
+    assert await asyncio.to_thread(app.answer) == "v1"
+    outcome = await app.edit(app.session(reply(diff(V2))))
+    assert outcome.ok is True, outcome.content
+    assert f"at http://127.0.0.1:{app.port()}" in outcome.content
+    assert await asyncio.to_thread(app.answer) == "v2"
+
+
+async def test_a_backend_that_crashes_is_started_once(app):
+    await app.start()
+    runs = app.folder / "runs.txt"
+    (app.folder / "backend.py").write_text(f"open({str(runs)!r}, 'a').write('x')\nraise SystemExit(1)\n")
+    outcome = await handle_launch_backend(app.session(), {"slug": app.slug})
+    assert outcome.ok is False
+    assert runs.read_text() == "x"
+
+
+async def test_two_apps_saved_with_one_port_both_run(tmp_path):
+    apps = [_App(tmp_path / name) for name in ("a", "b")]
+    with socket.create_server(("127.0.0.1", 0)) as probe:
+        shared = probe.getsockname()[1]
+    for one in apps:
+        one.store.update(one.slug, port=shared)
+    try:
+        await asyncio.gather(*(one.start(extra_args=[name]) for one, name in zip(apps, "ab")))
+        assert apps[0].port() != apps[1].port()
+        assert [await asyncio.to_thread(one.answer) for one in apps] == ["v1 a", "v1 b"]
+    finally:
+        for one in apps:
+            found = backend_record.find_recorded_process(one.folder)
+            if found is not None:
+                await asyncio.to_thread(backend_record.stop_process_tree, found.process, timeout=1)
+
+
+async def test_launches_waiting_on_each_other_end_on_one_address(app):
+    with socket.create_server(("127.0.0.1", 0)) as taken:
+        app.store.update(app.slug, port=taken.getsockname()[1])
+        outcomes = await asyncio.gather(*(
+            handle_launch_backend(app.session(), {"slug": app.slug}) for _ in range(2)))
+    assert len({json.loads(outcome.content)["external_url"] for outcome in outcomes}) == 1
     assert await asyncio.to_thread(app.answer) == "v1"

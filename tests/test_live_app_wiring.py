@@ -98,7 +98,7 @@ def _tool_session(tmp_path, policy, monkeypatch):
     folder.mkdir(parents=True)
     updates: list[dict] = []
     store = SimpleNamespace(
-        open=lambda slug: SimpleNamespace(slug=slug, datasources=["declared"]),
+        open=lambda slug: SimpleNamespace(slug=slug, port=None, datasources=["declared"]),
         folder_for=lambda slug: folder,
         update=lambda slug, **kw: updates.append(kw),
         is_read_only=lambda slug: False,
