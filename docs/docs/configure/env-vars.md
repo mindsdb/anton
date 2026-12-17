@@ -80,6 +80,7 @@ see [Search providers](/configure/search-providers).
 | `ANTON_MAX_IMAGES_PER_TURN` | `8` | Most images one turn makes, the `generate_image` tool and the scratchpad's `generate_image()` together |
 | `ANTON_BACKEND` | `local` | Scratchpad backend: `local` or `remote` (remote requires Minds URL and API key) |
 | `ANTON_PUBLISH_URL` | `https://4nton.ai` | Publish service used when sharing artifacts |
+| `ANTON_MULTI_FILE_ARTIFACTS` | `false` | When `true`, a web page artifact can be a folder: attached images are copied into `assets/` and linked instead of embedded, a page's data is written to `data/observed.json` with a `data/observed.js` loader, the artifact editor can create text files (CSS, JS, JSON, SVG...) next to the page, and publishing sends the page with all its files. When `false`, pages are built as single files; pages that already have files next to them still check and publish correctly |
 | `ANTON_TERMS_CONSENT` | `false` | Records that you accepted the terms screen (set by the first-run flow) |
 | `ANTON_FIRST_RUN_DONE` | `false` | Records that first-run onboarding completed (set by the setup flow) |
 

@@ -820,6 +820,7 @@ def test_the_tool_list_without_extra_tools_has_one_order_and_the_same_bytes_each
     assert [tool["name"] for tool in json.loads(first)] == [
         "scratchpad", "read_image", "read_text_file", "memorize", "recall_skill", "create_skill_draft",
         "create_artifact", "list_artifacts", "update_artifact", "edit_artifact", "generate_artifact",
+        "capture_site_style",
     ]
 
 
@@ -1864,6 +1865,10 @@ def test_no_pod_tool_can_capture_a_credential(tmp_path, monkeypatch):
         # Take an artifact slug or name and free-text request fields: no field a credential is asked for.
         "generate_artifact",
         "edit_artifact",
+        # Takes a public site's address (and a screenshot path): the address
+        # goes to that site only, and nothing keeps its query or credentials
+        # (`style_reference.display_url`); no field asks for a credential.
+        "capture_site_style",
     }
 
 
@@ -2038,3 +2043,11 @@ async def test_a_proactive_turn_tells_the_agent_where_the_person_is(tmp_path, mo
     prompt = await session._build_system_prompt("hi")
     assert "PROACTIVE NEXT STEPS" in prompt
     assert "NEW PERSON rule applies" in prompt
+
+
+@pytest.mark.parametrize("multi_file", [False, True])
+def test_multi_file_artifacts_sets_the_setting(tmp_path, monkeypatch, multi_file):
+    # ENG-5509: the host's setting, forwarded by the controller.
+    monkeypatch.delenv("ANTON_MULTI_FILE_ARTIFACTS", raising=False)
+    _, cfg = _build(tmp_path, monkeypatch, multi_file_artifacts=multi_file)
+    assert cfg.settings.multi_file_artifacts is multi_file

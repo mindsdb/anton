@@ -280,7 +280,7 @@ async def decide(
 
 
 def detach_conversation(headers: dict[str, str]) -> dict[str, str]:
-    """Move the Langfuse session id into the metadata header; returns a new dict.
+    """Move the session id into the metadata header; returns a new dict.
 
     The console marks a conversation failed when any call in it fails, and a
     refused decision is one the turn recovers from. The conversation rides in
@@ -288,6 +288,7 @@ def detach_conversation(headers: dict[str, str]) -> dict[str, str]:
     """
     headers = dict(headers)
     conversation_id = headers.pop("Langfuse-Session-Id", None)
+    headers.pop("X-Fusion-Session-Id", None)
     if conversation_id and "Langfuse-Metadata" in headers:
         metadata = json.loads(headers["Langfuse-Metadata"])
         metadata["conversation_id"] = conversation_id

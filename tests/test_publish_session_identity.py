@@ -51,6 +51,8 @@ def _session(tmp_path: Path, settings):
     ws.base = str(tmp_path)
     s._workspace = ws
     s._settings = settings
+    # No scratchpad pool: a Mock one would be read as a sandbox policy.
+    s._scratchpads = None
     return s
 
 

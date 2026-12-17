@@ -188,8 +188,10 @@ def lean_tool_description(tool: dict, tools: dict[str, dict]) -> str | None:
                  + (", and launches fullstack backends" if fullstack else "") + ". Do not fetch its data first"
                  + (" or call create_artifact" if single else "") + ". Follow the instruction in its result.")
         if editor:
-            text += (" Pass an existing slug only to rebuild; for page edits use edit_artifact." if single
-                     else " For page edits to an existing artifact use edit_artifact.")
+            text += (" Pass an existing slug only to rebuild (a whole-page redesign); for page edits use "
+                     "edit_artifact." if single
+                     else " For page edits to an existing artifact use edit_artifact; a whole-page redesign "
+                     "rebuilds here.")
         return text
     if name == "create_artifact":
         direct = "fully specified" in tool["description"]
@@ -489,7 +491,8 @@ GENERATE_ARTIFACT_TOOL = ToolDef(
                 "type": "string",
                 "description": (
                     "1-2 sentences covering only what they said or implied. Do not add "
-                    "features/styling (put brief corrections here with `user_request` unchanged)."
+                    "features/styling (put brief corrections here with `user_request` unchanged; "
+                    "a site's look the user pointed at goes in `style_reference`)."
                 ),
             },
             "known_data": {
@@ -515,6 +518,13 @@ GENERATE_ARTIFACT_TOOL = ToolDef(
                     "Only files the user actually provided (`.cowork/files/...`, "
                     "`.anton/uploads/...`) or `generate_image` outputs; paths outside "
                     "the workspace or under `.anton/` other than uploads/artifacts refused."
+                ),
+            },
+            "style_reference": {
+                "type": "string",
+                "description": (
+                    "Id from `capture_site_style` when the user wants the look of a site: its "
+                    "fonts, logo and CSS go to the builder. Pass it on every call of this build."
                 ),
             },
         },

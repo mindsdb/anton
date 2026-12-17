@@ -230,6 +230,8 @@ class LLMClient:
         # Accounting must never break a call: notification is wrapped and
         # swallowed (see _notify_usage).
         self.usage_listener = None  # Callable[[str, str, Usage], None] | None
+        # Books which model answered each call (ENG-5543); set beside usage_listener.
+        self.served_listener = None  # Callable[[str, str, str], None] | None
         # How long one model call may send nothing before it is stopped with
         # ModelCallTimeoutError. 0 or less turns the deadline off. A plain
         # attribute so the session can apply its own settings to a client the
@@ -301,7 +303,11 @@ class LLMClient:
             except Exception:
                 pass  # a cleanup-only failure must not break shutdown; cancellation propagates
 
-    def _notify_usage(self, role: str, model: str, usage, listener=None) -> None:
+    def _issue_listeners(self) -> tuple:
+        """The usage and served listeners as armed now, captured when a call is issued."""
+        return (self.usage_listener, self.served_listener)
+
+    def _notify_usage(self, role: str, model: str, usage, listener=None, *, response=None) -> None:
         """Report one call's usage to the turn-cost accumulator.
 
         ``listener`` must be the reference captured when the call was ISSUED,
@@ -313,15 +319,22 @@ class LLMClient:
         Captured-at-issue means background calls started while disarmed book
         nowhere, which is what ``turn_cost``'s docstring already promises.
         """
-        if listener is None:
-            return
-        try:
-            listener(role, model, usage)
-        except Exception:
-            # A broken accumulator must never kill the turn it's counting.
-            logging.getLogger(__name__).warning(
-                "usage_listener raised — turn cost undercounted", exc_info=True
-            )
+        usage_listener, served_listener = listener if isinstance(listener, tuple) else (listener, None)
+        if usage_listener is not None:
+            try:
+                usage_listener(role, model, usage)
+            except Exception:
+                # A broken accumulator must never kill the turn it's counting.
+                logging.getLogger(__name__).warning(
+                    "usage_listener raised — turn cost undercounted", exc_info=True
+                )
+        # The answering model, to the served listener captured with the call (ENG-5543).
+        served = getattr(response, "model", None)
+        if served_listener is not None and isinstance(served, str) and served.strip():
+            try:
+                served_listener(role, model, served.strip())
+            except Exception:
+                logging.getLogger(__name__).warning("record_served raised", exc_info=True)
 
     def _idle_timeout_for(self, *, max_tokens: int) -> float | None:
         """The idle deadline for one call with this output budget, or None for none.
@@ -481,7 +494,7 @@ class LLMClient:
         max_tokens: int | None = None,
         native_web_tools: set[str] | None = None,
     ) -> LLMResponse:
-        listener = self.usage_listener
+        listener = self._issue_listeners()
         budget = max_tokens or self._max_tokens
         effort_kw = self._effort_kwargs(self._planning_provider)
         model = asked_model(self, "planning")
@@ -502,7 +515,7 @@ class LLMClient:
             model=model,
             max_tokens=budget,
         )
-        self._notify_usage("planning", model, response.usage, listener)
+        self._notify_usage("planning", model, response.usage, listener, response=response)
         self._record_served_unless_routed(response)
         return response
 
@@ -517,7 +530,7 @@ class LLMClient:
         wait_note: str | None = None,
     ) -> AsyncIterator[StreamEvent]:
         """``wait_note`` leads the host's still-working line while this call waits."""
-        listener = self.usage_listener
+        listener = self._issue_listeners()
         budget = max_tokens or self.stream_budget("planning")
         effort_kw = self._effort_kwargs(self._planning_provider)
         # Read once, as the effort is: the whole stream asks for one model.
@@ -546,7 +559,7 @@ class LLMClient:
         async with contextlib.aclosing(events):
             async for event in events:
                 if isinstance(event, StreamComplete):
-                    self._notify_usage("planning", model, event.response.usage, listener)
+                    self._notify_usage("planning", model, event.response.usage, listener, response=event.response)
                     if not routed:
                         self._record_served(event.response)
                 yield event
@@ -673,7 +686,7 @@ class LLMClient:
         """
         from .images import IMAGE_ROLE, ImageGenerationError
 
-        listener = self.usage_listener
+        listener = self._issue_listeners()
         provider = self.image_provider
         if provider is None:
             raise ImageGenerationError(
@@ -717,7 +730,7 @@ class LLMClient:
         max_tokens: int | None = None,
         native_web_tools: set[str] | None = None,
     ) -> LLMResponse:
-        listener = self.usage_listener
+        listener = self._issue_listeners()
         budget = max_tokens or self._max_tokens
         effort_kw = self._effort_kwargs(self._coding_provider)
         model = asked_model(self, "coding")
@@ -738,7 +751,7 @@ class LLMClient:
             model=model,
             max_tokens=budget,
         )
-        self._notify_usage("coding", model, response.usage, listener)
+        self._notify_usage("coding", model, response.usage, listener, response=response)
         return response
 
     async def code_stream(
@@ -752,7 +765,7 @@ class LLMClient:
         wait_note: str | None = None,
     ) -> AsyncIterator[StreamEvent]:
         """``wait_note`` leads the host's still-working line while this call waits."""
-        listener = self.usage_listener
+        listener = self._issue_listeners()
         budget = max_tokens or self.stream_budget("coding")
         effort_kw = self._effort_kwargs(self._coding_provider)
         model = asked_model(self, "coding")
@@ -777,7 +790,7 @@ class LLMClient:
         async with contextlib.aclosing(events):
             async for event in events:
                 if isinstance(event, StreamComplete):
-                    self._notify_usage("coding", model, event.response.usage, listener)
+                    self._notify_usage("coding", model, event.response.usage, listener, response=event.response)
                 yield event
 
     async def _summarize_streamed(
@@ -831,7 +844,7 @@ class LLMClient:
         non-streaming assembly timeouts (e.g. 110s non-streaming caps) and
         continuously refresh the idle-timeout watchdog as deltas arrive.
         """
-        listener = self.usage_listener
+        listener = self._issue_listeners()
         budget = max_tokens or self._max_tokens
         if getattr(self._router_provider, "supports_streamed_summarize", False) is True:
             # The SDK retries a failed request, but not one that drops after
@@ -858,7 +871,7 @@ class LLMClient:
                     curve = _SUMMARIZE_STREAM_BACKOFF_S * (attempt + 1)
                     # A hint is a floor on the wait, never a replacement for the curve.
                     await asyncio.sleep(max(float(hint), curve) if hint and hint > 0 else curve)
-            self._notify_usage("router", self._router_model, response.usage, listener)
+            self._notify_usage("router", self._router_model, response.usage, listener, response=response)
             return response
 
         response = await self._guarded_call(
@@ -875,7 +888,7 @@ class LLMClient:
             model=self._router_model,
             max_tokens=budget,
         )
-        self._notify_usage("router", self._router_model, response.usage, listener)
+        self._notify_usage("router", self._router_model, response.usage, listener, response=response)
         return response
 
     async def route(
@@ -890,7 +903,7 @@ class LLMClient:
         Falls back to the coding role when no distinct router model is configured
         (matching `summarize`).
         """
-        listener = self.usage_listener
+        listener = self._issue_listeners()
         budget = max_tokens or self._max_tokens
         response = await self._guarded_call(
             operation=lambda: _call_with_auth_confirmation(
@@ -906,7 +919,7 @@ class LLMClient:
             model=self._router_model,
             max_tokens=budget,
         )
-        self._notify_usage(self._router_auth_role, self._router_model, response.usage, listener)
+        self._notify_usage(self._router_auth_role, self._router_model, response.usage, listener, response=response)
         return response
 
     async def _generate_object_with(
@@ -941,7 +954,7 @@ class LLMClient:
         budget = max_tokens or self._max_tokens
         effort_kw = self._effort_kwargs(provider)
 
-        listener = self.usage_listener
+        listener = self._issue_listeners()
 
         async def send(tool_choice: dict | None, prompt: str):
             response = await self._guarded_call(
@@ -969,7 +982,7 @@ class LLMClient:
             # three roles), and inference collapsed every generate_object_code
             # call — verifier verdicts, compaction, identity extraction — into
             # `planning`, defeating the split this exists to provide (#309 review).
-            self._notify_usage(role, model, response.usage, listener)
+            self._notify_usage(role, model, response.usage, listener, response=response)
             return response
 
         response = await send_structured(
