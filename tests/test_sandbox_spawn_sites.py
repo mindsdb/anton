@@ -792,7 +792,7 @@ async def test_the_launch_backend_tool_relays_the_refusal(tmp_path, policy, monk
     folder = tmp_path / "artifacts" / "app"
     folder.mkdir(parents=True)
     store = SimpleNamespace(
-        open=lambda slug: SimpleNamespace(datasources=[], slug=slug, name=slug),
+        open=lambda slug: SimpleNamespace(datasources=[], port=None, slug=slug, name=slug),
         folder_for=lambda slug: folder,
         is_read_only=lambda slug: False,
     )

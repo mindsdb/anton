@@ -1827,6 +1827,7 @@ async def handle_launch_backend(session: "ChatSession", tc_input: dict) -> ToolO
         ds_env=ds_env,
         health_path=health_path,
         health_timeout=health_timeout,
+        preferred_port=artifact.port,
     )
     # The launcher rolls back on failure (kills the process, never tracks it),
     # so a string result means nothing committed.

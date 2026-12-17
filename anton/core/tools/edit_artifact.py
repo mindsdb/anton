@@ -358,6 +358,9 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
     after = await snapshot_cell_artifacts(session=session, store=store)
     label = f"{slug}/{key.page}"
     name = _display_name(artifact, slug)
+    restarted_at = backend.restarted_at if backend is not None else None
+    back_at = (f"The app was restarted on its current files at {restarted_at}. Give the user this address, "
+               "never an earlier one.") if restarted_at else ""
 
     if outcome.status == "restored":
         failed_check = outcome.check is not None and outcome.check.status == "failed"
@@ -374,6 +377,8 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
         if start_error is not None:
             lines.append(
                 f"The app did not start again on those files, so it may be down. Tell the user. {start_error}")
+        if back_at:
+            lines.append(back_at)
         if failed_check:
             failed_at = ("The app could not be restarted on the changed code." if outcome.check.channel == "backend"
                          else "The change failed its browser check twice.")
@@ -394,7 +399,7 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
         yield ToolOutcome(
             f"The artifact editor changed nothing in “{name}” (`{slug}`) and said:\n{outcome.reply}\n\n"
             "Relay that to the user. If the request needs data or work the artifact's files cannot provide, say "
-            "so; do not make the change another way unless the user asks.", ok=True)
+            "so; do not make the change another way unless the user asks." + (f"\n{back_at}" if back_at else ""), ok=True)
         return
 
     _track_artifact(session, store, slug, summary=f"Edited: {task[:160]}")
@@ -435,8 +440,9 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
             "Fix it with edit_artifact, or tell the user the change does not work yet and why.")
         yield ToolOutcome("\n".join(lines), ok=False, reason="launch_failed")
         return
-    if backend is not None and backend.restarted:
-        lines.append("The running app was restarted on the new backend code.")
+    if restarted_at:
+        lines.append(f"The running app was restarted on the new backend code at {restarted_at}. "
+                     "Give the user this address, never an earlier one.")
     if status == "passed":
         lines.append(
             "The change is applied and a browser loaded the page without finding a problem. Do NOT re-read, "
