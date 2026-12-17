@@ -4103,16 +4103,18 @@ class ChatSession:
                 # Provider clients own an HTTP pool. This runs even if the
                 # steps above raise, or the pool outlives the process.
                 try:
-                    if self._browser_state is not None:
-                        # Jev may close a browser the task is done with; its tabs are noted.
-                        # A turn tidies once: after the cloud turn's own tidy
-                        # before `turn_completed`, this finds nothing to do.
-                        from anton.core.browser.tool import tidy_after_turn
+                    try:
+                        if self._browser_state is not None:
+                            # Jev may close a browser the task is done with; its tabs are noted.
+                            # A turn tidies once: after the cloud turn's own tidy
+                            # before `turn_completed`, this finds nothing to do.
+                            from anton.core.browser.tool import tidy_after_turn
 
-                        await tidy_after_turn(self)
-                        await self._browser_state.aclose()
-                    if self._computer_state is not None:
-                        await self._computer_state.aclose()
+                            await tidy_after_turn(self)
+                            await self._browser_state.aclose()
+                    finally:
+                        if self._computer_state is not None:
+                            await self._computer_state.aclose()
                     if self._jev_http is not None:
                         await self._jev_http.aclose()
                 finally:

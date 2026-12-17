@@ -23,9 +23,10 @@ logger = logging.getLogger(__name__)
 REQUEST_TIMEOUT_S = 10.0
 #: An /act batch runs at most 12 commands, a wait among them up to 10 s.
 ACT_TIMEOUT_S = 35.0
-#: /confirm blocks until the user answers; the clock runs out at countdown_s
-#: (hovering pauses it), so the call waits that long plus this much.
-CONFIRM_GRACE_S = 5.0
+#: /confirm blocks until the user answers. The clock runs out at countdown_s,
+#: but hovering over the pill pauses it, so the call waits that long plus
+#: this much; past it, the answer is no.
+CONFIRM_GRACE_S = 120.0
 #: Overlay calls only change what the user sees: never wait on them.
 OVERLAY_TIMEOUT_S = 2.0
 
