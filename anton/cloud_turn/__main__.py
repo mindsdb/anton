@@ -432,7 +432,8 @@ async def _stream_turn(
                 # first one opens the renderer's step, every one is a step the
                 # user must see (ENG-2981 — reasoning_start from the tool's own
                 # LLM calls used to take the window and drop the line). A tool
-                # emits a handful per run; one that streams many lines must use
+                # emits a handful per run (a browser `run` one per step, at most
+                # `browser_max_steps`); one that streams many lines must use
                 # the tool_peek phase instead, which this pod never relays.
                 step_line = phase == "tool_progress" and bool(event.id)
                 # Step-creating/closing phases and step lines must never be

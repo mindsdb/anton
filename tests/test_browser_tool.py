@@ -33,6 +33,7 @@ from anton.core.browser.policy import parse_step, signed_in_request, step_reques
 from anton.core.interaction.elicit import APPROVAL_KIND, AskAnswer
 from anton.core.llm import jev
 from anton.core.llm.provider import StreamAskUser, StreamAskUserAnswered, StreamBrowserSession
+from anton.core.tools.progress import ToolProgress
 
 BASE = "https://app.example.test/browser"
 SID = "t-1"
@@ -3113,6 +3114,104 @@ def test_a_step_label_for_a_missing_element_or_an_address_shows_no_detail():
     opened = _label({"action": "navigate", "url": "https://www.booking.com/search?token=abc123&q=lisbon"})
     assert opened == "open www.booking.com"
     assert _label({"action": "navigate", "url": "not a url"}) == "open a page"
+
+
+# ── step lines ─────────────────────────────────────────────────────────────
+
+
+async def _lines_of(session, tc_input, *, kind="step"):
+    """The call's lines of ``kind`` through the tool's own handler, and its result."""
+    session.browser_step_lines = True
+    lines, result = [], None
+    async for item in browser_tool._browser_with_lines(session, tc_input):
+        if isinstance(item, ToolProgress):
+            if item.kind == kind:
+                lines.append(item.text)
+        else:
+            result = item
+    return lines, result
+
+
+async def test_a_run_sends_one_line_per_step_it_took_in_order_without_typed_text(fake_jev):
+    typed = {**PAGE, "elements": [{**PAGE["elements"][0], "value": "MacBook Air"}, *PAGE["elements"][1:]]}
+    results = {**PAGE, "url": "https://shop.example/s?q=mac", "elements": [{"id": 9, "role": "link", "name": "MacBook Air 13"}]}
+    product = {**PAGE, "url": "https://shop.example/p/9", "elements": [{"id": 11, "role": "button", "name": "Add to cart"}]}
+    session = make_session(FakeHost(pages=[PAGE, typed, results, product]))
+    fake_jev.queue += [
+        jev_answers("type", target="e1", input_key="search"),
+        jev_answers("click", target="e2"),
+        jev_answers("click", target="e9"),
+        jev_answers("done"),
+    ]
+    lines, result = await _lines_of(
+        session, {"action": "run", "goal": "find a MacBook Air", "inputs": {"search": "MacBook Air"}},
+    )
+    assert "Jev reports the goal is done" in result.content
+    assert lines == ['type into "Search"', 'click "Search"', 'click "MacBook Air 13"']
+
+
+async def test_an_act_sends_its_step_line_after_the_step_ran():
+    host = FakeHost(pages=[PAGE])
+    session = make_session(host)
+    await browser_tool.handle_browser(session, {"action": "page"})
+    lines, _ = await _lines_of(session, {"action": "act", "step": {"action": "click", "element": 2}})
+    assert lines == ['click "Search"'] and len(host.posted("/action")) == 1
+
+
+async def test_a_step_held_by_the_web_browser_and_cancelled_sends_no_line(fake_jev, elicit_answers):
+    session = make_session(FakeHost(pages=[CHECKOUT]), elicitor=FakeElicitor())
+    elicit_answers.answers.append("cancel")
+    fake_jev.queue.append(jev_answers("click", target="e7"))
+    lines, result = await _lines_of(session, {"action": "run", "goal": "buy it"})
+    assert lines == [] and "Paused at click [7]" in result.content
+    acted, outcome = await _lines_of(session, {"action": "act", "step": {"action": "click", "element": 7}})
+    assert acted == [] and outcome.reason == "browser_step_not_approved"
+
+
+async def test_a_refused_or_unconfirmed_step_sends_no_line(elicit_answers):
+    host = FakeHost(pages=[CHECKOUT])
+    session = make_session(host, elicitor=FakeElicitor())
+    await browser_tool.handle_browser(session, {"action": "page"})
+    secret = {"action": "act", "step": {"action": "type", "element": 6, "text": "hunter2"}}
+    lines, outcome = await _lines_of(session, secret)
+    assert lines == [] and outcome.reason == "browser_secret_field"
+    original = host.handler
+
+    def busy(request):
+        if request.url.path.endswith("/action"):
+            return httpx.Response(409, json={"error": "page_busy", "message": "the page did not answer"})
+        return original(request)
+
+    answer_with(session, busy)
+    lines, outcome = await _lines_of(session, {"action": "act", "step": {"action": "click", "element": 9}})
+    assert lines == [] and outcome.reason == "browser_unreachable"
+
+
+async def test_no_line_goes_out_to_a_host_that_draws_none():
+    session = make_session(FakeHost(pages=[PAGE]))
+    await browser_tool.handle_browser(session, {"action": "page"})
+    items = [item async for item in browser_tool._browser_with_lines(session, {"action": "act", "step": {"action": "click", "element": 2}})]
+    assert len(items) == 1 and not isinstance(items[0], ToolProgress)
+
+
+async def test_a_closed_call_stops_its_work_and_leaves_no_queue_behind(monkeypatch):
+    stopped = asyncio.Event()
+
+    async def handler(session, tc_input):
+        browser_tool._send_line("click \"A\"")
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            stopped.set()
+            raise
+
+    monkeypatch.setattr(browser_tool, "handle_browser", handler)
+    session = SimpleNamespace(browser_step_lines=True)
+    call = browser_tool._browser_with_lines(session, {})
+    first = await call.__anext__()
+    await call.aclose()
+    await asyncio.wait_for(stopped.wait(), 1)
+    assert first.text == 'click "A"' and browser_tool._CALL_LINES.get() is None
 
 
 async def test_a_step_that_answers_page_busy_may_have_run(elicit_answers):

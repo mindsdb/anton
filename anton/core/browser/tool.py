@@ -38,6 +38,7 @@ import logging
 import re
 import unicodedata
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol
 from urllib.parse import parse_qs, urlparse
@@ -62,6 +63,7 @@ from anton.core.browser.policy import (
     step_request,
     target_request,
 )
+from anton.core.tools.progress import ToolProgress
 from anton.core.tools.registry import ToolOutcome
 from anton.core.utils.scratchpad import _fence, ask_approval_card, ask_approval_choice, refusal_why
 
@@ -1076,6 +1078,15 @@ def _step_key(body: dict) -> str:
 
 #: How much of a page-given name a step label shows: names are page text.
 _LABEL_NAME_CHARS = 60
+#: The line queue of the browser call this task runs, set by
+#: `_browser_with_lines` only for a host that draws the lines.
+_CALL_LINES: ContextVar[asyncio.Queue | None] = ContextVar("browser_call_lines", default=None)
+
+
+def _send_line(text: str, kind: str = "step") -> None:
+    queue = _CALL_LINES.get()
+    if queue is not None:
+        queue.put_nowait(ToolProgress(text, kind))
 
 
 def _label_text(text: str) -> str:
@@ -1359,6 +1370,7 @@ async def _do_act(session: "ChatSession", tc_input: dict) -> str | ToolOutcome:
     if isinstance(result, ToolOutcome):
         return result
     state.steps.append(_describe(body, typed=False))
+    _send_line(_step_label(body, _element(current, body.get("element"))))
     tab_failed = ""
     switched: Tab | None = None
     if opens_tabs:
@@ -1843,6 +1855,7 @@ async def _do_run(session: "ChatSession", tc_input: dict) -> str:
                 kept_here.add(signature(page))
                 state.kept.append({"url": page.url, "title": page.title, "text": page.text[:KEPT_PAGE_CHARS]})
                 taken.append(f"kept {page.title or page.url}")
+                _send_line(f"kept {_label_text(page.title or _host_and_path(page.url))}")
                 if len(state.kept) >= MAX_KEPT_PAGES:
                     return _handback(state, f"Kept {MAX_KEPT_PAGES} pages, the most one run keeps. Check them and go on.", taken, page)
                 continue
@@ -1894,6 +1907,7 @@ async def _do_run(session: "ChatSession", tc_input: dict) -> str:
             acted += 1
             taken.append(_describe(body))
             state.steps.append(_describe(body, typed=False))
+            _send_line(_step_label(body, _element(seen, body.get("element"))))
             page = result.page or await state.client.page(session_id=state.session_id)
             if _types_into_suggestions(body, seen):
                 # Jev can't tell a fresh suggestion from a stale one; the model picks.
@@ -2397,6 +2411,36 @@ BROWSER_TOOL_SCHEMA = {
 }
 
 
+async def _browser_with_lines(session: "ChatSession", tc_input: dict):
+    """`handle_browser`, yielding the call's step lines as they happen to a
+    host that declared `browser_step_lines`. Each call gets its own queue, so
+    a cancelled call leaves nothing for the next one."""
+    if not getattr(session, "browser_step_lines", False):
+        yield await handle_browser(session, tc_input)
+        return
+    queue: asyncio.Queue = asyncio.Queue()
+    token = _CALL_LINES.set(queue)
+    try:
+        work = asyncio.ensure_future(handle_browser(session, tc_input))
+    finally:
+        _CALL_LINES.reset(token)
+    reader = asyncio.ensure_future(queue.get())
+    try:
+        while True:
+            done, _ = await asyncio.wait({reader, work}, return_when=asyncio.FIRST_COMPLETED)
+            if reader in done:
+                yield reader.result()
+                reader = asyncio.ensure_future(queue.get())
+            elif work in done:
+                break
+    finally:
+        reader.cancel()
+        work.cancel()
+    while not queue.empty():
+        yield queue.get_nowait()
+    yield work.result()
+
+
 def build_browser_tool():
     from anton.core.tools.tool_defs import ToolDef
 
@@ -2407,6 +2451,6 @@ def build_browser_tool():
             "click, type, select and scroll, and hand over to the user for sign-ins and confirmations."
         ),
         input_schema=BROWSER_TOOL_SCHEMA,
-        handler=handle_browser,
+        handler=_browser_with_lines,
         prompt=BROWSER_TOOL_PROMPT,
     )
