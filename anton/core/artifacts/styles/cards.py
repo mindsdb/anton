@@ -6,7 +6,7 @@ The first three are the top picks: a screenshot of the style's showroom page
 (`card_previews/`, a dashboard for a dashboard or tool, a newspaper
 otherwise), its palette with the brand applied, its signature moves, and its
 display face cut to basic Latin and body face cut to the letters of its name
-(`card_fonts/`). "Browse all" shows every style the org allows, in the same
+(`card_fonts/`). "Browse other styles" shows every style the org allows, in the same
 order, each with a 240 px thumbnail for this page kind (`card_thumbs/`), its
 moods and its details; search, filters and "Surprise me" run in the page.
 All of it is `data:` URIs: an inline widget makes no network request. The

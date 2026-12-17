@@ -225,6 +225,10 @@ def test_the_cards_are_offline_within_budget_and_self_describing(kind):
     assert 'message += " — don\'t ask again (" + AGAIN[state.dont_ask_again] + ")"' in html
     assert 'api.submit(state, "Show me styles like \\"" + $("q").value.trim() + "\\"")' in html
     assert "More styles" not in html and "Show me more" not in html
+    assert ">Browse other styles</button>" in html
+    # Transparent over the chat; overflow hidden so the host's frame can shrink back.
+    assert "html, body { background: transparent; overflow: hidden; }" in html
+    assert '<div class="ruler" aria-hidden="true"></div>' in html  # the page's height, for that measure
 
 
 def test_the_cards_drop_a_logo_that_would_break_the_budget():

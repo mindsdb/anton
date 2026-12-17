@@ -9,7 +9,7 @@
 /* The host's live --host-* variables when it sets them; else Cowork's own values per theme. */
 :root {
   color-scheme: light dark;
-  --f-bg: transparent; --f-surface: #ffffff; --f-text: #0e0f10; --f-muted: #6b6f73; --f-border: #e4e4e1;
+  --f-surface: #ffffff; --f-text: #0e0f10; --f-muted: #6b6f73; --f-border: #e4e4e1;
   --f-accent: #177584; --solid-ink: #ffffff; --shade: rgba(14, 15, 16, 0.46);
 }
 :root[data-theme="dark"] {
@@ -23,18 +23,27 @@
   }
 }
 :root {
-  --bg: var(--host-bg, var(--f-bg)); --surface: var(--host-surface, var(--f-surface));
+  --surface: var(--host-surface, var(--f-surface));
   --ink: var(--host-text, var(--f-text)); --ink-3: var(--host-muted, var(--f-muted));
   --line: var(--host-border, var(--f-border)); --solid: var(--host-accent, var(--f-accent));
   --radius: var(--host-radius, 10px);
   --ink-2: color-mix(in srgb, var(--ink) 80%, var(--ink-3)); --line-2: color-mix(in srgb, var(--line) 75%, var(--ink-3));
   --surface-2: color-mix(in srgb, var(--surface) 94%, var(--ink)); --ring: color-mix(in srgb, var(--solid) 60%, transparent);
 }
-html, body { background: var(--bg); }
+/* Transparent, like every inline widget: the chat shows through. Overflow
+   hidden makes the preview shim measure what is on screen (its "locked"
+   measure: the lowest visible leaf that starts inside the frame) rather than
+   the scroll height, which never drops below the frame, so the frame shrinks
+   back after browsing. The page keeps within 640 px and scrolls inside its
+   own boxes (`fit`), so nothing is cut off. */
+html, body { background: transparent; overflow: hidden; }
 body { margin: 0; color: var(--ink); font: 14px/1.45 var(--host-font, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif); }
 button { font: inherit; color: inherit; }
 :focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
-#options { padding: 14px 16px 12px; }
+#options { position: relative; padding: 14px 16px 12px; }
+/* A leaf from the top of the page to its bottom, so that measure is the
+   page's whole height: it starts inside the frame however small the frame. */
+.ruler { position: absolute; top: 0; bottom: 0; left: 0; width: 2px; pointer-events: none; }
 .head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
 h3 { margin: 0; font-size: 15px; font-weight: 600; }
 .quiet { padding: 2px 4px; border: 0; border-radius: 6px; background: none; color: var(--ink-3); font-size: 13px; cursor: pointer; }
@@ -65,7 +74,7 @@ h3 { margin: 0; font-size: 15px; font-weight: 600; }
 .tools input { flex: 1 1 200px; min-width: 0; padding: 6px 10px; border: 1px solid var(--line-2); border-radius: 8px; background: var(--surface); color: var(--ink); font: inherit; }
 .tools input::placeholder { color: var(--ink-3); }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
-.chip { padding: 3px 10px; border: 1px solid var(--line-2); border-radius: 999px; background: none; color: var(--ink-2); font-size: 12.5px; cursor: pointer; }
+.chip { padding: 3px 10px; border: 1px solid var(--line-2); border-radius: 999px; background: var(--surface); color: var(--ink-2); font-size: 12.5px; cursor: pointer; }
 .chip:hover { background: var(--surface-2); }
 .chip[aria-pressed="true"] { background: var(--solid); border-color: var(--solid); color: var(--solid-ink); }
 .count { margin: 0 0 8px; color: var(--ink-3); font-size: 12px; }
@@ -121,7 +130,7 @@ h3 { margin: 0; font-size: 15px; font-weight: 600; }
 </div>
 <section id="top">
   <div class="grid" id="cards"></div>
-  <button type="button" class="quiet more" id="browse"></button>
+  <button type="button" class="quiet more" id="browse">Browse other styles</button>
 </section>
 <section id="browser" hidden>
   <div class="tools">
@@ -149,6 +158,7 @@ h3 { margin: 0; font-size: 15px; font-weight: 600; }
     <input type="radio" name="scope" id="scope-project" value="project"><label for="scope-project">This project</label>
   </div>
 </div>
+<div class="ruler" aria-hidden="true"></div>
 </main>
 <script>
 const STYLES = /*__STYLES__*/;  // every style, best first
@@ -325,7 +335,6 @@ document.getElementById("options").addEventListener("click", (e) => {
     focus('.card[data-slug="' + CSS.escape(slug) + '"] .btn');
   }
 });
-$("browse").textContent = "Browse all " + STYLES.length + " styles";
 $("browse").addEventListener("click", () => { mode = "browse"; render(); search(); $("q").focus(); });
 $("back-top").addEventListener("click", () => { mode = "top"; render(); focus("#cards .btn"); });
 $("surprise").addEventListener("click", () => {
