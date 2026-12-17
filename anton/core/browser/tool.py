@@ -53,7 +53,16 @@ from anton.core.browser.client import (
     cut_reason,
 )
 from anton.core.browser.models import ActionResult, Element, HeldStep, Page, SavedTab, Site, StepKey, Tab, WaitFor
-from anton.core.browser.page import CAPTCHA_NAME, format_diff, format_page, human_check, past_screen, signature
+from anton.core.browser.page import (
+    CAPTCHA_NAME,
+    day_cell,
+    format_diff,
+    format_page,
+    human_check,
+    past_screen,
+    short_price,
+    signature,
+)
 from anton.core.browser.policy import (
     StepDecision,
     parse_step,
@@ -767,12 +776,32 @@ def _moved_element(*, seen: Page | None, current: Page, body: dict) -> str | Non
     if now is None:
         return f"Element [{element_id}] isn't on the page now: it changed since you last read it."
     before = _element(seen, element_id) if seen is not None else None
-    if before is not None and (before.role, before.name) != (now.role, now.name):
-        return (
-            f"Element [{element_id}] is now {_named(now)}, not the {_named(before)} you read: "
-            "the page changed since you last read it."
-        )
-    return None
+    if seen is None or before is None or (before.role, before.name) == (now.role, now.name):
+        return None
+    if _same_grid_day(seen, before, current, now):
+        return None
+    return (
+        f"Element [{element_id}] is now {_named(now)}, not the {_named(before)} you read: "
+        "the page changed since you last read it."
+    )
+
+
+def _same_grid_day(seen: Page, before: Element, current: Page, now: Element) -> bool:
+    """A grid day whose price came or changed since the model read it ("12",
+    then "12 40,3 тыс.₽"), in a grid of the same name. Anything more than a
+    price after the day is another element: "12 марта" against "12 апреля"."""
+    if before.cell is None or now.cell is None or before.role != now.role:
+        return False
+    was, is_now = day_cell(before.name), day_cell(now.name)
+    if was is None or is_now is None or was[0] != is_now[0]:
+        return False
+    if any(rest and short_price(rest) is None for rest in (was[1], is_now[1])):
+        return False
+
+    def label(page: Page, el: Element) -> str | None:
+        return next((grid.label for grid in page.grids if el.cell is not None and grid.id == el.cell.grid), None)
+
+    return label(seen, before) == label(current, now)
 
 
 def _is_text_entry(el: Element | None) -> bool:

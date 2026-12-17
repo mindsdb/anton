@@ -1467,6 +1467,31 @@ async def test_act_refuses_an_element_that_changed_since_the_model_read_it():
     assert host.posted("/action") == []
 
 
+def _day_page(name: str, label: str, *, cell: bool = True) -> dict:
+    day = {"id": 192, "role": "button", "name": name, **({"cell": {"grid": 1, "row": 2, "col": 4}} if cell else {})}
+    return {"url": "https://flights.example/", "title": "Flights", "elements": [day], "grids": [{"id": 1, "label": label}]}
+
+
+@pytest.mark.parametrize(("before", "now", "stale"), [
+    # Only the day's price arrived or changed.
+    (_day_page("12", "март 2027 г."), _day_page("12 40,3 тыс.₽", "март 2027 г."), False),
+    (_day_page("12 €408", "март 2027 г."), _day_page("12 €412", "март 2027 г."), False),
+    (_day_page("12", "март 2027 г."), _day_page("13 40,3 тыс.₽", "март 2027 г."), True),
+    (_day_page("12", "март 2027 г."), _day_page("12 40,3 тыс.₽", "апрель 2027 г."), True),
+    # A grid with no name: more than a price after the day names another day.
+    (_day_page("12 марта 2027", ""), _day_page("12 апреля 2027", ""), True),
+    # Not in a grid: any change of name is a change of element, as before.
+    (_day_page("12", "", cell=False), _day_page("12 40,3 тыс.₽", "", cell=False), True),
+])
+async def test_a_grid_day_whose_price_arrived_is_still_the_day_the_model_read(before, now, stale):
+    host = FakeHost(pages=[before, now, now])
+    session = make_session(host)
+    await browser_tool.handle_browser(session, {"action": "page"})
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "click", "element": 192}})
+    assert (result.reason == "browser_stale_element") is stale
+    assert bool(host.posted("/action")) is not stale
+
+
 # ── the code gate ──────────────────────────────────────────────────────────
 
 
