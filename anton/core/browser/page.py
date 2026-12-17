@@ -320,7 +320,7 @@ def _section_line(title: str, elements: list[Element]) -> tuple[str, list[Elemen
     return f"  {title}: " + ", ".join(items), controls[:SECTION_CONTROLS]
 
 
-def _card_line(title: str, titles: list[str], elements: list[Element], max_titles: int = CARD_TITLES) -> str:
+def _card_line(title: str, titles: list[str], elements: list[Element], max_titles: int = CARD_TITLES, repeats: bool = True) -> str:
     """A card group's summary: how many cards, a few titles, repeated names."""
     items = sorted({el.card.item for el in elements if el.card is not None})
     named = [titles[i] for i in items if i < len(titles) and titles[i]][:max_titles]
@@ -328,20 +328,22 @@ def _card_line(title: str, titles: list[str], elements: list[Element], max_title
     line = f"  {title}: {len(items)} cards"
     if named:
         line += " (" + ", ".join(named) + more + ")"
+    if not repeats:
+        return line
     repeated, _ = _repeats(elements)
     return line + "".join(f", {item}" for item in repeated)
 
 
 class _Block:
-    """One summary line: a section's or a card group's elements. ``shorter``
-    are shorter lines for the same block, longest first."""
+    """One summary line: a section's or a card group's elements. A card
+    group's ``lines`` run from its longest line to its count alone."""
 
-    def __init__(self, section: int | None, line: str, elements: list[Element], numbered: list[Element], shorter: list[str] | None = None):
+    def __init__(self, section: int | None, line: str, elements: list[Element], numbered: list[Element], lines: list[str] | None = None):
         self.section = section
         self.line = line
         self.elements = elements
         self.numbered = numbered
-        self.shorter = shorter or []
+        self.lines = lines or []
 
 
 def _blocks(page: Page, elements: list[Element]) -> list[_Block]:
@@ -366,8 +368,10 @@ def _blocks(page: Page, elements: list[Element]) -> list[_Block]:
             group = groups[ref]
             section = sections.get(group.section) if group.section is not None else None
             title = section.title if section and section.title else "Cards"
-            lines = [_card_line(title, group.titles, members[(kind, ref)], count) for count in range(CARD_TITLES, -1, -1)]
-            blocks.append(_Block(group.section, lines[0], members[(kind, ref)], [], [line for line in lines[1:] if line != lines[0]]))
+            elements = members[(kind, ref)]
+            lines = [_card_line(title, group.titles, elements, count) for count in range(CARD_TITLES, -1, -1)]
+            lines.append(_card_line(title, group.titles, elements, 0, repeats=False))
+            blocks.append(_Block(group.section, lines[0], elements, [], list(dict.fromkeys(lines))))
         else:
             section = sections.get(ref) if ref is not None else None
             title = section.title if section and section.title else "Other"
@@ -377,29 +381,40 @@ def _blocks(page: Page, elements: list[Element]) -> list[_Block]:
 
 
 def _fit(blocks: list[_Block], budget: int) -> list[_Block]:
-    """The blocks that fit in ``budget`` bytes, in their order. Blocks with
-    numbered controls come first, nearest the zone first, up to the first
-    that doesn't fit. The others share what is left: a card group's line is
-    cut to fit, any other block that doesn't fit is left out."""
+    """The blocks that fit in ``budget`` bytes, in their order. Each card
+    group first holds its count line, so the model learns that more results
+    follow. Blocks with numbered controls come next, nearest the zone first,
+    up to the first that doesn't fit. What is left goes, nearest first, to
+    longer card lines and to the other blocks that fit whole."""
     kept: set[int] = set()
     used = 0
+
+    def cost(line: str) -> int:
+        return len(line.encode()) + 1
+
+    for index, block in enumerate(blocks):
+        if block.lines and used + cost(block.lines[-1]) <= budget:
+            block.line = block.lines[-1]
+            kept.add(index)
+            used += cost(block.line)
     for index, block in enumerate(blocks):
         if not block.numbered:
             continue
-        cost = len(block.line.encode()) + 1
-        if used + cost > budget:
+        if used + cost(block.line) > budget:
             break
         kept.add(index)
-        used += cost
+        used += cost(block.line)
     for index, block in enumerate(blocks):
         if block.numbered:
             continue
-        line = next((line for line in [block.line, *block.shorter] if used + len(line.encode()) + 1 <= budget), None)
+        held = cost(block.line) if index in kept else 0
+        candidates = block.lines or [block.line]
+        line = next((line for line in candidates if used - held + cost(line) <= budget), None)
         if line is None:
             continue
+        used += cost(line) - held
         block.line = line
         kept.add(index)
-        used += len(line.encode()) + 1
     return [block for index, block in enumerate(blocks) if index in kept]
 
 

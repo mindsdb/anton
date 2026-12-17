@@ -628,6 +628,14 @@ def test_format_page_gives_the_summary_budget_to_filter_groups_first_and_cuts_th
     assert sum(len(line.encode()) + 1 for line in below.split("\n")[1:]) <= 1300
 
 
+def test_format_page_keeps_the_count_of_the_cards_below_when_filter_groups_fill_the_summary_budget(monkeypatch):
+    monkeypatch.setattr(page_module, "PERIPHERY_BYTES", 1000)
+    below = _block(format_page(model(results_page())), "Below (")
+    assert "  Результаты поиска: 20 cards" in below.split("\n")
+    assert "  Удобства в номере: [236]" in below
+    assert sum(len(line.encode()) + 1 for line in below.split("\n")[1:]) <= 1000
+
+
 def test_format_page_lists_a_screen_over_the_detail_budget_in_full_and_no_more():
     page = results_page()
     screen_lines = [f'[{n}] link "Ссылка на карточку отеля номер {n} в центре"' for n in range(1, 81)]
