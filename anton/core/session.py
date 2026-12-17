@@ -6653,7 +6653,7 @@ class ChatSession:
                 if kind == "result" and payload.reason in UNANSWERED_QUESTION_REASONS:
                     # Latch before cleanup or result bookkeeping can raise and
                     # send the outer turn into automatic recovery.
-                    self._unanswered_question = unanswered_question_line(tc.input, payload.reason)
+                    self._unanswered_question = unanswered_question_line(payload.question, payload.reason)
                 yield item
         finally:
             # Same-task close, so the inner `finally` cancels the dispatch on

@@ -550,6 +550,10 @@ async def generate(
             if result is None:
                 fast_static.reset_discovery(state)
                 result = await run(state, entry=entry)
+        elif state.unanswered_question:
+            # Asked by `prepare`, before anything was written: the repeat call
+            # carrying the answer starts over.
+            result = {"status": "question_unanswered", "unanswered_question": state.unanswered_question}
         else:
             result = await run(state, entry=entry)
     except BaseException as exc:
@@ -618,7 +622,7 @@ def _record_page_check(session, *, state, result: "dict | str | BrowserCheckFail
         if turn_pages is not None:
             turn_pages.record({key: result.comparison} if result.comparison is not None else {}, edited={key})
         return
-    if isinstance(result, dict) and result.get("status") in ("cancelled", "needs_confirmation"):
+    if isinstance(result, dict) and result.get("status") in ("cancelled", "needs_confirmation", "question_unanswered"):
         return
     wrote_page = any(name.endswith(".html") for name in state.files_written)
     if state.browser_status is None and not wrote_page:
