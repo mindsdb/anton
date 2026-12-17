@@ -786,6 +786,38 @@ def _is_search(el: Element | None) -> bool:
     return _is_text_entry(el) and (el.role == "searchbox" or re.match(r"search\b", el.name, re.IGNORECASE) is not None)
 
 
+STALE_SUGGESTIONS = "Suggestions did not update; wait or type again before picking one."
+
+
+def _shown_options(page: Page) -> list[str]:
+    return [el.name for el in page.elements if el.role == "option" and not el.offscreen]
+
+
+def _types_into_suggestions(body: dict, before: Page) -> bool:
+    """Whether ``body`` types into a field that offers suggestions to pick
+    from: a combobox, or any field typed while the page shows options."""
+    if body.get("action") != "type" or body.get("submit") is True:
+        return False
+    element = _element(before, body.get("element"))
+    return element is not None and (element.role == "combobox" or bool(_shown_options(before)))
+
+
+def _stale_suggestions(body: dict, before: Page, after: Page) -> bool:
+    """Whether the options shown after the typing are the ones from before it,
+    or none of them holds a word typed: a site can keep showing its popular
+    places until its answer for the text comes."""
+    if not _types_into_suggestions(body, before):
+        return False
+    options = _shown_options(after)
+    if not options:
+        return False
+    if options == _shown_options(before):
+        return True
+    words = re.findall(r"\w+", _folded(str(body.get("text", ""))).casefold())
+    names = [_folded(name).casefold() for name in options]
+    return bool(words) and not any(word in name for word in words for name in names)
+
+
 def _folded(name: str) -> str:
     """A name as the commit list matches it, as the pod folds it: composed
     ("löschen" typed as o and a combining umlaut), compatibility forms folded
@@ -1285,7 +1317,8 @@ async def _do_act(session: "ChatSession", tc_input: dict) -> str | ToolOutcome:
             return await _after_tab_change(session, f"Done: {_describe(body)}. It opened new tab {tab.id}{where}, which is the active tab now.")
     page = result.page or await state.client.page(session_id=state.session_id)
     checked = await _unless_human_check(session, page)
-    return f"Done: {_describe(body)}.{_scrolled_to(current, body)}\n\n{checked or _show(state, page)}"
+    stale = f" {STALE_SUGGESTIONS}" if _stale_suggestions(body, current, page) else ""
+    return f"Done: {_describe(body)}.{_scrolled_to(current, body)}{stale}\n\n{checked or _show(state, page)}"
 
 
 def _step_alias(action: str) -> Callable[["ChatSession", dict], Awaitable[str | ToolOutcome]]:
@@ -1791,7 +1824,7 @@ async def _do_run(session: "ChatSession", tc_input: dict) -> str:
             if refusal is not None:
                 return _handback(state, f"Paused before {_describe(body)}. {refusal.content}", taken, page)
 
-            before = signature(page)
+            seen = page
             result = await _send_step(session, state=state, body={**body, "include_page": True}, page=page)
             if isinstance(result, ToolOutcome):
                 return _handback(state, f"Paused at {_describe(body)}. {result.content}", taken, page)
@@ -1799,7 +1832,14 @@ async def _do_run(session: "ChatSession", tc_input: dict) -> str:
             taken.append(_describe(body))
             state.steps.append(_describe(body, typed=False))
             page = result.page or await state.client.page(session_id=state.session_id)
-            stalls = stalls + 1 if signature(page) == before else 0
+            if _types_into_suggestions(body, seen):
+                # Jev can't tell a fresh suggestion from a stale one; the model picks.
+                stale = f" {STALE_SUGGESTIONS}" if _stale_suggestions(body, seen, page) else ""
+                return _handback(
+                    state, f"Typed into a field with suggestions; pick one by clicking its option with action=act.{stale}",
+                    taken, page,
+                )
+            stalls = stalls + 1 if signature(page) == signature(seen) else 0
             if stalls >= MAX_STALLS:
                 return _handback(state, "The last steps changed nothing on the page; take over with action=act.", taken, page)
 

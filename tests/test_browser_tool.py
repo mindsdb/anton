@@ -1205,6 +1205,41 @@ async def test_a_step_that_opens_a_tab_switches_to_it_and_says_so(step):
     assert [t["id"] for t in host.tabs] == ["t1", "t2"]
 
 
+def _suggestions_page(field_role: str, options: list[str]) -> dict:
+    field = {"id": 1, "role": field_role, "name": "Where are you going?"}
+    shown = [{"id": 10 + i, "role": "option", "name": name} for i, name in enumerate(options)]
+    return {"url": "https://stays.example/", "title": "Stays", "elements": [field, *shown], "text": ""}
+
+
+@pytest.mark.parametrize(("before", "after", "stale"), [
+    # Popular places the site showed on focus, still there after the typing.
+    (_suggestions_page("combobox", []), _suggestions_page("combobox", ["Yerevan Armenia", "Rome Italy"]), True),
+    (_suggestions_page("combobox", []), _suggestions_page("combobox", ["Naples Campania, Italy"]), False),
+    (_suggestions_page("combobox", []), _suggestions_page("combobox", ["NAPLES International Airport"]), False),
+    (_suggestions_page("textbox", ["Paris", "Lyon"]), _suggestions_page("textbox", ["Paris", "Lyon"]), True),
+    (_suggestions_page("combobox", []), _suggestions_page("combobox", []), False),
+    # A field with no suggestions says nothing about options elsewhere.
+    (_suggestions_page("textbox", []), _suggestions_page("textbox", ["Yerevan Armenia"]), False),
+])
+async def test_a_type_into_a_field_with_suggestions_says_when_they_did_not_update(before, after, stale):
+    session = make_session(FakeHost(pages=[before, after]))
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "type", "element": 1, "text": "Naples"}})
+    assert result.ok
+    assert (browser_tool.STALE_SUGGESTIONS in result.content) is stale
+
+
+async def test_run_hands_back_after_typing_into_a_field_with_suggestions(fake_jev):
+    before = _suggestions_page("combobox", [])
+    after = _suggestions_page("combobox", ["Yerevan Armenia"])
+    host = FakeHost(pages=[before, after])
+    session = make_session(host)
+    fake_jev.queue += [jev_answers("type", target="e1", input_key="city"), jev_answers("click", target="e10")]
+    result = await browser_tool.handle_browser(session, {"action": "run", "goal": "find stays in Naples", "inputs": {"city": "Naples"}})
+    assert "Typed into a field with suggestions; pick one by clicking its option with action=act." in result.content
+    assert browser_tool.STALE_SUGGESTIONS in result.content
+    assert host.posted("/action") == [{"action": "type", "element": 1, "text": "Naples", "include_page": True}]
+
+
 async def test_a_click_on_an_element_below_the_screen_says_the_page_scrolled_to_it():
     page = results_page(screen_links=3, cards=0)
     host = FakeHost(pages=[page, page])
