@@ -1194,11 +1194,12 @@ HOTEL_PAGE = {"url": "https://hotels.example/hotel/sol", "title": "Hotel Sol", "
 @pytest.mark.parametrize("step", [{"action": "click", "element": 2}, {"action": "press", "element": 1, "key": "Enter"}])
 async def test_a_step_that_opens_a_tab_switches_to_it_and_says_so(step):
     host = FakeHost(pages=[PAGE, PAGE, HOTEL_PAGE])
-    host.opens_tab = {"id": "t2", "url": HOTEL_PAGE["url"], "title": "Hotel Sol"}
+    host.opens_tab = {"id": "t2", "url": HOTEL_PAGE["url"] + "?checkin=2027-04-01&label=mkt123#photos", "title": "Hotel Sol"}
     session = make_session(host)
     result = await browser_tool.handle_browser(session, {"action": "act", "step": step})
     assert result.ok
-    assert "It opened new tab t2: https://hotels.example/hotel/sol, which is the active tab now." in result.content
+    # Host and path only: the page read below has the full address.
+    assert "It opened new tab t2: hotels.example/hotel/sol, which is the active tab now." in result.content
     assert '[1] button "Reserve"' in result.content and "Changes since" not in result.content
     assert ("POST", "/sessions/t-1/tabs/t2/activate") in [(m, p) for m, p, _, _ in host.calls]
     assert [t["id"] for t in host.tabs] == ["t1", "t2"]

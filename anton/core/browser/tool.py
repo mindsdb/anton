@@ -1281,7 +1281,7 @@ async def _do_act(session: "ChatSession", tc_input: dict) -> str | ToolOutcome:
         if opened:
             tab = opened[-1]
             await state.client.activate_tab(session_id=state.session_id, tab_id=tab.id)
-            where = f": {tab.url}" if tab.url and tab.url != "about:blank" else ""
+            where = f": {_host_and_path(tab.url)}" if tab.url and tab.url != "about:blank" else ""
             return await _after_tab_change(session, f"Done: {_describe(body)}. It opened new tab {tab.id}{where}, which is the active tab now.")
     page = result.page or await state.client.page(session_id=state.session_id)
     checked = await _unless_human_check(session, page)
@@ -1812,6 +1812,13 @@ async def _do_run(session: "ChatSession", tc_input: dict) -> str:
 
 
 # ── tabs ───────────────────────────────────────────────────────────────────
+
+
+def _host_and_path(url: str) -> str:
+    """``www.booking.com/hotel/it/sol.html`` for a new tab's address: its
+    query can run to hundreds of characters, and the page read has it all."""
+    parsed = urlparse(url)
+    return f"{parsed.netloc}{parsed.path}" if parsed.netloc else url
 
 
 def _tab_line(tab: Tab) -> str:
