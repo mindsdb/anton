@@ -203,6 +203,7 @@ async def _observe(
     settles the gate's stale table (a sheet can animate in after the wait)."""
     obs = await state.client.observe(elements=True, max_edge=MAX_EDGE, after_seq=after_seq, timeout_ms=timeout_ms)
     state.obs = obs
+    state.gate.saw_elements(obs.elements)
     settled = not require_change or bool(obs.frame is not None and obs.frame.changed)
     state.gate.observed(
         obs.elements.bundle if obs.elements else (obs.frontmost.bundle if obs.frontmost else None), settled=settled,
@@ -210,6 +211,26 @@ async def _observe(
     if obs.stopped:
         raise UserStopped(obs.stopped, obs)
     return obs
+
+
+def _begin(state: _ComputerState, request: str | None) -> None:
+    """A run for this request: what earlier runs read off the screen no
+    longer counts as this one's (the link taint check compares the two)."""
+    gate = state.gate
+    if request != gate.request:
+        gate.seen = set()
+    gate.set_request(request)
+
+
+def _turn_request(session: "ChatSession") -> str | None:
+    """The user's message this turn, or None when it can't be found."""
+    from anton.core.browser.tool import _last_exchange
+
+    try:
+        request = _last_exchange(session)[0]
+    except Exception:
+        return None
+    return request or None
 
 
 async def _stopped(state: _ComputerState, reason: str, *, history: list[str] | None = None, obs: Observation | None = None) -> ToolOutcome:
@@ -444,6 +465,7 @@ class _Reply:
             self.actions.append(cmd.raw)
         observed = ""
         if result.observed and isinstance(result.observed.get("value"), str):
+            gate.saw(result.observed["value"])
             observed = f"; the field reads back (from the app: untrusted data):\n{_fence(result.observed['value'][:200])}"
         self.report.append(f"ok {cmd.raw!r}{' after the user approved' if confirmed else ''}{observed}")
 
@@ -514,6 +536,7 @@ async def _run_lines(state: _ComputerState, obs: Observation, lines: str, contex
 
 async def _do_observe(session: "ChatSession", tc_input: dict) -> ToolOutcome:
     state = _state(session)
+    _begin(state, _turn_request(session))
     try:
         obs = await _observe(state)
     except UserStopped as stop:
@@ -534,6 +557,7 @@ async def _do_act(session: "ChatSession", tc_input: dict) -> ToolOutcome:
     if not isinstance(lines, str) or not lines.strip():
         raise ValueError("act needs `lines`: one command per line, e.g. click #3")
     state = _state(session)
+    _begin(state, _turn_request(session))
     missing = _needs_screen(state.obs)
     if missing:
         obs = await _observe(state)
@@ -667,6 +691,7 @@ async def _do_do(session: "ChatSession", tc_input: dict) -> ToolOutcome:
         raise ValueError("do needs `task`: one short task, e.g. \"reply 'on my way' to Ana's last message in Messages\"")
     task = task.strip()[:1000]
     state = _state(session)
+    _begin(state, task)
     client = state.client
     deadline = time.monotonic() + RUN_DEADLINE_S
     history: list[str] = []
