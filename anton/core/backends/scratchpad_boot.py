@@ -1827,38 +1827,79 @@ from anton.core.backends.wire import (
 # line would corrupt the parent's line-oriented protocol.
 _wire_lock = threading.Lock()
 
-def _capture_fd(fd: int, buf):
+class _CellStream(io.StringIO):
+    """A cell's stdout or stderr. Each write first takes in what programs have
+    already printed, so the cell's own output and theirs keep their order."""
+
+    take_in = None
+
+    def write(self, text):
+        if self.take_in is not None:
+            self.take_in()
+        return super().write(text)
+
+
+def _capture_fd(fd: int, buf: _CellStream):
     """Point `fd` at a new pipe a thread reads into `buf`. Returns a function
     that ends the capture: what is written after it is read and dropped."""
     import codecs
 
     read_fd, write_fd = os.pipe()
+    os.set_blocking(read_fd, False)
     os.dup2(write_fd, fd)
     os.close(write_fd)
     target = [buf]
     decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    lock = threading.RLock()
+    pad_pid = os.getpid()
+    closed = [False]
 
-    def pump() -> None:
-        while True:
+    def read_waiting() -> bool:
+        """Copy what is in the pipe now, up to one pipe's worth. False at its end."""
+        taken = 0
+        while taken < 65536:
             try:
                 data = os.read(read_fd, 65536)
+            except BlockingIOError:
+                return True
             except OSError:
-                break
+                data = b""
+            if target[0] is not None:
+                io.StringIO.write(target[0], decoder.decode(data, not data))
             if not data:
-                break
-            dest = target[0]
-            if dest is not None:
-                dest.write(decoder.decode(data))
-        os.close(read_fd)
+                return False
+            taken += len(data)
+        return True
+
+    def take_in() -> None:
+        # A forked child has a copy of this, and must not read the pad's pipe.
+        if os.getpid() == pad_pid:
+            with lock:
+                if not closed[0]:
+                    read_waiting()
+
+    def pump() -> None:
+        ready = select.poll()
+        ready.register(read_fd, select.POLLIN)
+        more = True
+        while more:
+            ready.poll()
+            with lock:
+                more = read_waiting()
+                if not more:
+                    closed[0] = True
+                    os.close(read_fd)
 
     thread = threading.Thread(target=pump, daemon=True)
     thread.start()
+    buf.take_in = take_in
 
     def end(deadline: float) -> None:
         # The pad's end of the pipe closes here. The thread then reads to the
         # end, unless a program the cell left running still holds the pipe.
         os.dup2(_null_out, fd)
         thread.join(max(0.0, deadline - time.monotonic()))
+        buf.take_in = None
         target[0] = None
 
     return end
@@ -1869,6 +1910,7 @@ def _capture_fd(fd: int, buf):
 # its output, and the host's pipe moves to a descriptor no child inherits.
 _capture_fds = sys.platform != "win32"
 if _capture_fds:
+    import select
     import time
 
     sys.stdout.flush()
@@ -2275,8 +2317,8 @@ while True:
         _hb_thread.start()
     try:
         _cwd_before = os.getcwd()
-        out_buf = io.StringIO()
-        err_buf = io.StringIO()
+        out_buf = _CellStream()
+        err_buf = _CellStream()
         log_buf = io.StringIO()
         # Reset "shipped" BEFORE re-pointing "buf": the heartbeat thread may
         # read between the two assignments, and the worst case must be a

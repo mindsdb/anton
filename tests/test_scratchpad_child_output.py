@@ -56,6 +56,31 @@ async def test_bytes_written_to_the_descriptors_keep_split_characters_whole(tmp_
     assert cell.error is None and "�" not in cell.stdout
 
 
+@posix_only
+async def test_output_that_ends_inside_a_character_shows_that_it_was_cut(tmp_path: Path):
+    (cell,) = await _run(tmp_path, "import os\nos.write(1, b'caf\\xc3')\n")
+    assert cell.stdout == "caf\ufffd"
+
+
+@posix_only
+async def test_a_cells_prints_and_its_programs_output_keep_their_order(tmp_path: Path):
+    (cell,) = await _run(
+        tmp_path, "import os\nfor i in range(300):\n    print('cell', i)\n    os.write(1, b'program %d\\n' % i)\n")
+    assert cell.stdout == "".join(f"cell {i}\nprogram {i}\n" for i in range(300))
+
+
+@posix_only
+async def test_a_forked_child_that_prints_takes_none_of_the_cells_output(tmp_path: Path):
+    (cell,) = await _run(tmp_path, (
+        "import os\nfor i in range(50):\n"
+        "    os.write(1, b'line %d\\n' % i)\n"
+        "    pid = os.fork()\n"
+        "    if pid == 0:\n        print('in the child')\n        os._exit(0)\n"
+        "    os.waitpid(pid, 0)\n"
+    ))
+    assert cell.stdout == "".join(f"line {i}\n" for i in range(50))
+
+
 async def test_a_child_that_floods_stderr_does_not_block_the_cell(tmp_path: Path):
     child = "import sys; sys.stderr.write('x' * 2_000_000); print('child done')"
     flood, after = await _run(
