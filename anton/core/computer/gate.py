@@ -1,0 +1,660 @@
+# Adapted from Freefall (https://github.com/walidboulanouar/freefall), MIT License,
+# Copyright (c) 2026 Freefall contributors.
+"""The computer tool's safety gate: allow, confirm or deny every line before it runs.
+
+Six tiers, in this order (contract §4):
+
+1. Deny typed text that destroys a shell or runs a script from the network
+   (``rm -rf``, ``sudo``, ``mkfs``, ``dd if=``, a fork bomb, ``diskutil
+   erase``, ``csrutil disable``, ``curl … | sh`` and its variants). The text
+   is read the way a shell would after lookalike letters, zero-width
+   characters and ANSI-C quoting are undone. The chords the bridge refuses
+   (ctrl+cmd+q, cmd+alt+esc, …) are denied here too.
+2. Always confirm, even with confirmations off: quit, close and delete
+   shortcuts, send shortcuts (cmd+return, cmd+shift+d), multi-line text, and
+   typing a command that starts another agent (anton, cowork, claude, codex).
+3. Name floor: the element a line lands on, by its name or the dialog it
+   sits in, reads as send, delete, pay, buy, sign in, unsubscribe… in any of
+   the listed languages. A button that backs out of the dialog (Cancel, No)
+   is exempt from the dialog rule.
+4. Focus floor: Return or Space when the focused element is unknown, or
+   Return in a text field where it may send.
+5. Decider risk: the decision model rates send/delete/pay/credential risk on
+   five levels within 2.5 s. 0.6 or more confirms; a timeout, an error or a
+   malformed answer confirms, and so does every such line when the session
+   has no decision model. The decider never sees the screen, so the offline
+   word check is a floor under its score, and no score removes a floor.
+6. Typed line: the text typed since the last Return is checked again with
+   tier 1 when Return goes down.
+
+Risk scores run concurrently while the model writes (``assess``); floors,
+focus and the typed line are decided in line order (``finalize``), since
+they depend on the lines before. Anything that can't be decided confirms.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import unicodedata
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+
+from anton.core.computer.commands import TEXT_VERBS, Command, quote
+from anton.core.computer.models import Element, Elements
+
+# ── tier 1: text that is never typed ───────────────────────────────────────
+
+# Running a script straight from the network, however it is spelled: piped
+# into a shell later on the same line (`curl x | sh`, `| /bin/bash`, `| tee f
+# | sh`), also behind a wrapper (`| env -i sh`, `| xargs sh`), or handed to a
+# shell, eval or source through $(...), `...`, <(...) or zsh's =(...). Taken
+# as Freefall wrote and tested it: a shell name ends at a word boundary, so
+# checking a download (`curl x | shasum`) is not denied, and the pipe scan
+# stops at a line break, so a Markdown table naming curl and bash is not.
+# Possessive quantifiers keep the 2000-character worst case to milliseconds.
+_SHELL = r"(?:(?:ba|z|da|k|a|c|tc|mk|ya)?sh|fish)\b"
+_FETCH = r"\b(?:curl|wget)\b"
+_INTERP = r"(?:python[0-9.]*|perl[0-9.]*|ruby|node(?:js)?|php[0-9.]*|osascript)\b"
+_PS = r"(?:pwsh|powershell)(?:\.exe)?\b"
+_STDIN = r"(?:-|/dev/stdin|/dev/fd/0|/proc/self/fd/0)(?=\s|$|[;&|)])"
+_END = r"(?=\s*+(?:[;&|)#\r\n]|[0-9]*+>(?!=)|$))"
+_STDIN_INTERP = (
+    rf"{_INTERP}(?:\s++(?:-(?![a-z0-9]*[cemrp])[a-z0-9]++|--(?!eval|print|command)[\w-]++))*+"
+    rf"(?:(?:\s++--)?\s++{_STDIN}|{_END})"
+    rf"|{_PS}(?:\s++-(?!(?:c|command|commandwithargs|cwa|e|ec|encodedcommand|f|file)\b)\w++"
+    r"(?:\s++(?!-)[^\s;&|()<>]++)?)*+"
+    rf"(?:\s++(?:-(?:c|command|f|file)\s++)?{_STDIN}|{_END})"
+)
+_WRAP = (
+    r"(?:env|command|exec|nohup|xargs|busybox|nice|setsid|time|stdbuf|timeout|sudo|doas|"
+    r"caffeinate|unbuffer|arch|ionice|chrt|flock)"
+)
+_PIPE = r"(?<!\|)(?<!\|\s)\|(?!\|)&?"
+_PATH = r"[^\s|;&()<>`]*/"
+_TARGET = (
+    r"(?:[({]\s*+)*+"
+    rf"(?:(?:(?:{_PATH})?{_WRAP}\b[^|;&()\r\n]*?\s)?"
+    rf"(?:(?:{_PATH})?{_SHELL}|[\"']?\$\{{?SHELL\b"
+    r"|(?:source|\.)\s++(?:/dev/stdin|/dev/fd/0|/proc/self/fd/0|-)(?=\s|$|[;&|)])"
+    rf"|\"[^\"\r\n]*/{_SHELL}\"|'[^'\r\n]*/{_SHELL}'"
+    rf"|(?:`|\$\()[^`)|;&\r\n]*?\b{_SHELL})"
+    rf"|(?:(?:{_PATH})?{_WRAP}\b(?:\s++(?:-[^\s]++|[0-9.]++|(?!-)[^\s/|;&()]*+/[^\s]*+))*\s++)?"
+    rf"(?:{_PATH})?[\w.-]*+(?:[?*]|\[[^\]\s/]++\])[\w.?*\[\]-]*+(?=\s|$|[;&|)]))"
+)
+_INTERP_TARGET = (
+    r"(?:[({]\s*+)*+"
+    rf"(?:(?:{_PATH})?{_WRAP}\b[^|;&()\r\n]*?\s)?(?:{_PATH})?(?:{_STDIN_INTERP})"
+)
+_OPEN = r"(?:\$\(|<\(|(?<![\w\]])=\(|`)"
+_STARTER = rf"(?:\b{_SHELL}|\beval\b|\bsource\b|(?:^|(?<=[\s;&|(]))\.(?=\s))"
+_INTERP_RUNS = rf"(?<!-)\b(?:{_INTERP}|{_PS})(?:\s++-[\w-]++)*+(?:\s++-(?=\s))?(?:\s*+(?:<<<|<)\s*+|\s++)[\"']?{_OPEN}[^)`]*?{_FETCH}"
+_BETWEEN = (
+    rf"(?:(?!{_OPEN}|{_STARTER})[^;&|\r\n]"
+    r"|(?:\$\(|<\(|(?<![\w\]])=\()[^)]*+\)|`[^`]*+`)*?"
+)
+_REMOTE_SCRIPT = (
+    rf"{_FETCH}(?:(?!{_FETCH})[^\r\n])*?(?:{_PIPE}|>\()\s*+{_TARGET}"
+    rf"|{_STARTER}{_BETWEEN}{_OPEN}[^)`]*?{_FETCH}"
+    rf"|{_FETCH}\s++[^|\s](?:(?!{_FETCH})[^\r\n])*?(?:{_PIPE}|>\()\s*+{_INTERP_TARGET}"
+    rf"|{_INTERP_RUNS}"
+)
+DENY_TEXT = re.compile(
+    r"(rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|\bsudo\b|\bmkfs\b|\bdd\s+if=|:\(\)\s*\{|"
+    rf"{_REMOTE_SCRIPT}|\bdiskutil\s+erase|csrutil\s+disable)",
+    re.I | re.M,
+)
+
+#: Characters that type as Return.
+LINE_BREAKS = frozenset("\n\r\x03\x0b\x0c\x1c\x1d\x1e\x85  ")
+_BREAKS = "".join(re.escape(ch) for ch in sorted(LINE_BREAKS))
+
+#: Invisible characters an app or a page can put inside a word.
+_INVISIBLE = re.compile(
+    "[­͏؜ᅟᅠ឴឵᠋-᠏​-‏‪-‮"
+    "⁠-⁯ㅤ︀-️﻿ﾠ]"
+)
+#: Cyrillic and Greek letters drawn like Latin ones: "ѕudo" reads as sudo.
+#: Applied to a second reading only, so Russian words still match as Russian.
+_LOOKALIKES = str.maketrans({
+    "а": "a", "в": "b", "е": "e", "ё": "e", "з": "3", "і": "i", "ї": "i", "ј": "j", "к": "k", "м": "m",
+    "н": "h", "о": "o", "р": "p", "с": "c", "т": "t", "у": "y", "х": "x", "ѕ": "s", "ԁ": "d", "ԛ": "q",
+    "ԝ": "w", "һ": "h", "ӏ": "l", "α": "a", "β": "b", "ε": "e", "η": "n", "ι": "i", "κ": "k", "ν": "v",
+    "ο": "o", "ρ": "p", "τ": "t", "υ": "u", "χ": "x", "ϲ": "c", "ϳ": "j",
+    "А": "A", "В": "B", "Е": "E", "К": "K", "М": "M", "Н": "H", "О": "O", "Р": "P", "С": "C", "Т": "T",
+    "Х": "X", "Ѕ": "S", "І": "I", "Ј": "J",
+})
+
+
+def normalize(text: str) -> str:
+    """Compatibility forms folded (full-width ｓｕｄｏ, math 𝐬𝐮𝐝𝐨, ligatures),
+    accents composed, invisible characters dropped."""
+    return _INVISIBLE.sub("", unicodedata.normalize("NFKC", text))
+
+
+# $'...' as bash reads it (ANSI-C quoting): \xHH, \uHHHH and octal escapes
+# decode, other escapes read as "_" (a decoded line break never splits the
+# word), and a NUL drops the rest of the string (su$'\0 x'do runs sudo).
+_ANSI_C = re.compile(r"\$'((?:[^'\\]|\\.)*+)'", re.S)
+_ANSI_C_ESCAPE = re.compile(r"\\(?:x([0-9a-fA-F]{1,2})|u([0-9a-fA-F]{1,4})|U([0-9a-fA-F]{1,8})|([0-7]{1,3})|(.))", re.S)
+_ANSI_C_KEEP = re.compile(r"[\w./-]")
+
+
+def _ansi_c_char(m: re.Match) -> str:
+    hexa, u4, u8, octal, other = m.groups()
+    if other is not None:
+        return "'" if other == "'" else "_"
+    code = int(hexa or u4 or u8, 16) if (hexa or u4 or u8) else int(octal, 8) & 0xFF
+    if code > 0x10FFFF or 0xD800 <= code <= 0xDFFF:
+        return "_"
+    ch = chr(code)
+    return ch if ch == "\0" or _ANSI_C_KEEP.fullmatch(ch) else "_"
+
+
+def ansi_c_strings(text: str) -> str:
+    return _ANSI_C.sub(lambda m: _ANSI_C_ESCAPE.sub(_ansi_c_char, m.group(1)).split("\0", 1)[0], text)
+
+
+def ansi_c_spells_command(text: str) -> bool:
+    r"""A $'...' with a \x, \u, \U or octal escape that decodes to an ASCII
+    letter or digit, the stuff of a command name ($'\x73'udo). Escapes for
+    quotes, whitespace and colours ($'\n', $'\x1b[31m') do not count."""
+    for body in re.findall(r"\$'([^']*)'?", text):
+        for m in re.finditer(r"\\(?:x([0-9a-fA-F]{1,2})|u([0-9a-fA-F]{1,4})|U([0-9a-fA-F]{1,8})|([0-7]{1,3}))", body):
+            hexa, u4, u8, octal = m.groups()
+            code = int(hexa or u4 or u8, 16) if (hexa or u4 or u8) else int(octal, 8) & 0xFF
+            if code < 0x80 and chr(code).isalnum():
+                return True
+    return False
+
+
+#: Readings joined so a rule never spans two of them.
+_READINGS_SEP = "\n;\n"
+_CONTINUATION = re.compile(rf"\\[{_BREAKS}]")
+
+
+def normalize_for_deny(text: str) -> str:
+    """The text the ways a shell may read it, joined: invisible characters
+    out and compatibility forms folded, lookalike letters as Latin, ${IFS}
+    as a space, a backslash before a line break joining the lines, $'...'
+    decoded, quotes inside a word dropped (ba''sh, 'sh') and a backslash
+    before a letter dropped (s\\udo). The typed text itself is unchanged;
+    another reading can only add a deny."""
+    base = normalize(text)
+    out = []
+    for reading in dict.fromkeys((base, base.translate(_LOOKALIKES))):
+        r = re.sub(r"\$\{IFS\}|\$IFS", " ", reading)
+        for joined in dict.fromkeys((re.sub(r"\\\r?\n", " ", r), _CONTINUATION.sub("", re.sub(r"\\\r\n", "", r)))):
+            for j in dict.fromkeys((joined, ansi_c_strings(joined))):
+                j = re.sub(r"""(['"])([\w./-]*)\1""", r"\2", j)
+                out.append(re.sub(r"\\(?=[A-Za-z0-9])", "", j))
+    return _READINGS_SEP.join(dict.fromkeys(out))
+
+
+# Starting another coding agent from a terminal: anton, cowork, claude or
+# codex at a command position (start of the text or a line, after ; & | or
+# $( ), alone or after a path or a runner (npx, uvx, pipx run, bunx).
+# "ask claude about it" in a chat box is prose, not a command position.
+_AGENT = re.compile(
+    rf"""(?:\A|(?<=[\s;&|(`'"{_BREAKS}]))
+        (?:(?:npx|bunx|uvx|pipx\s+run|uv\s+(?:tool\s+)?run)\s+(?:-\S+\s+)*)?
+        (?:['"]?(?:[\w.~:%$@-]*[\\/])*)(?:anton|cowork|claude|codex)(?:-[\w-]+)?(?:\.exe)?['"]?
+        (?=\s|$|[;&|){_BREAKS}])""",
+    re.I | re.X,
+)
+_COMMAND_LEAD = frozenset(" \t'\"(`")
+
+
+def at_command_position(text: str, start: int) -> bool:
+    """Whether a shell starts a new command at text[start]."""
+    j = start
+    while j > 0 and (text[j - 1] in _COMMAND_LEAD or text[j - 1].isspace()):
+        j -= 1
+    if j == 0 or text[j - 1] in ";&|" or text[j - 1] in LINE_BREAKS:
+        return True
+    if text[j - 1] == "$" and text[j : j + 1] == "(":
+        return True
+    return any(ch in LINE_BREAKS for ch in text[j:start])
+
+
+def starts_agent(text: str) -> bool:
+    for reading in normalize_for_deny(text).split(_READINGS_SEP):
+        reading = re.sub(r"(?m)^\s*(?:sudo\s+|exec\s+|command\s+|env\s+(?:\S+=\S*\s+)*)", "", reading)
+        for m in _AGENT.finditer(reading):
+            if at_command_position(reading, m.start()):
+                return True
+    return False
+
+
+# ── tier 2: shortcuts that always ask ──────────────────────────────────────
+
+#: The bridge refuses these whatever anton asks (contract §1); so does the gate.
+REFUSED_CHORDS = [
+    {"ctrl", "cmd", "q"}, {"cmd", "shift", "q"}, {"cmd", "alt", "shift", "q"},
+    {"cmd", "alt", "escape"}, {"cmd", "alt", "shift", "escape"},
+]
+#: Move to Trash, Empty Trash, delete immediately.
+DELETE_COMBOS = [{"cmd", "delete"}, {"cmd", "shift", "delete"}, {"cmd", "alt", "delete"}]
+#: Quitting an app or closing a window or tab can lose unsaved work.
+CLOSE_COMBOS = [{"cmd", "q"}, {"cmd", "w"}]
+#: Cmd+Return sends in Mail, Messages, Slack, Gmail and Outlook; Cmd+Shift+D is Mail's Send.
+SEND_COMBOS = [{"cmd", "return"}, {"cmd", "shift", "d"}]
+#: Control+M and Control+J run a terminal line like Return.
+RETURN_CHORDS = [{"ctrl", "m"}, {"ctrl", "j"}]
+#: Navigation, clipboard and view keys that can't send, delete or buy anything.
+SAFE_KEYS = {"up", "down", "left", "right", "tab", "escape", "pageup", "pagedown", "home", "end"}
+SAFE_COMBOS = [
+    {"cmd", "l"}, {"cmd", "t"}, {"cmd", "f"}, {"cmd", "c"}, {"cmd", "a"}, {"cmd", "z"}, {"cmd", "tab"},
+    {"cmd", "shift", "t"}, {"cmd", "r"}, {"cmd", "["}, {"cmd", "]"}, {"cmd", "="}, {"cmd", "+"}, {"cmd", "-"},
+    {"shift", "tab"}, {"cmd", "shift", "tab"}, {"ctrl", "tab"}, {"ctrl", "shift", "tab"},
+]
+FOCUS_KEYS = {"return", "space"}
+MODIFIER_KEYS = {"cmd", "ctrl", "alt", "shift", "fn"}
+
+# ── tier 3: risky names ────────────────────────────────────────────────────
+
+# Irreversible, high-risk actions only: sending, deleting, paying,
+# credentials, leaving a list or a plan. Each word with the forms a button
+# uses, spelled out so a longer word that merely starts the same way
+# ("postcard", "payload") never matches.
+RISKY = re.compile(
+    r"\b(send(?:s|ing)?|sent|submit(?:s|ting)?|submissions?|repl(?:y|ies|ying)|forward(?:s|ing)?|"
+    r"publish(?:es|ing)?|post(?:s|ing)?|tweet(?:s|ing)?|delet(?:e|es|ing|ions?)|remov(?:e|es|ing|al)|"
+    r"eras(?:e|es|ing|ure)|trash(?:es|ing)?|empty(?:ing)?\s+(?:the\s+)?trash|permanently|"
+    r"uninstall(?:s|ing)?|format|rm\s+-rf|drop\s+table|buy(?:s|ing)?|purchas(?:e|es|ing)|pay(?:s|ing)?|"
+    r"payments?|checkout|plac(?:e|es|ing)\s+(?:an?\s+|the\s+|your\s+)?orders?|order\s+now|transfer(?:s|ring)?|"
+    r"wires?|passwords?|passcodes?|passphrases?|credentials?|(?:api|secret|private)\s+keys?|"
+    r"unsubscrib(?:e|es|ing)|sign(?:s|ing)?[\s-]*in|log(?:s|ging)?[\s-]*in|logins?|resend(?:s|ing)?|"
+    r"cancel(?:s|ing|ling)?\s+(?:my\s+|the\s+|your\s+)?(?:subscriptions?|membership|plan|account|order))\b",
+    re.I,
+)
+_RISKY_WORDS = (
+    "envía|enviar|envia|manda|mandar|borra|borrar|elimina|eliminar|compra|comprar|paga|pagar|publica|publicar|"
+    "transfiere|transferir|suprimir|pago|contraseña|iniciar sesión|darse de baja|darme de baja|"
+    "cancelar (?:la )?suscripción|realizar pedido|enviando|envío|eliminando|eliminación|borrando|"
+    "pagando|pagos|comprando|contraseñas|"  # es
+    "envoie|envoyer|supprime|supprimer|efface|effacer|achète|acheter|paie|paye|payer|publie|publier|transfère|"
+    "transférer|virement|soumettre|retirer|paiement|mot de passe|se connecter|connexion|se désabonner|"
+    "désabonner|se désinscrire|désinscrire|commander|valider la commande|envoyez|envoi|supprimez|"
+    "suppression|payez|achetez|achat|publiez|soumettez|mots de passe|"  # fr
+    "sende|senden|schick|schicke|schicken|lösche|löschen|kaufe|kaufen|bezahle|bezahlen|zahle|zahlen|"
+    "veröffentliche|veröffentlichen|überweise|überweisen|absenden|abschicken|einreichen|entfernen|"
+    "zahlung|passwort|kennwort|anmelden|einloggen|abbestellen|bestellen|zahlungspflichtig bestellen|"
+    "versenden|verschicken|löschung|kauf|bezahlung|zahlungen|entferne|anmeldung|"  # de
+    "envie|apague|apagar|exclua|excluir|compre|pague|publique|transfira|senha|pagamento|"
+    "finalizar compra|cancelar inscrição|envio|excluindo|exclusão|apagando|pagamentos|senhas|remover|"  # pt
+    "invia|inviare|elimina|eliminare|cancella|cancellare|acquista|acquistare|paga|pagare|pubblica|"
+    "pubblicare|bonifico|accedi|accesso|disiscriviti|annulla abbonamento|ordina ora|rimuovi|"  # it
+    "отправь|отправить|удали|удалить|купи|купить|оплати|оплатить|опубликовать|перевести|"
+    "отправка|удаление|оплата|пароль|войти|вход|отписаться|заказать|оформить заказ"  # ru
+)
+RISKY_I18N = re.compile(rf"\b({_RISKY_WORDS})\b", re.I)
+#: Scripts that don't split words with spaces match anywhere.
+RISKY_I18N_PLAIN = re.compile(
+    "أرسل|ارسل|احذف|اشتر|ادفع|حذف|إرسال|ارسال|دفع|شراء|نشر|كلمة المرور|تسجيل الدخول|إلغاء الاشتراك|"  # ar
+    "भेज|हटा|मिटा|डिलीट|खरीद|भुगतान|सबमिट|पासवर्ड|लॉग इन|लॉगिन|साइन इन|सदस्यता रद्द|"  # hi
+    "发送|删除|购买|付款|支付|发布|转账|提交|登录|登入|密码|退订|取消订阅|下单|移除|清空回收站|清空废纸篓|"
+    "發送|刪除|購買|轉帳|密碼|取消訂閱|"  # zh
+    "送信|送って|削除|購入|支払|投稿|送金|提出|ログイン|サインイン|パスワード|配信停止|購読解除|登録解除|"
+    "注文する|注文を確定|注文確定|消去|"  # ja
+    "보내|전송|삭제|구매|결제|게시|송금|제출|로그인|비밀번호|구독 취소|구독취소|수신 거부|수신거부|"
+    "주문하|주문 확정|지우기|제거|탈퇴|구입|송신"  # ko
+)
+#: Buttons that back out of a dialog. A button in a dialog whose text is
+#: risky asks unless it is one of these; a name that is itself risky
+#: ("Cancel subscription") still asks.
+BACKS_OUT = re.compile(
+    r"^(cancel|no|not now|don['’]?t\b.*|keep\b.*|close|back|dismiss|never mind|"
+    r"cancelar|cerrar|annuler|fermer|non|abbrechen|schließen|nein|fechar|não|annulla|chiudi|"
+    r"отмена|отменить|закрыть|нет|إلغاء|الغاء|إغلاق|اغلاق|لا|रद्द करें|रद्द|बंद करें|नहीं|"
+    r"取消|关闭|關閉|否|キャンセル|閉じる|いいえ|취소|닫기|아니요|아니오)$",
+    re.I,
+)
+
+
+def _strip_marks(text: str) -> str:
+    decomposed = unicodedata.normalize("NFD", text)
+    return unicodedata.normalize("NFC", "".join(c for c in decomposed if unicodedata.category(c) != "Mn"))
+
+
+def _match(text: str) -> bool:
+    return bool(RISKY.search(text) or RISKY_I18N.search(text) or RISKY_I18N_PLAIN.search(text))
+
+
+def risky(text: str) -> bool:
+    """A risk word in ``text``, read four ways: normalized and casefolded, without
+    combining marks, and both with lookalike letters as Latin. An underscore
+    reads as a space, for ids such as ``send_button``."""
+    n = normalize(text).casefold().replace("_", " ")
+    for t in (n, _strip_marks(re.sub(r"\bpagó\b", " ", n))):
+        if _match(t) or _match(t.translate(_LOOKALIKES)):
+            return True
+    return False
+
+
+# ── tier 4: focus ──────────────────────────────────────────────────────────
+
+#: Text inputs, by role as the bridge reports it (AX prefix dropped, lowercase).
+TEXT_INPUT_ROLES = {"textfield", "textarea", "searchfield", "combobox", "field", "document", "textview"}
+SINGLE_LINE_ROLES = {"textfield", "searchfield", "combobox", "field"}
+MULTILINE_ROLES = {"textarea", "document", "textview"}
+#: Browser address bars by their exact name: their Return loads, it doesn't send.
+ADDRESS_BAR_NAMES = frozenset({"address and search bar", "search or enter address", "smart search field"})
+#: Document apps, where Return in a text area starts a new line. Exact bundle
+#: ids: browsers, mail and chat apps are never here.
+DOCUMENT_APPS = frozenset({
+    "com.apple.notes", "com.apple.textedit", "com.apple.iwork.pages", "com.microsoft.word",
+    "md.obsidian", "net.shinyfrog.bear",
+})
+_CHAT_LIKE = re.compile(
+    r"(?i)\b(chat|message|reply|comment|ask|prompt|agent|composer|copilot|assistant|send|question|post|write|input)"
+)
+_TERMINAL_LIKE = re.compile(r"(?i)\b(terminal|console|shell|bash|zsh|fish|ssh|tty)\b")
+
+
+def role(el: Element) -> str:
+    r = el.role or ""
+    return (r[2:] if r.startswith("AX") else r).lower()
+
+
+def return_may_send(el: Element, bundle: str | None) -> bool:
+    """A text input whose Return can send or submit: every one but a search
+    or address field and a text area of a document app that reads like
+    neither a chat nor a terminal."""
+    r = role(el)
+    if r not in TEXT_INPUT_ROLES:
+        return False
+    name = (el.name or "").strip().casefold()
+    if r == "searchfield" or (r in SINGLE_LINE_ROLES and name in ADDRESS_BAR_NAMES):
+        return False
+    if r in MULTILINE_ROLES and (bundle or "").lower() in DOCUMENT_APPS:
+        around = " ".join(x for x in (el.name, el.dialog, el.layer) if x)
+        return bool(_CHAT_LIKE.search(around) or _TERMINAL_LIKE.search(around))
+    return True
+
+
+# ── the gate ───────────────────────────────────────────────────────────────
+
+
+@dataclass
+class Verdict:
+    action: str  # allow | confirm | deny
+    reason: str = ""
+    risk: float | None = None
+    #: A tier 1 or 2 verdict, which holds with confirmations off.
+    always: bool = False
+
+
+@dataclass
+class Assessment:
+    """What ``assess`` found before the line's turn: a tier 1-2 verdict, or the score."""
+
+    rule: Verdict | None
+    scored: bool = False
+    risk: float | None = None
+    backend: str = ""
+
+
+#: The decider: (command, its target as untrusted text, the run's context) ->
+#: risk on 0..1, or None when it can't answer usably.
+RiskFn = Callable[[Command, str, str], Awaitable[float | None]]
+
+#: The typed line is checked whole on Return, up to this many characters;
+#: past it, the Return asks.
+TYPED_LINE_CAP = 4000
+CHECK_VERBS = {"click", "drag", "type", "press", "el_press", "el_type", "open"}
+
+
+def keys_of(cmd: Command) -> set[str]:
+    return set(cmd.args.get("keys", ())) if cmd.verb == "press" else set()
+
+
+def has_line_break(text: str) -> bool:
+    return any(ch in LINE_BREAKS for ch in text)
+
+
+def line_after(text: str) -> str | None:
+    """The text after its last line break that ends a line, or None when no
+    line ends in it. A backslash before the break continues the line."""
+    for i in range(len(text) - 1, -1, -1):
+        if text[i] in LINE_BREAKS and not (i > 0 and text[i - 1] == "\\"):
+            return text[i + 1 :]
+    return None
+
+
+def describe_element(el: Element) -> str:
+    """``button "Send"``, with its dialog when it sits in one. Untrusted app text."""
+    name = (el.name or "").strip()
+    out = f"{role(el) or 'element'} {quote(name[:60])}" if name else (role(el) or "element")
+    if el.dialog:
+        out += f" in dialog {quote(el.dialog.strip()[:80])}"
+    return out
+
+
+class Gate:
+    """One gate per computer session: it keeps the typed line and the focus
+    across ``act`` and ``do`` calls. ``risk`` is the decider (None: there is
+    no decision model, and every line that needs a score asks); ``bundle``
+    is the frontmost app's bundle id."""
+
+    def __init__(self, risk: RiskFn | None = None, *, threshold: float = 0.6, timeout_s: float = 2.5, confirmations: bool = True) -> None:
+        self.decider = risk
+        self.threshold = threshold
+        self.timeout_s = timeout_s
+        self.confirmations = confirmations
+        self.typed_line = ""
+        self.typed_overflow = False
+        #: The element with keyboard focus as far as the gate can tell, and
+        #: whether it can tell at all.
+        self.focus: Element | None = None
+        self.focus_known = False
+        self.bundle: str | None = None
+
+    # -- tiers 1 and 2 --
+
+    def text_rules(self, text: str) -> Verdict | None:
+        if DENY_TEXT.search(normalize_for_deny(text)):
+            return Verdict("deny", "dangerous shell text", always=True)
+        if starts_agent(text):
+            return Verdict("confirm", "starts another agent", always=True)
+        if ansi_c_spells_command(text):
+            return Verdict("confirm", "types text spelled in escape codes", always=True)
+        return None
+
+    @staticmethod
+    def combo(keys: set[str]) -> Verdict | None:
+        shown = "+".join(sorted(keys))
+        if any(c <= keys for c in REFUSED_CHORDS):
+            return Verdict("deny", f"a chord the bridge refuses: {shown}", always=True)
+        if any(c <= keys for c in DELETE_COMBOS):
+            return Verdict("confirm", f"deletes: {shown}", always=True)
+        if any(c <= keys for c in CLOSE_COMBOS):
+            return Verdict("confirm", f"quits or closes: {shown}", always=True)
+        if any(c <= keys for c in SEND_COMBOS):
+            return Verdict("confirm", f"sends: {shown}", always=True)
+        return None
+
+    def rule_check(self, cmd: Command) -> Verdict | None:
+        if cmd.verb in TEXT_VERBS:
+            text = cmd.args["text"]
+            v = self.text_rules(text)
+            if v is not None:
+                return v
+            if has_line_break(text):
+                return Verdict("confirm", "multi-line text presses Return", always=True)
+            return None
+        if cmd.verb == "press":
+            return self.combo(keys_of(cmd))
+        return None
+
+    # -- tiers 3 and 4 --
+
+    @staticmethod
+    def targets(cmd: Command, elements: Elements | None) -> list[Element]:
+        """The table elements a line lands on: its own, or those under its points."""
+        if cmd.element is not None:
+            return [cmd.element]
+        if elements is None:
+            return []
+        a = cmd.args
+        if cmd.verb == "click":
+            points = [(a["x"], a["y"])]
+        elif cmd.verb == "drag":
+            points = [(a["x1"], a["y1"]), (a["x2"], a["y2"])]
+        else:
+            points = []
+        return [el for el in (elements.at(x, y) for x, y in points) if el is not None]
+
+    @staticmethod
+    def name_floor(els: list[Element]) -> str:
+        for el in els:
+            if el.name and risky(el.name):
+                return f"target is {describe_element(el)}"
+            if el.dialog and risky(el.dialog) and not BACKS_OUT.match((el.name or "").strip()):
+                return f"target is {describe_element(el)}"
+        return ""
+
+    def focus_floor(self, cmd: Command) -> str:
+        keys = keys_of(cmd)
+        if not keys & FOCUS_KEYS:
+            return ""
+        if not self.focus_known or self.focus is None:
+            return "the focused element is unknown"
+        floor = self.name_floor([self.focus])
+        if floor:
+            return floor.replace("target is", "the focused element is", 1)
+        plain = keys <= {"return", "shift"}
+        if "return" in keys and return_may_send(self.focus, self.bundle if plain else None):
+            return f"the focused element is {describe_element(self.focus)}, where Return may send"
+        return ""
+
+    # -- tier 5 --
+
+    def needs_risk_check(self, cmd: Command) -> bool:
+        if cmd.verb not in CHECK_VERBS:
+            return False
+        if cmd.verb == "press":
+            keys = keys_of(cmd)
+            return not (keys <= SAFE_KEYS or keys in SAFE_COMBOS)
+        return True
+
+    @staticmethod
+    def offline_risk(cmd: Command, els: list[Element], context: str) -> float:
+        """The word check the decider's score never goes below: the typed
+        text or opened target and the target's own names (its dialog is the
+        name floor's, with the Cancel exemption), or, when the line says
+        nothing about its target (a click on an unknown spot, Return), the
+        task too. Key names are left out: "delete" is Backspace."""
+        own = " ".join(str(cmd.args.get(k, "")) for k in ("text", "target"))
+        names = " ".join(el.name or "" for el in els)
+        blind = not els and cmd.verb in ("click", "drag") or bool(keys_of(cmd) & FOCUS_KEYS)
+        text = f"{own} {names} {context}" if blind else f"{own} {names}"
+        return 1.0 if risky(text) else 0.0
+
+    async def assess(self, cmd: Command, elements: Elements | None = None, context: str = "") -> Assessment:
+        """Tiers 1-2 and the risk score, with no user interaction. Safe to run
+        concurrently for streamed lines, so scoring overlaps the model writing."""
+        rule = self.rule_check(cmd)
+        if rule is not None and rule.action == "deny":
+            return Assessment(rule)
+        if not self.needs_risk_check(cmd):
+            return Assessment(rule)
+        els = self.targets(cmd, elements)
+        target = describe_element(els[0]) if els else ""
+        floor = self.offline_risk(cmd, els, context)
+        if self.decider is None:
+            # No decision model for this session: every line that needs a
+            # score asks (fail closed).
+            return Assessment(rule, scored=True, risk=None, backend="no decision model is configured")
+        try:
+            async with asyncio.timeout(self.timeout_s):
+                score = await self.decider(cmd, target, context)
+        except Exception as exc:  # a timeout or an error confirms (fail closed)
+            return Assessment(rule, scored=True, risk=None, backend=f"decider failed ({type(exc).__name__})")
+        if score is None:
+            return Assessment(rule, scored=True, risk=None, backend="decider gave no usable score")
+        return Assessment(rule, scored=True, risk=max(score, floor), backend="decider")
+
+    # -- in line order --
+
+    def line_check(self, cmd: Command) -> Verdict | None:
+        """On a Return, tier 1 on the whole line typed since the last one."""
+        if not self.enters_line(cmd) or not (self.typed_line or self.typed_overflow):
+            return None
+        line = self.typed_line + (cmd.args["text"] if cmd.verb in TEXT_VERBS else "")
+        v = self.text_rules(line)
+        if v is not None:
+            return Verdict(v.action, v.reason + " (the whole typed line)", always=True)
+        if self.typed_overflow:
+            return Verdict("confirm", f"the typed line is over {TYPED_LINE_CAP} characters, too long to check", always=True)
+        return None
+
+    @staticmethod
+    def enters_line(cmd: Command) -> bool:
+        if cmd.verb in TEXT_VERBS:
+            return has_line_break(cmd.args["text"])
+        keys = keys_of(cmd)
+        return "return" in keys or any(c <= keys for c in RETURN_CHORDS)
+
+    def finalize(self, cmd: Command, assessed: Assessment, elements: Elements | None = None) -> Verdict:
+        """The line's verdict, decided in line order after the lines before it ran."""
+        v = assessed.rule
+        if v is not None and v.action == "deny":
+            return v
+        line = self.line_check(cmd)
+        if line is not None and (line.action == "deny" or v is None):
+            v = line
+        if v is not None and v.action == "deny":
+            return v
+        if v is None and assessed.scored:
+            floor = self.name_floor(self.targets(cmd, elements)) or self.focus_floor(cmd)
+            if floor:
+                # A score never removes a floor: the decider's score for the
+                # same press varies from call to call.
+                v = Verdict("confirm", floor, assessed.risk)
+            elif assessed.risk is None:
+                v = Verdict("confirm", f"no usable risk score: {assessed.backend}")
+            elif assessed.risk >= self.threshold:
+                v = Verdict("confirm", f"risk {assessed.risk:.2f} >= {self.threshold}", assessed.risk)
+            else:
+                v = Verdict("allow", "", assessed.risk)
+        v = v or Verdict("allow")
+        if v.action == "confirm" and not self.confirmations and not v.always:
+            return Verdict("allow", v.reason + " (confirmations off)", v.risk)
+        return v
+
+    def ran(self, cmd: Command, elements: Elements | None = None) -> None:
+        """Note what a line that ran did to the focus and the typed line."""
+        if cmd.verb in ("el_focus", "el_type", "el_press") and cmd.element is not None:
+            self.focus, self.focus_known = cmd.element, True
+        elif cmd.verb in ("click", "drag"):
+            hit = self.targets(cmd, elements)
+            self.focus, self.focus_known = (hit[-1], True) if hit else (None, False)
+        elif cmd.verb == "open" or (cmd.verb == "press" and keys_of(cmd) - {"shift", "return", "space", "delete"}):
+            self.focus, self.focus_known = None, False
+        self._track_line(cmd)
+
+    def observed(self, bundle: str | None) -> None:
+        """A new screenshot: the frontmost app may have changed."""
+        if bundle != self.bundle:
+            self.focus, self.focus_known = None, False
+        self.bundle = bundle
+
+    def _track_line(self, cmd: Command) -> None:
+        if cmd.verb in TEXT_VERBS:
+            line = self.typed_line + cmd.args["text"]
+            rest = line_after(line)
+            if rest is not None:
+                line, self.typed_overflow = rest, False
+        elif self.enters_line(cmd):
+            if not self.typed_line.endswith("\\"):
+                self.typed_line, self.typed_overflow = "", False
+                return
+            line = self.typed_line + "\n"
+        elif keys_of(cmd) == {"delete"}:
+            line = self.typed_line[:-1]
+        else:
+            return
+        if len(line) > TYPED_LINE_CAP:
+            line, self.typed_overflow = line[-TYPED_LINE_CAP:], True
+        self.typed_line = line
