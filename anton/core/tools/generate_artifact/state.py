@@ -400,6 +400,15 @@ class GenState:
     # The paths staging created (not reused), removed when the page does not keep them (`style.cleanup`).
     style_created: list[str] = field(default_factory=list)
     style_checked: bool = False
+    # The catalog style the page is built in (ENG-5738, `design`): fixed by
+    # the call's `style`, the artifact's stored style or the org's house
+    # style, else chosen by the spec step among `style_choices` (code's
+    # shortlist) or, on the fast path, their first. `page_kind` picks the
+    # style's translation. `brand_logo` is the staged logo's path, or "".
+    style_slug: str = ""
+    style_choices: list[str] = field(default_factory=list)
+    page_kind: str = ""
+    brand_logo: str = ""
     # Where the launched backend answers (fullstack only, set by `run_app`).
     # Reported as the app's entry point: `static/index.html` opened from disk
     # cannot reach its `/api/*`, so the file path is not one.

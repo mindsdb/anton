@@ -10,6 +10,9 @@ from anton.core.artifacts.presentation_guidance import (
     PRESENTATION_GUIDANCE,
     is_presentation_request,
 )
+from anton.core.artifacts.styles import catalog
+from anton.core.artifacts.styles.render import contrast, tokens
+from anton.core.llm.prompt_builder import SESSION_CONTEXT_MARKER
 from anton.core.llm.provider import LLMResponse, StreamComplete
 from anton.core.tools.generate_artifact import component_page, fast_static, observed_data, prompts
 from anton.core.tools.generate_artifact.state import BrowserCheck, GenState
@@ -25,8 +28,8 @@ def test_only_a_deck_build_carries_the_deck_rules_after_the_shared_prefix(tmp_pa
     deck = prompts.build_subagent_system_prompt(tmp_path, presentation=True)
     assert PRESENTATION_GUIDANCE not in page
     assert deck.count(PRESENTATION_GUIDANCE) == 1
-    # Everything before the deck block is the page build's prompt: one cached prefix.
-    assert deck.startswith(page[: page.index("## UI language")].rstrip())
+    # Everything before the deck block is the page build's static prompt: one cached prefix.
+    assert deck.startswith(page.split(SESSION_CONTEXT_MARKER)[0])
     # A fullstack frontend is never a deck.
     assert PRESENTATION_GUIDANCE not in prompts.build_frontend_system_prompt(tmp_path)
 
@@ -44,16 +47,17 @@ def test_a_deck_is_recognised_in_the_request(text, deck):
     assert is_presentation_request(text, None) is deck
 
 
-def test_the_deck_rules_replace_the_app_defaults_and_load_no_unlisted_web_font():
-    # The listed web fonts are WEB FONTS' (test_web_fonts); no other host, @import or @font-face.
-    assert "replace the app defaults (the dark theme, the system sans, cards)" in PRESENTATION_GUIDANCE
+def test_the_deck_takes_its_look_from_the_style_and_loads_no_unlisted_web_font():
+    # The fonts are the STYLE section's (test_web_fonts); no other host, @import or @font-face.
+    assert "replace the app defaults (cards, dense panels)" in PRESENTATION_GUIDANCE
     assert "without the\n  'dark' theme on a light deck" in PRESENTATION_GUIDANCE
+    assert "the STYLE section's deck translation and tokens are the\n  deck's look" in PRESENTATION_GUIDANCE
     for rules in (CRAFT_GUIDANCE, PRESENTATION_GUIDANCE):
         assert not re.search(r"fonts\.(googleapis|gstatic)\.com|@import|@font-face", rules)
-    palettes = [line for line in PRESENTATION_GUIDANCE.splitlines() if line.count("#") >= 5]
-    assert len(palettes) == 11
-    for line in palettes:
-        assert all(re.fullmatch(r"#[0-9a-f]{6}", c) for c in re.findall(r"#\w+", line))
+    # The palettes and pairings are the catalog's now (ENG-5738).
+    assert not re.search(r"#[0-9a-f]{6}", PRESENTATION_GUIDANCE)
+    for gone in ("PALETTES", "TYPE PAIRINGS", "WEB FONT PAIRINGS", "one palette"):
+        assert gone not in PRESENTATION_GUIDANCE, gone
     for must in ("arrow keys", "counter", "full-screen", "URL hash", "@page", "Speaker notes"):
         assert must in PRESENTATION_GUIDANCE, must
 
@@ -147,26 +151,13 @@ def test_a_deck_must_scale_to_the_window_both_ways(page, fits):
     assert not any(e.startswith("A slide must fit") for e in page_check.errors)
 
 
-def _luminance(hex_colour):
-    channels = [int(hex_colour[i:i + 2], 16) / 255 for i in (1, 3, 5)]
-    channels = [c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4 for c in channels]
-    return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2]
-
-
-def _contrast(a, b):
-    la, lb = _luminance(a), _luminance(b)
-    return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
-
-
-def test_every_deck_palette_reads():
-    """Ink, muted text and the text on the accent clear 4.5:1 on their grounds."""
-    palettes = [re.findall(r"#[0-9a-f]{6}", line) for line in PRESENTATION_GUIDANCE.splitlines()]
-    palettes = [p for p in palettes if len(p) == 6]
-    assert palettes
-    for background, surface, ink, muted, accent, on_accent in palettes:
-        assert _contrast(ink, background) >= 4.5
-        assert _contrast(muted, background) >= 4.5
-        assert _contrast(on_accent, accent) >= 4.5
+@pytest.mark.parametrize("slug", catalog.slugs())
+def test_every_style_reads(slug):
+    """Ink clears 4.5:1 on the ground text sits on (the page, or for a desktop
+    style its windows), and the text on the accent 3:1, as on a button."""
+    values = tokens(catalog.get(slug), None)
+    assert max(contrast(values["fg"], values["bg"]), contrast(values["fg"], values["surface"])) >= 4.5
+    assert contrast(values["on-accent"], values["accent"]) >= 3
 
 
 def test_the_deck_rules_are_a_starting_kit_not_a_cage():
@@ -176,14 +167,11 @@ def test_the_deck_rules_are_a_starting_kit_not_a_cage():
     assert "Only MECHANICS and the\n  checks at the end are fixed" in PRESENTATION_GUIDANCE
     for idea in ("asymmetric grids", "counts up", "stroke-dashoffset", "startViewTransition", "feTurbulence"):
         assert idea in PRESENTATION_GUIDANCE, idea
-    pairings = PRESENTATION_GUIDANCE.split("TYPE PAIRINGS", 1)[1].split("Sizes at", 1)[0]
-    for name in ("Editorial", "Classic", "Modern", "Fashion", "Swiss", "Geometric", "Slab", "Technical", "Bold"):
-        assert f"    {name} " in pairings, name
 
 
 # cowork-server's `presentations` skill (cowork/skills_builtin/presentations)
 # has the agent name a palette and a pairing, and says the generator holds
-# the values. Every name it uses must stay defined here.
+# the values. Every name it uses must still lead to a catalog style.
 COWORK_PRESENTATIONS_SKILL_PALETTES = (
     "Sheet and biro", "Frost and slate", "Stone and blueprint",
     "Oxblood and grey", "Charcoal and sage", "Graphite and orange",
@@ -191,15 +179,14 @@ COWORK_PRESENTATIONS_SKILL_PALETTES = (
 COWORK_PRESENTATIONS_SKILL_PAIRINGS = ("Editorial", "Classic", "Modern", "Bold")
 
 
-def test_every_palette_and_pairing_the_cowork_skill_names_is_defined():
-    """Renaming or dropping one leaves the agent asking for a look the
-    generator no longer knows."""
-    palettes = PRESENTATION_GUIDANCE.split("PALETTES", 1)[1].split("TYPE PAIRINGS", 1)[0]
-    pairings = PRESENTATION_GUIDANCE.split("TYPE PAIRINGS", 1)[1].split("Sizes at", 1)[0]
+def test_every_palette_and_pairing_the_cowork_skill_names_maps_to_a_style():
+    """Dropping one would leave the agent asking for a look the generator no
+    longer knows: each old name now picks the nearest catalog style."""
     for name in COWORK_PRESENTATIONS_SKILL_PALETTES:
-        assert f"    {name} " in palettes, name
+        assert catalog.is_slug(catalog.requested_in(f"a deck in the {name} palette")), name
     for name in COWORK_PRESENTATIONS_SKILL_PAIRINGS:
-        assert f"    {name} " in pairings, name
+        assert catalog.is_slug(catalog.requested_in(f"with the {name} pairing")), name
+    assert catalog.requested_in("Sheet and biro, Editorial pairing") == "swiss"  # the palette wins
 
 
 def test_deck_controls_and_titles_never_cover_text():
@@ -213,10 +200,13 @@ def test_deck_controls_and_titles_never_cover_text():
 def test_the_design_direction_follows_the_page_kind(tmp_path):
     """Every page used to start from the dark dashboard look, a landing page too."""
     rules = prompts.build_subagent_system_prompt(tmp_path)
-    for kind in ("Dashboard or data tool", "Report, brief or editorial page",
-                 "Landing page, product page or website", "Never the dashboard look"):
-        assert kind in rules, kind
+    flat = " ".join(rules.split())
+    for kind in ("a dashboard or data tool is scanned", "a report reads top to bottom",
+                 "a landing page persuades", "never the dashboard look",
+                 "the STYLE section after these rules sets the look"):
+        assert kind in flat, kind
     assert "- Dark theme: background" not in rules
+    assert "#0d1117" not in rules
     assert "customise background to #0d1117" not in rules
     assert "LAYOUT SAFETY: text never lands on other text" in rules
     assert "Page kind: dashboard | report | landing page" in prompts._TECH_SPEC_CONTENT

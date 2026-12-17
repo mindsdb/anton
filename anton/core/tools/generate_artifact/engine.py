@@ -420,6 +420,7 @@ async def generate(
     progress: "asyncio.Queue[str | None] | None" = None,
     attachments: "list[str] | tuple[str, ...]" = (),
     style_reference: "StyleReference | None" = None,
+    style: str = "",
     previous_page: "tuple[PageKey, str] | None" = None,
     page_lock: "threading.Lock | None" = None,
     abandoned: "threading.Event | None" = None,
@@ -447,6 +448,9 @@ async def generate(
     ``style_reference`` is the look of a site the user pointed at
     (`capture_site_style`, ENG-5524): its files go into the artifact and its
     CSS and screenshot to the builder.
+
+    ``style`` is the catalog style the user chose or named (ENG-5738, a slug
+    from `artifacts.styles`); "" lets the build choose (`design.settle`).
 
     ``previous_page`` is the artifact's main page as the turn found it, which
     each build's browser check is compared with. ``page_lock`` and
@@ -517,6 +521,7 @@ async def generate(
     )
     state.attachments = kept
     state.style_reference = style_reference
+    state.style_slug = style
     if kept or dropped:
         state.record(
             "attachments", "done" if kept else "skipped",

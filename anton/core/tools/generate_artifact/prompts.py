@@ -145,22 +145,18 @@ VISUAL DESIGN (for every HTML file you produce):
   functional states (loading, empty, error and API error messages) and what
   the rules below require: chart subtitles, units, estimated or converted
   notes. The layout rules arrange that content; they never add other content.
-- DIRECTION: decide what kind of page this is before styling it, and let
-  that set the look; `spec.md`'s `Page kind` line, when there is one, says
-  which. A brand, logo, reference site, template or colours the user gives
-  (`spec.md`'s `## Design`) win over every default here.
-  - Dashboard or data tool (people scan and filter numbers): dark by
-    default. Background #0d1117, text #e6edf3, surface #161b22, lines
-    #30363d, muted text #9da7b3, one accent (#58a6ff). Dense and quiet:
-    the data leads.
-  - Report, brief or editorial page (people read it top to bottom): a light
-    paper background, a serif display face over a readable sans, one column
-    of about 72 characters, generous white space, charts set in the prose.
-  - Landing page, product page or website (people are being persuaded):
-    sections that each do one job (hero, proof, how it works, call to
-    action), a change of rhythm and background between them, large display
-    type, a real product visual or demo instead of KPI cards, light unless
-    the brand is dark. Never the dashboard look.
+- DIRECTION: the STYLE section after these rules sets the look: its
+  tokens, fonts, grammar, signature moves and the translation for this
+  page kind. A BRAND block, when there is one, is the organization's: its
+  colours, type, radius and logo win over the style's and are already folded
+  into the STYLE tokens. A brand, logo, reference site, template or colours
+  the user gives in this request (`spec.md`'s `## Design`) win over both.
+  The page kind still sets the job (`spec.md`'s `Page kind` line, when
+  there is one): a dashboard or data tool is scanned, dense and quiet, the
+  data leads; a report reads top to bottom in one column of about 72
+  characters; a landing page persuades in sections that each do one job
+  (hero, proof, how it works, call to action), with a real product visual
+  instead of KPI cards and never the dashboard look.
 - LAYOUT SAFETY: text never lands on other text, at any width. Text sits in
   normal flow (flex or grid) inside boxes that grow with it: no
   `position: absolute`, fixed `height` or negative margin on a box that
@@ -173,7 +169,7 @@ VISUAL DESIGN (for every HTML file you produce):
   once in `<head>` via CDN:
   `<script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4.3.3"></script>`
   and use utility classes for layout, spacing, typography and colour
-  (`bg-[#0d1117] text-[#e6edf3]` for a dark dashboard). Hand-written CSS in a
+  (`bg-[var(--bg)] text-[var(--fg)]` with the STYLE tokens). Hand-written CSS in a
   `<style>` block stays allowed wherever utilities fall short — keyframes,
   chart containers, complex selectors — or when the page is too small to
   need a framework. No other CSS or JS library: the two CDN scripts named in
@@ -1006,6 +1002,19 @@ raw strings. Writing the text directly in `content` avoids this.\
 """
 
 
+def with_session_context(static: list[str], session: list[str]) -> str:
+    """The builder's system prompt: the static rules, byte for byte the same
+    for every user, style and brand, then `SESSION_CONTEXT_MARKER` and what
+    is this project's or org's (project rules, artifact skills, the BRAND
+    block and the STYLE section, the UI language), each part its own cache
+    breakpoint (`core/llm/anthropic.py`, `openai.py`). "" parts drop out."""
+    from anton.core.llm.prompt_builder import SESSION_CONTEXT_MARKER
+
+    head = "\n\n".join(part for part in static if part)
+    tail = "\n\n".join(part for part in session if part)
+    return head + (SESSION_CONTEXT_MARKER + tail if tail else "")
+
+
 def build_subagent_system_prompt(
     artifact_path: Path,
     *,
@@ -1014,12 +1023,14 @@ def build_subagent_system_prompt(
     project_rules: str = "",
     artifact_skills: str = "",
     presentation: bool = False,
+    design: str = "",
 ) -> str:
     """System prompt for the single-generator path — the `html-app` page.
 
-    `presentation` adds the deck rules after the fixed blocks, so a deck's
-    build shares every other build's cached prefix and no other build pays
-    for them (`presentation_guidance.is_presentation_request`).
+    `presentation` adds the deck mechanics to the static rules, so every
+    deck's build shares one cached prefix and no other build pays for them
+    (`presentation_guidance.is_presentation_request`). `design` is the
+    BRAND block and the STYLE section (`styles.render`), after the marker.
 
     Serves one artifact type, so it takes none: `orchestrator._gen_verify_frontend`
     calls this only in its non-fullstack branch, and fullstack generation uses
@@ -1036,11 +1047,8 @@ def build_subagent_system_prompt(
     # `artifact_path` is deliberately not quoted: every path the model writes
     # is relative to the artifact root, and an absolute path in the prompt is
     # only something to misuse. The parameter stays for signature stability.
-    # `project_rules` and `artifact_skills` sit after the fixed blocks, so
-    # they stay one shared prefix across projects; "" drops out of the join.
-    return "\n\n".join(
-        part
-        for part in [
+    return with_session_context(
+        [
             _gen_html_task(target),
             _gen_html_inputs(),
             _gen_html_workflow(target),
@@ -1049,12 +1057,9 @@ def build_subagent_system_prompt(
             _verifier_contract(served=False),
             "## Design rules\n" + _DESIGN_RULES + "\n" + LIVE_DATA_PAGE,
             _GEN_TOOLS,
-            project_rules,
-            artifact_skills,
             ("## Slide presentation\n" + PRESENTATION_GUIDANCE) if presentation else "",
-            _ui_language(user_language),
-        ]
-        if part
+        ],
+        [project_rules, artifact_skills, design, _ui_language(user_language)],
     )
 
 
@@ -1454,6 +1459,7 @@ def build_frontend_system_prompt(
     user_language: str = "",
     project_rules: str = "",
     artifact_skills: str = "",
+    design: str = "",
 ) -> str:
     # `artifact_path` is not quoted, for the same reason as in the html-app
     # builder: every path the model writes is relative to the artifact root.
@@ -1469,16 +1475,12 @@ def build_frontend_system_prompt(
         "## Fullstack rules\n" + _FRONTEND_RULES,
         "## Design rules\n" + _DESIGN_RULES,
         _GEN_TOOLS,
-        project_rules,
-        artifact_skills,
-        _ui_language(user_language),
     ]
     if live_app:
         # Right after the contract it tightens. Without live apps the prompt
         # is as it was, byte for byte.
         sections.insert(sections.index(contract) + 1, _LIVE_APP_SCRIPTS)
-    # "" (no anton.md, no artifact skill) drops out of the join.
-    return "\n\n".join(part for part in sections if part)
+    return with_session_context(sections, [project_rules, artifact_skills, design, _ui_language(user_language)])
 
 
 def build_frontend_kickoff(
@@ -1811,6 +1813,16 @@ _TECH_SPEC_EXCLUSIONS = (
 )
 
 
+def _tech_spec_style(state) -> str:
+    """The `Style:` line under `## Design` (ENG-5738), or "" for a state
+    that carries no style (a bare object)."""
+    if not hasattr(state, "style_choices"):
+        return ""
+    from .design import spec_instruction
+
+    return spec_instruction(state)
+
+
 def build_tech_spec_instruction(state) -> str:
     """The step message for `make_tech_spec`, complete in itself.
 
@@ -1828,6 +1840,9 @@ def build_tech_spec_instruction(state) -> str:
     if has_prd:
         reach.append(_TECH_SPEC_NO_RESTATE)
     content = [_TECH_SPEC_CONTENT]
+    style_line = _tech_spec_style(state)
+    if style_line:
+        content.append("  " + style_line)
     if fullstack:
         content.append(_TECH_SPEC_BACKEND)
     content.append(_TECH_SPEC_EXCLUSIONS)

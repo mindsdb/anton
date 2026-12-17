@@ -527,6 +527,13 @@ GENERATE_ARTIFACT_TOOL = ToolDef(
                     "fonts, logo and CSS go to the builder. Pass it on every call of this build."
                 ),
             },
+            "style": {
+                "type": "string",
+                "description": (
+                    "Catalog style slug the user picked on the style cards or named (\"make it Bauhaus\"). "
+                    "Omit to let the build choose."
+                ),
+            },
         },
         "required": ["slug", "user_request", "user_language", "agent_understanding"],
     },

@@ -24,7 +24,7 @@ from anton.core.llm.structured import looks_truncated
 from anton.utils.datasources import scrub_output
 from anton.utils.nofollow import read_bytes_nofollow
 
-from . import attachments, style, sub_tools, verifiers
+from . import attachments, design, prompts, style, sub_tools, verifiers
 from .engine import _drain_stream
 from .orchestrator import _finish, _stopped_over_budget
 
@@ -546,6 +546,11 @@ async def run(state):
     components = bool(bound_data) and not deck and state.style_reference is None
     # Its files go into the artifact before the page that names them is written.
     style.stage(state)
+    # One catalog style, the top-ranked one when nothing fixed it (ENG-5738).
+    # The HTML writer gets it; the component runtime keeps its own theme.
+    design.settle(state)
+    design.choose(state, None)
+    design.stage_logo(state)
     existing_html = existing
     if components and (program := component_page.existing_program(existing)):
         existing = "Existing presentation program (preserve correct views and interactions):\n" + program
@@ -622,6 +627,7 @@ async def run(state):
             "replaces that data with the caller-provided data, and the host inserts no "
             "window.ARTIFACT_DATA: embed the caller-provided data in the page and build every view from it."
         )
+    system = prompts.with_session_context([system], [design.system_section(state)])
     component_system = component_page.SYSTEM + (
         "\nEach chart has a Data button exposing its actual plotted values in a readable "
         "table, including flow links. Keep all other requested tables and interactions. "
@@ -769,6 +775,8 @@ async def run(state):
             state.checks_skipped.append(live.reason)
         # Compared with the site it should look like; one repair at most (ENG-5524).
         await style.check_and_repair(state)
+        if components:
+            state.style_slug = ""  # a component page is not in the catalog style
         state.record("fast_static", "done", f"direct writer; observed source handoff; components={components}")
         state.final_artifact_type = "html-app"
         return _finish(state)
