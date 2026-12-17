@@ -20,7 +20,7 @@ import pytest
 from anton.core.backends.sandbox import cell_sandbox_of, read_policy_of
 from anton.core.backends.seatbelt import (
     CACHE_ENV,
-    OTHER_PROJECT_NOTE,
+    MAC_OTHER_PROJECT_NOTE,
     PRIVATE_NOTE,
     UNGRANTED_NOTE,
     _inside,
@@ -184,12 +184,12 @@ def _errno1(path: object) -> str:
 def test_a_file_in_another_project_points_to_moving_the_chat_first(layout):
     other_project = layout.home / "projects" / "q" / "contacts.csv"
     note = layout.sandbox.refusal_note(_errno1(other_project))
-    assert note == OTHER_PROJECT_NOTE.format(path=_shown(str(other_project)))
+    assert note == MAC_OTHER_PROJECT_NOTE.format(path=_shown(str(other_project)))
     assert note.index("move this chat to that project") < note.index("start a new chat")
     assert "attach" not in note
     # The advice is true of a save as much as of a read.
     saved = layout.home / "projects" / "q" / "new.csv"
-    assert layout.sandbox.refusal_note(_errno1(saved)) == OTHER_PROJECT_NOTE.format(path=_shown(str(saved)))
+    assert layout.sandbox.refusal_note(_errno1(saved)) == MAC_OTHER_PROJECT_NOTE.format(path=_shown(str(saved)))
 
 
 def test_a_file_in_another_denied_root_is_private_and_never_offered_for_attaching(tmp_path, layout):
@@ -232,7 +232,7 @@ def test_a_policy_that_lists_its_grants_words_one_note_for_a_read_and_a_save(lay
         assert note == UNGRANTED_NOTE.format(path=_shown(str(target)), project=_shown(layout.project))
         assert "attach" in note and "save it in the project" in note
     # Another project and private data are still told apart from an ordinary file.
-    assert sandbox.refusal_note(_errno1(layout.home / "projects" / "q" / "a.csv")) == OTHER_PROJECT_NOTE.format(
+    assert sandbox.refusal_note(_errno1(layout.home / "projects" / "q" / "a.csv")) == MAC_OTHER_PROJECT_NOTE.format(
         path=_shown(str(layout.home / "projects" / "q" / "a.csv"))
     )
     private = Path(os.path.expanduser("~")) / ".anton" / ".env"
@@ -281,19 +281,19 @@ def test_no_path_or_another_error_gets_no_note(layout):
 def test_the_first_path_the_sandbox_refused_is_named_past_one_in_the_project(layout):
     refused = layout.home / "projects" / "q" / "a.csv"
     text = _errno1(layout.project / "data.csv") + "\n" + _errno1(refused)
-    assert layout.sandbox.refusal_note(text) == OTHER_PROJECT_NOTE.format(path=_shown(str(refused)))
+    assert layout.sandbox.refusal_note(text) == MAC_OTHER_PROJECT_NOTE.format(path=_shown(str(refused)))
 
 
 def test_a_caught_error_printed_to_output_is_read_too(layout):
     refused = layout.home / "projects" / "q" / "a.csv"
     note = layout.sandbox.refusal_note(None, "", f"caught: [Errno 1] Operation not permitted: {str(refused)!r}")
-    assert note == OTHER_PROJECT_NOTE.format(path=_shown(str(refused)))
+    assert note == MAC_OTHER_PROJECT_NOTE.format(path=_shown(str(refused)))
 
 
 def test_errno_13_and_a_command_line_tool_s_message_are_read(layout):
     refused = layout.home / "projects" / "q" / "a.csv"
     assert layout.sandbox.refusal_note(f"[Errno 13] Permission denied: {str(refused)!r}") is not None
-    assert layout.sandbox.refusal_note(f"cat: {refused}: Operation not permitted") == OTHER_PROJECT_NOTE.format(
+    assert layout.sandbox.refusal_note(f"cat: {refused}: Operation not permitted") == MAC_OTHER_PROJECT_NOTE.format(
         path=_shown(str(refused))
     )
 
@@ -302,14 +302,14 @@ def test_a_quoted_path_keeps_its_quotes_and_spaces(layout):
     folder = layout.home / "projects" / "it's mine"
     folder.mkdir()
     refused = folder / "a b.csv"
-    assert layout.sandbox.refusal_note(_errno1(refused)) == OTHER_PROJECT_NOTE.format(path=_shown(str(refused)))
+    assert layout.sandbox.refusal_note(_errno1(refused)) == MAC_OTHER_PROJECT_NOTE.format(path=_shown(str(refused)))
 
 
 def test_a_move_into_another_project_names_the_target(layout):
     """A rename's error names its source first; the refused target comes after ``->``."""
     source, target = layout.project / "a.csv", layout.home / "projects" / "q" / "a.csv"
     error = f"PermissionError: [Errno 1] Operation not permitted: {str(source)!r} -> {str(target)!r}"
-    assert layout.sandbox.refusal_note(error) == OTHER_PROJECT_NOTE.format(path=_shown(str(target)))
+    assert layout.sandbox.refusal_note(error) == MAC_OTHER_PROJECT_NOTE.format(path=_shown(str(target)))
 
 
 @pytest.mark.parametrize(
@@ -346,7 +346,7 @@ def test_a_path_no_file_can_have_gets_no_note_and_never_raises(layout, written):
 def test_a_path_that_cant_be_checked_does_not_hide_the_next_one(layout):
     refused = layout.home / "projects" / "q" / "a.csv"
     text = f"[Errno 1] Operation not permitted: {str(layout.home) + '/x' + chr(0)!r}\n{_errno1(refused)}"
-    assert layout.sandbox.refusal_note(text) == OTHER_PROJECT_NOTE.format(path=_shown(str(refused)))
+    assert layout.sandbox.refusal_note(text) == MAC_OTHER_PROJECT_NOTE.format(path=_shown(str(refused)))
 
 
 @pytest.mark.parametrize(
@@ -358,7 +358,7 @@ def test_a_real_name_with_an_unusual_space_still_gets_the_note(layout, name):
     """Every macOS screenshot has a narrow space before AM or PM; its refusal must still be explained."""
     refused = layout.home / "projects" / "q" / name
     note = layout.sandbox.refusal_note(_errno1(refused))
-    assert note == OTHER_PROJECT_NOTE.format(path=f"`{refused}`")
+    assert note == MAC_OTHER_PROJECT_NOTE.format(path=f"`{refused}`")
 
 
 @pytest.mark.parametrize(
@@ -1194,7 +1194,7 @@ async def test_a_real_refusal_names_the_file_and_what_works(layout):
         args = [str(other_project / "contacts.csv"), str(layout.other / "out.csv")]
         cell = await pad.execute(f"import sys; sys.argv = ['x', *{args!r}]\n{_REFUSALS}")
         assert "Operation not permitted" in cell.stdout and cell.error
-        assert layout.sandbox.refusal_note(cell.stdout) == OTHER_PROJECT_NOTE.format(path=_shown(args[0]))
+        assert layout.sandbox.refusal_note(cell.stdout) == MAC_OTHER_PROJECT_NOTE.format(path=_shown(args[0]))
         assert layout.sandbox.refusal_note(cell.error, cell.stderr) == WRITE_REFUSED_NOTE.format(
             path=_shown(args[1]), project=_shown(layout.sandbox.project_dir)
         )
@@ -1225,7 +1225,7 @@ async def test_a_real_move_names_its_refused_destination(layout, call, into):
         assert cell.error and "Operation not permitted" in cell.error
         note = layout.sandbox.refusal_note(cell.error)
         if into == "another-project":
-            assert note == OTHER_PROJECT_NOTE.format(path=_shown(target))
+            assert note == MAC_OTHER_PROJECT_NOTE.format(path=_shown(target))
         else:
             assert note == WRITE_REFUSED_NOTE.format(path=_shown(target), project=_shown(layout.sandbox.project_dir))
     finally:
