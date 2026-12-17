@@ -14,14 +14,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict
 
 from anton.core.backends.sandbox import cell_sandbox_of, validate_pad_name
-from anton.core.backends.wire import (
-    LAST_OUTPUT_NAME,
-    MAX_OUTPUT,
-    TAIL_OUTPUT,
-    TRUNCATION_PREFIX,
-    WHOLE_OUTPUT_MAX,
-    cut_output,
-)
+from anton.core.backends.wire import LAST_OUTPUT_NAME, TRUNCATION_PREFIX
 from anton.core.llm.prompts import ANTON_NOTE
 from anton.core.llm.provider import usable_call_id
 from anton.core.settings import UncheckedMode
@@ -1372,8 +1365,8 @@ _LLM_STDERR_MAX = 2_500
 def _compact_stdout_for_llm(stdout: str, *, compact_lines: bool = True) -> str:
     """Compact oversized raw scratchpad stdout for LLM context while keeping
     headers, exact computed summaries, 2-5 KB structured query results, and
-    cwd notes intact. Output the scratchpad already cut keeps its own cut and
-    notes; shortening it again would misstate them."""
+    cwd notes intact. The scratchpad itself limits the length; output it cut
+    keeps its notes, which shortening it again would misstate."""
     if TRUNCATION_PREFIX in stdout:
         return stdout
     lines = stdout.splitlines(keepends=True)
@@ -1397,11 +1390,7 @@ def _compact_stdout_for_llm(stdout: str, *, compact_lines: bool = True) -> str:
                 changed = True
                 continue
         new_lines.append(ln)
-    out = "".join(new_lines) if changed else stdout
-
-    if len(out) > WHOLE_OUTPUT_MAX:
-        return cut_output(out[: MAX_OUTPUT - TAIL_OUTPUT], out[-TAIL_OUTPUT:], total=len(out), saved=False)
-    return out
+    return "".join(new_lines) if changed else stdout
 
 
 def format_cell_result(cell) -> str:
@@ -1413,8 +1402,8 @@ def format_cell_result(cell) -> str:
     [stderr] — warnings and stderr writes
     [error]  — Python traceback if the cell raised an exception
 
-    cowork-server's figure sources read these labels, the truncation notes and
-    the no-output sentence (cowork/harnesses/anton_harness/stream_formatter.py),
+    cowork-server's figure sources read these labels and the no-output
+    sentence (cowork/harnesses/anton_harness/stream_formatter.py),
     so a change here needs the same change there.
     """
     parts: list[str] = []

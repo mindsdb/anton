@@ -2307,7 +2307,9 @@ while True:
             # For readers other than LocalScratchpadRuntime. They scrub after
             # this cut, so only the start is kept: a cut start of the end could
             # open with the rest of a secret.
-            stdout_val = cut_output(stdout_full[:MAX_OUTPUT], "", total=len(stdout_full), saved=last_output_saved)
+            stdout_val = cut_output(
+                stdout_full[:MAX_OUTPUT], "", total=len(stdout_full), resume=MAX_OUTPUT if last_output_saved else None,
+            )
 
         # Warn-only chdir visibility (ENG-578 fix #5): a cell's os.chdir
         # silently persists into every later cell of this pad — tell the

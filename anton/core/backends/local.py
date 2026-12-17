@@ -363,7 +363,7 @@ def _clip_stdout(raw: str, total: int, cwd_note: str, raw_tail: str, *, saved: b
             unsafe_tail = max(STDOUT_SCRUB_MARGIN, longest_exact_secret())
             keep = min(keep, max(len(text) - unsafe_tail, 0))
         if keep:
-            text = cut_output(text[:keep], tail, total=total, saved=saved, resume=_resume_index(raw, keep))
+            text = cut_output(text[:keep], tail, total=total, resume=_resume_index(raw, keep) if saved else None)
         else:
             text = f"... (output withheld: it could not be scrubbed safely, {total} chars total)"
     if cwd_note:
@@ -380,11 +380,11 @@ def _hide_partial_secrets_at_edges(text: str) -> str:
     text = scrub_output(text)
     lead = exact_secret_suffix_at_start(text)
     if lead >= _PARTIAL_SECRET_MIN:
-        text = "[REDACTED]" + text[lead:]
+        text = "[REDACTED_TOKEN]" + text[lead:]
     body = text.rstrip("\n")
     rest = exact_secret_prefix_at_end(body)
     if rest >= _PARTIAL_SECRET_MIN:
-        text = body[:-rest] + "[REDACTED]" + text[len(body):]
+        text = body[:-rest] + "[REDACTED_TOKEN]" + text[len(body):]
     return text
 
 
@@ -2090,7 +2090,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                 result_data["stdout_total"],
                 result_data.get("cwd_note", ""),
                 result_data["stdout_tail"],
-                saved=result_data.get("last_output_saved") is True,
+                saved=result_data["last_output_saved"],
             )
         if LAST_OUTPUT_NAME in code:
             stdout = _hide_partial_secrets_at_edges(stdout)

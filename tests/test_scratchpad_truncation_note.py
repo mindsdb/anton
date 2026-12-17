@@ -1,4 +1,5 @@
 import re
+from pathlib import Path
 
 import pytest
 
@@ -10,6 +11,10 @@ from anton.core.backends.wire import (
     WHOLE_OUTPUT_MAX,
     cut_output,
 )
+from anton.core.llm.prompt_builder import LEAN_PROMPT_HEADER
+from anton.core.llm.prompts import CHAT_SYSTEM_PROMPT
+from anton.core.memory import skills
+from anton.core.tools.tool_defs import SCRATCHPAD_TOOL, lean_scratchpad_description
 from anton.core.utils.scratchpad import format_cell_result
 from tests.test_scratchpad import make_scratchpad
 
@@ -31,34 +36,38 @@ async def pad():
 
 
 def test_the_notes_count_what_is_shown_and_point_at_the_gap():
-    cut = cut_output("h" * 6_000, "t" * 4_000, total=14_867, saved=True)
+    cut = cut_output("h" * 6_000, "t" * 4_000, total=14_867, resume=5_984)
 
     middle, end = cut.split("t" * 4_000)
     assert TRUNCATION_PREFIX in middle and TRUNCATION_END_PREFIX in end
     for note in (middle, end):
         assert "4,867 characters between them have been omitted" in note
-        assert "print(last_output[6000:10867])" in note
+        assert "print(last_output[5984:10867])" in note
 
 
 def test_the_suggested_slice_is_never_cut_itself():
-    cut = cut_output("h" * 6_000, "t" * 4_000, total=500_000, saved=True)
+    cut = cut_output("h" * 6_000, "t" * 4_000, total=500_000, resume=6_000)
 
     assert f"print(last_output[6000:{6_000 + MAX_OUTPUT}])" in cut
     assert MAX_OUTPUT + len("\n") <= WHOLE_OUTPUT_MAX
 
 
-def test_output_no_pad_saved_does_not_name_the_variable():
-    result = format_cell_result(_cell("a" * 12_001))
-
-    assert result.count(TRUNCATION_PREFIX) == result.count(TRUNCATION_END_PREFIX) == 1
-    assert "2,001 characters between them have been omitted" in result
-    assert "last_output" not in result
+@pytest.mark.parametrize("text", [
+    CHAT_SYSTEM_PROMPT,
+    LEAN_PROMPT_HEADER,
+    SCRATCHPAD_TOOL.description,
+    lean_scratchpad_description(),
+    (Path(skills.__file__).parent / "builtin_skills" / "reading-files" / "SKILL.md").read_text(encoding="utf-8"),
+], ids=["system-prompt", "lean-prompt", "tool", "lean-tool", "reading-files-skill"])
+def test_what_the_model_is_told_matches_the_limit(text):
+    assert f"{WHOLE_OUTPUT_MAX:,}" in text
+    assert "stops at 10,000" not in text
 
 
 def test_output_already_cut_reaches_the_model_as_it_is():
     """The pad's cut and its notes stand, however long the line at the start is."""
     line = "[" + ", ".join(f'{{"id": {i}}}' for i in range(2_000))
-    stdout = cut_output(line[:MAX_OUTPUT], "", total=len(line), saved=True) + "(cwd is the project folder)"
+    stdout = cut_output(line[:MAX_OUTPUT], "", total=len(line), resume=MAX_OUTPUT) + "(cwd is the project folder)"
 
     assert format_cell_result(_cell(stdout)) == f"[output]\n{stdout}"
 
@@ -76,6 +85,13 @@ async def test_output_up_to_the_flexible_limit_is_shown_whole(pad):
 
     assert whole.stdout == "x" * (WHOLE_OUTPUT_MAX - 1) + "\n"
     assert TRUNCATION_PREFIX in cut.stdout
+
+
+async def test_a_folder_note_does_not_push_whole_output_over_the_limit(pad, tmp_path):
+    cell = await pad.execute(f"import os\nos.chdir({str(tmp_path)!r})\nprint('x' * {WHOLE_OUTPUT_MAX - 1})")
+
+    assert "changed the working directory" in cell.stdout
+    assert format_cell_result(cell) == f"[output]\n{cell.stdout}"
 
 
 async def test_the_suggested_slice_shows_exactly_what_was_left_out(pad):

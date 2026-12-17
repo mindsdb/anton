@@ -184,9 +184,10 @@ async def test_a_printed_secret_holding_an_apostrophe_is_redacted_whole(tmp_path
     assert recorded[-1].stdout == '{"client_secret": "[REDACTED_TOKEN]", "expires_in": 3600}\n'
 
 
-async def _print_saved_secret(tmp_path, secret: str, printed: str):
+async def _print_saved_secret(tmp_path, secret: str, printed: str, *then: str):
     """Run one cell that prints the ``printed`` expression of ``secret``, saved
-    as a postgres password and read from a file so it is not in the code."""
+    as a postgres password and read from a file so it is not in the code, then
+    the ``then`` cells. Returns the last cell."""
     vault = LocalDataVault(tmp_path / "vault")
     vault.save("postgres", "prod", {"host": "db.example.com", "password": secret})
     secret_file = tmp_path / "secret.txt"
@@ -196,7 +197,10 @@ async def _print_saved_secret(tmp_path, secret: str, printed: str):
     pad = LocalScratchpadRuntime(name="cut-secret-cell", **_DEFAULTS)
     await pad.start()
     try:
-        return await pad.execute(f"secret = open({str(secret_file)!r}).read()\nprint({printed})\n")
+        cell = await pad.execute(f"secret = open({str(secret_file)!r}).read()\nprint({printed})\n")
+        for code in then:
+            cell = await pad.execute(code)
+        return cell
     finally:
         await pad.close()
 
@@ -242,21 +246,11 @@ async def test_the_kept_end_shows_its_safe_text_but_not_a_secret_at_its_edge(tmp
 @pytest.mark.parametrize("cut", ["[12020:13000]", "[11000:12020]"], ids=["its-end", "its-start"])
 async def test_a_slice_of_the_saved_output_does_not_show_half_a_secret(tmp_path, cut):
     secret = _secret_of(40)
-    vault = LocalDataVault(tmp_path / "vault")
-    vault.save("postgres", "prod", {"host": "db.example.com", "password": secret})
-    secret_file = tmp_path / "secret.txt"
-    secret_file.write_text(secret)
-    begin_ds_turn_scope()
-    restore_namespaced_env(vault)
-    pad = LocalScratchpadRuntime(name="sliced-secret", **_DEFAULTS)
-    await pad.start()
-    try:
-        await pad.execute(f"secret = open({str(secret_file)!r}).read()\nprint('x ' * 6000 + secret + ' y' * 6000)\n")
-        cell = await pad.execute(f"print(last_output{cut})\n")
-    finally:
-        await pad.close()
+    cell = await _print_saved_secret(
+        tmp_path, secret, "'x ' * 6000 + secret + ' y' * 6000", f"print(last_output{cut})\n",
+    )
 
-    assert "[REDACTED]" in cell.stdout
+    assert "[REDACTED_TOKEN]" in cell.stdout
     for start in range(len(secret) - 7):
         assert secret[start : start + 8] not in cell.stdout
 

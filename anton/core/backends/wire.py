@@ -77,20 +77,19 @@ TRUNCATION_PREFIX = "Attention! The output has been truncated because it reached
 TRUNCATION_END_PREFIX = "Attention! The output was truncated because it reached the "
 
 
-def cut_output(head: str, tail: str, *, total: int, saved: bool, resume: int | None = None) -> str:
+def cut_output(head: str, tail: str, *, total: int, resume: int | None) -> str:
     """Join the kept start and end of stdout, with a note at the gap and another after the end.
 
-    `total` is the length of the whole stdout. `saved` says whether
-    `LAST_OUTPUT_NAME` holds it, and `resume` where in it the omitted part
-    starts, when not right after `head`.
+    `total` is the length of the whole stdout. `resume` is where in
+    `LAST_OUTPUT_NAME` a slice that shows the omitted part starts, or None
+    when the pad did not save the output there.
     """
-    omitted = max(total - len(head) - len(tail), 0)
-    if saved:
-        start = len(head) if resume is None else resume
-        end = max(min(start + MAX_OUTPUT, total - len(tail)), start)
+    omitted = total - len(head) - len(tail)
+    if resume is not None:
+        end = min(resume + MAX_OUTPUT, total - len(tail))
         pointer = (
             f"The full output is saved and available in the variable `{LAST_OUTPUT_NAME}`: "
-            f"search it or print a slice, e.g. print({LAST_OUTPUT_NAME}[{start}:{end}])"
+            f"search it or print a slice, e.g. print({LAST_OUTPUT_NAME}[{resume}:{end}])"
         )
     else:
         pointer = "To see them, filter the data or print it in parts."
