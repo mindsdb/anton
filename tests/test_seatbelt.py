@@ -21,6 +21,7 @@ from anton.core.backends.sandbox import cell_sandbox_of, read_policy_of
 from anton.core.backends.seatbelt import (
     CACHE_ENV,
     MAC_OTHER_PROJECT_NOTE,
+    MAC_PROJECT_OR_PRIVATE_NOTE,
     PRIVATE_NOTE,
     UNGRANTED_NOTE,
     _inside,
@@ -211,9 +212,17 @@ def test_cowork_s_private_data_is_never_offered_for_attaching(layout, name):
 
 
 def test_a_folder_beside_the_projects_is_private_not_another_project(layout):
-    (layout.home / "projects" / ".trash").mkdir(parents=True)
+    (layout.home / "projects" / ".trash" / "old").mkdir(parents=True)
     note = layout.sandbox.refusal_note(_errno1(layout.home / "projects" / "state.json"))
     assert note == PRIVATE_NOTE.format(path=_shown(str(layout.home / "projects" / "state.json")))
+    # A dot-named folder beside the projects holds no project a chat can move to.
+    trashed = layout.home / "projects" / ".trash" / "old" / "a.csv"
+    assert layout.sandbox.refusal_note(_errno1(trashed)) == PRIVATE_NOTE.format(path=_shown(str(trashed)))
+
+
+def test_the_note_names_the_menu_item_as_the_app_spells_it(layout):
+    note = layout.sandbox.refusal_note(_errno1(layout.home / "projects" / "q" / "a.csv"))
+    assert "(\"Move to project\u2026\")" in note and "..." not in note
 
 
 class _GrantsOnly(SeatbeltSandbox):
@@ -244,13 +253,24 @@ def test_a_policy_that_lists_its_grants_words_one_note_for_a_read_and_a_save(lay
     assert "attach the file" not in note and "to this chat" not in note
 
 
-def test_a_sandbox_with_its_project_outside_every_denied_root_places_no_other_project(tmp_path):
+def _adopted(tmp_path):
+    """A chat whose project is a folder the person adopted, outside Cowork's data home."""
     project, home = tmp_path / "Work" / "p", tmp_path / "home"
-    for folder in (project, home / "projects" / "q"):
+    for folder in (project, home / "projects" / "q", home / ".anton"):
         folder.mkdir(parents=True)
+    return project, home
+
+
+def test_a_sandbox_with_its_project_outside_every_denied_root_offers_the_move_and_never_attaching(tmp_path):
+    """Other projects can't be placed from an adopted project, so one note covers both cases."""
+    project, home = _adopted(tmp_path)
     sandbox = SeatbeltSandbox(project_dir=project, private_dir=tmp_path / "private", denied_roots=(home,))
-    target = home / "projects" / "q" / "a.csv"
-    assert sandbox.refusal_note(_errno1(target)) == PRIVATE_NOTE.format(path=_shown(str(target)))
+    for target in (home / "projects" / "q" / "a.csv", home / "projects" / "q" / "new.csv", home / ".anton" / ".env"):
+        note = sandbox.refusal_note(_errno1(target))
+        assert note == MAC_PROJECT_OR_PRIVATE_NOTE.format(path=_shown(str(target)))
+        assert note.index("move this chat to that project") < note.index("start a new chat") < note.index(
+            "working folder") < note.index("Otherwise it's private")
+        assert "attach" not in note.replace("don't ask the person to attach it", "")
 
 
 def test_a_readable_file_outside_the_project_gets_the_write_note_read_case_first(layout):
@@ -1198,6 +1218,34 @@ async def test_a_real_refusal_names_the_file_and_what_works(layout):
         assert layout.sandbox.refusal_note(cell.error, cell.stderr) == WRITE_REFUSED_NOTE.format(
             path=_shown(args[1]), project=_shown(layout.sandbox.project_dir)
         )
+    finally:
+        await pad.close()
+
+
+@darwin
+async def test_a_real_refusal_from_an_adopted_project_offers_the_move_and_never_attaching(tmp_path):
+    """A chat whose project lives outside Cowork's data still gets working advice for another project."""
+    from anton.core.backends.local import LocalScratchpadRuntime
+
+    project, home = _adopted(tmp_path)
+    (home / "projects" / "q" / "contacts.csv").write_text("name\nx\n")
+    (home / ".anton" / ".env").write_text("MARKER=not-a-real-key\n")
+    sandbox = SeatbeltSandbox(project_dir=project, private_dir=tmp_path / "private", denied_roots=(home,))
+    pad = LocalScratchpadRuntime(
+        "seatbelt-adopted", coding_provider="openai", coding_model="", coding_api_key="", coding_base_url="",
+        workspace_path=project, seatbelt_sandbox=sandbox,
+    )
+    await pad.start()
+    try:
+        for target in (home / "projects" / "q" / "contacts.csv", home / ".anton" / ".env"):
+            cell = await pad.execute(f"print(open({str(target)!r}).read())")
+            assert cell.error and "Operation not permitted" in cell.error and "MARKER" not in cell.stdout
+            note = sandbox.refusal_note(cell.error, cell.stderr)
+            assert note == MAC_PROJECT_OR_PRIVATE_NOTE.format(path=_shown(str(target)))
+        saved = home / "projects" / "q" / "new.csv"
+        cell = await pad.execute(f"open({str(saved)!r}, 'w').write('x')")
+        assert cell.error and not saved.exists()
+        assert sandbox.refusal_note(cell.error) == MAC_PROJECT_OR_PRIVATE_NOTE.format(path=_shown(str(saved)))
     finally:
         await pad.close()
 

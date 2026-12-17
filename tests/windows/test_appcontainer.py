@@ -23,8 +23,8 @@ from anton.core.backends.appcontainer import AppContainerSandbox
 from anton.core.backends.seatbelt import (
     OTHER_PROJECT_NOTE,
     PRIVATE_NOTE,
+    PROJECT_OR_PRIVATE_NOTE,
     UNGRANTED_NOTE,
-    WRITE_REFUSED_NOTE,
     _quoted,
     SeatbeltSandbox,
     SeatbeltUnavailable,
@@ -235,6 +235,30 @@ def test_cowork_s_private_data_is_never_offered_for_attaching(desktop_layout):
         note = sandbox.refusal_note(_refused(private))
         assert note == PRIVATE_NOTE.format(path=_shown(str(private)))
         assert "attach the file" not in note and "to this chat" not in note
+
+
+def _errno13(path) -> str:
+    """What a real ``open()`` in the container raises for a file outside its grants."""
+    return f"PermissionError: [Errno 13] Permission denied: {str(path)!r}"
+
+
+def test_the_error_a_real_open_raises_gets_the_note_for_a_read_or_a_save(desktop_layout):
+    sandbox, project, _, documents = desktop_layout
+    for target in (documents / "notes.txt", documents / "out.csv"):
+        note = sandbox.refusal_note(_errno13(target))
+        assert note == UNGRANTED_NOTE.format(path=_shown(str(target)), project=_shown(project))
+
+
+def test_an_adopted_project_offers_the_move_never_attaching_and_no_working_folder(tmp_path):
+    project, home = tmp_path / "Work" / "p", tmp_path / "home"
+    for folder in (project, home / "projects" / "q", home / ".anton"):
+        folder.mkdir(parents=True)
+    sandbox = AppContainerSandbox(project_dir=project, private_dir=home / "desktop-sandbox", denied_roots=(home,))
+    for target in (home / "projects" / "q" / "a.csv", home / ".anton" / ".env"):
+        note = sandbox.refusal_note(_errno13(target))
+        assert note == PROJECT_OR_PRIVATE_NOTE.format(path=_shown(str(target)))
+        assert "working folder" not in note
+        assert "attach" not in note.replace("don't ask the person to attach it", "")
 
 
 def test_a_file_in_the_project_or_its_private_folder_gets_no_note(desktop_layout):
@@ -770,6 +794,23 @@ def test_a_failed_hook_rolls_back_and_can_retry(monkeypatch, older, failure_at):
         exec(code, namespace)
         assert state() == completed
     assert getattr(os, "_anton_container", missing) is host_marker
+
+
+@windows
+def test_a_real_refused_save_in_the_container_gets_the_note_for_a_read_or_a_save(desktop_layout):
+    """A save outside the grants, raised by the container itself, is told to save in the project."""
+    sandbox, project, _, documents = desktop_layout
+    target = documents / "out.csv"
+    result = run_cell(sandbox, f"""
+        try:
+            open({str(target)!r}, "w").write("x")
+        except OSError as error:
+            print("caught:", error)
+    """)
+    assert "caught:" in result.stdout, result.stdout + result.stderr
+    assert not target.exists()
+    expected = UNGRANTED_NOTE.format(path=_shown(str(target)), project=_shown(project))
+    assert sandbox.refusal_note(result.stdout) == expected, result.stdout
 
 
 @windows

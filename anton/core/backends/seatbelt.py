@@ -120,7 +120,7 @@ _PERMISSION_ERROR = re.compile(
 #: chat keeps its history; a new chat doesn't.
 OTHER_PROJECT_NOTE = (
     "Cowork sandbox: {path} is in another Cowork project, and code in this chat can't open or "
-    "save files there. To use it, move this chat to that project first (\"Move to project...\"), "
+    "save files there. To use it, move this chat to that project first (\"Move to project\u2026\"), "
     "which keeps this chat's history, or else start a new chat in that project. "
     "No system privacy setting changes this."
 )
@@ -143,13 +143,27 @@ UNGRANTED_NOTE = (
 #: The folder names a project grant never opens: a project's memory and
 #: settings, its chats' attachments, and the skills its own chats load.
 WITHHELD_NAMES: tuple[str, ...] = (".anton", "conversations", "skills")
-#: The other-project note on a Mac, where a chat can also take another
-#: project's folder as a working folder.
-MAC_OTHER_PROJECT_NOTE = OTHER_PROJECT_NOTE.replace(
-    "No system privacy setting changes this.",
+#: What the agent reads when this chat's project is a folder the person
+#: adopted, outside Cowork's data: other projects can't be told apart from
+#: Cowork's private data there, so the note covers both and never suggests
+#: attaching.
+PROJECT_OR_PRIVATE_NOTE = (
+    "Cowork sandbox: {path} is either in another Cowork project or Cowork's private data, and code in this "
+    "chat can't open or save it. If it's in another Cowork project, move this chat to that project first "
+    "(\"Move to project\u2026\"), which keeps this chat's history, or else start a new chat in that project. "
+    "Otherwise it's private: don't ask the person to attach it. No system privacy setting changes this."
+)
+#: On a Mac a chat can also take another project's folder as a working folder.
+_MAC_WORKING_FOLDER = (
     "Or add that project's folder to this chat as a working folder; its `.anton`, "
     "`conversations` and `skills` folders stay private to that project. "
-    "No system privacy setting changes this.",
+)
+#: The other-project notes on a Mac.
+MAC_OTHER_PROJECT_NOTE = OTHER_PROJECT_NOTE.replace(
+    "No system privacy setting changes this.", _MAC_WORKING_FOLDER + "No system privacy setting changes this."
+)
+MAC_PROJECT_OR_PRIVATE_NOTE = PROJECT_OR_PRIVATE_NOTE.replace(
+    "Otherwise it's private", _MAC_WORKING_FOLDER + "Otherwise it's private"
 )
 #: What the agent reads for a file its code may read but not write: the
 #: error doesn't say which was tried, so the read case is ruled out first.
@@ -295,8 +309,9 @@ class SeatbeltSandbox:
     #: module docstring for why the host checks that.
     project_grants: tuple[Path, ...] = ()
     _writable: tuple[Path, ...] = field(init=False, repr=False, compare=False)
-    #: The note for a file in another project; a Mac chat can also add that folder.
+    #: The notes for a file in another project; a Mac chat can also add that folder.
     other_project_note: ClassVar[str] = MAC_OTHER_PROJECT_NOTE
+    project_or_private_note: ClassVar[str] = MAC_PROJECT_OR_PRIVATE_NOTE
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "project_dir", _real(self.project_dir))
@@ -353,9 +368,11 @@ class SeatbeltSandbox:
 
         ``texts`` are a cell's error, stderr and printed output. The first
         absolute path a permission error names that this sandbox refuses
-        gets one of four notes. A file in another Cowork project gets
+        gets one of five notes. A file in another Cowork project gets
         ``OTHER_PROJECT_NOTE``. Cowork's other private data gets
-        ``PRIVATE_NOTE``, which never suggests attaching it. A file the policy
+        ``PRIVATE_NOTE``, which never suggests attaching it. When this
+        project lies outside Cowork's data, the two can't be told apart, so
+        both get ``PROJECT_OR_PRIVATE_NOTE``. A file the policy
         grants nowhere, on a platform that lists its grants, gets
         ``UNGRANTED_NOTE``. A file code may read but not write gets
         ``WRITE_REFUSED_NOTE``. A path inside the writable folders is skipped:
@@ -377,33 +394,39 @@ class SeatbeltSandbox:
                 if any(_inside(real, grant) for grant in self.project_grants):
                     # A folder a project grant withholds: its memory, chats or skills.
                     return PRIVATE_NOTE.format(path=_quoted(written))
-                if self._in_another_project(real):
-                    return self.other_project_note.format(path=_quoted(written))
                 if any(_inside(real, root) for root in self.denied_roots):
+                    if not self._places_projects():
+                        return self.project_or_private_note.format(path=_quoted(written))
+                    if self._in_another_project(real):
+                        return self.other_project_note.format(path=_quoted(written))
                     return PRIVATE_NOTE.format(path=_quoted(written))
             except (OSError, ValueError):
                 continue
             return UNGRANTED_NOTE.format(path=_quoted(written), project=_quoted(self.project_dir))
         return None
 
+    def _places_projects(self) -> bool:
+        """Whether this project lies in a denied root, so other projects sit beside it."""
+        return any(_inside(self.project_dir, root) for root in self.denied_roots)
+
     def _in_another_project(self, real: Path) -> bool:
         """Whether ``real`` is in a folder beside this project's, in Cowork's data home.
 
         Cowork keeps its projects side by side, so when this project lies
-        inside a denied root, a folder next to it holds another project. A
-        project kept elsewhere is not placed this way: what is not placed is
-        told as private data (inside a denied root), which never suggests
-        attaching it.
+        inside a denied root (``_places_projects``), a folder next to it holds
+        another project. A dot-named folder there (``.trash``) holds none.
         """
         projects = self.project_dir.parent
-        if not any(_inside(self.project_dir, root) for root in self.denied_roots):
-            return False
         projects_id = _identity(projects)
         for ancestor in (real, *real.parents):
             parent = ancestor.parent
             beside = _identity(parent) == projects_id if projects_id is not None else parent == projects
             if beside:
-                return ancestor.is_dir() and _identity(ancestor) != _identity(self.project_dir)
+                return (
+                    ancestor.is_dir()
+                    and not ancestor.name.startswith(".")
+                    and _identity(ancestor) != _identity(self.project_dir)
+                )
         return False
 
     def _read_grants(self) -> tuple[Path, ...]:
