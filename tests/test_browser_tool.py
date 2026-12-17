@@ -684,6 +684,17 @@ def test_format_diff_reports_what_a_scroll_took_out_of_view(monkeypatch):
     assert 'Left the view (still on the page):\n[1] link "Ссылка на карточку отеля номер 1 в центре" (offscreen)' in diff
 
 
+def test_format_diff_reports_what_went_from_the_detailed_zone_when_the_new_page_fits_one_screen():
+    on_screen = [{"id": n, "role": "button", "name": f"Button {n}"} for n in range(1, 7)]
+    near = [{"id": 100 + n, "role": "option", "name": f"Option {n}", "offscreen": True, "y": VIEWPORT + 100 + 10 * n} for n in range(3)]
+    before = {"url": "https://x.example/", "title": "X", "elements": [*on_screen, *near], "scroll": {"y": 0, "height": 3000, "viewport": VIEWPORT}}
+    after = {**before, "elements": on_screen, "scroll": {"y": 0, "height": VIEWPORT, "viewport": VIEWPORT}}
+    diff = format_diff(model(before), model(after))
+    assert diff is not None
+    assert "Removed:" in diff and '[100] option "Option 0"' in diff
+    assert "No element changed" not in diff
+
+
 def test_format_diff_names_a_summary_section_whose_control_changed():
     before = results_page()
     after = json.loads(json.dumps(before))

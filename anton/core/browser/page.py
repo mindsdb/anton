@@ -599,7 +599,7 @@ def format_diff(before: Page, page: Page, *, max_text: int = 3000) -> str | None
     last, over the elements the model saw there. None when the full page
     is the better read: ``before`` listed nothing, or more than half of what
     it listed left the screen, went or changed."""
-    if _has_zones(page):
+    if _has_zones(page) or _has_zones(before):
         return _zone_diff(before, page, max_text=max_text)
     seen = {el.id: el for el in listed(before)}
     if not seen:
