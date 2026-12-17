@@ -217,7 +217,7 @@ The server keeps this in memory only, and never logs `key`.
 
   ```json
   {"available": bool, "enabled": bool,
-   "reason": null | "not_desktop" | "not_registered" | "disabled" | "zdr_restricted" | "provider_unsupported",
+   "reason": null | "not_desktop" | "not_registered" | "disabled" | "zdr_restricted" | "agent_unsupported" | "org_disabled",
    "permissions": {...}}
   ```
 
