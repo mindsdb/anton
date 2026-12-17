@@ -1101,6 +1101,9 @@ def _send_status(code: Literal["opening", "loading", "reading", "choosing", ""])
 
 
 def _label_text(text: str) -> str:
+    # Format characters (bidi overrides, zero-width ones) would let a page
+    # make a step line read as another action.
+    text = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
     text = " ".join(text.split())
     if len(text) > _LABEL_NAME_CHARS:
         text = text[: _LABEL_NAME_CHARS - 1].rstrip() + "…"
@@ -2453,7 +2456,13 @@ async def _browser_with_lines(session: "ChatSession", tc_input: dict):
                 break
     finally:
         reader.cancel()
-        work.cancel()
+        if not work.done():
+            # A cancelled turn waits for the call to unwind (its card, its
+            # step in flight) before the turn's own teardown runs.
+            work.cancel()
+            await asyncio.wait({work})
+            if not work.cancelled() and work.exception() is not None:
+                logger.debug("browser call failed while it was cancelled", exc_info=work.exception())
     while not queue.empty():
         yield queue.get_nowait()
     yield work.result()

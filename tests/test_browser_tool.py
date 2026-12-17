@@ -3108,6 +3108,12 @@ def test_a_step_label_falls_back_and_clips_page_given_names():
     assert len(label) <= len('click ""') + 60 and label.endswith('…"') and "\n" not in label
 
 
+def test_a_step_label_drops_characters_that_would_make_it_read_as_another_action():
+    # A right-to-left override would show "click" as "kcilc"-style text.
+    tricky = browser_tool.Element(id=6, role="link", name="Cancel\u202e\u200b order")
+    assert _label({"action": "click", "element": 6}, tricky) == 'click "Cancel order"'
+
+
 def test_a_step_label_for_a_missing_element_or_an_address_shows_no_detail():
     assert _label({"action": "click", "element": 99}) == "click"
     assert _label({"action": "type", "element": 99, "text": "secret words"}) == "type"
@@ -3246,7 +3252,8 @@ async def test_a_closed_call_stops_its_work_and_leaves_no_queue_behind(monkeypat
     call = browser_tool._browser_with_lines(session, {})
     first = await call.__anext__()
     await call.aclose()
-    await asyncio.wait_for(stopped.wait(), 1)
+    # Closing waits for the call to unwind.
+    assert stopped.is_set()
     assert first.text == 'click "A"' and browser_tool._CALL_LINES.get() is None
 
 
