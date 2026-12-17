@@ -37,6 +37,7 @@ import json
 import logging
 import re
 import unicodedata
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol
 from urllib.parse import parse_qs, urlparse
@@ -68,6 +69,7 @@ from anton.core.utils.scratchpad import _fence, ask_approval_card, ask_approval_
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from anton.core.browser.config import DecisionsProxy, DecisionsTarget
     from anton.core.session import ChatSession
 
 #: A step Jev may take on its own needs at least this probability, the same
@@ -430,6 +432,36 @@ def _state(session: "ChatSession") -> _BrowserState:
     return state
 
 
+class DecisionEndpoint(NamedTuple):
+    url: str
+    api_key: str
+    model: str
+    verify: bool
+
+
+async def host_decision_endpoint(
+    session: "ChatSession",
+    own: "DecisionsTarget | None",
+    proxy: "DecisionsProxy | None",
+    *,
+    credential: Callable[[], Awaitable[str]],
+) -> DecisionEndpoint | None:
+    """The decision model a host handed a tool, or None when it handed none
+    or the proxy has no credential to send. ``own`` is called with its own
+    key; ``proxy`` with ``credential()``, the session's MindsHub credential,
+    which the host checks and maps to the organization. Shared by the
+    browser and the computer tool, so both send decisions the same way."""
+    if own is not None:
+        return DecisionEndpoint(own.url, own.api_key.get_secret_value(), own.model, True)
+    if proxy is None:
+        return None
+    api_key = await credential()
+    if not api_key:
+        return None
+    connection = _mindshub_connection(session)
+    return DecisionEndpoint(proxy.url, api_key, proxy.model, connection is None or connection.ssl_verify is not False)
+
+
 def _jev_mode(session: "ChatSession") -> str:
     return "on" if str(_setting(session, "browser_jev", "on")).lower() == "on" else "off"
 
@@ -453,15 +485,12 @@ async def _jev(session: "ChatSession", *, jev_state: dict, questions: dict):
     if browser.jev_refused:
         return None
     connection = _mindshub_connection(session)
-    if own is not None:
-        base_url, url, api_key, model, verify = "", own.url, own.api_key.get_secret_value(), own.model, True
-    elif proxy is not None:
+    if own is not None or proxy is not None:
         # The turn key, which the host checks and maps to the organization.
-        api_key = await _credential(session)
-        if not api_key:
+        endpoint = await host_decision_endpoint(session, own, proxy, credential=lambda: _credential(session))
+        if endpoint is None:
             return None
-        base_url, url, model = "", proxy.url, proxy.model
-        verify = connection is None or connection.ssl_verify is not False
+        base_url, (url, api_key, model, verify) = "", endpoint
     else:
         if connection is None:
             return None
