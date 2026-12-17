@@ -6,136 +6,252 @@
 <title>Style options</title>
 <style>
 /*__FONTS__*/
-:root { --ink: #1d1d1f; --muted: #6b6b70; --line: #d9d9de; --hover: #f2f2f5; color-scheme: light dark; }
-:root[data-theme="dark"] { --ink: #ececf0; --muted: #a0a0a8; --line: #3a3a40; --hover: #26262b; }
-@media (prefers-color-scheme: dark) { :root:not([data-theme]) { --ink: #ececf0; --muted: #a0a0a8; --line: #3a3a40; --hover: #26262b; } }
-html, body { background: transparent; }
-body { margin: 0; color: var(--ink); font: 14px/1.45 system-ui, -apple-system, 'Segoe UI', sans-serif; }
-#options { padding: 4px 2px 8px; }
-h3 { margin: 0 0 10px; font-size: 15px; font-weight: 600; }
-.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr)); gap: 12px; }
-.card { display: flex; flex-direction: column; gap: 8px; padding: 8px; border: 1px solid var(--line); border-radius: 10px; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
-.card:hover { background: var(--hover); }
-.card[aria-pressed="true"] { outline: 2px solid var(--ink); outline-offset: 1px; }
-.card:focus-visible { outline: 3px solid var(--ink); outline-offset: 2px; }
-.spec { position: relative; height: 150px; overflow: hidden; padding: 14px; box-sizing: border-box; background: var(--s-bg); color: var(--s-fg); font-family: var(--s-body); border-radius: var(--s-radius, 4px); border: var(--s-border, 1px solid var(--s-edge)); box-shadow: var(--s-shadow, none); display: flex; flex-direction: column; gap: 8px; }
-.spec .t { font-family: var(--s-display); font-weight: var(--s-weight); font-size: 21px; line-height: 1.08; letter-spacing: -0.01em; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
-.spec .logo { position: absolute; right: 10px; top: 10px; max-width: 48px; max-height: 20px; }
-.spec .big { font-family: var(--s-display); font-weight: var(--s-weight); font-size: 34px; line-height: 1; }
-.spec .bars { display: flex; align-items: flex-end; gap: 4px; height: 34px; }
-.spec .bars i { flex: 1; background: var(--s-edge); }
-.spec .bars i.on { background: var(--s-accent); }
-.spec .rule { height: 2px; background: var(--s-fg); }
-.spec .line { height: 6px; background: var(--s-edge); border-radius: 2px; }
-.spec .btn { align-self: flex-start; padding: 5px 12px; background: var(--s-accent); color: var(--s-on-accent); font-size: 12px; font-weight: 600; border-radius: var(--s-radius, 3px); }
-.spec .mark { width: 28px; height: 6px; background: var(--s-accent); }
-.spec .field { height: 22px; border: 1px solid var(--s-edge); background: var(--s-surface); border-radius: var(--s-radius, 3px); }
-.spec .date { font-family: var(--s-display); color: var(--s-accent); font-size: 15px; font-weight: var(--s-weight); }
-.spec.deck { aspect-ratio: 16 / 9; height: auto; justify-content: flex-end; }
+/* The host's live --host-* variables when it sets them; else Cowork's own values per theme. */
+:root {
+  color-scheme: light dark;
+  --f-bg: transparent; --f-surface: #ffffff; --f-text: #0e0f10; --f-muted: #6b6f73; --f-border: #e4e4e1;
+  --f-accent: #177584; --solid-ink: #ffffff; --shade: rgba(14, 15, 16, 0.46);
+}
+:root[data-theme="dark"] {
+  --f-surface: #0e1626; --f-text: #f2f6ff; --f-muted: #8a97ae; --f-border: #1e2a44;
+  --f-accent: #22d3ee; --solid-ink: #080d18; --shade: rgba(4, 8, 16, 0.58);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) {
+    --f-surface: #0e1626; --f-text: #f2f6ff; --f-muted: #8a97ae; --f-border: #1e2a44;
+    --f-accent: #22d3ee; --solid-ink: #080d18; --shade: rgba(4, 8, 16, 0.58);
+  }
+}
+:root {
+  --bg: var(--host-bg, var(--f-bg)); --surface: var(--host-surface, var(--f-surface));
+  --ink: var(--host-text, var(--f-text)); --ink-3: var(--host-muted, var(--f-muted));
+  --line: var(--host-border, var(--f-border)); --solid: var(--host-accent, var(--f-accent));
+  --radius: var(--host-radius, 10px);
+  --ink-2: color-mix(in srgb, var(--ink) 80%, var(--ink-3)); --line-2: color-mix(in srgb, var(--line) 75%, var(--ink-3));
+  --surface-2: color-mix(in srgb, var(--surface) 94%, var(--ink)); --ring: color-mix(in srgb, var(--solid) 60%, transparent);
+}
+html, body { background: var(--bg); }
+body { margin: 0; color: var(--ink); font: 14px/1.45 var(--host-font, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif); }
+button { font: inherit; color: inherit; }
+:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+#options { padding: 14px 16px 12px; }
+.head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+h3 { margin: 0; font-size: 15px; font-weight: 600; }
+.quiet { padding: 2px 4px; border: 0; border-radius: 6px; background: none; color: var(--ink-3); font-size: 13px; cursor: pointer; }
+.quiet:hover { color: var(--ink); text-decoration: underline; text-underline-offset: 3px; }
+.grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+@media (min-width: 960px) { .grid { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+@media (max-width: 380px) { .grid { grid-template-columns: minmax(0, 1fr); } }
+.card { position: relative; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.thumb { position: relative; aspect-ratio: 16 / 10; overflow: hidden; border-radius: var(--radius); border: 1px solid var(--line); background: var(--surface-2); cursor: pointer; }
+.thumb img { display: block; width: 100%; height: 100%; object-fit: cover; object-position: top left; }
+.overlay { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px;
+  background: var(--shade); opacity: 0; pointer-events: none; transition: opacity 120ms ease; }
+.card:hover .overlay, .card:focus-within .overlay, .card.show .overlay { opacity: 1; pointer-events: auto; }
+.btn { min-width: 128px; padding: 7px 14px; border-radius: 8px; border: 1px solid transparent; font-size: 13px; font-weight: 600; cursor: pointer; }
+.btn.primary { background: var(--solid); color: var(--solid-ink); }
+.btn.primary:hover { filter: brightness(1.08); }
+.btn.ghost { background: rgba(255, 255, 255, 0.92); color: #0e0f10; }
+.btn.ghost:hover { background: #ffffff; }
+.overlay .btn:focus-visible { outline-color: #ffffff; }
+.label { display: flex; flex-direction: column; gap: 1px; padding: 0 2px; }
 .name { font-weight: 600; }
-.why { color: var(--muted); font-size: 12.5px; }
-.sw { display: flex; gap: 4px; }
-.sw i { width: 14px; height: 14px; border-radius: 3px; border: 1px solid var(--line); }
-.bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 12px; }
-.bar button { font: inherit; padding: 6px 12px; border: 1px solid var(--line); border-radius: 8px; background: transparent; color: inherit; cursor: pointer; }
-.bar button:hover { background: var(--hover); }
-.bar label { color: var(--muted); }
-.bar select { font: inherit; color: inherit; background: transparent; border: 1px solid var(--line); border-radius: 6px; padding: 3px 6px; }
+.about { color: var(--ink-3); font-size: 12.5px; }
+.card .about { overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.more { margin-top: 10px; }
+.detail { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 20px; }
+@media (max-width: 640px) { .detail { grid-template-columns: minmax(0, 1fr); } }
+.detail .shot { border-radius: var(--radius); border: 1px solid var(--line); overflow: hidden; align-self: start; background: var(--surface-2); }
+.detail .shot img { display: block; width: 100%; }
+.info { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.info h4 { margin: 0; font-size: 22px; line-height: 1.15; font-weight: 600; }
+.info p { margin: 0; }
+.moves { margin: 0; padding-left: 18px; color: var(--ink-2); font-size: 13px; display: flex; flex-direction: column; gap: 4px; }
+.kicker { color: var(--ink-3); font-size: 11.5px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; }
+.type { display: grid; grid-template-columns: auto 1fr; gap: 4px 14px; align-items: baseline; }
+.type .face { font-size: 19px; line-height: 1.2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.palette { display: flex; flex-wrap: wrap; gap: 10px 14px; }
+.swatch { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ink-3); }
+.swatch i { width: 18px; height: 18px; border-radius: 5px; border: 1px solid var(--line-2); }
+.swatch b { color: var(--ink-2); font-weight: 500; }
+.specimen { display: flex; align-items: center; gap: 12px; padding: 16px 18px; border-radius: var(--radius); border: 1px solid var(--line); }
+.specimen span { font-size: 26px; line-height: 1.1; overflow-wrap: anywhere; }
+.specimen img { max-width: 64px; max-height: 28px; margin-left: auto; }
+.actions { display: flex; align-items: center; gap: 12px; }
+.credit { color: var(--ink-3); font-size: 11px; }
+.foot { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
+.check { display: inline-flex; align-items: center; gap: 8px; color: var(--ink-2); font-size: 13px; cursor: pointer; }
+.check input { appearance: none; margin: 0; width: 16px; height: 16px; border: 1.5px solid var(--line-2); border-radius: 4px; background: var(--surface); display: grid; place-content: center; cursor: pointer; }
+.check input:checked { background: var(--solid); border-color: var(--solid); }
+.check input:checked::after { content: ""; width: 8px; height: 4px; border: solid var(--solid-ink); border-width: 0 0 2px 2px; transform: translateY(-1px) rotate(-45deg); }
+.seg { display: inline-flex; padding: 2px; border-radius: 8px; background: var(--surface-2); border: 1px solid var(--line); }
+.seg input { position: absolute; opacity: 0; pointer-events: none; }
+.seg label { padding: 3px 10px; border-radius: 6px; font-size: 12.5px; color: var(--ink-3); cursor: pointer; }
+.seg input:checked + label { background: var(--surface); color: var(--ink); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12); }
+.seg input:focus-visible + label { outline: 2px solid var(--ring); outline-offset: 1px; }
+[hidden] { display: none !important; }
 </style>
 </head>
 <body>
 <main id="options">
-<h3 id="heading"></h3>
+<div class="head">
+  <h3 id="heading"></h3>
+  <button type="button" class="quiet" id="pick">Just pick for me</button>
+</div>
 <div class="grid" id="cards"></div>
-<div class="bar">
-  <button type="button" id="pick">Just pick for me</button>
-  <button type="button" id="more">More styles</button>
-  <label for="again">Don't ask me again</label>
-  <select id="again">
-    <option value="">No</option>
-    <option value="global">Everywhere</option>
-    <option value="project">In this project</option>
-  </select>
+<button type="button" class="quiet more" id="more">More styles</button>
+<section class="detail" id="detail" hidden></section>
+<div class="foot">
+  <label class="check" for="again"><input type="checkbox" id="again"> Don't ask me again</label>
+  <div class="seg" id="scope" role="radiogroup" aria-label="Where not to ask again" hidden>
+    <input type="radio" name="scope" id="scope-global" value="global"><label for="scope-global">Everywhere</label>
+    <input type="radio" name="scope" id="scope-project" value="project"><label for="scope-project">This project</label>
+  </div>
 </div>
 </main>
 <script>
 const CARDS = /*__CARDS__*/;
+const LOGO = /*__LOGO__*/;
 let state = /*__STATE__*/;
 const api = window.anton;
 const AGAIN = {global: "everywhere", project: "in this project"};
+const FIRST = 4;
+let shown = FIRST, open = null;
 function el(tag, cls, text) {
   const n = document.createElement(tag);
   if (cls) n.className = cls;
   if (text) n.textContent = text;
   return n;
 }
-function mock(card) {  // a tiny specimen of the page kind, in the style's own tokens and display face
-  const s = el("div", "spec" + (state.page_kind === "deck" ? " deck" : ""));
-  for (const [k, v] of Object.entries(card.vars)) s.style.setProperty("--s-" + k, v);
-  if (card.logo) { const img = el("img", "logo"); img.src = card.logo; img.alt = ""; s.append(img); }
-  const title = el("div", "t", state.title || card.name);
-  const kind = state.page_kind;
-  if (kind === "dashboard") {
-    const bars = el("div", "bars");
-    [5, 8, 6, 9, 7, 12, 10, 14].forEach((h, i) => { const b = el("i", i === 7 ? "on" : ""); b.style.height = (h * 2.4) + "px"; bars.append(b); });
-    s.append(title, el("div", "big", "1,284"), bars);
-  } else if (kind === "deck") {
-    s.append(el("div", "mark"), title);
-  } else if (kind === "landing") {
-    s.append(title, el("div", "line"), el("div", "btn", "Get started"));
-  } else if (kind === "event") {
-    s.append(title, el("div", "date", "Sat 14 June"), el("div", "rule"));
-  } else if (kind === "tool") {
-    s.append(title, el("div", "field"), el("div", "btn", "Save"));
-  } else {
-    const lines = [100, 92, 96, 60].map((w) => { const l = el("div", "line"); l.style.width = w + "%"; return l; });
-    s.append(title, el("div", "rule"), ...lines);
+function button(cls, text, slug, action) {
+  const b = el("button", cls, text);
+  b.type = "button";
+  b.dataset.slug = slug;
+  b.dataset.action = action;
+  return b;
+}
+function picture(card, alt) {
+  const img = el("img");
+  img.alt = alt;
+  if (card.preview) img.src = card.preview;
+  return img;
+}
+function tile(o) {  // a card: the preview, its actions on hover or focus, the name
+  const card = CARDS[o.slug], c = el("article", "card"), thumb = el("div", "thumb"), ov = el("div", "overlay");
+  c.dataset.slug = o.slug;
+  ov.append(button("btn primary", "Use this style", o.slug, "use"), button("btn ghost", "Learn more", o.slug, "learn"));
+  ov.firstChild.setAttribute("aria-label", "Use " + o.name);
+  ov.lastChild.setAttribute("aria-label", "Learn more about " + o.name);
+  thumb.append(picture(card, o.name + " preview"), ov);
+  const label = el("div", "label"), name = el("span", "name", o.name);
+  name.style.fontFamily = card.display.stack;
+  label.append(name, el("span", "about", card.about));
+  c.append(thumb, label);
+  return c;
+}
+function detail(o) {  // the card opened: what the style does, its type, palette and the title set in it
+  const card = CARDS[o.slug], shot = el("div", "shot"), info = el("div", "info");
+  shot.append(picture(card, o.name + " preview"));
+  const h = el("h4", "", o.name);
+  h.style.fontFamily = card.display.stack;
+  h.style.fontWeight = card.display.weight;
+  const moves = el("ul", "moves");
+  card.moves.forEach((m) => moves.append(el("li", "", m)));
+  const type = el("div", "type");
+  for (const [role, face] of [["Display", card.display], ["Body", card.body]]) {
+    const f = el("span", "face", face.family);
+    f.style.fontFamily = face.stack;
+    if (face.weight) f.style.fontWeight = face.weight;
+    type.append(el("span", "kicker", role), f);
   }
-  return s;
+  const palette = el("div", "palette");
+  card.palette.forEach((p) => {
+    const s = el("span", "swatch"), chip = el("i");
+    chip.style.background = p.value;
+    s.append(chip, el("b", "", p.label), document.createTextNode(p.value));
+    palette.append(s);
+  });
+  const bg = card.palette.find((p) => p.label === "Background").value, ink = card.palette.find((p) => p.label === "Ink").value;
+  const specimen = el("div", "specimen"), words = el("span", "", state.title || o.name);
+  specimen.style.background = bg;
+  specimen.style.color = ink;
+  words.style.fontFamily = card.display.stack;
+  words.style.fontWeight = card.display.weight;
+  specimen.append(words);
+  if (LOGO) { const img = el("img"); img.src = LOGO; img.alt = ""; specimen.append(img); }
+  const actions = el("div", "actions");
+  actions.append(button("btn primary", "Use this style", o.slug, "use"), button("quiet", "Back", o.slug, "back"));
+  actions.firstChild.setAttribute("aria-label", "Use " + o.name);
+  info.append(h, el("p", "about", card.about), moves, type, palette, specimen, actions,
+    el("p", "credit", "Preview and style adapted from the interfaces collection (interfaces.apps.jbl2024.com), MIT licence."));
+  return [shot, info];
 }
 function render() {
   document.getElementById("heading").textContent = state.title ? "Pick a style for " + state.title : "Pick a style";
-  document.getElementById("again").value = state.dont_ask_again || "";
-  document.getElementById("cards").replaceChildren(...state.options.map((o) => {
-    const card = CARDS[o.slug];
-    const b = el("button", "card");
-    b.type = "button";
-    b.dataset.slug = o.slug;
-    b.setAttribute("aria-pressed", String(state.chosen === o.slug));
-    b.setAttribute("aria-label", "Use " + o.name);
-    const sw = el("div", "sw");
-    card.swatches.forEach((c) => { const i = el("i"); i.style.background = c; sw.append(i); });
-    b.append(mock(card), el("div", "name", o.name), el("div", "why", card.why), sw);
-    return b;
-  }));
+  const opened = state.options.find((o) => o.slug === open);
+  const grid = document.getElementById("cards"), more = document.getElementById("more"), pane = document.getElementById("detail");
+  grid.hidden = !!opened;
+  pane.hidden = !opened;
+  more.hidden = !!opened || state.options.length <= shown;
+  if (opened) pane.replaceChildren(...detail(opened));
+  else grid.replaceChildren(...state.options.slice(0, shown).map(tile));
+  const again = document.getElementById("again"), scope = document.getElementById("scope");
+  again.checked = !!state.dont_ask_again;
+  scope.hidden = !state.dont_ask_again;
+  for (const r of scope.querySelectorAll("input")) r.checked = r.value === state.dont_ask_again;
 }
 function apply(s) {  // any valid state, from the user or pushed from outside
   if (!s || !Array.isArray(s.options)) return;
   const known = s.options.filter((o) => o && CARDS[o.slug]);
   state = {
-    page_kind: s.page_kind || state.page_kind, title: typeof s.title === "string" ? s.title : state.title,
+    title: typeof s.title === "string" ? s.title : state.title,
     options: known.length ? known : state.options,
     chosen: CARDS[s.chosen] ? s.chosen : null,
     dont_ask_again: AGAIN[s.dont_ask_again] ? s.dont_ask_again : null,
   };
   render();
 }
+function save() { if (api) api.setState(state); }
 function send(message) {
   if (state.dont_ask_again) message += " — don't ask again (" + AGAIN[state.dont_ask_again] + ")";
   if (api) { api.setState(state); api.submit(state, message); }
 }
-document.getElementById("cards").addEventListener("click", (e) => {
-  const b = e.target.closest(".card");
-  if (!b) return;
-  state.chosen = b.dataset.slug;
+function focus(selector) { const n = document.querySelector(selector); if (n) n.focus(); }
+document.getElementById("options").addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-action]");
+  if (!b) {  // a tap on a preview shows its actions (touch has no hover)
+    const card = e.target.closest(".card");
+    if (card) card.classList.toggle("show");
+    return;
+  }
+  const slug = b.dataset.slug;
+  if (b.dataset.action === "use") {
+    state.chosen = slug;
+    send("Use " + CARDS[slug].name);
+  } else if (b.dataset.action === "learn") {
+    open = slug;
+    render();
+    focus("#detail .btn");
+  } else {
+    open = null;
+    render();
+    focus('.card[data-slug="' + CSS.escape(slug) + '"] .btn');
+  }
+});
+document.getElementById("more").addEventListener("click", () => {
+  shown = state.options.length;
   render();
-  send("Use " + CARDS[state.chosen].name);
+  focus('.card:nth-child(' + (FIRST + 1) + ') .btn');
 });
 document.getElementById("pick").addEventListener("click", () => { state.chosen = null; send("Just pick for me"); });
-document.getElementById("more").addEventListener("click", () => { if (api) api.submit(state, "Show me more styles"); });
 document.getElementById("again").addEventListener("change", (e) => {
-  state.dont_ask_again = AGAIN[e.target.value] ? e.target.value : null;
-  if (api) api.setState(state);
+  state.dont_ask_again = e.target.checked ? "global" : null;
+  render();
+  save();
+});
+document.getElementById("scope").addEventListener("change", (e) => {
+  if (AGAIN[e.target.value]) state.dont_ask_again = e.target.value;
+  save();
 });
 render();
 if (api) { apply(api.getState()); api.onState(apply); }

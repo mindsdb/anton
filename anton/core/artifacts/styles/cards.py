@@ -1,19 +1,23 @@
-"""The style cards widget (ENG-5738): a few live specimens to pick a look from.
+"""The style cards widget (ENG-5738): a few catalog styles to pick a look from.
 
-`build_page` fills `card_template.html` with the chosen styles' tokens, a
-mock of the page kind, and their display faces cut to basic Latin
-(`card_fonts/`, named in each style's `card.font`, made by
-`scripts/build_style_catalog.py --card-fonts` from the verified woff2 files) as `data:` URIs: an inline widget makes no network
-request. No model call: the page is ready in milliseconds.
+`build_page` fills `card_template.html` with up to `MAX_OPTIONS` styles: four
+shown, the next four revealed in the page itself. Each carries a screenshot
+of the style's showroom page (`card_previews/`, a dashboard for a dashboard
+or tool, a newspaper otherwise), its palette with the brand applied, its
+signature moves, and its display face cut to basic Latin and body face cut to
+the letters of its name (`card_fonts/`), all as `data:` URIs: an inline widget
+makes no network request. Both are made by `scripts/build_style_catalog.py`
+(`--previews`, `--card-fonts`) and named in each style's `card`. No model
+call: the page is ready in milliseconds.
 
 The widget's state is the readable JSON a voice assistant can read and set:
 
-    {"page_kind": "deck", "title": "Q3 results", "options": [{"slug": "swiss", "name": "Swiss"}],
+    {"title": "Q3 results", "options": [{"slug": "swiss", "name": "Swiss"}],
      "chosen": null, "dont_ask_again": null}
 
-Picking a card submits "Use <name>" ("Just pick for me" for the other
-button), plus " — don't ask again (everywhere|in this project)" when the
-person ticked it; `DONT_ASK_TEXT` is what is remembered then.
+Only "Use this style" submits, as "Use <name>" ("Just pick for me" for the
+other button), plus " — don't ask again (everywhere|in this project)" when
+the person ticked it; `DONT_ASK_TEXT` is what is remembered then.
 """
 
 from __future__ import annotations
@@ -31,49 +35,58 @@ SLUG_PREFIX = "style-options-"
 ARTIFACT_NAME = "Style options"
 MARKER = "[style-cards:off]"
 DONT_ASK_TEXT = f"Don't ask me to choose a style before building an artifact; pick one yourself. {MARKER}"
-MAX_CARDS = 4
+# Styles the widget carries; it shows the first four and reveals the rest itself.
+MAX_OPTIONS = 8
 PAGE_MAX_BYTES = 200 * 1024
-# A logo larger than this stays out of the cards (the whole widget must fit its limit).
-_CARD_LOGO_MAX_BYTES = 40 * 1024
 _HERE = Path(__file__).parent
 _FONTS_DIR = _HERE / "card_fonts"
+_PREVIEWS_DIR = _HERE / "card_previews"
+# The showroom page each page kind is previewed on; any other kind: "daily".
+_PREVIEW_APP = {"dashboard": "pulse", "tool": "pulse"}
+_PALETTE = (("bg", "Background"), ("surface", "Surface"), ("fg", "Ink"), ("accent", "Accent"), ("edge", "Rule"))
+_MAX_MOVES = 4
 
 
-def _face(style: dict) -> tuple[str, str, int]:
-    """(@font-face rule or "", CSS family stack, weight) for the style's display type."""
-    spec = style["fonts"]["display"]
-    weight = max(spec["weights"]) if spec["weights"] else 700
-    path = _FONTS_DIR / style["card"]["font"] if style["card"]["font"] else None
+def _data_uri(path: Path, mime: str) -> str:
+    return f"data:{mime};base64,{base64.b64encode(path.read_bytes()).decode('ascii')}"
+
+
+def _face(file: str, faces: dict[str, str], weight: int) -> str:
+    """The CSS family name of a card font file, its @font-face added to `faces` once; "" when absent."""
+    path = _FONTS_DIR / file if file else None
     if path is None or not path.is_file():
-        return "", spec["stack"], weight
-    name = f"card-{style['slug']}"
-    data = base64.b64encode(path.read_bytes()).decode("ascii")
-    rule = (f"@font-face{{font-family:'{name}';font-weight:{weight};font-display:block;"
-            f"src:url(data:font/woff2;base64,{data}) format('woff2')}}")
-    return rule, f"'{name}', {spec['stack']}", weight
+        return ""
+    name = "card-" + path.stem
+    if name not in faces:
+        faces[name] = (f"@font-face{{font-family:'{name}';font-weight:{weight};font-display:block;"
+                       f"src:url({_data_uri(path, 'font/woff2')}) format('woff2')}}")
+    return f"'{name}', "
 
 
-def _card(style: dict, brand: dict | None, logo: str | None) -> tuple[dict, str]:
-    rule, display, weight = _face(style)
+def _moves(style: dict) -> list[str]:
+    """What makes the style recognisable: its grammar, sentence by sentence, then its "do" rows."""
+    moves: list[str] = []
+    for move in [*re.split(r"(?<=[.!?])\s+", style["grammar"]), *style["do"]]:
+        if move and move not in moves and len(moves) < _MAX_MOVES:
+            moves.append(move)
+    return moves
+
+
+def _option(style: dict, page_kind: str, brand: dict | None, faces: dict[str, str]) -> dict:
     values = tokens(style, brand)
-    trait = style["card"]
-    radius = f"{brand['radius']}px" if (brand or {}).get("radius") is not None else trait.get("radius", "")
-    css_vars = {
-        "bg": values["bg"], "fg": values["fg"], "surface": values["surface"], "accent": values["accent"],
-        "on-accent": values["on-accent"], "edge": values["edge"], "display": display, "weight": str(weight),
-        "body": style["fonts"]["body"]["stack"],
+    display, body = style["fonts"]["display"], style["fonts"]["body"]
+    weight = max(display["weights"]) if display["weights"] else 700
+    preview = _PREVIEWS_DIR / style["card"]["previews"][_PREVIEW_APP.get(page_kind, "daily")]
+    return {
+        "name": style["name"], "about": style["summary"], "moves": _moves(style),
+        "preview": _data_uri(preview, "image/webp") if preview.is_file() else "",
+        "palette": [{"label": label, "value": values[key]} for key, label in _PALETTE],
+        "on_accent": values["on-accent"],
+        "display": {"family": display["family"] or display["stack"].split(",")[0].strip("' "),
+                    "stack": _face(style["card"]["font"], faces, weight) + display["stack"], "weight": weight},
+        "body": {"family": body["family"] or body["stack"].split(",")[0].strip("' "),
+                 "stack": _face(style["card"]["body_font"], faces, 400) + body["stack"]},
     }
-    for key, value in (("radius", radius), ("border", trait.get("border", "")), ("shadow", trait.get("shadow", ""))):
-        if value:
-            css_vars[key] = value
-    card = {
-        "name": style["name"], "why": style["summary"],
-        "swatches": [values["bg"], values["fg"], values["accent"], values["surface"]],
-        "vars": css_vars,
-    }
-    if logo:
-        card["logo"] = logo
-    return card, rule
 
 
 def _script_json(value: object) -> str:
@@ -81,34 +94,41 @@ def _script_json(value: object) -> str:
     return json.dumps(value, ensure_ascii=False).replace("</", "<\\/").replace("<!--", "<\\!--")
 
 
+def _fill(template: str, options: dict, faces: dict[str, str], state: dict, logo: str | None) -> str:
+    return (template.replace("/*__FONTS__*/", "\n".join(faces.values()))
+            .replace("/*__CARDS__*/", _script_json(options))
+            .replace("/*__STATE__*/", _script_json(state))
+            .replace("/*__LOGO__*/", _script_json(logo or "")))
+
+
 def build_page(slugs: list[str], *, page_kind: str, title: str = "", brand: dict | None = None) -> tuple[str, dict]:
-    """(the widget's HTML, its initial state) for these styles, at most `MAX_CARDS`."""
-    styles = [s for s in (catalog.get(slug) for slug in slugs) if s][:MAX_CARDS]
+    """(the widget's HTML, its initial state) for these styles, at most `MAX_OPTIONS`.
+
+    Within `PAGE_MAX_BYTES`: past it the brand logo goes first, then the
+    last styles, down to four."""
+    styles = [s for s in (catalog.get(slug) for slug in slugs) if s][:MAX_OPTIONS]
     if not styles:
         raise ValueError("no known style to show")
-    logo = None
     uri = (brand or {}).get("logo_data_uri")
-    found = logo_bytes(uri) if uri else None
-    if found and len(found[1]) <= _CARD_LOGO_MAX_BYTES:
-        logo = uri
-    cards, faces = {}, []
-    for style in styles:
-        card, rule = _card(style, brand, logo)
-        cards[style["slug"]] = card
-        if rule:
-            faces.append(rule)
-    state = {
-        "page_kind": page_kind, "title": title.strip()[:120],
-        "options": [{"slug": s["slug"], "name": s["name"]} for s in styles],
-        "chosen": None, "dont_ask_again": None,
-    }
+    logo = uri if uri and logo_bytes(uri) else None
     template = (_HERE / "card_template.html").read_text(encoding="utf-8")
-    page = (template.replace("/*__FONTS__*/", "\n".join(faces))
-            .replace("/*__CARDS__*/", _script_json(cards))
-            .replace("/*__STATE__*/", _script_json(state)))
-    if len(page.encode("utf-8")) > PAGE_MAX_BYTES:
-        raise ValueError("the style cards would exceed the widget size limit")
-    return page, state
+    while True:
+        faces: dict[str, str] = {}
+        options = {s["slug"]: _option(s, page_kind, brand, faces) for s in styles}
+        state = {
+            "title": title.strip()[:120],
+            "options": [{"slug": s["slug"], "name": s["name"]} for s in styles],
+            "chosen": None, "dont_ask_again": None,
+        }
+        page = _fill(template, options, faces, state, logo)
+        if len(page.encode("utf-8")) <= PAGE_MAX_BYTES:
+            return page, state
+        if logo:
+            logo = None
+        elif len(styles) > 4:
+            styles.pop()
+        else:
+            raise ValueError("the style cards would exceed the widget size limit")
 
 
 def parse_submission(text: str) -> dict | None:
@@ -129,5 +149,5 @@ def parse_submission(text: str) -> dict | None:
 
 
 __all__ = [
-    "ARTIFACT_NAME", "DONT_ASK_TEXT", "MARKER", "MAX_CARDS", "SLUG_PREFIX", "build_page", "parse_submission",
+    "ARTIFACT_NAME", "DONT_ASK_TEXT", "MARKER", "MAX_OPTIONS", "SLUG_PREFIX", "build_page", "parse_submission",
 ]

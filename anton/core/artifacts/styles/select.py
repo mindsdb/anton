@@ -77,8 +77,9 @@ def shortlist(
     subjects: "list[str] | tuple[str, ...]" = (),
     allowed: "list[str] | tuple[str, ...] | None" = None,
     recent: "list[str] | tuple[str, ...]" = (),
+    limit: int = MAX_SHORTLIST,
 ) -> list[str]:
-    """At most six slugs for `page_kind`, best first. Deterministic.
+    """At most `limit` slugs for `page_kind`, best first. Deterministic.
 
     `allowed` is the org's list ([] or None: every style); `recent` the
     styles of the latest artifacts, newest first, which rank lower the more
@@ -111,7 +112,7 @@ def shortlist(
         if score <= 0 and not allow:
             continue
         scored.append((-(score - recency.get(slug, 0)), order, slug))
-    return [slug for _, _, slug in sorted(scored)[:MAX_SHORTLIST]]
+    return [slug for _, _, slug in sorted(scored)[:limit]]
 
 
 __all__ = ["MAX_SHORTLIST", "PAGE_KINDS", "page_kind_of", "shortlist", "subjects_of"]

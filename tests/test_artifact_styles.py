@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 from pathlib import Path
@@ -168,18 +169,48 @@ def test_brand_tokens_win_and_the_block_fits():
 
 # ── cards ───────────────────────────────────────────────────────────────────
 
+def test_every_style_has_its_card_previews_and_fonts():
+    for slug in catalog.slugs():
+        card = catalog.get(slug)["card"]
+        assert set(card["previews"]) == {"pulse", "daily"}
+        for name in card["previews"].values():
+            size = (cards._PREVIEWS_DIR / name).stat().st_size
+            assert 0 < size <= 25 * 1024, name
+        for name in (card["font"], card["body_font"]):
+            assert not name or (cards._FONTS_DIR / name).is_file(), name
+
+
 @pytest.mark.parametrize("kind", PAGE_KINDS)
 def test_the_cards_are_small_offline_and_self_describing(kind):
-    html, state = cards.build_page(shortlist(kind), page_kind=kind, title="Q3 </script> results",
+    picks = shortlist(kind, limit=cards.MAX_OPTIONS)
+    html, state = cards.build_page(picks, page_kind=kind, title="Q3 </script> results",
                                    brand=brand_mod.parse_brand(BRAND))
     assert len(html.encode()) <= cards.PAGE_MAX_BYTES
     # Widgets on the web share the shell's policy, which allows jsDelivr: the
-    # cards keep off the network themselves, fonts and logo as data: URIs.
-    assert not re.search(r"https?://", html.replace("http://www.w3.org/2000/svg", ""))
+    # cards keep off the network themselves, previews, fonts and logo as data: URIs.
+    assert not re.search(r"https?://", html)
+    assert html.count("data:image/webp;base64,") == len(picks)
     assert "</script> results" not in html
-    assert state == {"page_kind": kind, "title": "Q3 </script> results",
-                     "options": [{"slug": s, "name": catalog.get(s)["name"]} for s in shortlist(kind)[:cards.MAX_CARDS]],
+    assert state == {"title": "Q3 </script> results",
+                     "options": [{"slug": s, "name": catalog.get(s)["name"]} for s in picks],
                      "chosen": None, "dont_ask_again": None}
+    # Only "Use this style" and "Just pick for me" submit; "More styles" stays in the page.
+    assert html.count("api.submit(") == 1
+    assert 'send("Use " + CARDS[slug].name)' in html and 'send("Just pick for me")' in html
+    assert 'message += " — don\'t ask again (" + AGAIN[state.dont_ask_again] + ")"' in html
+    assert "Show me more" not in html
+
+
+def test_the_cards_drop_the_logo_then_styles_to_fit_the_widget_limit():
+    def weight(slug):
+        card = catalog.get(slug)["card"]
+        return sum((cards._PREVIEWS_DIR / n).stat().st_size for n in card["previews"].values())
+
+    heaviest = sorted(catalog.slugs(), key=weight)[-cards.MAX_OPTIONS:]
+    logo = "data:image/png;base64," + base64.b64encode(b"\x89PNG\r\n\x1a\n" + bytes(150_000)).decode()
+    html, state = cards.build_page(heaviest, page_kind="dashboard", brand={"logo_data_uri": logo})
+    assert len(html.encode()) <= cards.PAGE_MAX_BYTES
+    assert 4 <= len(state["options"]) and "data:image/png" not in html
 
 
 def _submission(state: dict, message: str = "Use Swiss", slug: str = "style-options-a1b2c3d4") -> str:
@@ -187,7 +218,7 @@ def _submission(state: dict, message: str = "Use Swiss", slug: str = "style-opti
 
 
 def test_a_cards_submit_is_parsed_and_others_are_not():
-    state = {"page_kind": "deck", "title": "", "options": [], "chosen": "swiss", "dont_ask_again": "project"}
+    state = {"title": "", "options": [], "chosen": "swiss", "dont_ask_again": "project"}
     assert cards.parse_submission(_submission(state)) == state
     assert cards.parse_submission(_submission(state, slug="sales-a1b2c3d4")) is None
     assert cards.parse_submission("Use Swiss") is None
@@ -212,7 +243,7 @@ async def test_dont_ask_again_is_remembered_in_code_and_stops_the_cards():
     cortex, encoded = _cortex()
     tasks = []
     session = SimpleNamespace(_cortex=cortex, _track_memory_write=tasks.append)
-    state = {"page_kind": "deck", "title": "", "options": [], "chosen": None, "dont_ask_again": "global"}
+    state = {"title": "", "options": [], "chosen": None, "dont_ask_again": "global"}
     assert await remember_choice(session, _submission(state, "Just pick for me — don't ask again (everywhere)"))
     await asyncio.gather(*tasks)
     assert [(e.text, e.kind, e.scope) for e in encoded] == [(cards.DONT_ASK_TEXT, "never", "global")]
@@ -236,15 +267,10 @@ async def test_show_style_options_writes_a_widget_with_its_state(tmp_path, monke
     slug = re.search(r"`(style-options-[^`]+)`", first.content).group(1)
     meta = store.read_metadata(slug)
     assert meta.display == "widget" and meta.primary == "index.html"
+    # Eight styles in the one widget: it shows four and reveals the rest itself.
     shown = json.loads((store.folder_for(slug) / "state.json").read_text())["options"]
-    # "More styles" fills the same widget with the next styles down.
-    more = await tool.handle_show_style_options(session, {"request": "a pitch deck", "more": True, "slug": slug})
-    assert f"`{slug}`" in more.content
-    assert [a.slug for a in store.list()] == [slug]
-    again = json.loads((store.folder_for(slug) / "state.json").read_text())["options"]
-    assert again and not {o["slug"] for o in shown} & {o["slug"] for o in again}
-    bad = await tool.handle_show_style_options(session, {"request": "a deck", "more": True, "slug": "sales-1"})
-    assert bad.ok is False
+    assert len(shown) == cards.MAX_OPTIONS
+    assert "more" not in tool.SHOW_STYLE_OPTIONS_TOOL.input_schema["properties"]
 
     off = SimpleNamespace(_cortex=_cortex(cards.DONT_ASK_TEXT)[0], _brand=None, _scratchpads=None)
     assert "not to be shown" in (await tool.handle_show_style_options(off, {"request": "a deck"})).content

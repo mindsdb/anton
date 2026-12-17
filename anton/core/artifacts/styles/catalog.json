@@ -178,7 +178,12 @@
     "radius": "",
     "shadow": "",
     "border": "",
-    "font": "source-serif-4-700.woff2"
+    "font": "source-serif-4-700.woff2",
+    "body_font": "source-sans-3-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-academic.webp",
+     "daily": "daily-academic.webp"
+    }
    }
   },
   {
@@ -247,7 +252,12 @@
     "radius": "",
     "shadow": "3px 3px #0e2b55",
     "border": "2px solid #111",
-    "font": ""
+    "font": "",
+    "body_font": "",
+    "previews": {
+     "pulse": "pulse-amiga.webp",
+     "daily": "daily-amiga.webp"
+    }
    }
   },
   {
@@ -321,7 +331,12 @@
     "radius": "",
     "shadow": "",
     "border": "3px solid #151515",
-    "font": "archivo-black-400.woff2"
+    "font": "archivo-black-400.woff2",
+    "body_font": "space-mono-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-anti-design.webp",
+     "daily": "daily-anti-design.webp"
+    }
    }
   },
   {
@@ -393,7 +408,12 @@
     "radius": "9px",
     "shadow": "inset 0 1px white",
     "border": "1px solid #8d9bac",
-    "font": "nunito-sans-700.woff2"
+    "font": "nunito-sans-700.woff2",
+    "body_font": "arimo-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-aqua.webp",
+     "daily": "daily-aqua.webp"
+    }
    }
   },
   {
@@ -469,7 +489,12 @@
     "radius": "",
     "shadow": "inset 6px 0 #aaa99f",
     "border": "8px solid #5d655e",
-    "font": "archivo-700.woff2"
+    "font": "archivo-700.woff2",
+    "body_font": "barlow-condensed-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-architectural-brutalism.webp",
+     "daily": "daily-architectural-brutalism.webp"
+    }
    }
   },
   {
@@ -539,7 +564,12 @@
     "radius": "",
     "shadow": "",
     "border": "1px solid #aba68d",
-    "font": "source-sans-3-700.woff2"
+    "font": "source-sans-3-700.woff2",
+    "body_font": "source-sans-3-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-archival-computing.webp",
+     "daily": "daily-archival-computing.webp"
+    }
    }
   },
   {
@@ -613,7 +643,12 @@
     "radius": "",
     "shadow": "2px 3px #c5b794",
     "border": "1px solid #a29173",
-    "font": "libre-baskerville-700.woff2"
+    "font": "libre-baskerville-700.woff2",
+    "body_font": "libre-baskerville-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-archival-design.webp",
+     "daily": "daily-archival-design.webp"
+    }
    }
   },
   {
@@ -688,7 +723,12 @@
     "radius": "",
     "shadow": "",
     "border": "1px solid #a8915d",
-    "font": ""
+    "font": "",
+    "body_font": "source-sans-3-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-art-deco.webp",
+     "daily": "daily-art-deco.webp"
+    }
    }
   },
   {
@@ -764,7 +804,12 @@
     "radius": "",
     "shadow": "",
     "border": "1px solid #7c845f",
-    "font": "alegreya-700.woff2"
+    "font": "alegreya-700.woff2",
+    "body_font": "alegreya-sans-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-arts-crafts.webp",
+     "daily": "daily-arts-crafts.webp"
+    }
    }
   },
   {
@@ -837,7 +882,12 @@
     "radius": "",
     "shadow": "3px 3px #164e3f",
     "border": "2px solid #111",
-    "font": ""
+    "font": "",
+    "body_font": "ibm-plex-sans-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-atari-st.webp",
+     "daily": "daily-atari-st.webp"
+    }
    }
   },
   {
@@ -902,7 +952,12 @@
     "radius": "15px",
     "shadow": "",
     "border": "8px double #81937e",
-    "font": ""
+    "font": "",
+    "body_font": "",
+    "previews": {
+     "pulse": "pulse-atompunk.webp",
+     "daily": "daily-atompunk.webp"
+    }
    }
   },
   {
@@ -978,7 +1033,12 @@
     "radius": "0 100px 0 0",
     "shadow": "",
     "border": "8px solid #e5b531",
-    "font": "jost-700.woff2"
+    "font": "jost-700.woff2",
+    "body_font": "barlow-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-bauhaus.webp",
+     "daily": "daily-bauhaus.webp"
+    }
    }
   },
   {
@@ -1053,7 +1113,12 @@
     "radius": "22px",
     "shadow": "",
     "border": "",
-    "font": "dm-sans-700.woff2"
+    "font": "dm-sans-700.woff2",
+    "body_font": "manrope-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-bento.webp",
+     "daily": "daily-bento.webp"
+    }
    }
   },
   {
@@ -1128,7 +1193,12 @@
     "radius": "",
     "shadow": "8px 8px 0 #0007",
     "border": "4px double #222",
-    "font": "vt323-400.woff2"
+    "font": "vt323-400.woff2",
+    "body_font": "ibm-plex-mono-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-borland.webp",
+     "daily": "daily-borland.webp"
+    }
    }
   },
   {
@@ -1203,7 +1273,12 @@
     "radius": "4px",
     "shadow": "inset 0 4px 8px #1119",
     "border": "1px solid #b1aa9c",
-    "font": "barlow-700.woff2"
+    "font": "barlow-700.woff2",
+    "body_font": "ibm-plex-sans-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-braun.webp",
+     "daily": "daily-braun.webp"
+    }
    }
   },
   {
@@ -1283,7 +1358,12 @@
     "radius": "",
     "shadow": "4px 4px 0",
     "border": "2px solid",
-    "font": "archivo-black-400.woff2"
+    "font": "archivo-black-400.woff2",
+    "body_font": "space-grotesk-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-brutal.webp",
+     "daily": "daily-brutal.webp"
+    }
    }
   },
   {
@@ -1363,7 +1443,12 @@
     "radius": "4px",
     "shadow": "3px 3px #303e4222",
     "border": "1px solid #b9b29a",
-    "font": "ibm-plex-sans-condensed-700.woff2"
+    "font": "ibm-plex-sans-condensed-700.woff2",
+    "body_font": "public-sans-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-cartographic.webp",
+     "daily": "daily-cartographic.webp"
+    }
    }
   },
   {
@@ -1434,7 +1519,12 @@
     "radius": "2px",
     "shadow": "inset 0 0 0 3px #111c14",
     "border": "8px inset #697260",
-    "font": "rajdhani-700.woff2"
+    "font": "rajdhani-700.woff2",
+    "body_font": "share-tech-mono-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-cassette.webp",
+     "daily": "daily-cassette.webp"
+    }
    }
   },
   {
@@ -1508,7 +1598,12 @@
     "radius": "3px",
     "shadow": "",
     "border": "1px solid #91b0ad",
-    "font": "barlow-700.woff2"
+    "font": "barlow-700.woff2",
+    "body_font": "public-sans-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-civic-futurism.webp",
+     "daily": "daily-civic-futurism.webp"
+    }
    }
   },
   {
@@ -1585,7 +1680,12 @@
     "radius": "20px",
     "shadow": "inset 0 3px 3px #fff9,0 3px 0 #aa7e5d",
     "border": "1px solid #b59072",
-    "font": "fredoka-700.woff2"
+    "font": "fredoka-700.woff2",
+    "body_font": "nunito-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-clay.webp",
+     "daily": "daily-clay.webp"
+    }
    }
   },
   {
@@ -1661,7 +1761,12 @@
     "radius": "",
     "shadow": "",
     "border": "1px solid #aac5c8",
-    "font": "space-grotesk-700.woff2"
+    "font": "space-grotesk-700.woff2",
+    "body_font": "space-grotesk-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-clinical-futurism.webp",
+     "daily": "daily-clinical-futurism.webp"
+    }
    }
   },
   {
@@ -1731,7 +1836,12 @@
     "radius": "",
     "shadow": "",
     "border": "",
-    "font": ""
+    "font": "",
+    "body_font": "",
+    "previews": {
+     "pulse": "pulse-constructivism.webp",
+     "daily": "daily-constructivism.webp"
+    }
    }
   },
   {
@@ -1803,7 +1913,12 @@
     "radius": "",
     "shadow": "",
     "border": "1px solid #aebfb4",
-    "font": "barlow-condensed-700.woff2"
+    "font": "barlow-condensed-700.woff2",
+    "body_font": "ibm-plex-sans-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-corporate-dystopian.webp",
+     "daily": "daily-corporate-dystopian.webp"
+    }
    }
   },
   {
@@ -1877,7 +1992,12 @@
     "radius": "30px",
     "shadow": "",
     "border": "2px solid #6f3a73",
-    "font": "plus-jakarta-sans-700.woff2"
+    "font": "plus-jakarta-sans-700.woff2",
+    "body_font": "dm-sans-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-corporate-memphis.webp",
+     "daily": "daily-corporate-memphis.webp"
+    }
    }
   },
   {
@@ -1954,7 +2074,12 @@
     "radius": "",
     "shadow": "",
     "border": "1px solid #859559",
-    "font": "oxanium-700.woff2"
+    "font": "oxanium-700.woff2",
+    "body_font": "rajdhani-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-cyberpunk.webp",
+     "daily": "daily-cyberpunk.webp"
+    }
    }
   },
   {
@@ -2028,7 +2153,12 @@
     "radius": "2px",
     "shadow": "inset 0 1px #8fa19b33",
     "border": "1px solid #697e7c",
-    "font": "ibm-plex-sans-condensed-700.woff2"
+    "font": "ibm-plex-sans-condensed-700.woff2",
+    "body_font": "ibm-plex-sans-condensed-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-dark-industrial.webp",
+     "daily": "daily-dark-industrial.webp"
+    }
    }
   },
   {
@@ -2098,7 +2228,12 @@
     "radius": "",
     "shadow": "",
     "border": "8px solid #141414",
-    "font": ""
+    "font": "",
+    "body_font": "",
+    "previews": {
+     "pulse": "pulse-de-stijl.webp",
+     "daily": "daily-de-stijl.webp"
+    }
    }
   },
   {
@@ -2173,7 +2308,12 @@
     "radius": "",
     "shadow": "",
     "border": "",
-    "font": "barlow-condensed-700.woff2"
+    "font": "barlow-condensed-700.woff2",
+    "body_font": "space-grotesk-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-deconstructivism.webp",
+     "daily": "daily-deconstructivism.webp"
+    }
    }
   },
   {
@@ -2251,7 +2391,12 @@
     "radius": "",
     "shadow": "",
     "border": "4px solid #f3b84e",
-    "font": "unbounded-700.woff2"
+    "font": "unbounded-700.woff2",
+    "body_font": "space-grotesk-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-digital-maximalism.webp",
+     "daily": "daily-digital-maximalism.webp"
+    }
    }
   },
   {
@@ -2328,7 +2473,12 @@
     "radius": "8px",
     "shadow": "0 8px 20px #49372125",
     "border": "8px ridge #a89a7e",
-    "font": "jost-700.woff2"
+    "font": "jost-700.woff2",
+    "body_font": "barlow-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-domestic-futurism.webp",
+     "daily": "daily-domestic-futurism.webp"
+    }
    }
   },
   {
@@ -2395,7 +2545,12 @@
     "radius": "",
     "shadow": "",
     "border": "1px solid #777",
-    "font": ""
+    "font": "",
+    "body_font": "",
+    "previews": {
+     "pulse": "pulse-early-web.webp",
+     "daily": "daily-early-web.webp"
+    }
    }
   },
   {
@@ -2476,7 +2631,12 @@
     "radius": "",
     "shadow": "",
     "border": "1px solid #9a917c",
-    "font": "newsreader-700.woff2"
+    "font": "newsreader-700.woff2",
+    "body_font": "source-sans-3-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-editorial.webp",
+     "daily": "daily-editorial.webp"
+    }
    }
   },
   {
@@ -2551,7 +2711,12 @@
     "radius": "",
     "shadow": "",
     "border": "2px solid #006573",
-    "font": "lato-700.woff2"
+    "font": "lato-700.woff2",
+    "body_font": "lato-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-flat.webp",
+     "daily": "daily-flat.webp"
+    }
    }
   },
   {
@@ -2622,7 +2787,12 @@
     "radius": "12px",
     "shadow": "inset 0 1px 0 rgba(255,255,255,.8)",
     "border": "1px solid rgba(255,255,255,.9)",
-    "font": ""
+    "font": "",
+    "body_font": "",
+    "previews": {
+     "pulse": "pulse-frutiger-aero.webp",
+     "daily": "daily-frutiger-aero.webp"
+    }
    }
   },
   {
@@ -2696,7 +2866,12 @@
     "radius": "16px",
     "shadow": "0 5px 15px #1c3e4d22",
     "border": "1px solid #d5f1f3",
-    "font": "inter-700.woff2"
+    "font": "inter-700.woff2",
+    "body_font": "inter-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-glass.webp",
+     "daily": "daily-glass.webp"
+    }
    }
   },
   {
@@ -2768,7 +2943,12 @@
     "radius": "",
     "shadow": "",
     "border": "",
-    "font": "lato-700.woff2"
+    "font": "lato-700.woff2",
+    "body_font": "lato-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-her.webp",
+     "daily": "daily-her.webp"
+    }
    }
   },
   {
@@ -2844,7 +3024,12 @@
     "radius": "",
     "shadow": "",
     "border": "1px solid #64808a",
-    "font": "barlow-condensed-700.woff2"
+    "font": "barlow-condensed-700.woff2",
+    "body_font": "barlow-condensed-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-high-tech.webp",
+     "daily": "daily-high-tech.webp"
+    }
    }
   },
   {
@@ -2916,7 +3101,12 @@
     "radius": "6px",
     "shadow": "6px 6px #181818",
     "border": "2px solid #181818",
-    "font": "ibm-plex-sans-700.woff2"
+    "font": "ibm-plex-sans-700.woff2",
+    "body_font": "ibm-plex-sans-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-hypercard.webp",
+     "daily": "daily-hypercard.webp"
+    }
    }
   },
   {
@@ -2991,7 +3181,12 @@
     "radius": "",
     "shadow": "",
     "border": "2px solid #005d87",
-    "font": "public-sans-700.woff2"
+    "font": "public-sans-700.woff2",
+    "body_font": "source-sans-3-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-institutional-modernism.webp",
+     "daily": "daily-institutional-modernism.webp"
+    }
    }
   },
   {
@@ -3065,7 +3260,12 @@
     "radius": "3px",
     "shadow": "inset 0 1px #d6dac155",
     "border": "1px solid #939984",
-    "font": "barlow-condensed-700.woff2"
+    "font": "barlow-condensed-700.woff2",
+    "body_font": "barlow-condensed-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-instrumentation.webp",
+     "daily": "daily-instrumentation.webp"
+    }
    }
   },
   {
@@ -3142,7 +3342,12 @@
     "radius": "",
     "shadow": "",
     "border": "2px solid #252a27",
-    "font": "barlow-700.woff2"
+    "font": "barlow-700.woff2",
+    "body_font": "source-sans-3-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-isotype.webp",
+     "daily": "daily-isotype.webp"
+    }
    }
   },
   {
@@ -3218,7 +3423,12 @@
     "radius": "",
     "shadow": "",
     "border": "",
-    "font": ""
+    "font": "",
+    "body_font": "",
+    "previews": {
+     "pulse": "pulse-japanese-minimalism.webp",
+     "daily": "daily-japanese-minimalism.webp"
+    }
    }
   },
   {
@@ -3288,7 +3498,12 @@
     "radius": "35px 0 0 0",
     "shadow": "",
     "border": "",
-    "font": ""
+    "font": "",
+    "body_font": "barlow-condensed-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-lcars.webp",
+     "daily": "daily-lcars.webp"
+    }
    }
   },
   {
@@ -3364,7 +3579,12 @@
     "radius": "",
     "shadow": "",
     "border": "2px solid #39382d",
-    "font": "alegreya-700.woff2"
+    "font": "alegreya-700.woff2",
+    "body_font": "libre-caslon-text-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-letterpress.webp",
+     "daily": "daily-letterpress.webp"
+    }
    }
   },
   {
@@ -3442,7 +3662,12 @@
     "radius": "",
     "shadow": "",
     "border": "",
-    "font": "bodoni-moda-700.woff2"
+    "font": "bodoni-moda-700.woff2",
+    "body_font": "dm-sans-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-luxury-editorial.webp",
+     "daily": "daily-luxury-editorial.webp"
+    }
    }
   },
   {
@@ -3512,7 +3737,12 @@
     "radius": "4px",
     "shadow": "3px 3px #111",
     "border": "2px solid #111",
-    "font": ""
+    "font": "",
+    "body_font": "ibm-plex-sans-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-macintosh.webp",
+     "daily": "daily-macintosh.webp"
+    }
    }
   },
   {
@@ -3585,7 +3815,12 @@
     "radius": "16px",
     "shadow": "0 1px 2px rgba(28,27,34,.08)",
     "border": "",
-    "font": "roboto-700.woff2"
+    "font": "roboto-700.woff2",
+    "body_font": "roboto-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-material.webp",
+     "daily": "daily-material.webp"
+    }
    }
   },
   {
@@ -3661,7 +3896,12 @@
     "radius": "",
     "shadow": "",
     "border": "3px outset #939f8d",
-    "font": "barlow-condensed-700.woff2"
+    "font": "barlow-condensed-700.woff2",
+    "body_font": "barlow-condensed-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-mechanical-digitalism.webp",
+     "daily": "daily-mechanical-digitalism.webp"
+    }
    }
   },
   {
@@ -3744,7 +3984,12 @@
     "radius": "80px 0 0 0",
     "shadow": "6px 6px #232428",
     "border": "3px solid #232428",
-    "font": "fredoka-700.woff2"
+    "font": "fredoka-700.woff2",
+    "body_font": "space-grotesk-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-memphis.webp",
+     "daily": "daily-memphis.webp"
+    }
    }
   },
   {
@@ -3818,7 +4063,12 @@
     "radius": "",
     "shadow": "",
     "border": "",
-    "font": "literata-700.woff2"
+    "font": "literata-700.woff2",
+    "body_font": "ibm-plex-sans-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-modernist-book.webp",
+     "daily": "daily-modernist-book.webp"
+    }
    }
   },
   {
@@ -3893,7 +4143,12 @@
     "radius": "",
     "shadow": "",
     "border": "2px solid black",
-    "font": "geist-700.woff2"
+    "font": "geist-700.woff2",
+    "body_font": "geist-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-monochrome.webp",
+     "daily": "daily-monochrome.webp"
+    }
    }
   },
   {
@@ -3965,7 +4220,12 @@
     "radius": "",
     "shadow": "3px 3px black",
     "border": "3px double #aaaadd",
-    "font": "vt323-400.woff2"
+    "font": "vt323-400.woff2",
+    "body_font": "ibm-plex-mono-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-msdos.webp",
+     "daily": "daily-msdos.webp"
+    }
    }
   },
   {
@@ -4039,7 +4299,12 @@
     "radius": "24px",
     "shadow": "6px 6px 14px #aab8af,-6px -6px 14px #fff",
     "border": "1px solid #b7c5bc",
-    "font": "dm-sans-700.woff2"
+    "font": "dm-sans-700.woff2",
+    "body_font": "manrope-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-neumorphism.webp",
+     "daily": "daily-neumorphism.webp"
+    }
    }
   },
   {
@@ -4114,7 +4379,12 @@
     "radius": "",
     "shadow": "",
     "border": "",
-    "font": "space-grotesk-700.woff2"
+    "font": "space-grotesk-700.woff2",
+    "body_font": "ibm-plex-sans-condensed-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-new-wave.webp",
+     "daily": "daily-new-wave.webp"
+    }
    }
   },
   {
@@ -4186,7 +4456,12 @@
     "radius": "",
     "shadow": "4px 4px #29292b",
     "border": "3px outset #ddd",
-    "font": "arimo-700.woff2"
+    "font": "arimo-700.woff2",
+    "body_font": "arimo-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-nextstep.webp",
+     "daily": "daily-nextstep.webp"
+    }
    }
   },
   {
@@ -4255,7 +4530,12 @@
     "radius": "",
     "shadow": "",
     "border": "",
-    "font": ""
+    "font": "",
+    "body_font": "",
+    "previews": {
+     "pulse": "pulse-nosedive.webp",
+     "daily": "daily-nosedive.webp"
+    }
    }
   },
   {
@@ -4331,7 +4611,12 @@
     "radius": "50px",
     "shadow": "0 4px 0 #b9b3a5",
     "border": "",
-    "font": "figtree-700.woff2"
+    "font": "figtree-700.woff2",
+    "body_font": "figtree-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-olivetti.webp",
+     "daily": "daily-olivetti.webp"
+    }
    }
   },
   {
@@ -4403,7 +4688,12 @@
     "radius": "",
     "shadow": "3px 4px #344f58",
     "border": "3px outset #edf2eb",
-    "font": "ibm-plex-sans-700.woff2"
+    "font": "ibm-plex-sans-700.woff2",
+    "body_font": "arimo-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-os2.webp",
+     "daily": "daily-os2.webp"
+    }
    }
   },
   {
@@ -4475,7 +4765,12 @@
     "radius": "14px",
     "shadow": "inset 0 0 0 2px #4e6148",
     "border": "1px solid #52634a",
-    "font": "silkscreen-700.woff2"
+    "font": "silkscreen-700.woff2",
+    "body_font": "ibm-plex-sans-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-palm.webp",
+     "daily": "daily-palm.webp"
+    }
    }
   },
   {
@@ -4549,7 +4844,12 @@
     "radius": "",
     "shadow": "0 3px 0 #b8af97",
     "border": "1px solid #9d947d",
-    "font": "literata-700.woff2"
+    "font": "literata-700.woff2",
+    "body_font": "ibm-plex-sans-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-paper-computing.webp",
+     "daily": "daily-paper-computing.webp"
+    }
    }
   },
   {
@@ -4624,7 +4924,12 @@
     "radius": "2px",
     "shadow": "6px 6px 0 rgba(162,67,39,.25)",
     "border": "1px solid #a6b6ac",
-    "font": "newsreader-700.woff2"
+    "font": "newsreader-700.woff2",
+    "body_font": "source-sans-3-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-post-dashboard.webp",
+     "daily": "daily-post-dashboard.webp"
+    }
    }
   },
   {
@@ -4697,7 +5002,12 @@
     "radius": "",
     "shadow": "",
     "border": "3px dashed #161716",
-    "font": "archivo-black-400.woff2"
+    "font": "archivo-black-400.woff2",
+    "body_font": "",
+    "previews": {
+     "pulse": "pulse-punk-zine.webp",
+     "daily": "daily-punk-zine.webp"
+    }
    }
   },
   {
@@ -4773,7 +5083,12 @@
     "radius": "2px",
     "shadow": "",
     "border": "1px solid #bdc5b6",
-    "font": "manrope-700.woff2"
+    "font": "manrope-700.woff2",
+    "body_font": "atkinson-hyperlegible-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-quiet-computing.webp",
+     "daily": "daily-quiet-computing.webp"
+    }
    }
   },
   {
@@ -4847,7 +5162,12 @@
     "radius": "",
     "shadow": "",
     "border": "",
-    "font": "geist-700.woff2"
+    "font": "geist-700.woff2",
+    "body_font": "inter-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-radical-minimalism.webp",
+     "daily": "daily-radical-minimalism.webp"
+    }
    }
   },
   {
@@ -4922,7 +5242,12 @@
     "radius": "",
     "shadow": "",
     "border": "2px solid #111",
-    "font": "vt323-400.woff2"
+    "font": "vt323-400.woff2",
+    "body_font": "barlow-condensed-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-retro.webp",
+     "daily": "daily-retro.webp"
+    }
    }
   },
   {
@@ -4992,7 +5317,12 @@
     "radius": "",
     "shadow": "",
     "border": "1px solid #a5b1b8",
-    "font": "stix-two-text-700.woff2"
+    "font": "stix-two-text-700.woff2",
+    "body_font": "ibm-plex-sans-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-scientific-publishing.webp",
+     "daily": "daily-scientific-publishing.webp"
+    }
    }
   },
   {
@@ -5069,7 +5399,12 @@
     "radius": "",
     "shadow": "",
     "border": "1px solid #9fb5bd",
-    "font": "ibm-plex-sans-700.woff2"
+    "font": "ibm-plex-sans-700.woff2",
+    "body_font": "ibm-plex-sans-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-scientific-rationalism.webp",
+     "daily": "daily-scientific-rationalism.webp"
+    }
    }
   },
   {
@@ -5145,7 +5480,12 @@
     "radius": "4px",
     "shadow": "0 1px #fff8",
     "border": "1px solid #a89570",
-    "font": "lora-700.woff2"
+    "font": "lora-700.woff2",
+    "body_font": "ibm-plex-sans-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-skeuo.webp",
+     "daily": "daily-skeuo.webp"
+    }
    }
   },
   {
@@ -5222,7 +5562,12 @@
     "radius": "22px",
     "shadow": "0 5px 15px #3d4d3612",
     "border": "1px solid #c6cdbd",
-    "font": "dm-sans-700.woff2"
+    "font": "dm-sans-700.woff2",
+    "body_font": "nunito-sans-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-soft-ui.webp",
+     "daily": "daily-soft-ui.webp"
+    }
    }
   },
   {
@@ -5294,7 +5639,12 @@
     "radius": "30px",
     "shadow": "",
     "border": "1px solid #a8b48e",
-    "font": ""
+    "font": "",
+    "body_font": "manrope-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-solarpunk.webp",
+     "daily": "daily-solarpunk.webp"
+    }
    }
   },
   {
@@ -5374,7 +5724,12 @@
     "radius": "50px",
     "shadow": "inset 0 1px white",
     "border": "2px solid #8b9b9f",
-    "font": "michroma-400.woff2"
+    "font": "michroma-400.woff2",
+    "body_font": "jost-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-space-age.webp",
+     "daily": "daily-space-age.webp"
+    }
    }
   },
   {
@@ -5450,7 +5805,12 @@
     "radius": "18px",
     "shadow": "0 8px 20px #29473718",
     "border": "1px solid #97ada1",
-    "font": "space-grotesk-700.woff2"
+    "font": "space-grotesk-700.woff2",
+    "body_font": "ibm-plex-sans-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-spatial-computing.webp",
+     "daily": "daily-spatial-computing.webp"
+    }
    }
   },
   {
@@ -5533,7 +5893,12 @@
     "radius": "",
     "shadow": "",
     "border": "",
-    "font": "archivo-700.woff2"
+    "font": "archivo-700.woff2",
+    "body_font": "inter-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-swiss.webp",
+     "daily": "daily-swiss.webp"
+    }
    }
   },
   {
@@ -5609,7 +5974,12 @@
     "radius": "",
     "shadow": "",
     "border": "1px solid #9faab0",
-    "font": "ibm-plex-sans-700.woff2"
+    "font": "ibm-plex-sans-700.woff2",
+    "body_font": "ibm-plex-sans-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-technical-manual.webp",
+     "daily": "daily-technical-manual.webp"
+    }
    }
   },
   {
@@ -5684,7 +6054,12 @@
     "radius": "",
     "shadow": "",
     "border": "1px solid #9aafb0",
-    "font": "cormorant-garamond-700.woff2"
+    "font": "cormorant-garamond-700.woff2",
+    "body_font": "barlow-condensed-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-technical-romanticism.webp",
+     "daily": "daily-technical-romanticism.webp"
+    }
    }
   },
   {
@@ -5760,7 +6135,12 @@
     "radius": "",
     "shadow": "",
     "border": "",
-    "font": "share-tech-mono-400.woff2"
+    "font": "share-tech-mono-400.woff2",
+    "body_font": "ibm-plex-mono-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-terminal.webp",
+     "daily": "daily-terminal.webp"
+    }
    }
   },
   {
@@ -5834,7 +6214,12 @@
     "radius": "",
     "shadow": "",
     "border": "",
-    "font": "newsreader-700.woff2"
+    "font": "newsreader-700.woff2",
+    "body_font": "ibm-plex-sans-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-typographic-computing.webp",
+     "daily": "daily-typographic-computing.webp"
+    }
    }
   },
   {
@@ -5909,7 +6294,12 @@
     "radius": "",
     "shadow": "",
     "border": "",
-    "font": "unbounded-700.woff2"
+    "font": "unbounded-700.woff2",
+    "body_font": "ibm-plex-sans-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-typographic-maximalism.webp",
+     "daily": "daily-typographic-maximalism.webp"
+    }
    }
   },
   {
@@ -5990,7 +6380,12 @@
     "radius": "2px",
     "shadow": "",
     "border": "1px solid #d8dcd4",
-    "font": "barlow-700.woff2"
+    "font": "barlow-700.woff2",
+    "body_font": "ibm-plex-sans-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-ulm.webp",
+     "daily": "daily-ulm.webp"
+    }
    }
   },
   {
@@ -6066,7 +6461,12 @@
     "radius": "",
     "shadow": "4px 4px #243a40",
     "border": "4px outset #dedbd1",
-    "font": "arimo-700.woff2"
+    "font": "arimo-700.woff2",
+    "body_font": "arimo-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-unix-workstation.webp",
+     "daily": "daily-unix-workstation.webp"
+    }
    }
   },
   {
@@ -6133,7 +6533,12 @@
     "radius": "",
     "shadow": "",
     "border": "2px solid black",
-    "font": ""
+    "font": "",
+    "body_font": "",
+    "previews": {
+     "pulse": "pulse-web-brutalism.webp",
+     "daily": "daily-web-brutalism.webp"
+    }
    }
   },
   {
@@ -6208,7 +6613,12 @@
     "radius": "",
     "shadow": "1px 1px #333",
     "border": "3px outset #ddd",
-    "font": "arimo-700.woff2"
+    "font": "arimo-700.woff2",
+    "body_font": "arimo-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-windows31.webp",
+     "daily": "daily-windows31.webp"
+    }
    }
   },
   {
@@ -6280,7 +6690,12 @@
     "radius": "",
     "shadow": "4px 4px #003d3d",
     "border": "3px outset #ddd",
-    "font": "arimo-700.woff2"
+    "font": "arimo-700.woff2",
+    "body_font": "arimo-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-windows95.webp",
+     "daily": "daily-windows95.webp"
+    }
    }
   },
   {
@@ -6352,7 +6767,12 @@
     "radius": "",
     "shadow": "4px 4px #101410",
     "border": "2px solid #101410",
-    "font": "ibm-plex-sans-700.woff2"
+    "font": "ibm-plex-sans-700.woff2",
+    "body_font": "ibm-plex-sans-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-xerox-star.webp",
+     "daily": "daily-xerox-star.webp"
+    }
    }
   },
   {
@@ -6430,7 +6850,12 @@
     "radius": "40px 4px 40px 4px",
     "shadow": "inset 0 2px white,0 6px 0 #596d70",
     "border": "3px ridge #b9d1d1",
-    "font": "michroma-400.woff2"
+    "font": "michroma-400.woff2",
+    "body_font": "space-grotesk-400-name.woff2",
+    "previews": {
+     "pulse": "pulse-y2k.webp",
+     "daily": "daily-y2k.webp"
+    }
    }
   }
  ]

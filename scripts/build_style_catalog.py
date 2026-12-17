@@ -4,6 +4,7 @@ From the repository root:
 
   python scripts/build_style_catalog.py
   uv run --no-project --with fonttools --with brotli python scripts/build_style_catalog.py --card-fonts
+  uv run --no-project --with playwright --with pillow python scripts/build_style_catalog.py --previews
 
 Downloads the 85 guides of the interfaces collection
 (https://interfaces.apps.jbl2024.com, MIT) as `docs/styles/<slug>.md`, and the
@@ -20,7 +21,13 @@ Writes, under anton/core/artifacts/styles/:
   brand that asks for monospaced type loads);
 - with --card-fonts, card_fonts/<family>-<weight>.woff2: each display face
   cut to basic Latin with pyftsubset, from the verified woff2 (its SRI is
-  checked first), for the style cards, which make no network request.
+  checked first), and card_fonts/<family>-<weight>-name.woff2: each body
+  face cut to the letters of its own name, for the style cards, which make
+  no network request;
+- with --previews, card_previews/<app>-<slug>.webp: the top of each style's
+  showroom page (`pulse`, a dashboard, and `daily`, a newspaper) at
+  1280x800, shrunk to 560 px wide, captured with Playwright in the installed
+  Chrome (`channel="chrome"`), the showroom's own navigation and labels hidden.
 
 The source names of styles named after products, companies, people or films
 stay only in the credits; every text the code shows is scrubbed of them.
@@ -523,7 +530,7 @@ def build(src: Path, fonts: dict[str, dict]) -> dict:
         kinds = _page_kinds(slug, best_for) if tier != Q else []
         suits = best_for or "when asked for by name or look"
         one_line = f"{slug}: {name}, {summary[0].lower() + summary[1:].rstrip('.')}; suits {suits}."
-        display = fonts_rec["display"]
+        display, body = fonts_rec["display"], fonts_rec["body"]
         styles.append({
             "slug": slug, "name": name, "family": p.get("family") or "", "scheme": "dark" if dark else "light",
             "tier": "asked" if tier == Q else "auto", "expressive": tier == E,
@@ -537,6 +544,11 @@ def build(src: Path, fonts: dict[str, dict]) -> dict:
                 "border": _css_trait(css, slug, "border"),
                 # The display face cut for the cards (`--card-fonts`), or "".
                 "font": card_font_name(display["family"], max(display["weights"])) if display["family"] else "",
+                # The body face cut to the letters of its name (`--card-fonts`), or "".
+                "body_font": card_font_name(body["family"], _nearest(body["weights"], 400), "name")
+                if body["family"] else "",
+                # The showroom screenshots (`--previews`), by app.
+                "previews": {app: preview_name(app, slug) for app in PREVIEW_APPS},
             },
         })
         if slug in RENAMES:
@@ -567,15 +579,22 @@ def _sri(data: bytes) -> str:
 
 
 def cut_card_fonts(catalog: dict, fonts: dict[str, dict]) -> None:
-    """Each display face the catalog uses, cut to basic Latin for the style cards."""
+    """Each display face the catalog uses cut to basic Latin, and each body
+    face to the letters of its name, for the style cards."""
     from fontTools import subset
 
     out = OUT_DIR / "card_fonts"
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True)
-    wanted = sorted({(s["fonts"]["display"]["family"], max(s["fonts"]["display"]["weights"]), s["card"]["font"])
-                     for s in catalog["styles"] if s["card"]["font"]})
-    for family, weight, name in wanted:
+    wanted = set()
+    for style in catalog["styles"]:
+        display, body = style["fonts"]["display"], style["fonts"]["body"]
+        if style["card"]["font"]:
+            wanted.add((display["family"], max(display["weights"]), style["card"]["font"], "--unicodes=U+0020-007E"))
+        if style["card"]["body_font"]:
+            wanted.add((body["family"], _nearest(body["weights"], 400), style["card"]["body_font"],
+                        f"--text={body['family']}"))
+    for family, weight, name, glyphs in sorted(wanted):
         entry = next(w for w in fonts[family]["weights"] if w["weight"] == weight)
         data = _fetch(entry["woff2"])
         if _sri(data) != entry["woff2_sri"]:
@@ -584,14 +603,54 @@ def cut_card_fonts(catalog: dict, fonts: dict[str, dict]) -> None:
         source.write_bytes(data)
         target = out / name
         subset.main([
-            str(source), "--unicodes=U+0020-007E", "--flavor=woff2", "--layout-features=kern,liga",
+            str(source), glyphs, "--flavor=woff2", "--layout-features=kern,liga",
             "--no-hinting", "--desubroutinize", f"--output-file={target}",
         ])
         source.unlink()
 
 
-def card_font_name(family: str, weight: int) -> str:
-    return re.sub(r"[^a-z0-9]+", "-", family.lower()).strip("-") + f"-{weight}.woff2"
+def card_font_name(family: str, weight: int, cut: str = "") -> str:
+    return re.sub(r"[^a-z0-9]+", "-", family.lower()).strip("-") + f"-{weight}" + (f"-{cut}" if cut else "") + ".woff2"
+
+
+# The showroom pages the cards preview, and what hides the showroom's own
+# navigation and labels (some carry a source name the catalog renamed).
+PREVIEW_APPS = ("pulse", "daily")
+_PREVIEW_HIDE = "nav.spec-nav, .outside > *, .colophon { visibility: hidden !important; }"
+PREVIEW_WIDTH, PREVIEW_QUALITY = 560, 60
+
+
+def preview_name(app: str, slug: str) -> str:
+    return f"{app}-{slug}.webp"
+
+
+def capture_previews(catalog: dict) -> None:
+    """Each style's showroom pages, top fold, as small webp files."""
+    import asyncio
+    import io
+
+    from PIL import Image
+    from playwright.async_api import async_playwright
+
+    out = OUT_DIR / "card_previews"
+    shutil.rmtree(out, ignore_errors=True)
+    out.mkdir(parents=True)
+
+    async def run() -> None:
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(channel="chrome")
+            page = await browser.new_page(viewport={"width": 1280, "height": 800})
+            for style in catalog["styles"]:
+                for app, name in style["card"]["previews"].items():
+                    await page.goto(f"{SOURCE}/showroom/{app}-{style['slug']}.html", wait_until="networkidle")
+                    await page.add_style_tag(content=_PREVIEW_HIDE)
+                    await page.evaluate("document.fonts.ready")
+                    shot = Image.open(io.BytesIO(await page.screenshot())).convert("RGB")
+                    shot = shot.resize((PREVIEW_WIDTH, PREVIEW_WIDTH * 800 // 1280), Image.LANCZOS)
+                    shot.save(out / name, "WEBP", quality=PREVIEW_QUALITY, method=6)
+            await browser.close()
+
+    asyncio.run(run())
 
 
 def trim_fonts(fonts: dict, catalog: dict) -> dict:
@@ -626,6 +685,8 @@ def main(argv: list[str]) -> None:
     FONTS_PATH.write_text(json.dumps(trimmed, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
     if "--card-fonts" in argv:
         cut_card_fonts(catalog, by_name)
+    if "--previews" in argv:
+        capture_previews(catalog)
     weights = sum(len(f["weights"]) for f in trimmed["families"])
     print(f"wrote {len(catalog['styles'])} styles; fonts.json: {len(trimmed['families'])} families, "
           f"{weights} weights, {2 * weights} URLs")
