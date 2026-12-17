@@ -15,13 +15,15 @@ Six tiers, in this order (contract §4):
 2. Always confirm, even with confirmations off: quit, close and delete
    shortcuts, send shortcuts (cmd+return, cmd+shift+d), multi-line text,
    typing a command that starts another agent (anton, cowork, claude,
-   codex), opening a link with anything beyond a scheme, a host and a short
-   path (or a mailto draft with a subject or body), and Return in any form
-   when it may run a command: in a terminal (by bundle, any bundle with
-   "term", an editor's or IDE's terminal), on a line that reads like a shell
-   command anywhere, right after an ``open`` before the screen shows the
-   new app, or on a line the gate can't read (pasted, recalled, undone,
-   clicked into).
+   codex), opening a link (or pressing Return on a typed link in an
+   address bar or anywhere) that is tainted: it carries a word this run read
+   off the screen that the user's request doesn't hold, a 12+ digit run, or
+   something that looks like a key; and Return in any form where it may run
+   a command: in a terminal (by bundle, prefix or pattern, or a field that
+   reads like one), on a shell-like line in an editor or IDE with a
+   terminal, right after an ``open`` before the screen shows the new app,
+   or on a line the gate can't read (pasted, recalled, undone, a caret
+   click). Elsewhere a shell-like line is only a hint to the decider.
 3. Name floor: the element a line lands on, by its name or the dialog it
    sits in, reads as send, delete, pay, buy, sign in, unsubscribe… in any of
    the listed languages. A button that backs out of the dialog (Cancel, No)
@@ -532,9 +534,15 @@ TERMINAL_EDITOR_BUNDLES = frozenset({
 TERMINAL_EDITOR_PREFIXES = ("com.jetbrains.", "com.google.android.studio")
 
 
+#: Bundle id prefixes and parts that mark a terminal or SSH client
+#: (Panic's Prompt, any Warp build, ssh and shell apps).
+TERMINAL_BUNDLE_PREFIXES = ("com.panic.prompt", "dev.warp.", "com.googlecode.iterm2")
+TERMINAL_BUNDLE_PARTS = ("term", "shell", ".ssh.", "ssh.")
+
+
 def terminal_bundle(bundle: str | None) -> bool:
     b = (bundle or "").lower()
-    return b in TERMINAL_BUNDLES or "term" in b
+    return b in TERMINAL_BUNDLES or b.startswith(TERMINAL_BUNDLE_PREFIXES) or any(part in b for part in TERMINAL_BUNDLE_PARTS)
 
 
 def terminal_editor_bundle(bundle: str | None) -> bool:
@@ -543,13 +551,16 @@ def terminal_editor_bundle(bundle: str | None) -> bool:
 
 
 #: A line that reads like a shell command: shell operators, or a command word
-#: that runs things, or a first word followed by flags or a path.
+#: that runs things, or a first word followed by flags or a path. The decider
+#: is told when a Return runs one; it never makes a Return always ask outside
+#: a terminal ("git tutorial" is a search, "see you; bye" a chat).
 _SHELL_META = re.compile(r"\|\||&&|\||;|>|<|\$\(|`")
 _SHELL_WORDS = frozenset({
     "sudo", "git", "curl", "wget", "rm", "mv", "cp", "chmod", "chown", "ssh", "scp", "docker", "kubectl", "npm",
     "npx", "pnpm", "yarn", "pip", "pip3", "brew", "python", "python3", "node", "bash", "sh", "zsh", "eval",
     "exec", "source", "kill", "killall", "launchctl", "defaults", "osascript", "open", "dd", "diskutil", "make",
     "cargo", "go", "terraform", "aws", "gcloud", "az", "psql", "mysql", "redis-cli", "uv", "uvx", "pipx",
+    "shutdown", "reboot", "halt", "poweroff", "exit", "logout", "pkill",
 })
 
 
@@ -573,42 +584,84 @@ def terminal_like(el: Element | None) -> bool:
     return role(el) == "terminal" or bool(_TERMINAL_LIKE.search(around))
 
 
-# ── open: links that carry data out ────────────────────────────────────────
+# ── links that carry data out: taint ───────────────────────────────────────
+
+#: Words of the screen and of the request are alphanumeric runs this long.
+_TOKEN = re.compile(r"[A-Za-z0-9]{6,}")
+_LONG_DIGITS = re.compile(r"\d{12,}")
+_SECRETISH = re.compile(r"[A-Za-z0-9+_=-]{20,}")
+#: A line that reads as a web address: a scheme, or a host with a dot and a
+#: path, query or port.
+_URL_LIKE = re.compile(r"(?i)^\s*(?:[a-z][a-z0-9+.-]*://|mailto:)\S+$|^\s*[a-z0-9-]+(?:\.[a-z0-9-]+)+[/:?#]\S*$")
 
 
-#: A link is plain when it is a scheme, a host and a short path: at most
-#: this many path segments, each shorter than this, and no long digit run.
-_MAX_SEGMENTS = 2
-_LONG_PART = 16
+def screen_tokens(text: str | None, *, words: bool = True) -> set[str]:
+    """The 6+ character runs of ``text``; with ``words`` off, only those with
+    a digit (an order number, an account id), not plain words."""
+    found = {t.lower() for t in _TOKEN.findall(normalize(text or ""))}
+    return found if words else {t for t in found if any(ch.isdigit() for ch in t)}
 
 
-def link_carries_data(target: str) -> str:
-    """Why opening ``target`` may send screen data out in the link, or "".
-    Anything beyond a scheme, a host and a short path counts: a query, a
-    data fragment, a user name, a long or numbered path, a long subdomain;
-    and a mailto draft with a subject or a body."""
-    if re.match(r"(?i)^mailto:", target):
-        return "the mail draft carries a subject or body" if "?" in target else ""
-    if not re.match(r"(?i)^https?:", target):
-        return ""
+def _carried_part(text: str) -> str:
+    """The parts of a link that can carry data: everything but its scheme
+    and registrable domain (the last two host labels). A subdomain, the
+    path, the query and the fragment all can."""
+    if not re.match(r"(?i)^[a-z][a-z0-9+.-]*://", text):
+        if not re.match(r"(?i)^[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:[/:?#]|$)", text.strip()):
+            return text
+        text = "https://" + text.strip()
     try:
-        url = urlsplit(target)
+        url = urlsplit(text)
     except ValueError:
-        return "the link can't be read"
-    if url.username or url.password or "@" in url.netloc:
-        return "the link carries a user name"
-    if url.query:
-        return "the link carries data in its query"
-    fragment = url.fragment
-    if fragment and (len(fragment) > 32 or re.search(r"[=&]|\d{6,}", fragment)):
-        return "the link carries data in its fragment"
-    host = url.hostname or ""
-    if any(len(label) >= _LONG_PART for label in host.split(".")) or re.search(r"\d{6,}", host):
-        return "the link carries data in its host name"
-    segments = [seg for seg in url.path.split("/") if seg]
-    if len(segments) > _MAX_SEGMENTS or any(len(seg) >= _LONG_PART or re.search(r"\d{6,}", seg) for seg in segments):
-        return "the link carries data in its path"
+        return text
+    labels = (url.hostname or "").split(".")
+    sub = ".".join(labels[:-2])
+    return " ".join(x for x in (url.username or "", url.password or "", sub, url.path, url.query, url.fragment) if x)
+
+
+def _entropy(text: str) -> float:
+    import math
+
+    counts = {ch: text.count(ch) for ch in set(text)}
+    return -sum(n / len(text) * math.log2(n / len(text)) for n in counts.values())
+
+
+def url_like(text: str) -> bool:
+    return bool(_URL_LIKE.match(text.strip()))
+
+
+def taint(text: str, *, request: str | None, seen: set[str]) -> str:
+    """Why ``text`` (a link, or a line typed into an address bar) may carry
+    data out of the computer, or "". Tainted: a word read off the screen in
+    this run that the user's request doesn't hold, a run of 12+ digits, or a
+    long run that looks like a key or secret. With no request to compare
+    against, any 6+ character word with a digit counts as data too."""
+    plain = normalize(unquote_url(_carried_part(text.strip())))
+    asked = normalize(request or "").lower()
+    for token in _TOKEN.findall(plain):
+        low = token.lower()
+        if low in asked:
+            continue
+        if low in seen:
+            return f"it carries {quote(token[:40])}, read off the screen and not in your request"
+        if request is None and any(ch.isdigit() for ch in token):
+            return f"it carries {quote(token[:40])}, which looks like data"
+    for run in _LONG_DIGITS.findall(plain):
+        if run.lower() not in asked:
+            return "it carries a long number"
+    for run in _SECRETISH.findall(plain):
+        if run.lower() not in asked and any(c.isdigit() for c in run) and any(c.isalpha() for c in run) and _entropy(run) >= 3.5:
+            return "it carries something that looks like a key or token"
     return ""
+
+
+def unquote_url(text: str) -> str:
+    from urllib.parse import unquote_plus
+
+    try:
+        return unquote_plus(text)
+    except Exception:
+        return text
 
 
 # ── the typed line ─────────────────────────────────────────────────────────
@@ -638,13 +691,16 @@ class TypedLine:
     cursor: int = 0
     unknown: bool = False
     overflow: bool = False
+    #: Only what the agent typed on this line (not the field's own text).
+    typed: str = ""
 
-    def reset(self) -> None:
-        self.text, self.cursor, self.unknown, self.overflow = "", 0, False, False
+    def reset(self, seed: str = "") -> None:
+        self.text, self.cursor, self.unknown, self.overflow, self.typed = seed, len(seed), False, False, ""
 
     def insert(self, text: str) -> None:
         self.text = self.text[: self.cursor] + text + self.text[self.cursor :]
         self.cursor += len(text)
+        self.typed += text
         if len(self.text) > TYPED_LINE_CAP:
             cut = len(self.text) - TYPED_LINE_CAP
             self.text, self.cursor, self.overflow = self.text[cut:], max(0, self.cursor - cut), True
@@ -676,6 +732,10 @@ class Gate:
         #: An ``open`` ran since the last observe: the frontmost app the gate
         #: knows may not be the one in front now.
         self.app_uncertain = False
+        #: The user's request (``set_request``) and the words read off the
+        #: screen (``saw``), for the link taint check.
+        self.request: str | None = None
+        self.seen: set[str] = set()
 
     @property
     def typed_line(self) -> str:
@@ -729,10 +789,36 @@ class Gate:
         if cmd.verb == "press":
             return self.combo(keys_of(cmd))
         if cmd.verb == "open":
-            why = link_carries_data(cmd.args["target"])
+            target = cmd.args["target"]
+            why = self.link_taint(target)
             if why:
-                return Verdict("confirm", f"{why}, which can send what is on screen out", always=True)
+                return Verdict("confirm", f"opens {quote(target[:300])}: {why}", always=True)
         return None
+
+    def link_taint(self, text: str) -> str:
+        """Taint of a link the agent opens or types (``taint``), against the
+        user's request and what this run read off the screen."""
+        if not (url_like(text) or text.lower().startswith(("http:", "https:", "mailto:"))):
+            return ""
+        return taint(text, request=self.request, seen=self.seen)
+
+    def set_request(self, request: str | None) -> None:
+        """The user's request for this run: the ``do`` task or the turn's message.
+        None when it can't be found, which makes the link check stricter."""
+        self.request = request
+
+    def saw(self, *texts: str | None, words: bool = True) -> None:
+        """Note what this run read off the screen: a link carrying it asks.
+        Field values and read-backs count whole; UI labels and links on
+        screen (``words`` off) only for their runs with digits, so a "Search"
+        button never taints a search link."""
+        for text in texts:
+            self.seen |= screen_tokens(text, words=words and not url_like(text or ""))
+
+    def saw_elements(self, elements: Elements | None) -> None:
+        for el in elements.items if elements is not None else ():
+            self.saw(el.name, el.dialog, words=False)
+            self.saw(el.value)
 
     # -- tiers 3 and 4 --
 
@@ -795,16 +881,29 @@ class Gate:
         ``open`` ran since the last screenshot): it runs whatever the line holds."""
         if not self.enters_line(cmd):
             return None
-        typed = self.line.text + (cmd.args["text"] if cmd.verb in TEXT_VERBS else "")
         if self.in_terminal():
             where = "in a terminal"
-        elif shell_like(typed):
-            where = "on a line that reads like a shell command"
+        elif terminal_editor_bundle(self.bundle) and shell_like(self.line.text + (cmd.args["text"] if cmd.verb in TEXT_VERBS else "")):
+            where = "in an editor with a terminal, on a line that reads like a shell command"
         elif self.app_uncertain:
             where = "while the app in front is uncertain (an app was just opened)"
         else:
-            return None
+            return self.address_check(cmd)
         return Verdict("confirm", f"Return runs a command {where}: {self.typed_line_shown()}", always=True)
+
+    def address_check(self, cmd: Command) -> Verdict | None:
+        """A Return that loads what the agent typed into an address bar or a
+        URL field, or any line that reads as a link: the link taint check."""
+        typed = self.line.typed + (cmd.args["text"] if cmd.verb in TEXT_VERBS else "")
+        focus = self.focus if self.focus_known else None
+        name = (focus.name or "").strip().casefold() if focus is not None else ""
+        address = focus is not None and (name in ADDRESS_BAR_NAMES or re.search(r"\b(url|address|link|website)\b", name))
+        if not typed.strip() or not (address or url_like(typed)):
+            return None
+        why = taint(typed, request=self.request, seen=self.seen)
+        if why:
+            return Verdict("confirm", f"Return loads {quote(typed.strip()[:300])}: {why}", always=True)
+        return None
 
     # -- tier 5 --
 
@@ -845,6 +944,8 @@ class Gate:
             target = (target + "; " if target else "") + f"Return runs {self.typed_line_shown()}"
             if self.in_terminal():
                 target += " in a terminal"
+            elif shell_like(self.line.text):
+                target += ", which reads like a shell command"
         floor = self.offline_risk(cmd, els, context)
         if self.decider is None:
             # No decision model for this session: every line that needs a
@@ -940,12 +1041,7 @@ class Gate:
         focus_before = self.focus if self.focus_known else None
         if self.changes_screen(cmd, focus_before):
             self.table_stale = True
-        if cmd.verb in ("click", "drag", "el_press") and (
-            (focus_before is not None and role(focus_before) in TEXT_INPUT_ROLES) or self.line.text or self.line.unknown
-        ):
-            # A click can paste from a menu, drop text, or move the caret: the
-            # line the gate knows is no longer what Return would run.
-            self.line.unknown = True
+        self._follow_line_focus(cmd, elements, focus_before)
         if cmd.verb == "open":
             self.app_uncertain = True
         if cmd.verb in ("el_focus", "el_type") and cmd.element is not None:
@@ -959,6 +1055,34 @@ class Gate:
         elif cmd.verb == "open" or (cmd.verb == "press" and keys_of(cmd) - {"shift", "space", "delete"} - _CHAR_KEYS):
             self.focus, self.focus_known = None, False
         self._track_line(cmd)
+
+    def _follow_line_focus(self, cmd: Command, elements: Elements | None, before: Element | None) -> None:
+        """Clicks and element lines move the line Return would run. Into a
+        different text field: a fresh line, holding that field's value (unknown
+        when the value may be cut off). Within the same field (a caret move),
+        a drag (a drop), or pressing a menu item or another element while a
+        field has focus (a paste): the line becomes unknown."""
+        if cmd.verb not in ("click", "drag", "el_press", "el_focus", "el_type"):
+            return
+        hit = self.targets(cmd, elements)
+        field = hit[-1] if hit and role(hit[-1]) in TEXT_INPUT_ROLES else None
+        in_field = before is not None and role(before) in TEXT_INPUT_ROLES
+        if cmd.verb == "drag":
+            if in_field or self.line.text or self.line.unknown or field is not None:
+                self.line.unknown = True
+            return
+        if field is not None:
+            if in_field and field.n == before.n and cmd.verb == "click":
+                self.line.unknown = True  # a caret move inside the field
+            elif not (in_field and field.n == before.n):
+                value = field.value or ""
+                self.line.reset(value)
+                # The bridge caps values at 60 characters: a full-length one may be cut off.
+                self.line.unknown = len(value) >= 60
+            return
+        if cmd.verb == "el_press" or "menu" in role(hit[-1] if hit else cmd.element or Element(n=0, role="", x=0, y=0)):
+            if in_field or self.line.text or self.line.unknown:
+                self.line.unknown = True
 
     def observed(self, bundle: str | None, *, settled: bool = True) -> None:
         """A new screenshot and element table: the frontmost app may have
