@@ -803,19 +803,18 @@ def _types_into_suggestions(body: dict, before: Page) -> bool:
 
 
 def _stale_suggestions(body: dict, before: Page, after: Page) -> bool:
-    """Whether the options shown after the typing are the ones from before it,
-    or none of them holds a word typed: a site can keep showing its popular
-    places until its answer for the text comes."""
+    """Whether the options shown after the typing are the ones from before it:
+    a site can keep showing its popular places until its answer for the text
+    comes. Not when the field already held the text, since the list caught up
+    then. The options' words say nothing: "Munich" can come back as "München"."""
     if not _types_into_suggestions(body, before):
         return False
     options = _shown_options(after)
-    if not options:
+    if not options or options != _shown_options(before):
         return False
-    if options == _shown_options(before):
-        return True
-    words = re.findall(r"\w+", _folded(str(body.get("text", ""))).casefold())
-    names = [_folded(name).casefold() for name in options]
-    return bool(words) and not any(word in name for word in words for name in names)
+    field = _element(before, body.get("element"))
+    held = _folded(field.value or "").casefold().strip() if field else ""
+    return held != _folded(str(body.get("text", ""))).casefold().strip()
 
 
 def _folded(name: str) -> str:

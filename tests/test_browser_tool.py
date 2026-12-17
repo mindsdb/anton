@@ -1226,18 +1226,23 @@ async def test_a_step_that_opens_a_tab_switches_to_it_and_says_so(step):
     assert [t["id"] for t in host.tabs] == ["t1", "t2"]
 
 
-def _suggestions_page(field_role: str, options: list[str]) -> dict:
-    field = {"id": 1, "role": field_role, "name": "Where are you going?"}
+def _suggestions_page(field_role: str, options: list[str], value: str | None = None) -> dict:
+    field = {"id": 1, "role": field_role, "name": "Where are you going?", **({"value": value} if value is not None else {})}
     shown = [{"id": 10 + i, "role": "option", "name": name} for i, name in enumerate(options)]
     return {"url": "https://stays.example/", "title": "Stays", "elements": [field, *shown], "text": ""}
 
 
 @pytest.mark.parametrize(("before", "after", "stale"), [
-    # Popular places the site showed on focus, still there after the typing.
-    (_suggestions_page("combobox", []), _suggestions_page("combobox", ["Yerevan Armenia", "Rome Italy"]), True),
+    # Popular places the site showed before the typing, still there after it.
+    (_suggestions_page("combobox", ["Yerevan Armenia", "Rome Italy"]), _suggestions_page("combobox", ["Yerevan Armenia", "Rome Italy"]), True),
+    (_suggestions_page("textbox", ["Paris", "Lyon"]), _suggestions_page("textbox", ["Paris", "Lyon"]), True),
     (_suggestions_page("combobox", []), _suggestions_page("combobox", ["Naples Campania, Italy"]), False),
     (_suggestions_page("combobox", []), _suggestions_page("combobox", ["NAPLES International Airport"]), False),
-    (_suggestions_page("textbox", ["Paris", "Lyon"]), _suggestions_page("textbox", ["Paris", "Lyon"]), True),
+    # A place can come back in another language or spelling.
+    (_suggestions_page("combobox", []), _suggestions_page("combobox", ["Неаполь, Кампания, Италия"]), False),
+    (_suggestions_page("combobox", ["Москва, Россия"]), _suggestions_page("combobox", ["Napoli, Campania"]), False),
+    # The model types the same text again into a list that already caught up.
+    (_suggestions_page("combobox", ["Naples Italy"], value="Naples"), _suggestions_page("combobox", ["Naples Italy"], value="Naples"), False),
     (_suggestions_page("combobox", []), _suggestions_page("combobox", []), False),
     # A field with no suggestions says nothing about options elsewhere.
     (_suggestions_page("textbox", []), _suggestions_page("textbox", ["Yerevan Armenia"]), False),
@@ -1250,7 +1255,7 @@ async def test_a_type_into_a_field_with_suggestions_says_when_they_did_not_updat
 
 
 async def test_run_hands_back_after_typing_into_a_field_with_suggestions(fake_jev):
-    before = _suggestions_page("combobox", [])
+    before = _suggestions_page("combobox", ["Yerevan Armenia"])
     after = _suggestions_page("combobox", ["Yerevan Armenia"])
     host = FakeHost(pages=[before, after])
     session = make_session(host)
