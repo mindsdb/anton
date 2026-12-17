@@ -377,8 +377,8 @@ _FOLDER_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, a
 LOG_TAIL_WINDOW = 256 * 1024
 
 
-def _scrubbed_log_tail(log_fd: int) -> str:
-    """Return the last 2000 characters of the backend log, scrubbed first.
+def _scrubbed_log_tail(log_fd: int, since: int = 0) -> str:
+    """Return the last 2000 characters of the backend log from offset `since`, scrubbed first.
 
     Read from the descriptor the launcher validated, never by name. Scrubbed
     before the cut, so a cut between a key and its token cannot strip the key;
@@ -386,9 +386,9 @@ def _scrubbed_log_tail(log_fd: int) -> str:
     thread.
     """
     size = os.fstat(log_fd).st_size
-    start = max(0, size - LOG_TAIL_WINDOW)
+    start = max(0, since, size - LOG_TAIL_WINDOW)
     if hasattr(os, "pread"):
-        data = os.pread(log_fd, size - start, start)
+        data = os.pread(log_fd, max(0, size - start), start)
     else:
         # Windows has no pread. This descriptor shares its offset with the
         # backend's stdout, so it is moved only here, once the backend has
@@ -630,7 +630,7 @@ async def launch_artifact_backend(
                 if not (isinstance(result, str) and result.startswith(_EXITED_EARLY)
                         and "already in use" in result.lower()):
                     return result
-            return await relaunch(port=_free_port())
+        return await relaunch(port=_free_port())
 
 
 async def _running_recorded_backend(slug: str, folder: Path) -> dict | None:
@@ -674,12 +674,13 @@ async def _recorded_port(slug: str, folder: Path) -> int | None:
 @contextlib.asynccontextmanager
 async def _kept_port(port: int | None) -> AsyncIterator[int | None]:
     """`port` if a backend can start on it, else None. Held, so no other launch here keeps it meanwhile."""
-    if port is None or port < _LOWEST_KEPT_PORT or port in _PORTS_HELD:
+    usable = port is not None and port >= _LOWEST_KEPT_PORT and await asyncio.to_thread(_port_is_free, port)
+    if not usable or port in _PORTS_HELD:
         yield None
         return
     _PORTS_HELD.add(port)
     try:
-        yield port if await asyncio.to_thread(_port_is_free, port) else None
+        yield port
     finally:
         _PORTS_HELD.discard(port)
 
@@ -806,6 +807,7 @@ async def _relaunch_locked(
         return f"Error: could not open the backend log: {exc}"
     # The failure tail is read from this validated file, not reopened by name.
     tail_fd = os.dup(log_fd.fileno())
+    log_start = os.fstat(tail_fd).st_size  # an earlier run's error is not this one's
     try:
 
         # PR_SET_PDEATHSIG so the backend dies with the parent on Linux. macOS
@@ -864,7 +866,7 @@ async def _relaunch_locked(
                 backend_record.remove_record(folder)
                 tail = ""
                 try:
-                    tail = await asyncio.to_thread(_scrubbed_log_tail, tail_fd)
+                    tail = await asyncio.to_thread(_scrubbed_log_tail, tail_fd, log_start)
                 except OSError:
                     pass
                 return (
@@ -902,7 +904,7 @@ async def _relaunch_locked(
             await _discard_failed(slug, folder, proc, port)
             tail = ""
             try:
-                tail = await asyncio.to_thread(_scrubbed_log_tail, tail_fd)
+                tail = await asyncio.to_thread(_scrubbed_log_tail, tail_fd, log_start)
             except OSError:
                 pass
             return (

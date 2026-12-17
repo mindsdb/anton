@@ -12,7 +12,8 @@ from pathlib import Path
 
 import pytest
 
-from anton.core.artifacts import ArtifactStore, backend_record
+from anton.core.artifacts import ArtifactStore, backend_launcher, backend_record
+from anton.core.artifacts.store import BACKEND_LOG_FILENAME
 from anton.core.tools.tool_handlers import handle_launch_backend
 
 from tests.test_artifact_editor_loop import PAGE, ScriptedLLM, diff, reply
@@ -357,9 +358,12 @@ async def test_a_backend_that_crashes_is_started_once(app):
     await app.start()
     runs = app.folder / "runs.txt"
     (app.folder / "backend.py").write_text(f"open({str(runs)!r}, 'a').write('x')\nraise SystemExit(1)\n")
+    with (app.folder / BACKEND_LOG_FILENAME).open("a") as log:
+        log.write("OSError: Address already in use\n")  # from an earlier run
     outcome = await handle_launch_backend(app.session(), {"slug": app.slug})
     assert outcome.ok is False
     assert runs.read_text() == "x"
+    assert "already in use" not in outcome.content
 
 
 async def test_two_apps_saved_with_one_port_both_run(tmp_path):
@@ -386,3 +390,34 @@ async def test_launches_waiting_on_each_other_end_on_one_address(app):
             handle_launch_backend(app.session(), {"slug": app.slug}) for _ in range(2)))
     assert len({json.loads(outcome.content)["external_url"] for outcome in outcomes}) == 1
     assert await asyncio.to_thread(app.answer) == "v1"
+
+
+async def test_an_app_that_moves_away_from_a_taken_port_does_not_hold_it():
+    with socket.create_server(("127.0.0.1", 0)) as taken:
+        port = taken.getsockname()[1]
+        async with backend_launcher._kept_port(port) as moved:
+            assert moved is None
+            taken.close()
+            async with backend_launcher._kept_port(port) as owner:
+                assert owner == port
+
+
+async def test_a_rollback_restart_that_raises_gives_no_address(app, monkeypatch):
+    await app.start()
+    launch = backend_launcher.launch_artifact_backend
+    calls = []
+
+    async def second_raises(**kwargs):
+        calls.append(1)
+        if len(calls) > 1:
+            raise OSError("no link")
+        return await launch(**kwargs)
+
+    async def preview(slug, timeout_s):
+        return {"status": "failed", "errors": [{"message": "x"}], "ms": 5}
+
+    monkeypatch.setattr(backend_launcher, "launch_artifact_backend", second_raises)
+    outcome = await app.edit(app.session(reply(diff(V2)), RuntimeError("boom"), _preview_checker=preview))
+    assert outcome.ok is False
+    assert "no link" in outcome.content
+    assert "restarted on its current files" not in outcome.content

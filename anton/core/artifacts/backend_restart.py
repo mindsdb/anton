@@ -72,6 +72,7 @@ class AppBackend:
     async def _start(self) -> str | None:
         from anton.core.tools.tool_handlers import handle_launch_backend
 
+        self.restarted_at = None  # also when the launch raises
         outcome = await handle_launch_backend(self._session, {
             "slug": self._slug,
             "path": self._seen.script,
