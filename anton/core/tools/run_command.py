@@ -26,7 +26,7 @@ _WATCH = 'read group && { read done || kill -s KILL -- "-$group"; }'
 # command. Output is copied as it arrives, so a stopped command shows its part.
 _CELL = '''\
 def _anton_run_command():
-    import codecs, contextlib, os, signal, subprocess, sys, threading
+    import codecs, contextlib, os, signal, subprocess, sys, threading, time
 
     out = sys.stdout
     posix = sys.platform != "win32"
@@ -38,22 +38,37 @@ def _anton_run_command():
                                    stderr=subprocess.DEVNULL, start_new_session=True)
         os.close(gone)
 
-    def dismiss():
+    def dismiss(line=b""):
         if posix:
             with contextlib.suppress(OSError):
-                os.write(alive, b"done\\n")
+                os.write(alive, line)
             os.close(alive)
             watcher.wait()
 
+    def name_group():
+        # Runs in the new process, so the watcher knows its group however early the pad is killed.
+        os.write(alive, (str(os.getpid()) + "\\n").encode())
+
+    def dismiss_when_empty():
+        while True:
+            try:
+                os.killpg(proc.pid, 0)
+            except ProcessLookupError:
+                return dismiss(b"done\\n")
+            except OSError:
+                pass
+            time.sleep(0.5)
+
     try:
         proc = subprocess.Popen({command!r}, shell=True, cwd={cwd!r}, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=posix)
-    except OSError as exc:
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=posix,
+                                preexec_fn=name_group if posix else None)
+    except BaseException as exc:
         dismiss()
+        if not isinstance(exc, OSError):
+            raise
         out.write("[could not start: " + str(exc) + "]\\n")
         return
-    if posix:
-        os.write(alive, (str(proc.pid) + "\\n").encode())
     keep = {keep!r}
     tail = [""]
     dropped = [0]
@@ -73,27 +88,55 @@ def _anton_run_command():
             if not data:
                 return
 
+    def started_by(root):
+        # Finds a program that made its own process group, as `timeout` does.
+        # The Mac sandbox refuses ps, so there only the command's own group is stopped.
+        pairs = []
+        try:
+            if os.path.isdir("/proc/self"):
+                for name in os.listdir("/proc"):
+                    if name.isdigit():
+                        try:
+                            with open("/proc/" + name + "/stat") as stat:
+                                pairs.append((int(name), int(stat.read().rsplit(")", 1)[1].split()[1])))
+                        except (OSError, ValueError, IndexError):
+                            pass
+            else:
+                listed = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True).stdout
+                for row in listed.splitlines():
+                    if len(row.split()) == 2 and row.replace(" ", "").isdigit():
+                        pairs.append((int(row.split()[0]), int(row.split()[1])))
+        except OSError:
+            pass
+        found, todo = [], [root]
+        while todo:
+            pid = todo.pop()
+            found.append(pid)
+            todo += [child for child, parent in pairs if parent == pid and child not in found]
+        return found
+
     reader = threading.Thread(target=copy, daemon=True)
     reader.start()
     try:
         note = "exit code: " + str(proc.wait(timeout={timeout!r}))
     except subprocess.TimeoutExpired:
         if posix:
+            started = started_by(proc.pid)
             with contextlib.suppress(OSError):
                 os.killpg(proc.pid, signal.SIGKILL)
+            for pid in started:
+                with contextlib.suppress(OSError):
+                    os.kill(pid, signal.SIGKILL)
         else:
             subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
         proc.wait()
         note = "timed out after {timeout!r} s and was stopped"
     reader.join(2)
     if posix:
-        try:
-            os.killpg(proc.pid, 0)
-        except ProcessLookupError:
-            dismiss()
-        except OSError:
-            pass
-        # Otherwise it left a program running, and the watcher stays for that.
+        # A program it left running keeps the watcher until it ends.
+        tidy = threading.Thread(target=dismiss_when_empty, daemon=True)
+        tidy.start()
+        tidy.join(0.1)
     if dropped[0]:
         out.write("\\n[... " + str(dropped[0]) + " characters not shown ...]\\n")
     out.write(tail[0] + "\\n[" + note + "]\\n")

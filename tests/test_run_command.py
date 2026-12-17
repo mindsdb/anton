@@ -185,19 +185,43 @@ async def _gone(pid: int) -> None:
     pytest.fail("a program the command started outlived the stop")
 
 
+#: Reports from inside the pad, before closing it could stop the program too.
+_IS_GONE = """import os, time
+for _ in range(50):
+    try:
+        os.kill(int(open({path!r}).read()), 0)
+    except ProcessLookupError:
+        print("gone")
+        break
+    time.sleep(0.1)
+else:
+    print("still running")
+"""
+
+
 @pytest.mark.slow
 @posix_only
-@pytest.mark.parametrize("after", ["wait)", "); sleep 300"], ids=["waited for", "left by its parent"])
-async def test_a_command_past_its_timeout_is_stopped_with_the_programs_it_started(tmp_path: Path, after: str):
+@pytest.mark.parametrize("command", [
+    "echo started; (sleep 300 & echo $! > {pid}; wait)",
+    "echo started; (sleep 300 & echo $! > {pid}); sleep 300",
+    "echo started; {python} -c 'import os; os.setpgid(0, 0); open(\"{pid}\", \"w\").write(str(os.getpid())); "
+    "os.execlp(\"sleep\", \"sleep\", \"300\")'; true",
+], ids=["waited for", "left by its parent", "in its own group"])
+async def test_a_command_past_its_timeout_is_stopped_with_the_programs_it_started(tmp_path: Path, command: str):
     pid_file = tmp_path / "child.pid"
-    command = f"echo started; (sleep 300 & echo $! > {pid_file}; {after}"
     began = time.monotonic()
-    (cell,) = await _run(tmp_path, command_cell(command=command, cwd=None, timeout_s=2))
+    cell, child = await _run(
+        tmp_path,
+        command_cell(command=command.format(pid=pid_file, python=sys.executable), cwd=None, timeout_s=2),
+        _IS_GONE.format(path=str(pid_file)),
+    )
     assert time.monotonic() - began < 60
     assert cell.error is None, cell
     assert "started" in cell.stdout.split("\n")
     assert "[timed out after 2 s and was stopped]" in cell.stdout
-    await _gone(int(pid_file.read_text()))
+    if child.stdout != "gone\n":
+        os.kill(int(pid_file.read_text()), 9)
+    assert child.stdout == "gone\n"
 
 
 @pytest.mark.slow
@@ -296,8 +320,14 @@ async def test_a_command_leaves_no_process_of_its_own_behind(tmp_path: Path):
         "rows = subprocess.run(['ps', '-A', '-o', 'ppid='], capture_output=True, text=True).stdout.split()\n"
         "print(rows.count(str(os.getpid())))"
     )
-    _, children = await _run(tmp_path, command_cell(command="true", cwd=None, timeout_s=20), count)
-    assert children.stdout == "1\n"  # the ps itself
+    _, after_true, _, _, after_all = await _run(
+        tmp_path,
+        command_cell(command="true", cwd=None, timeout_s=20), count,
+        command_cell(command="sleep 1 >/dev/null 2>&1 &", cwd=None, timeout_s=20),
+        command_cell(command="sleep 300 & wait", cwd=None, timeout_s=1),
+        "import time\ntime.sleep(3)\n" + count,
+    )
+    assert after_true.stdout == after_all.stdout == "1\n"  # the ps itself
 
 
 @posix_only
