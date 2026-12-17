@@ -1,7 +1,7 @@
 # Dashboard refresh QA, December 17, 2026
 
 PR: [anton#992](https://github.com/mindsdb/anton/pull/992), stacked on #987.
-Candidate: parent `95e58f18` plus the refresh verification, recovery, and routing changes in this commit.
+The 30-refresh matrix below was recorded for `7327748a` (parent `95e58f18`). The explicit-flag follow-up has its own relevant QA results below.
 
 The agent must refresh the source again for each request, repair stale script figures, independently check the editor's saved result, and report success only after final content and browser verification. If repair fails, it must rebuild where authorized or report an incomplete refresh. Missing browser coverage must be reported as unverified.
 
@@ -52,3 +52,17 @@ Focused regression checks cover the refresh helper, editor tool, static pages, r
 - Release dependency contract and staged diff checks passed.
 
 The broad suite ran while the final prompt wording was being refined; the 144 affected checks were rerun afterward. The final live matrix uses the final runtime wording. A restricted initial suite attempt was interrupted after host socket/process permissions caused widespread setup failures; it is not counted as a full run.
+
+## Review follow-up: explicit refresh-repair flag
+
+`edit_artifact` now accepts an optional `refresh_repair` boolean, default false. The refresh skill sets it for stale-script repairs. Only flagged local HTML edits receive the refresh-verification response; the ordinary success response is selected otherwise. Flagged replies no longer include the contradictory ordinary no-reread instruction.
+
+Relevant checks after this change:
+
+- **149 focused tests passed**, including six combinations of omitted/false/true flag and passed/unverified browser status. The old prose assertions are replaced by a single skill-identity dispatch assertion in each case, alongside a real applied edit.
+- **6/6 browser-backed refreshes correct**: chat, scheduled and clean controls, two consecutive source versions each. Every observed refresh-repair call explicitly set the flag. The agent independently reread the saved script; one initial editor miss was repaired on a subsequent editor call before reporting success.
+- **2/2 ordinary style edits passed**, with and without browser coverage: no refresh flag, refresh instructions, post-editor tool calls or unsolicited unverified-page report. Both saved the requested navy heading.
+- Without an agent-visible browser checker, one of two real refreshes left a stale row and was correctly reported incomplete with unavailable browser coverage. The second refreshed correctly and explicitly reported browser-unverified. Independent Chrome checked both saved results.
+- A deceptive editor-success injection again left stale figures on purpose. The real agent used the flag, reread the saved script and reported that the refresh could not be called complete, with a rebuild offer.
+
+The ordinary-edit process logged an HTTP streaming cleanup warning after both successful results; the functional assertions above passed. The earlier full-suite findings remain recorded above; this bounded follow-up reran the affected checks rather than the entire suite. No new benchmark runner or fixture files were added for this follow-up.

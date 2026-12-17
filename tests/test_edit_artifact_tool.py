@@ -403,15 +403,25 @@ def test_a_whole_page_redesign_is_a_rebuild_not_an_edit():
     assert "(a whole-page redesign)" in _GENERATE_EDIT_WITH_EDITOR
 
 
-async def test_refresh_repair_keeps_independent_data_verification_after_editor_success(tmp_path):
-    # A successful editor result is not proof that its claims about data are true.
-    # The fixture's colour edit leaves this old figure untouched on purpose.
-    store, slug = _artifact(tmp_path, page=PAGE.replace('Sales', 'Sales 12'))
-    session = _session(tmp_path, ScriptedLLM([reply(diff(COLOR_PATCH, note='All stale values removed.'))]))
-    _, outcome = await _drive(session, {'slug': slug, 'task': 'repair stale figures'})
+@pytest.mark.parametrize("status", ["passed", "unverified"])
+@pytest.mark.parametrize("refresh_repair", [None, False, True])
+async def test_only_explicit_refresh_repairs_receive_data_verification_instructions(
+    tmp_path, monkeypatch, status, refresh_repair,
+):
+    from anton.core.artifact_editor.checkers import CheckResult
+
+    class Checker:
+        async def check(self, ws, changed):
+            return CheckResult(status=status, channel="electron")
+
+    monkeypatch.setattr("anton.core.artifact_editor.checkers.select_checker", lambda *a, **kw: Checker())
+    store, slug = _artifact(tmp_path)
+    session = _session(tmp_path, ScriptedLLM([reply(diff(COLOR_PATCH))]))
+    args = {"slug": slug, "task": "make the heading navy"}
+    if refresh_repair is not None:
+        args["refresh_repair"] = refresh_repair
+    _, outcome = await _drive(session, args)
     assert outcome.ok
-    assert 'Sales 12' in (store.folder_for(slug) / 'index.html').read_text()
-    assert 'Re-read the saved script independently' in outcome.content
-    assert 'regardless of what the editor reported' in outcome.content
-    assert 'report an incomplete refresh' in outcome.content
-    assert 'say the resulting page is unverified' in outcome.content
+    assert "color: navy" in (store.folder_for(slug) / "index.html").read_text()
+    # Skill identity checks dispatch without coupling the test to its prose.
+    assert ("refresh-artifact-data" in outcome.content) is (refresh_repair is True)
