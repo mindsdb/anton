@@ -817,6 +817,26 @@ def _stale_suggestions(body: dict, before: Page, after: Page) -> bool:
     return held != _folded(str(body.get("text", ""))).casefold().strip()
 
 
+def _new_field_typed(body: dict, before: Page, after: Page) -> Element | None:
+    """The one field that holds the typed text and wasn't on ``before``, when
+    the step's own field doesn't: a site can open a field over the one the
+    step named and move the focus there. None after a navigation, since a
+    results page's search box holds the query too."""
+    if body.get("action") != "type" or after.url != before.url:
+        return None
+    typed = _folded(str(body.get("text", ""))).casefold().strip()
+
+    def holds(el: Element | None) -> bool:
+        # An inline completion adds to the text: "New York" shows "New York, USA".
+        return el is not None and _folded(el.value or "").casefold().strip().startswith(typed)
+
+    if not typed or holds(_element(after, body.get("element"))):
+        return None
+    known = {el.id for el in before.elements}
+    new = [el for el in after.elements if el.id not in known and _is_text_entry(el) and holds(el)]
+    return new[0] if len(new) == 1 else None
+
+
 def _folded(name: str) -> str:
     """A name as the commit list matches it, as the pod folds it: composed
     ("löschen" typed as o and a combining umlaut), compatibility forms folded
@@ -1328,7 +1348,9 @@ async def _do_act(session: "ChatSession", tc_input: dict) -> str | ToolOutcome:
     page = result.page or await state.client.page(session_id=state.session_id)
     checked = await _unless_human_check(session, page)
     stale = f" {STALE_SUGGESTIONS}" if _stale_suggestions(body, current, page) else ""
-    return f"Done: {_describe(body)}.{_scrolled_to(current, body)}{stale}{tab_failed}\n\n{checked or _show(state, page)}"
+    new_field = _new_field_typed(body, current, page)
+    went = f" The text went into [{new_field.id}] {_named(new_field)}, a new field, not [{body['element']}]." if new_field else ""
+    return f"Done: {_describe(body)}.{went}{_scrolled_to(current, body)}{stale}{tab_failed}\n\n{checked or _show(state, page)}"
 
 
 def _step_alias(action: str) -> Callable[["ChatSession", dict], Awaitable[str | ToolOutcome]]:
@@ -1842,6 +1864,9 @@ async def _do_run(session: "ChatSession", tc_input: dict) -> str:
             taken.append(_describe(body))
             state.steps.append(_describe(body, typed=False))
             page = result.page or await state.client.page(session_id=state.session_id)
+            new_field = _new_field_typed(body, seen, page)
+            if new_field is not None:
+                taken[-1] += f", which went into new field [{new_field.id}] {_named(new_field)}"
             if _types_into_suggestions(body, seen):
                 # Jev can't tell a fresh suggestion from a stale one; the model picks.
                 stale = f" {STALE_SUGGESTIONS}" if _stale_suggestions(body, seen, page) else ""

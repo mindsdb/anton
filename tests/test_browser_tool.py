@@ -1320,6 +1320,42 @@ async def test_run_hands_back_after_typing_into_a_field_with_suggestions(fake_je
     assert host.posted("/action") == [{"action": "type", "element": 1, "text": "Naples", "include_page": True}]
 
 
+def _overlay_page(url: str = "https://flights.example/", own: str | None = None, new: dict[int, str] | None = None) -> dict:
+    """The destination field [1], and the fields a click on it opened over it."""
+    field = {"id": 1, "role": "combobox", "name": "Where to?", **({"value": own} if own is not None else {})}
+    opened = [{"id": id_, "role": "combobox", "name": "Where else?", "value": value} for id_, value in (new or {}).items()]
+    return {"url": url, "title": "Flights", "elements": [field, *opened], "text": ""}
+
+
+@pytest.mark.parametrize(("after", "went"), [
+    (_overlay_page(new={92: "New York"}), ' The text went into [92] combobox "Where else?", a new field, not [1].'),
+    # An inline completion adds to what was typed.
+    (_overlay_page(new={92: "new york, USA"}), ' The text went into [92] combobox "Where else?", a new field, not [1].'),
+    (_overlay_page(own="New York", new={92: "New York"}), None),
+    (_overlay_page(new={92: "New York", 93: "New York"}), None),
+    (_overlay_page(new={92: "Boston"}), None),
+    # On a results page the search box holds the query too.
+    (_overlay_page(url="https://flights.example/search?q=ny", new={92: "New York"}), None),
+])
+async def test_a_type_says_when_the_text_went_into_a_new_field(after, went):
+    session = make_session(FakeHost(pages=[_overlay_page(), after]))
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "type", "element": 1, "text": "New York"}})
+    assert result.ok
+    first = result.content.split("\n", 1)[0]
+    if went:
+        assert first.startswith(f"Done: type [1] 'New York'.{went}")
+    else:
+        assert "new field" not in first
+
+
+async def test_run_lists_the_new_field_a_typed_step_went_into(fake_jev):
+    host = FakeHost(pages=[_overlay_page(), _overlay_page(new={92: "New York"})])
+    session = make_session(host)
+    fake_jev.queue += [jev_answers("type", target="e1", input_key="city")]
+    result = await browser_tool.handle_browser(session, {"action": "run", "goal": "find flights to New York", "inputs": {"city": "New York"}})
+    assert '1. type [1] \'New York\', which went into new field [92] combobox "Where else?"' in result.content
+
+
 async def test_a_click_on_an_element_below_the_screen_says_the_page_scrolled_to_it():
     page = results_page(screen_links=3, cards=0)
     host = FakeHost(pages=[page, page])
