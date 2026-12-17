@@ -19,8 +19,9 @@ import pytest
 
 from anton.core.backends.appcontainer import AppContainerSandbox
 from anton.core.backends.seatbelt import (
-    MAC_READ_REFUSED_NOTE,
-    READ_REFUSED_NOTE,
+    MAC_OTHER_PROJECT_NOTE,
+    OTHER_PROJECT_NOTE,
+    PRIVATE_NOTE,
     SeatbeltSandbox,
     _quoted,
     _withheld_regex,
@@ -60,6 +61,7 @@ def chat(tmp_path: Path) -> SimpleNamespace:
     home = tmp_path / "cowork-home"
     project = home / "projects" / "a"
     project.mkdir(parents=True)
+    (home / "projects" / "q").mkdir()
     grant = tmp_path / "scratch" / "b"
     _fill(grant)
     other = tmp_path / "scratch" / "not-added"
@@ -85,10 +87,15 @@ def test_an_added_folder_reads_and_writes_except_its_withheld_folders(chat):
         assert not sandbox.allows_read(chat.grant / Path(file).parent), file
 
 
-def test_a_refused_read_in_an_added_folder_gets_the_mac_note(chat):
+def test_a_refused_read_in_an_added_folder_s_withheld_folder_is_private_and_never_offered_for_attaching(chat):
     refused = chat.grant / ".anton" / ".env"
     note = chat.sandbox.refusal_note(f"[Errno 1] Operation not permitted: {str(refused)!r}")
-    assert note == MAC_READ_REFUSED_NOTE.format(path=_quoted(str(refused)))
+    assert note == PRIVATE_NOTE.format(path=_quoted(str(refused)))
+    assert "attach" not in note.replace("Don't ask the person to attach it", "")
+
+
+def test_the_mac_note_for_another_project_offers_adding_its_folder(chat):
+    note = MAC_OTHER_PROJECT_NOTE
     assert "add that project's folder to this chat as a working folder" in note
     assert "`.anton`, `conversations` and `skills` folders stay private to that project" in note
 
@@ -97,7 +104,7 @@ def test_a_folder_not_added_stays_refused(chat):
     sibling = chat.home / "projects" / "q" / "contacts.csv"
     assert not chat.sandbox.allows_read(sibling)
     note = chat.sandbox.refusal_note(f"[Errno 1] Operation not permitted: {str(sibling)!r}")
-    assert note == MAC_READ_REFUSED_NOTE.format(path=_quoted(str(sibling)))
+    assert note == MAC_OTHER_PROJECT_NOTE.format(path=_quoted(str(sibling)))
 
 
 @pytest.mark.parametrize("below, withheld", [
@@ -152,8 +159,8 @@ def test_the_windows_sandbox_takes_no_project_grant_and_its_note_has_no_folder_a
     sandbox = AppContainerSandbox(
         project_dir=folders["project"], private_dir=folders["private"], denied_roots=(folders["home"],),
     )
-    assert sandbox.read_refused_note == READ_REFUSED_NOTE
-    assert "working folder" not in READ_REFUSED_NOTE
+    assert sandbox.other_project_note == OTHER_PROJECT_NOTE
+    assert "working folder" not in OTHER_PROJECT_NOTE
 
 
 # ── real runs on macOS ───────────────────────────────────────────────────────

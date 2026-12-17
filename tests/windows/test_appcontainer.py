@@ -21,7 +21,10 @@ import pytest
 from anton.core.backends import appcontainer
 from anton.core.backends.appcontainer import AppContainerSandbox
 from anton.core.backends.seatbelt import (
-    READ_REFUSED_NOTE,
+    OTHER_PROJECT_NOTE,
+    PRIVATE_NOTE,
+    UNGRANTED_NOTE,
+    WRITE_REFUSED_NOTE,
     _quoted,
     SeatbeltSandbox,
     SeatbeltUnavailable,
@@ -210,14 +213,28 @@ def _refused(path) -> str:
 def test_a_file_in_another_project_gets_the_same_note_as_on_a_mac(desktop_layout):
     sandbox, _, sibling, _ = desktop_layout
     target = sibling / "contacts.csv"
-    assert sandbox.refusal_note(_refused(target)) == READ_REFUSED_NOTE.format(path=_shown(str(target)))
+    assert sandbox.refusal_note(_refused(target)) == OTHER_PROJECT_NOTE.format(path=_shown(str(target)))
 
 
-def test_a_file_outside_the_grants_gets_the_read_note_on_windows(desktop_layout):
-    """The container reads only its grants, so Documents is the sandbox's refusal too."""
-    sandbox, _, _, documents = desktop_layout
+def test_a_file_outside_the_grants_gets_the_note_for_a_read_or_a_save(desktop_layout):
+    """The container reads only its grants, and the error can't say which was tried."""
+    sandbox, project, _, documents = desktop_layout
     target = documents / "notes.txt"
-    assert sandbox.refusal_note(_refused(target)) == READ_REFUSED_NOTE.format(path=_shown(str(target)))
+    expected = UNGRANTED_NOTE.format(path=_shown(str(target)), project=_shown(project))
+    assert sandbox.refusal_note(_refused(target)) == expected
+    assert "attach" in expected and "save a file, save it in the project" in expected
+    # A save that doesn't exist yet is told the same way.
+    saved = documents / "out.csv"
+    assert sandbox.refusal_note(_refused(saved)) == UNGRANTED_NOTE.format(path=_shown(str(saved)), project=_shown(project))
+
+
+def test_cowork_s_private_data_is_never_offered_for_attaching(desktop_layout):
+    sandbox, _, _, _ = desktop_layout
+    home = sandbox.denied_roots[0]
+    for private in (home / ".master_key", sandbox.private_dir.parent / "other" / "x", home / "desktop-sandbox" / "y"):
+        note = sandbox.refusal_note(_refused(private))
+        assert note == PRIVATE_NOTE.format(path=_shown(str(private)))
+        assert "attach the file" not in note and "to this chat" not in note
 
 
 def test_a_file_in_the_project_or_its_private_folder_gets_no_note(desktop_layout):
@@ -767,4 +784,4 @@ def test_a_real_refusal_in_the_container_gets_the_note(desktop_layout):
             print("caught:", error)
     """)
     assert "caught:" in result.stdout, result.stdout + result.stderr
-    assert sandbox.refusal_note(result.stdout) == READ_REFUSED_NOTE.format(path=_shown(str(target))), result.stdout
+    assert sandbox.refusal_note(result.stdout) == OTHER_PROJECT_NOTE.format(path=_shown(str(target))), result.stdout
