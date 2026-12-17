@@ -806,6 +806,7 @@ def test_format_page_draws_a_grid_day_with_its_price_short():
 @pytest.mark.parametrize(("price", "short"), [
     ("40,3 тыс.₽", "40.3K"), ("€451", "451"), ("1 234 $", "1234"), ("40 300 ₽", "40.3K"), ("2,5 млн ₽", "2.5M"),
     ("$451.20", "451"), ("€408,50", "409"), ("USD 99", "99"), ("1.234", "1234"),
+    ("1 234 kr", "1234"), ("1234 zł", "1234"), ("Kč 500", "500"), ("US$408", "408"), ("R$ 1.234", "1234"),
     # Not only a price, or a number that reads two ways: the cell keeps its text.
     ("March 2027", None), ("1,2345", None), ("тыс", None), ("2 adults", None),
 ])

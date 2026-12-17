@@ -180,7 +180,8 @@ def _ranges(texts: list[str]) -> str:
 _DAY_CELL = re.compile(r"([1-9]|[12]\d|3[01])(?:\s+(.*))?", re.DOTALL)
 _PRICE_MULTIPLIERS = {"тыс": 1e3, "k": 1e3, "млн": 1e6, "m": 1e6}
 _PRICE_WORD = re.compile(r"(?<![^\W\d_])(тыс|млн|[kKmM])\.?(?![^\W\d_])")
-_CURRENCY_CODE = re.compile(r"\b[A-Z]{3}\b")
+#: A currency written as a short word: "kr", "zł", "US" in "US$", "EUR".
+_CURRENCY_WORD = re.compile(r"(?<![^\W\d_])[^\W\d_]{1,3}\.?(?![^\W\d_])")
 _PRICE_NUMBER = re.compile(r"\d[\d.,]*")
 
 
@@ -199,7 +200,7 @@ def short_price(text: str) -> str | None:
     if len(words) > 1:
         return None
     rest = _PRICE_WORD.sub(" ", text)
-    rest = _CURRENCY_CODE.sub(" ", rest)
+    rest = _CURRENCY_WORD.sub(" ", rest)
     rest = "".join(" " if unicodedata.category(ch) == "Sc" or ch.isspace() else ch for ch in rest)
     # Spaces group thousands ("1 234"), so they go before the number is read.
     number = rest.replace(" ", "")
