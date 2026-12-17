@@ -780,6 +780,39 @@ def test_format_page_draws_a_grid_of_cells_with_their_shared_states():
     assert "[101]" not in text
 
 
+def _priced_month(prices: dict[int, str], disabled: tuple[int, ...] = ()) -> dict:
+    """Google's month: buttons named by the day and its price, no other text."""
+    page = month_page(100, "март 2027 г.", disabled=disabled)
+    for day in page["elements"][1:]:
+        number = int(day.pop("text"))
+        day.update(role="button", name=f"{number} {prices[number]}".strip())
+    return page
+
+
+def test_format_page_draws_a_grid_day_with_its_price_short():
+    prices = {n: "" for n in range(1, 15)} | {1: "86,2 тыс.₽", 2: "101 тыс.₽", 3: "€408", 4: "€1 050", 5: "$451.20", 6: "€408,50", 12: "40,3 тыс.₽"}
+    text = format_page(model(_priced_month(prices, disabled=(1, 2))))
+    # A disabled day shows its price without a number, and the shared line counts days.
+    assert (
+        'Grid "март 2027 г." of button cells:\n'
+        "Mo            Tu            We            Th            Fr            Sa            Su\n"
+        "                                                        1·86.2K       2·101K        [103]3·408\n"
+        "[104]4·1050   [105]5·451    [106]6·409    [107]7        [108]8        [109]9        [110]10\n"
+        "[111]11       [112]12·40.3K [113]13       [114]14\n"
+        "disabled: 1–2"
+    ) in text
+
+
+@pytest.mark.parametrize(("price", "short"), [
+    ("40,3 тыс.₽", "40.3K"), ("€451", "451"), ("1 234 $", "1234"), ("40 300 ₽", "40.3K"), ("2,5 млн ₽", "2.5M"),
+    ("$451.20", "451"), ("€408,50", "409"), ("USD 99", "99"), ("1.234", "1234"),
+    # Not only a price, or a number that reads two ways: the cell keeps its text.
+    ("March 2027", None), ("1,2345", None), ("тыс", None), ("2 adults", None),
+])
+def test_a_price_reads_as_a_few_characters(price, short):
+    assert page_module.short_price(price) == short
+
+
 def test_a_month_change_draws_the_new_month_and_counts_the_old_days():
     january = model(month_page(100, "January 2027", controls=20))
     february = model(month_page(200, "February 2027", controls=20))

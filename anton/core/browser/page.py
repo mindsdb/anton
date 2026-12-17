@@ -6,6 +6,7 @@ import datetime
 import json
 import math
 import re
+import unicodedata
 
 from anton.core.browser.models import Element, Grid, Page, Scroll, Section
 
@@ -176,6 +177,77 @@ def _ranges(texts: list[str]) -> str:
     return ", ".join(parts)
 
 
+_DAY_CELL = re.compile(r"([1-9]|[12]\d|3[01])(?:\s+(.*))?", re.DOTALL)
+_PRICE_MULTIPLIERS = {"тыс": 1e3, "k": 1e3, "млн": 1e6, "m": 1e6}
+_PRICE_WORD = re.compile(r"(?<![^\W\d_])(тыс|млн|[kKmM])\.?(?![^\W\d_])")
+_CURRENCY_CODE = re.compile(r"\b[A-Z]{3}\b")
+_PRICE_NUMBER = re.compile(r"\d[\d.,]*")
+
+
+def day_cell(text: str) -> tuple[int, str] | None:
+    """The day and the rest, for a cell that shows a day number first: "12"
+    gives (12, ""), "12 40,3 тыс.₽" gives (12, "40,3 тыс.₽")."""
+    match = _DAY_CELL.fullmatch(text.strip())
+    return (int(match.group(1)), (match.group(2) or "").strip()) if match else None
+
+
+def short_price(text: str) -> str | None:
+    """A price as a few characters, currency left out: "40,3 тыс.₽" is
+    "40.3K", "€451" is "451". None when ``text`` is more than a price, or its
+    number reads two ways ("1,2345")."""
+    words = _PRICE_WORD.findall(text)
+    if len(words) > 1:
+        return None
+    rest = _PRICE_WORD.sub(" ", text)
+    rest = _CURRENCY_CODE.sub(" ", rest)
+    rest = "".join(" " if unicodedata.category(ch) == "Sc" or ch.isspace() else ch for ch in rest)
+    # Spaces group thousands ("1 234"), so they go before the number is read.
+    number = rest.replace(" ", "")
+    if not _PRICE_NUMBER.fullmatch(number):
+        return None
+    value = _price_number(number)
+    if value is None:
+        return None
+    if words:
+        value *= _PRICE_MULTIPLIERS[words[0].lower()]
+    # Thousands only from five digits up: "1.1K" would hide €1 050 against €1 130.
+    if value >= 1e6:
+        return f"{value / 1e6:.1f}".removesuffix(".0") + "M"
+    if value >= 1e4:
+        return f"{value / 1e3:.1f}".removesuffix(".0") + "K"
+    return str(int(value + 0.5))
+
+
+def _price_number(number: str) -> float | None:
+    """A last "." or "," with one or two digits after it is the decimal
+    point; every other one groups thousands, three digits each."""
+    head, sep, tail = number, "", ""
+    for at in range(len(number) - 1, -1, -1):
+        if number[at] in ".,":
+            if len(number) - at - 1 in (1, 2):
+                head, sep, tail = number[:at], ".", number[at + 1:]
+            break
+    groups = re.split(r"[.,]", head)
+    if any(not group for group in groups) or any(len(group) != 3 for group in groups[1:]):
+        return None
+    return float("".join(groups) + sep + tail)
+
+
+def _cell_mark(el: Element) -> str:
+    """What a grid cell shows: a day with a price as "12·40.3K"."""
+    text = el.text or el.name
+    cell = day_cell(text)
+    price = short_price(cell[1]) if cell and cell[1] else None
+    return f"{cell[0]}·{price}" if cell and price else text
+
+
+def _cell_day(el: Element) -> str:
+    """A cell's day for the shared-state lines, without its price."""
+    text = el.text or el.name
+    cell = day_cell(text)
+    return str(cell[0]) if cell else text
+
+
 def _grid_lines(grid: Grid | None, cells: list[Element]) -> list[str]:
     """A grid's cells drawn as rows of ``[id]text`` under its column headers.
     A disabled cell shows its text without a number: nothing to click."""
@@ -183,7 +255,7 @@ def _grid_lines(grid: Grid | None, cells: list[Element]) -> list[str]:
     roles = {el.role for el in cells}
     head = f"Grid {json.dumps(grid.label, ensure_ascii=False)}" if grid and grid.label else "Grid"
     lines = [head + (f" of {roles.pop()} cells:" if len(roles) == 1 else ":")]
-    marks = {el.id: (el.text or el.name) if el.disabled else f"[{el.id}]{el.text or el.name}" for el in cells}
+    marks = {el.id: _cell_mark(el) if el.disabled else f"[{el.id}]{_cell_mark(el)}" for el in cells}
     columns = grid.columns if grid else []
     width = max(len(mark) for mark in [*marks.values(), *columns])
     count = max([el.cell.col + 1 for el in cells] + [len(columns)])
@@ -194,7 +266,7 @@ def _grid_lines(grid: Grid | None, cells: list[Element]) -> list[str]:
         lines.append(" ".join(at.get((row, col), "").ljust(width) for col in range(count)).rstrip())
     for word, picked in (("disabled", [el for el in cells if el.disabled]), ("checked", [el for el in cells if el.checked])):
         if picked:
-            lines.append(f"{word}: {_ranges([el.text or el.name for el in picked])}")
+            lines.append(f"{word}: {_ranges([_cell_day(el) for el in picked])}")
     return lines
 
 
