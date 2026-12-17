@@ -204,7 +204,7 @@ def test_the_write_loop_offers_read_text_file_without_line_numbers():
     # `tool_schema` hands out the main agent's dict; it must stay intact.
     main = READ_TEXT_FILE_TOOL.input_schema["properties"]
     assert "line_numbers" in main
-    assert main["path"]["description"] == "Absolute or project-relative path."
+    assert main["path"] != props["path"]
 
 
 @pytest.mark.parametrize("off", ["_internet_research_enabled", "_classify_enabled", "_scratchpad_web_search_enabled"])

@@ -837,7 +837,8 @@ async def test_a_failed_image_sends_no_tool_result():
 
 
 
-async def _first_request(tmp_path: Path, llm, **config) -> tuple[str, set[str]]:
+async def _first_request(tmp_path: Path, llm, **config) -> tuple[str, dict[str, str]]:
+    """The system prompt and the tool descriptions, by name, of a turn's first request."""
     workspace = Workspace(tmp_path / "workspace")
     workspace.initialize()
     session = ChatSession(ChatSessionConfig(llm_client=llm, workspace=workspace, **config))
@@ -846,7 +847,7 @@ async def _first_request(tmp_path: Path, llm, **config) -> tuple[str, set[str]]:
     finally:
         await session.close()
     kwargs = llm.plan.call_args_list[0].kwargs
-    return kwargs["system"], {tool["name"] for tool in kwargs["tools"]}
+    return kwargs["system"], {tool["name"]: tool["description"] for tool in kwargs["tools"]}
 
 
 _CATALOG_NO_IMAGES = {"data": [{"id": "sonnet", "kind": "chat", "default_for": ["planning"]}]}
@@ -881,8 +882,7 @@ async def test_the_tool_and_its_prompt_are_offered_where_an_images_api_is(
         system, tools = await _first_request(tmp_path, llm)
     assert ("generate_image" in tools) is offered
     # The mock's coding provider is Anthropic, so the pad helper is not offered.
-    assert (GENERATE_IMAGE_TOOL_NO_PAD_HELPER.prompt in system) is offered
-    assert "in the scratchpad instead" not in system
+    assert tools.get("generate_image") == (GENERATE_IMAGE_TOOL_NO_PAD_HELPER.description if offered else None)
 
 
 async def test_the_catalogue_is_read_off_the_event_loop_and_once_per_process(tmp_path):
@@ -981,7 +981,7 @@ async def test_the_pad_helper_is_offered_only_where_the_coding_connection_has_im
     with _catalog():
         system, tools = await _first_request(tmp_path, llm)
     assert "generate_image" in tools
-    assert ("in the scratchpad instead" in system) is offered
+    assert ("use scratchpad `generate_image()`" in tools["generate_image"]) is offered
 
 
 async def test_a_remote_scratchpad_gets_no_pad_helper(tmp_path):

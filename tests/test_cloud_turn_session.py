@@ -273,7 +273,7 @@ def test_cloud_prompt_carries_artifact_delivery_guidance(tmp_path, monkeypatch):
         proactive_dashboards=False,
         output_dir=str(tmp_path),
     )
-    assert "include the primary file's path" in base_prompt
+    assert "`<artifact_path>/<primary>` in your reply" in base_prompt
     # The load-bearing sentences, pinned individually so a rewrite that drops
     # one is caught even if the identity assertion above is loosened later.
     assert "Live Artifacts" in suffix
@@ -834,7 +834,7 @@ async def test_a_cloud_turn_builds_artifacts_with_the_pipeline_and_no_backend_ur
     assert {"generate_artifact", "edit_artifact"} <= set(tools)
     assert "launch_backend" not in tools
     assert "port" not in tools["update_artifact"].input_schema["properties"]
-    assert "call generate_artifact(name, user_request" in prompt
+    assert "call `generate_artifact(name, user_request" in prompt
     assert "use the running backend URL" not in prompt
     assert "the entry point is the `url`" not in prompt
     assert "launch_backend" not in prompt
@@ -1750,10 +1750,10 @@ def test_the_credential_context_carries_the_whole_rule(tmp_path, monkeypatch):
 def test_the_credential_context_overrides_the_shared_invitation(tmp_path, monkeypatch):
     """The untouched base prompt still invites asking, so the suffix countermands
     it in the text rather than by position."""
-    from anton.core.llm.prompts import CHAT_SYSTEM_PROMPT
+    from anton.core.llm.prompts import CONVERSATION_DISCIPLINE_ACT_FIRST
 
     # Remove the shared invitation and this override stops being necessary.
-    assert "credentials they haven't shared" in CHAT_SYSTEM_PROMPT
+    assert "lacks credentials/access" in CONVERSATION_DISCIPLINE_ACT_FIRST
 
     _, cfg = _build(tmp_path, monkeypatch)
     assert (

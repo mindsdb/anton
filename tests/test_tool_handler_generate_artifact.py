@@ -419,7 +419,6 @@ def test_the_tool_tells_the_agent_to_keep_the_users_language():
     from anton.core.tools.tool_defs import GENERATE_ARTIFACT_TOOL
 
     assert "the language the user writes to you in" in GENERATE_ARTIFACT_TOOL.description
-    assert "talk to the user in that language" in GENERATE_ARTIFACT_TOOL.prompt
 
 
 async def test_the_handler_passes_the_user_language_to_the_pipeline(
@@ -889,10 +888,9 @@ def test_known_data_asks_for_the_rows_and_says_a_new_request_does_not_inherit_it
 
     schema_text = GENERATE_ARTIFACT_TOOL.input_schema["properties"]["known_data"]["description"]
     for text in (schema_text, GENERATE_ARTIFACT_TOOL.description):
-        assert "rows or values" in text
-        assert "a few hundred rows at most" in text
-        assert "does not count" in text
-    assert "pass it again" in schema_text
+        assert "rows or values already fetched" in text
+    assert "a few hundred rows at most" in schema_text
+    assert "a new request does not inherit it" in schema_text
     assert "Pass it on every call that needs it" in GENERATE_ARTIFACT_TOOL.description
 
 

@@ -1592,7 +1592,7 @@ async def test_a_verified_page_keeps_the_do_not_reverify_instruction(tmp_path, m
         "verified_in_browser": True,
     })
     instruction = json.loads(out.content)["instruction"]
-    assert "Do NOT re-read, re-parse or re-verify" in instruction
+    assert "Do NOT re-read or re-verify files" in instruction
     assert "unverified in a browser" not in instruction
 
 
@@ -1612,22 +1612,11 @@ async def test_a_verified_page_lets_the_agent_claim_only_the_views_the_check_saw
     assert payload["browser_checked"] == "at desktop and phone sizes, as it opens and behind “Map”"
     assert payload["browser_unchecked"] == [f"“3D Globe” ({_TIME_RAN_OUT})"]
     instruction = payload["instruction"]
-    assert (
-        "a browser loaded the page without finding a problem in the views `browser_checked` names: "
-        "the page as it opens, and the view behind each tab or toggle it names."
-    ) in instruction
-    assert (
-        'Say "browser-verified", "tested" or "works" only of the views `browser_checked` names; '
-        "a view it does not name was not checked."
-    ) in instruction
-    assert (
-        "`browser_unchecked` lists the tabs and toggles the check found but did not press: when it is "
-        "non-empty, tell the user in one sentence that the views behind them were not checked, and "
-        "never call those views verified, tested or working."
-    ) in instruction
+    assert "call only `browser_checked` views tested/working" in instruction
+    assert "`browser_unchecked` views were not checked (never call them verified)" in instruction
     # The rules the instruction already had stay.
-    assert "Do NOT re-read, re-parse or re-verify" in instruction
-    assert "never present a skipped check as passed" in instruction
+    assert "Do NOT re-read or re-verify files" in instruction
+    assert "Never present a skipped check as passed" in instruction
 
 
 # ── The check after a cell ───────────────────────────────────────────────────

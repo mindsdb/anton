@@ -37,6 +37,12 @@ def policy(tmp_path: Path) -> CellSandbox:
 
 
 @pytest.fixture
+def every_schema_sent(monkeypatch):
+    """Code Mode off, so the request carries the schemas it would fold away."""
+    monkeypatch.setenv("ANTON_CODE_MODE", "false")
+
+
+@pytest.fixture
 def live_apps_off(monkeypatch):
     monkeypatch.delenv(las.SLOTS_ENV_VAR, raising=False)
 
@@ -77,7 +83,7 @@ async def _first_request(tmp_path: Path, cell_sandbox: CellSandbox | None) -> tu
 
 
 async def test_a_sandboxed_turn_without_live_apps_offers_no_fullstack_app(
-    tmp_path, policy, live_apps_off, builtin_skills,
+    tmp_path, policy, live_apps_off, builtin_skills, every_schema_sent,
 ):
     system, tools = await _first_request(tmp_path, policy)
 
@@ -100,7 +106,7 @@ async def test_a_sandboxed_turn_without_live_apps_offers_no_fullstack_app(
 
 @pytest.mark.parametrize("sandboxed", [False, True], ids=["no-policy", "policy-and-live-apps"])
 async def test_without_a_policy_or_with_live_apps_the_offer_is_unchanged(
-    tmp_path, policy, monkeypatch, builtin_skills, sandboxed,
+    tmp_path, policy, monkeypatch, builtin_skills, every_schema_sent, sandboxed,
 ):
     if sandboxed:
         monkeypatch.setenv(las.SLOTS_ENV_VAR, "http://live-app-1:8001")
