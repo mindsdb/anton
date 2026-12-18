@@ -174,7 +174,8 @@ def data_service_in_page(html: str, *, allowed_hosts: tuple[str, ...] = DEFAULT.
 def _on_hosts(url: str, hosts: tuple[str, ...]) -> bool:
     """An https URL whose host is one of `hosts`, compared as parsed: a string
     prefix would take `cdn.jsdelivr.net.evil.com` or `cdn.jsdelivr.net@evil.com`."""
-    parts = urlsplit(url)
+    # Browsers read a backslash in an https URL as a slash; urlsplit does not.
+    parts = urlsplit(url.replace("\\", "/"))
     try:
         port = parts.port
     except ValueError:

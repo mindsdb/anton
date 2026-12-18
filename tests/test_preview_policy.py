@@ -163,6 +163,7 @@ def test_a_session_without_a_policy_uses_the_default():
 @pytest.mark.parametrize("url", [
     "https://cdn.jsdelivr.net.evil.test/api/v1/prices",
     "https://cdn.jsdelivr.net@evil.test/api/v1/prices",
+    "https://evil.test\\@cdn.jsdelivr.net/api/v1/prices",
     "http://cdn.jsdelivr.net/api/v1/prices",
 ])
 def test_a_data_service_that_only_starts_like_an_allowed_host_is_caught(url):
