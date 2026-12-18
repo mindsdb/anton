@@ -282,6 +282,7 @@ class ArtifactEditor:
         escalation: bool = False,
         max_fix_rounds: int | None = None,
         preview_policy: PreviewPolicy = DEFAULT_PREVIEW_POLICY,
+        design: str = "",
     ) -> None:
         self.ws = workspace
         self.llm = llm
@@ -301,7 +302,11 @@ class ArtifactEditor:
         self._base_system = prompts.instructions(
             multi_file=getattr(workspace, "multi_file", False) is True, policy=preview_policy,
         ) + (prompts.QUICK_EDIT_INSTRUCTIONS if escalation else "")
-        self.system = self._base_system
+        # The page's style and the org brand (ENG-5738,
+        # `artifacts.styles.render`): after the static instructions, so those
+        # stay one cached prefix for every page.
+        self.design = design
+        self.system = self._system()
         self._has_cowork_page = False
         self.tools = [*prompts.TOOLS, prompts.HAND_TO_AGENT_TOOL] if escalation else prompts.TOOLS
         self._reset()
@@ -332,8 +337,15 @@ class ArtifactEditor:
         self._snapshots: list[Snapshot] = []
         self._snapshotted: set[str] = set()
         self._restored = False
-        self.system = self._base_system
+        self.system = self._system()
         self._has_cowork_page = False
+
+    def _system(self, *, cowork_page: bool = False) -> str:
+        from anton.core.llm.prompt_builder import with_session_context
+
+        if cowork_page:  # the component runtime keeps its own theme
+            return self._base_system + prompts.COWORK_PAGE_API
+        return with_session_context(self._base_system, self.design)
 
     # ── the run ──────────────────────────────────────────────────────
 
@@ -432,7 +444,7 @@ class ArtifactEditor:
                 if shape:
                     shapes.append(f"{entry.path}: window.ARTIFACT_DATA = {shape}")
         self._has_cowork_page = has_cowork_page
-        self.system = self._base_system + (prompts.COWORK_PAGE_API if has_cowork_page else "")
+        self.system = self._system(cowork_page=has_cowork_page)
         if shapes:
             intro += ("\n\nEMBEDDED DATA (shown in the page as an anton:keep line; its shape, with the first item "
                       "of each list):\n" + "\n".join(shapes))

@@ -27,6 +27,8 @@ from pydantic import BaseModel, Field, field_validator
 
 from anton.core.artifacts.geography import GeographyRequirement
 from anton.core.artifacts.preview_policy import DEFAULT as DEFAULT_PREVIEW_POLICY, PreviewPolicy, preview_policy_of
+from anton.core.artifacts.styles.brand import parse_brand
+from anton.core.tools.show_style_options import SHOW_STYLE_OPTIONS_TOOL, remember_choice
 from anton.core.backends.base import Cell, ScratchpadRuntimeFactory
 from anton.core.backends.local import local_scratchpad_runtime_factory
 from anton.core.backends.sandbox import CellSandbox, cell_sandbox_of
@@ -455,6 +457,7 @@ if TYPE_CHECKING:
     from anton.context.self_awareness import SelfAwarenessContext
     from anton.chat_ui import EscapeWatcher
     from anton.core.browser.config import BrowserConfig
+    from anton.core.computer.config import ComputerConfig
     from anton.core.artifacts.live_app_slots import LiveAppHost
     from anton.core.llm.client import LLMClient
     from anton.core.mcp.client import McpSession
@@ -2079,6 +2082,11 @@ class ChatSessionConfig:
     # (`anton.core.artifacts.preview_policy`). None, or anything that is not a
     # PreviewPolicy, keeps the built-in default.
     preview_policy: PreviewPolicy | None = None
+    # The organization's brand (ENG-5738), the shape `artifacts.styles.brand`
+    # reads: colours, font, radius, logo as a `data:` URI, guidelines, house
+    # style and allowed styles. Untrusted like `ui_locale`: a key of the wrong
+    # shape is dropped. None (or nothing valid) builds without a brand.
+    brand: dict | None = None
     # Trusted deployment facts supplied by the host. Omitted by desktop, hosted
     # web and CLI callers, whose identity and memory prompts stay unchanged.
     deployment_identity: DeploymentIdentity | None = None
@@ -2190,6 +2198,12 @@ class ChatSessionConfig:
     # browser, and the cloud pod for the MindsHub browser router. None means no
     # browser tool, and nothing falls back to settings or the environment.
     browser: "BrowserConfig | None" = None
+    # The Cowork desktop app's computer bridge the `computer` tool drives
+    # (ENG-5748); the tool is registered only with one. cowork-server builds
+    # it in its own process from the runtime credential the desktop app
+    # registered. None means no computer tool, and nothing falls back to
+    # settings or the environment.
+    computer: "ComputerConfig | None" = None
     # Asks the user's open preview of an artifact whether it runs (ENG-4207):
     # `await preview_checker(artifact_slug, timeout_s)` returns the host's
     # answer, `{"status": "passed" | "failed" | "unavailable", "errors": [...],
@@ -2397,6 +2411,9 @@ class ChatSession:
         self._workspace = config.workspace
         self._browser_config = config.browser
         self._browser_state = None
+        self._computer_config = config.computer
+        self._computer_state = None
+        self._turn_user_text: str | None = None
         self._tidy_browser = False
         self._data_vault = config.data_vault
         self._has_datasources_hint = config.has_datasources
@@ -2463,6 +2480,7 @@ class ChatSession:
         self._harness = config.harness
         self._surface = _validated_surface(config.surface)
         self._ui_locale = validated_ui_locale(config.ui_locale)
+        self._brand = parse_brand(config.brand)
         self._deployment_identity = (
             DeploymentIdentity.model_validate(config.deployment_identity)
             if config.deployment_identity is not None else None
@@ -3743,8 +3761,8 @@ class ChatSession:
             # `generate_image` is offered only where an images API serves it
             # (`_settle_image_offer`), so a host may allow it unconditionally.
             withheld = set() if getattr(self, "_image_offer", None) else {GENERATE_IMAGE_TOOL.name}
-            # `inspect_artifact` is offered only where the chat shows inline pages.
-            withheld.add(INSPECT_ARTIFACT_TOOL.name)
+            # `inspect_artifact` and the style cards are offered only where the chat shows inline pages.
+            withheld |= {INSPECT_ARTIFACT_TOOL.name, SHOW_STYLE_OPTIONS_TOOL.name}
             # `edit_artifact` is registered only with the artifact editor on.
             from anton.core.tools.edit_artifact import EDIT_ARTIFACT_TOOL, editor_enabled
 
@@ -3972,6 +3990,8 @@ class ChatSession:
             self.tool_registry.register_tool(listing)
             if inline_pages:
                 self.tool_registry.register_tool(INSPECT_ARTIFACT_TOOL)
+                # Style cards (ENG-5738) are a widget, so only where widgets show.
+                self.tool_registry.register_tool(SHOW_STYLE_OPTIONS_TOOL)
             self.tool_registry.register_tool(update)
             if fullstack:
                 self.tool_registry.register_tool(LAUNCH_BACKEND_TOOL)
@@ -4005,6 +4025,12 @@ class ChatSession:
             from anton.core.browser.tool import build_browser_tool
 
             self.tool_registry.register_tool(build_browser_tool())
+
+        # The user's Mac, through the desktop app's bridge: only when the host gave one.
+        if self._computer_config is not None:
+            from anton.core.computer.tool import build_computer_tool
+
+            self.tool_registry.register_tool(build_computer_tool())
 
     def _image_tool(self) -> ToolDef:
         """`generate_image`, advertising the pad's helper only where the pad
@@ -4115,14 +4141,18 @@ class ChatSession:
                 # Provider clients own an HTTP pool. This runs even if the
                 # steps above raise, or the pool outlives the process.
                 try:
-                    if self._browser_state is not None:
-                        # Jev may close a browser the task is done with; its tabs are noted.
-                        # A turn tidies once: after the cloud turn's own tidy
-                        # before `turn_completed`, this finds nothing to do.
-                        from anton.core.browser.tool import tidy_after_turn
+                    try:
+                        if self._browser_state is not None:
+                            # Jev may close a browser the task is done with; its tabs are noted.
+                            # A turn tidies once: after the cloud turn's own tidy
+                            # before `turn_completed`, this finds nothing to do.
+                            from anton.core.browser.tool import tidy_after_turn
 
-                        await tidy_after_turn(self)
-                        await self._browser_state.aclose()
+                            await tidy_after_turn(self)
+                            await self._browser_state.aclose()
+                    finally:
+                        if self._computer_state is not None:
+                            await self._computer_state.aclose()
                     if self._jev_http is not None:
                         await self._jev_http.aclose()
                 finally:
@@ -6741,6 +6771,9 @@ class ChatSession:
         self._start_turn_segments()
         self._user_input_rounds = 0
         self._reset_user_inputs()
+        # A style-cards pick with "don't ask again" is remembered in code,
+        # before the model sees it (ENG-5738).
+        await remember_choice(self, user_input)
         with self._user_input_lock:
             self._user_input_turn_running = True
         if self.on_user_input_ready is not None:
@@ -6802,6 +6835,10 @@ class ChatSession:
             user_input if isinstance(user_input, str)
             else "\n".join(block.get("text", "") for block in user_input if block.get("type") == "text")
         )
+        # The user's own words this turn, recorded as the turn starts: the
+        # computer tool's link check compares links against them. Never read
+        # back from history, where notices and summaries also sit.
+        self._turn_user_text = self._artifact_geography_request
         # Stamp the inbound user turn here, not in _append_history: tool_result
         # and synthetic user-role messages also flow through append and must
         # NOT be stamped.

@@ -91,7 +91,7 @@ def no_host_but(hosts: tuple[str, ...]) -> str:
 def fill_hosts(text: str, policy: PreviewPolicy, *, live_app: bool = False) -> str:
     """Fill a prompt's `{library_base}` and `{data_files}` for one kind of page."""
     page = policy.page(live_app=live_app)
-    data_files = f", plus data files from {host_names(page.connect_hosts)}" if page.connect_hosts else ""
+    data_files = f" and data files from {host_names(page.connect_hosts)}" if page.connect_hosts else ""
     return text.replace("{library_base}", page.library_base).replace("{data_files}", data_files)
 
 

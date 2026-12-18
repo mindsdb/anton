@@ -38,7 +38,7 @@ from anton.core.artifacts.deck_fit import is_component_page, looks_like_deck, se
 from anton.core.artifacts.presentation_guidance import is_presentation_request
 from anton.core.artifacts.preview_policy import preview_policy_of
 from anton.core.artifacts.staging import owned_artifact_roots
-from . import attachments, engine, prompts, style, verifiers
+from . import attachments, design, engine, prompts, style, verifiers
 from .discovery import checkpoint as cp
 from .discovery.orchestrator import CANCELLED, run_discovery
 from .discovery.notes import (  # noqa: F401  (EXEC_* re-exported: tests import them from here)
@@ -509,6 +509,16 @@ def _write_artifact_file(state: GenState, name: str, text: str) -> None:
     write_artifact_text(state.artifact_path, name, text, getattr(state.session, "_scratchpads", None))
 
 
+def _read_spec(state: GenState) -> str | None:
+    """spec.md as written, or None when there is none."""
+    from anton.core.artifacts.backend_launcher import read_artifact_text
+
+    try:
+        return read_artifact_text(state.artifact_path, TECH_SPEC_FILENAME, getattr(state.session, "_scratchpads", None))
+    except OSError:
+        return None
+
+
 def _spec_context(state: GenState) -> str:
     """PRD (or the brief when there is none) + gathered data + tech spec —
     the shared context handed to api-spec and generation nodes.
@@ -535,14 +545,7 @@ def _spec_context(state: GenState) -> str:
     styled = style.section(state)
     if styled:
         parts.append(styled)
-    from anton.core.artifacts.backend_launcher import read_artifact_text
-
-    try:
-        spec = read_artifact_text(
-            state.artifact_path, TECH_SPEC_FILENAME, getattr(state.session, "_scratchpads", None)
-        )
-    except OSError:
-        spec = None
+    spec = _read_spec(state)
     if spec is not None:
         parts.append("## Technical specification\n" + spec)
     # After spec.md: the agent's markdown may carry a `## Backend` of its own,
@@ -1103,6 +1106,8 @@ async def _gen_verify_frontend(
     browser check ends with `BrowserCheckFailed`: that build's page stays
     on disk, and the agent repairs it. Every other failure ends with the
     terminal error string."""
+    design.choose(state, _read_spec(state))
+    look = design.system_section(state)
     if state.is_fullstack:
         system = prompts.build_frontend_system_prompt(
             state.artifact_path,
@@ -1110,6 +1115,7 @@ async def _gen_verify_frontend(
             user_language=state.user_language,
             project_rules=state.project_rules,
             artifact_skills=state.artifact_skills,
+            design=look,
             policy=preview_policy_of(state.session),
         )
     else:
@@ -1120,6 +1126,7 @@ async def _gen_verify_frontend(
             project_rules=state.project_rules,
             artifact_skills=state.artifact_skills,
             presentation=is_presentation_request(state.user_request, state.agent_understanding),
+            design=look,
             policy=preview_policy_of(state.session),
         )
     verdict = None  # guards the terminal message when no attempt ever verified
@@ -1797,7 +1804,7 @@ def _embed_attachments(state: GenState, entry_file: Path) -> None:
 
     With multi-file artifacts on (ENG-5509) the assets sit in `assets/` and
     the page links them: nothing is embedded."""
-    staged = [*state.attachments, *state.style_assets]
+    staged = [*state.attachments, *state.style_assets, *state.brand_assets]
     if not staged or multi_file_artifacts_enabled(state.session):
         return
     try:
@@ -2065,6 +2072,7 @@ def _mark_presentation(state: GenState) -> None:
 
 def _finish(state: GenState) -> dict:
     _mark_presentation(state)
+    design.mark(state)
     _save_checkpoint(state, cp.STAGE_GENERATED)
     return {"status": "generated", **_result_shell(state, built=True), **_brief_fields(state)}
 
@@ -2136,6 +2144,8 @@ async def run(state: GenState, *, entry: str = cp.ENTRY_FULL) -> "dict | str | B
 
 async def _run(state: GenState, *, entry: str) -> "dict | str | BrowserCheckFailed":
     state.entry = entry
+    # Before the spec step, which writes the chosen style into spec.md (ENG-5738).
+    design.settle(state)
     if state.is_fullstack and (refusal := _fullstack_refusal(state)) is not None:
         # A fullstack artifact is done only once its backend runs: refuse
         # before any question or brief when nothing here can run it. With
@@ -2218,6 +2228,7 @@ async def _run(state: GenState, *, entry: str) -> "dict | str | BrowserCheckFail
 
     _stage_attachments(state)
     style.stage(state)
+    design.stage_logo(state)
 
     if not state.is_fullstack:
         err = await _gen_verify_frontend(state)

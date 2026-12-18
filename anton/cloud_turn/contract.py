@@ -187,6 +187,10 @@ language the user's app is set to (ENG-4149); absent or unsupported adds nothing
 A request with `preview_policy` ({"version": 1, "static": {...}, "live_app":
 {...}}, host lists per resource type) sets the hosts a web artifact may load
 from; absent or malformed keeps the built-in jsDelivr policy.
+A request with `brand` (an object: name, accent, background_light,
+background_dark, font, radius, logo_data_uri, guidelines, house_style,
+allowed_styles; all optional) builds artifacts in the organization's brand and
+within its allowed styles (ENG-5738); a malformed key is dropped.
 
 Answer lines on stdin (interactive turns only), one JSON object per line,
 at most 64 KB:
@@ -1039,6 +1043,14 @@ class TurnRequestV1:
     #: session validates it (`anton.core.llm.ui_locale`); absent, or a
     #: controller that does not forward it, leaves the prompt unchanged.
     ui_locale: str | None = None
+    #: The organization's brand (ENG-5738): an object whose keys are all
+    #: optional (name, accent, background_light, background_dark, font,
+    #: radius, logo_data_uri, guidelines, house_style, allowed_styles).
+    #: Passed on as sent (None when not an object), like `ui_locale`; the
+    #: session reads it defensively (`artifacts.styles.brand.parse_brand`): a
+    #: key of the wrong type, a colour that is not hex or an unknown style is
+    #: dropped.
+    brand: dict | None = None
     #: Whether the host answers `artifact_check` events with `check_result`
     #: stdin lines (the user's open artifact preview, ENG-4227). Only a JSON
     #: `true` turns it on: without a host that answers, every artifact edit
@@ -1128,6 +1140,7 @@ class TurnRequestV1:
             web_search=d.get("web_search", True) is True,
             multi_file_artifacts=d.get("multi_file_artifacts") is True,
             ui_locale=d.get("ui_locale") if isinstance(d.get("ui_locale"), str) else None,
+            brand=d.get("brand") if isinstance(d.get("brand"), dict) else None,
             preview_checks=d.get("preview_checks") is True,
             preview_policy=parse_preview_policy(d.get("preview_policy")),
             # Same defensive isinstance check as oauth/trace.

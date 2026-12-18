@@ -1,0 +1,39 @@
+name: Web fonts
+
+# ENG-5738. Pages load the catalog's web fonts from jsDelivr only at the URLs
+# and sha384 hashes in anton/core/artifacts/styles/fonts.json. A file that
+# changes or disappears upstream fails the browser's integrity check and the
+# page falls back to system fonts, so every URL is re-fetched and hashed
+# whenever the list changes, and weekly.
+#
+# `schedule` runs from the default branch only; `workflow_dispatch` runs it on
+# demand.
+
+permissions:
+  contents: read
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+  pull_request:
+    branches: [main, staging]
+    paths:
+      - anton/core/artifacts/styles/fonts.json
+      - scripts/check_web_fonts.py
+      - .github/workflows/web-fonts.yml
+  push:
+    branches: [main, staging]
+    paths:
+      - anton/core/artifacts/styles/fonts.json
+      - scripts/check_web_fonts.py
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      # Standard library only, so the runner's own python3 runs it.
+      - name: Re-fetch every font URL and check its hash
+        run: python3 scripts/check_web_fonts.py

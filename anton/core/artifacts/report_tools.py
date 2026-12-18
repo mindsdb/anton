@@ -31,6 +31,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 from anton.core.artifacts.preview_policy import DEFAULT, PagePolicy, PreviewPolicy
+from anton.core.artifacts.web_fonts import is_web_font_stylesheet
 
 __all__ = [
     "Html", "page", "section", "para", "bullets", "table", "bar_chart", "filter_table",
@@ -419,8 +420,9 @@ def shown_markup(html: str) -> list[str]:
 def check(path, *, policy: PreviewPolicy = DEFAULT) -> dict:
     """Read a saved page back. Raises ValueError on structural problems.
 
-    Checks: lang and viewport present, no external script, stylesheet or image
-    from a host the preview policy does not allow for it,
+    Checks: lang and viewport present, no external script, stylesheet (but a
+    listed web font's, `web_fonts`) or image from a host the preview policy
+    does not allow for it,
     unique element ids, every local link resolving to an existing file, and no
     HTML tags shown to the reader as text (markup passed as a plain string is
     escaped; wrap trusted markup from these helpers, or pass it to ``section``).
@@ -438,7 +440,9 @@ def check(path, *, policy: PreviewPolicy = DEFAULT) -> dict:
         problems.append("no viewport meta tag")
     external = [
         url for tag, url in reader.resources
-        if (host := _external_host(url)) is not None and host not in _allowed_hosts(tag, policy.static)
+        if (host := _external_host(url)) is not None
+        and host not in _allowed_hosts(tag, policy.static)
+        and not (tag == "link" and is_web_font_stylesheet(url))
     ]
     if external:
         problems.append(f"external resources: {external}")
