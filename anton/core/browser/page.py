@@ -200,16 +200,21 @@ def _grid_lines(grid: Grid | None, cells: list[Element]) -> list[str]:
 
 def _element_lines(page: Page, elements: list[Element]) -> list[str]:
     """One line per element; a grid's cells drawn as the grid, where its first
-    cell would be listed."""
+    cell would be listed. A grid wider than MAX_GRID_COLUMNS is listed."""
     grids = {grid.id: grid for grid in page.grids}
     cells: dict[int, list[Element]] = {}
     for el in elements:
         if el.cell is not None:
             cells.setdefault(el.cell.grid, []).append(el)
+    too_wide = {
+        grid for grid, members in cells.items()
+        if any(el.cell.col >= MAX_GRID_COLUMNS for el in members)
+        or (grid in grids and len(grids[grid].columns) > MAX_GRID_COLUMNS)
+    }
     lines: list[str] = []
     drawn: set[int] = set()
     for el in elements:
-        if el.cell is None:
+        if el.cell is None or el.cell.grid in too_wide:
             lines.append(element_line(el))
         elif el.cell.grid not in drawn:
             drawn.add(el.cell.grid)
@@ -240,6 +245,9 @@ CARD_TITLES = 5
 LABEL_CHARS = 25
 #: A value shown in a summary block is cut at this many characters.
 VALUE_CHARS = 20
+#: A grid draws every column up to its widest cell, and a page's colspans can
+#: push that to about a million; a month needs 7.
+MAX_GRID_COLUMNS = 31
 CONTROL_ROLES = frozenset({
     "checkbox", "radio", "switch", "combobox", "listbox", "textbox", "searchbox", "slider", "spinbutton",
 })

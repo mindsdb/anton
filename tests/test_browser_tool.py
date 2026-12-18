@@ -816,6 +816,15 @@ def test_format_page_draws_a_grid_of_cells_with_their_shared_states():
     assert "[101]" not in text
 
 
+def test_format_page_lists_the_cells_of_a_grid_with_a_column_past_the_limit():
+    page = month_page(100, "January 2027")
+    page["elements"][-1]["cell"]["col"] = 999_999
+    text = format_page(model(page))
+    assert "Grid" not in text
+    assert '[114] checkbox "14 January 2027"' in text
+    assert len(text) < 3000
+
+
 def test_a_month_change_draws_the_new_month_and_counts_the_old_days():
     january = model(month_page(100, "January 2027", controls=20))
     february = model(month_page(200, "February 2027", controls=20))
