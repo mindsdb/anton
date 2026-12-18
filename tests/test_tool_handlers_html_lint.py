@@ -56,6 +56,22 @@ def _make_artifact(store: _FakeStore, slug: str) -> Path:
     return folder
 
 
+def test_the_local_browser_holds_a_page_to_the_hosts_it_is_given(monkeypatch, store: _FakeStore):
+    from anton.core.tools import tool_handlers
+
+    seen: list = []
+    monkeypatch.delenv("ANTON_RENDER_CHECK_URL", raising=False)
+    monkeypatch.setattr(
+        "anton.core.artifacts.html_lint.lint_html", lambda path, *, cell_sandbox, hosts=(): seen.append(hosts) or []
+    )
+    folder = _make_artifact(store, "dash-abc12345")
+    (folder / "dash.html").write_text("<html><body>ok</body></html>")
+
+    tool_handlers.lint_changed_artifact_files(store, {"dash-abc12345": ArtifactFiles()}, hosts=("data.example.test",))
+
+    assert seen == [("data.example.test",)]
+
+
 def test_no_browser_configured_says_the_page_was_not_checked(monkeypatch, store: _FakeStore):
     """No browser configured (the cloud, a bare CLI) means the checker can't
     run at all. The cell says so: silence used to read as a pass to an agent
@@ -101,7 +117,7 @@ def test_a_clean_load_in_the_local_browser_adds_no_line(monkeypatch, store: _Fak
     from anton.core.tools import tool_handlers
 
     monkeypatch.delenv("ANTON_RENDER_CHECK_URL", raising=False)
-    monkeypatch.setattr("anton.core.artifacts.html_lint.lint_html", lambda path, *, cell_sandbox: [])
+    monkeypatch.setattr("anton.core.artifacts.html_lint.lint_html", lambda path, *, cell_sandbox, hosts=(): [])
     folder = _make_artifact(store, "dash-abc12345")
     (folder / "dash.html").write_text("<html><body>ok</body></html>")
 
@@ -120,7 +136,7 @@ def test_a_page_over_the_size_ceiling_says_it_was_not_checked(monkeypatch, store
     monkeypatch.setattr(tool_handlers, "_ARTIFACT_LINT_SIZE_CEILING", 1024 * 1024)
     loaded: list[Path] = []
     monkeypatch.setattr(
-        "anton.core.artifacts.html_lint.lint_html", lambda path, *, cell_sandbox: loaded.append(path) or []
+        "anton.core.artifacts.html_lint.lint_html", lambda path, *, cell_sandbox, hosts=(): loaded.append(path) or []
     )
     folder = _make_artifact(store, "dash-abc12345")
     (folder / "dash.html").write_text("<html><body>" + "x" * (1024 * 1024) + "</body></html>")
@@ -227,7 +243,7 @@ def test_the_local_browser_loads_only_the_edited_pages_and_says_nothing_on_a_pas
     loaded: list[str] = []
     monkeypatch.setattr(
         "anton.core.artifacts.html_lint.lint_html",
-        lambda path, *, cell_sandbox: loaded.append(path.name) or [],
+        lambda path, *, cell_sandbox, hosts=(): loaded.append(path.name) or [],
     )
     store, slug = _dashboard(tmp_path, primary=primary, pages=pages)
     before = tool_handlers.snapshot_existing_artifacts(store)
@@ -264,7 +280,7 @@ def test_a_finding_on_an_edited_page_still_reaches_the_agent(monkeypatch, tmp_pa
     monkeypatch.delenv("ANTON_RENDER_CHECK_URL", raising=False)
     monkeypatch.setattr(
         "anton.core.artifacts.html_lint.lint_html",
-        lambda path, *, cell_sandbox: [HtmlFinding(kind="console_error", detail="boom")],
+        lambda path, *, cell_sandbox, hosts=(): [HtmlFinding(kind="console_error", detail="boom")],
     )
     store, slug = _dashboard(tmp_path)
     before = tool_handlers.snapshot_existing_artifacts(store)
@@ -288,7 +304,7 @@ def test_the_local_browser_holds_a_failed_page_to_the_same_repair_budget(monkeyp
     monkeypatch.delenv("ANTON_RENDER_CHECK_URL", raising=False)
     monkeypatch.setattr(
         "anton.core.artifacts.html_lint.lint_html",
-        lambda path, *, cell_sandbox: [HtmlFinding(kind="console_error", detail="boom")],
+        lambda path, *, cell_sandbox, hosts=(): [HtmlFinding(kind="console_error", detail="boom")],
     )
     store, slug = _dashboard(tmp_path)
     key = tool_handlers.PageKey(slug, "index.html")
@@ -313,7 +329,7 @@ def test_a_page_showing_markup_as_text_runs_out_of_repair_cells_without_the_serv
     monkeypatch.delenv("ANTON_RENDER_CHECK_URL", raising=False)
     monkeypatch.setattr(
         "anton.core.artifacts.html_lint.lint_html",
-        lambda path, *, cell_sandbox: pytest.fail("the page failed before any browser loaded it"),
+        lambda path, *, cell_sandbox, hosts=(): pytest.fail("the page failed before any browser loaded it"),
     )
     store, slug = _dashboard(tmp_path)
     key = tool_handlers.PageKey(slug, "index.html")

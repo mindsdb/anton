@@ -753,6 +753,7 @@ async def run(state):
             read_policy=read_policy_of(getattr(session, "_scratchpads", None)),
             screenshot=not render_screenshots_refused(session),
             previous_html=state.previous_page[1] if state.previous_page is not None else None,
+            policy=preview,
         )
         state.browser_status, state.browser_screenshot = live.status, live.screenshot
         state.browser_coverage, state.browser_page = live.coverage, primary

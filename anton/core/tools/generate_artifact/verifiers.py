@@ -21,7 +21,7 @@ from urllib.parse import urlsplit
 from anton.core.artifacts import html_lint, render_check
 from anton.core.artifacts.geography import GeographyRequirement, check_geography
 from anton.core.artifacts.html_lint import lint_html, lint_url
-from anton.core.artifacts.preview_policy import DEFAULT, JSDELIVR, PagePolicy, PreviewPolicy, host_urls, no_host_but
+from anton.core.artifacts.preview_policy import DEFAULT, PagePolicy, PreviewPolicy, host_urls, no_host_but
 from anton.core.artifacts.render_check import RenderFinding
 from anton.core.artifacts.report_tools import shown_markup
 from anton.core.backends.seatbelt import SeatbeltSandbox, seatbelt_of
@@ -930,6 +930,7 @@ def verify_frontend_live(
     screenshot: bool = True,
     previous_html: str | None = None,
     read_policy: ReadPolicy | None = None,
+    policy: PreviewPolicy = DEFAULT,
 ) -> BrowserCheck:
     """Load the written page once in a browser.
 
@@ -970,6 +971,7 @@ def verify_frontend_live(
     `lint_html`: Electron's `loadFile` reads a relative path against its own
     app directory, not the cwd.
     """
+    hosts = policy.static.hosts
     policy = read_policy if read_policy is not None else cell_sandbox
     if render_check.configured_url() is not None:
         outcome = render_check.check_file(
@@ -987,12 +989,12 @@ def verify_frontend_live(
             status="passed" if verdict.ok else "failed", verdict=verdict, screenshot=outcome.screenshot,
             coverage=outcome.coverage, views=tuple(outcome.views), comparison=outcome.comparison,
         )
-    findings = lint_html(entry.absolute(), cell_sandbox=policy)
+    findings = lint_html(entry.absolute(), cell_sandbox=policy, hosts=hosts)
     if findings is None:
         return BrowserCheck(
             status="unverified", reason=browser_check_skip_reason(sandboxed=cell_sandbox is not None)
         )
-    verdict = _browser_verdict(findings, served=False)
+    verdict = _browser_verdict(findings, served=False, hosts=hosts)
     # The local browser presses nothing: it saw the page as it opens.
     return BrowserCheck(
         status="passed" if verdict.ok else "failed", verdict=verdict, coverage=render_check.view_coverage()
@@ -1092,7 +1094,11 @@ def verify_app_live(url: str, *, cell_sandbox: ReadPolicy | None) -> VerifyResul
     return _browser_verdict(findings, served=True)
 
 
-def _browser_verdict(findings, *, served: bool) -> VerifyResult:
+def _reach(hosts: tuple[str, ...]) -> str:
+    return "no host but " + " or ".join(f"https://{h}" for h in hosts) if hosts else "no other host"
+
+
+def _browser_verdict(findings, *, served: bool, hosts: tuple[str, ...] = DEFAULT.static.hosts) -> VerifyResult:
     """Browser findings as verifier errors and warnings.
 
     Every literal below is a `.append(...)` on purpose: the contract lock
@@ -1120,11 +1126,10 @@ def _browser_verdict(findings, *, served: bool) -> VerifyResult:
                 f"does not exist: {f.detail}"
             )
         elif f.kind == "blocked_request":
-            # The local browser loads a page the way the preview does. Its gate
-            # allows jsDelivr alone, whatever the policy.
+            # The local browser loads a page the way the preview does, held to the policy's hosts.
             errors.append(
                 "Loaded in a headless browser, the page broke the app preview's content "
-                f"security policy (it reaches no host but https://{JSDELIVR}): {f.detail}"
+                f"security policy (it reaches {_reach(hosts)}): {f.detail}"
             )
         elif f.kind == "overlap":
             errors.append(

@@ -577,9 +577,13 @@ class ElectronChecker:
 
     channel = "electron"
 
-    def __init__(self, *, read_policy: ReadPolicy | None, url: Callable[[], Awaitable[str | None]] | None = None) -> None:
+    def __init__(
+        self, *, read_policy: ReadPolicy | None, url: Callable[[], Awaitable[str | None]] | None = None,
+        hosts: tuple[str, ...] = DEFAULT.static.hosts,
+    ) -> None:
         self.read_policy = read_policy
         self.url = url
+        self.hosts = hosts
 
     async def check(self, ws: "ArtifactWorkspace", changed: list[str]) -> CheckResult:
         from anton.core.artifacts import html_lint
@@ -596,7 +600,9 @@ class ElectronChecker:
             page = _entry_page(ws, changed)
             if page is None:
                 return CheckResult("unverified", self.channel, note="the artifact has no page to load")
-            found = await asyncio.to_thread(html_lint.lint_html, Path(ws.folder) / page, cell_sandbox=self.read_policy)
+            found = await asyncio.to_thread(
+                html_lint.lint_html, Path(ws.folder) / page, cell_sandbox=self.read_policy, hosts=self.hosts,
+            )
         if found is None:
             return CheckResult("unverified", self.channel, note="the local browser check gave no answer",
                                ms=_ms(started))
@@ -758,7 +764,7 @@ def select_checker(
             chain.append(RenderCheckChecker(previous_html=previous_html, screenshot=screenshot,
                                             cell_sandbox=read_policy if read_policy is not None else cell_sandbox))
         elif cell_sandbox is None and html_lint.discover_browser() is not None:
-            chain.append(ElectronChecker(read_policy=read_policy))
+            chain.append(ElectronChecker(read_policy=read_policy, hosts=preview_policy.static.hosts))
     if preview_checker is not None and slug:
         chain.append(PreviewChecker(preview_checker, slug=slug, staged=preview_staged))
     return ChainChecker(chain)

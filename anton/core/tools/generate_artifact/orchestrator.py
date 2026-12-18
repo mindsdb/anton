@@ -1253,6 +1253,7 @@ async def _gen_verify_frontend(
                     read_policy=read_policy_of(getattr(state.session, "_scratchpads", None)),
                     screenshot=not render_screenshots_refused(state.session),
                     previous_html=state.previous_page[1] if state.previous_page is not None else None,
+                    policy=preview_policy_of(state.session),
                 )
                 state.browser_status = live.status
                 state.comparison = live.comparison

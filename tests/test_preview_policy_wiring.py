@@ -118,10 +118,13 @@ async def test_the_fast_path_builds_a_component_page_on_the_policys_library_host
         calls.append(kwargs)
         yield StreamComplete(LLMResponse(content=PROGRAM))
 
-    monkeypatch.setattr(fast_static.verifiers, "verify_frontend_live", lambda *a, **kw: BrowserCheck(status="passed"))
+    live: list = []
+    monkeypatch.setattr(fast_static.verifiers, "verify_frontend_live",
+                        lambda *a, **kw: live.append(kw.get("policy")) or BrowserCheck(status="passed"))
     session = SimpleNamespace(history=[], preview_policy=POLICY, _llm=SimpleNamespace(code_stream=stream))
     state = GenState(session=session, artifact_type="html-app", artifact_path=tmp_path, slug="page", act_first=True)
     assert (await fast_static.run(state))["status"] == "generated"
+    assert live == [POLICY]
     assert geography_guidance(POLICY) in calls[0]["system"]
     page = (tmp_path / "index.html").read_text()
     assert BASE in page and JSDELIVR not in page
@@ -154,3 +157,82 @@ async def test_the_editors_static_check_lets_a_page_call_only_the_policys_data_h
 
 async def test_a_sessions_own_system_prompt_carries_the_geography_recipe_for_its_policy(make_session):
     assert geography_guidance(POLICY) in await make_session(preview_policy=POLICY)._build_system_prompt("hi")
+
+
+def _lint_spy(seen: list):
+    def lint(path, *, cell_sandbox, hosts=()):
+        seen.append(hosts)
+        return []
+    return lint
+
+
+def test_the_generators_browser_check_holds_the_page_to_the_policys_hosts(tmp_path, monkeypatch):
+    from anton.core.artifacts import render_check
+    from anton.core.tools.generate_artifact import verifiers
+
+    seen: list = []
+    monkeypatch.setattr(render_check, "configured_url", lambda: None)
+    monkeypatch.setattr(verifiers, "lint_html", _lint_spy(seen))
+    (tmp_path / "index.html").write_text("<html></html>")
+    verifiers.verify_frontend_live(tmp_path / "index.html", cell_sandbox=None, policy=POLICY)
+    assert seen == [(CDN, DATA)]
+
+
+def test_a_blocked_request_names_the_hosts_the_page_may_reach():
+    from anton.core.artifacts.html_lint import HtmlFinding
+    from anton.core.tools.generate_artifact import verifiers
+
+    finding = HtmlFinding(kind="blocked_request", detail="https://other.example.test/x")
+    errors = verifiers._browser_verdict([finding], served=False, hosts=(CDN, DATA)).errors
+    assert f"https://{CDN} or https://{DATA}" in errors[0] and JSDELIVR not in errors[0]
+
+
+async def test_the_editors_browser_check_holds_the_page_to_the_policys_hosts(tmp_path, monkeypatch):
+    from anton.core.artifacts import html_lint, render_check
+
+    seen: list = []
+    monkeypatch.setattr(render_check, "configured_url", lambda: None)
+    monkeypatch.setattr(html_lint, "discover_browser", lambda: "/test/electron")
+    monkeypatch.setattr(html_lint, "lint_html", _lint_spy(seen))
+    (tmp_path / "index.html").write_text("<html></html>")
+    chain = select_checker("html-app", preview_policy=POLICY)
+    await ChainChecker(chain.checkers[2:]).check(ArtifactWorkspace(tmp_path, kind="html-app"), ["index.html"])
+    assert seen == [(CDN, DATA)]
+
+
+async def test_a_cells_page_check_holds_the_page_to_the_sessions_hosts(tmp_path, monkeypatch):
+    from anton.core.tools import tool_handlers
+
+    seen: dict = {}
+
+    def lint(store, before, **kw):
+        seen["hosts"] = kw["hosts"]
+        return tool_handlers.ArtifactLint()
+
+    async def snapshot(**kw):
+        return {}
+
+    monkeypatch.setattr(tool_handlers, "snapshot_cell_artifacts", snapshot)
+    monkeypatch.setattr(tool_handlers, "lint_changed_artifact_files", lint)
+    session = SimpleNamespace(preview_policy=POLICY, _scratchpads=None)
+    store = SimpleNamespace(is_read_only=lambda slug: False)
+    await tool_handlers._check_cell_artifacts(session, store=store, before={})
+    assert seen["hosts"] == (CDN, DATA)
+
+
+async def test_the_generators_page_is_loaded_in_a_browser_under_the_sessions_policy(tmp_path, monkeypatch):
+    live: list = []
+
+    async def fake_loop(**kw):
+        (tmp_path / "index.html").write_text("<html></html>", encoding="utf-8")
+        return {"files_written": ["index.html"], "rounds_used": 1, "summary": "s"}
+
+    monkeypatch.setattr(orchestrator.engine, "_run_loop", fake_loop)
+    monkeypatch.setattr(orchestrator.verifiers, "verify_frontend", lambda html, **kw: VerifyResult(errors=[]))
+    monkeypatch.setattr(orchestrator.verifiers, "verify_frontend_live",
+                        lambda entry, **kw: live.append(kw.get("policy")) or BrowserCheck(status="passed"))
+    monkeypatch.setattr(orchestrator, "_fit_deck", lambda state, entry: None)
+    session = SimpleNamespace(preview_policy=POLICY, _scratchpads=None, _data_vault=None)
+    state = GenState(session=session, artifact_type="html-app", artifact_path=tmp_path, slug="page", brief="b")
+    await orchestrator._gen_verify_frontend(state)
+    assert live == [POLICY]
