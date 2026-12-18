@@ -21,7 +21,7 @@ import pytest
 
 from anton.core.backends.base import Cell
 from anton.core.backends.seatbelt import (
-    MAC_OTHER_PROJECT_NOTE,
+    OTHER_PROJECT_NOTE,
     _quoted,
     WRITE_REFUSED_NOTE,
     SeatbeltSandbox,
@@ -74,7 +74,7 @@ def _replayed_output(result: str) -> str:
 def test_a_raised_refusal_gets_the_note_after_the_error(layout):
     cell = Cell(code="x", stdout="", stderr="", error=_refused(layout.sibling_file))
     result = cell_result_for_model(cell, SimpleNamespace(seatbelt_sandbox=layout.sandbox))
-    note = MAC_OTHER_PROJECT_NOTE.format(path=_shown(str(layout.sibling_file)))
+    note = OTHER_PROJECT_NOTE.format(path=_shown(str(layout.sibling_file)))
     assert result == f"{format_cell_result(cell)}\n{note}"
     assert result.startswith("[error]\n")
 
@@ -83,7 +83,7 @@ def test_a_caught_refusal_gets_the_note_outside_the_printed_output(layout):
     printed = f"caught: [Errno 1] Operation not permitted: {str(layout.sibling_file)!r}\n"
     cell = Cell(code="x", stdout=printed, stderr="", error=None)
     result = cell_result_for_model(cell, SimpleNamespace(seatbelt_sandbox=layout.sandbox))
-    note = MAC_OTHER_PROJECT_NOTE.format(path=_shown(str(layout.sibling_file)))
+    note = OTHER_PROJECT_NOTE.format(path=_shown(str(layout.sibling_file)))
     assert result.endswith(f"\n[logs]\n{note}")
     assert note not in _replayed_output(result)
     # A blank line before the next part is how format_cell_result joins any two parts.
@@ -164,7 +164,7 @@ async def test_the_exec_tool_hands_the_model_the_note(layout, tmp_path):
         await session.close()
     content = outcome.content if hasattr(outcome, "content") else str(outcome)
     assert "Operation not permitted" in content
-    assert MAC_OTHER_PROJECT_NOTE.format(path=_shown(str(layout.sibling_file))) in content
+    assert OTHER_PROJECT_NOTE.format(path=_shown(str(layout.sibling_file))) in content
 
 
 @darwin
@@ -206,7 +206,7 @@ async def test_the_streaming_turn_hands_the_model_the_note(layout, tmp_path):
     finally:
         await pad.close()
         await session.close()
-    note = MAC_OTHER_PROJECT_NOTE.format(path=_shown(str(layout.sibling_file)))
+    note = OTHER_PROJECT_NOTE.format(path=_shown(str(layout.sibling_file)))
     assert tool_results, "the model never got the cell's result"
     assert "Operation not permitted" in tool_results[0]
     assert note in tool_results[0]

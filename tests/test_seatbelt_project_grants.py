@@ -19,7 +19,6 @@ import pytest
 
 from anton.core.backends.appcontainer import AppContainerSandbox
 from anton.core.backends.seatbelt import (
-    MAC_OTHER_PROJECT_NOTE,
     OTHER_PROJECT_NOTE,
     PRIVATE_NOTE,
     SeatbeltSandbox,
@@ -94,17 +93,19 @@ def test_a_refused_read_in_an_added_folder_s_withheld_folder_is_private_and_neve
     assert "attach" not in note.replace("Don't ask the person to attach it", "")
 
 
-def test_the_mac_note_for_another_project_offers_adding_its_folder(chat):
-    note = MAC_OTHER_PROJECT_NOTE
-    assert "add that project's folder to this chat as a working folder" in note
-    assert "`.anton`, `conversations` and `skills` folders stay private to that project" in note
+def test_the_mac_note_for_another_project_never_offers_adding_its_folder(chat):
+    """Taking another project's folder into a chat is not offered: the Mac gives Windows' note."""
+    sibling = chat.home / "projects" / "q" / "contacts.csv"
+    note = chat.sandbox.refusal_note(f"[Errno 1] Operation not permitted: {str(sibling)!r}")
+    assert note == OTHER_PROJECT_NOTE.format(path=_quoted(str(sibling)))
+    assert "working folder" not in note
 
 
 def test_a_folder_not_added_stays_refused(chat):
     sibling = chat.home / "projects" / "q" / "contacts.csv"
     assert not chat.sandbox.allows_read(sibling)
     note = chat.sandbox.refusal_note(f"[Errno 1] Operation not permitted: {str(sibling)!r}")
-    assert note == MAC_OTHER_PROJECT_NOTE.format(path=_quoted(str(sibling)))
+    assert note == OTHER_PROJECT_NOTE.format(path=_quoted(str(sibling)))
 
 
 @pytest.mark.parametrize("below, withheld", [
@@ -147,7 +148,7 @@ def test_the_project_grant_is_resolved_like_every_other_path(chat, tmp_path):
     assert sandbox.project_grants == (Path(os.path.realpath(chat.grant)),)
 
 
-def test_the_windows_sandbox_takes_no_project_grant_and_its_note_has_no_folder_advice(tmp_path):
+def test_the_windows_sandbox_takes_no_project_grant(tmp_path):
     folders = {name: tmp_path / name for name in ("home", "project", "private", "b")}
     for folder in folders.values():
         folder.mkdir()
@@ -156,11 +157,6 @@ def test_the_windows_sandbox_takes_no_project_grant_and_its_note_has_no_folder_a
             project_dir=folders["project"], private_dir=folders["private"], denied_roots=(folders["home"],),
             project_grants=(folders["b"],),
         )
-    sandbox = AppContainerSandbox(
-        project_dir=folders["project"], private_dir=folders["private"], denied_roots=(folders["home"],),
-    )
-    assert sandbox.other_project_note == OTHER_PROJECT_NOTE
-    assert "working folder" not in OTHER_PROJECT_NOTE
 
 
 # ── real runs on macOS ───────────────────────────────────────────────────────

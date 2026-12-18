@@ -47,16 +47,9 @@ import sys
 import threading
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import ClassVar
 
 from anton.core.backends.appcontainer_relay import INNER_RELAY, INNER_RELAY_NAME
-from anton.core.backends.seatbelt import (
-    OTHER_PROJECT_NOTE,
-    PROJECT_OR_PRIVATE_NOTE,
-    SeatbeltSandbox,
-    SeatbeltUnavailable,
-    _inside,
-)
+from anton.core.backends.seatbelt import SeatbeltSandbox, SeatbeltUnavailable, _inside
 
 #: The prefix of each Cowork account's container name. A profile is keyed by
 #: name, so every server of one account derives the same SID and the grants one
@@ -298,9 +291,6 @@ def _project_key(project_dir: Path) -> str:
 
 class AppContainerSandbox(SeatbeltSandbox):
     """The folders one session's agent code may reach on a Windows desktop."""
-
-    other_project_note: ClassVar[str] = OTHER_PROJECT_NOTE
-    project_or_private_note: ClassVar[str] = PROJECT_OR_PRIVATE_NOTE
 
     def __post_init__(self) -> None:
         # An ACL grant can't withhold the names inside a folder yet.

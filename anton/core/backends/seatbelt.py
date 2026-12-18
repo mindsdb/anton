@@ -58,7 +58,6 @@ import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import ClassVar
 
 from anton.core.utils.quoting import code_span
 
@@ -152,18 +151,6 @@ PROJECT_OR_PRIVATE_NOTE = (
     "chat can't open or save it. If it's in another Cowork project, move this chat to that project first "
     "(\"Move to project\u2026\"), which keeps this chat's history, or else start a new chat in that project. "
     "Otherwise it's private: don't ask the person to attach it. No system privacy setting changes this."
-)
-#: On a Mac a chat can also take another project's folder as a working folder.
-_MAC_WORKING_FOLDER = (
-    "Or add that project's folder to this chat as a working folder; its `.anton`, "
-    "`conversations` and `skills` folders stay private to that project. "
-)
-#: The other-project notes on a Mac.
-MAC_OTHER_PROJECT_NOTE = OTHER_PROJECT_NOTE.replace(
-    "No system privacy setting changes this.", _MAC_WORKING_FOLDER + "No system privacy setting changes this."
-)
-MAC_PROJECT_OR_PRIVATE_NOTE = PROJECT_OR_PRIVATE_NOTE.replace(
-    "Otherwise it's private", _MAC_WORKING_FOLDER + "Otherwise it's private"
 )
 #: What the agent reads for a file its code may read but not write: the
 #: error doesn't say which was tried, so the read case is ruled out first.
@@ -309,9 +296,6 @@ class SeatbeltSandbox:
     #: module docstring for why the host checks that.
     project_grants: tuple[Path, ...] = ()
     _writable: tuple[Path, ...] = field(init=False, repr=False, compare=False)
-    #: The notes for a file in another project; a Mac chat can also add that folder.
-    other_project_note: ClassVar[str] = MAC_OTHER_PROJECT_NOTE
-    project_or_private_note: ClassVar[str] = MAC_PROJECT_OR_PRIVATE_NOTE
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "project_dir", _real(self.project_dir))
@@ -396,9 +380,9 @@ class SeatbeltSandbox:
                     return PRIVATE_NOTE.format(path=_quoted(written))
                 if any(_inside(real, root) for root in self.denied_roots):
                     if not self._places_projects():
-                        return self.project_or_private_note.format(path=_quoted(written))
+                        return PROJECT_OR_PRIVATE_NOTE.format(path=_quoted(written))
                     if self._in_another_project(real):
-                        return self.other_project_note.format(path=_quoted(written))
+                        return OTHER_PROJECT_NOTE.format(path=_quoted(written))
                     return PRIVATE_NOTE.format(path=_quoted(written))
             except (OSError, ValueError):
                 continue
