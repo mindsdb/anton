@@ -1826,13 +1826,33 @@ import threading
 
 from anton.core.backends.wire import (
     HEARTBEAT_MARKER,
+    LAST_OUTPUT_NAME,
     MAX_OUTPUT,
     TAIL_OUTPUT,
-    truncation_note,
+    WHOLE_OUTPUT_MAX,
+    cut_output,
     PROGRESS_MARKER,
     STDOUT_CHUNK_MARKER,
     STDOUT_SCRUB_MARGIN,
 )
+
+
+_saved_output: str | None = None
+
+
+def _holds_saved_output() -> bool:
+    """Whether `LAST_OUTPUT_NAME` is the output saved there, not a value the agent's code set."""
+    return _saved_output is not None and namespace.get(LAST_OUTPUT_NAME) is _saved_output
+
+
+def _save_last_output(text: str) -> bool:
+    """Bind `text` to `LAST_OUTPUT_NAME` for later cells; False when the agent has its own value there."""
+    global _saved_output
+    if LAST_OUTPUT_NAME in namespace and not _holds_saved_output():
+        return False
+    _saved_output = namespace[LAST_OUTPUT_NAME] = text
+    return True
+
 
 # All _real_stdout writes go through this lock: the heartbeat thread writes
 # concurrently with the main thread's progress()/result emission, and a torn
@@ -2299,10 +2319,18 @@ while True:
                 "or ranking them.\n" + stdout_full
             )
         stdout_val = stdout_full
-        if len(stdout_val) > MAX_OUTPUT:
-            stdout_val = (
-                stdout_val[:MAX_OUTPUT]
-                + truncation_note(len(stdout_val))
+        last_output_saved = False
+        if len(stdout_full) > WHOLE_OUTPUT_MAX:
+            last_output_saved = _save_last_output(stdout_full)
+            # For readers other than LocalScratchpadRuntime. They scrub after
+            # this cut, so only the start is kept: a cut start of the end could
+            # open with the rest of a secret.
+            stdout_val = cut_output(
+                stdout_full[:MAX_OUTPUT],
+                "",
+                omitted=len(stdout_full) - MAX_OUTPUT,
+                rest=(MAX_OUTPUT, min(2 * MAX_OUTPUT, len(stdout_full))) if last_output_saved else None,
+                partial=len(stdout_full) > 2 * MAX_OUTPUT,
             )
 
         # Warn-only chdir visibility (ENG-578 fix #5): a cell's os.chdir
@@ -2326,7 +2354,13 @@ while True:
 
         # Persist session after each cell. Keep the return value: a swallowed failure here
         # is exactly how ENG-1124 stayed invisible for two months.
-        _session_dump_note = _dump_namespace(namespace)
+        # Out of the namespace meanwhile: dill stores a function with all its globals.
+        _kept_output = namespace.pop(LAST_OUTPUT_NAME) if _holds_saved_output() else None
+        try:
+            _session_dump_note = _dump_namespace(namespace)
+        finally:
+            if _kept_output is not None:
+                namespace[LAST_OUTPUT_NAME] = _kept_output
         if _session_dump_note:
             _session_notes.append(_session_dump_note)
 
@@ -2354,9 +2388,10 @@ while True:
         "stopped_at": stopped_at,
         "explainability_queries": list(namespace.get(EXPLAINABILITY_QUERIES_NAME, [])),
     }
-    if len(stdout_full) > MAX_OUTPUT:
+    if len(stdout_full) > WHOLE_OUTPUT_MAX:
         # For LocalScratchpadRuntime, which scrubs before it cuts. Only for cut
         # output: every reader of this result gets it, and "stdout" is unchanged.
+        result["last_output_saved"] = last_output_saved
         result["stdout_head"] = stdout_full[: MAX_OUTPUT + STDOUT_SCRUB_MARGIN]
         result["stdout_tail"] = stdout_full[-(TAIL_OUTPUT + STDOUT_SCRUB_MARGIN) :]
         result["stdout_total"] = len(stdout_full)
