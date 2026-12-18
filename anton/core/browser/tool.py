@@ -850,8 +850,8 @@ def _focus_moved(body: dict, before: Page, after: Page) -> Element | None:
     """The text field the focus moved into with a click on another element: a
     site can open a field over the one clicked ("Where else?" over "Where
     to?") or a button can open a search box. None when the focus stayed where
-    it was (an option picked while the field keeps it), landed on the clicked
-    element, or is not in a text field."""
+    it was (an option picked while the field keeps it), is not in a text
+    field, or landed on the element a click by element named."""
     if body.get("action") != "click":
         return None
     focused = next((el for el in after.elements if el.focused), None)
