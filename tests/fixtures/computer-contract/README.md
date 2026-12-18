@@ -202,6 +202,20 @@ These calls are fire-and-forget and only change what the user sees.
 
 It clears the queue, releases any held keys or mouse buttons, and the current `/act` call returns `stopped: "stop_request"`.
 
+### Helper request `windows` (contract v1.4, the desktop only)
+
+Not a bridge route: Electron main asks its helper directly, to describe the person's screen to the voice operator. It is never used to choose what to act on.
+
+```json
+→ {"frontmost": {"app": "Slack", "bundle": "com.tinyspeck.slackmacgap", "pid": 812, "own": false},
+   "pointer": {"x": 640.0, "y": 410.0},
+   "windows": [{"pid": 812, "app": "Slack", "title": "general", "own": false, "x": 0.0, "y": 25.0, "width": 1200.0, "height": 800.0}]}
+```
+
+- `frontmost`: the frontmost app, Cowork included (`own`: one of the helper's owner apps).
+- `windows`: the normal windows on screen, front to back, in global points: layer 0, not transparent, at least 50 pt each way. A minimised window, or one on another Space, isn't listed. `title` is empty without Screen Recording.
+- `pointer`: the mouse, in global points.
+
 ### Stop and pause, detected by the helper
 
 The helper runs a listen-only event tap at session level.
