@@ -184,6 +184,21 @@ def _salvage_tail(chunks: list[str], dropped: bool) -> str:
     return tail
 
 
+def _stderr_end(raw: str, total: object) -> str:
+    """A cell's stderr. When the pad sent only its end (`total` is the whole
+    length), the cut start may hold part of a secret, so that edge goes."""
+    if not isinstance(total, int) or isinstance(total, bool) or not isinstance(raw, str) or total <= len(raw):
+        return raw
+    scrubbed = scrub_output(raw)
+    scrubbed = _without_orphan_region(scrubbed[exact_secret_suffix_at_start(scrubbed) :])
+    if not scrubbed:
+        return (
+            "... (stderr withheld: its last characters hold too few line breaks to scrub safely, "
+            f"as with very long lines; {total} chars total)"
+        )
+    return f"(stderr cut to its last {len(scrubbed):,} of {total:,} characters)\n{scrubbed}"
+
+
 def _without_orphan_region(text: str) -> str:
     """Drop the partial first line and the next two non-blank lines.
 
@@ -690,6 +705,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         # disposed of its launch descriptors, including subprocess creation.
         self._pending_starts: set[asyncio.Future[object]] = set()
         self._proc: asyncio.subprocess.Process | None = None
+        self._stderr_drain: asyncio.Task | None = None
         # The code of the cell the process runs now, which a cancel records
         # as the cell it stopped; None between cells.
         self._running_code: str | None = None
@@ -1669,7 +1685,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         async def spawn() -> asyncio.subprocess.Process:
             if policy is None:
                 cell_argv, cell_env = self._confined(argv, env)
-                return await asyncio.create_subprocess_exec(
+                proc = await asyncio.create_subprocess_exec(
                     *cell_argv,
                     stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.PIPE,
@@ -1679,6 +1695,8 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                     cwd=proc_cwd,
                     start_new_session=(sys.platform != "win32"),
                 )
+                self._drain_stderr(proc)
+                return proc
             launch: SandboxedSpawn | None = None
             launch_lock = threading.Lock()
             launch_abandoned = False
@@ -1720,6 +1738,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                     launch.close()
             self._release_cell_launch()
             self._cell_launch = launch
+            self._drain_stderr(proc)
             return proc
 
         if policy is not None:
@@ -2135,7 +2154,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                 saved=result_data["last_output_saved"],
             )
         error = result_data.get("error")
-        stderr = result_data.get("stderr", "")
+        stderr = _stderr_end(result_data.get("stderr", ""), result_data.get("stderr_total"))
         if LAST_OUTPUT_NAME in code:
             stdout, stderr, logs = (_redact_cut_secrets(text) for text in (stdout, stderr, logs))
             if error:
@@ -2651,7 +2670,28 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                 self._installed_packages.add(p.lower())
             return output
 
+    def _drain_stderr(self, proc: asyncio.subprocess.Process) -> None:
+        """Read and drop the pad's stderr, so a program a cell starts can't
+        fill the pipe and block on its next write."""
+        stream = getattr(proc, "stderr", None)
+        if stream is None:
+            return
+
+        async def drain() -> None:
+            try:
+                while await stream.read(65536):
+                    pass
+            except (OSError, ValueError):
+                pass
+
+        if self._stderr_drain is not None:
+            self._stderr_drain.cancel()
+        self._stderr_drain = asyncio.create_task(drain())
+
     async def _stop_process(self) -> None:
+        if self._stderr_drain is not None:
+            self._stderr_drain.cancel()
+            self._stderr_drain = None
         if self._proc is not None and self._proc.returncode is None:
             try:
                 self._kill_tree()
