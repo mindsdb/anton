@@ -676,7 +676,7 @@ root-relative path instead of `api()`, or one whose `fetch()` names a path
   inline `<script>` elements, each view's code in a script of its own (see
   the verifier contract). The only external resources are the CDN scripts
   named in the design rules (Tailwind, ECharts) and, for a map or globe, the
-  recipe packages and world atlas named there, plus data files from {data_hosts}.
+  recipe packages and world atlas named there{data_files}.
 - Include the api-base meta tag in `<head>`:
   ```html
   <meta name="api-base" content="">
@@ -772,7 +772,7 @@ complete frontend of a fullstack app. Inline your own CSS and all JS, each
 view's code in a `<script>` of its own as the verifier contract says; the
 only external resources allowed are the Tailwind and ECharts `<script>` tags
 from the CDNs named in the design rules and, for a map or globe, the recipe
-packages and world atlas named there, plus data files from {{data_hosts}}. The
+packages and world atlas named there{{data_files}}. The
 backend is generated in parallel
 and serves the endpoints listed under `## API Specification`: take exact
 paths and response shapes from there and call every one of them through the
@@ -795,7 +795,7 @@ replaces each such reference with the asset itself as a `data:` URI, since
 the app preview shows only the page. The only external resources allowed
 are the Tailwind and ECharts `<script>` tags from the CDNs named in the
 design rules and, for a map or globe, the recipe packages and world atlas
-named there, plus data files from {{data_hosts}}."""
+named there{{data_files}}."""
     return f"""\
 You are a single-purpose worker inside an artifact-generation pipeline. This
 step is `generate_frontend`.
@@ -1435,19 +1435,28 @@ def build_backend_kickoff(
 FULLSTACK_FRONTEND_TARGET = "static/index.html"
 
 
+def _only_from(hosts: tuple[str, ...]) -> str:
+    return "only from " + (" or ".join(f"`https://{h}`" for h in hosts) if hosts else "the page itself")
+
+
 # A live app's page opens at its own address, whose content security policy
-# loads scripts from one host only, so the verifier fails any other script.
-# Names the script hosts for stylesheets too: the default allows the same one for both.
+# loads scripts only from its script hosts, so the verifier fails any other script.
 def _live_app_scripts(policy: PreviewPolicy) -> str:
-    hosts = policy.live_app.script_hosts
+    page = policy.live_app
+    if page.style_hosts == page.script_hosts:
+        scripts = f"scripts and stylesheets {_only_from(page.script_hosts)}"
+    else:
+        scripts = f"scripts {_only_from(page.script_hosts)}, stylesheets {_only_from(page.style_hosts)}"
+    images = "images and fonts only from the page itself" if not page.img_hosts else (
+        f"images {_only_from(page.img_hosts)} and fonts only from the page itself"
+    )
     return (
         "## Live app scripts\n"
-        "This app runs as a live app, whose content security policy loads scripts and "
-        f"stylesheets only from {' or '.join(f'`https://{h}`' for h in hosts)}, "
-        "and images and fonts only from the page itself. A script from any other host, or one "
-        f"written as `//{hosts[0]}/...`, fails the step instead of warning, "
+        f"This app runs as a live app, whose content security policy loads {scripts}, "
+        f"and {images}. A script from any other host, or one "
+        f"written as `//{page.script_hosts[0]}/...`, fails the step instead of warning, "
         "in a `<script src>`, an import or an import map alike: load every library as "
-        f"`{policy.library_base}<package>@<version>/...`."
+        f"`{page.library_base}<package>@<version>/...`."
     )
 
 
@@ -1463,9 +1472,9 @@ def build_frontend_system_prompt(
     # `artifact_path` is not quoted, for the same reason as in the html-app
     # builder: every path the model writes is relative to the artifact root.
     target = FULLSTACK_FRONTEND_TARGET
-    contract = fill_hosts(_verifier_contract(served=True), policy)
+    contract = fill_hosts(_verifier_contract(served=True), policy, live_app=live_app)
     sections = [
-        *(fill_hosts(part, policy) for part in (
+        *(fill_hosts(part, policy, live_app=live_app) for part in (
             _gen_html_task(target, fullstack=True),
             _gen_html_inputs(fullstack=True),
             _gen_html_workflow(target, fullstack=True),
@@ -1473,8 +1482,8 @@ def build_frontend_system_prompt(
             _GEN_SIZE_RULES,
         )),
         contract,
-        fill_hosts("## Fullstack rules\n" + _FRONTEND_RULES, policy),
-        fill_hosts("## Design rules\n" + _DESIGN_RULES, policy),
+        fill_hosts("## Fullstack rules\n" + _FRONTEND_RULES, policy, live_app=live_app),
+        fill_hosts("## Design rules\n" + _DESIGN_RULES, policy, live_app=live_app),
         _GEN_TOOLS,
         project_rules,
         artifact_skills,

@@ -16,6 +16,7 @@ from anton.core.llm.prompt_builder import ChatSystemPromptBuilder, SystemPromptC
 from anton.core.llm.provider import LLMResponse, StreamComplete
 from anton.core.tools.generate_artifact import component_page, fast_static, orchestrator, prompts
 from anton.core.tools.generate_artifact.state import BrowserCheck, GenState, VerifyResult
+from anton.core.tools.generate_artifact.verifiers import verify_frontend
 
 CDN = "cdn.example.test"
 DATA = "data.example.test"
@@ -40,9 +41,37 @@ def test_a_generator_prompt_names_the_policys_hosts_and_not_the_default(build):
     assert JSDELIVR not in text and "{library_base}" not in text and "{data_hosts}" not in text
 
 
-def test_the_project_rules_are_not_filled_like_the_fixed_prompt():
-    system = prompts.build_subagent_system_prompt(None, project_rules="Keep {library_base} as written.", policy=POLICY)
+@pytest.mark.parametrize("build", [prompts.build_subagent_system_prompt, prompts.build_frontend_system_prompt])
+def test_the_project_rules_are_not_filled_like_the_fixed_prompt(build):
+    system = build(None, project_rules="Keep {library_base} as written.", policy=POLICY)
     assert "Keep {library_base} as written." in system
+
+
+LIVE_CDN = "live.example.test"
+SPLIT = PreviewPolicy(
+    static=PagePolicy(script_hosts=(CDN,), connect_hosts=(DATA,)),
+    live_app=PagePolicy(script_hosts=(LIVE_CDN,), connect_hosts=(LIVE_CDN,),
+                        style_hosts=(FONTS := "fonts.example.test",), img_hosts=(IMAGES := "img.example.test",)),
+)
+
+
+def test_a_live_apps_prompt_names_only_the_live_app_hosts():
+    system = prompts.build_frontend_system_prompt(None, live_app=True, policy=SPLIT)
+    assert f"https://{LIVE_CDN}/npm/" in system and CDN not in system and DATA not in system
+    assert f"https://{IMAGES}" in system and f"https://{FONTS}" in system
+
+
+def test_a_live_apps_tailwind_hint_names_the_live_app_library_host():
+    page = '<html><head><script src="https://live.example.test/npm/tailwindcss@4"></script></head><body></body></html>'
+    errors = verify_frontend(page, is_fullstack=True, live_app=True, policy=SPLIT).errors
+    assert any(f"https://{LIVE_CDN}/npm/@tailwindcss/browser@4" in e for e in errors)
+
+
+def test_a_page_with_no_data_host_is_not_told_of_one():
+    policy = PreviewPolicy(static=PagePolicy(script_hosts=(CDN,)), live_app=PagePolicy(script_hosts=(CDN,)))
+    for system in (prompts.build_subagent_system_prompt(None, policy=policy),
+                   prompts.build_frontend_system_prompt(None, live_app=True, policy=policy)):
+        assert "{data_files}" not in system and "data files from ." not in system
 
 
 def test_the_chat_prompt_carries_the_geography_recipe_for_the_policy():
