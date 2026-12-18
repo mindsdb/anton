@@ -51,9 +51,9 @@ def forbid_same_user_access() -> None:
         raise OSError(errno, os.strerror(errno))
 
 
-def refuse_turn(exc: OSError, who: str) -> int:
+def refuse_turn(exc: OSError, log_prefix: str) -> int:
     """End the turn with a failure, unread: its request carries credentials cell code could then read."""
-    print(f"{who}: could not close /proc access, refusing the turn: {exc}", file=sys.stderr, flush=True)
+    print(f"{log_prefix}: could not close /proc access, refusing the turn: {exc}", file=sys.stderr, flush=True)
     frame = {"kind": "turn_failed", "error": f"OSError: could not close /proc access to the turn ({exc})"}
     print(json.dumps(frame), flush=True)
     return 1
