@@ -506,6 +506,19 @@ def test_a_zdr_restriction_names_itself_on_the_wire():
     )
 
 
+def test_a_view_only_workspace_names_itself_on_the_wire():
+    """The host keys its copy on the `TypeName:` prefix, as for the model rules."""
+    body = {
+        "message": "You can only view the workspace this API key belongs to.",
+        "type": "permission_error",
+        "code": "permission_denied",
+        "deny_detail": "workspace_read_only",
+    }
+    events = _drive(_FakeSession(raise_on_stream=_mapped_denial(status=403, body=body)))
+    assert events[0]["kind"] == "turn_failed"
+    assert events[0]["error"].startswith("WorkspaceReadOnlyError: You can only view the MindsHub workspace")
+
+
 _RESET_AT = "2026-09-26T00:00:00Z"
 _RESET_AT_NORMALIZED = "2026-09-26T00:00:00+00:00"
 

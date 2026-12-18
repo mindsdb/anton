@@ -40,6 +40,7 @@ from anton.core.llm.provider import (
     BudgetExceededError,
     ModelNotInTierError,
     ModelRestrictedError,
+    WorkspaceReadOnlyError,
     ZdrRestrictedError,
     ModelUnavailableError,
     ProviderAuthError,
@@ -1937,6 +1938,25 @@ def test_a_zdr_refusal_raises_its_own_type(carrier, door):
     assert err.value.code == "zdr_restricted"
     assert err.value.model == "opus"
     assert "Zero data retention" in str(err.value) and "admin" not in str(err.value)
+
+
+@pytest.mark.parametrize("door", ["openai", "anthropic"])
+@pytest.mark.parametrize("carrier", ["header", "body"])
+def test_a_view_only_workspace_raises_its_own_type(carrier, door):
+    """The key's owner may only view its workspace: not a model problem and not a bad key."""
+    denial = _restricted_403(carrier=carrier)
+    detail = "workspace_read_only"
+    error = {**denial.error, "deny_detail": detail} if "deny_detail" in denial.error else denial.error
+    headers = {**denial.headers, "X-MindsHub-Deny-Detail": detail} if carrier == "header" else denial.headers
+    with pytest.raises(WorkspaceReadOnlyError) as err:
+        if door == "openai":
+            _raise_for_status_error(_sdk_error(403, json_body={"error": error}, headers=headers), "opus")
+        else:
+            exc = _anthropic_sdk_error(403, json_body={"type": "error", "error": error}, headers=headers)
+            _raise_anthropic(exc, model="opus")
+    assert not isinstance(err.value, (ModelUnavailableError, ProviderAuthError))
+    assert err.value.code == "workspace_read_only"
+    assert "only view" in str(err.value)
 
 
 @pytest.mark.parametrize("host", ["api.mindshub.ai", "mindshub.ai", "api.mdb.ai"])

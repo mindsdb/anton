@@ -3593,6 +3593,7 @@ _IMAGE_FAILURE_REASONS = {
     "model_not_found": "image_unavailable",
     "model_restricted": "image_unavailable",
     "zdr_restricted": "image_unavailable",
+    "workspace_read_only": "image_unavailable",
     "model_access_denied": "image_unavailable",
     "model_disabled": "image_unavailable",
     "wallet_empty": "image_unavailable",
