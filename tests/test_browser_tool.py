@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from types import SimpleNamespace
 
 import httpx2 as httpx
@@ -13,11 +14,16 @@ from pydantic import ValidationError
 
 from anton.core.browser import client as browser_client
 from anton.core.browser import tool as browser_tool
+from anton.core.browser import page as page_module
 from anton.core.browser.client import BrowserClient
 from anton.core.browser.config import BrowserConfig, DecisionsProxy, DecisionsTarget
 from anton.core.browser.models import Page
 from anton.core.browser.page import (
+    DETAIL_BYTES,
     PAGE_TEXT_HEADING,
+    PERIPHERY_BYTES,
+    STOPPED_LINE,
+    format_diff,
     format_page,
     human_check,
     shortlist,
@@ -102,6 +108,9 @@ class FakeHost:
         #: What the browser says it holds in an approval_required answer:
         #: none, as an older host answers, unless a test sets it.
         self.held: dict | None = None
+        #: The next step opens this tab behind the active one, as a link with
+        #: target=_blank or a window.open does.
+        self.opens_tab: dict | None = None
 
     def page(self):
         self.shown = self.pages[0] if len(self.pages) == 1 else self.pages.pop(0)
@@ -143,6 +152,9 @@ class FakeHost:
             held = self.hold(body)
             if held is not None:
                 return held
+            if self.opens_tab is not None:
+                self.tabs.append({**self.opens_tab, "active": False})
+                self.opens_tab = None
             page = self.page()
             return httpx.Response(200, json={"ok": True, "url": page["url"], "page": page})
         if path.endswith("/sites") and request.method == "GET":
@@ -358,6 +370,470 @@ def test_format_page_is_one_line_per_element_under_an_untrusted_heading():
     assert '[6] textbox "Password" (password)' in checkout and '[8] textbox "Card number" (secret field)' in checkout
 
 
+def test_format_page_lists_what_is_on_screen_and_counts_the_rest():
+    page = {
+        "url": "https://shop.example/results",
+        "title": "Results",
+        "elements": [
+            {"id": 1, "role": "button", "name": "Close map"},
+            {"id": 2, "role": "link", "name": "Hotel Sol"},
+            {"id": 3, "role": "link", "name": "Hotel Mar", "offscreen": True},
+            {"id": 4, "role": "button", "name": "Next page", "offscreen": True},
+        ],
+        "scroll": {"y": 800, "height": 4000, "viewport": 800},
+    }
+    text = format_page(model(page))
+    assert '[1] button "Close map"' in text and '[2] link "Hotel Sol"' in text
+    assert "Hotel Mar" not in text and "Next page" not in text
+    assert "2 more elements not visible (off screen, covered, or scrolled out of a panel)" in text
+    assert 'Scrolled to screen 2 of 5; scroll for more with action=act, step {"action":"scroll","direction":"down"}.' in text
+    one = format_page(model({**page, "elements": page["elements"][:3]}))
+    assert "1 more element not visible" in one
+
+
+def test_format_page_says_where_the_page_is_scrolled_only_when_it_scrolls():
+    base = {"url": "https://a.example/", "title": "A", "elements": [{"id": 1, "role": "link", "name": "Below", "offscreen": True}]}
+    for scroll in (None, {"y": 0, "height": 900, "viewport": 0}, {"y": 0, "height": 800, "viewport": 800}):
+        text = format_page(model({**base, "scroll": scroll}))
+        assert "Scrolled to" not in text
+        assert "1 more element not visible" in text
+    bottom = format_page(model({**base, "scroll": {"y": 3200, "height": 4000, "viewport": 800}}))
+    assert 'Scrolled to screen 5 of 5, the bottom; scroll back with action=act, step {"action":"scroll","direction":"up"}.' in bottom
+
+
+def test_format_page_counts_every_element_when_none_is_on_screen():
+    page = {
+        "url": "https://a.example/",
+        "title": "A",
+        "elements": [{"id": n, "role": "link", "name": f"Link {n}", "offscreen": True} for n in (1, 2, 3)],
+    }
+    text = format_page(model(page))
+    assert "[1]" not in text and "Link" not in text
+    assert "3 more elements not visible" in text
+
+
+def test_format_page_lists_every_element_from_a_host_that_cuts_its_list_in_page_order():
+    # An offscreen element before an on-screen one: an older desktop app.
+    text = format_page(model(PAGE))
+    assert "[3] link \"Today's deals\" (offscreen)" in text
+    assert '[4] button "Disabled thing" (disabled)' in text
+    assert "not visible" not in text
+
+
+def test_format_page_does_not_take_a_dialog_listed_first_for_an_untiered_host():
+    page = {
+        "url": "https://a.example/",
+        "title": "A",
+        "elements": [
+            {"id": 9, "role": "button", "name": "27", "in_dialog": True, "offscreen": True},
+            {"id": 1, "role": "button", "name": "Search"},
+            {"id": 2, "role": "link", "name": "Footer", "offscreen": True},
+        ],
+    }
+    text = format_page(model(page))
+    assert '[1] button "Search"' in text
+    assert "Footer" not in text and '"27"' not in text
+    assert "2 more elements not visible" in text
+
+
+HOTELS = {
+    "url": "https://hotels.example/results",
+    "title": "Results",
+    "elements": [
+        {"id": 1, "role": "searchbox", "name": "Destination", "value": "Lisbon"},
+        {"id": 2, "role": "link", "name": "Hotel Sol"},
+        {"id": 3, "role": "link", "name": "Hotel Mar"},
+        {"id": 4, "role": "button", "name": "Sort: price"},
+        {"id": 5, "role": "link", "name": "Hotel Rio", "offscreen": True},
+        {"id": 6, "role": "button", "name": "Next page", "offscreen": True},
+    ],
+    "text": "4 hotels in Lisbon",
+    "scroll": {"y": 0, "height": 2400, "viewport": 800},
+}
+
+
+def hotels(*changes: dict, **fields) -> dict:
+    """HOTELS with some elements replaced by id, and other top-level fields."""
+    by_id = {c["id"]: c for c in changes}
+    return {**HOTELS, **fields, "elements": [by_id.get(e["id"], e) for e in HOTELS["elements"]]}
+
+
+def test_format_diff_lists_only_what_changed_and_leads_with_the_url_count_and_scroll():
+    after = hotels({"id": 4, "role": "button", "name": "Sort: rating"}, scroll={"y": 0, "height": 2600, "viewport": 800})
+    text = format_diff(model(HOTELS), model(after))
+    assert text.startswith("URL: https://hotels.example/results\nTitle: Results\n2 more elements not visible")
+    assert "At the top of the page (screen 1 of 4); scroll for more with" in text
+    assert 'Changed:\n[4] button "Sort: rating" (was "Sort: price")' in text
+    assert "Hotel Sol" not in text and "Destination" not in text
+    # The text didn't change, so it isn't sent again.
+    assert PAGE_TEXT_HEADING not in text
+    value = format_diff(model(HOTELS), model(hotels({"id": 1, "role": "searchbox", "name": "Destination", "value": "Porto"})))
+    assert '[1] searchbox "Destination" value="Porto" (was value="Lisbon")' in value
+    retitled = format_diff(model(HOTELS), model(hotels(text="3 hotels in Lisbon")))
+    assert "No element changed." in retitled
+    assert f"{PAGE_TEXT_HEADING}\n3 hotels in Lisbon" in retitled
+
+
+def test_format_diff_tells_a_scroll_from_a_removal():
+    # On screen first, as a host lists them.
+    by_id = {e["id"]: e for e in HOTELS["elements"]}
+    scrolled = {**HOTELS, "scroll": {"y": 300, "height": 2400, "viewport": 800}, "elements": [
+        by_id[2], by_id[3], by_id[4], {**by_id[5], "offscreen": False}, {**by_id[1], "offscreen": True}, by_id[6],
+    ]}
+    text = format_diff(model(HOTELS), model(scrolled))
+    assert 'New on screen:\n[5] link "Hotel Rio"' in text
+    assert 'Left the screen (still on the page):\n[1] searchbox "Destination"' in text
+    assert "Removed" not in text and "No longer listed" not in text
+    dropped = {**HOTELS, "elements": [e for e in HOTELS["elements"] if e["id"] != 3]}
+    assert 'Removed:\n[3] link "Hotel Mar"' in format_diff(model(HOTELS), model(dropped))
+    cut = format_diff(model(HOTELS), model({**dropped, "truncated": True}))
+    assert 'No longer listed:\n[3] link "Hotel Mar"' in cut and "Removed" not in cut
+
+
+def test_format_diff_gives_way_to_the_full_page_when_most_of_it_changed():
+    big = hotels(
+        {"id": 2, "role": "link", "name": "Hotel Lua"},
+        {"id": 3, "role": "link", "name": "Hotel Ceu"},
+        {"id": 4, "role": "button", "name": "Sort: rating"},
+    )
+    assert format_diff(model(HOTELS), model(big)) is None
+    # The same address with another document in it: every number is new.
+    renumbered = {**HOTELS, "elements": [{**e, "id": e["id"] + 10} for e in HOTELS["elements"]]}
+    assert format_diff(model(HOTELS), model(renumbered)) is None
+    nothing_seen = {**HOTELS, "elements": [{**e, "offscreen": True} for e in HOTELS["elements"]]}
+    assert format_diff(model(nothing_seen), model(HOTELS)) is None
+
+
+def test_format_diff_keeps_a_secret_field_marked_and_its_value_out():
+    before = {**CHECKOUT, "url": "https://shop.example/checkout"}
+    after = {**before, "elements": [
+        {**e, "name": "Enter your password"} if e["id"] == 6 else e for e in CHECKOUT["elements"]
+    ]}
+    text = format_diff(model(before), model(after))
+    assert '[6] textbox "Enter your password" (password) (was "Password")' in text
+    assert "value=" not in text.split("Changed:")[1]
+    # A password the person showed, then hid again: its old value stays out.
+    shown = {**before, "elements": [
+        {"id": 6, "role": "textbox", "name": "Password", "value": "hunter2"} if e["id"] == 6 else e for e in CHECKOUT["elements"]
+    ]}
+    hidden = format_diff(model(shown), model(before))
+    assert '[6] textbox "Password" (password)' in hidden
+    assert "hunter2" not in hidden
+    # Hidden again and scrolled away: it left the screen, its value still stays out.
+    away = {**before, "elements": [
+        *(e for e in CHECKOUT["elements"] if e["id"] != 6), {**CHECKOUT["elements"][1], "offscreen": True},
+    ]}
+    left = format_diff(model(shown), model(away))
+    assert 'Left the screen (still on the page):\n[6] textbox "Password" (password) (offscreen)' in left
+    assert "hunter2" not in left
+
+
+def month_page(first_id: int, month: str, *, controls: int = 1, checked: tuple[int, ...] = (), disabled: tuple[int, ...] = ()) -> dict:
+    """A date picker's month that starts on a Friday, as a host sends it."""
+    days = [
+        {"id": first_id + day, "role": "checkbox", "name": f"{day} {month}", "text": str(day), "checked": day in checked,
+         "disabled": day in disabled, "cell": {"grid": 1, "row": (day + 3) // 7, "col": (day + 3) % 7}}
+        for day in range(1, 15)
+    ]
+    others = [{"id": n, "role": "button", "name": f"Control {n}"} for n in range(1, controls + 1)]
+    return {
+        "url": "https://hotels.example/", "title": "Find a stay", "elements": [*others, *days],
+        "grids": [{"id": 1, "label": month, "columns": ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]}],
+    }
+
+
+# ---- Zones ---------------------------------------------------------------
+
+VIEWPORT = 768
+#: Booking's results page as measured: filter groups down the sidebar, hotel
+#: cards down the main column, "Оценка по отзывам" about 2 screens below.
+FILTER_GROUPS = [
+    (1, "Популярные фильтры", 800, 8), (2, "Правила бронирования", 1000, 1), (3, "Питание", 1100, 2),
+    (4, "Тип размещения", 1200, 15), (5, "Удобства", 1760, 10), (6, "Удобства в номере", 2030, 10),
+    (7, "Оценка по отзывам", 2280, 4),
+]
+
+
+def results_page(*, screen_links: int = 80, cards: int = 20) -> dict:
+    """A results page from a host that says where each off-screen element is."""
+    screen = [{"id": n, "role": "link", "name": f"Ссылка на карточку отеля номер {n} в центре"} for n in range(1, screen_links + 1)]
+    filters, next_id = [], 200
+    for section, _title, y, count in FILTER_GROUPS:
+        for n in range(count):
+            name = f"{_title} {n + 1}: {100 + n} вариантов жилья"
+            if section == 7:
+                name = ["Превосходно: 9+: 2117 вариантов жилья", "Очень хорошо: 8+: 369 вариантов жилья",
+                        "Хорошо: 7+: 512 вариантов жилья", "Удовлетворительно: 6+: 600 вариантов жилья"][n]
+            filters.append({"id": next_id, "role": "checkbox", "name": name, "checked": section == 7 and n == 1,
+                            "offscreen": True, "y": y + 30 * n, "section": section})
+            next_id += 1
+    hotels = []
+    for item in range(cards):
+        y = VIEWPORT + 40 + item * 300
+        place = {"offscreen": True, "y": y, "section": 9, "card": {"group": 1, "item": item}}
+        hotels += [
+            {"id": 500 + 3 * item, "role": "link", "name": f"Отель {item + 1}", **place},
+            {"id": 501 + 3 * item, "role": "checkbox", "name": "Сравнить", "checked": False, **place},
+            {"id": 502 + 3 * item, "role": "button", "name": "Показать на карте", **place},
+        ]
+    return {
+        "url": "https://hotels.example/results", "title": "Результаты",
+        "scroll": {"y": 0, "height": 10000, "viewport": VIEWPORT},
+        "elements": [*screen, *filters, *hotels],
+        "sections": [
+            {"id": 9, "title": "Результаты поиска", "y": 0},
+            *({"id": section, "title": title, "y": y} for section, title, y, _count in FILTER_GROUPS),
+            {"id": 10, "title": "Отзывы гостей", "y": 9000}, {"id": 11, "title": "Похожие объекты", "y": 9500},
+        ],
+        "cards": [{"group": 1, "titles": [f"Отель {n + 1}" for n in range(cards)], "section": 9}],
+    }
+
+
+def _block(text: str, heading: str) -> str:
+    lines = text.split("\n")
+    start = next(i for i, line in enumerate(lines) if line.startswith(heading))
+    end = next((i for i in range(start + 1, len(lines)) if not lines[i].startswith("  ")), len(lines))
+    return "\n".join(lines[start:end])
+
+
+def test_format_page_numbers_a_filter_two_screens_down_with_its_state_within_the_summary_budget():
+    text = format_page(model(results_page()))
+    below = _block(text, "Below (")
+    assert '[246] "Превосходно: 9+", [247] "Очень хорошо: 8+" (checked)' in below
+    assert len(below.encode()) + 1 <= PERIPHERY_BYTES
+    # Four filters a section, the rest counted.
+    assert '  "Тип размещения": [211] "Тип размещения 1", [212]' in below
+    assert "11 more" in below
+    assert 'Further below: "Отзывы гостей", "Похожие объекты"' in text
+
+
+def test_format_page_sums_up_cards_in_one_line_with_no_numbers():
+    text = format_page(model(results_page()))
+    assert '  "Результаты поиска": 20 cards ("Отель 1", "Отель 2", "Отель 3", "Отель 4", "Отель 5", …), "Сравнить" ×20, "Показать на карте" ×20' in text
+    assert "[501]" not in text
+
+
+def test_format_page_gives_the_summary_budget_to_filter_groups_first_and_cuts_the_card_line_to_fit(monkeypatch):
+    monkeypatch.setattr(page_module, "PERIPHERY_BYTES", 1400)
+    page = results_page()
+    page["cards"][0]["titles"] = [f"Апартаменты у моря и парка номер {n + 1}" for n in range(20)]
+    below = _block(format_page(model(page)), "Below (")
+    # Every filter group is listed with numbers, the farthest included.
+    assert '  "Оценка по отзывам": [246] "Превосходно: 9+", [247] "Очень хорошо: 8+" (checked)' in below
+    assert '  "Удобства в номере": [236]' in below
+    card_lines = [line for line in below.split("\n") if line.startswith('  "Результаты поиска":')]
+    assert len(card_lines) == 1
+    assert card_lines[0].startswith('  "Результаты поиска": 20 cards ("Апартаменты у моря и парка номер 1", ')
+    assert "номер 4" not in card_lines[0]
+    assert sum(len(line.encode()) + 1 for line in below.split("\n")[1:]) <= 1400
+
+
+def test_format_page_keeps_the_count_of_the_cards_below_when_filter_groups_fill_the_summary_budget(monkeypatch):
+    monkeypatch.setattr(page_module, "PERIPHERY_BYTES", 1040)
+    below = _block(format_page(model(results_page())), "Below (")
+    assert '  "Результаты поиска": 20 cards' in below.split("\n")
+    assert '  "Удобства в номере": [236]' in below
+    assert sum(len(line.encode()) + 1 for line in below.split("\n")[1:]) <= 1040
+
+
+def test_format_page_lists_a_screen_over_the_detail_budget_in_full_and_no_more():
+    page = results_page()
+    screen_lines = [f'[{n}] link "Ссылка на карточку отеля номер {n} в центре"' for n in range(1, 81)]
+    assert sum(len(line.encode()) + 1 for line in screen_lines) > DETAIL_BYTES
+    text = format_page(model(page))
+    assert all(line in text for line in screen_lines)
+    assert "--- end of screen ---" not in text
+
+
+def test_format_page_lists_a_small_screen_with_more_around_it_between_markers():
+    page = results_page(screen_links=3, cards=2)
+    page["elements"].append({"id": 900, "role": "button", "name": "Back to top", "offscreen": True, "y": -200, "section": 9})
+    text = format_page(model(page))
+    lines = text.split("\n")
+    assert lines.index("--- start of screen ---") == lines.index('[900] button "Back to top"') + 1
+    end = lines.index("--- end of screen ---")
+    assert lines[end - 1] == '[3] link "Ссылка на карточку отеля номер 3 в центре"'
+    # Past the screen in full, without "(offscreen)": the markers say it.
+    assert lines[end + 1] == '[200] checkbox "Популярные фильтры 1: 100 вариантов жилья" (unchecked)'
+    assert "(offscreen)" not in text
+
+
+def test_format_diff_reports_no_element_that_only_crossed_the_detail_edge(monkeypatch):
+    # The zone ends inside the filters, so a longer name on screen moves its edge.
+    monkeypatch.setattr(page_module, "DETAIL_BYTES", 1000)
+    before = results_page(screen_links=3, cards=2)
+    after = json.loads(json.dumps(before))
+    after["elements"][0]["name"] += " и ещё сорок байт текста"
+    diff = format_diff(model(before), model(after))
+    assert diff is not None
+    assert "Changed:\n[1] link" in diff
+    assert "Left the view" not in diff
+    assert "New in view" not in diff
+
+
+def test_format_diff_reports_a_renamed_element_that_the_detail_edge_moved_past(monkeypatch):
+    monkeypatch.setattr(page_module, "DETAIL_BYTES", 300)
+    on_screen = [{"id": n, "role": "button", "name": f"Button {n}"} for n in range(1, 4)]
+    near = {"id": 100, "role": "link", "name": "Old name", "offscreen": True, "y": VIEWPORT + 50}
+    before = {"url": "https://x.example/", "title": "X", "elements": [*on_screen, near], "scroll": {"y": 0, "height": 3000, "viewport": VIEWPORT}}
+    big = {"id": 4, "role": "button", "name": "B" * 250}
+    after = {**before, "elements": [*on_screen, big, {**near, "name": "New name"}]}
+    diff = format_diff(model(before), model(after))
+    assert diff is not None
+    assert '[100] link "New name"' in diff and 'was "Old name"' in diff
+
+
+def test_format_diff_after_a_scroll_names_what_is_on_screen_now():
+    def links_at(scroll_y: int) -> dict:
+        els = []
+        for n in range(1, 41):
+            y = (n - 1) * 100 - scroll_y
+            el = {"id": n, "role": "link", "name": f"Link {n}"}
+            if not 0 <= y < 800:
+                el.update(offscreen=True, y=y)
+            els.append(el)
+        els.sort(key=lambda el: el.get("offscreen", False))
+        return {"url": "https://x.example/", "title": "X", "elements": els, "scroll": {"y": scroll_y, "height": 4000, "viewport": 800}}
+
+    diff = format_diff(model(links_at(0)), model(links_at(800)))
+    assert diff is not None
+    assert "On screen now: [9]–[16]" in diff
+    assert "No element changed" not in diff
+
+
+def test_format_diff_reports_what_a_scroll_took_out_of_view(monkeypatch):
+    monkeypatch.setattr(page_module, "DETAIL_BYTES", 400)
+    before = results_page(screen_links=10, cards=0)
+    after = json.loads(json.dumps(before))
+    after["scroll"]["y"] = 40
+    # The host lists what is on screen first.
+    first = after["elements"].pop(0)
+    after["elements"].append({**first, "offscreen": True, "y": -30, "section": 9})
+    diff = format_diff(model(before), model(after))
+    assert diff is not None
+    assert 'Left the view (still on the page):\n[1] link "Ссылка на карточку отеля номер 1 в центре" (offscreen)' in diff
+
+
+def test_format_diff_reports_what_went_from_the_detailed_zone_when_the_new_page_fits_one_screen():
+    on_screen = [{"id": n, "role": "button", "name": f"Button {n}"} for n in range(1, 7)]
+    near = [{"id": 100 + n, "role": "option", "name": f"Option {n}", "offscreen": True, "y": VIEWPORT + 100 + 10 * n} for n in range(3)]
+    before = {"url": "https://x.example/", "title": "X", "elements": [*on_screen, *near], "scroll": {"y": 0, "height": 3000, "viewport": VIEWPORT}}
+    after = {**before, "elements": on_screen, "scroll": {"y": 0, "height": VIEWPORT, "viewport": VIEWPORT}}
+    diff = format_diff(model(before), model(after))
+    assert diff is not None
+    assert "Removed:" in diff and '[100] option "Option 0"' in diff
+    assert "No element changed" not in diff
+
+
+def test_format_diff_names_a_summary_section_whose_control_changed():
+    before = results_page()
+    after = json.loads(json.dumps(before))
+    next(el for el in after["elements"] if el["id"] == 246)["checked"] = True
+    diff = format_diff(model(before), model(after))
+    assert diff is not None
+    assert diff.split("\n")[-1] == 'Below changed: "Оценка по отзывам"'
+    assert "No element changed" not in diff
+
+
+def test_format_diff_reports_a_numbered_summary_control_that_went():
+    before = results_page()
+    after = json.loads(json.dumps(before))
+    after["elements"] = [el for el in after["elements"] if el["id"] != 246]
+    diff = format_diff(model(before), model(after))
+    assert diff is not None
+    assert "Removed:" in diff and '[246] checkbox "Превосходно: 9+: 2117 вариантов жилья"' in diff
+    assert "No element changed" not in diff
+
+
+def test_format_diff_names_a_changed_summary_section_with_no_title_as_other():
+    before = results_page()
+    next(section for section in before["sections"] if section["id"] == 7)["title"] = ""
+    after = json.loads(json.dumps(before))
+    next(el for el in after["elements"] if el["id"] == 246)["checked"] = True
+    diff = format_diff(model(before), model(after))
+    assert diff is not None
+    assert diff.split("\n")[-1] == "Below changed: Other"
+
+
+def test_a_page_whose_loading_was_stopped_says_so_in_the_full_page_and_in_both_diffs():
+    stopped = model({**hotels({"id": 4, "role": "button", "name": "Sort: rating"}), "stopped": True})
+    assert format_page(stopped).split("\n")[:3] == ["URL: https://hotels.example/results", "Title: Results", STOPPED_LINE]
+    assert STOPPED_LINE in format_diff(model(HOTELS), stopped)
+    zoned = results_page()
+    zoned_diff = format_diff(model(zoned), model({**zoned, "stopped": True}))
+    assert zoned_diff is not None and zoned_diff.split("\n")[2] == STOPPED_LINE
+    assert STOPPED_LINE not in format_page(model(HOTELS))
+
+
+@pytest.mark.parametrize(("name", "label"), [
+    ("Превосходно: 9+: 283 варианта жилья", "Превосходно: 9+"),
+    ("Спальни: 2", "Спальни: 2"),
+    ("3+", "3+"),
+    ("Breakfast included: 57 stays", "Breakfast included"),
+    ("Free cancellation without prepayment for every room", "Free cancellation…"),
+])
+def test_a_summary_label_drops_a_trailing_count_and_keeps_a_number_that_is_the_label(name, label):
+    page = results_page(screen_links=80, cards=0)
+    page["elements"].append({"id": 990, "role": "checkbox", "name": name, "checked": False, "offscreen": True, "y": 790, "section": 1})
+    assert re.search(rf"\[990\] {re.escape(json.dumps(label, ensure_ascii=False))}(,|\n)", format_page(model(page)))
+
+
+def test_a_summary_quotes_a_name_so_it_cannot_pass_for_a_state():
+    page = results_page(screen_links=80, cards=0)
+    page["elements"].append({"id": 990, "role": "checkbox", "name": "Insurance (checked)", "checked": False, "offscreen": True, "y": 790, "section": 1})
+    text = format_page(model(page))
+    assert '[990] "Insurance (checked)"' in text
+    assert "[990] Insurance (checked)" not in text
+
+
+def test_format_page_takes_a_section_it_does_not_know_as_other():
+    page = results_page(screen_links=80, cards=0)
+    page["elements"].append({"id": 990, "role": "checkbox", "name": "Pets", "checked": False, "offscreen": True, "y": 790, "section": 42})
+    assert '  Other: [990] "Pets"\n' in format_page(model(page))
+
+
+def test_format_page_keeps_the_old_list_for_a_host_that_says_nothing_of_where_elements_are():
+    page = {"url": "https://shop.example/", "title": "Shop", "scroll": {"y": 0, "height": 2000, "viewport": 800},
+            "elements": [{"id": 1, "role": "button", "name": "Buy"}, {"id": 2, "role": "link", "name": "Help", "offscreen": True}]}
+    text = format_page(model(page))
+    assert '[1] button "Buy"' in text
+    assert "Help" not in text
+    assert "1 more element not visible (off screen, covered, or scrolled out of a panel)" in text
+
+
+def test_format_page_draws_a_grid_of_cells_with_their_shared_states():
+    text = format_page(model(month_page(100, "January 2027", disabled=(1, 2, 3, 4), checked=(9, 13))))
+    assert (
+        'Grid "January 2027" of checkbox cells:\n'
+        "Mo      Tu      We      Th      Fr      Sa      Su\n"
+        "                                1       2       3\n"
+        "4       [105]5  [106]6  [107]7  [108]8  [109]9  [110]10\n"
+        "[111]11 [112]12 [113]13 [114]14\n"
+        "disabled: 1–4\n"
+        "checked: 9, 13"
+    ) in text
+    assert '[1] button "Control 1"' in text
+    assert "[101]" not in text
+
+
+def test_format_page_lists_the_cells_of_a_grid_with_a_column_past_the_limit():
+    page = month_page(100, "January 2027")
+    page["elements"][-1]["cell"]["col"] = 999_999
+    text = format_page(model(page))
+    assert "Grid" not in text
+    assert '[114] checkbox "14 January 2027"' in text
+    assert len(text) < 3000
+
+
+def test_a_month_change_draws_the_new_month_and_counts_the_old_days():
+    january = model(month_page(100, "January 2027", controls=20))
+    february = model(month_page(200, "February 2027", controls=20))
+    text = format_diff(january, february)
+    assert 'New on screen:\nGrid "February 2027" of checkbox cells:' in text
+    assert 'Removed:\n14 cells of grid "January 2027"' in text
+    assert "[101]" not in text and len(text) < 800
+
+
 def test_the_prompt_makes_the_browser_the_last_resort_after_connectors():
     prompt = browser_tool.BROWSER_TOOL_PROMPT
     assert "The browser is the last resort." in prompt
@@ -396,6 +872,19 @@ def test_the_prompt_and_the_skill_close_cookie_banners_and_leave_terms_to_the_us
     )
     assert rule in browser_tool.BROWSER_TOOL_PROMPT
     assert rule[0].upper() + rule[1:] in _browser_skill()
+
+
+def test_the_prompt_says_to_pick_a_suggestion_by_clicking_it_and_check_the_place():
+    prompt = browser_tool.BROWSER_TOOL_PROMPT
+    assert "pick one by clicking its option in the list, not by pressing ArrowDown or Enter blind" in prompt
+    assert "check that the results title names the place you picked" in prompt
+
+
+def test_the_prompt_checks_results_opened_by_address_and_changes_them_by_clicks():
+    prompt = browser_tool.BROWSER_TOOL_PROMPT
+    assert "Add filter parameters to an address only in the form this site already showed in this conversation" in prompt
+    assert "check the place, dates and filters against the results title and the filter chips; if they differ, go back to the form" in prompt
+    assert "Once the results are open, change filters and search values by clicking the page (untick a filter to remove it), never by editing the address" in prompt
 
 
 def test_shortlist_ranks_goal_words_and_drops_disabled():
@@ -463,6 +952,13 @@ def test_an_on_screen_captcha_frame_is_a_check_only_from_a_host_that_sends_no_ch
 def test_signature_changes_with_values():
     changed = {**PAGE, "elements": [{**PAGE["elements"][0], "value": "mac"}, *PAGE["elements"][1:]]}
     assert signature(model(PAGE)) != signature(model(changed))
+
+
+def test_signature_changes_when_elements_cross_the_viewport_but_not_when_only_reordered():
+    reordered = {**PAGE, "elements": [PAGE["elements"][2], PAGE["elements"][0], PAGE["elements"][1], PAGE["elements"][3]]}
+    assert signature(model(PAGE)) == signature(model(reordered))
+    scrolled = {**PAGE, "elements": [{**PAGE["elements"][2], "offscreen": False}, {**PAGE["elements"][0], "offscreen": True}, PAGE["elements"][1], PAGE["elements"][3]]}
+    assert signature(model(PAGE)) != signature(model(scrolled))
 
 
 def test_step_request_asks_four_questions_plus_inputs():
@@ -734,7 +1230,185 @@ async def test_act_takes_one_step_and_returns_the_page():
     session = make_session(host)
     result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "click", "element": 2}})
     assert result.ok and result.content.startswith("Done: click [2].")
-    assert ("POST", "/sessions/t-1/action", {"action": "click", "element": 2, "include_page": True}) == host.calls[-1][:3]
+    # The tool reads the tabs after a click, so the step is the last action posted, not the last call.
+    assert host.posted("/action")[-1] == {"action": "click", "element": 2, "include_page": True}
+
+
+async def test_a_scroll_action_runs_as_an_act_scroll_step():
+    host = FakeHost()
+    session = make_session(host)
+    down = await browser_tool.handle_browser(session, {"action": "scroll"})
+    assert down.ok and down.content.startswith("Done: scroll")
+    up = await browser_tool.handle_browser(session, {"action": "scroll", "direction": "up", "amount": 300})
+    panel = await browser_tool.handle_browser(session, {"action": "scroll", "step": {"element": 2, "direction": "down"}})
+    assert up.ok and panel.ok
+    assert host.posted("/action") == [
+        {"action": "scroll", "direction": "down", "include_page": True},
+        {"action": "scroll", "direction": "up", "amount": 300, "include_page": True},
+        {"action": "scroll", "direction": "down", "element": 2, "include_page": True},
+    ]
+
+
+async def test_any_step_named_as_the_action_runs_as_an_act_step():
+    host = FakeHost()
+    session = make_session(host)
+    click = await browser_tool.handle_browser(session, {"action": "click", "element": 2})
+    typed = await browser_tool.handle_browser(session, {"action": "type", "element": 1, "text": "Naples"})
+    nested = await browser_tool.handle_browser(session, {"action": "press", "step": {"element": 1, "key": "Enter"}})
+    went = await browser_tool.handle_browser(session, {"action": "navigate", "url": "https://shop.example/deals"})
+    assert click.ok and click.content.startswith("Done: click [2].")
+    assert typed.ok and nested.ok and went.ok
+    assert host.posted("/action") == [
+        {"action": "click", "element": 2, "include_page": True},
+        {"action": "type", "element": 1, "text": "Naples", "include_page": True},
+        {"action": "press", "element": 1, "key": "Enter", "include_page": True},
+        {"action": "navigate", "url": "https://shop.example/deals", "include_page": True},
+    ]
+
+
+HOTEL_PAGE = {"url": "https://hotels.example/hotel/sol", "title": "Hotel Sol", "elements": [{"id": 1, "role": "button", "name": "Reserve"}], "text": "Hotel Sol"}
+
+
+@pytest.mark.parametrize("step", [{"action": "click", "element": 2}, {"action": "press", "element": 1, "key": "Enter"}])
+async def test_a_step_that_opens_a_tab_switches_to_it_and_says_so(step):
+    host = FakeHost(pages=[PAGE, PAGE, HOTEL_PAGE])
+    host.opens_tab = {"id": "t2", "url": HOTEL_PAGE["url"] + "?checkin=2027-04-01&label=mkt123#photos", "title": "Hotel Sol"}
+    session = make_session(host)
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": step})
+    assert result.ok
+    # Host and path only: the page read below has the full address.
+    assert "It opened new tab t2: hotels.example/hotel/sol, which is the active tab now." in result.content
+    assert '[1] button "Reserve"' in result.content and "Changes since" not in result.content
+    assert ("POST", "/sessions/t-1/tabs/t2/activate") in [(m, p) for m, p, _, _ in host.calls]
+    assert [t["id"] for t in host.tabs] == ["t1", "t2"]
+
+
+@pytest.mark.parametrize("failing", ["tabs", "activate", "page"])
+async def test_a_click_whose_new_tab_cannot_be_read_or_activated_still_says_it_ran(failing):
+    host = FakeHost(pages=[PAGE, PAGE, HOTEL_PAGE])
+    host.opens_tab = {"id": "t2", "url": HOTEL_PAGE["url"], "title": "Hotel Sol"}
+    handler, tab_reads = host.handler, []
+
+    def flaky(request: httpx.Request) -> httpx.Response:
+        path = request.url.path.removeprefix("/browser")
+        if path == f"/sessions/{SID}/tabs" and request.method == "GET":
+            tab_reads.append(path)
+            if failing == "tabs" and len(tab_reads) == 2:
+                return httpx.Response(502, json={"error": "browser_unavailable", "message": "the browser did not answer"})
+        if failing == "activate" and path.endswith("/activate"):
+            return httpx.Response(502, json={"error": "browser_unavailable", "message": "the browser did not answer"})
+        if failing == "page" and path.endswith("/page") and any(p.endswith("/activate") for _, p, _, _ in host.calls):
+            return httpx.Response(502, json={"error": "browser_unavailable", "message": "the browser did not answer"})
+        return handler(request)
+
+    host.handler = flaky
+    session = make_session(host)
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "click", "element": 2}})
+    assert result.ok
+    assert result.content.startswith("Done: click [2].")
+    if failing == "page":
+        # The new tab is active, so the old tab's page would mislead.
+        assert "It opened new tab t2: hotels.example/hotel/sol, which is the active tab now." in result.content
+        assert "Its page could not be read" in result.content
+        assert "URL: " not in result.content and "still the active one" not in result.content
+    else:
+        assert "switch to a new tab it may have opened failed" in result.content
+        assert "URL: " in result.content
+
+
+async def test_a_click_is_sent_when_the_tab_list_before_it_cannot_be_read():
+    host = FakeHost(pages=[PAGE, PAGE])
+    handler, tab_reads = host.handler, []
+
+    def flaky(request: httpx.Request) -> httpx.Response:
+        if request.url.path.removeprefix("/browser") == f"/sessions/{SID}/tabs" and request.method == "GET":
+            tab_reads.append(1)
+            if len(tab_reads) == 1:
+                return httpx.Response(502, json={"error": "browser_unavailable", "message": "the browser did not answer"})
+        return handler(request)
+
+    host.handler = flaky
+    session = make_session(host)
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "click", "element": 2}})
+    assert result.ok
+    assert result.content.startswith("Done: click [2].")
+    assert host.posted("/action") == [{"action": "click", "element": 2, "include_page": True}]
+
+
+async def test_a_click_that_opens_no_tab_stays_on_its_tab():
+    host = FakeHost(pages=[PAGE, PAGE])
+    session = make_session(host)
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "click", "element": 2}})
+    assert result.ok
+    assert "new tab" not in result.content
+    assert not any(path.endswith("/activate") for _, path, _, _ in host.calls)
+
+
+def _suggestions_page(field_role: str, options: list[str], value: str | None = None) -> dict:
+    field = {"id": 1, "role": field_role, "name": "Where are you going?", **({"value": value} if value is not None else {})}
+    shown = [{"id": 10 + i, "role": "option", "name": name} for i, name in enumerate(options)]
+    return {"url": "https://stays.example/", "title": "Stays", "elements": [field, *shown], "text": ""}
+
+
+@pytest.mark.parametrize(("before", "after", "stale"), [
+    # Popular places the site showed before the typing, still there after it.
+    (_suggestions_page("combobox", ["Yerevan Armenia", "Rome Italy"]), _suggestions_page("combobox", ["Yerevan Armenia", "Rome Italy"]), True),
+    (_suggestions_page("textbox", ["Paris", "Lyon"]), _suggestions_page("textbox", ["Paris", "Lyon"]), True),
+    (_suggestions_page("combobox", []), _suggestions_page("combobox", ["Naples Campania, Italy"]), False),
+    (_suggestions_page("combobox", []), _suggestions_page("combobox", ["NAPLES International Airport"]), False),
+    # A place can come back in another language or spelling.
+    (_suggestions_page("combobox", []), _suggestions_page("combobox", ["Неаполь, Кампания, Италия"]), False),
+    (_suggestions_page("combobox", ["Москва, Россия"]), _suggestions_page("combobox", ["Napoli, Campania"]), False),
+    # The model types the same text again into a list that already caught up.
+    (_suggestions_page("combobox", ["Naples Italy"], value="Naples"), _suggestions_page("combobox", ["Naples Italy"], value="Naples"), False),
+    (_suggestions_page("combobox", []), _suggestions_page("combobox", []), False),
+    # A field with no suggestions says nothing about options elsewhere.
+    (_suggestions_page("textbox", []), _suggestions_page("textbox", ["Yerevan Armenia"]), False),
+])
+async def test_a_type_into_a_field_with_suggestions_says_when_they_did_not_update(before, after, stale):
+    session = make_session(FakeHost(pages=[before, after]))
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "type", "element": 1, "text": "Naples"}})
+    assert result.ok
+    assert (browser_tool.STALE_SUGGESTIONS in result.content) is stale
+
+
+async def test_run_hands_back_after_typing_into_a_field_with_suggestions(fake_jev):
+    before = _suggestions_page("combobox", ["Yerevan Armenia"])
+    after = _suggestions_page("combobox", ["Yerevan Armenia"])
+    host = FakeHost(pages=[before, after])
+    session = make_session(host)
+    fake_jev.queue += [jev_answers("type", target="e1", input_key="city"), jev_answers("click", target="e10")]
+    result = await browser_tool.handle_browser(session, {"action": "run", "goal": "find stays in Naples", "inputs": {"city": "Naples"}})
+    assert "Typed into a field with suggestions; pick one by clicking its option with action=act." in result.content
+    assert browser_tool.STALE_SUGGESTIONS in result.content
+    assert host.posted("/action") == [{"action": "type", "element": 1, "text": "Naples", "include_page": True}]
+
+
+async def test_a_click_on_an_element_below_the_screen_says_the_page_scrolled_to_it():
+    page = results_page(screen_links=3, cards=0)
+    host = FakeHost(pages=[page, page])
+    session = make_session(host)
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "click", "element": 246}})
+    assert result.ok
+    assert result.content.startswith("Done: click [246]. The page scrolled to [246] first.")
+
+
+async def test_a_click_on_screen_that_makes_the_page_jump_says_nothing_of_scrolling():
+    page = results_page(screen_links=3, cards=0)
+    jumped = {**page, "scroll": {**page["scroll"], "y": 2000}}
+    host = FakeHost(pages=[page, jumped])
+    session = make_session(host)
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "click", "element": 1}})
+    assert result.ok
+    assert "scrolled to" not in result.content
+
+
+async def test_a_step_that_opens_no_tab_stays_on_its_page():
+    host = FakeHost()
+    session = make_session(host)
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "click", "element": 2}})
+    assert result.ok and "opened new tab" not in result.content
+    assert not [p for m, p, _, _ in host.calls if p.endswith("/activate")]
 
 
 async def test_act_reads_coordinates_as_screenshot_pixels(elicit_answers):
@@ -744,7 +1418,7 @@ async def test_act_reads_coordinates_as_screenshot_pixels(elicit_answers):
     result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "click", "x": 412, "y": 230, "clicks": 2}})
     assert result.content.startswith("Done: click at (412, 230).")
     # The web browser held the click by position, and the card approved it.
-    assert host.calls[-1][2] == {
+    assert host.posted("/action")[-1] == {
         "action": "click", "x": 412, "y": 230, "clicks": 2, "coords": "screenshot", "include_page": True, "pending_id": "pa-1",
     }
 
@@ -1341,6 +2015,22 @@ async def test_run_stops_when_steps_change_nothing(fake_jev):
     fake_jev.queue += [jev_answers("scroll_down")] * 3
     result = await browser_tool.handle_browser(session, {"action": "run", "goal": "find the footer"})
     assert "changed nothing" in result.content
+
+
+async def test_run_keeps_going_while_scrolls_bring_new_elements_on_screen(fake_jev):
+    links = [{"id": n, "role": "link", "name": f"Hotel {n}"} for n in range(1, 31)]
+
+    def screen(first: int) -> dict:
+        on = [{**el, "offscreen": False} for el in links if first <= el["id"] < first + 10]
+        off = [{**el, "offscreen": True} for el in links if not first <= el["id"] < first + 10]
+        return {"url": "https://hotels.example/results", "title": "Results", "elements": on + off}
+
+    host = FakeHost(pages=[screen(1), screen(11), screen(21)])
+    session = make_session(host)
+    fake_jev.queue += [jev_answers("scroll_down"), jev_answers("scroll_down"), jev_answers("done")]
+    result = await browser_tool.handle_browser(session, {"action": "run", "goal": "find Hotel 25"})
+    assert "Jev reports the goal is done" in result.content
+    assert len(host.posted("/action")) == 2
 
 
 async def test_run_clamps_max_steps(fake_jev):
@@ -2733,3 +3423,115 @@ async def test_an_approvals_only_elicitor_gets_no_hand_over_card():
     result = await browser_tool.handle_browser(session, {"action": "hand_to_user", "reason": "Sign in"})
     assert result.content.startswith("No one can answer in this conversation right now.")
     assert elicitor.question_ids == [] and _cards(session) == []
+
+
+# ── page diffs ─────────────────────────────────────────────────────────────
+
+
+def _diffed(result) -> bool:
+    return "Changes since the last page you read" in result.content
+
+
+async def test_a_step_on_the_same_document_answers_with_its_changes():
+    sorted_page = hotels({"id": 4, "role": "button", "name": "Sort: rating"})
+    host = FakeHost(pages=[HOTELS, HOTELS, sorted_page])
+    session = make_session(host)
+    first = await browser_tool.handle_browser(session, {"action": "page"})
+    assert not _diffed(first) and '[2] link "Hotel Sol"' in first.content
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "click", "element": 4}})
+    assert _diffed(result)
+    assert '[4] button "Sort: rating" (was "Sort: price")' in result.content
+    assert "Hotel Sol" not in result.content
+    # The tool still holds the whole page, for the next step's checks.
+    assert session._browser_state.page.elements[1].name == "Hotel Sol"
+    again = await browser_tool.handle_browser(session, {"action": "page"})
+    assert not _diffed(again) and '[2] link "Hotel Sol"' in again.content
+
+
+async def test_each_diff_lists_only_what_changed_since_the_page_before_it():
+    """A calendar's next month, twice: the second answer doesn't list the first month again."""
+    controls = [{"id": n, "role": "button", "name": f"Control {n}"} for n in range(1, 21)]
+
+    def month(first_id: int, name: str) -> dict:
+        days = [{"id": first_id + d, "role": "checkbox", "name": f"{d + 1} {name}"} for d in range(6)]
+        return {"url": "https://hotels.example/search", "title": "Search", "elements": controls + days, "text": "Dates"}
+
+    december, january, february = month(100, "December"), month(200, "January"), month(300, "February")
+    host = FakeHost(pages=[december, december, january, january, february])
+    session = make_session(host)
+    await browser_tool.handle_browser(session, {"action": "page"})
+    first = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "click", "element": 20}})
+    assert _diffed(first) and '[200] checkbox "1 January"' in first.content and '[100] checkbox "1 December"' in first.content
+    second = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "click", "element": 20}})
+    assert _diffed(second) and '[300] checkbox "1 February"' in second.content
+    assert 'Removed:\n[200] checkbox "1 January"' in second.content
+    assert "December" not in second.content
+
+
+@pytest.mark.parametrize("step", [{"action": "reload"}, {"action": "back"}, {"action": "navigate", "url": HOTELS["url"]}])
+async def test_a_step_that_loads_a_document_answers_with_the_full_page(step):
+    host = FakeHost(pages=[HOTELS, HOTELS, hotels({"id": 4, "role": "button", "name": "Sort: rating"})])
+    session = make_session(host)
+    await browser_tool.handle_browser(session, {"action": "page"})
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": step})
+    assert not _diffed(result) and '[2] link "Hotel Sol"' in result.content
+
+
+async def test_a_page_at_another_address_comes_in_full():
+    host = FakeHost(pages=[HOTELS, HOTELS, hotels(url="https://hotels.example/results?page=2")])
+    session = make_session(host)
+    await browser_tool.handle_browser(session, {"action": "page"})
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "click", "element": 6}})
+    assert not _diffed(result) and '[2] link "Hotel Sol"' in result.content
+
+
+async def test_a_tab_switch_shows_the_full_page():
+    host = FakeHost(pages=[HOTELS])
+    host.tabs.append({"id": "t2", "url": HOTELS["url"], "title": "Results", "active": False})
+    session = make_session(host)
+    await browser_tool.handle_browser(session, {"action": "page"})
+    result = await browser_tool.handle_browser(session, {"action": "switch_tab", "tab": "t2"})
+    assert not _diffed(result) and '[2] link "Hotel Sol"' in result.content
+
+
+async def test_a_page_whose_full_read_left_the_history_comes_in_full():
+    host = FakeHost(pages=[HOTELS, HOTELS, hotels({"id": 4, "role": "button", "name": "Sort: rating"})])
+    session = make_session(host)
+    await browser_tool.handle_browser(session, {"action": "page"})
+    # Compaction swapped the history: the full page the model read is gone.
+    session.history_generation = 1
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "click", "element": 4}})
+    assert not _diffed(result) and '[2] link "Hotel Sol"' in result.content
+
+
+async def test_a_run_answers_with_changes_since_the_last_full_page(fake_jev):
+    sorted_page = hotels({"id": 4, "role": "button", "name": "Sort: rating"})
+    host = FakeHost(pages=[HOTELS, HOTELS, sorted_page])
+    session = make_session(host)
+    await browser_tool.handle_browser(session, {"action": "page"})
+    fake_jev.queue += [jev_answers("click", target="e4"), jev_answers("done")]
+    result = await browser_tool.handle_browser(session, {"action": "run", "goal": "sort by rating"})
+    assert "Jev reports the goal is done" in result.content
+    assert _diffed(result) and '[4] button "Sort: rating" (was "Sort: price")' in result.content
+
+
+async def test_a_run_that_goes_back_answers_with_the_full_page(fake_jev):
+    host = FakeHost(pages=[HOTELS, HOTELS, hotels({"id": 4, "role": "button", "name": "Sort: rating"})])
+    session = make_session(host)
+    await browser_tool.handle_browser(session, {"action": "page"})
+    fake_jev.queue += [jev_answers("back"), jev_answers("done")]
+    result = await browser_tool.handle_browser(session, {"action": "run", "goal": "go back to the results"})
+    assert host.posted("/action") == [{"action": "back", "include_page": True}]
+    assert not _diffed(result) and '[2] link "Hotel Sol"' in result.content
+
+
+
+async def test_the_page_after_a_hand_over_comes_in_full(fake_jev, done_in_the_browser):
+    host = FakeHost(pages=[HOTELS])
+    host.done_after_hand_over = True
+    session = make_session(host, elicitor=FakeElicitor())
+    await browser_tool.handle_browser(session, {"action": "page"})
+    fake_jev.queue.append(jev_answers("", signed_in=0.1))
+    result = await browser_tool.handle_browser(session, {"action": "hand_to_user", "reason": "Pick your dates"})
+    assert "The user finished in the browser." in result.content
+    assert not _diffed(result) and '[2] link "Hotel Sol"' in result.content
