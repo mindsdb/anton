@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import urlparse
 
 import pytest
 
@@ -386,8 +387,8 @@ def test_a_static_page_reaching_another_host_is_blocked_like_the_preview(tmp_pat
     )
     findings = lint_html(page, cell_sandbox=None)
     blocked = [f.detail for f in findings if f.kind == "blocked_request"]
-    assert any("query1.finance.yahoo.com" in d for d in blocked)
-    assert any("stream.example.com" in d for d in blocked)
+    hosts = {urlparse(d).hostname for d in blocked}
+    assert {"query1.finance.yahoo.com", "stream.example.com"} <= hosts
     assert not any(d.startswith("data:") for d in blocked)
 
 

@@ -161,13 +161,12 @@ def test_legacy_minds_configuration_never_reaches_a_cloud_prompt(tmp_path, monke
     assert "legacy-datasource" not in context
 
 
-def _datasource_request(base_url="https://minds.internal/v1", api_key="mdb_turn.secret"):
-    return TurnRequestV1.from_json(
-        '{"protocol_version":1,"conversation_id":"conv_1","correlation_id":"corr_1",'
-        f'"input":"hello","llm":{{"api_key":"{api_key}","provider":"minds-cloud",'
-        f'"base_url":"{base_url}"}},"datasource":{{"protocol_version":1,'
-        '"connections":[{"connection_id":7,"credential_version":3}]}}'
-    )
+def _datasource_request(base_url="https://minds.internal/v1", turn_llm_key="mdb_turn.placeholder"):
+    return TurnRequestV1.from_json(json.dumps({
+        "protocol_version": 1, "conversation_id": "conv_1", "correlation_id": "corr_1", "input": "hello",
+        "llm": {"api_key": turn_llm_key, "provider": "minds-cloud", "base_url": base_url},
+        "datasource": {"protocol_version": 1, "connections": [{"connection_id": 7, "credential_version": 3}]},
+    }))
 
 
 @pytest.mark.parametrize(
@@ -215,7 +214,7 @@ def test_a_datasource_turn_without_a_turn_key_fails(tmp_path, monkeypatch):
     monkeypatch.setenv("ANTON_OPENAI_BASE_URL", "https://minds.internal/v1")
     monkeypatch.delenv("ANTON_OPENAI_API_KEY", raising=False)
     with pytest.raises(ValueError, match="cannot carry datasource reads"):
-        build_cloud_chat_session(_datasource_request(api_key=""))
+        build_cloud_chat_session(_datasource_request(turn_llm_key=""))
 
 
 def test_scratchpad_uses_local_factory_and_is_workspace_bound(tmp_path, monkeypatch):

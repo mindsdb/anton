@@ -780,7 +780,7 @@ def test_fullstack_absolute_fetch_error_points_at_api():
 def test_an_allowed_fetch_does_not_hide_a_disallowed_one():
     html = _page(f"fetch('{_JSDELIVR_FILE}');\nfetch('https://example.com/data.json');")
     [err] = _absolute_fetch_errors(html)
-    assert "example.com" in err
+    assert "https://example.com/data.json" in err
 
 
 def test_a_jsdelivr_fetch_is_not_compared_with_the_api_contract():
