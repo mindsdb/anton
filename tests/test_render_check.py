@@ -1588,12 +1588,13 @@ async def test_an_unverified_page_lets_the_agent_fix_what_the_check_still_found(
     assert "otherwise act only on problems the user actually reports" in instruction
 
 
-@pytest.mark.parametrize("skipped", [
-    "browser load of the page: no headless browser configured (ANTON_HTML_LINT_BROWSER unset)",
-    "no headless browser configured (ANTON_HTML_LINT_BROWSER unset)",
+@pytest.mark.parametrize("prefix", [
+    "browser load of the page: ",
+    "browser load of static/index.html via the running backend: ",
+    "",
 ])
 async def test_a_page_on_a_deployment_with_no_browser_check_is_not_called_unverified(
-    tmp_path, monkeypatch, skipped
+    tmp_path, monkeypatch, prefix
 ):
     """With no render-check service and no browser (the cloud pod) every page
     is unchecked, so telling the user each one may not display correctly is a
@@ -1602,6 +1603,8 @@ async def test_a_page_on_a_deployment_with_no_browser_check_is_not_called_unveri
     still never calls the page tested."""
     monkeypatch.delenv("ANTON_RENDER_CHECK_URL", raising=False)
     monkeypatch.delenv("ANTON_HTML_LINT_BROWSER", raising=False)
+    # The generator's own reason, so a changed wording there cannot slip past the filter.
+    skipped = prefix + verifiers.browser_check_skip_reason(sandboxed=False)
     _, out = await _handler_result(tmp_path, monkeypatch, {
         "status": "generated", "files_written": ["index.html"], "warnings": [],
         "checks_skipped": [skipped, "deck fit: the page could not be rewritten"],
@@ -1613,6 +1616,7 @@ async def test_a_page_on_a_deployment_with_no_browser_check_is_not_called_unveri
     assert "Do not tell the user the page is unverified or may not display correctly" in instruction
     assert "never say it works, was tested or renders correctly" in instruction
     assert payload["checks_skipped"] == ["deck fit: the page could not be rewritten"]
+    assert "headless browser" not in instruction
 
 
 async def test_a_configured_browser_that_failed_still_makes_the_agent_say_unverified(tmp_path, monkeypatch):

@@ -2204,7 +2204,7 @@ _PUBLISHED_APP_REPORTING = (
 # browser or not.
 _GENERATED_REPORTING = _URL_REPORTING + (
     "`checks_skipped` lists verifier checks that "
-    "could not run (for example, no headless browser to load the page) "
+    "could not run (for example, a check that ran out of time) "
     "and `warnings` what the verifier flagged without failing the step: "
     "when either is non-empty, tell the user in one sentence what was "
     "not checked or flagged — never present a skipped check as passed."
