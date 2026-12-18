@@ -833,7 +833,10 @@ def _refused(exc: ComputerError) -> ToolOutcome:
             ),
             ok=False, reason="computer_unreachable",
         )
-    if exc.status in (401, 403) and code not in ("refused_chord", "self_target"):
+    # Only the bridge's own auth answers mean the key: 403 also carries
+    # permission_missing, refused_chord and self_target, which are not about
+    # the key and have their own advice below.
+    if exc.status in (401, 403) and code in ("unauthorized", "forbidden", "http_error"):
         return ToolOutcome(
             content="The computer bridge refused this session's key. It works again from the user's next message; tell them.",
             ok=False, reason="computer_unauthorized",

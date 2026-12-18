@@ -839,3 +839,20 @@ def test_the_session_records_the_users_text_when_a_turn_starts():
 
     source = inspect.getsource(ChatSession._turn_stream_inner)
     assert "self._turn_user_text = " in source
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "reason"),
+    [
+        (403, "permission_missing", "computer_permission_missing"),
+        (403, "refused_chord", "computer_error"),
+        (403, "self_target", "computer_error"),
+        (401, "unauthorized", "computer_unauthorized"),
+        (403, "forbidden", "computer_unauthorized"),
+    ],
+)
+def test_a_403_is_only_about_the_key_when_the_bridge_says_so(status, code, reason):
+    # The bridge answers 403 for permission_missing too: macOS without Screen
+    # Recording must not read as "the bridge refused this session's key".
+    outcome = computer_tool._refused(ComputerError(status, code, "msg"))
+    assert outcome.reason == reason
