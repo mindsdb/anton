@@ -26,6 +26,7 @@ import uuid
 from pydantic import BaseModel, Field, field_validator
 
 from anton.core.artifacts.geography import GeographyRequirement
+from anton.core.artifacts.preview_policy import DEFAULT as DEFAULT_PREVIEW_POLICY, PreviewPolicy
 from anton.core.backends.base import Cell, ScratchpadRuntimeFactory
 from anton.core.backends.local import local_scratchpad_runtime_factory
 from anton.core.backends.sandbox import CellSandbox, cell_sandbox_of
@@ -2074,6 +2075,10 @@ class ChatSessionConfig:
     # unclear. Untrusted like `surface`: an unsupported value is dropped with a
     # warning, and None leaves the prompt exactly as it was.
     ui_locale: str | None = None
+    # The hosts a web artifact may load from, which the host owns
+    # (`anton.core.artifacts.preview_policy`). None, or anything that is not a
+    # PreviewPolicy, keeps the built-in default.
+    preview_policy: PreviewPolicy | None = None
     # Trusted deployment facts supplied by the host. Omitted by desktop, hosted
     # web and CLI callers, whose identity and memory prompts stay unchanged.
     deployment_identity: DeploymentIdentity | None = None
@@ -2471,6 +2476,9 @@ class ChatSession:
         self.live_tool_peek = config.live_tool_peek
         self.tool_messages = config.tool_messages
         self.inline_visuals = config.inline_visuals is True
+        self.preview_policy = (
+            config.preview_policy if isinstance(config.preview_policy, PreviewPolicy) else DEFAULT_PREVIEW_POLICY
+        )
         self._user_id = _validated_account_id(config.user_id)
         self._organization_id = _validated_account_id(config.organization_id)
         # Per-turn token cost books (ENG-1288). Created and armed at each

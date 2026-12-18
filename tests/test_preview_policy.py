@@ -169,3 +169,11 @@ def test_a_data_service_that_only_starts_like_an_allowed_host_is_caught(url):
     from anton.core.artifacts.live_data_guidance import data_service_in_page
 
     assert data_service_in_page(f"<script>fetch('{url}')</script>") == url
+
+
+def test_a_session_keeps_the_policy_its_host_set_and_the_default_otherwise(make_session):
+    policy = parse_preview_policy(_SENT)
+
+    assert make_session(preview_policy=policy).preview_policy is policy
+    assert make_session().preview_policy is DEFAULT
+    assert make_session(preview_policy=_SENT).preview_policy is DEFAULT
