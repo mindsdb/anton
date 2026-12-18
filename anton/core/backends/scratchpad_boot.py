@@ -1826,18 +1826,130 @@ import threading
 
 from anton.core.backends.wire import (
     HEARTBEAT_MARKER,
+    LAST_OUTPUT_NAME,
     MAX_OUTPUT,
     TAIL_OUTPUT,
-    truncation_note,
+    WHOLE_OUTPUT_MAX,
+    cut_output,
     PROGRESS_MARKER,
     STDOUT_CHUNK_MARKER,
     STDOUT_SCRUB_MARGIN,
 )
 
+
+_saved_output: str | None = None
+
+
+def _holds_saved_output() -> bool:
+    """Whether `LAST_OUTPUT_NAME` is the output saved there, not a value the agent's code set."""
+    return _saved_output is not None and namespace.get(LAST_OUTPUT_NAME) is _saved_output
+
+
+def _save_last_output(text: str) -> bool:
+    """Bind `text` to `LAST_OUTPUT_NAME` for later cells; False when the agent has its own value there."""
+    global _saved_output
+    if LAST_OUTPUT_NAME in namespace and not _holds_saved_output():
+        return False
+    _saved_output = namespace[LAST_OUTPUT_NAME] = text
+    return True
+
+
 # All _real_stdout writes go through this lock: the heartbeat thread writes
 # concurrently with the main thread's progress()/result emission, and a torn
 # line would corrupt the parent's line-oriented protocol.
 _wire_lock = threading.Lock()
+
+class _CellStream(io.StringIO):
+    """A cell's stdout or stderr. Each write first takes in what programs have
+    already printed, so the cell's own output and theirs keep their order."""
+
+    take_in = None
+
+    def write(self, text):
+        if self.take_in is not None:
+            self.take_in()
+        return super().write(text)
+
+
+def _capture_fd(fd: int, buf: _CellStream):
+    """Point `fd` at a new pipe a thread reads into `buf`. Returns a function
+    that ends the capture: what is written after it is read and dropped."""
+    import codecs
+
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(read_fd, False)
+    os.dup2(write_fd, fd)
+    os.close(write_fd)
+    target = [buf]
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    lock = threading.RLock()
+    pad_pid = os.getpid()
+    closed = [False]
+
+    def read_waiting() -> bool:
+        """Copy what is in the pipe now, up to one pipe's worth. False at its end."""
+        taken = 0
+        while taken < 65536:
+            try:
+                data = os.read(read_fd, 65536)
+            except BlockingIOError:
+                return True
+            except OSError:
+                data = b""
+            if target[0] is not None:
+                io.StringIO.write(target[0], decoder.decode(data, not data))
+            if not data:
+                return False
+            taken += len(data)
+        return True
+
+    def take_in() -> None:
+        # A forked child has a copy of this, and must not read the pad's pipe.
+        if os.getpid() == pad_pid:
+            with lock:
+                if not closed[0]:
+                    read_waiting()
+
+    def pump() -> None:
+        ready = select.poll()
+        ready.register(read_fd, select.POLLIN)
+        more = True
+        while more:
+            ready.poll()
+            with lock:
+                more = read_waiting()
+                if not more:
+                    closed[0] = True
+                    os.close(read_fd)
+
+    thread = threading.Thread(target=pump, daemon=True)
+    thread.start()
+    buf.take_in = take_in
+
+    def end(deadline: float) -> None:
+        # The pad's end of the pipe closes here. The thread then reads to the
+        # end, unless a program the cell left running still holds the pipe.
+        os.dup2(_null_out, fd)
+        thread.join(max(0.0, deadline - time.monotonic()))
+        buf.take_in = None
+        target[0] = None
+
+    return end
+
+
+# A program a cell starts with no capture writes to the pad's fd 1 and fd 2.
+# The host drops such lines from its pipe, so while a cell runs they go to
+# its output, and the host's pipe moves to a descriptor no child inherits.
+_capture_fds = sys.platform != "win32"
+if _capture_fds:
+    import select
+    import time
+
+    sys.stdout.flush()
+    _real_stdout = open(os.dup(sys.stdout.fileno()), "w", buffering=1 if sys.stdout.line_buffering else -1,
+                        encoding=sys.stdout.encoding, errors=sys.stdout.errors, newline="\n")
+    sys.stdout = sys.__stdout__ = _real_stdout
+    _null_out = os.open(os.devnull, os.O_WRONLY)
 
 # Env override exists for tests only; <= 0 disables the heartbeat entirely
 # (restoring pre-heartbeat watchdog behavior). Same guard as SESSION_MAX_BYTES:
@@ -2237,8 +2349,8 @@ while True:
         _hb_thread.start()
     try:
         _cwd_before = os.getcwd()
-        out_buf = io.StringIO()
-        err_buf = io.StringIO()
+        out_buf = _CellStream()
+        err_buf = _CellStream()
         log_buf = io.StringIO()
         # Reset "shipped" BEFORE re-pointing "buf": the heartbeat thread may
         # read between the two assignments, and the worst case must be a
@@ -2268,6 +2380,12 @@ while True:
 
         sys.stdout = out_buf
         sys.stderr = err_buf
+        _fd_ends = []
+        if _capture_fds:
+            try:
+                _fd_ends = [_capture_fd(1, out_buf), _capture_fd(2, err_buf)]
+            except OSError:
+                pass
         try:
             compiled = compile(code, CELL_FILENAME, "exec")
             exec(compiled, namespace)
@@ -2284,6 +2402,9 @@ while True:
             error = traceback.format_exc()
             stopped_at = cell_stopped_at(_exc.__traceback__, compiled)
         finally:
+            _fd_deadline = time.monotonic() + 0.5 if _fd_ends else 0.0
+            for _end in _fd_ends:
+                _end(_fd_deadline)
             sys.stdout = _real_stdout
             sys.stderr = sys.__stderr__
             _cell_log_handler.buf = None
@@ -2299,10 +2420,18 @@ while True:
                 "or ranking them.\n" + stdout_full
             )
         stdout_val = stdout_full
-        if len(stdout_val) > MAX_OUTPUT:
-            stdout_val = (
-                stdout_val[:MAX_OUTPUT]
-                + truncation_note(len(stdout_val))
+        last_output_saved = False
+        if len(stdout_full) > WHOLE_OUTPUT_MAX:
+            last_output_saved = _save_last_output(stdout_full)
+            # For readers other than LocalScratchpadRuntime. They scrub after
+            # this cut, so only the start is kept: a cut start of the end could
+            # open with the rest of a secret.
+            stdout_val = cut_output(
+                stdout_full[:MAX_OUTPUT],
+                "",
+                omitted=len(stdout_full) - MAX_OUTPUT,
+                rest=(MAX_OUTPUT, min(2 * MAX_OUTPUT, len(stdout_full))) if last_output_saved else None,
+                partial=len(stdout_full) > 2 * MAX_OUTPUT,
             )
 
         # Warn-only chdir visibility (ENG-578 fix #5): a cell's os.chdir
@@ -2326,7 +2455,13 @@ while True:
 
         # Persist session after each cell. Keep the return value: a swallowed failure here
         # is exactly how ENG-1124 stayed invisible for two months.
-        _session_dump_note = _dump_namespace(namespace)
+        # Out of the namespace meanwhile: dill stores a function with all its globals.
+        _kept_output = namespace.pop(LAST_OUTPUT_NAME) if _holds_saved_output() else None
+        try:
+            _session_dump_note = _dump_namespace(namespace)
+        finally:
+            if _kept_output is not None:
+                namespace[LAST_OUTPUT_NAME] = _kept_output
         if _session_dump_note:
             _session_notes.append(_session_dump_note)
 
@@ -2346,17 +2481,22 @@ while True:
             _hb_thread.join(timeout=2)
         _cell_out["buf"] = None
 
+    stderr_full = err_buf.getvalue()
     result = {
         "stdout": stdout_val,
-        "stderr": err_buf.getvalue(),
+        # One result line has to fit the host's read, so only the end of a long stderr goes.
+        "stderr": stderr_full[-MAX_OUTPUT:],
         "logs": logs_val,
         "error": error,
         "stopped_at": stopped_at,
         "explainability_queries": list(namespace.get(EXPLAINABILITY_QUERIES_NAME, [])),
     }
-    if len(stdout_full) > MAX_OUTPUT:
+    if len(stderr_full) > MAX_OUTPUT:
+        result["stderr_total"] = len(stderr_full)
+    if len(stdout_full) > WHOLE_OUTPUT_MAX:
         # For LocalScratchpadRuntime, which scrubs before it cuts. Only for cut
         # output: every reader of this result gets it, and "stdout" is unchanged.
+        result["last_output_saved"] = last_output_saved
         result["stdout_head"] = stdout_full[: MAX_OUTPUT + STDOUT_SCRUB_MARGIN]
         result["stdout_tail"] = stdout_full[-(TAIL_OUTPUT + STDOUT_SCRUB_MARGIN) :]
         result["stdout_total"] = len(stdout_full)

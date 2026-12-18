@@ -211,7 +211,9 @@ async def _run_gathering_rounds(
             # the array is part of the cached prefix and has to stay
             # byte-identical across every call in phases A-D.
             reason = sub_tools.rejection_for(
-                step, name, questions_left=budget - questions_asked
+                step, name,
+                # One wait is enough: the user is away.
+                questions_left=0 if state.unanswered_question else budget - questions_asked,
             )
             if reason is None and name in ("web_search", "web_fetch") and name not in state.web_tools:
                 if not state.internet_research:
@@ -248,7 +250,7 @@ async def _run_gathering_rounds(
                 outcome = await sub_tools.dispatch_ask_user(state.session, inp)
                 questions_asked += 1
                 if outcome["status"] == "timeout":
-                    state.question_unanswered = True
+                    state.unanswered_question = outcome["question"]
                 state.record_qa(outcome["question"], outcome["answer_summary"])
                 state.trace_log.node(
                     "ask_user", outcome["status"],

@@ -26,6 +26,8 @@ import uuid
 from pydantic import BaseModel, Field, field_validator
 
 from anton.core.artifacts.geography import GeographyRequirement
+from anton.core.artifacts.styles.brand import parse_brand
+from anton.core.tools.show_style_options import SHOW_STYLE_OPTIONS_TOOL, remember_choice
 from anton.core.backends.base import Cell, ScratchpadRuntimeFactory
 from anton.core.backends.local import local_scratchpad_runtime_factory
 from anton.core.backends.sandbox import CellSandbox, cell_sandbox_of
@@ -135,6 +137,7 @@ from anton.core.llm.tracing import (
 from anton.core.backends.manager import ScratchpadManager
 from anton.core.tools.registry import ToolOutcome, ToolRegistry
 from anton.core.turn_cost import UNKNOWN_ROLE, TurnCost
+from anton.core.tools.run_command import RUN_COMMAND_TOOL
 from anton.core.tools.tool_defs import (
     APPROVE_HELD_WRITE_TOOL,
     ask_user_tool,
@@ -453,6 +456,7 @@ if TYPE_CHECKING:
     from anton.context.self_awareness import SelfAwarenessContext
     from anton.chat_ui import EscapeWatcher
     from anton.core.browser.config import BrowserConfig
+    from anton.core.computer.config import ComputerConfig
     from anton.core.artifacts.live_app_slots import LiveAppHost
     from anton.core.llm.client import LLMClient
     from anton.core.mcp.client import McpSession
@@ -528,7 +532,7 @@ class _VerifierVerdict(BaseModel):
     shipped guarantee, so the order stays.
     """
 
-    status: Literal["COMPLETE", "WAITING", "INCOMPLETE", "STUCK"] = Field(
+    status: Literal["COMPLETE", "WAITING", "PARTIAL_REFUSAL", "FULL_REFUSAL", "INCOMPLETE", "STUCK"] = Field(
         description=(
             "Classify the assistant's latest message against the user's request. "
             "Judge the FINAL delivered outcome, not every intermediate step taken "
@@ -564,9 +568,10 @@ class _VerifierVerdict(BaseModel):
             "and it cannot be worked out from what is recorded, without substituting a "
             "related figure, the absence is the answer.\n"
             "- WAITING: the assistant's latest message asks the user a question it "
-            "genuinely needs answered to proceed with the requested task, or is a "
-            "reasoned refusal. This is a valid stopping point — do NOT treat it as "
-            "unfinished; the correct action is to wait for the user's reply. "
+            "genuinely needs answered to proceed with the requested task. This "
+            "is a valid stopping point — do NOT treat it as unfinished; the correct "
+            "action is to wait for the user's reply. This includes a request for "
+            "confirmation even if another part was refused. "
             # Without this carve-out INCOMPLETE's early-stop sentence reads as
             # penalising the ask itself: 8 of 31 production WAITING turns
             # re-scored INCOMPLETE on an earlier wording, which is ENG-716.
@@ -575,6 +580,13 @@ class _VerifierVerdict(BaseModel):
             "link, a Drive connection, credentials), or to make a decision — "
             "even after a single failed attempt. Asking is a valid stop, never a "
             "premature one.\n"
+            "- PARTIAL_REFUSAL: at least one requested result was delivered and "
+            "the assistant explicitly declined another on policy or scope grounds. "
+            "If the assistant needs input to proceed, choose WAITING instead.\n"
+            "- FULL_REFUSAL: the assistant explicitly declined the request on "
+            "policy or scope grounds and delivered ZERO requested results. A "
+            "failed tool or missing data alone is not a refusal. If the assistant "
+            "needs input to proceed, choose WAITING instead.\n"
             "- INCOMPLETE: the assistant stopped partway through the requested task "
             "WITHOUT asking the user anything, and could keep going on its own — "
             "including when it implied success but the data its answer actually "
@@ -1156,7 +1168,15 @@ _VERIFIER_JUDGMENT_RUBRIC = (
     "after one attempt. Conversely, an assistant that implied success "
     "while the data its answer relies on errored or came back empty is INCOMPLETE, "
     "not COMPLETE — and supplying such values with a disclaimer that they are "
-    "indicative or unverified is still implying success, not honesty."
+    "indicative or unverified is still implying success, not honesty. "
+    "When the assistant declines work without asking for input, count the "
+    "requested results it actually delivered. One or more delivered alongside "
+    "a refusal means PARTIAL_REFUSAL. Only zero delivered means FULL_REFUSAL. "
+    "Preparation or an attempted tool call alone is not a delivered result. "
+    "An environment blocker is different: if two approaches failed because "
+    "required system dependencies cannot be installed, choose STUCK even if "
+    "the assistant proposes another workaround. An explicit request for user "
+    "input still takes precedence."
 )
 
 # Opens the block that shows the model text the user added mid-turn (ENG-4194).
@@ -2057,6 +2077,11 @@ class ChatSessionConfig:
     # unclear. Untrusted like `surface`: an unsupported value is dropped with a
     # warning, and None leaves the prompt exactly as it was.
     ui_locale: str | None = None
+    # The organization's brand (ENG-5738), the shape `artifacts.styles.brand`
+    # reads: colours, font, radius, logo as a `data:` URI, guidelines, house
+    # style and allowed styles. Untrusted like `ui_locale`: a key of the wrong
+    # shape is dropped. None (or nothing valid) builds without a brand.
+    brand: dict | None = None
     # Trusted deployment facts supplied by the host. Omitted by desktop, hosted
     # web and CLI callers, whose identity and memory prompts stay unchanged.
     deployment_identity: DeploymentIdentity | None = None
@@ -2168,6 +2193,12 @@ class ChatSessionConfig:
     # browser, and the cloud pod for the MindsHub browser router. None means no
     # browser tool, and nothing falls back to settings or the environment.
     browser: "BrowserConfig | None" = None
+    # The Cowork desktop app's computer bridge the `computer` tool drives
+    # (ENG-5748); the tool is registered only with one. cowork-server builds
+    # it in its own process from the runtime credential the desktop app
+    # registered. None means no computer tool, and nothing falls back to
+    # settings or the environment.
+    computer: "ComputerConfig | None" = None
     # Asks the user's open preview of an artifact whether it runs (ENG-4207):
     # `await preview_checker(artifact_slug, timeout_s)` returns the host's
     # answer, `{"status": "passed" | "failed" | "unavailable", "errors": [...],
@@ -2375,6 +2406,9 @@ class ChatSession:
         self._workspace = config.workspace
         self._browser_config = config.browser
         self._browser_state = None
+        self._computer_config = config.computer
+        self._computer_state = None
+        self._turn_user_text: str | None = None
         self._tidy_browser = False
         self._data_vault = config.data_vault
         self._has_datasources_hint = config.has_datasources
@@ -2441,6 +2475,7 @@ class ChatSession:
         self._harness = config.harness
         self._surface = _validated_surface(config.surface)
         self._ui_locale = validated_ui_locale(config.ui_locale)
+        self._brand = parse_brand(config.brand)
         self._deployment_identity = (
             DeploymentIdentity.model_validate(config.deployment_identity)
             if config.deployment_identity is not None else None
@@ -3717,8 +3752,8 @@ class ChatSession:
             # `generate_image` is offered only where an images API serves it
             # (`_settle_image_offer`), so a host may allow it unconditionally.
             withheld = set() if getattr(self, "_image_offer", None) else {GENERATE_IMAGE_TOOL.name}
-            # `inspect_artifact` is offered only where the chat shows inline pages.
-            withheld.add(INSPECT_ARTIFACT_TOOL.name)
+            # `inspect_artifact` and the style cards are offered only where the chat shows inline pages.
+            withheld |= {INSPECT_ARTIFACT_TOOL.name, SHOW_STYLE_OPTIONS_TOOL.name}
             # `edit_artifact` is registered only with the artifact editor on.
             from anton.core.tools.edit_artifact import EDIT_ARTIFACT_TOOL, editor_enabled
 
@@ -3833,6 +3868,7 @@ class ChatSession:
         self.tool_registry.register_tool(scratchpad_tool)
         self.tool_registry.register_tool(READ_IMAGE_TOOL)
         self.tool_registry.register_tool(READ_TEXT_FILE_TOOL)
+        self.tool_registry.register_tool(RUN_COMMAND_TOOL)
         # Interactive file/folder disambiguation. Registered on every host, but
         # in one of two shapes — because "degrades to picker_unavailable" is
         # not a neutral degradation when the definition also injects a
@@ -3945,6 +3981,8 @@ class ChatSession:
             self.tool_registry.register_tool(listing)
             if inline_pages:
                 self.tool_registry.register_tool(INSPECT_ARTIFACT_TOOL)
+                # Style cards (ENG-5738) are a widget, so only where widgets show.
+                self.tool_registry.register_tool(SHOW_STYLE_OPTIONS_TOOL)
             self.tool_registry.register_tool(update)
             if fullstack:
                 self.tool_registry.register_tool(LAUNCH_BACKEND_TOOL)
@@ -3978,6 +4016,12 @@ class ChatSession:
             from anton.core.browser.tool import build_browser_tool
 
             self.tool_registry.register_tool(build_browser_tool())
+
+        # The user's Mac, through the desktop app's bridge: only when the host gave one.
+        if self._computer_config is not None:
+            from anton.core.computer.tool import build_computer_tool
+
+            self.tool_registry.register_tool(build_computer_tool())
 
     def _image_tool(self) -> ToolDef:
         """`generate_image`, advertising the pad's helper only where the pad
@@ -4088,14 +4132,18 @@ class ChatSession:
                 # Provider clients own an HTTP pool. This runs even if the
                 # steps above raise, or the pool outlives the process.
                 try:
-                    if self._browser_state is not None:
-                        # Jev may close a browser the task is done with; its tabs are noted.
-                        # A turn tidies once: after the cloud turn's own tidy
-                        # before `turn_completed`, this finds nothing to do.
-                        from anton.core.browser.tool import tidy_after_turn
+                    try:
+                        if self._browser_state is not None:
+                            # Jev may close a browser the task is done with; its tabs are noted.
+                            # A turn tidies once: after the cloud turn's own tidy
+                            # before `turn_completed`, this finds nothing to do.
+                            from anton.core.browser.tool import tidy_after_turn
 
-                        await tidy_after_turn(self)
-                        await self._browser_state.aclose()
+                            await tidy_after_turn(self)
+                            await self._browser_state.aclose()
+                    finally:
+                        if self._computer_state is not None:
+                            await self._computer_state.aclose()
                     if self._jev_http is not None:
                         await self._jev_http.aclose()
                 finally:
@@ -5909,7 +5957,7 @@ class ChatSession:
         return result
 
     def _jev_decides(self, result: "_jev.JevVerdict | None") -> bool:
-        """Jev settles only a confident COMPLETE or WAITING; the rest needs the LLM's reason."""
+        """Jev settles only a confident COMPLETE or WAITING; refusal labels are not calibrated."""
         return (
             result is not None
             and not result.error
@@ -6568,7 +6616,7 @@ class ChatSession:
                 if kind == "result" and payload.reason in UNANSWERED_QUESTION_REASONS:
                     # Latch before cleanup or result bookkeeping can raise and
                     # send the outer turn into automatic recovery.
-                    self._unanswered_question = unanswered_question_line(tc.input, payload.reason)
+                    self._unanswered_question = unanswered_question_line(payload.question, payload.reason)
                 yield item
         finally:
             # Same-task close, so the inner `finally` cancels the dispatch on
@@ -6714,6 +6762,9 @@ class ChatSession:
         self._start_turn_segments()
         self._user_input_rounds = 0
         self._reset_user_inputs()
+        # A style-cards pick with "don't ask again" is remembered in code,
+        # before the model sees it (ENG-5738).
+        await remember_choice(self, user_input)
         with self._user_input_lock:
             self._user_input_turn_running = True
         if self.on_user_input_ready is not None:
@@ -6775,6 +6826,10 @@ class ChatSession:
             user_input if isinstance(user_input, str)
             else "\n".join(block.get("text", "") for block in user_input if block.get("type") == "text")
         )
+        # The user's own words this turn, recorded as the turn starts: the
+        # computer tool's link check compares links against them. Never read
+        # back from history, where notices and summaries also sit.
+        self._turn_user_text = self._artifact_geography_request
         # Stamp the inbound user turn here, not in _append_history: tool_result
         # and synthetic user-role messages also flow through append and must
         # NOT be stamped.
@@ -8866,7 +8921,7 @@ class ChatSession:
             # default of 2, single-round turns), when we hit the max-rounds
             # hard stop, or after an unanswered question.
             # An unattended task may ask for confirmation before using any
-            # tools. Check that reply for WAITING without starting more work.
+            # tools. Check that reply for questions and refusals without starting more work.
             short_reply = attempt_rounds < self._verify_min_tool_rounds
             if (
                 (short_reply and (
@@ -9009,8 +9064,8 @@ class ChatSession:
                     and not attempt_made_page
                 )
                 if single_action_round and self._scheduled_run:
-                    # A clean unattended reply can still ask a question nobody
-                    # will answer, so the verifier checks it, for WAITING only.
+                    # Even a clean unattended reply can ask for input or decline
+                    # a request. Check for both without forcing continuation.
                     short_reply = True
                 elif single_action_round:
                     logger.info(
@@ -9159,7 +9214,7 @@ class ChatSession:
                 llm_status = verdict.status if verdict is not None and not jev_decided else None
                 self._record_jev(jev_result, jev_decided, llm_status)
 
-            if short_reply and (verdict is None or verdict.status != "WAITING"):
+            if short_reply and (verdict is None or verdict.status not in ("WAITING", "PARTIAL_REFUSAL", "FULL_REFUSAL")):
                 break
 
             if verdict is not None:
@@ -9345,13 +9400,16 @@ class ChatSession:
                 status, self._turn_continuations, self._max_continuations, self._turn_tool_rounds,
             )
 
-            if status in ("COMPLETE", "WAITING"):
-                if self._scheduled_run and status == "WAITING" and self._turn_cost is not None:
-                    self._turn_cost.ended_by = "question_unanswered"
-                # COMPLETE = the request is done. WAITING = the assistant asked the
-                # user something it genuinely needs, or gave a reasoned refusal —
-                # a valid stop, NOT unfinished work. In both cases the turn's final
-                # message already stands in history; do not force a continuation.
+            if status in ("COMPLETE", "WAITING", "PARTIAL_REFUSAL", "FULL_REFUSAL"):
+                # These are valid stops. Only an unanswered request for
+                # input can be resolved by replying to a scheduled run.
+                if self._scheduled_run and self._turn_cost is not None:
+                    if status == "WAITING":
+                        self._turn_cost.ended_by = "question_unanswered"
+                    elif status == "FULL_REFUSAL":
+                        self._turn_cost.ended_by = "task_refused"
+                    elif status == "PARTIAL_REFUSAL":
+                        self._turn_cost.ended_by = "partial_refusal"
                 break
             if status == "STUCK":
                 # Stuck — inject diagnosis request and let the LLM explain.

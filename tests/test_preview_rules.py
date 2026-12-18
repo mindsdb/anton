@@ -152,7 +152,7 @@ def test_the_generator_prompts_state_the_preview_policy():
     for prompt in _GENERATOR_PROMPTS:
         flat = " ".join(prompt.split())
         assert "no `eval` or `new Function`, and no web workers" in flat
-        assert "no external stylesheet or web font, no external image or map tile" in flat
+        assert "no external stylesheet or web font but those under WEB FONTS, no external image or map tile" in flat
         assert "Leaflet, raster map tiles, MapLibre" in flat
         assert "so the page renders on every deployment" in flat
 
@@ -166,7 +166,7 @@ def test_the_generator_prompts_and_the_skill_state_one_network_rule():
     for prompt in _GENERATOR_PROMPTS:
         flat = " ".join(prompt.split())
         assert _NETWORK_RULE in flat
-        assert "besides data files from `https://cdn.jsdelivr.net/npm/<package>@<exact version>/...`" in flat
+        assert "besides the WEB FONTS stylesheets and data files from `https://cdn.jsdelivr.net/npm/<package>@<exact version>/...`" in flat
         assert "embedded in the page" not in flat
         assert "No absolute URL in any `fetch()` or `new EventSource()` call, quoted or in a template literal, except a data file from `https://cdn.jsdelivr.net/npm/`" in flat
         assert "relative paths only" not in flat

@@ -135,6 +135,8 @@ _SENTINEL_REASONS = {
     "scratchpad_missing_name": (TIER_SELF, "missing_name"),
     # No `action` and no `code`, or an action the tool does not have.
     "scratchpad_unknown_action": (TIER_SELF, "invalid_argument"),
+    # `run_command` with no command, or a cwd or timeout of the wrong type.
+    "run_command_bad_input": (TIER_SELF, "invalid_argument"),
     "missing_name": (TIER_SELF, "missing_argument"),
     "missing_slug": (TIER_SELF, "missing_argument"),
     "missing_description": (TIER_SELF, "missing_argument"),
@@ -361,6 +363,25 @@ _SENTINEL_REASONS = {
     # Any other error the browser reported, or an answer the tool couldn't
     # read; its code doesn't say whose fault.
     "browser_error": (TIER_UNCLASSIFIED, "unclassified"),
+    # The computer tool (the user's Mac, through the desktop app's bridge). A
+    # malformed action or line: the agent fixes it itself.
+    "computer_bad_input": (TIER_SELF, "invalid_argument"),
+    # The user stopped the run (Esc twice, or took the mouse or keyboard): their
+    # call, never a wall.
+    "computer_stopped": (TIER_SELF, "invalid_argument"),
+    # The bridge rejected the session's key: the desktop app restarted or the
+    # key rotated. Retrying cannot fix it (same as a 401).
+    "computer_unauthorized": (TIER_WALL, "auth_missing"),
+    # The bridge is starting, restarting or unreachable for a moment.
+    "computer_unavailable": (TIER_TRANSIENT, "service_unavailable"),
+    "computer_unreachable": (TIER_TRANSIENT, "service_unavailable"),
+    # macOS has not given the app Screen Recording or Accessibility permission,
+    # or no screenshot came back. Only the user can change that, but the cause is
+    # not certain, so it does not trip.
+    "computer_permission_missing": (TIER_UNCLASSIFIED, "unclassified"),
+    "computer_no_screen": (TIER_UNCLASSIFIED, "unclassified"),
+    # Any other error the bridge reported; its code doesn't say whose fault.
+    "computer_error": (TIER_UNCLASSIFIED, "unclassified"),
 }
 
 # Identifier extraction, per class. Kept narrow on purpose: a wrong identifier
