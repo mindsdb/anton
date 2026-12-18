@@ -1307,6 +1307,25 @@ async def test_a_click_whose_new_tab_cannot_be_read_or_activated_still_says_it_r
         assert "URL: " in result.content
 
 
+async def test_a_click_is_sent_when_the_tab_list_before_it_cannot_be_read():
+    host = FakeHost(pages=[PAGE, PAGE])
+    handler, tab_reads = host.handler, []
+
+    def flaky(request: httpx.Request) -> httpx.Response:
+        if request.url.path.removeprefix("/browser") == f"/sessions/{SID}/tabs" and request.method == "GET":
+            tab_reads.append(1)
+            if len(tab_reads) == 1:
+                return httpx.Response(502, json={"error": "browser_unavailable", "message": "the browser did not answer"})
+        return handler(request)
+
+    host.handler = flaky
+    session = make_session(host)
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "click", "element": 2}})
+    assert result.ok
+    assert result.content.startswith("Done: click [2].")
+    assert host.posted("/action") == [{"action": "click", "element": 2, "include_page": True}]
+
+
 async def test_a_click_that_opens_no_tab_stays_on_its_tab():
     host = FakeHost(pages=[PAGE, PAGE])
     session = make_session(host)
