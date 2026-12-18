@@ -75,11 +75,37 @@ def test_output_already_cut_reaches_the_model_as_it_is():
     assert format_cell_result(_cell(stdout)) == f"[output]\n{stdout}"
 
 
-def test_a_slice_of_the_saved_output_is_not_compacted():
-    line = "[" + ", ".join(f'{{"id": {i}}}' for i in range(1_000))[:9_000] + "\n"
+def test_a_long_json_line_below_the_limit_reaches_the_model_whole():
+    line = "[" + ", ".join(f'{{"id": {i}, "name": "customer {i:03d}"}}' for i in range(300)) + "]\n"
+    assert 6_000 < len(line) < WHOLE_OUTPUT_MAX
 
-    assert line in format_cell_result(_cell(line, code="print(last_output[6000:15000])"))
-    assert line not in format_cell_result(_cell(line))
+    assert format_cell_result(_cell(line)) == f"[output]\n{line}"
+
+
+async def test_every_record_of_a_one_line_json_reaches_the_model(pad):
+    """A record in the middle of the line may override one near its start."""
+    cell = await pad.execute(
+        "import json\n"
+        "notes = [{'id': i, 'text': f'Policy note {i:02d}: ' + 'general guidance ' * 6} for i in range(1, 61)]\n"
+        "notes[4]['text'] = 'Online orders can be returned within 30 days.'\n"
+        "notes[30]['text'] = 'Replaces note 5: online orders can be returned within 14 days.'\n"
+        "print(json.dumps(notes))"
+    )
+    assert 6_000 < len(cell.stdout) < WHOLE_OUTPUT_MAX
+
+    result = format_cell_result(cell)
+    assert "within 30 days" in result and "within 14 days" in result
+    assert TRUNCATION_PREFIX not in result
+
+
+async def test_a_one_line_json_over_the_limit_gets_the_general_cut(pad):
+    cell = await pad.execute(
+        "import json; print(json.dumps([{'id': i, 'name': f'customer {i:04d}'} for i in range(1_000)]))"
+    )
+
+    result = format_cell_result(cell)
+    assert TRUNCATION_PREFIX in result
+    assert "structured data omitted" not in result
 
 
 async def test_output_up_to_the_flexible_limit_is_shown_whole(pad):
