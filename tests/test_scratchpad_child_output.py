@@ -118,4 +118,7 @@ async def test_a_long_stderr_comes_back_as_its_end(tmp_path: Path):
     assert lines.stderr.endswith("warning: x\nlast") and "first" not in lines.stderr
     assert len(lines.stderr) < 11_000
     # With no line to cut at, none of it is safe to show.
-    assert one_line.stderr == "... (stderr withheld: it could not be scrubbed safely, 300000 chars total)"
+    assert one_line.stderr == (
+        "... (stderr withheld: its last characters hold too few line breaks to scrub safely, "
+        "as with very long lines; 300000 chars total)"
+    )

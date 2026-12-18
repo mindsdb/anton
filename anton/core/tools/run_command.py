@@ -45,10 +45,6 @@ def _anton_run_command():
             os.close(alive)
             watcher.wait()
 
-    def name_group():
-        # Runs in the new process, so the watcher knows its group however early the pad is killed.
-        os.write(alive, (str(os.getpid()) + "\\n").encode())
-
     def dismiss_when_empty():
         while True:
             try:
@@ -61,14 +57,17 @@ def _anton_run_command():
 
     try:
         proc = subprocess.Popen({command!r}, shell=True, cwd={cwd!r}, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=posix,
-                                preexec_fn=name_group if posix else None)
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=posix)
     except BaseException as exc:
         dismiss()
         if not isinstance(exc, OSError):
             raise
         out.write("[could not start: " + str(exc) + "]\\n")
         return
+    if posix:
+        # The new session's group id is its pid. Written here, not by a preexec_fn, which can deadlock in a pad with threads.
+        with contextlib.suppress(OSError):
+            os.write(alive, (str(proc.pid) + "\\n").encode())
     keep = {keep!r}
     tail = [""]
     dropped = [0]

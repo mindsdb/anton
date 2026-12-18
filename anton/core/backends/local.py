@@ -192,7 +192,10 @@ def _stderr_end(raw: str, total: object) -> str:
     scrubbed = scrub_output(raw)
     scrubbed = _without_orphan_region(scrubbed[exact_secret_suffix_at_start(scrubbed) :])
     if not scrubbed:
-        return f"... (stderr withheld: it could not be scrubbed safely, {total} chars total)"
+        return (
+            "... (stderr withheld: its last characters hold too few line breaks to scrub safely, "
+            f"as with very long lines; {total} chars total)"
+        )
     return f"(stderr cut to its last {len(scrubbed):,} of {total:,} characters)\n{scrubbed}"
 
 
