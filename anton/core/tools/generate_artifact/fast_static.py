@@ -421,6 +421,8 @@ async def prepare(state):
     state.known_data_verified = []
     state.last_exec_failed = False
     await run_gathering_loop(state)
+    if state.unanswered_question:
+        return False
     final_type = state.final_artifact_type or state.artifact_type
     if (
         final_type == "html-app"

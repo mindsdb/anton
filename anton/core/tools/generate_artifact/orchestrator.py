@@ -2168,10 +2168,14 @@ async def _run(state: GenState, *, entry: str) -> "dict | str | BrowserCheckFail
             # second has to mention the budget or the user never learns why
             # the work stopped short.
             if state.winding_down():
-                return _stopped_over_budget(
+                result = _stopped_over_budget(
                     state, "budget reached at the brief"
                 )
-            return _needs_confirmation(state)
+            else:
+                result = _needs_confirmation(state)
+            if state.unanswered_question:
+                result["unanswered_question"] = state.unanswered_question
+            return result
         _invalidate_specs(state)
         _save_checkpoint(state, cp.STAGE_PRD_WRITTEN)
 

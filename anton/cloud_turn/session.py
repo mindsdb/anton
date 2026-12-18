@@ -115,6 +115,9 @@ CLOUD_TOOL_ALLOWLIST = frozenset(
         # folder, no network. Core registers it only where the host declared
         # `inline_visuals`, so the session exempts it when withheld.
         "show_style_options",
+        # One shell command as a scratchpad cell: the same sandbox and write
+        # check as `scratchpad`, which the prompt sends shell commands to.
+        "run_command",
     }
 )
 

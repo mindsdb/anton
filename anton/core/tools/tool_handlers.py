@@ -2057,13 +2057,14 @@ def _rolls_back(result) -> bool:
     as it was when the run started: a failure (str) or a budget stop, not a
     built page (`generated`), a page left for the agent to repair
     (`BrowserCheckFailed`) or an outcome that wrote nothing (`cancelled`,
-    `needs_confirmation`)."""
+    `needs_confirmation`, `question_unanswered`)."""
     from anton.core.tools.generate_artifact.state import BrowserCheckFailed
 
     if isinstance(result, BrowserCheckFailed):
         return False
     if isinstance(result, dict):
-        return result.get("status", "generated") not in ("generated", "cancelled", "needs_confirmation")
+        return result.get("status", "generated") not in (
+            "generated", "cancelled", "needs_confirmation", "question_unanswered")
     return True
 
 
@@ -2261,6 +2262,12 @@ _STATUS_INSTRUCTIONS = {
     "cancelled": (
         "The user declined the brief. Do NOT write prd.md yourself and do "
         "NOT build the artifact by hand — report back to the user."
+    ),
+    "question_unanswered": (
+        "The user has not answered the page builder's question, so nothing was "
+        "built. Once they answer, call this tool again with this `slug` and the "
+        "SAME `user_request` and `user_language`, and their answer in "
+        "`agent_understanding`."
     ),
     "needs_confirmation": (
         "A brief was drafted but the user could not be asked to confirm it, "
@@ -2693,6 +2700,7 @@ async def handle_generate_artifact(session: "ChatSession", tc_input: dict):
         for name in _REPLACED_BUILD_FIELDS:
             result.pop(name, None)
 
+    unanswered_question = result.pop("unanswered_question", "")
     status = result.get("status", "generated")
     # `cancelled` is the one outcome that wrote nothing at all: the user
     # declined the brief before phase C, so there is no prd.md and no
@@ -2793,8 +2801,12 @@ async def handle_generate_artifact(session: "ChatSession", tc_input: dict):
     # retry), which the legacy classifier counted as an error and fed into the
     # per-tool error streak.
     ok, reason = _not_launched_verdict(result) if status == "not_launched" else (True, "")
+    # The user is away: the turn ends here, or the agent could call again at
+    # once, and that repeat call counts as the user's agreement.
+    if unanswered_question:
+        reason = QUESTION_TIMED_OUT
     if screenshot is None:
-        yield ToolOutcome(content=text, ok=ok, reason=reason)
+        yield ToolOutcome(content=text, ok=ok, reason=reason, question=unanswered_question)
         return
     from anton.core.artifacts import render_check
 
@@ -4624,22 +4636,22 @@ _ASK_USER_UNANSWERED = {
     ),
 }
 
-# The `ToolOutcome.reason` of a question that timed out, and of one the user
-# skipped. The text above only asks the model to stop, so
-# `ChatSession._stream_and_handle_tools` stops the turn itself on either: no
-# later call in the turn runs, and the turn ends on `unanswered_question_line`.
+# The `ToolOutcome.reason` of a question that timed out (from `ask_user` or
+# `generate_artifact`), and of an `ask_user` one the user skipped. The text
+# above only asks the model to stop, so `ChatSession._stream_and_handle_tools`
+# stops the turn itself on either: no later call in the turn runs, and the turn
+# ends on `unanswered_question_line`.
 QUESTION_TIMED_OUT = "question_timed_out"
 QUESTION_SKIPPED = "question_skipped"
 UNANSWERED_QUESTION_REASONS = frozenset({QUESTION_TIMED_OUT, QUESTION_SKIPPED})
 _UNANSWERED_QUESTION_REASON = {"timeout": QUESTION_TIMED_OUT, "cancelled": QUESTION_SKIPPED}
 
 
-def unanswered_question_line(tc_input: dict, reason: str) -> str:
-    """The line a turn ends on when its `ask_user` question went unanswered.
+def unanswered_question_line(question: str, reason: str) -> str:
+    """The line a turn ends on when *question* went unanswered.
 
     anton writes it, not the model, so it names the open question every time.
     """
-    question = (tc_input.get("question") or "").strip()
     if reason == QUESTION_SKIPPED:
         return (
             f'You skipped my question: "{question}", so I\'ve stopped here without '
@@ -4712,6 +4724,7 @@ async def handle_ask_user(session: "ChatSession", tc_input: dict) -> str | ToolO
             content=_status(answer.status, _ASK_USER_UNANSWERED[answer.status]),
             ok=True,
             reason=_UNANSWERED_QUESTION_REASON[answer.status],
+            question=request.prompt,
         )
 
     if answer.status == "answered":
