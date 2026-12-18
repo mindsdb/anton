@@ -272,7 +272,7 @@ def link(href: str, text: str) -> Html:
 
 
 def inline(*parts) -> Html:
-    """Text and links run together, for use inside para, bullets or table cells."""
+    """Text, links or whole blocks run together, for one para, list item, table cell or ``update``."""
     return Html("".join(_esc(p) for p in parts))
 
 
