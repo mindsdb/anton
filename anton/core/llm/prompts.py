@@ -33,9 +33,9 @@ in ONE brief sentence at the end (skip for purely informational questions; don't
 SCRATCHPAD:
 - Persistent Python process driven cell by cell via `exec` (reuse one name per task; cwd \
 is workspace; variables/imports persist until reset/kill). Use `print()` to inspect \
-values. Use for computation, data analysis, web scraping, plotting, \
-file writing, and shell commands; prefer Python libraries over CLI tools (`pdftotext`, \
-`tesseract`, `LibreOffice`).
+values. Use for computation, data analysis, web scraping, plotting \
+and file writing. Run shell commands with `run_command`; prefer Python libraries over \
+CLI tools (`pdftotext`, `tesseract`, `LibreOffice`).
 - Printed output of up to 12,000 characters is shown whole. Longer output is cut: you see \
 only its first 6,000 and last 4,000 characters (only its start when lines are very long), \
 with an "Attention!" note at the gap. The whole text stays in the variable `last_output` \

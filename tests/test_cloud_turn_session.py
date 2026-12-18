@@ -819,7 +819,8 @@ def test_the_tool_list_without_extra_tools_has_one_order_and_the_same_bytes_each
 
     assert first == second
     assert [tool["name"] for tool in json.loads(first)] == [
-        "scratchpad", "read_image", "read_text_file", "memorize", "recall_skill", "create_skill_draft",
+        "scratchpad", "read_image", "read_text_file", "run_command", "memorize", "recall_skill",
+        "create_skill_draft",
         "create_artifact", "list_artifacts", "update_artifact", "edit_artifact", "generate_artifact",
         "capture_site_style",
     ]
@@ -1895,6 +1896,9 @@ def test_no_pod_tool_can_capture_a_credential(tmp_path, monkeypatch):
         # goes to that site only, and nothing keeps its query or credentials
         # (`style_reference.display_url`); no field asks for a credential.
         "capture_site_style",
+        # Takes a command line, a folder and a timeout, and runs it as a
+        # scratchpad cell: no field asks for a credential.
+        "run_command",
     }
 
 
