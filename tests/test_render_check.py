@@ -2187,8 +2187,9 @@ def test_page_lines_say_nothing_of_an_unverified_page_with_no_browser_check(tmp_
 
 
 def test_page_lines_keep_an_unverified_page_where_an_unsandboxed_browser_check_exists(tmp_path, monkeypatch):
-    """A desktop's browser check that timed out is news: it keeps its line,
-    whatever deployment the end lines are written for."""
+    """Only a sandboxed deployment writes end lines today. A caller that
+    writes them without a sandbox must still keep the line of a configured
+    browser whose check did not run: that failure is news."""
     monkeypatch.delenv("ANTON_RENDER_CHECK_URL", raising=False)
     monkeypatch.setenv("ANTON_HTML_LINT_BROWSER", "electron")
     store = ArtifactStore(tmp_path / "artifacts")
