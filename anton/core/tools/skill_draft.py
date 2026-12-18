@@ -33,22 +33,13 @@ logger = logging.getLogger(__name__)
 _NOT_CONTENT = {"stats.json"}
 
 
-_DESCRIPTION = (
-    "Claim staging folder for a user skill (pre-filled if saved); returns {slug, path, "
-    "skill_file}. Write SKILL.md to `skill_file` (never write to `skills/` or use `create_artifact`)."
-)
+_DESCRIPTION = "Claim skill draft folder (pre-filled if saved); write SKILL.md to `skill_file` (never `skills/` or `create_artifact`)."
 
 _INPUT_SCHEMA = {
     "type": "object",
     "properties": {
-        "name": {
-            "type": "string",
-            "description": "Skill name.",
-        },
-        "description": {
-            "type": "string",
-            "description": "Optional one-line trigger description.",
-        },
+        "name": {"type": "string"},
+        "description": {"type": "string"},
     },
     "required": ["name"],
 }

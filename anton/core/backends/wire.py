@@ -46,6 +46,9 @@ IMAGE_MODEL_ENV = "ANTON_SCRATCHPAD_IMAGE_MODEL"
 # Optional cell line, host to pad: {"allowed": n}, the images generate_image()
 # may still make this turn. Absent, the helper is not offered for the cell.
 CELL_IMAGES_MARKER = "__ANTON_CELL_IMAGES__"
+# Optional cell line, host to pad: {"url": "http://127.0.0.1:<port>/rpc", "token": "<hex>"},
+# the per-cell loopback RPC bridge backing the Code Mode `tools` namespace.
+CELL_TOOL_BRIDGE_MARKER = "__ANTON_CELL_TOOL_BRIDGE__"
 # Pad to host, one line per image call: {"event": "sent"} as its request goes
 # out, then {"event": "usage", "model", ...counts} once it is billed.
 IMAGE_MARKER = "__ANTON_IMAGE__"
@@ -101,7 +104,7 @@ INJECTED_HELPER_NAMES = frozenset(
     {
         "get_llm", "agentic_loop", "classify", "classify_yes_no", "web_search",
         "generate_image", "query_minds_data", "list_minds_schema", "call_minds_api", "progress",
-        "sample",
+        "sample", "tools", "search_pdfs",
     }
 )
 # The list the boot binds in the cell namespace for the data helpers to

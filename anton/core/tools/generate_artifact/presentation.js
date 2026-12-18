@@ -10,7 +10,37 @@
   const atlas = 'https://cdn.jsdelivr.net/npm/world-atlas@2.0.2/countries-110m.json';
   const allWords = {en: 'All', es: 'Todos', fr: 'Tous', de: 'Alle', pt: 'Todos', it: 'Tutti'};
   const focusWords = {en: 'Focus', es: 'Enfocar', fr: 'Cibler', de: 'Fokus', pt: 'Focar', it: 'Evidenzia'};
+  const nextNodeWords = {en: 'Next node', es: 'Siguiente nodo', fr: 'Nœud suivant', de: 'Nächster Knoten', pt: 'Próximo nó', it: 'Nodo successivo'};
   const resetWords = {en: 'Reset', es: 'Restablecer', fr: 'Réinitialiser', de: 'Zurücksetzen', pt: 'Redefinir', it: 'Ripristina'};
+  const yesNoWords = {en: ['Yes', 'No'], es: ['Sí', 'No'], fr: ['Oui', 'Non'], de: ['Ja', 'Nein'], pt: ['Sim', 'Não'], it: ['Sì', 'No']};
+  const cleanFloatNoise = text => {
+    if (typeof text !== 'string') return text;
+    let out = text;
+    if (out.includes('.')) {
+      // Clean accidental IEEE-754 float artifacts (e.g. 123.40000000000001) and raw 6+ decimal display
+      // floats without altering versions, IDs, dates, tiny <0.01 decimals, or labeled coordinates.
+      out = out.replace(/(?<![\w.-])(-?(?:[1-9]\d*\.\d{6,}|0\.\d*(?:00000+|99999+)\d+|0\.[1-9]\d{6,}))(?![\w.])/g, (match, _g, offset, full) => {
+        const before = full.slice(Math.max(0, offset - 20), offset);
+        if (/\b(?:lat|lon|lng|coord|latitude|longitude)\s*[:=]?\s*$/i.test(before)) return match;
+        const n = Number(match);
+        if (!Number.isFinite(n)) return match;
+        return String(Number(n.toFixed(2)));
+      });
+    }
+    // Collapse accidental doubled unit words after numbers (e.g. "42 units units" -> "42 units").
+    return out.replace(/(\d[\d,.\u00a0]*\s+([A-Za-z\u00c0-\u00ff]{2,24}))\s+\2\b/gi, '$1');
+  };
+  window.CoworkCleanText = cleanFloatNoise;
+  const formatRouteDisplay = r => {
+    if (!r || typeof r !== 'object') return '';
+    let text = r.label != null ? String(r.label).trim() : '';
+    const unit = typeof r.unit === 'string' ? r.unit.trim() : '';
+    if (text && unit) {
+      const esc = unit.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      if (!new RegExp(`(?:^|\\s)${esc}$`, 'i').test(text)) text = `${text} ${unit}`;
+    }
+    return cleanFloatNoise(text);
+  };
   function load(name) {
     if (!library.has(name)) {
       const pending = new Promise((resolve, reject) => {
@@ -26,7 +56,7 @@
   function el(tag, text, className) {
     const node = document.createElement(tag);
     text = CoworkText(text);
-    if (text !== undefined && text !== null) node.textContent = String(text);
+    if (text !== undefined && text !== null) node.textContent = cleanFloatNoise(String(text));
     if (className) node.className = className;
     return node;
   }
@@ -35,7 +65,7 @@
   }
   window.CoworkNumber = (value, unit = '', lang = document.documentElement.lang || 'en') => {
     if (value === null || value === undefined || typeof value === 'number' && !Number.isFinite(value)) return '—';
-    if (typeof value !== 'number') {CoworkText(value);return String(value);}
+    if (typeof value !== 'number') {CoworkText(value);return cleanFloatNoise(String(value));}
     // Keep cards readable while preserving small nonzero measurements.
     const precision = value && Math.abs(value) < .01 ? {maximumSignificantDigits: 2} : {maximumFractionDigits: 2};
     if (/^[A-Z]{3}$/.test(unit)) return new Intl.NumberFormat(lang, {style: 'currency', currency: unit, ...precision}).format(value);
@@ -73,24 +103,25 @@
     const compact = w < 600, worldPad = compact ? 16 : 12;
     const projection = d3.geoNaturalEarth1().fitExtent([[worldPad, worldPad], [w - worldPad, h - worldPad]], land);
     const worldScale = projection.scale();
-    const coordinates = [
+    const dataCoords = [
       ...(section.points || []).map(p => [p.lon, p.lat]),
       ...(section.routes || []).flatMap(r => [r.from, r.to]),
-      ...(section.center ? [section.center] : []),
     ];
+    const coordinates = dataCoords.length ? dataCoords : (section.center ? [section.center] : []);
     if (!coordinates.length) return projection;
     const longitude = coordinates.map(pair => pair[0]), latitude = coordinates.map(pair => pair[1]);
     const west = Math.min(...longitude), east = Math.max(...longitude);
     const south = Math.min(...latitude), north = Math.max(...latitude);
     if (east - west > 80 || north - south > 50) return projection;
-    const lonPad = Math.max(1.5, (east - west) * (compact ? .24 : .16));
-    const latPad = Math.max(1.5, (north - south) * (compact ? .24 : .16));
+    const isTightRegion = (east - west) <= 25 && (north - south) <= 15;
+    const lonPad = Math.max(1.5, (east - west) * (compact ? .28 : isTightRegion ? .22 : .16));
+    const latPad = Math.max(1.5, (north - south) * (compact ? .30 : isTightRegion ? .26 : .16));
     const focus = {type: 'MultiPoint', coordinates: [
       [Math.max(-180, west - lonPad), Math.max(-85, south - latPad)],
       [Math.min(180, east + lonPad), Math.min(85, north + latPad)],
     ]};
-    const padX = compact ? Math.round(Math.min(48, Math.max(30, w * .12))) : 28;
-    const padY = compact ? Math.round(Math.min(40, Math.max(26, h * .11))) : 24;
+    const padX = compact ? Math.round(Math.min(48, Math.max(28, w * .12))) : (isTightRegion ? 42 : 28);
+    const padY = compact ? Math.round(Math.min(42, Math.max(26, h * .11))) : (isTightRegion ? 36 : 24);
     projection.fitExtent([[padX, padY], [w - padX, h - padY]], focus);
     if (projection.scale() > worldScale * 24) {
       projection.scale(worldScale * 24);
@@ -161,10 +192,10 @@
       await drawChart(node, {option: {geo: {map: 'cowork-world', roam: true, itemStyle: {areaColor:'#233b50',borderColor:'#728a9b'}, label:{show:false}},
         tooltip: {formatter: p => escape(p.data?.displayLabel || (typeof p.data?.label==='string'?p.data.label:p.name) || '')}, series: [
           {type:'scatter',coordinateSystem:'geo',data:points.map(p=>({name:p.name,displayLabel:p.label,value:[p.lon,p.lat],
-            itemStyle:{color:p.color||'#f0bc62'},label:{show:!!p.label,formatter:()=>p.label,position:'right',color:'#e6edf3',textBorderColor:'#101923',textBorderWidth:3}})),
+            itemStyle:{color:p.color||'#f0bc62'},label:{show:!!p.label,formatter:()=>cleanFloatNoise(String(p.label)),position:'right',color:'#e6edf3',textBorderColor:'#101923',textBorderWidth:3}})),
             symbolSize:9,labelLayout:{hideOverlap:true}},
-          {type:'lines',coordinateSystem:'geo',data:routes.map(r=>({coords:[r.from,r.to],displayLabel:r.label,lineStyle:{color:r.color||'#83b6f5'},
-            ...(r.label?{label:{show:true,formatter:()=>String(r.label),position:'middle',color:'#d8ecff',fontSize:10,textBorderColor:'#101923',textBorderWidth:3}}:{})})),
+          {type:'lines',coordinateSystem:'geo',data:routes.map(r=>{const lbl=formatRouteDisplay(r);return {coords:[r.from,r.to],displayLabel:lbl,lineStyle:{color:r.color||'#83b6f5'},
+            ...(lbl?{label:{show:true,formatter:()=>lbl,position:'middle',color:'#d8ecff',fontSize:10,textBorderColor:'#101923',textBorderWidth:3}}:{})};}),
             labelLayout:{hideOverlap:true},lineStyle:{color:'#83b6f5',width:2,opacity:.85},
             effect:{show:!!section.routeMotion&&!matchMedia('(prefers-reduced-motion: reduce)').matches,
               constantSpeed:24,symbol:'circle',symbolSize:5}}
@@ -179,7 +210,7 @@
       group.selectAll('path.land').data(land.features).join('path').attr('class','land').attr('d',path).attr('fill','#233b50').attr('stroke','#647f93').attr('stroke-width',.55);
       group.selectAll('path.route').data(d3Routes).join('path').attr('class','route').attr('d',r=>r._curve
         ?`M${r._curve.p1[0]},${r._curve.p1[1]}Q${r._curve.ctrl[0]},${r._curve.ctrl[1]} ${r._curve.p2[0]},${r._curve.p2[1]}`
-        :path({type:'LineString',coordinates:[r.from,r.to]})).attr('fill','none').attr('stroke',r=>r.color||'#83b6f5').attr('stroke-width',r=>typeof r.width==='number'&&Number.isFinite(r.width)?Math.max(1,Math.min(8,r.width)):2).append('title').text(r=>r.label||'');
+        :path({type:'LineString',coordinates:[r.from,r.to]})).attr('fill','none').attr('stroke',r=>r.color||'#83b6f5').attr('stroke-opacity',.9).attr('stroke-width',r=>typeof r.width==='number'&&Number.isFinite(r.width)?Math.max(1.5,Math.min(8,r.width)):(w<520?1.9:2.3)).append('title').text(r=>formatRouteDisplay(r));
       group.selectAll('circle').data(points).join('circle').attr('cx',p=>projection([p.lon,p.lat])[0]).attr('cy',p=>projection([p.lon,p.lat])[1]).attr('r',4).attr('fill',p=>p.color||'#f0bc62').append('title').text(p=>p.label||p.name||'');
       CoworkMapLabels(group,points,projection,w,h,d3Routes);
       svg.call(d3.zoom().filter(event=>event.type!=='wheel'||event.ctrlKey).scaleExtent([1,8]).on('zoom',event=>group.attr('transform',event.transform)));
@@ -203,6 +234,8 @@
     const xAxes = given.xAxis ? (Array.isArray(given.xAxis) ? given.xAxis : [given.xAxis]) : [];
     const yAxes = given.yAxis ? (Array.isArray(given.yAxis) ? given.yAxis : [given.yAxis]) : [];
     const yCatCount = Math.max(0, ...yAxes.map(a => axisType(a) === 'category' && Array.isArray(a?.data) ? a.data.length : 0));
+    const maxYLabelLen = Math.max(0, ...yAxes.flatMap(a => axisType(a) === 'category' && Array.isArray(a?.data)
+      ? a.data.map(v => String(v && typeof v === 'object' ? (v.value ?? '') : (v ?? '')).length) : []));
     const hasRowSeries = seriesList.some(s => ['bar', 'heatmap', 'custom', 'pictorialBar'].includes(s?.type));
     const hasGraphOrSankey = seriesList.some(s => ['graph', 'sankey'].includes(s?.type));
     const curHeight = node.clientHeight || (compact ? 310 : 370);
@@ -210,13 +243,14 @@
       const stacks = new Set(); let unstacked = 0;
       for (const s of seriesList) if (s?.type === 'bar') {if (s.stack) stacks.add(s.stack); else unstacked++;}
       const barsPerCat = Math.max(1, unstacked + stacks.size);
-      const rowPitch = Math.min(46, Math.max(compact ? 30 : 28, (compact ? 16 : 14) + barsPerCat * 12));
+      const wrapMin = maxYLabelLen > (compact ? 14 : 24) ? (compact ? 38 : 34) : (compact ? 30 : 28);
+      const rowPitch = Math.min(50, Math.max(wrapMin, (compact ? 16 : 14) + barsPerCat * 12));
       const neededH = Math.min(920, Math.round(yCatCount * rowPitch + (compact ? 140 : 130)));
       if (neededH > curHeight) node.style.height = neededH + 'px';
     } else if (hasGraphOrSankey) {
       const maxNodes = Math.max(0, ...seriesList.filter(s => ['graph', 'sankey'].includes(s?.type)).map(s => (s.data || s.nodes || []).length));
       if (maxNodes >= 8) {
-        const neededH = Math.min(720, Math.max(compact ? 380 : 440, maxNodes * (compact ? 28 : 30) + 90));
+        const neededH = Math.min(720, Math.max(compact ? 420 : 480, maxNodes * (compact ? 28 : 32) + 110));
         if (neededH > curHeight) node.style.height = neededH + 'px';
       }
     }
@@ -231,7 +265,8 @@
       textStyle: {fontFamily: 'system-ui', color: '#d4dfe9'},
       legend: {type: 'scroll', bottom: 0, itemWidth: 12, itemHeight: 10, textStyle: {color: '#c9d6e3', fontSize: 12}, pageTextStyle: {color: '#9fb0c0'}},
     };
-    const hasCartesian = xAxes.length > 0 || yAxes.length > 0;
+    const pureGraphOrSankey = seriesList.length > 0 && seriesList.every(s => (s?.type === 'graph' || s?.type === 'sankey') && s.coordinateSystem !== 'cartesian2d');
+    const hasCartesian = !pureGraphOrSankey && (xAxes.length > 0 || yAxes.length > 0);
     const hasCatX = xAxes.some(a => axisType(a) === 'category');
     const hasBarSeries = seriesList.some(s => s?.type === 'bar');
     const defaultTrigger = hasCatX && !hasGraphOrSankey && !seriesList.some(s => ['custom', 'scatter', 'effectScatter', 'pie', 'heatmap'].includes(s?.type))
@@ -254,9 +289,10 @@
       ? givenLegend.data.length
       : namedSeriesCount;
     const hasLegend = !legendExplicitOff && (autoLegend || (givenLegend != null && (legendItems > 0 || Array.isArray(givenLegend) || givenLegend.show === true)));
-    const legendAtBottom = hasLegend && (compact || (!Array.isArray(givenLegend) && givenLegend?.top == null));
+    const legendAtBottom = hasLegend && !hasGraphOrSankey && (compact || (!Array.isArray(givenLegend) && givenLegend?.top == null));
     const hasXName = xAxes.some(a => typeof a?.name === 'string' && a.name.trim());
     const hasYName = yAxes.some(a => typeof a?.name === 'string' && a.name.trim());
+    const hasTimeX = xAxes.some(a => axisType(a) === 'time');
     const maxXRotate = Math.max(0, ...xAxes.map(a => Math.abs(Number(a?.axisLabel?.rotate) || 0)));
     const maxXLabelLen = Math.max(0, ...xAxes.flatMap(a => Array.isArray(a?.data) ? a.data.map(v => String(v ?? '').length) : []));
     const hasRightBarLabel = yCatCount > 0 && seriesList.some(s => s?.type === 'bar' && s.label?.show && !['inside', 'insideLeft', 'insideRight'].includes(s.label.position));
@@ -269,12 +305,19 @@
       : hasXName ? (maxXRotate >= 20 ? Math.max(84, xNameGap + 22) : 56)
       : legendAtBottom ? (compact && legendItems >= 2 ? 64 : 52) : 42;
     const minTop = hasYName ? 46 : (hasLegend && !legendAtBottom ? 44 : 30);
-    const minRight = hasRightBarLabel ? (compact ? 56 : 64) : (compact ? 22 : 26);
+    const minRight = hasRightBarLabel ? (compact ? 56 : 64)
+      : (hasTimeX || maxXLabelLen >= 8) ? (compact ? 42 : 48)
+      : (compact ? 24 : 28);
     const axis = (a, vertical = false) => {
       if (!a) return a;
       const isCat = axisType(a) === 'category';
-      const verticalTrunc = vertical && isCat && compact
-        ? {width: Math.max(90, Math.min(138, Math.round(node.clientWidth * .36))), overflow: 'truncate', ellipsis: '…'} : {};
+      const verticalWrap = vertical && isCat
+        ? (compact
+          ? {width: Math.max(108, Math.min(148, Math.round(node.clientWidth * .40))), overflow: 'break', lineHeight: 13, fontSize: 10, margin: 8, ...(yCatCount <= 18 ? {interval: 0} : {})}
+          : (maxYLabelLen > 20
+            ? {width: Math.min(260, Math.round(node.clientWidth * .28)), overflow: 'break', lineHeight: 14, margin: 10, ...(yCatCount <= 24 ? {interval: 0} : {})}
+            : {margin: 10}))
+        : {};
       return {
         ...a,
         nameLocation: vertical ? (a.inverse ? 'start' : 'end') : 'middle',
@@ -286,8 +329,8 @@
           ...a.nameTextStyle,
           ...(vertical ? {align: 'left', width: Math.max(120, node.clientWidth * .8), overflow: 'break', lineHeight: 14} : {}),
         },
-        ...(compact && axisType(a) === 'value' ? {splitNumber: 3} : {}),
-        axisLabel: {color: '#b8c7d6', fontSize: 11, hideOverlap: true, ...a.axisLabel, ...verticalTrunc},
+        ...(compact && (axisType(a) === 'value' || axisType(a) === 'time') ? {splitNumber: 3} : {}),
+        axisLabel: {color: '#b8c7d6', fontSize: 11, hideOverlap: true, ...a.axisLabel, ...verticalWrap},
         axisLine: {show: isCat || !vertical, ...a.axisLine, lineStyle: {color: '#3d4b5a', ...(a.axisLine?.lineStyle || {})}},
         axisTick: {...a.axisTick, lineStyle: {color: '#3d4b5a', ...(a.axisTick?.lineStyle || {})}},
         ...(!isCat ? {splitLine: {show: true, ...a.splitLine, lineStyle: {color: 'rgba(148,163,184,0.16)', type: 'dashed', ...(a.splitLine?.lineStyle || {})}}} : {}),
@@ -314,6 +357,13 @@
         out.labelLayout = {hideOverlap: true};
       }
       if (s.type === 'bar' && out.barMaxWidth === undefined) out.barMaxWidth = 44;
+      if (s.type === 'custom' && out.encode == null && Array.isArray(out.data) && out.data.length && (hasTimeX || xAxes.some(a => axisType(a) === 'value'))) {
+        const d0 = out.data[0];
+        const arr = Array.isArray(d0) ? d0 : (d0 && Array.isArray(d0.value) ? d0.value : null);
+        if (arr && arr.length >= 3 && typeof arr[0] === 'number' && typeof arr[1] === 'number' && arr[1] > arr[0]) {
+          out.encode = {x: [0, 1], y: 2};
+        }
+      }
       if (s.type === 'graph' || s.type === 'sankey') {
         const isSankey = s.type === 'sankey';
         if (!out.emphasis) out.emphasis = {focus: 'adjacency'};
@@ -321,60 +371,90 @@
         if (!out.blur) out.blur = {itemStyle: {opacity: .2}, lineStyle: {opacity: .1}, label: {opacity: .25}, edgeLabel: {opacity: .1}};
         out.label = enhanceLabel(out.label, isSankey);
         if (!isSankey) {
+          const isRectSym = sym => sym === 'rect' || sym === 'roundRect';
           // Compute geometry-safe symbol bounds for fixed-layout multi-tier graphs so phone/narrow
-          // viewports never balloon node boxes into overlapping columns.
+          // viewports never balloon node boxes into overlapping columns or stretch circles into ovals.
           const rawNodes = Array.isArray(out.data) ? out.data : Array.isArray(out.nodes) ? out.nodes : [];
           const xs = rawNodes.map(n => n && typeof n === 'object' ? Number(n.x) : NaN).filter(Number.isFinite);
+          const ys = rawNodes.map(n => n && typeof n === 'object' ? Number(n.y) : NaN).filter(Number.isFinite);
           const isFixedLayout = (out.layout === 'none' || out.layout === undefined) && xs.length >= 2;
           if (isFixedLayout) {
             const colCounts = new Map();
             const minX = Math.min(...xs), maxX = Math.max(...xs), spanX = Math.max(1, maxX - minX);
+            const hasYs = ys.length >= 2;
+            const minY = hasYs ? Math.min(...ys) : 0, maxY = hasYs ? Math.max(...ys) : 1;
+            const spanY = Math.max(1, maxY - minY);
             for (const xVal of xs) {
               const bucket = Math.round(((xVal - minX) / spanX) * 12);
               colCounts.set(bucket, (colCounts.get(bucket) || 0) + 1);
             }
             const nCols = Math.max(1, colCounts.size);
             const maxPerCol = Math.max(1, ...colCounts.values());
-            const availW = Math.max(240, (node.clientWidth || (compact ? 340 : 900)) * (compact ? 0.90 : 0.86));
-            const availH = Math.max(280, (node.clientHeight || curHeight) * 0.82);
-            const maxSymW = Math.max(46, Math.floor((availW / nCols) * (compact ? 0.72 : 0.62)));
-            const maxSymH = Math.max(20, Math.floor((availH / maxPerCol) * (compact ? 0.66 : 0.62)));
-            const clampSym = sz => {
+            const availW = Math.max(220, (node.clientWidth || (compact ? 340 : 900)) * (compact ? 0.66 : 0.72));
+            const availH = Math.max(280, (node.clientHeight || curHeight) * 0.80);
+            const targetSpanY = hasYs ? spanX * (availH / availW) : spanY;
+            const maxSymW = Math.max(36, Math.floor((availW / nCols) * (compact ? 0.68 : 0.60)));
+            const maxSymH = Math.max(18, Math.floor((availH / maxPerCol) * (compact ? 0.64 : 0.60)));
+            const clampSym = (sz, sym) => {
               if (typeof sz === 'function') {
-                return (...args) => clampSym(sz(...args));
+                return (...args) => clampSym(sz(...args), sym);
               }
               if (Array.isArray(sz) && sz.length >= 2) {
+                if (!isRectSym(sym)) return Math.min(Number(sz[0]) || maxSymH, Number(sz[1]) || maxSymH, maxSymW, maxSymH);
                 return [Math.min(Number(sz[0]) || maxSymW, maxSymW), Math.min(Number(sz[1]) || maxSymH, maxSymH)];
               }
               if (typeof sz === 'number' && Number.isFinite(sz)) {
                 return Math.min(sz, maxSymW, maxSymH);
               }
-              return compact ? [Math.min(72, maxSymW), Math.min(24, maxSymH)] : sz;
+              if (!compact) return sz;
+              return isRectSym(sym) ? [Math.min(72, maxSymW), Math.min(24, maxSymH)] : Math.min(26, maxSymW, maxSymH);
             };
-            if (out.symbolSize !== undefined || compact) out.symbolSize = clampSym(out.symbolSize);
+            if (out.symbolSize !== undefined || compact) out.symbolSize = clampSym(out.symbolSize, out.symbol);
             for (const key of ['data', 'nodes']) {
               if (Array.isArray(out[key])) {
                 out[key] = out[key].map(item => {
                   if (!item || typeof item !== 'object') return item;
                   const nextItem = {...item};
-                  if (nextItem.symbolSize !== undefined) nextItem.symbolSize = clampSym(nextItem.symbolSize);
-                  if (nextItem.label && !nextItem.label.backgroundColor && nextItem.label.position !== 'inside' && isDarkColor(nextItem.label.color)) {
+                  // Match coordinate aspect ratio to viewport aspect ratio so ECharts scales uniformly
+                  // (circles stay round and text stays unwarped on phone and desktop).
+                  if (hasYs && Number.isFinite(Number(nextItem.y))) {
+                    nextItem.y = minY + ((Number(nextItem.y) - minY) / spanY) * targetSpanY;
+                  }
+                  if (nextItem.symbolSize !== undefined) nextItem.symbolSize = clampSym(nextItem.symbolSize, nextItem.symbol ?? out.symbol);
+                  if (nextItem.label && typeof nextItem.label === 'object' && !Array.isArray(nextItem.label) && !nextItem.label.backgroundColor && nextItem.label.position !== 'inside' && isDarkColor(nextItem.label.color)) {
                     nextItem.label = {...nextItem.label, color: '#e6edf3'};
                   }
                   return nextItem;
                 });
               }
             }
+            if (out.left === undefined) out.left = compact ? '14%' : '12%';
+            if (out.right === undefined) out.right = compact ? '14%' : '12%';
+            if (out.top === undefined) out.top = compact ? '12%' : '10%';
+            if (out.bottom === undefined) out.bottom = compact ? '12%' : '10%';
+            const maxNodeNameLen = Math.max(0, ...rawNodes.map(n => String(n?.name || '').length));
+            if (!isRectSym(out.symbol) && out.label?.position === 'inside' && maxNodeNameLen > 6) {
+              out.label = {...out.label, position: 'top', distance: 6};
+            }
             if (compact) {
               out.label = {
                 ...out.label,
                 fontSize: Math.min(Number(out.label?.fontSize) || 10, 9),
-                width: Math.max(38, maxSymW - 6),
+                width: Math.max(48, maxSymW),
                 overflow: 'truncate',
                 ellipsis: '…',
               };
             }
           } else {
+            if (out.layout === 'force') {
+              out.force = {
+                layoutAnimation: false,
+                repulsion: compact ? 180 : 340,
+                edgeLength: compact ? [60, 110] : [95, 165],
+                gravity: 0.08,
+                ...(out.force || {}),
+              };
+            }
             for (const key of ['data', 'nodes']) {
               if (Array.isArray(out[key])) {
                 out[key] = out[key].map(item => item && typeof item === 'object' && item.label && !item.label.backgroundColor && item.label.position !== 'inside' && isDarkColor(item.label.color)
@@ -384,6 +464,27 @@
           }
           if (!out.lineStyle) out.lineStyle = {curveness: 0.08};
           else if (out.lineStyle.curveness === undefined) out.lineStyle = {...out.lineStyle, curveness: 0.08};
+          // Stagger default edge curveness across multi-edge sources so crossing/parallel edge labels separate cleanly.
+          for (const eKey of ['links', 'edges']) {
+            if (Array.isArray(out[eKey]) && out[eKey].length > 1) {
+              const bySrc = new Map();
+              for (const edge of out[eKey]) {
+                if (!edge || typeof edge !== 'object') continue;
+                const sk = String(edge.source ?? '');
+                if (!bySrc.has(sk)) bySrc.set(sk, []);
+                bySrc.get(sk).push(edge);
+              }
+              out[eKey] = out[eKey].map(edge => {
+                if (!edge || typeof edge !== 'object' || edge.lineStyle?.curveness !== undefined) return edge;
+                const group = bySrc.get(String(edge.source ?? '')) || [];
+                if (group.length <= 1) return edge;
+                const idx = group.indexOf(edge);
+                const sign = idx % 2 === 0 ? 1 : -1;
+                const mag = (6 + (Math.floor(idx / 2) % 3) * 8) / 100;
+                return {...edge, lineStyle: {...(edge.lineStyle || {}), curveness: sign * mag}};
+              });
+            }
+          }
         } else {
           for (const key of ['data', 'nodes']) {
             if (Array.isArray(out[key])) {
@@ -396,35 +497,70 @@
           const elbl = {...out.edgeLabel};
           if (!elbl.backgroundColor) {
             elbl.backgroundColor = 'rgba(13, 17, 23, 0.88)';
-            if (elbl.padding === undefined) elbl.padding = [2, 5];
+            if (elbl.padding === undefined) elbl.padding = [1, 4];
             if (elbl.borderRadius === undefined) elbl.borderRadius = 3;
           }
           if (!elbl.color || isDarkColor(elbl.color)) elbl.color = '#e6edf3';
-          if (compact && (elbl.fontSize == null || elbl.fontSize > 9)) elbl.fontSize = 8;
+          if (compact && (elbl.fontSize == null || elbl.fontSize > 9.5)) elbl.fontSize = 9.5;
+          else if (!compact && (elbl.fontSize == null || elbl.fontSize < 11)) elbl.fontSize = 11;
+          const safeEdgeText = params => {
+            const d = params?.data;
+            if (!d || typeof d !== 'object') return d == null ? '' : cleanFloatNoise(String(d));
+            if (typeof d.displayLabel === 'string') return cleanFloatNoise(d.displayLabel);
+            if (typeof d.label === 'string') return cleanFloatNoise(d.label);
+            if (typeof d.value === 'number') return CoworkNumber(d.value);
+            if (typeof d.value === 'string') return cleanFloatNoise(d.value);
+            return '';
+          };
+          if (typeof elbl.formatter === 'function') {
+            const origFmt = elbl.formatter;
+            elbl.formatter = params => {
+              const res = origFmt(params);
+              if (res == null) return '';
+              if (typeof res === 'object') return safeEdgeText(params);
+              const str = String(res);
+              return str === '[object Object]' ? safeEdgeText(params) : cleanFloatNoise(str);
+            };
+          } else if (elbl.formatter === undefined) {
+            elbl.formatter = safeEdgeText;
+          }
           out.edgeLabel = elbl;
         }
         if (isSankey) {
           if (out.left === undefined) out.left = compact ? 10 : 16;
           if (out.right === undefined) out.right = compact ? '28%' : '18%';
           else if (typeof out.right === 'number' && out.right < (compact ? 72 : 96) && out.label?.position !== 'left' && out.label?.position !== 'inside') out.right = compact ? 84 : 110;
-          if (out.top === undefined) out.top = 18;
-          if (out.bottom === undefined) out.bottom = legendAtBottom ? 44 : 20;
+          if (out.top === undefined) out.top = hasLegend ? 42 : 18;
+          if (out.bottom === undefined) out.bottom = 20;
         } else {
           const insideLbl = out.label?.position === 'inside';
-          if (out.left === undefined) out.left = insideLbl ? (compact ? '4%' : '6%') : (compact ? '20%' : '14%');
-          if (out.right === undefined) out.right = insideLbl ? (compact ? '4%' : '6%') : (compact ? '20%' : '14%');
-          if (out.top === undefined) out.top = '8%';
-          if (out.bottom === undefined) out.bottom = legendAtBottom ? '16%' : '10%';
-          // Gently separate crossing edge midpoints so adjacent edge labels do not stack.
+          if (out.left === undefined) out.left = insideLbl ? (compact ? '5%' : '6%') : (compact ? '18%' : '15%');
+          if (out.right === undefined) out.right = insideLbl ? (compact ? '5%' : '6%') : (compact ? '18%' : '15%');
+          if (out.top === undefined) out.top = hasLegend ? (compact ? 44 : 46) : '8%';
+          if (out.bottom === undefined) out.bottom = '8%';
+          if (!out.labelLayout) out.labelLayout = {hideOverlap: true};
+          // Separate crossing edge midpoints per source/target fan so adjacent edge labels do not stack.
           // Compute curveness arithmetically rather than with a float-pair array literal.
           const lk = Array.isArray(out.links) ? 'links' : Array.isArray(out.edges) ? 'edges' : null;
-          if (lk && out.edgeLabel?.show) {
+          if (lk && Array.isArray(out[lk])) {
+            const fanCount = new Map();
+            const densePhone = compact && out[lk].length >= 14;
             out[lk] = out[lk].map((link, li) => {
               if (!link || typeof link !== 'object') return link;
-              if (link.lineStyle?.curveness !== undefined) return link;
-              const mag = 0.06 + 0.07 * ((li >> 1) % 3);
-              const curve = li % 2 === 0 ? mag : -mag;
-              return {...link, lineStyle: {...link.lineStyle, curveness: curve}};
+              const srcKey = String(link.source ?? '');
+              const rank = fanCount.get(srcKey) || 0;
+              fanCount.set(srcKey, rank + 1);
+              const nextLink = {...link};
+              if (nextLink.lineStyle?.curveness === undefined && out.edgeLabel?.show) {
+                const step = 0.07 + 0.075 * ((rank + (li % 3)) % 4);
+                const curve = (rank + li) % 2 === 0 ? step : -step;
+                nextLink.lineStyle = {...nextLink.lineStyle, curveness: curve};
+              }
+              if (densePhone && out.edgeLabel?.show && !nextLink.label?.show) {
+                const hasVal = typeof nextLink.value === 'number' && Number.isFinite(nextLink.value) && nextLink.value > 0;
+                if (!hasVal) nextLink.label = {show: false};
+              }
+              return nextLink;
             });
           }
         }
@@ -432,14 +568,17 @@
       return out;
     };
     const givenGrid = given.grid && !Array.isArray(given.grid) ? given.grid : {};
+    const minLeft = compact ? 14 : 20;
     const mergedGrid = {
-      left: 14, right: 26, top: 48, bottom: 58,
+      left: minLeft, right: minRight, top: 48, bottom: 58,
       ...givenGrid,
-      containLabel: givenGrid.containLabel ?? true,
+      containLabel: true,
+      left: typeof givenGrid.left === 'number'
+        ? (compact ? Math.max(minLeft, Math.min(givenGrid.left, 18)) : Math.max(minLeft, givenGrid.left))
+        : (givenGrid.left ?? minLeft),
       top: typeof givenGrid.top === 'number' ? Math.max(givenGrid.top, minTop) : (givenGrid.top ?? minTop),
       bottom: typeof givenGrid.bottom === 'number' ? Math.max(givenGrid.bottom, minBottom) : (givenGrid.bottom ?? minBottom),
       right: typeof givenGrid.right === 'number' ? Math.max(givenGrid.right, minRight) : (givenGrid.right ?? minRight),
-      ...(compact ? {left: typeof givenGrid.left === 'number' ? Math.min(givenGrid.left, 12) : 8} : {}),
     };
     const option = {
       ...base,
@@ -447,7 +586,9 @@
       textStyle: {...base.textStyle, ...(given.textStyle && typeof given.textStyle === 'object' ? given.textStyle : {})},
     };
     if (hasCartesian || given.grid != null) {
-      option.grid = Array.isArray(given.grid) ? given.grid : mergedGrid;
+      option.grid = Array.isArray(given.grid)
+        ? given.grid.map(g => (g && typeof g === 'object' ? {containLabel: true, ...g} : g))
+        : mergedGrid;
     }
     const givenTooltip = given.tooltip;
     if (givenTooltip === false) {
@@ -470,13 +611,20 @@
       } else {
         const legendObj = givenLegend && typeof givenLegend === 'object' ? givenLegend : {};
         const legendType = (compact && legendItems > 0 && legendItems <= 4) ? 'plain' : (legendObj.type || 'scroll');
+        const graphLegendPos = hasGraphOrSankey ? {top: 0, bottom: null, orient: 'horizontal'} : {};
         option.legend = compact
-          ? {...base.legend, ...legendObj, textStyle: {...base.legend.textStyle, ...(legendObj.textStyle || {})}, type: legendType, top: null, bottom: 0, orient: 'horizontal'}
-          : {...base.legend, ...legendObj, textStyle: {...base.legend.textStyle, ...(legendObj.textStyle || {})}};
+          ? {...base.legend, ...legendObj, textStyle: {...base.legend.textStyle, ...(legendObj.textStyle || {})}, type: legendType, top: hasGraphOrSankey ? 0 : null, bottom: hasGraphOrSankey ? null : 0, orient: 'horizontal'}
+          : {...base.legend, ...legendObj, ...graphLegendPos, textStyle: {...base.legend.textStyle, ...(legendObj.textStyle || {})}};
       }
     }
-    if (given.xAxis) option.xAxis = Array.isArray(given.xAxis) ? given.xAxis.map(a => axis(a, false)) : axis(given.xAxis, false);
-    if (given.yAxis) option.yAxis = Array.isArray(given.yAxis) ? given.yAxis.map(a => axis(a, true)) : axis(given.yAxis, true);
+    if (pureGraphOrSankey) {
+      delete option.xAxis;
+      delete option.yAxis;
+      delete option.grid;
+    } else {
+      if (given.xAxis) option.xAxis = Array.isArray(given.xAxis) ? given.xAxis.map(a => axis(a, false)) : axis(given.xAxis, false);
+      if (given.yAxis) option.yAxis = Array.isArray(given.yAxis) ? given.yAxis.map(a => axis(a, true)) : axis(given.yAxis, true);
+    }
     if (given.series) option.series = Array.isArray(given.series) ? seriesList.map(enhanceSeries) : enhanceSeries(given.series);
     chart.setOption(option);
     if (hasGraphOrSankey && typeof chart.on === 'function') {
@@ -493,15 +641,17 @@
       allOpt.value = '';
       focusSelect.append(allOpt);
       primaryNodes.forEach((item, ni) => {
-        const lbl = (item && typeof item === 'object' ? (item.name ?? item.id) : item);
+        const lbl = (item && typeof item === 'object' ? (item.displayName ?? item.name ?? item.id) : item);
         if (lbl == null || String(lbl).trim() === '') return;
         const opt = el('option', String(lbl));
         opt.value = String(ni);
         focusSelect.append(opt);
       });
+      const nextBtn = el('button', nextNodeWords[langKey] || nextNodeWords.en);
+      nextBtn.type = 'button';
       const focusText = el('span', ''), resetBtn = el('button', resetWords[langKey] || resetWords.en);
       resetBtn.type = 'button'; resetBtn.hidden = true;
-      if (primaryNodes.length) focusBar.append(focusSelect);
+      if (primaryNodes.length) focusBar.append(focusSelect, nextBtn);
       else focusBar.hidden = true;
       focusBar.append(focusText, resetBtn);
       node.after(focusBar); cleanup.push(() => focusBar.remove());
@@ -514,6 +664,17 @@
         } else if (item != null) ids.push(String(item));
         return ids;
       };
+      const primaryLinks = primarySeries ? (Array.isArray(primarySeries.links) ? primarySeries.links : primarySeries.edges || []) : [];
+      const focusOrder = primaryNodes.map((item, ni) => {
+        const ids = new Set(nodeIds(item, ni));
+        let deg = 0;
+        for (const lk of primaryLinks) {
+          if (lk && typeof lk === 'object' && (ids.has(String(lk.source ?? '')) || ids.has(String(lk.target ?? '')))) deg++;
+        }
+        return {ni, deg};
+      }).sort((a, b) => b.deg - a.deg || a.ni - b.ni).map(e => e.ni);
+      let focusCursor = -1;
+      const isPlainObj = v => v != null && typeof v === 'object' && !Array.isArray(v);
       const restoreSeries = prevIdx => {
         const s = origSeries[prevIdx];
         if (s && (s.type === 'graph' || s.type === 'sankey')) {
@@ -522,12 +683,12 @@
           const restoredNodes = (s[nk] || []).map(item => (item && typeof item === 'object') ? {
             ...item,
             itemStyle: {...item.itemStyle, opacity: item.itemStyle?.opacity ?? 1, borderColor: item.itemStyle?.borderColor, borderWidth: item.itemStyle?.borderWidth ?? 0},
-            label: item.label ? {...item.label, opacity: item.label.opacity ?? 1} : {opacity: 1},
+            ...(isPlainObj(item.label) ? {label: {...item.label, opacity: item.label.opacity ?? 1}} : {}),
           } : item);
           const restoredLinks = (s[lk] || []).map(link => (link && typeof link === 'object') ? {
             ...link,
             lineStyle: {...link.lineStyle, opacity: link.lineStyle?.opacity ?? (s.lineStyle?.opacity ?? (s.type === 'sankey' ? .35 : .65))},
-            label: link.label ? {...link.label, opacity: link.label.opacity ?? 1} : {opacity: 1},
+            ...(isPlainObj(link.label) ? {label: {...link.label, opacity: link.label.opacity ?? 1}} : {}),
           } : link);
           chart.setOption({series: origSeries.map((_, idx) => idx === prevIdx ? {[nk]: restoredNodes, [lk]: restoredLinks} : {})});
         }
@@ -572,7 +733,7 @@
           return {
             ...obj,
             itemStyle: {...obj.itemStyle, opacity: isActive ? (obj.itemStyle?.opacity ?? 1) : .16, ...(isTarget ? {borderColor: '#ffffff', borderWidth: 2} : {borderColor: obj.itemStyle?.borderColor, borderWidth: obj.itemStyle?.borderWidth ?? 0})},
-            label: {...obj.label, opacity: isActive ? 1 : .22},
+            ...(isPlainObj(obj.label) ? {label: {...obj.label, opacity: isActive ? (obj.label.opacity ?? 1) : .22}} : {}),
           };
         });
         const patchedLinks = links.map((link, li) => {
@@ -581,26 +742,40 @@
           return {
             ...link,
             lineStyle: {...link.lineStyle, opacity: isActive ? .95 : .08},
-            label: {...link.label, opacity: isActive ? 1 : .08},
+            // Only adjust opacity on existing plain-object label configs; never synthesize a label
+            // object or spread a string label (which breaks formatter `p.data.label` into '[object Object]').
+            ...(isPlainObj(link.label) ? {label: {...link.label, opacity: isActive ? (link.label.opacity ?? 1) : .08}} : {}),
           };
         });
         chart.setOption({series: origSeries.map((_, idx) => idx === sel.seriesIndex ? {[nk]: patchedNodes, [lk]: patchedLinks} : {})});
-        const label = (target && typeof target === 'object' ? (target.name ?? target.id) : target) ?? sel.name ?? '';
-        if (sel.seriesIndex === primaryIdx) focusSelect.value = String(sel.dataIndex);
+        const label = (target && typeof target === 'object' ? (target.displayName ?? target.name ?? target.id) : target) ?? sel.name ?? '';
+        if (sel.seriesIndex === primaryIdx) {
+          focusSelect.value = String(sel.dataIndex);
+          const pos = focusOrder.indexOf(sel.dataIndex);
+          if (pos >= 0) focusCursor = pos;
+        }
         focusText.replaceChildren(el('strong', String(label)), document.createTextNode(` · ${incidentCount}`));
         resetBtn.hidden = false;
         focusBar.hidden = false;
       };
       focusSelect.onchange = () => {
-        if (focusSelect.value === '') applyGraphFocus(null);
+        if (focusSelect.value === '') { focusCursor = -1; applyGraphFocus(null); }
         else {
           const di = Number(focusSelect.value);
           const item = primaryNodes[di];
-          const nm = item && typeof item === 'object' ? (item.name ?? item.id ?? '') : String(item ?? '');
+          const nm = item && typeof item === 'object' ? (item.displayName ?? item.name ?? item.id ?? '') : String(item ?? '');
           applyGraphFocus({seriesIndex: primaryIdx, dataIndex: di, name: nm});
         }
       };
-      resetBtn.onclick = () => applyGraphFocus(null);
+      nextBtn.onclick = () => {
+        if (!focusOrder.length) return;
+        focusCursor = (focusCursor + 1) % focusOrder.length;
+        const di = focusOrder[focusCursor];
+        const item = primaryNodes[di];
+        const nm = item && typeof item === 'object' ? (item.displayName ?? item.name ?? item.id ?? '') : String(item ?? '');
+        applyGraphFocus({seriesIndex: primaryIdx, dataIndex: di, name: nm});
+      };
+      resetBtn.onclick = () => { focusCursor = -1; applyGraphFocus(null); };
       const onChartClick = params => {
         if (!params || (params.seriesType !== 'graph' && params.seriesType !== 'sankey') || params.dataType !== 'node') return;
         if (locked && locked.seriesIndex === params.seriesIndex && locked.dataIndex === params.dataIndex) applyGraphFocus(null);
@@ -630,6 +805,18 @@
     const filters = Array.isArray(s.filters) ? s.filters.filter(f => f && typeof f.key === 'string') : [];
     const detailSpec = s.rowDetails;
     const langKey = (document.documentElement.lang || 'en').split('-')[0];
+    const ynPair = yesNoWords[langKey] || yesNoWords.en;
+    const ynFlagCols = new Set();
+    for (const c of columns) {
+      if (c.format || c.unit) continue;
+      const vals = allRows.map(r => r?.[c.key]).filter(v => v !== null && v !== undefined && v !== '');
+      if (vals.length && vals.every(v => typeof v === 'string' && (v === 'Y' || v === 'N'))) ynFlagCols.add(c.key);
+    }
+    const fmtTableCell = (col, raw, row) => {
+      if (col.format) return col.format(raw, row);
+      if (ynFlagCols.has(col.key) && (raw === 'Y' || raw === 'N')) return raw === 'Y' ? ynPair[0] : ynPair[1];
+      return CoworkNumber(raw, col.unit);
+    };
     const active = Object.create(null);
     let countNode = null;
     if (filters.length) {
@@ -707,7 +894,7 @@
         if (f.format) {
           try { val = f.format(raw, row); } catch (_err) { val = CoworkNumber(raw, f.unit); }
         } else {
-          val = CoworkNumber(raw, f.unit);
+          val = fmtTableCell(f, raw, row);
         }
         item.append(el('dt', f.label || f.key), el('dd', val));
         dl.append(item);
@@ -727,7 +914,7 @@
         const tr = el('tr', null, detailSpec ? 'row-expandable' : '');
         for (const [ci, c] of columns.entries()) {
           const td = el('td'); td.dataset.label = c.label;
-          const raw = row[c.key], value = c.format ? c.format(raw, row) : CoworkNumber(raw, c.unit);
+          const raw = row[c.key], value = fmtTableCell(c, raw, row);
           if (detailSpec && ci === 0) {
             const holder = el('span', null, 'row-first-cell');
             const ind = el('span', null, 'row-indicator'); ind.setAttribute('aria-hidden', 'true');

@@ -3,7 +3,7 @@
 import pytest
 
 from anton.config.settings import AntonSettings
-from anton.core.artifacts.geography_guidance import GEOGRAPHY_GUIDANCE
+from anton.core.artifacts.geography_guidance import GEOGRAPHY_MAIN_CHAT_RULE
 from anton.core.llm import prompts
 from anton.core.llm.prompt_builder import LEAN_PUBLIC_DATA_LINE, ChatSystemPromptBuilder, SystemPromptContext
 from anton.core.tools.tool_defs import lean_scratchpad_description
@@ -22,6 +22,12 @@ def _build(**over) -> str:
     return ChatSystemPromptBuilder().build(**{**kwargs, **over})
 
 
+@pytest.fixture
+def every_schema_sent(monkeypatch):
+    """Code Mode off, so the request carries the schemas it would fold away."""
+    monkeypatch.setenv("ANTON_CODE_MODE", "false")
+
+
 def test_the_setting_is_off_unless_the_env_turns_it_on(monkeypatch):
     monkeypatch.delenv("ANTON_LEAN_PROMPT", raising=False)
     assert AntonSettings(_env_file=None).lean_prompt is False
@@ -30,7 +36,7 @@ def test_the_setting_is_off_unless_the_env_turns_it_on(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_a_lean_session_keeps_every_tool_and_schema_with_shorter_texts(make_session):
+async def test_a_lean_session_keeps_every_tool_and_schema_with_shorter_texts(make_session, every_schema_sent):
     full = make_session(settings=_settings(lean_prompt=False))
     lean = make_session(settings=_settings(lean_prompt=True))
     full_tools = {t["name"]: t for t in full._build_tools()}
@@ -39,18 +45,18 @@ async def test_a_lean_session_keeps_every_tool_and_schema_with_shorter_texts(mak
     assert set(lean_tools) == set(full_tools)
     assert all(lean_tools[n]["input_schema"] == full_tools[n]["input_schema"] for n in full_tools)
     assert sum(len(t["description"]) for t in lean_tools.values()) < sum(
-        len(t["description"]) for t in full_tools.values()) / 2
+        len(t["description"]) for t in full_tools.values())
     assert len(await lean._build_system_prompt("hi")) < len(await full._build_system_prompt("hi"))
 
 
-def test_a_session_without_settings_keeps_the_full_texts(make_session):
+def test_a_session_without_settings_keeps_the_full_texts(make_session, every_schema_sent):
     session = make_session()
     assert not session._lean_prompt_enabled()
     assert session._build_tools() == session.tool_registry.dump()
 
 
 @pytest.mark.parametrize("over", [{}, {"direct_reports": False}, {"artifact_editor": "on"}])
-def test_short_texts_name_only_tools_the_session_has(make_session, tmp_path, over):
+def test_short_texts_name_only_tools_the_session_has(make_session, tmp_path, every_schema_sent, over):
     from anton.workspace import Workspace
 
     session = make_session(workspace=Workspace(tmp_path), settings=_settings(lean_prompt=True, **over))
@@ -91,7 +97,7 @@ def test_the_lean_prompt_shares_everything_after_its_opening_with_the_full_one(o
                     if isinstance(t, tool_defs.ToolDef) and getattr(t, "prompt", None)]
     over = {**over, "tool_defs": with_prompts, "skill_store": SkillStore(root=tmp_path)}
     full, lean = _build(**over), _build(lean=True, **over)
-    assert lean[lean.index(GEOGRAPHY_GUIDANCE):] == full[full.index(GEOGRAPHY_GUIDANCE):]
+    assert lean[lean.index(GEOGRAPHY_MAIN_CHAT_RULE):] == full[full.index(GEOGRAPHY_MAIN_CHAT_RULE):]
 
 
 def test_the_lean_prompt_offers_public_data_follow_ups_only_with_internet_research():

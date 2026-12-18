@@ -95,7 +95,7 @@
     + 'observed values in the data contract. If this is the true answer, add zeroReason (why, in the page language) ';
 
   // Shows a true zero's reason and records unexplained zeros and double counts.
-  function review(page, where, findings, doubled, sourced, rawFields) {
+  function review(page, where, findings, doubled, sourced, rawFields, nonZeroTableCols) {
     if (!page || typeof page !== 'object') return page;
     const shown = [], result = {...page};
     const zero = (what, owner) => sourced && findings.push(what + where + ZERO + 'to the ' + owner + '; the page shows it.');
@@ -129,16 +129,39 @@
         }
         const everyNumericZero = numericCols.length > 0 && numericCols.every(entry => entry.allZero);
         for (const {column, allZero} of numericCols) {
-          if (allZero) {
+          const colId = name + '\0' + String(column.key ?? column.label ?? '');
+          if (!allZero) {
+            if (!where && nonZeroTableCols) nonZeroTableCols.add(colId);
+          } else {
             if (hasReason(column.zeroReason)) reasons.push(column.zeroReason.trim());
             else if (everyNumericZero && hasReason(section.zeroReason)) reasons.push(section.zeroReason.trim());
+            else if (where && nonZeroTableCols && nonZeroTableCols.has(colId)) { /* proven non-zero in full view; filtered slice is a true zero */ }
             else zeros.push(quote(column.label));
           }
         }
         if (zeros.length) zero(name + ' shows 0 in every row of column' + (zeros.length > 1 ? 's ' : ' ') + list(zeros), 'column');
         // A row of zeros across a block of same-unit columns, such as weeks, while other rows have values.
+        // Exclude derived difference/delta columns (colC === colA - colB or colB - colA across all rows)
+        // so 2-scenario + delta comparison tables do not false-positive as 3-period blocks on legitimately unaffected rows.
+        const diffName = col => /(?:^|[^a-z])(delta|diff|difference|change|gain|variance|impact|vs|minus)(?:$|[^a-z])|[Δ±−]/i.test(`${col?.key || ''} ${col?.label || ''}`);
         for (const [unit, block] of blocks) {
           if (block.length < 3) continue;
+          const independent = block.length === 3 ? block.filter((col, ci) => {
+            const others = block.filter((_, oi) => oi !== ci);
+            const [a, b] = others;
+            let checked = 0, hasNeg = false, othersNonNeg = true;
+            const isDiff = rows.every(row => {
+              const va = amount(row?.[a.key]), vb = amount(row?.[b.key]), vc = amount(row?.[col.key]);
+              if (va === undefined || vb === undefined || vc === undefined) return true;
+              checked++;
+              if (vc < 0) hasNeg = true;
+              if (va < 0 || vb < 0) othersNonNeg = false;
+              const tol = 1e-4 * Math.max(1, Math.abs(va), Math.abs(vb));
+              return Math.abs(vc - (va - vb)) <= tol || Math.abs(vc - (vb - va)) <= tol;
+            });
+            return !(checked > 0 && isDiff && (diffName(col) || (hasNeg && othersNonNeg)));
+          }) : block;
+          if (independent.length < 3) continue;
           const empty = rows.filter(row => block.every(column => amount(row?.[column.key]) === 0));
           if (!empty.length || empty.length === rows.length) continue;
           const colReasons = block.every(column => hasReason(column?.zeroReason))
@@ -216,9 +239,10 @@
     if (config.overview) shown.overview = review(config.overview, '', findings, doubled, sourced, rawFields);
     await draw(shown);
     if (typeof config.render === 'function') {
+      const nonZeroTableCols = new Set();
       for (const {selection, where} of states(config)) {
         // A state that throws is reported by the page itself when it is opened.
-        try { review(config.render(CoworkSelection(selection)), where, findings, doubled, sourced, rawFields); } catch {}
+        try { review(config.render(CoworkSelection(selection)), where, findings, doubled, sourced, rawFields, nonZeroTableCols); } catch {}
       }
     }
     // One message per wrong figure, naming where it is shown.

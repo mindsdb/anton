@@ -238,10 +238,8 @@ def test_the_tool_takes_a_slug():
 def test_the_prompt_sends_the_agent_to_inspect_artifact():
     flat = " ".join(IN_REPLY_VISUALS_PROMPT.split())
     for needle in (
-        "When the user refers to something they did or picked in an inline artifact or widget",
-        '"what did I pick", "use these settings", "go with what I selected"',
-        "call `inspect_artifact` first and answer from it",
-        "Never claim you can't see the page.",
+        "Call `inspect_artifact` before answering page picks",
+        "never claim you can't see the page",
     ):
         assert needle in flat, needle
     assert "read it for the current selections" not in flat
@@ -251,10 +249,8 @@ def test_the_prompt_fixes_a_page_that_hides_the_pick():
     flat = " ".join(IN_REPLY_VISUALS_PROMPT.split())
     for needle in (
         "If it shows nothing that answers",
-        "such as a clicked chart bar",
-        "update the page in place (same slug) so it reports that choice through anton.setState",
-        "tell the user plainly that you couldn't see that choice, have fixed the page, "
-        "and ask them to make the pick again.",
+        "fix the page in place to report that choice through `anton.setState`",
+        "say you couldn't see the pick, and ask for it again",
     ):
         assert needle in flat, needle
 

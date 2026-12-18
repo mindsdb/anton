@@ -505,9 +505,8 @@ def test_both_heads_point_at_rung_five():
 
 def test_the_widget_rung_is_voice_friendly():
     flat = IN_REPLY_VISUALS_PROMPT.replace("\n", " ")
-    for needle in ("voice call", "title, visible text and current state", "set the state or submit",
-                   "self-describing JSON", '{"people":[{"name":"Ana Li","picked":true}]}', "not opaque ids",
-                   "render the page fully from any state", "short and human"):
+    # The `inline-pages` skill, which this rung names, holds the full voice rules.
+    for needle in ("self-describing JSON", "voice-friendly title/text/state", "`inline-pages`"):
         assert needle in flat, needle
 
 
@@ -730,4 +729,4 @@ async def test_update_artifact_does_not_rename_a_doc(tmp_path, doc_by):
 def test_every_update_artifact_variant_offers_a_rename(tool):
     assert tool.input_schema["properties"]["name"]["type"] == "string"
     assert "`name`" in tool.description
-    assert "<title>" in tool.description
+    assert "set this to rename" in tool.description

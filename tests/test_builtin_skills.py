@@ -109,6 +109,7 @@ class TestHintLabelDrift:
         out: set[str] = set()
         for t in texts:
             out.update(re.findall(r'recall_skill\(\\?"([a-z0-9-]+)\\?"\)', t))
+            out.update(re.findall(r"`((?:build|refresh)-[a-z0-9-]+)`", t))
         return out
 
     def test_prompt_hints_reference_shipped_skills(self, store):
@@ -326,8 +327,8 @@ class TestNoPathStillNamesASeparatePrdStep:
         will ask about anyway, nor write a PRD by hand."""
         from anton.core.llm.prompts import ARTIFACTS_PROMPT
 
-        assert "shows them a short brief" in ARTIFACTS_PROMPT
-        assert "Do NOT write a PRD yourself" in ARTIFACTS_PROMPT
+        assert "`generate_artifact` runs discovery" in ARTIFACTS_PROMPT
+        assert "Do NOT pre-fetch/geocode data in scratchpad, write a PRD" in ARTIFACTS_PROMPT
 
 
 class TestNoTextPromisesABriefAgreement:
@@ -411,8 +412,8 @@ class TestRecallIsConditionalNow:
     def test_recall_is_tied_to_the_manual_path(self):
         """The skill is not discarded — manual edits and unsupported types need it."""
         for name, text in self._texts().items():
-            assert "recall_skill" in text, name
             low = text.lower()
+            assert "recall `build-" in low, name
             assert "by hand" in low or "yourself" in low, name
 
 
@@ -424,15 +425,6 @@ class TestToolDescriptionsAfterTheSwitch:
         assert "SKILL PREREQUISITE" not in d
         assert "BEFORE writing any files" not in d
         assert "generate_artifact" in d
-
-    def test_create_artifact_keeps_a_conditional_recall_hint(self):
-        """The manual path does use the skill, and
-        test_tool_descriptions_reference_shipped_skills depends on this mention."""
-        from anton.core.tools.tool_defs import CREATE_ARTIFACT_TOOL
-
-        d = CREATE_ARTIFACT_TOOL.description
-        assert "recall_skill" in d
-        assert "by hand" in d.lower() or "yourself" in d.lower()
 
     def test_launch_backend_says_the_generator_launches_on_its_own(self):
         from anton.core.tools.tool_defs import LAUNCH_BACKEND_TOOL
@@ -887,11 +879,11 @@ class TestInstructionsMatchTheSandbox:
 
         skill = store.load("public-data-sources").declarative_md
         assert "list `yfinance` in the cell's `packages` array" in skill
-        assert "use yfinance (list it in the cell's `packages`)" in CHAT_SYSTEM_PROMPT
+        assert "`yfinance` via `packages`" in CHAT_SYSTEM_PROMPT
 
     def test_one_install_rule(self):
         from anton.core.llm.prompts import CHAT_SYSTEM_PROMPT
 
         assert "install action" not in CHAT_SYSTEM_PROMPT
         assert "install packages on the fly" not in CHAT_SYSTEM_PROMPT
-        assert "Importing a library never installs" in CHAT_SYSTEM_PROMPT
+        assert "declare libs in `packages`" in CHAT_SYSTEM_PROMPT

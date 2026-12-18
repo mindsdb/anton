@@ -21,25 +21,22 @@ import re
 # variant per deployment. Says nothing of fetching beforehand: with
 # direct generation the generator gathers the data itself.
 LIVE_DATA_AGENT = (
-    "LIVE DATA: a page cannot call outside services from the browser. A request for live, "
-    "real-time or auto-refreshing data gets `type=\"fullstack-stateless-app\"`: its backend "
-    "fetches the source and the page polls it. Pass any current values you already have in "
-    "`known_data` with their time and source, so the page shows them first. Never present a "
-    "snapshot as live, and never fake updates."
+    "LIVE DATA: browsers cannot call outside services. Only requests for live, real-time, or "
+    "auto-refreshing updates use `type=\"fullstack-stateless-app\"` (backend fetches, page polls); "
+    "static reports or current-status views over connected data stay `html-app`. Pass any current values "
+    "you already have in `known_data` with time and source. Never fake updates or present a snapshot as live."
 )
 
 # Where a fullstack app runs only once published (the cloud).
 LIVE_DATA_AGENT_PUBLISHED = LIVE_DATA_AGENT + (
-    " Here it runs once published, a few minutes after your turn: until then its preview "
-    "shows those values. Say so."
+    " It runs once published (a few minutes after your turn); until then its preview shows those values — say so."
 )
 
 # Where nothing starts an app backend.
 LIVE_DATA_AGENT_STATIC = (
-    "LIVE DATA: this deployment runs no app backends, and a page cannot call outside services "
-    "from the browser, so a request for live, real-time or auto-refreshing data becomes a "
-    "snapshot: the data goes in with its time and source, the page labels it, and you tell the "
-    "user it isn't live (asking again or a scheduled task refreshes it). Never fake updates."
+    "LIVE DATA: this deployment runs no app backends and browsers cannot call outside services, "
+    "so live/real-time/auto-refreshing requests become snapshots labelled with time and source "
+    "(tell the user it isn't live; asking again or a schedule refreshes it). Never fake updates."
 )
 
 # Every gathering step (ENG-5126): a page starts from what was fetched now.
@@ -54,10 +51,11 @@ LIVE_DATA_GATHER = (
 
 # The generator's gathering step, choosing the artifact type.
 LIVE_DATA_CHOICE = (
-    "\n\nLive data: when the request asks for live, real-time or "
-    "auto-refreshing data and `fullstack-stateless-app` is offered, choose it: "
-    "only a backend can fetch the source while the page is open. An `html-app` "
-    "shows the data gathered now, as a snapshot."
+    "\n\nLive data: choose `fullstack-stateless-app` (when offered) ONLY when the "
+    "request explicitly asks for live, real-time, streaming, or auto-refreshing "
+    "updates while the page stays open. A static report, dashboard, or current-"
+    "status/in-transit map over connected data sources without ongoing polling "
+    "stays an `html-app` snapshot."
 )
 
 # The html-app writer: a page with no server of its own. Its prompt names no

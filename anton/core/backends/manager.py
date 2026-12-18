@@ -140,6 +140,8 @@ class ScratchpadManager:
         )
         # Only a runtime that names `image_model` (the local one) speaks the pad's image protocol.
         self.pads_offer_images = self._factory_names_kwarg(runtime_factory, "image_model")
+        # Local runtimes can connect back to the host's loopback Code Mode RPC bridge.
+        self.pads_support_tool_bridge = self._factory_names_kwarg(runtime_factory, "image_model")
         global _warned_no_internet_research_kwarg
         if (not internet_research_enabled and not self._factory_takes_internet_research
                 and not _warned_no_internet_research_kwarg):

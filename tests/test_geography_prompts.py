@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from anton.core.artifacts.geography_guidance import GEOGRAPHY_GUIDANCE
+from anton.core.artifacts.geography_guidance import GEOGRAPHY_GUIDANCE, GEOGRAPHY_MAIN_CHAT_RULE
 from anton.core.llm.prompt_builder import (
     SESSION_CONTEXT_MARKER,
     ChatSystemPromptBuilder,
@@ -37,8 +37,8 @@ def test_main_agent_always_receives_geography_without_skill_recall(
         tool_defs=[tool], skill_store=None, project_context="A project",
     )
 
-    assert system.count(GEOGRAPHY_GUIDANCE) == 1
-    assert GEOGRAPHY_GUIDANCE in system.split(SESSION_CONTEXT_MARKER)[0]
+    assert system.count(GEOGRAPHY_MAIN_CHAT_RULE) == 1
+    assert GEOGRAPHY_MAIN_CHAT_RULE in system.split(SESSION_CONTEXT_MARKER)[0]
     assert "Procedural memory" not in system
     # A generate tool that takes `name` switches the prompt to the single-call instructions.
     assert ("This one\noperation registers the folder" in system) is tool_has_name

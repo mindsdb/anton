@@ -335,14 +335,10 @@ class TestMemorizeScope:
         from anton.core.tools.tool_defs import MEMORIZE_TOOL
 
         entry = MEMORIZE_TOOL.input_schema["properties"]["entries"]["items"]["properties"]
-        assert entry["scope"]["description"].startswith("'project' unless the user says")
-        assert "is 'project', even when it says 'always'" in MEMORIZE_TOOL.description
-        assert "'Always show amounts in EUR' is 'project'" in MEMORIZE_TOOL.description
-        assert "Choose 'global' only when the user says it applies to all their projects" in MEMORIZE_TOOL.description
-        assert "An instruction on how to answer or work is a rule, not a profile entry." in MEMORIZE_TOOL.description
-        assert 'Scope is "project" unless the user says a rule applies to all their projects' in CHAT_SYSTEM_PROMPT
-        assert "Never memorize what the project's own instructions in anton.md already say" in CHAT_SYSTEM_PROMPT
-        assert "Choose \"global\" for universal knowledge" not in CHAT_SYSTEM_PROMPT
+        assert entry["scope"]["enum"] == ["global", "project"]
+        assert "Scope `'project'` unless all-projects/universal/`profile`" in MEMORIZE_TOOL.description
+        assert "scope `'project'`, even for an \"always\" rule" in CHAT_SYSTEM_PROMPT
+        assert "never memorize `anton.md`" in CHAT_SYSTEM_PROMPT
 
     async def test_a_rule_kept_to_one_project_never_reaches_another(self, tmp_path):
         g, a, b = (tmp_path / name for name in ("global", "a", "b"))
