@@ -112,6 +112,17 @@ def test_an_engine_that_is_not_a_connector_id_is_dropped(engine):
     assert ref.engine is None
 
 
+def test_a_connection_shared_with_the_person_is_marked():
+    assert _datasource_ref(connection_id=69, credential_version=1, shared=True).shared is True
+    assert _datasource_ref(connection_id=69, credential_version=1).shared is False
+
+
+@pytest.mark.parametrize("shared", [False, 1, "true", None, [], {}])
+def test_a_shared_value_other_than_true_refuses_the_block(shared):
+    with pytest.raises(ValueError, match="datasource connection reference is invalid"):
+        _datasource_ref(connection_id=69, credential_version=1, shared=shared)
+
+
 def test_turn_request_without_a_datasource_block_parses_to_none():
     request = TurnRequestV1.from_json('{"protocol_version":1,"conversation_id":"c","input":"hi"}')
     assert request.datasource is None

@@ -1357,20 +1357,31 @@ if _cloud_turn and os.environ.get("ANTON_CLOUD_DATASOURCE_CONNECTIONS"):
             "unauthorized", "gateway_disabled", "invalid_request", "invalid_connection",
             "adapter_unavailable", "timed_out", "execution_failed", "authorization_unavailable",
             "capability_denied", "capability_conflict", "concurrency_limited",
+            "connection_busy", "access_removed",
             "authentication_failed", "connection_failed", "destination_forbidden",
             "insufficient_privileges", "operation_refused", "parameters_too_large",
             "query_too_large", "tls_failed", "unsupported_server",
         })
 
-        def _gateway_error_code(body):
-            """The gateway's own code when the body carries one of its codes; any
-            other body, including a proxy's page, is an outage to the agent."""
+        def _gateway_refusal(body):
+            """The agent's error for a refused operation: {'type': 'error', 'error_code'}
+            with the gateway's own code when the body carries one of its codes, plus
+            'retry_after' (whole seconds, 1 to 60) when a connection_busy body gives
+            one. Any other body, including a proxy's page, is an outage to the agent."""
+            unavailable = {"type": "error", "error_code": "datasource_unavailable"}
             try:
                 error = json.loads(body.decode("utf-8")) if len(body) <= 65_536 else None
             except ValueError:
-                return "datasource_unavailable"
+                return unavailable
             code = error.get("code") if isinstance(error, dict) else None
-            return code if code in _cloud_gateway_codes else "datasource_unavailable"
+            if not isinstance(code, str) or code not in _cloud_gateway_codes:
+                return unavailable
+            refusal = {"type": "error", "error_code": code}
+            retry_after = error.get("retry_after")
+            # type(), not isinstance(): a JSON true must not pass as one second.
+            if code == "connection_busy" and type(retry_after) is int and 1 <= retry_after <= 60:
+                refusal["retry_after"] = retry_after
+            return refusal
 
         def _gateway_base_is_safe():
             """Whether the turn key may go to the configured inference base: https,
@@ -1431,11 +1442,12 @@ if _cloud_turn and os.environ.get("ANTON_CLOUD_DATASOURCE_CONNECTIONS"):
             and the operation sent ('query' or 'schema'). Output: the rows as
             {'type': operation, ...} only when the body
             echoes this binding and stays inside every bound; otherwise
-            {'type': 'error', 'error_code'} with no text from the body. Raises
-            ValueError on a body that is not JSON, which the caller maps.
+            {'type': 'error', 'error_code'} with no text from the body, plus
+            'retry_after' for a busy connection. Raises ValueError on a body that
+            is not JSON, which the caller maps.
             """
             if status != 200:
-                return {"type": "error", "error_code": _gateway_error_code(body)}
+                return _gateway_refusal(body)
             if len(body) > 8_388_608:
                 return {"type": "error", "error_code": "result_too_large"}
             result = json.loads(body.decode("utf-8"))
@@ -1814,13 +1826,33 @@ import threading
 
 from anton.core.backends.wire import (
     HEARTBEAT_MARKER,
+    LAST_OUTPUT_NAME,
     MAX_OUTPUT,
     TAIL_OUTPUT,
-    truncation_note,
+    WHOLE_OUTPUT_MAX,
+    cut_output,
     PROGRESS_MARKER,
     STDOUT_CHUNK_MARKER,
     STDOUT_SCRUB_MARGIN,
 )
+
+
+_saved_output: str | None = None
+
+
+def _holds_saved_output() -> bool:
+    """Whether `LAST_OUTPUT_NAME` is the output saved there, not a value the agent's code set."""
+    return _saved_output is not None and namespace.get(LAST_OUTPUT_NAME) is _saved_output
+
+
+def _save_last_output(text: str) -> bool:
+    """Bind `text` to `LAST_OUTPUT_NAME` for later cells; False when the agent has its own value there."""
+    global _saved_output
+    if LAST_OUTPUT_NAME in namespace and not _holds_saved_output():
+        return False
+    _saved_output = namespace[LAST_OUTPUT_NAME] = text
+    return True
+
 
 # All _real_stdout writes go through this lock: the heartbeat thread writes
 # concurrently with the main thread's progress()/result emission, and a torn
@@ -2388,10 +2420,18 @@ while True:
                 "or ranking them.\n" + stdout_full
             )
         stdout_val = stdout_full
-        if len(stdout_val) > MAX_OUTPUT:
-            stdout_val = (
-                stdout_val[:MAX_OUTPUT]
-                + truncation_note(len(stdout_val))
+        last_output_saved = False
+        if len(stdout_full) > WHOLE_OUTPUT_MAX:
+            last_output_saved = _save_last_output(stdout_full)
+            # For readers other than LocalScratchpadRuntime. They scrub after
+            # this cut, so only the start is kept: a cut start of the end could
+            # open with the rest of a secret.
+            stdout_val = cut_output(
+                stdout_full[:MAX_OUTPUT],
+                "",
+                omitted=len(stdout_full) - MAX_OUTPUT,
+                rest=(MAX_OUTPUT, min(2 * MAX_OUTPUT, len(stdout_full))) if last_output_saved else None,
+                partial=len(stdout_full) > 2 * MAX_OUTPUT,
             )
 
         # Warn-only chdir visibility (ENG-578 fix #5): a cell's os.chdir
@@ -2415,7 +2455,13 @@ while True:
 
         # Persist session after each cell. Keep the return value: a swallowed failure here
         # is exactly how ENG-1124 stayed invisible for two months.
-        _session_dump_note = _dump_namespace(namespace)
+        # Out of the namespace meanwhile: dill stores a function with all its globals.
+        _kept_output = namespace.pop(LAST_OUTPUT_NAME) if _holds_saved_output() else None
+        try:
+            _session_dump_note = _dump_namespace(namespace)
+        finally:
+            if _kept_output is not None:
+                namespace[LAST_OUTPUT_NAME] = _kept_output
         if _session_dump_note:
             _session_notes.append(_session_dump_note)
 
@@ -2447,9 +2493,10 @@ while True:
     }
     if len(stderr_full) > MAX_OUTPUT:
         result["stderr_total"] = len(stderr_full)
-    if len(stdout_full) > MAX_OUTPUT:
+    if len(stdout_full) > WHOLE_OUTPUT_MAX:
         # For LocalScratchpadRuntime, which scrubs before it cuts. Only for cut
         # output: every reader of this result gets it, and "stdout" is unchanged.
+        result["last_output_saved"] = last_output_saved
         result["stdout_head"] = stdout_full[: MAX_OUTPUT + STDOUT_SCRUB_MARGIN]
         result["stdout_tail"] = stdout_full[-(TAIL_OUTPUT + STDOUT_SCRUB_MARGIN) :]
         result["stdout_total"] = len(stdout_full)

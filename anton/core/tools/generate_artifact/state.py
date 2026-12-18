@@ -523,11 +523,11 @@ class GenState:
     # `announce_brief` sent it in this call, or (acting first) an earlier turn
     # showed it — set by `orchestrator.run` from the entry. Not persisted.
     brief_shown: bool = False
-    # A gathering question timed out. The user is away, so the brief is
-    # written but not shown for confirmation: the run hands back
-    # `needs_confirmation`, and their late answer to the still-open card
-    # arrives as a repeat call carrying it. Not persisted.
-    question_unanswered: bool = False
+    # The question that timed out, from gathering or the brief's closing line.
+    # The user is away, so nothing more is asked or built and the run's result
+    # carries it, which ends the turn. Their late answer to the still-open
+    # card arrives as a repeat call. Not persisted.
+    unanswered_question: str = ""
     # The steps the write gate refused, in every builder loop of this run,
     # because the page builder only reads. The result names them. Saved in
     # the checkpoint, so a call that continues the run names them too.
