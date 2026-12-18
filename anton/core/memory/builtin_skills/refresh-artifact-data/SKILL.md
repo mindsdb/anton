@@ -28,7 +28,7 @@ Use this procedure for chat and scheduled data refreshes. Use the page editor fo
 ```python
 from pathlib import Path
 from anton.core.artifacts import report_tools as rt
-page = Path(artifact_folder) / primary_file
+page = Path(artifact_folder) / primary_file  # primary_file: the `primary` field from step 1's list_artifacts
 original = page.read_bytes()
 ```
 
@@ -42,9 +42,9 @@ rt.update(page, {
 })
 ```
 
-- For the id of a paragraph or other text element, pass plain text. For the id of a table, pass `rt.table` with that same `id`, or the new table lands inside the old one.
-- For the id of a section, pass every block it holds, charts included, and no others: all of its content except the heading is replaced. Never pass a section together with something inside it: `rt.update` refuses that.
+- For the id of a paragraph or other text element that holds only text, pass plain text. It is escaped and replaces the whole element, so a link or bold inside is lost. If the element holds a link or other markup, rebuild it with `rt.inline(..., rt.link(href, text), ...)`. For the id of a table, pass `rt.table` with that same `id`, or the new table lands inside the old one.
+- For the id of a section, pass every block it holds, charts included, and no others: all of its content except the heading is replaced. Keep the id on each inner block that has one, such as `rt.table(..., id=table_id)`, or the next refresh can't find it and gets "matches 0 elements". Never pass a section together with something inside it: `rt.update` refuses that.
 - Give `rt.table` numbers as numbers, not text, or the column loses its alignment.
-- Where an element has no id, replace its exact text in the file. Pass text from the source through `html.escape` first.
+- Where an element has no id, replace its exact text in the file. That text must appear exactly once in the file, the same rule `rt.update` uses for ids: a short phrase can also match the embedded data or another paragraph. Pass text from the source through `html.escape` first.
 - Update every figure the new data changes: tables, charts, totals, shares, rankings, dates, captions and the sentences that quote them. Recompute each one. Keep the wording and layout otherwise.
 - Read the page again and check that no old figure is left, then do step 4.
