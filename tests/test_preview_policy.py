@@ -108,3 +108,14 @@ def test_the_report_check_allows_an_image_host_the_policy_allows(tmp_path):
     with pytest.raises(ValueError, match="external resources"):
         report_tools.check(page)
     report_tools.check(page, policy=_with_static(img_hosts=(IMAGES,)))
+
+
+def test_a_deck_loads_its_libraries_from_the_library_base():
+    from anton.core.tools.generate_artifact import component_page
+
+    runtime = (component_page.HERE / "presentation.js").read_text()
+    moved = component_page._with_library_base(runtime, "https://cdn.example.test/npm/")
+
+    assert "const base = 'https://cdn.example.test/npm/';" in moved
+    assert "cdn.jsdelivr.net" not in moved
+    assert component_page._with_library_base(runtime, DEFAULT.library_base) == runtime

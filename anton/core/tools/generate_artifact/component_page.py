@@ -3,7 +3,11 @@ import difflib
 import re
 from pathlib import Path
 
+from anton.core.artifacts.preview_policy import DEFAULT
+
 HERE = Path(__file__).parent
+# The line in presentation.js that names where its libraries load from.
+_LIBRARY_BASE_LINE = "const base = 'https://cdn.jsdelivr.net/npm/';"
 BEGIN = "/* cowork-presentation-begin */"
 END = "/* cowork-presentation-end */"
 FALLBACK = "USE_HTML_WRITER"
@@ -558,6 +562,13 @@ def _extract_page_lang(program: str) -> str:
     return fallback or "en"
 
 
+def _with_library_base(runtime: str, base: str) -> str:
+    """The runtime loading its libraries from `base`."""
+    if runtime.count(_LIBRARY_BASE_LINE) != 1:
+        raise RuntimeError("presentation.js no longer names its library base on one line")
+    return runtime.replace(_LIBRARY_BASE_LINE, f"const base = {base!r};")
+
+
 def existing_program(html):
     match = re.search(re.escape(BEGIN) + r"(.*?)" + re.escape(END), html, re.S)
     return match.group(1).strip() if match else None
@@ -609,6 +620,7 @@ def document(program):
     lang = _extract_page_lang(program)
     runtime = "\n".join((HERE / name).read_text() for name in ("presentation_contract.js", "presentation.js", "presentation_data.js", "presentation_geography.js",
                                                      "presentation_reconcile.js"))
+    runtime = _with_library_base(runtime, DEFAULT.library_base)
     return (f'<!doctype html><html lang="{lang}"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width, initial-scale=1.0">'
             "<title>Artifact</title><style>" + css + "</style></head><body>"
