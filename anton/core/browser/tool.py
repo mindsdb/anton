@@ -745,6 +745,9 @@ def _step_body(tc_input: dict) -> dict:
     if any("element" in end and not _is_id(end["element"]) for end in _ends(step)):
         raise ValueError("`element` must be a whole number from the latest page, e.g. 17")
     body = {**step, "include_page": True}
+    # A slider's number often comes as a JSON number; hosts read only strings.
+    if step.get("action") == "select" and isinstance(step.get("value"), (int, float)) and not isinstance(step.get("value"), bool):
+        body["value"] = str(step["value"])
     # The model only ever reads coordinates off a screenshot, which the host
     # scales down on a wide viewport: say so, and the host scales them back.
     if _has_position(step):
@@ -2356,7 +2359,7 @@ BROWSER: you and the user share a real browser. The user sees it beside this cha
 - Once the results are open, change filters and search values by clicking the page (untick a filter to remove it), never by editing the address: an edited address can drop the other filters too.
 - Otherwise start with action=run, a goal, and every value it will need in `inputs` (dates as YYYY-MM-DD). run takes the steps it is sure of quickly, keeps what pages on its way show that the goal needs, and hands back with them and the page when it isn't sure; then continue with action=act.
 - To act yourself, use action=act with a step: {"action":"click","element":17}, {"action":"type","element":4,"text":"…","submit":true}, {"action":"select","element":9,"value":"Blue"}, {"action":"scroll","direction":"down"}, {"action":"press","element":4,"key":"Enter"}, {"action":"back"}, {"action":"navigate","url":"…"}. Element numbers come from the latest page.
-- A slider shows what it is set to and its place on its own scale: [9] slider "Maximum layover duration" value="23h 40m" (1420 of 0–1420). Set it with {"action":"select","element":9,"value":"180"}, a number on that scale; work the units out from value and the scale (here minutes, so 180 is 3 hours). A range filter has two sliders, its minimum and its maximum: set each one.
+- A slider that shows its scale shows what it is set to and its place on that scale: [9] slider "Maximum layover duration" value="23h 40m" (1420 of 0–1420). Set it with {"action":"select","element":9,"value":"180"}, a number on that scale; work the units out from value and the scale (here minutes, so 180 is 3 hours). A range filter has two sliders, its minimum and its maximum: set each one.
 - After typing into a field that offers suggestions (a city, an airport, an address), pick one by clicking its option in the list, not by pressing ArrowDown or Enter blind. After the search, check that the results title names the place you picked.
 - A calendar comes as a grid per month, its name above it. After picking a date, read the date field's value and check the day and the month before the next step; if it's wrong, pick again.
 - The page lists what is on screen in full. It may list more around it the same way, with "--- start of screen ---" and "--- end of screen ---" marking the screen; "Above" and "Below" then sum up the controls further out (unchecked unless marked), and "Further above" / "Further below" name the sections past them. Use any element number shown as it is: the browser scrolls to it. Reach the rest by scrolling the page, by {"action":"scroll","element":N,"direction":"down"} on a visible element inside a panel that scrolls (a list, a results pane), or by closing what covers them.

@@ -1454,6 +1454,13 @@ async def test_a_select_on_a_slider_says_what_it_now_shows():
     assert host.posted("/action")[-1] == {"action": "select", "element": 1139, "value": "180", "include_page": True}
 
 
+async def test_a_select_on_a_slider_sends_a_json_number_as_a_string():
+    host = FakeHost(pages=[_slider_page(1420, "23h 40m"), _slider_page(180, "3h 0m")])
+    session = make_session(host)
+    await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "select", "element": 1139, "value": 180}})
+    assert host.posted("/action")[-1]["value"] == "180"
+
+
 def test_the_prompt_says_how_to_set_a_slider():
     prompt = browser_tool.BROWSER_TOOL_PROMPT
     assert '{"action":"select","element":9,"value":"180"}, a number on that scale' in prompt
