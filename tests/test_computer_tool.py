@@ -64,7 +64,10 @@ class FakeBridge:
             return httpx.Response(200, json=fixture("healthz.json"))
         if path == "/observe":
             obs = fixture("observe.json")
-            obs["stopped"], self.stop_state = self.stop_state, None
+            # keep_stop (contract v1.3) reports the stop and leaves it pending.
+            obs["stopped"] = self.stop_state
+            if not body.get("keep_stop"):
+                self.stop_state = None
             if body.get("after_seq") is not None:
                 self.seq += 1 if self.changed else 0
             obs["frame"]["seq"] = self.seq
@@ -896,3 +899,67 @@ def test_ask_before_switches_reach_the_gate():
     gate = computer_tool._state(session).gate
     assert gate.ask_always == {"delete", "send"} and gate.ask_never == {"buy"}
     asyncio.run(session._computer_state.aclose())
+
+
+# ── contract v1.2/v1.3: skip_own, keep_stop ────────────────────────────────
+
+
+def test_every_contract_fixture_parses():
+    names = sorted(p.name for p in FIXTURES.iterdir())
+    assert names == [
+        "README.md", "act-request.json", "act-response.json", "confirm-request.json", "confirm-response.json",
+        "healthz.json", "lines.expected.json", "lines.txt", "observe-elements-only.json", "observe-window.json",
+        "observe.json", "runtime-credential.json",
+    ]
+    for name in names:
+        if name.endswith(".json"):
+            json.loads((FIXTURES / name).read_text())
+    for name in ("observe.json", "observe-elements-only.json", "observe-window.json"):
+        Observation.model_validate(fixture(name))
+    readme = (FIXTURES / "README.md").read_text()
+    assert "`skip_own` (contract v1.2" in readme and "`keep_stop` (contract v1.3" in readme
+
+
+def test_observe_sends_keep_stop_and_skip_own_only_when_on():
+    bridge = FakeBridge()
+    client = ComputerClient(url=URL, key=KEY, http=httpx.AsyncClient(transport=httpx.MockTransport(bridge.handler)))
+
+    async def go():
+        await client.observe()
+        await client.observe(keep_stop=True, skip_own=True)
+        await client.aclose()
+
+    asyncio.run(go())
+    plain, both = bridge.paths("/observe")
+    assert "keep_stop" not in plain and "skip_own" not in plain
+    assert both["keep_stop"] is True and both["skip_own"] is True
+
+
+def test_a_read_never_clears_the_persons_stop_until_a_later_turn():
+    bridge = FakeBridge()
+    session = make_session(bridge, decider=FakeDecider(0.0))
+    session._turn_count = 4
+    run(session, action="observe")
+    assert bridge.paths("/observe")[-1]["keep_stop"] is True
+    bridge.stop_state = "escape"  # the person presses Esc twice
+    out = run(session, action="observe")
+    assert out.reason == "computer_stopped" and bridge.stop_state == "escape"
+    # Same turn: the model acts again anyway; the stop still refuses it.
+    out = run(session, action="act", lines="click 10 10")
+    # (the bridge refused the /act: 409 stopped)
+    assert out.reason == "computer_stopped" and bridge.stop_state == "escape"
+    # The person speaks again: the first read clears the stop, and acts run.
+    session._turn_count = 5
+    run(session, action="observe")
+    assert "keep_stop" not in bridge.paths("/observe")[-1] and bridge.stop_state is None
+    out = run(session, action="act", lines="click 10 10")
+    assert out.reason != "computer_stopped" and len(bridge.acts()) == 2
+
+
+def test_without_a_turn_number_reads_clear_a_stop_as_before():
+    bridge = FakeBridge()
+    session = make_session(bridge, decider=FakeDecider(0.0))
+    bridge.stop_state = "escape"
+    out = run(session, action="observe")
+    assert out.reason == "computer_stopped" and bridge.stop_state is None
+    assert "keep_stop" not in bridge.paths("/observe")[-1]

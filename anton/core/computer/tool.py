@@ -30,9 +30,11 @@ screen as it is now, and an ``#N`` line written against the old element
 table ends the reply instead of running.
 
 The user can always stop a run with Esc twice, or by taking the mouse or
-keyboard: the bridge refuses the next act, and the observe that clears
-that stop reports it (``Observation.stopped``), so the run ends with
-"Stopped by you" and a stop is never lost.
+keyboard: the bridge refuses the next act, and an observe reports it
+(``Observation.stopped``), so the run ends with "Stopped by you" and a stop
+is never lost. Reads pass ``keep_stop`` (contract v1.3), so a read never
+clears the stop: the rest of that turn's acts stay refused. The first read
+of a later user turn clears it, since the person has spoken again.
 """
 
 from __future__ import annotations
@@ -94,7 +96,7 @@ STOPPED_BY_YOU = "Stopped by you"
 
 class UserStopped(Exception):
     """An observe reported a stop the user made (Esc twice, taking over, or
-    /stop). That observe cleared it on the bridge, so the run ends here."""
+    /stop), so the run ends here."""
 
     def __init__(self, reason: str, obs: Observation) -> None:
         super().__init__(reason)
@@ -108,6 +110,12 @@ class _ComputerState:
 
     client: ComputerClient
     gate: Gate
+    #: The session's turn this run belongs to (``ChatSession._turn_count``);
+    #: None when the session doesn't say, and then reads clear a stop as
+    #: before contract v1.3.
+    turn: int | None = None
+    #: The turn in which a stop was seen and left pending on the bridge.
+    stop_turn: int | None = None
     decider: Decider | None = None
     #: The latest observation the model was shown: its frame's pixels and its
     #: element numbers are what lines refer to.
@@ -201,7 +209,13 @@ async def _observe(
     observe reports a stop the user made: it cleared that stop, so nothing
     may act again in this run. ``require_change``: only a changed frame
     settles the gate's stale table (a sheet can animate in after the wait)."""
-    obs = await state.client.observe(elements=True, max_edge=MAX_EDGE, after_seq=after_seq, timeout_ms=timeout_ms)
+    # A stop seen in an earlier turn is cleared now that the person spoke
+    # again; otherwise a read leaves any stop pending (contract v1.3).
+    keep_stop = state.turn is not None and (state.stop_turn is None or state.stop_turn == state.turn)
+    obs = await state.client.observe(
+        elements=True, max_edge=MAX_EDGE, after_seq=after_seq, timeout_ms=timeout_ms, keep_stop=keep_stop,
+    )
+    state.stop_turn = state.turn if (keep_stop and obs.stopped) else None
     state.obs = obs
     state.gate.saw_elements(obs.elements)
     settled = not require_change or bool(obs.frame is not None and obs.frame.changed)
@@ -213,11 +227,18 @@ async def _observe(
     return obs
 
 
-def _begin(state: _ComputerState, request: str | None) -> None:
-    """A run for this request. What earlier turns read off the screen still
-    counts (the model still has their screenshots), so the link taint check
-    keeps the session's screen words (``Gate.saw``, capped at ``SEEN_CAP``)."""
+def _begin(state: _ComputerState, request: str | None, turn: int | None = None) -> None:
+    """A run for this request in this turn. What earlier turns read off the
+    screen still counts (the model still has their screenshots), so the link
+    taint check keeps the session's screen words (``Gate.saw``, capped at
+    ``SEEN_CAP``)."""
     state.gate.set_request(request)
+    state.turn = turn
+
+
+def _turn_of(session: "ChatSession") -> int | None:
+    turn = getattr(session, "_turn_count", None)
+    return turn if isinstance(turn, int) and not isinstance(turn, bool) else None
 
 
 def _turn_request(session: "ChatSession") -> str | None:
@@ -428,8 +449,9 @@ class _Reply:
             )
         except ComputerError as exc:
             if exc.code == "stopped":
-                # The user stopped an earlier act: never let the next observe
-                # clear that and carry on.
+                # The user stopped an earlier act: the stop stays pending, and
+                # this turn's reads leave it so.
+                self.state.stop_turn = self.state.turn
                 self.stopped = "stopped"
                 self.report.append(f"stopped at {cmd.raw!r}: the user stopped the computer")
                 self._halt("stopped")
@@ -442,6 +464,7 @@ class _Reply:
             self.last_seq = answer.last_seq
         result = answer.results[0] if answer.results else None
         if answer.stopped or (result is not None and result.error == "stopped"):
+            self.state.stop_turn = self.state.turn
             self.stopped = answer.stopped or "stopped"
             self.report.append(f"stopped at {cmd.raw!r}: the user stopped the run ({self.stopped})")
             self._halt("stopped")
@@ -530,7 +553,7 @@ async def _run_lines(state: _ComputerState, obs: Observation, lines: str, contex
 
 async def _do_observe(session: "ChatSession", tc_input: dict) -> ToolOutcome:
     state = _state(session)
-    _begin(state, _turn_request(session))
+    _begin(state, _turn_request(session), _turn_of(session))
     try:
         obs = await _observe(state)
     except UserStopped as stop:
@@ -551,7 +574,7 @@ async def _do_act(session: "ChatSession", tc_input: dict) -> ToolOutcome:
     if not isinstance(lines, str) or not lines.strip():
         raise ValueError("act needs `lines`: one command per line, e.g. click #3")
     state = _state(session)
-    _begin(state, _turn_request(session))
+    _begin(state, _turn_request(session), _turn_of(session))
     missing = _needs_screen(state.obs)
     if missing:
         obs = await _observe(state)
@@ -687,7 +710,7 @@ async def _do_do(session: "ChatSession", tc_input: dict) -> ToolOutcome:
     state = _state(session)
     # The user's own message, never the task: the model writes the task, so
     # a task carrying screen data must not make that data look requested.
-    _begin(state, _turn_request(session))
+    _begin(state, _turn_request(session), _turn_of(session))
     client = state.client
     deadline = time.monotonic() + RUN_DEADLINE_S
     history: list[str] = []
