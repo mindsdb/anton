@@ -1396,7 +1396,9 @@ async def _do_act(session: "ChatSession", tc_input: dict) -> str | ToolOutcome:
     went = f" The text went into [{new_field.id}] {_named(new_field)}, a new field, not [{body['element']}]." if new_field else ""
     focus = _focus_moved(body, current, page)
     focus_line = f" The focus is now in [{focus.id}] {_named(focus)}." if focus else ""
-    return f"Done: {_describe(body)}.{went}{focus_line}{_scrolled_to(current, body)}{stale}{tab_failed}\n\n{checked or _show(state, page)}"
+    slid = _element(page, body.get("element")) if body.get("action") == "select" else None
+    slider_line = f" It now shows {json.dumps(slid.value or '', ensure_ascii=False)}." if slid is not None and slid.range is not None else ""
+    return f"Done: {_describe(body)}.{went}{focus_line}{slider_line}{_scrolled_to(current, body)}{stale}{tab_failed}\n\n{checked or _show(state, page)}"
 
 
 def _step_alias(action: str) -> Callable[["ChatSession", dict], Awaitable[str | ToolOutcome]]:
@@ -2354,6 +2356,7 @@ BROWSER: you and the user share a real browser. The user sees it beside this cha
 - Once the results are open, change filters and search values by clicking the page (untick a filter to remove it), never by editing the address: an edited address can drop the other filters too.
 - Otherwise start with action=run, a goal, and every value it will need in `inputs` (dates as YYYY-MM-DD). run takes the steps it is sure of quickly, keeps what pages on its way show that the goal needs, and hands back with them and the page when it isn't sure; then continue with action=act.
 - To act yourself, use action=act with a step: {"action":"click","element":17}, {"action":"type","element":4,"text":"…","submit":true}, {"action":"select","element":9,"value":"Blue"}, {"action":"scroll","direction":"down"}, {"action":"press","element":4,"key":"Enter"}, {"action":"back"}, {"action":"navigate","url":"…"}. Element numbers come from the latest page.
+- A slider shows what it is set to and its place on its own scale: [9] slider "Maximum layover duration" value="23h 40m" (1420 of 0–1420). Set it with {"action":"select","element":9,"value":"180"}, a number on that scale; work the units out from value and the scale (here minutes, so 180 is 3 hours). A range filter has two sliders, its minimum and its maximum: set each one.
 - After typing into a field that offers suggestions (a city, an airport, an address), pick one by clicking its option in the list, not by pressing ArrowDown or Enter blind. After the search, check that the results title names the place you picked.
 - A calendar comes as a grid per month, its name above it. After picking a date, read the date field's value and check the day and the month before the next step; if it's wrong, pick again.
 - The page lists what is on screen in full. It may list more around it the same way, with "--- start of screen ---" and "--- end of screen ---" marking the screen; "Above" and "Below" then sum up the controls further out (unchecked unless marked), and "Further above" / "Further below" name the sections past them. Use any element number shown as it is: the browser scrolls to it. Reach the rest by scrolling the page, by {"action":"scroll","element":N,"direction":"down"} on a visible element inside a panel that scrolls (a list, a results pane), or by closing what covers them.

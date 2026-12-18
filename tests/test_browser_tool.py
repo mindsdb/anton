@@ -1431,6 +1431,35 @@ async def test_a_click_by_position_says_when_the_focus_landed_in_a_text_field(el
     assert ' The focus is now in [72] combobox "Where else?".' in result.content.split("\n", 1)[0]
 
 
+def _slider_page(now: float, shows: str) -> dict:
+    """Kayak's layover filter: two sliders on a scale of minutes."""
+    return {"url": "https://flights.example/", "title": "Flights", "text": "", "elements": [
+        {"id": 1138, "role": "slider", "name": "Minimum layover duration", "value": "0h 0m", "range": {"now": 0, "min": 0, "max": 1420}},
+        {"id": 1139, "role": "slider", "name": "Maximum layover duration", "value": shows, "range": {"now": now, "min": 0, "max": 1420}},
+    ]}
+
+
+def test_a_slider_line_shows_what_it_is_set_to_and_its_scale():
+    text = format_page(model(_slider_page(1420, "23h 40m")))
+    assert '[1139] slider "Maximum layover duration" value="23h 40m" (1420 of 0–1420)' in text
+    assert page_module.element_line(Page.model_validate(_slider_page(2.5, "2.5")).elements[1]).endswith("(2.5 of 0–1420)")
+
+
+async def test_a_select_on_a_slider_says_what_it_now_shows():
+    host = FakeHost(pages=[_slider_page(1420, "23h 40m"), _slider_page(180, "3h 0m")])
+    session = make_session(host)
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "select", "element": 1139, "value": "180"}})
+    assert result.ok
+    assert result.content.split("\n", 1)[0].endswith('. It now shows "3h 0m".')
+    assert host.posted("/action")[-1] == {"action": "select", "element": 1139, "value": "180", "include_page": True}
+
+
+def test_the_prompt_says_how_to_set_a_slider():
+    prompt = browser_tool.BROWSER_TOOL_PROMPT
+    assert '{"action":"select","element":9,"value":"180"}, a number on that scale' in prompt
+    assert "A range filter has two sliders, its minimum and its maximum: set each one." in prompt
+
+
 async def test_run_lists_where_the_focus_went_after_a_click(fake_jev):
     host = FakeHost(pages=[_focus_page(None), _focus_page(72)])
     session = make_session(host)

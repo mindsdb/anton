@@ -142,6 +142,7 @@ def test_the_page_fixture_reads_as_the_model_sees_it():
     assert '[3] textbox "Password" (password)' in text
     assert '[4] textbox "One-time code" (secret field)' in text
     assert '[2] textbox "Email" value="ada@example.test"' in text
+    assert '[11] slider "Maximum layover duration" value="23h 40m" (1420 of 0–1420)' in text
     assert PAGE_TEXT_HEADING in text
     assert "Forgot password?" not in text
     assert "1 more element not visible" in text
