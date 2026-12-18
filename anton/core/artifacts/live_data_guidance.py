@@ -16,6 +16,8 @@ to its page writers.
 
 import re
 
+from anton.core.artifacts.preview_policy import DEFAULT
+
 
 # The main agent, folded into its artifacts section (prompt_builder), one
 # variant per deployment. Says nothing of fetching beforehand: with
@@ -108,7 +110,6 @@ _DATA_SERVICE_URL = re.compile(
 _DATA_SCRIPT_TYPES = frozenset({"application/json", "application/ld+json", "text/plain", "importmap"})
 # The block the host inserts from the gathered data; the writer can't remove it.
 _OBSERVED_MARKER = "data-cowork-observed"
-_ALLOWED_HOST = "https://cdn.jsdelivr.net"
 
 
 def _inline_script_bodies(html: str) -> list[str]:
@@ -154,15 +155,17 @@ def _inline_script_bodies(html: str) -> list[str]:
     return bodies
 
 
-def data_service_in_page(html: str) -> str | None:
+def data_service_in_page(html: str, *, allowed_hosts: tuple[str, ...] = DEFAULT.static.connect_hosts) -> str | None:
     """The first data-service URL a page's inline scripts name, or None.
 
-    Scripts the host inserts from the gathered data and data blocks (JSON, ld+json)
-    are skipped: they hold source URLs, not browser calls.
+    A URL on one of `allowed_hosts` is not one. Scripts the host inserts from
+    the gathered data and data blocks (JSON, ld+json) are skipped: they hold
+    source URLs, not browser calls.
     """
+    allowed = tuple(f"https://{host}" for host in allowed_hosts)
     for body in _inline_script_bodies(html):
         for match in _DATA_SERVICE_URL.finditer(body):
             url = match.group(1)
-            if not url.lower().startswith(_ALLOWED_HOST):
+            if not url.lower().startswith(allowed):
                 return url
     return None

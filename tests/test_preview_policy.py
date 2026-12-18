@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+import pytest
+
 from anton.core.artifacts.preview_policy import (
     DEFAULT,
     JSDELIVR,
@@ -85,3 +87,24 @@ def test_a_live_app_loads_scripts_only_from_its_script_hosts():
     assert not any(
         "Script from a host" in e for e in verify_frontend(page, is_fullstack=True, live_app=True, policy=policy).errors
     )
+
+
+def test_the_data_service_check_skips_only_the_policys_data_hosts():
+    from anton.core.artifacts.live_data_guidance import data_service_in_page
+
+    page = "<script>fetch('https://data.example.test/v1/prices')</script>"
+    assert data_service_in_page(page) == "https://data.example.test/v1/prices"
+    assert data_service_in_page(page, allowed_hosts=(DATA,)) is None
+
+
+def test_the_report_check_allows_an_image_host_the_policy_allows(tmp_path):
+    from anton.core.artifacts import report_tools
+
+    page = tmp_path / "report.html"
+    page.write_text(
+        '<!doctype html><html lang="en"><head><meta name="viewport" content="width=device-width"></head>'
+        '<body><img src="https://images.example.test/logo.png"></body></html>'
+    )
+    with pytest.raises(ValueError, match="external resources"):
+        report_tools.check(page)
+    report_tools.check(page, policy=_with_static(img_hosts=(IMAGES,)))

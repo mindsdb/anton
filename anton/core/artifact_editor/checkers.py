@@ -49,6 +49,7 @@ from typing import TYPE_CHECKING, Literal, Protocol
 
 from anton.core.artifact_editor.workspace import WorkspaceError
 from anton.core.artifacts.live_data_guidance import data_service_in_page
+from anton.core.artifacts.preview_policy import DEFAULT, no_host_but
 
 if TYPE_CHECKING:
     from anton.core.artifact_editor.workspace import ArtifactWorkspace
@@ -264,7 +265,7 @@ class StaticChecker:
             findings.append(Finding(
                 "data_service",
                 f"{path} calls a data service from the browser ({service[:80]}): the preview and a "
-                "published page reach no host but jsDelivr. Show the data the page already has, "
+                f"published page reach {no_host_but(DEFAULT.static.connect_hosts)}. Show the data the page already has, "
                 "labelled with its time and source; only a fullstack app's own backend can fetch it live.",
                 source=path,
             ))
