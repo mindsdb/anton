@@ -5,7 +5,7 @@ import pytest
 from mcp_types import ToolAnnotations
 
 from anton.core.datasources.data_vault import LocalDataVault
-from anton.core.mcp import wiring
+from anton.core.mcp import tool_context, wiring
 from anton.core.mcp.client import McpSession
 from anton.core.mcp.tool_context import describe_mcp_tool_context_async
 from anton.core.tools.registry import ToolRegistry
@@ -149,6 +149,43 @@ async def test_cancelling_discovery_closes_the_session(tmp_path, sessions, monke
         await task
     _, closed = sessions
     assert len(closed) == 1
+
+
+async def test_a_server_that_never_answers_is_unavailable_after_the_limit_and_its_peer_lists(
+    tmp_path, sessions, monkeypatch
+):
+    vault = LocalDataVault(tmp_path)
+    vault.save("hubspot", "silent", {"_method": "mcp", "_access_mode": "write", "access_token": "silent"})
+    vault.save("hubspot", "good", {"_method": "mcp", "_access_mode": "write", "access_token": "good"})
+    make_session = wiring.McpSession
+    silent = set()
+
+    def factory(**kwargs):
+        session = make_session(**kwargs)
+        if kwargs.get("access_token") == "silent":
+            silent.add(session)
+        return session
+
+    list_tools = McpSession.list_tools
+
+    async def never_answers_when_silent(session):
+        if session in silent:
+            await asyncio.Future()
+        return await list_tools(session)
+
+    monkeypatch.setattr(wiring, "McpSession", factory)
+    monkeypatch.setattr(McpSession, "list_tools", never_answers_when_silent)
+    monkeypatch.setattr(tool_context, "TOOL_CONTEXT_TIMEOUT_SECONDS", 0.2)
+    rows = await asyncio.wait_for(describe_mcp_tool_context_async(vault, vault.list_connections()), timeout=5)
+    by_name = {r["name"]: r for r in rows}
+    assert by_name["silent"] == {
+        "engine": "hubspot", "name": "silent", "tools": [], "est_tokens": 0, "error": "unavailable",
+    }
+    assert by_name["good"]["error"] is None
+    assert by_name["good"]["tools"]
+    opened, closed = sessions
+    assert len(opened) == len(closed) == 2
+    assert set(opened) == set(closed)
 
 
 @pytest.mark.parametrize("broken", ["load", "allowed_tools"])

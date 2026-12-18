@@ -17,6 +17,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+#: Seconds one connection may take to open its session and list its tools.
+#: The close after it keeps the HTTP client's own timeout; the turn has no such limit.
+TOOL_CONTEXT_TIMEOUT_SECONDS = 10.0
+
 
 class ToolContext(TypedDict):
     """One tool as a turn sends it: its registered name, its description and
@@ -82,12 +86,15 @@ async def _list_and_close(
 
     A failure before a session opens, such as a record that will not load,
     is this connection's alone: it reads as unavailable and its peers still
-    list. ``disambiguate`` is None for a record that could not be read.
+    list. So does a server that has not opened and listed its tools within
+    TOOL_CONTEXT_TIMEOUT_SECONDS; its session is closed on the way out.
+    ``disambiguate`` is None for a record that could not be read.
     """
     if disambiguate is None:
         return None
     try:
-        tools, session = await _discover_one(vault, engine, name, disambiguate=disambiguate)
+        async with asyncio.timeout(TOOL_CONTEXT_TIMEOUT_SECONDS):
+            tools, session = await _discover_one(vault, engine, name, disambiguate=disambiguate)
     except Exception as exc:
         _log_failure(engine, name, exc)
         return None
@@ -105,8 +112,9 @@ async def describe_mcp_tool_context_async(
 
     Opens one MCP session per MCP connection and closes it before returning.
     A connection that fails, from an unreadable record to a server that does
-    not answer, reads ``error: "unavailable"`` with no tools; its peers still
-    list. Cancellation propagates.
+    not answer within TOOL_CONTEXT_TIMEOUT_SECONDS, reads ``error:
+    "unavailable"`` with no tools; its peers still list. Cancellation
+    propagates.
     """
     targets = _guarded_targets(vault, connections)
     async with asyncio.TaskGroup() as group:
