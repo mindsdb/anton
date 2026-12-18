@@ -56,6 +56,7 @@ from anton.core.artifact_editor.page_shape import page_damage
 from anton.core.artifact_editor.patch import Diagnosis, PatchParseError, apply_patch, parse_patch
 from anton.core.artifact_editor.records import EditRecord
 from anton.core.artifact_editor.workspace import HTML_SUFFIXES, ArtifactWorkspace, Snapshot, WorkspaceError
+from anton.core.artifacts.preview_policy import DEFAULT as DEFAULT_PREVIEW_POLICY, PreviewPolicy
 
 if TYPE_CHECKING:
     from anton.core.llm.provider import LLMResponse, ToolCall
@@ -280,6 +281,7 @@ class ArtifactEditor:
         conversation_id: str = "",
         escalation: bool = False,
         max_fix_rounds: int | None = None,
+        preview_policy: PreviewPolicy = DEFAULT_PREVIEW_POLICY,
     ) -> None:
         self.ws = workspace
         self.llm = llm
@@ -297,7 +299,7 @@ class ArtifactEditor:
         # checks of any channel go back for repair; the next one gives up.
         self.max_fix_rounds = max_fix_rounds
         self._base_system = prompts.instructions(
-            multi_file=getattr(workspace, "multi_file", False) is True
+            multi_file=getattr(workspace, "multi_file", False) is True, policy=preview_policy,
         ) + (prompts.QUICK_EDIT_INSTRUCTIONS if escalation else "")
         self.system = self._base_system
         self._has_cowork_page = False

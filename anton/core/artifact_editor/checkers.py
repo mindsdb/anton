@@ -49,7 +49,7 @@ from typing import TYPE_CHECKING, Literal, Protocol
 
 from anton.core.artifact_editor.workspace import WorkspaceError
 from anton.core.artifacts.live_data_guidance import data_service_in_page
-from anton.core.artifacts.preview_policy import DEFAULT, no_host_but
+from anton.core.artifacts.preview_policy import DEFAULT, PreviewPolicy, no_host_but
 
 if TYPE_CHECKING:
     from anton.core.artifact_editor.workspace import ArtifactWorkspace
@@ -201,7 +201,11 @@ class StaticChecker:
 
     channel = "static"
 
-    def __init__(self, *, node: str | None | Literal["auto"] = "auto", cell_sandbox=None, read_policy=None) -> None:
+    def __init__(
+        self, *, node: str | None | Literal["auto"] = "auto", cell_sandbox=None, read_policy=None,
+        preview_policy: PreviewPolicy = DEFAULT,
+    ) -> None:
+        self._connect_hosts = preview_policy.static.connect_hosts
         # Under a sandbox policy no process is started on the agent's files:
         # the JSON, Python and HTML checks still run in this process.
         if cell_sandbox is not None:
@@ -260,12 +264,12 @@ class StaticChecker:
             ))
         # A page never calls a data service from the browser (ENG-5126): the
         # preview and a published page block it, and the page shows nothing.
-        service = data_service_in_page(text)
+        service = data_service_in_page(text, allowed_hosts=self._connect_hosts)
         if service:
             findings.append(Finding(
                 "data_service",
                 f"{path} calls a data service from the browser ({service[:80]}): the preview and a "
-                f"published page reach {no_host_but(DEFAULT.static.connect_hosts)}. Show the data the page already has, "
+                f"published page reach {no_host_but(self._connect_hosts)}. Show the data the page already has, "
                 "labelled with its time and source; only a fullstack app's own backend can fetch it live.",
                 source=path,
             ))
@@ -721,6 +725,7 @@ def select_checker(
     live_app_address: Callable[[], Awaitable[str | None]] | None = None,
     preview_staged: bool = False,
     backend: "AppBackend | None" = None,
+    preview_policy: PreviewPolicy = DEFAULT,
 ) -> ChainChecker:
     """The checks this environment can run for an artifact of ``kind``.
 
@@ -739,7 +744,7 @@ def select_checker(
     """
     from anton.core.artifacts import html_lint, render_check
 
-    chain: list[Checker] = [PackageChecker(), StaticChecker(cell_sandbox=cell_sandbox, read_policy=read_policy)]
+    chain: list[Checker] = [PackageChecker(), StaticChecker(cell_sandbox=cell_sandbox, read_policy=read_policy, preview_policy=preview_policy)]
     if backend is not None:
         chain.append(BackendChecker(backend))
     service = render_check.configured_url() is not None
