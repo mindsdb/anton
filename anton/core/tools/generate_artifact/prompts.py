@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING
 from anton.core.artifacts.geography_guidance import GEOGRAPHY_GUIDANCE
 from anton.core.artifacts.live_data_guidance import LIVE_DATA_BACKEND, LIVE_DATA_PAGE, LIVE_DATA_POLLING
 from anton.core.artifacts.presentation_guidance import CRAFT_GUIDANCE, PRESENTATION_GUIDANCE
-from anton.core.artifacts.preview_policy import DEFAULT, PreviewPolicy, host_names
+from anton.core.artifacts.preview_policy import DEFAULT, host_names
 from anton.utils.datasources import DATASOURCES_HEADER
 
 from .discovery.notes import EXEC_OUTPUT_MAX
@@ -32,6 +32,13 @@ from .state import REPLY_BODY_CHARS, language_name
 if TYPE_CHECKING:
     from anton.core.memory.skills import Skill
     from anton.utils.datasources import CatalogConnection, DatasourceCatalog
+
+
+def _name_hosts(text: str) -> str:
+    """Fill a prompt block's `{library_base}` and `{data_hosts}` from the preview policy."""
+    return text.replace("{library_base}", DEFAULT.library_base).replace(
+        "{data_hosts}", host_names(DEFAULT.static.connect_hosts)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -91,13 +98,6 @@ digraph artifact_generation {
 # and carry the write protocol in `_gen_html_output_protocol`; the write half
 # that used to be stacked on top of this block (`_ROLE_WRITE`, `_ROLE`)
 # reached no live prompt and was removed.
-def _name_hosts(text: str, policy: PreviewPolicy = DEFAULT) -> str:
-    """Fill a prompt block's `{library_base}` and `{data_hosts}` from the preview policy."""
-    return text.replace("{library_base}", policy.library_base).replace(
-        "{data_hosts}", host_names(policy.static.connect_hosts)
-    )
-
-
 _ROLE_COMMON = """\
 You are a focused, single-purpose worker inside an artifact-generation pipeline.
 You do exactly the job your task section describes, then call `finish`.
@@ -294,6 +294,7 @@ step and costs a regeneration, unless the item says it is only a warning:
   stylesheet or an external image is only a warning, but the app preview
   does not load it: keep styles in `<style>` and embed images as `data:` URIs.\
 """
+_VERIFIER_CONTRACT = _name_hosts(_VERIFIER_CONTRACT)
 
 # The browser gate, one bullet per page kind: the html-app page is loaded
 # from disk right after the static checks (`verify_frontend_live`), the
@@ -301,8 +302,6 @@ step and costs a regeneration, unless the item says it is only a warning:
 # (`verify_app_live`, S-02). Two texts because the html-app prompt must not
 # speak of a fullstack app, and the failure it can see differs (a local file
 # under file://, a URL of the page's own origin over http).
-_VERIFIER_CONTRACT = _name_hosts(_VERIFIER_CONTRACT)
-
 _BROWSER_GATE_HTML = """\
 - Where a headless browser is available, the page is also loaded once right
   after these checks, on a deployment that supports it the way the app

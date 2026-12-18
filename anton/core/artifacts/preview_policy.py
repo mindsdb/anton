@@ -35,7 +35,6 @@ class PreviewPolicy:
 
     static: PagePolicy
     live_app: PagePolicy
-    version: int = 1
 
     def page(self, *, live_app: bool) -> PagePolicy:
         return self.live_app if live_app else self.static
