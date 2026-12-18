@@ -111,6 +111,9 @@ CLOUD_TOOL_ALLOWLIST = frozenset(
         # host temp folder and then into an artifact folder; no site script
         # is ever saved. Core registers it wherever the artifact tools are.
         "capture_site_style",
+        # One shell command as a scratchpad cell: the same sandbox and write
+        # check as `scratchpad`, which the prompt sends shell commands to.
+        "run_command",
     }
 )
 
