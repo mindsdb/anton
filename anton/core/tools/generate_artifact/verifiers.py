@@ -608,8 +608,8 @@ def verify_frontend(
     #    A check that a correct artifact fails and an incorrect one passes is
     #    worse than no check.
     #
-    #    A data file of an exact-version npm package on jsDelivr is the
-    #    one absolute URL allowed: the artifact hosts let a page reach it.
+    #    A data file of an exact-version npm package on a policy data host is
+    #    the one absolute URL allowed: the artifact hosts let a page reach it.
     page = policy.page(live_app=live_app)
     absolute = _absolute_call_detail(html, is_fullstack=is_fullstack, page=page)
     if absolute:
@@ -1120,8 +1120,8 @@ def _browser_verdict(findings, *, served: bool) -> VerifyResult:
                 f"does not exist: {f.detail}"
             )
         elif f.kind == "blocked_request":
-            # The local browser loads a page the way the preview does
-            # (ENG-5126). Its gate allows jsDelivr alone, whatever the policy.
+            # The local browser loads a page the way the preview does. Its gate
+            # allows jsDelivr alone, whatever the policy.
             errors.append(
                 "Loaded in a headless browser, the page broke the app preview's content "
                 f"security policy (it reaches no host but https://{JSDELIVR}): {f.detail}"
