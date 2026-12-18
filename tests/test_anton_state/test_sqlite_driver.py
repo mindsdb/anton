@@ -227,3 +227,96 @@ def test_query_clamps_to_max_limit(drv, monkeypatch):
     for i in range(8):
         drv.put({"pk": "u1", "sk": f"k{i:03d}"}, if_not_exists=False, if_version=None)
     assert len(drv.query("u1", sk_prefix=None, filters=None, consistent=True, limit=1000)) == 3
+
+
+def test_unconditional_put_within_same_millisecond_bumps_version_monotonically(drv, monkeypatch):
+    """Prevent ABA lost updates when two unconditional puts land in the same millisecond."""
+    import anton_state.sqlite_driver as sd
+
+    monkeypatch.setattr(sd.time, "time", lambda: 1.001)
+    drv.put({"pk": "u1", "sk": "k1", "val": "B1"}, if_not_exists=False, if_version=None)
+    seen = drv.get("u1", "k1", consistent=True)
+    assert seen is not None
+
+    drv.put({"pk": "u1", "sk": "k1", "val": "B2"}, if_not_exists=False, if_version=None)
+    latest = drv.get("u1", "k1", consistent=True)
+    assert latest is not None and latest["_v"] > seen["_v"]
+
+    with pytest.raises(ConditionalCheckFailed):
+        drv.put({"pk": "u1", "sk": "k1", "val": "A"}, if_not_exists=False, if_version=seen["_v"])
+    assert drv.get("u1", "k1", consistent=True)["val"] == "B2"
+
+
+def test_update_with_if_version_zero_fails_on_missing_row(drv):
+    with pytest.raises(ConditionalCheckFailed):
+        drv.update("u1", "missing", set_fields={"val": "A"}, add_fields=None, if_version=0)
+    assert drv.get("u1", "missing", consistent=True) is None
+
+
+def test_put_and_delete_if_version_reject_expired_row(drv):
+    drv.put({"pk": "u1", "sk": "ttl", "val": "old", "expires_at": time.time() - 10},
+            if_not_exists=False, if_version=None)
+    # Grab the hidden row's version directly from SQLite to simulate a stale client.
+    with drv._connect() as con:
+        raw = con.execute("SELECT body FROM items WHERE pk=? AND sk=?", ("u1", "ttl")).fetchone()
+    import json
+    stale_v = json.loads(raw["body"])["_v"]
+    with pytest.raises(ConditionalCheckFailed):
+        drv.put({"pk": "u1", "sk": "ttl", "val": "zombie"}, if_not_exists=False, if_version=stale_v)
+    with pytest.raises(ConditionalCheckFailed):
+        drv.delete("u1", "ttl", if_version=stale_v)
+
+
+def test_query_clamps_negative_limit_to_zero(drv):
+    drv.put({"pk": "u1", "sk": "k1"}, if_not_exists=False, if_version=None)
+    assert drv.query("u1", sk_prefix=None, filters=None, consistent=True, limit=-1) == []
+
+
+def test_delete_and_recreate_does_not_reuse_stale_version(drv, monkeypatch):
+    """A stale writer holding the pre-delete version must not match a recreated row (ABA)."""
+    import anton_state.sqlite_driver as sd
+
+    monkeypatch.setattr(sd.time, "time", lambda: 1.001)
+    drv.put({"pk": "u1", "sk": "k1", "val": "v1"}, if_not_exists=False, if_version=None)
+    stale_v = drv.get("u1", "k1", consistent=True)["_v"]
+
+    drv.delete("u1", "k1", if_version=None)
+    drv.put({"pk": "u1", "sk": "k1", "val": "recreated"}, if_not_exists=False, if_version=None)
+    assert drv.get("u1", "k1", consistent=True)["_v"] > stale_v
+    with pytest.raises(ConditionalCheckFailed):
+        drv.put({"pk": "u1", "sk": "k1", "val": "stale"}, if_not_exists=False, if_version=stale_v)
+    assert drv.get("u1", "k1", consistent=True)["val"] == "recreated"
+
+
+def test_delete_and_recreate_after_optimistic_writes_overtook_clock(drv, monkeypatch):
+    import anton_state.sqlite_driver as sd
+
+    monkeypatch.setattr(sd.time, "time", lambda: 1.0)
+    drv.put({"pk": "u1", "sk": "k1"}, if_not_exists=False, if_version=None)
+    v = drv.get("u1", "k1", consistent=True)["_v"]
+    for _ in range(5):  # optimistic writes push _v past wall-clock millis
+        drv.put({"pk": "u1", "sk": "k1"}, if_not_exists=False, if_version=v)
+        v += 1
+    drv.delete("u1", "k1", if_version=None)
+    for _ in range(10):
+        drv.put({"pk": "u1", "sk": "k1"}, if_not_exists=False, if_version=None)
+    assert drv.get("u1", "k1", consistent=True)["_v"] > v
+    with pytest.raises(ConditionalCheckFailed):
+        drv.delete("u1", "k1", if_version=v)
+
+
+def test_increment_after_delete_resumes_above_deleted_version(drv):
+    drv.increment("u1", "c", field="n", by=1)
+    drv.increment("u1", "c", field="n", by=1)
+    old_v = drv.get("u1", "c", consistent=True)["_v"]
+    drv.delete("u1", "c", if_version=None)
+    drv.increment("u1", "c", field="n", by=1)
+    assert drv.get("u1", "c", consistent=True)["_v"] > old_v
+
+
+def test_tombstone_cleared_when_row_recreated(drv):
+    drv.put({"pk": "u1", "sk": "k1"}, if_not_exists=False, if_version=None)
+    drv.delete("u1", "k1", if_version=None)
+    drv.put({"pk": "u1", "sk": "k1"}, if_not_exists=False, if_version=None)
+    with drv._connect() as con:
+        assert con.execute("SELECT COUNT(*) FROM tombstones").fetchone()[0] == 0
