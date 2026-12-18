@@ -283,6 +283,10 @@ class Artifact(BaseModel):
     # (`presentation_guidance.is_presentation_request`), so a viewer can offer
     # deck exports. Records written before this field load as False.
     presentation: bool = False
+    # The catalog style (`artifacts.styles`, ENG-5738) the last successful
+    # build used, by slug, so the app can show it and a later edit stays in
+    # it. None for an artifact no build styled.
+    style: str | None = None
     port: int | None = None
 
     # ── Agent-declared datasources (fullstack apps) ─────────────

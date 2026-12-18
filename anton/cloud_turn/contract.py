@@ -184,6 +184,10 @@ web_search(): the organization has zero data retention.
 A request with `ui_locale` (a tag in `anton.core.llm.ui_locale.UI_LOCALE_NAMES`:
 en, es, pt-BR, de, fr, it, ja, ko, zh-CN) tells the agent which
 language the user's app is set to (ENG-4149); absent or unsupported adds nothing.
+A request with `brand` (an object: name, accent, background_light,
+background_dark, font, radius, logo_data_uri, guidelines, house_style,
+allowed_styles; all optional) builds artifacts in the organization's brand and
+within its allowed styles (ENG-5738); a malformed key is dropped.
 
 Answer lines on stdin (interactive turns only), one JSON object per line,
 at most 64 KB:
@@ -1035,6 +1039,14 @@ class TurnRequestV1:
     #: session validates it (`anton.core.llm.ui_locale`); absent, or a
     #: controller that does not forward it, leaves the prompt unchanged.
     ui_locale: str | None = None
+    #: The organization's brand (ENG-5738): an object whose keys are all
+    #: optional (name, accent, background_light, background_dark, font,
+    #: radius, logo_data_uri, guidelines, house_style, allowed_styles).
+    #: Passed on as sent (None when not an object), like `ui_locale`; the
+    #: session reads it defensively (`artifacts.styles.brand.parse_brand`): a
+    #: key of the wrong type, a colour that is not hex or an unknown style is
+    #: dropped.
+    brand: dict | None = None
     #: Whether the host answers `artifact_check` events with `check_result`
     #: stdin lines (the user's open artifact preview, ENG-4227). Only a JSON
     #: `true` turns it on: without a host that answers, every artifact edit
@@ -1119,6 +1131,7 @@ class TurnRequestV1:
             web_search=d.get("web_search", True) is True,
             multi_file_artifacts=d.get("multi_file_artifacts") is True,
             ui_locale=d.get("ui_locale") if isinstance(d.get("ui_locale"), str) else None,
+            brand=d.get("brand") if isinstance(d.get("brand"), dict) else None,
             preview_checks=d.get("preview_checks") is True,
             # Same defensive isinstance check as oauth/trace.
             connectors=(
