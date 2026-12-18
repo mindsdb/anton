@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict
 
 from anton.core.backends.sandbox import cell_sandbox_of, validate_pad_name
+from anton.core.backends.wire import LAST_OUTPUT_NAME, TRUNCATION_PREFIX
 from anton.core.llm.prompts import ANTON_NOTE
 from anton.core.llm.provider import usable_call_id
 from anton.core.settings import UncheckedMode
@@ -1378,23 +1379,22 @@ _LLM_LOGS_MAX = 1_200
 _LLM_STDERR_MAX = 2_500
 
 
-def _compact_stdout_for_llm(
-    stdout: str, *, max_output: int, truncation_prefix: str, note_fn
-) -> str:
+def _compact_stdout_for_llm(stdout: str, *, compact_lines: bool = True) -> str:
     """Compact oversized raw scratchpad stdout for LLM context while keeping
-    headers, exact computed summaries, 2-5 KB structured query results,
-    truncation notes, and cwd notes intact."""
-    orig_len = len(stdout)
+    headers, exact computed summaries, 2-5 KB structured query results, and
+    cwd notes intact. The scratchpad itself limits the length; output it cut
+    keeps its notes, which shortening it again would misstate."""
+    if TRUNCATION_PREFIX in stdout:
+        return stdout
     lines = stdout.splitlines(keepends=True)
     new_lines: list[str] = []
     changed = False
-    trunc_marker = truncation_prefix.strip()
     for ln in lines:
         body = ln.rstrip("\r\n")
         eol = ln[len(body):]
         if (
-            len(body) > _LLM_LINE_COMPACT_MIN
-            and trunc_marker not in body
+            compact_lines
+            and len(body) > _LLM_LINE_COMPACT_MIN
             and len(_STRUCT_SEP_RE.findall(body)) >= 12
         ):
             omitted = len(body) - _LLM_LINE_HEAD - _LLM_LINE_TAIL
@@ -1407,12 +1407,7 @@ def _compact_stdout_for_llm(
                 changed = True
                 continue
         new_lines.append(ln)
-    out = "".join(new_lines) if changed else stdout
-
-    # Output the scratchpad already cut keeps its own cut and note; cutting again would misstate it.
-    if len(out) > max_output and truncation_prefix not in out:
-        return out[:max_output] + note_fn(orig_len)
-    return out
+    return "".join(new_lines) if changed else stdout
 
 
 def format_cell_result(cell) -> str:
@@ -1424,19 +1419,16 @@ def format_cell_result(cell) -> str:
     [stderr] — warnings and stderr writes
     [error]  — Python traceback if the cell raised an exception
 
-    cowork-server's figure sources read these labels, the truncation note and
-    the no-output sentence (cowork/harnesses/anton_harness/stream_formatter.py),
+    cowork-server's figure sources read these labels and the no-output
+    sentence (cowork/harnesses/anton_harness/stream_formatter.py),
     so a change here needs the same change there.
     """
     parts: list[str] = []
     if cell.stdout:
-        from anton.core.backends.wire import MAX_OUTPUT, TRUNCATION_PREFIX, truncation_note
-
         stdout = _compact_stdout_for_llm(
             cell.stdout,
-            max_output=MAX_OUTPUT,
-            truncation_prefix=TRUNCATION_PREFIX,
-            note_fn=truncation_note,
+            # A slice of the saved output is the text the model asked to see.
+            compact_lines=LAST_OUTPUT_NAME not in (cell.code or ""),
         )
         parts.append(f"[output]\n{stdout}")
     if cell.logs if hasattr(cell, "logs") else False:
