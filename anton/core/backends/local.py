@@ -55,6 +55,7 @@ from anton.core.backends.wire import (
     WEB_SEARCH_ENV,
     LAST_OUTPUT_NAME,
     MAX_OUTPUT,
+    SAVED_WHOLE_NOTE,
     TAIL_OUTPUT,
     WHOLE_OUTPUT_MAX,
     cut_output,
@@ -348,6 +349,8 @@ def _clip_stdout(raw: str, total: int, cwd_note: str, raw_tail: str, *, saved: b
     care at its cut start as `_salvage_tail`, which leaves little or none of
     it when lines are long; the start of the output then fills the limit.
     `saved` says whether the pad kept the whole output in `LAST_OUTPUT_NAME`.
+    The pad decides that by the length before the scrub, so output the scrub
+    brings within `WHOLE_OUTPUT_MAX` is shown whole with `SAVED_WHOLE_NOTE`.
     """
     if total <= len(raw) + len(raw_tail):
         raw += raw_tail[len(raw) - total :] if total > len(raw) else ""
@@ -375,6 +378,8 @@ def _clip_stdout(raw: str, total: int, cwd_note: str, raw_tail: str, *, saved: b
             text = cut_output(head, tail, omitted=tail_from - shown_to, rest=rest, partial=bool(rest) and rest[1] < tail_from)
         else:
             text = f"... (output withheld: it could not be scrubbed safely, {total} chars total)"
+    elif saved:
+        text += ("\n" if text and not text.endswith("\n") else "") + SAVED_WHOLE_NOTE
     if cwd_note:
         text += ("\n" if text and not text.endswith("\n") else "") + cwd_note
     return text

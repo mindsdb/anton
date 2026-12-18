@@ -290,6 +290,26 @@ async def test_the_suggested_slice_skips_no_row_when_the_scrub_changes_lengths(t
         assert end % width == 0
 
 
+async def test_output_the_scrub_brings_within_the_limit_says_it_replaced_the_saved_output(tmp_path):
+    """The pad saves output by its length before the scrub; shown whole, it must still say so."""
+    secret = _secret_of(122)
+    cell = await _print_saved_secret(
+        tmp_path, secret, "'x' * 11950 + ' ' + secret", "print('y' * 13000)", "print('x' * 11950 + ' ' + secret)",
+        "print(last_output[:3], len(last_output))",
+    )
+
+    assert cell.stdout == "xxx 12074\n"
+
+
+async def test_output_the_scrub_brings_within_the_limit_is_shown_whole_with_a_note(tmp_path):
+    secret = _secret_of(122)
+    cell = await _print_saved_secret(tmp_path, secret, "'x' * 11950 + ' ' + secret")
+
+    assert "Attention!" not in cell.stdout
+    assert cell.stdout.startswith("x" * 11950 + " [DS_POSTGRES_PROD__PASSWORD]\n")
+    assert cell.stdout.endswith("available in the variable `last_output` until other output is cut.)\n")
+
+
 async def test_output_that_scrubs_away_entirely_says_it_was_withheld(tmp_path):
     """When nothing safe is left to show, the cell says output was withheld."""
     secret = _secret_of(300)

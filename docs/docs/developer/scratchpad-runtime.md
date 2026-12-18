@@ -83,7 +83,9 @@ under `<workspace>/.anton/scratchpad-venvs/<name>/` (falling back to
   lines are very long, the end is dropped, because a secret cut in two could
   not be recognized there, and the start gets the whole 10,000. The worker
   keeps the full text in the cell variable `last_output` until the next cut
-  output. It is not part of the session snapshot, and a variable of that name
+  output. The worker decides by the length before the scrub, so output the
+  scrub brings within 12,000 characters is shown whole, with a line saying it
+  is saved. It is not part of the session snapshot, and a variable of that name
   set by a cell is left alone; the note then says the output was not saved.
   The variable holds the text before scrubbing, so the output of a cell that
   names it is also checked for parts of saved secrets a slice cut in two, and

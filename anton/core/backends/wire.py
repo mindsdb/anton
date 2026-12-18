@@ -73,10 +73,15 @@ LAST_OUTPUT_NAME = "last_output"
 # How the note at a cut and the one after the kept end start. cowork-server
 # drops both notes from what a cell printed by this text, and links a slice back
 # to its query by "available in the variable `last_output`" in the pointer
-# `cut_output` writes, so rewording that phrase breaks the link
-# (cowork/harnesses/anton_harness/figure_sources.py).
+# `cut_output` writes and in `SAVED_WHOLE_NOTE`, so rewording that phrase breaks
+# the link (cowork/harnesses/anton_harness/figure_sources.py).
 TRUNCATION_PREFIX = "Attention! The output has been truncated because it reached the "
 TRUNCATION_END_PREFIX = "Attention! The output was truncated because it reached the "
+# After output the pad saved by its length that the scrub then shortened to
+# within `WHOLE_OUTPUT_MAX`: it is shown whole, but `LAST_OUTPUT_NAME` changed.
+SAVED_WHOLE_NOTE = (
+    f"(This output is also saved and available in the variable `{LAST_OUTPUT_NAME}` until other output is cut.)\n"
+)
 
 
 def cut_output(head: str, tail: str, *, omitted: int, rest: tuple[int, int] | None, partial: bool = False) -> str:

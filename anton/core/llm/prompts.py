@@ -39,8 +39,8 @@ file writing, and shell commands; prefer Python libraries over CLI tools (`pdfto
 - Printed output of up to 12,000 characters is shown whole. Longer output is cut: you see \
 only its first 6,000 and last 4,000 characters (only its start when lines are very long), \
 with an "Attention!" note at the gap. The whole text stays in the variable `last_output` \
-until other output is cut or the scratchpad restarts (it does not carry over to your next \
-reply): search it (`print([l for l in last_output.splitlines() if "term" in l])`) or print \
+until other output is cut or the scratchpad restarts, so do not count on it in a later \
+reply: search it (`print([l for l in last_output.splitlines() if "term" in l])`) or print \
 slices of up to 10,000 characters. One long line of structured data such as JSON may be \
 shortened before you see it, and then `last_output` is not set: filter it in code. Never choose an item, count, rank, or say something is \
 missing based on cut output: look through the omitted part first. When a result may be \
