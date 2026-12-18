@@ -411,3 +411,51 @@ def test_an_unmarked_title_slide_holding_one_image_is_fitted(browser):
         assert _near(page.evaluate(RECT, "#s"), _want(1280, 720))
     finally:
         page.close()
+
+
+# ── slides styled as children of the body ───────────────────────────
+
+
+def test_css_for_slides_as_children_of_the_body_still_applies_once_they_are_wrapped(browser):
+    page = _open(browser, _page(
+        "body > .slide{position:absolute;top:0;left:0;width:1920px;height:1080px;opacity:0}"
+        "html > body > .slide.on{opacity:1}"
+        "@media screen{body > section.slide{background:rgb(255, 0, 0)}}",
+        "<section class='slide on' id=a>A</section><section class=slide id=b>B</section>"))
+    try:
+        assert page.evaluate("a.parentElement.hasAttribute('data-anton-deck-wrap')")
+        assert page.evaluate("getComputedStyle(a).opacity") == "1"
+        assert page.evaluate("getComputedStyle(b).opacity") == "0"
+        assert page.evaluate("getComputedStyle(a).backgroundColor") == "rgb(255, 0, 0)"
+        assert _near(page.evaluate(RECT, "#a"), _want(1280, 720))
+        assert _near(page.evaluate(RECT, "#b"), _want(1280, 720))
+    finally:
+        page.close()
+
+
+def test_a_copied_rule_wins_and_loses_where_the_original_did(browser):
+    # `.slide.hidden` (0,2,0) beat `body > .slide` (0,1,1) before wrapping, and still does.
+    page = _open(browser, _page(
+        ".slide.hidden{display:none}"
+        "body > .slide{position:absolute;top:0;left:0;width:1920px;height:1080px;display:block}",
+        "<section class=slide id=a>A</section><section class='slide' id=b>B</section>"
+        "<section class='slide hidden' id=c>C</section>"))
+    try:
+        assert page.evaluate("getComputedStyle(c).display") == "none"
+        assert page.evaluate("getComputedStyle(a).display") == "block"
+    finally:
+        page.close()
+
+
+def test_a_slide_added_to_the_body_later_joins_the_same_wrapper(browser):
+    page = _open(browser, _page(
+        ".slide{position:absolute;top:0;left:0;width:1920px;height:1080px;opacity:0}.slide.on{opacity:1}",
+        "<section class='slide on' id=a>A</section><section class=slide id=b>B</section>"
+        "<script>setTimeout(()=>{const s=document.createElement('section');s.className='slide';s.id='c';"
+        "document.body.appendChild(s)},200)</script>"), wait=900)
+    try:
+        assert page.evaluate("document.querySelectorAll('[data-anton-deck-wrap]').length") == 1
+        assert page.evaluate("c.parentElement.hasAttribute('data-anton-deck-wrap')")
+        assert _near(page.evaluate(RECT, "#a"), _want(1280, 720))
+    finally:
+        page.close()
