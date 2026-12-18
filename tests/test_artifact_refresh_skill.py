@@ -173,3 +173,14 @@ async def test_a_page_with_a_dataset_and_figures_as_text_is_refreshed_and_undone
         assert [page.read_bytes(), data.read_bytes()] == before
     finally:
         await session.close()
+
+
+def test_a_refresh_shows_a_compiled_pages_script(tmp_path, capsys):
+    folder, _, code = dashboard(tmp_path)
+    page = folder / "counts.html"
+    script = 'const rows = data.concat([{ day: "2026-12-12", count: 12 }]);'
+    page.write_text(page.read_text().replace(
+        code, f"<script>const runtime = 1;\n/* cowork-presentation-begin */\n{script}\n/* cowork-presentation-end */</script>"))
+    refresh_data(folder, {"rows": [{"count": 24, "label": "Monday"}]})
+    out = capsys.readouterr().out
+    assert script in out and "runtime" not in out
