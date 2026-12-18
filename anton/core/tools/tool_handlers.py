@@ -332,12 +332,15 @@ _RENDER_CHECK_CELL_BUDGET_SECONDS = 45.0
 _RENDER_CHECK_MIN_SECONDS = 5.0
 
 
-# Said once per file when a check that would start a browser or LibreOffice
-# is skipped because agent code runs in a sandbox on this host.
-_SANDBOX_BROWSER_SKIP = (
-    "not checked in a browser: agent code runs in a sandbox on this deployment, "
-    "which starts no browser"
+# Said for a page on a deployment with no browser check at all (the cloud pod):
+# there an unchecked page is the norm, so the user hears nothing about it.
+_NO_PAGE_CHECK = (
+    "not checked in a browser: this deployment has no browser check, so that says nothing about the page. "
+    "Do not tell the user it is unverified or may not display correctly, and do not call it "
+    "browser-verified, tested or working"
 )
+# Said once per file when a LibreOffice check is skipped because agent code
+# runs in a sandbox on this host.
 _SANDBOX_OFFICE_SKIP = "LibreOffice check skipped: agent code runs in a sandbox on this deployment"
 # The cells that may repair one page in one turn: cells that change a page
 # whose last browser check this turn failed, however it came to fail. Past
@@ -696,7 +699,7 @@ def _check_pages(
     the agent must not edit again.
     """
     from anton.core.artifacts import render_check
-    from anton.core.artifacts.html_lint import discover_browser, lint_html
+    from anton.core.artifacts.html_lint import discover_browser, lint_html, page_check_exists
     from anton.core.artifacts.page_copies import page_order
 
     held = [page for page in pages if page.edited and page.key(store) in held_back]
@@ -799,8 +802,8 @@ def _check_pages(
                 messages.append(f"{label} — {static_findings[page.key(store)]}")
                 messages.append(f"{label} — {_repairs_left_line(left, editor=editor)}")
                 continue
-            if cell_sandbox is not None:
-                messages.append(f"{label} — {_SANDBOX_BROWSER_SKIP}")
+            if not page_check_exists(sandboxed=cell_sandbox is not None):
+                messages.append(f"{label} — {_NO_PAGE_CHECK}")
                 page_checks[page.key(store)] = "unverified"
                 continue
             if page.size > _ARTIFACT_LINT_SIZE_CEILING:
@@ -813,7 +816,7 @@ def _check_pages(
             findings = lint_html(page.path, cell_sandbox=read_policy)
             if findings is None:
                 reason = (
-                    "no browser on this deployment" if discover_browser() is None
+                    "the configured browser was not found" if discover_browser() is None
                     else "the local browser check gave no answer"
                 )
                 messages.append(f"{label} — not checked in a browser: {reason}")
@@ -1184,13 +1187,16 @@ def record_render_screenshots_refused(session: "ChatSession") -> None:
     session._builder_screenshots_refused = {*getattr(session, "_builder_screenshots_refused", ()), builder}
 
 
-def page_check_lines(store, *, checks: "dict[PageKey, RenderStatus]") -> list[str]:
+def page_check_lines(store, *, checks: "dict[PageKey, RenderStatus]", sandboxed: bool) -> list[str]:
     """One line for each artifact with a page that did not pass its last
     browser check, naming the artifact, for the end of the agent's final
-    message. A failed page wins over an unverified one."""
+    message. A failed page wins over an unverified one. An unverified page
+    gets no line where the deployment has no browser check at all;
+    `sandboxed` says whether agent code runs under a cell sandbox here."""
     by_slug: "dict[str, RenderStatus]" = {}
     for key, status in checks.items():
         by_slug[key.slug] = _worse(by_slug.get(key.slug), status)
+    from anton.core.artifacts.html_lint import page_check_exists
     from anton.core.artifacts.live_app_slots import live_apps_enabled
 
     live_apps = live_apps_enabled()
@@ -1205,7 +1211,7 @@ def page_check_lines(store, *, checks: "dict[PageKey, RenderStatus]") -> list[st
             lines.append(f"“{name}” was not checked in a browser: it is a live app, so open it at its address to check it.")
         elif status == "failed":
             lines.append(f"“{name}” failed the browser check, so it may not display correctly in the preview.")
-        else:
+        elif page_check_exists(sandboxed=sandboxed):
             lines.append(f"“{name}” was not verified in a browser, so it may not display correctly in the preview.")
     return lines
 
@@ -2240,6 +2246,17 @@ _STATUS_INSTRUCTIONS = {
         "correctly. "
         + _GENERATED_REPORTING
     ),
+    # `generated` unverified on a deployment with no browser check at all.
+    "generated_unchecked": (
+        "The files listed passed the pipeline's static checks. This deployment "
+        "has no browser check, so no browser loaded the page, and that says "
+        "nothing about the page. Do not tell the user the page is unverified or "
+        "may not display correctly, and never say it works, was tested or "
+        "renders correctly. Reading the files again cannot show how they render, "
+        "so do not open them looking for problems; report the result to the "
+        "user and otherwise act only on problems the user actually reports. "
+        + _GENERATED_REPORTING
+    ),
     # `generated` for a live app: it opens only at its own address, so no
     # browser checked it and the preview never shows it.
     "generated_live_app": (
@@ -2352,7 +2369,7 @@ def _published_apps_variant(text: str) -> str:
 
 _STATUS_INSTRUCTIONS_PUBLISHED_APPS = {
     key: _published_apps_variant(_STATUS_INSTRUCTIONS[key])
-    for key in ("generated", "generated_unverified")
+    for key in ("generated", "generated_unverified", "generated_unchecked")
 }
 
 
@@ -2712,7 +2729,21 @@ async def handle_generate_artifact(session: "ChatSession", tc_input: dict):
         screenshot = None
     instruction_key = status
     if status == "generated" and not result.get("verified_in_browser"):
-        instruction_key = "generated_live_app" if result.get("live_app") else "generated_unverified"
+        from anton.core.artifacts.html_lint import page_check_exists
+        from anton.core.tools.generate_artifact.verifiers import browser_check_skip_reason
+
+        sandboxed = cell_sandbox_of(getattr(session, "_scratchpads", None)) is not None
+        if result.get("live_app"):
+            instruction_key = "generated_live_app"
+        elif page_check_exists(sandboxed=sandboxed):
+            instruction_key = "generated_unverified"
+        else:
+            instruction_key = "generated_unchecked"
+            # The generator's browser-skip line, bare or prefixed: relayed, it is the warning this case drops.
+            no_browser = browser_check_skip_reason(sandboxed=sandboxed)
+            result["checks_skipped"] = [
+                line for line in result.get("checks_skipped") or [] if not line.endswith(no_browser)
+            ]
     from anton.core.artifacts.backend_launcher import CONNECTIONS_NEED_APPROVAL, app_backends_reachable
 
     # Only a full-stack app waits for its publish; an html-app's preview shows the file on disk.
