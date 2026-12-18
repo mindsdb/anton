@@ -135,6 +135,8 @@ _SENTINEL_REASONS = {
     "scratchpad_missing_name": (TIER_SELF, "missing_name"),
     # No `action` and no `code`, or an action the tool does not have.
     "scratchpad_unknown_action": (TIER_SELF, "invalid_argument"),
+    # `run_command` with no command, or a cwd or timeout of the wrong type.
+    "run_command_bad_input": (TIER_SELF, "invalid_argument"),
     "missing_name": (TIER_SELF, "missing_argument"),
     "missing_slug": (TIER_SELF, "missing_argument"),
     "missing_description": (TIER_SELF, "missing_argument"),
