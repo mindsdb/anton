@@ -77,6 +77,22 @@ under `<workspace>/.anton/scratchpad-venvs/<name>/` (falling back to
   (stdin/stdout pipes, own process group). Cells are written to stdin with a
   delimiter; results come back as JSON between result markers, with
   `progress()` lines streamed in between.
+- **Long output**: stdout up to 12,000 characters reaches the model whole.
+  Longer stdout is cut to its first 6,000 and last 4,000 characters, with a
+  note at the gap and another after the end (`cut_output` in `wire.py`). When
+  lines are very long, the end is dropped, because a secret cut in two could
+  not be recognized there, and the start gets the whole 10,000. The worker
+  keeps the full text in the cell variable `last_output` until the next cut
+  output. The worker decides by the length before the scrub, so output the
+  scrub brings within 12,000 characters is shown whole, with a line saying it
+  is saved. It is not part of the session snapshot, and a variable of that name
+  set by a cell is left alone; the note then says the output was not saved.
+  The variable holds the text before scrubbing, so the output of a cell that
+  names it is also checked for parts of saved secrets a slice cut in two, and
+  so are its stderr, logs, error text and any output recovered after a timeout.
+  One exception: compaction of long structured lines (one-line JSON) still
+  shortens a line over 6,000 characters before the model sees it, and
+  `last_output` is not set for it. That is handled separately.
 - **Timeouts**: `compute_timeouts(estimated_seconds)` derives a total timeout
   (roughly 2x the LLM's `estimated_execution_time_seconds`) and an inactivity
   timeout (default 30s, extended by `progress()` calls). On timeout the whole
@@ -519,6 +535,8 @@ bound only while the turn offers it, and held to the turn's remaining `ANTON_MAX
 which the host sends with each cell),
 `progress(message)` (inactivity-timer reset), and `sample(var)` (type-aware
 variable inspection).
+
+`last_output` is not a helper: it exists only after a cell whose output was cut.
 
 Each model call from these helpers builds its own provider client and closes it before the call returns. A sync call runs on an event loop that `asyncio.run` closes when the call ends, so a client kept for the next call would hand it a connection tied to a closed loop.
 
