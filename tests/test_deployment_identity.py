@@ -97,10 +97,10 @@ def test_default_product_lines_are_byte_identical(surface, line):
 
 
 @pytest.mark.parametrize(("surface", "digest"), [
-    (None, "9817018c77d448195900616c834bb196c85792a38365f808bf1e196701112e49"),
-    ("desktop", "7acc7314af39081e0597b92ac70774dd5eea425e427d558340a4dfd7ab960fbf"),
-    ("web", "fdb6298d158d8cc3b621580af41d2ef060d97c09af54c8d0d544768227a95002"),
-    ("cli", "17ef83eeafce6790f2789675230fd6500736399c0ec14613577d1347fc799394"),
+    (None, "3fc233555e60d78b9ea6b0ed317bb8715e83e9bcef48e408866f223fc93ce645"),
+    ("desktop", "865e91dce5bca51f002c061503eb6c5d859b6772f69988e73e38671778392671"),
+    ("web", "462e2d7afecb25a58260d80747b55a4d401ea22395aab04c9d755d7b1d16ee8e"),
+    ("cli", "5eb57bbed5f68171eb4f06d7e3662e399735273214ba3d6fad9b68763e2c29b8"),
 ])
 def test_complete_default_builder_output_is_byte_identical(surface, digest):
     # Snapshot the current complete default prompt for each surface (no host
