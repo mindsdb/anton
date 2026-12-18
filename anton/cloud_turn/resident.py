@@ -46,6 +46,7 @@ PRELOAD_MODULES = (
     # Building the session.
     "anton.cloud_turn.__main__",
     "anton.config.settings",
+    "anton.core.artifacts.backend_launcher",
     "anton.core.backends.local",
     "anton.core.llm.client",
     "anton.core.llm.identity",
@@ -62,6 +63,9 @@ PRELOAD_MODULES = (
     "anton.core.artifacts.report_tools",
     "anton.core.artifacts.snapshot",
     "anton.core.artifacts.store",
+    "anton.core.artifacts.style_reference",
+    "anton.core.artifacts.styles.cards",
+    "anton.core.artifacts.styles.render",
     "anton.core.artifacts.xlsx_lint",
     "anton.core.artifacts.xlsx_office_check",
     "anton.core.browser.config",
@@ -69,7 +73,9 @@ PRELOAD_MODULES = (
     "anton.core.memory.cortex",
     "anton.core.memory.hippocampus",
     "anton.core.tools.artifact_staging",
+    "anton.core.tools.capture_site_style",
     "anton.core.tools.edit_artifact",
+    "anton.core.tools.show_style_options",
     "anton.minds_client",
     "anton.tools",
     # The provider's first streamed request.

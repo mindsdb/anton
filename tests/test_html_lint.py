@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import urlparse
 
 import pytest
 
@@ -386,6 +387,25 @@ def test_a_static_page_reaching_another_host_is_blocked_like_the_preview(tmp_pat
     )
     findings = lint_html(page, cell_sandbox=None)
     blocked = [f.detail for f in findings if f.kind == "blocked_request"]
-    assert any("query1.finance.yahoo.com" in d for d in blocked)
-    assert any("stream.example.com" in d for d in blocked)
+    hosts = {urlparse(d).hostname for d in blocked}
+    assert {"query1.finance.yahoo.com", "stream.example.com"} <= hosts
     assert not any(d.startswith("data:") for d in blocked)
+
+
+def test_overlapping_text_becomes_a_finding():
+    """A two-line headline drawn over its subtitle, reported by the runner's
+    overlap check, reaches the verifier as an `overlap` finding."""
+    findings = _findings_from_result({
+        "overlaps": [{"a": "Make the first prompt the product", "b": "A hero for SMB teams"}],
+    })
+    assert [(f.kind, f.detail) for f in findings] == [
+        ("overlap", '"Make the first prompt the product" and "A hero for SMB teams"'),
+    ]
+
+
+def test_the_runner_measures_overlap_on_every_load():
+    runner = (Path(__file__).parents[1] / "anton/core/artifacts/_html_lint_runner.js").read_text()
+    assert "const OVERLAP_CHECK" in runner
+    assert "result.overlaps = await win.webContents.executeJavaScript(OVERLAP_CHECK)" in runner
+    # Decks animate in: the check measures the final frame, not words mid-flight.
+    assert "animation.finish()" in runner

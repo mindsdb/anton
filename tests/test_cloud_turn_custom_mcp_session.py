@@ -189,8 +189,8 @@ def test_every_definition_at_the_limits_registers_after_the_built_in_tools_sorte
     assert len(custom) == 2 + len(_USABLE_TEXTS)
     assert custom == sorted(custom)
     assert names == [name for name in names if not name.startswith("custom_mcp__")] + custom
-    # No surface reported, so `inspect_artifact` is withheld too (ENG-4684).
-    assert set(names) == (set(CLOUD_TOOL_ALLOWLIST) - {"generate_image", "inspect_artifact"}) | set(custom)
+    # No surface reported, so `inspect_artifact` and the style cards are withheld too (ENG-4684).
+    assert set(names) == (set(CLOUD_TOOL_ALLOWLIST) - {"generate_image", "inspect_artifact", "show_style_options"}) | set(custom)
 
 
 def test_custom_tools_come_right_after_the_built_in_mcp_tools(cloud, monkeypatch):
@@ -549,6 +549,7 @@ def tls_gateway(tmp_path):
 
     server = QuietServer(("127.0.0.1", 0), Gateway)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(cert_path, key_path)
     server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
     thread = threading.Thread(target=server.serve_forever, daemon=True)

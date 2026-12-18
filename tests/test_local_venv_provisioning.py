@@ -404,6 +404,42 @@ async def test_a_failed_spawn_deletes_the_venv_off_the_event_loop(
     assert threading.get_ident() not in deleted_on
 
 
+async def test_a_deleted_checkout_fails_the_start_by_name_and_keeps_the_venv(tmp_path, monkeypatch):
+    # A pad whose cells' folder, a worktree, was deleted cannot spawn there.
+    # The failure names that folder, spawns once, and leaves the venv alone.
+    monkeypatch.setattr(LocalScratchpadRuntime, "_find_uv", staticmethod(lambda: None))
+    project, tree = tmp_path / "project", tmp_path / "tree"
+    tree.mkdir()
+    pad = LocalScratchpadRuntime(
+        name="probe", _venvs_base=tmp_path / "venvs", workspace_path=project, cell_working_directory=tree,
+        artifacts_dir=project / ".anton" / "artifacts", output_dir=project / ".anton" / "output", **_DEFAULTS,
+    )
+    tree.rmdir()
+    real_spawn = local.asyncio.create_subprocess_exec
+    spawns = 0
+
+    async def counting_spawn(*args, **kwargs):
+        nonlocal spawns
+        spawns += 1
+        return await real_spawn(*args, **kwargs)
+
+    monkeypatch.setattr(local.asyncio, "create_subprocess_exec", counting_spawn)
+    deleted_on: list[int] = []
+    _record_rmtree_threads(monkeypatch=monkeypatch, threads=deleted_on)
+
+    try:
+        with pytest.raises(RuntimeError) as failed:
+            await pad.start()
+        assert str(failed.value) == (
+            f"Failed to start scratchpad: this chat's checkout {tree} no longer exists, so no cell can run there."
+        )
+        assert spawns == 1
+        assert deleted_on == []
+        assert pad._verify_venv_python()
+    finally:
+        await pad.close()
+
+
 async def test_install_packages_provisions_the_venv_off_the_event_loop(tmp_path, monkeypatch):
     class _Provisioned(Exception):
         pass

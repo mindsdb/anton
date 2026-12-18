@@ -1400,6 +1400,72 @@ async def test_the_whole_shared_folder_is_named_on_the_card(project, tmp_path_fa
     assert elicitor.prompts and "This step would delete the whole shared folder." in elicitor.prompts[0]
 
 
+async def _worktree_gated_session(project: Path, tree: Path, *, elicitor: _AnswersAtOnce) -> ChatSession:
+    """A gated chat whose host assigned it the checkout `tree`, its turn begun
+    the way a turn begins it."""
+    workspace = MagicMock(base=project)
+    workspace.artifacts_dir = project / "artifacts"
+    session = ChatSession(ChatSessionConfig(
+        llm_client=_llm(), workspace=workspace, settings=CoreSettings(write_approval=True),
+        cell_working_directory=tree, worktree_dirs=(tree,),
+    ))
+    session.elicitor = elicitor
+    session.emitter = TurnEmitter()
+    await session._write_gate.begin_turn(manager=session._scratchpads)
+    return session
+
+
+@pytest.mark.parametrize("case", ["delete the project", "overwrite a project file", "delete the worktree"])
+async def test_a_worktree_chats_card_names_the_project_checkout_by_path_and_the_worktree_as_the_agents(
+    project, tmp_path_factory, case,
+):
+    """The Project checkout is not the shared folder, and the agent's own
+    checkout is not the project folder."""
+    tree = tmp_path_factory.mktemp("tree")
+    (tree / "main.py").write_text("print(1)")
+    elicitor = _AnswersAtOnce(answer=CANCEL)
+    session = await _worktree_gated_session(project, tree, elicitor=elicitor)
+    try:
+        code, shown = {
+            "delete the project": (
+                f"import shutil\nshutil.rmtree({str(project)!r})", f"This step would delete:\n\n```\n{project}\n```"),
+            "overwrite a project file": (
+                f"open({str(project / 'stock.csv')!r}, 'w').write('x')",
+                f"This step would overwrite:\n\n```\n{project / 'stock.csv'}\n```"),
+            "delete the worktree": (
+                f"import shutil\nshutil.rmtree({str(tree)!r})", "This step would delete this agent's worktree."),
+        }[case]
+        outcome = await _hold()(session, pad=_Pad(), code=code)
+        assert outcome is not None and outcome.reason == "write_not_approved"
+        (card,) = elicitor.prompts
+        assert shown in card
+        assert "shared folder" not in card and "project folder" not in card
+    finally:
+        await session.close()
+
+
+@pytest.mark.parametrize("label", ["worktree", "checkout"])
+def test_a_card_names_a_windows_checkout_path_with_one_kind_of_separator(label):
+    from pathlib import PureWindowsPath
+
+    from anton.core.utils.write_check import ProjectSnapshot, _card_paths
+
+    # Built without validation, which would make the root this platform's own path.
+    snap = ProjectSnapshot.model_construct(
+        root=PureWindowsPath(r"C:\work\tree"), label=label, files=frozenset({"src/main.py"}),
+    )
+
+    assert _card_paths(snap, ["src/main.py"], files_only=False) == [r"C:\work\tree\src\main.py"]
+
+
+async def test_an_ordinary_chats_card_still_names_the_whole_project_folder(project):
+    elicitor = _AnswersAtOnce(answer=CANCEL)
+    session = await _gated_session(project, elicitor=elicitor)
+    outcome = await _hold()(session, pad=_Pad(), code=f"import shutil\nshutil.rmtree({str(project)!r})")
+    assert outcome is not None and outcome.reason == "write_not_approved"
+    assert "This step would delete the whole project folder." in elicitor.prompts[0]
+
+
 # ── Compaction ────────────────────────────────────────────────────────────
 #
 # Under context pressure the session swaps all but a pad's last few cells for

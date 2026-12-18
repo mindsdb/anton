@@ -14,6 +14,12 @@ from anton.core.backends.wire import (
     CELL_IMAGES_MARKER,
     CELL_TOKEN_MARKER,
     CELL_TRACE_MARKER,
+    CELL_ACCOUNTING_MARKER,
+    call_record_lines,
+    CALL_RECORD_CHUNK_CHARS,
+    CALL_RECORD_MAX_PARTS,
+    GATEWAY_REQUEST_MARKER,
+    GATEWAY_ATTEMPT_MARKER,
     CLASSIFY_ENV,
     ARTIFACTS_ROOT_ENV,
     ARTIFACTS_STAGING_ENV,
@@ -473,6 +479,38 @@ namespace[EXPLAINABILITY_QUERIES_NAME] = []
 # loop sets it from the cell's CELL_TRACE_MARKER line.
 _cell_trace = None
 
+
+class _CellAccounting:
+    """Hold an observed cell's result until its in-flight helper calls have sent their receipts."""
+
+    def __init__(self, config, token):
+        self.config = config
+        self.token = token
+        self._condition = threading.Condition()
+        self._active = 0
+        self._closed = False
+
+    @contextlib.contextmanager
+    def call(self):
+        with self._condition:
+            if self._closed:
+                raise RuntimeError("The scratchpad cell that owned this model call has finished.")
+            self._active += 1
+        try:
+            yield
+        finally:
+            with self._condition:
+                self._active -= 1
+                self._condition.notify_all()
+
+    def finish(self):
+        with self._condition:
+            self._condition.wait_for(lambda: self._active == 0)
+            self._closed = True
+
+
+_cell_accounting = None
+
 # The turn's image allowance for the running cell (CELL_IMAGES_MARKER), and the
 # images generate_image() took from it. "allowed" None: not offered this cell.
 # Taken under the lock: a cell can call the helper from several threads at once.
@@ -570,6 +608,44 @@ if _scratchpad_model:
             except OSError:
                 return None
 
+        @contextlib.contextmanager
+        def _observe_cell_usage():
+            cell = _cell_accounting
+            if cell is None:
+                yield
+                return
+            from anton.core.llm.call_usage import observe_usage
+
+            def send_record(record):
+                payload = record.model_dump_json()
+                if len(payload) > CALL_RECORD_CHUNK_CHARS * CALL_RECORD_MAX_PARTS:
+                    # A pathological identifier must neither lose the paid attempt nor exhaust the host.
+                    from hashlib import sha256
+                    bounded = {}
+                    for name in ("request_id", "model", "served_model", "provider", "agent_id", "role", "gateway_session_id"):
+                        value = getattr(record, name)
+                        if value and len(value) > CALL_RECORD_CHUNK_CHARS:
+                            bounded[name] = f"sha256:{sha256(value.encode()).hexdigest()}" if name == "request_id" else "unknown"
+                    payload = record.model_copy(update=bounded).model_dump_json()
+                with _wire_lock:
+                    _real_stdout.writelines(call_record_lines(cell.token, payload))
+                    _real_stdout.flush()
+
+            def send(marker, value):
+                with _wire_lock:
+                    _real_stdout.write(f"{marker} {cell.token} {value}\n")
+                    _real_stdout.flush()
+
+            def send_attempt(session_id, trace_id):
+                send(GATEWAY_ATTEMPT_MARKER, json.dumps([session_id, trace_id]))
+
+            with cell.call(), observe_usage(
+                send_record, disable_model_failover=cell.config.get("disable_model_failover") is True,
+                on_gateway_request=lambda session_id: send(GATEWAY_REQUEST_MARKER, session_id),
+                on_gateway_attempt=send_attempt if cell.config.get("report_gateway_attempts") else None,
+            ):
+                yield
+
         def _new_llm_provider():
             """Build a provider from the pad's model settings. The only place one is built."""
             kwargs = _llm_provider_kwargs
@@ -578,6 +654,8 @@ if _scratchpad_model:
                 if key:
                     kwargs = {**kwargs, "api_key": key}
             provider = _ProviderClass(**kwargs)
+            if _cell_accounting and _cell_accounting.config.get("provider"):
+                provider.usage_provider = _cell_accounting.config["provider"]
             if _send_usage:
                 provider.usage_sink = _send_usage_to_host
             return provider
@@ -639,19 +717,19 @@ if _scratchpad_model:
             would also close the providers of calls still running beside this
             one, under ``asyncio.gather`` or on other threads.
             """
-            provider = _new_llm_provider()
-            # Set here, inside the call's own task, because the cell's context
-            # does not reach an asyncio.run loop on a worker thread.
-            trace_token = set_trace_context(_cell_trace)
-            try:
-                with call_role(role):
-                    return await _run_with_heartbeat(call(provider))
-            finally:
-                reset_trace_context(trace_token)
+            with _observe_cell_usage():
+                provider = _new_llm_provider()
+                # A worker's asyncio.run has its own trace context.
+                trace_token = set_trace_context(_cell_trace)
                 try:
-                    await provider.aclose()
-                except Exception:
-                    pass  # a cleanup-only failure must not replace the call's answer or error
+                    with call_role(role):
+                        return await _run_with_heartbeat(call(provider))
+                finally:
+                    reset_trace_context(trace_token)
+                    try:
+                        await provider.aclose()
+                    except Exception:
+                        pass  # Preserve the call's answer or error on a cleanup-only failure.
 
         class _ScratchpadLLM:
             """Sync LLM wrapper for scratchpad use. Mirrors SkillLLM interface."""
@@ -1173,9 +1251,11 @@ if _scratchpad_model:
                         headers=headers,
                         client=client,
                         on_progress=on_progress,
+                        usage_provider="mindshub",
                     )
 
-            return _llm_asyncio.run(run())
+            with _observe_cell_usage():
+                return _llm_asyncio.run(run())
 
         def classify(texts, categories, *, question="Which category does this text belong to?"):
             """Label each text with exactly one of ``categories``, using Jev.
@@ -1357,20 +1437,31 @@ if _cloud_turn and os.environ.get("ANTON_CLOUD_DATASOURCE_CONNECTIONS"):
             "unauthorized", "gateway_disabled", "invalid_request", "invalid_connection",
             "adapter_unavailable", "timed_out", "execution_failed", "authorization_unavailable",
             "capability_denied", "capability_conflict", "concurrency_limited",
+            "connection_busy", "access_removed",
             "authentication_failed", "connection_failed", "destination_forbidden",
             "insufficient_privileges", "operation_refused", "parameters_too_large",
             "query_too_large", "tls_failed", "unsupported_server",
         })
 
-        def _gateway_error_code(body):
-            """The gateway's own code when the body carries one of its codes; any
-            other body, including a proxy's page, is an outage to the agent."""
+        def _gateway_refusal(body):
+            """The agent's error for a refused operation: {'type': 'error', 'error_code'}
+            with the gateway's own code when the body carries one of its codes, plus
+            'retry_after' (whole seconds, 1 to 60) when a connection_busy body gives
+            one. Any other body, including a proxy's page, is an outage to the agent."""
+            unavailable = {"type": "error", "error_code": "datasource_unavailable"}
             try:
                 error = json.loads(body.decode("utf-8")) if len(body) <= 65_536 else None
             except ValueError:
-                return "datasource_unavailable"
+                return unavailable
             code = error.get("code") if isinstance(error, dict) else None
-            return code if code in _cloud_gateway_codes else "datasource_unavailable"
+            if not isinstance(code, str) or code not in _cloud_gateway_codes:
+                return unavailable
+            refusal = {"type": "error", "error_code": code}
+            retry_after = error.get("retry_after")
+            # type(), not isinstance(): a JSON true must not pass as one second.
+            if code == "connection_busy" and type(retry_after) is int and 1 <= retry_after <= 60:
+                refusal["retry_after"] = retry_after
+            return refusal
 
         def _gateway_base_is_safe():
             """Whether the turn key may go to the configured inference base: https,
@@ -1431,11 +1522,12 @@ if _cloud_turn and os.environ.get("ANTON_CLOUD_DATASOURCE_CONNECTIONS"):
             and the operation sent ('query' or 'schema'). Output: the rows as
             {'type': operation, ...} only when the body
             echoes this binding and stays inside every bound; otherwise
-            {'type': 'error', 'error_code'} with no text from the body. Raises
-            ValueError on a body that is not JSON, which the caller maps.
+            {'type': 'error', 'error_code'} with no text from the body, plus
+            'retry_after' for a busy connection. Raises ValueError on a body that
+            is not JSON, which the caller maps.
             """
             if status != 200:
-                return {"type": "error", "error_code": _gateway_error_code(body)}
+                return _gateway_refusal(body)
             if len(body) > 8_388_608:
                 return {"type": "error", "error_code": "result_too_large"}
             result = json.loads(body.decode("utf-8"))
@@ -1814,18 +1906,130 @@ import threading
 
 from anton.core.backends.wire import (
     HEARTBEAT_MARKER,
+    LAST_OUTPUT_NAME,
     MAX_OUTPUT,
     TAIL_OUTPUT,
-    truncation_note,
+    WHOLE_OUTPUT_MAX,
+    cut_output,
     PROGRESS_MARKER,
     STDOUT_CHUNK_MARKER,
     STDOUT_SCRUB_MARGIN,
 )
 
+
+_saved_output: str | None = None
+
+
+def _holds_saved_output() -> bool:
+    """Whether `LAST_OUTPUT_NAME` is the output saved there, not a value the agent's code set."""
+    return _saved_output is not None and namespace.get(LAST_OUTPUT_NAME) is _saved_output
+
+
+def _save_last_output(text: str) -> bool:
+    """Bind `text` to `LAST_OUTPUT_NAME` for later cells; False when the agent has its own value there."""
+    global _saved_output
+    if LAST_OUTPUT_NAME in namespace and not _holds_saved_output():
+        return False
+    _saved_output = namespace[LAST_OUTPUT_NAME] = text
+    return True
+
+
 # All _real_stdout writes go through this lock: the heartbeat thread writes
 # concurrently with the main thread's progress()/result emission, and a torn
 # line would corrupt the parent's line-oriented protocol.
 _wire_lock = threading.Lock()
+
+class _CellStream(io.StringIO):
+    """A cell's stdout or stderr. Each write first takes in what programs have
+    already printed, so the cell's own output and theirs keep their order."""
+
+    take_in = None
+
+    def write(self, text):
+        if self.take_in is not None:
+            self.take_in()
+        return super().write(text)
+
+
+def _capture_fd(fd: int, buf: _CellStream):
+    """Point `fd` at a new pipe a thread reads into `buf`. Returns a function
+    that ends the capture: what is written after it is read and dropped."""
+    import codecs
+
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(read_fd, False)
+    os.dup2(write_fd, fd)
+    os.close(write_fd)
+    target = [buf]
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    lock = threading.RLock()
+    pad_pid = os.getpid()
+    closed = [False]
+
+    def read_waiting() -> bool:
+        """Copy what is in the pipe now, up to one pipe's worth. False at its end."""
+        taken = 0
+        while taken < 65536:
+            try:
+                data = os.read(read_fd, 65536)
+            except BlockingIOError:
+                return True
+            except OSError:
+                data = b""
+            if target[0] is not None:
+                io.StringIO.write(target[0], decoder.decode(data, not data))
+            if not data:
+                return False
+            taken += len(data)
+        return True
+
+    def take_in() -> None:
+        # A forked child has a copy of this, and must not read the pad's pipe.
+        if os.getpid() == pad_pid:
+            with lock:
+                if not closed[0]:
+                    read_waiting()
+
+    def pump() -> None:
+        ready = select.poll()
+        ready.register(read_fd, select.POLLIN)
+        more = True
+        while more:
+            ready.poll()
+            with lock:
+                more = read_waiting()
+                if not more:
+                    closed[0] = True
+                    os.close(read_fd)
+
+    thread = threading.Thread(target=pump, daemon=True)
+    thread.start()
+    buf.take_in = take_in
+
+    def end(deadline: float) -> None:
+        # The pad's end of the pipe closes here. The thread then reads to the
+        # end, unless a program the cell left running still holds the pipe.
+        os.dup2(_null_out, fd)
+        thread.join(max(0.0, deadline - time.monotonic()))
+        buf.take_in = None
+        target[0] = None
+
+    return end
+
+
+# A program a cell starts with no capture writes to the pad's fd 1 and fd 2.
+# The host drops such lines from its pipe, so while a cell runs they go to
+# its output, and the host's pipe moves to a descriptor no child inherits.
+_capture_fds = sys.platform != "win32"
+if _capture_fds:
+    import select
+    import time
+
+    sys.stdout.flush()
+    _real_stdout = open(os.dup(sys.stdout.fileno()), "w", buffering=1 if sys.stdout.line_buffering else -1,
+                        encoding=sys.stdout.encoding, errors=sys.stdout.errors, newline="\n")
+    sys.stdout = sys.__stdout__ = _real_stdout
+    _null_out = os.open(os.devnull, os.O_WRONLY)
 
 # Env override exists for tests only; <= 0 disables the heartbeat entirely
 # (restoring pre-heartbeat watchdog behavior). Same guard as SESSION_MAX_BYTES:
@@ -2197,6 +2401,13 @@ while True:
         if isinstance(_allowed, int) and not isinstance(_allowed, bool):
             _cell_image_allowance = max(0, _allowed)
 
+    _next_accounting = None
+    if lines and lines[0].startswith(CELL_ACCOUNTING_MARKER + " {"):
+        _config = json.loads(lines.pop(0)[len(CELL_ACCOUNTING_MARKER):])
+        if _cell_token:
+            _next_accounting = _CellAccounting(_config, _cell_token)
+    _cell_accounting = _next_accounting
+
     _cell_trace = None
     # The JSON object's "{" keeps a cell line like `__ANTON_CELL_TRACE__ = 1` code.
     if lines and lines[0].startswith(CELL_TRACE_MARKER + " {"):
@@ -2210,6 +2421,8 @@ while True:
     # "surrogates not allowed" (ENG-981).
     code = heal_surrogate_source(code)
     if not code.strip():
+        if _cell_accounting is not None:
+            _cell_accounting.finish()
         _send_result({"stdout": "", "stderr": "", "logs": "", "error": None}, _cell_token)
         continue
 
@@ -2225,8 +2438,8 @@ while True:
         _hb_thread.start()
     try:
         _cwd_before = os.getcwd()
-        out_buf = io.StringIO()
-        err_buf = io.StringIO()
+        out_buf = _CellStream()
+        err_buf = _CellStream()
         log_buf = io.StringIO()
         # Reset "shipped" BEFORE re-pointing "buf": the heartbeat thread may
         # read between the two assignments, and the worst case must be a
@@ -2256,6 +2469,12 @@ while True:
 
         sys.stdout = out_buf
         sys.stderr = err_buf
+        _fd_ends = []
+        if _capture_fds:
+            try:
+                _fd_ends = [_capture_fd(1, out_buf), _capture_fd(2, err_buf)]
+            except OSError:
+                pass
         try:
             compiled = compile(code, CELL_FILENAME, "exec")
             exec(compiled, namespace)
@@ -2272,6 +2491,11 @@ while True:
             error = traceback.format_exc()
             stopped_at = cell_stopped_at(_exc.__traceback__, compiled)
         finally:
+            if _cell_accounting is not None:
+                _cell_accounting.finish()
+            _fd_deadline = time.monotonic() + 0.5 if _fd_ends else 0.0
+            for _end in _fd_ends:
+                _end(_fd_deadline)
             sys.stdout = _real_stdout
             sys.stderr = sys.__stderr__
             _cell_log_handler.buf = None
@@ -2287,10 +2511,18 @@ while True:
                 "or ranking them.\n" + stdout_full
             )
         stdout_val = stdout_full
-        if len(stdout_val) > MAX_OUTPUT:
-            stdout_val = (
-                stdout_val[:MAX_OUTPUT]
-                + truncation_note(len(stdout_val))
+        last_output_saved = False
+        if len(stdout_full) > WHOLE_OUTPUT_MAX:
+            last_output_saved = _save_last_output(stdout_full)
+            # For readers other than LocalScratchpadRuntime. They scrub after
+            # this cut, so only the start is kept: a cut start of the end could
+            # open with the rest of a secret.
+            stdout_val = cut_output(
+                stdout_full[:MAX_OUTPUT],
+                "",
+                omitted=len(stdout_full) - MAX_OUTPUT,
+                rest=(MAX_OUTPUT, min(2 * MAX_OUTPUT, len(stdout_full))) if last_output_saved else None,
+                partial=len(stdout_full) > 2 * MAX_OUTPUT,
             )
 
         # Warn-only chdir visibility (ENG-578 fix #5): a cell's os.chdir
@@ -2314,7 +2546,13 @@ while True:
 
         # Persist session after each cell. Keep the return value: a swallowed failure here
         # is exactly how ENG-1124 stayed invisible for two months.
-        _session_dump_note = _dump_namespace(namespace)
+        # Out of the namespace meanwhile: dill stores a function with all its globals.
+        _kept_output = namespace.pop(LAST_OUTPUT_NAME) if _holds_saved_output() else None
+        try:
+            _session_dump_note = _dump_namespace(namespace)
+        finally:
+            if _kept_output is not None:
+                namespace[LAST_OUTPUT_NAME] = _kept_output
         if _session_dump_note:
             _session_notes.append(_session_dump_note)
 
@@ -2334,17 +2572,22 @@ while True:
             _hb_thread.join(timeout=2)
         _cell_out["buf"] = None
 
+    stderr_full = err_buf.getvalue()
     result = {
         "stdout": stdout_val,
-        "stderr": err_buf.getvalue(),
+        # One result line has to fit the host's read, so only the end of a long stderr goes.
+        "stderr": stderr_full[-MAX_OUTPUT:],
         "logs": logs_val,
         "error": error,
         "stopped_at": stopped_at,
         "explainability_queries": list(namespace.get(EXPLAINABILITY_QUERIES_NAME, [])),
     }
-    if len(stdout_full) > MAX_OUTPUT:
+    if len(stderr_full) > MAX_OUTPUT:
+        result["stderr_total"] = len(stderr_full)
+    if len(stdout_full) > WHOLE_OUTPUT_MAX:
         # For LocalScratchpadRuntime, which scrubs before it cuts. Only for cut
         # output: every reader of this result gets it, and "stdout" is unchanged.
+        result["last_output_saved"] = last_output_saved
         result["stdout_head"] = stdout_full[: MAX_OUTPUT + STDOUT_SCRUB_MARGIN]
         result["stdout_tail"] = stdout_full[-(TAIL_OUTPUT + STDOUT_SCRUB_MARGIN) :]
         result["stdout_total"] = len(stdout_full)

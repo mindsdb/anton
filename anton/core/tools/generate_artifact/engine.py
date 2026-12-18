@@ -26,7 +26,6 @@ from typing import TYPE_CHECKING
 
 from anton.core.artifacts.internal_files import API_SPEC_FILENAME, PRD_FILENAME
 from anton.core.artifacts.models import GENERATOR_ARTIFACT_TYPES
-from anton.core.artifacts.staging import owned_artifact_roots
 from anton.core.backends.sandbox import read_policy_of
 from anton.utils.datasources import scrub_credentials
 from anton.core.llm.client import asked_model, routed_model
@@ -62,6 +61,7 @@ if TYPE_CHECKING:
 
     from anton.chat_session import ChatSession
     from anton.core.tools.tool_handlers import PageKey
+    from anton.core.artifacts.style_reference import StyleReference
 
 logger = logging.getLogger(__name__)
 
@@ -418,6 +418,8 @@ async def generate(
     primary: str | None = None,
     progress: "asyncio.Queue[str | None] | None" = None,
     attachments: "list[str] | tuple[str, ...]" = (),
+    style_reference: "StyleReference | None" = None,
+    catalog_style: str = "",
     previous_page: "tuple[PageKey, str] | None" = None,
     page_lock: "threading.Lock | None" = None,
     abandoned: "threading.Event | None" = None,
@@ -442,12 +444,19 @@ async def generate(
     ``attachments`` are absolute paths of files the user attached to the
     conversation (S-01); see `attachments.py` for what happens to each kind.
 
+    ``style_reference`` is the look of a site the user pointed at
+    (`capture_site_style`, ENG-5524): its files go into the artifact and its
+    CSS and screenshot to the builder.
+
+    ``catalog_style`` is the catalog style the user chose (ENG-5738, a slug
+    from `artifacts.styles`); "" lets the build choose (`design.settle`).
+
     ``previous_page`` is the artifact's main page as the turn found it, which
     each build's browser check is compared with. ``page_lock`` and
     ``abandoned`` are shared with the tool handler, which puts the page back
     for a run the turn gave up on (`GenState.page_lock`).
     """
-    from .attachments import KIND_DATA, resolve_attachments
+    from .attachments import KIND_DATA, attachment_roots, owned_attachment_roots, resolve_attachments
     from .discovery import checkpoint as cp
     from .orchestrator import (
         _artifact_skills, _datasource_catalog, _project_rules, _skipped_steps_list, run, with_skipped_steps,
@@ -497,19 +506,20 @@ async def generate(
         state.page_lock = page_lock
     if abandoned is not None:
         state.abandoned = abandoned
-    # The fence in `resolve_attachments` needs the workspace the paths are
-    # supposed to be inside of; a session without one (bench, some tests)
-    # gets the strict reading, not a permissive one.
-    ws_base = getattr(getattr(session, "_workspace", None), "base", None)
-    # The artifacts root and the staging folder are anton's own, so an image
-    # `generate_image` saved in either can go into the page.
+    # The fence in `resolve_attachments` takes the folders the read tools
+    # read (`attachment_roots`): this turn's checkout, and anton's own folders
+    # such as the artifacts root and a staging turn's staging folder, so an
+    # image `generate_image` saved in either can go into the page.
+    roots = attachment_roots(session=session)
     kept, dropped = resolve_attachments(
         attachments,
-        workspace=ws_base if isinstance(ws_base, Path) else None,
+        workspace=roots.base if roots is not None else None,
         policy=read_policy_of(getattr(session, "_scratchpads", None)),
-        owned_roots=owned_artifact_roots(session),
+        owned_roots=owned_attachment_roots(roots, session),
     )
     state.attachments = kept
+    state.style_reference = style_reference
+    state.catalog_style_requested = catalog_style
     if kept or dropped:
         state.record(
             "attachments", "done" if kept else "skipped",
@@ -534,6 +544,7 @@ async def generate(
     # draining the progress queue, so the two have to be told about each
     # other; the channel is the only thing they share.
     session._artifact_progress = progress
+    result = None
     try:
         from . import fast_static
 
@@ -544,6 +555,10 @@ async def generate(
             if result is None:
                 fast_static.reset_discovery(state)
                 result = await run(state, entry=entry)
+        elif state.unanswered_question:
+            # Asked by `prepare`, before anything was written: the repeat call
+            # carrying the answer starts over.
+            result = {"status": "question_unanswered", "unanswered_question": state.unanswered_question}
         else:
             result = await run(state, entry=entry)
     except BaseException as exc:
@@ -559,6 +574,14 @@ async def generate(
         raise
     finally:
         session._artifact_progress = None
+        # The site's files and the brand logo the page does not keep
+        # (ENG-5524, ENG-5738): copies of the embedded ones, or every one
+        # when the run built no page.
+        from . import design, style
+
+        failed = not isinstance(result, (dict, BrowserCheckFailed))
+        style.cleanup(state, failed=failed)
+        design.cleanup(state, failed=failed)
     # The one place every ending of the run passes, so none drops a skipped step.
     result = with_skipped_steps(state=state, result=result)
     if isinstance(result, str):
@@ -607,7 +630,7 @@ def _record_page_check(session, *, state, result: "dict | str | BrowserCheckFail
         if turn_pages is not None:
             turn_pages.record({key: result.comparison} if result.comparison is not None else {}, edited={key})
         return
-    if isinstance(result, dict) and result.get("status") in ("cancelled", "needs_confirmation"):
+    if isinstance(result, dict) and result.get("status") in ("cancelled", "needs_confirmation", "question_unanswered"):
         return
     wrote_page = any(name.endswith(".html") for name in state.files_written)
     if state.browser_status is None and not wrote_page:

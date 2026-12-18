@@ -390,3 +390,14 @@ async def test_an_edit_of_a_shared_artifact_still_asks_the_preview_in_a_staging_
 
     assert asked == [slug]
     assert outcome.ok is True
+
+
+def test_a_whole_page_redesign_is_a_rebuild_not_an_edit():
+    """A redesign sent to the editor came back as narrow patches on the old
+    layout. Parts go to edit_artifact; the whole page is rebuilt."""
+    from anton.core.tools.edit_artifact import EDIT_ARTIFACT_PROMPT, EDIT_ARTIFACT_TOOL, _GENERATE_EDIT_WITH_EDITOR
+
+    assert 'A whole-page redesign, new structure or "match <site>" is a rebuild' in EDIT_ARTIFACT_PROMPT
+    assert "unless asked" not in EDIT_ARTIFACT_PROMPT
+    assert "not a whole-page redesign" in EDIT_ARTIFACT_TOOL.description
+    assert "(a whole-page redesign)" in _GENERATE_EDIT_WITH_EDITOR

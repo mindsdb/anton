@@ -17,7 +17,9 @@ building a parallel one:
 * attribution (`track_edits_since`) and the store's file list
   (`rescan_files`);
 * a running live app is relaunched on its new files (`_relaunch_live_apps`),
-  and its address is what the render check's URL mode loads.
+  and its address is what the render check's URL mode loads;
+* outside app slots, a running backend is restarted when its code changed
+  (`AppBackend`), before a browser loads the page.
 
 Progress streams while the edit runs: the editor reports by calling a
 `Progress` object, a streaming handler reports by yielding, so a queue sits
@@ -34,6 +36,7 @@ import unicodedata
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from anton.core.artifacts.bundle import multi_file_artifacts_enabled
 from anton.core.tools.registry import ToolOutcome
 
 if TYPE_CHECKING:
@@ -185,6 +188,7 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
     from anton.core.artifact_editor.workspace import ArtifactWorkspace
     from anton.core.artifacts import live_app_slots
     from anton.core.artifacts.backend_launcher import CONNECTIONS_NEED_APPROVAL, app_backends_reachable
+    from anton.core.artifacts.backend_restart import AppBackend
     from anton.core.artifacts.page_copies import turn_pages_of
     from anton.core.backends.sandbox import cell_sandbox_of, read_policy_of
     from anton.core.tools.tool_handlers import (
@@ -244,19 +248,56 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
             "turn: tell the user what its last browser check found.", ok=False, reason="out_of_repairs")
         return
 
+    from anton.core.artifacts.styles.catalog import requested_style
+
+    catalog_style, style_error = requested_style(tc_input)
+    if style_error:
+        yield ToolOutcome(style_error, ok=False, reason="invalid_type")
+        return
+
     folder = store.folder_for(slug)
     sandbox = cell_sandbox_of(getattr(session, "_scratchpads", None))
     read_policy = read_policy_of(getattr(session, "_scratchpads", None))
     kind = artifact.type
     primary = artifact.primary if artifact.primary and (Path(folder) / artifact.primary).is_file() else None
     try:
-        ws = ArtifactWorkspace(folder, kind=kind, primary=primary, sandbox=read_policy)
+        ws = ArtifactWorkspace(
+            folder, kind=kind, primary=primary, sandbox=read_policy,
+            multi_file=multi_file_artifacts_enabled(session),
+        )
     except (OSError, ValueError) as exc:
         yield ToolOutcome(f"Error: `{slug}` cannot be edited this way: {exc}", ok=False, reason="invalid_type")
         return
 
+    # The look of a site the user pointed at (ENG-5524): with multi-file
+    # pages its fonts, logo and backgrounds go into `assets/` first, so the
+    # task can name them; a single-file page gets the site's CSS only (a
+    # file next to it would not load in the preview).
+    style_ref = None
+    style_created: list[str] = []
+    raw_style = tc_input.get("style_reference")
+    if isinstance(raw_style, str) and raw_style.strip():
+        from anton.core.artifacts.style_reference import lookup as lookup_style, render_for_generation
+
+        style_ref = lookup_style(session, raw_style)
+        if style_ref is None:
+            yield ToolOutcome(
+                f"Error: no style reference `{raw_style.strip()[:80]}` in this conversation. Call "
+                "`capture_site_style` with the site's address again, then pass the id it returns.",
+                ok=False, reason="unknown_style_reference")
+            return
+
     await capture_turn_pages(session, store)
     before = await snapshot_cell_artifacts(session=session, store=store)
+    if style_ref is not None:
+        # Staged after the snapshot, so the files count as this edit's own.
+        staged_paths: dict[str, str] = {}
+        if kind == "html-app" and ws.multi_file:
+            from anton.core.tools.generate_artifact.attachments import stage_style_assets
+
+            staging = stage_style_assets(style_ref, Path(folder), policy=read_policy, into_assets=True)
+            staged_paths, style_created = staging.paths, staging.created
+        task = task + "\n\n" + render_for_generation(style_ref, staged_paths, screenshot_attached=False)
     turn_pages = turn_pages_of(session)
     key = PageKey(slug=slug, page=ws.primary or "index.html")
     previous_html = turn_pages.previous(key) if turn_pages is not None else None
@@ -271,40 +312,68 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
             await live_app_slots.relaunch_changed_apps(session, store, [slug])
             return await live_app_slots.running_app_address(session, folder=Path(folder))
 
+    backend = None
+    if fullstack and sandbox is None and not published_only:
+        backend = await asyncio.to_thread(AppBackend, session, slug, Path(folder))
+
     screenshots = not render_screenshots_refused(session)
     checker = select_checker(
         kind, slug=slug, cell_sandbox=sandbox, previous_html=previous_html, screenshot=screenshots,
         read_policy=read_policy,
         preview_checker=None if published_only else getattr(session, "_preview_checker", None),
-        live_app_address=live_address, preview_staged=store.is_staged(slug),
+        live_app_address=live_address, preview_staged=store.is_staged(slug), backend=backend,
     )
     settings = getattr(session, "_settings", None)
     queue: asyncio.Queue = asyncio.Queue()
+    # The page's catalog style and the org brand (ENG-5738): edits stay in
+    # the style; `style`, or "make it <style>" in the task, restyles.
+    from anton.core.artifacts.styles.render import render_for_edit
+    from anton.core.tools.generate_artifact.design import brand_of
+
+    design, restyled = render_for_edit(artifact.model_dump(), task, brand=brand_of(session), target=catalog_style)
     editor = ArtifactEditor(
         ws, getattr(session, "_llm"), checker, _QueueProgress(queue), role=editor_role(settings), slug=slug,
         name=artifact.name, images=screenshots and not images_refused(session),
-        conversation_id=str(getattr(session, "_session_id", "") or ""),
+        conversation_id=str(getattr(session, "_session_id", "") or ""), design=design,
     )
     checks_before = getattr(session, "_page_checks", None)
     was_failing = isinstance(checks_before, dict) and checks_before.get(key) == "failed"
 
     work = asyncio.ensure_future(editor.edit(task))
+    kept = False
+    start_error = None
     try:
-        async for line in _run_with_progress(work, queue):
-            yield line
+        try:
+            async for line in _run_with_progress(work, queue):
+                yield line
+        finally:
+            if not work.done():
+                # The turn was abandoned mid-edit: the editor restores its snapshot on cancellation.
+                work.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await work
+        outcome = work.result()
+        kept = outcome.status == "applied"
     finally:
-        if not work.done():
-            # The turn was abandoned mid-edit: the editor restores its snapshot on cancellation.
-            work.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await work
-    outcome = work.result()
+        if style_created and not kept:
+            # Nothing of the edit stayed (rolled back, answered, cancelled,
+            # crashed): neither do the files copied for it.
+            from anton.core.tools.generate_artifact.attachments import remove_created
+
+            remove_created(Path(folder), style_created, policy=read_policy)
+        if backend is not None:
+            # After a rollback or a cancelled edit too: the app then goes back to its old code.
+            # Shielded, so a second cancel does not leave the app stopped.
+            start_error = await asyncio.shield(backend.sync(retry=False))
 
     with contextlib.suppress(Exception):
         store.rescan_files(slug)
     after = await snapshot_cell_artifacts(session=session, store=store)
     label = f"{slug}/{key.page}"
     name = _display_name(artifact, slug)
+    restarted_at = backend.restarted_at if backend is not None else None
+    back_at = (f"The app was restarted on its current files at {restarted_at}. Give the user this address, "
+               "never an earlier one.") if restarted_at else ""
 
     if outcome.status == "restored":
         failed_check = outcome.check is not None and outcome.check.status == "failed"
@@ -318,9 +387,16 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
         lines = [f"Error: the edit of “{name}” (`{slug}`) could not be made safely, so every file is back as it "
                  f"was before this call. Why: {outcome.error}."]
         lines += _check_lines(outcome, label, published=published_only)
-        if failed_check:
+        if start_error is not None:
             lines.append(
-                "The change failed its browser check twice. Do not call edit_artifact for this page again this "
+                f"The app did not start again on those files, so it may be down. Tell the user. {start_error}")
+        if back_at:
+            lines.append(back_at)
+        if failed_check:
+            failed_at = ("The app could not be restarted on the changed code." if outcome.check.channel == "backend"
+                         else "The change failed its browser check twice.")
+            lines.append(
+                f"{failed_at} Do not call edit_artifact for this page again this "
                 "turn. Tell the user the change could not be made safely, what the check found, and that the "
                 "artifact is unchanged.")
             reason = "edit_check_failed"
@@ -336,9 +412,11 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
         yield ToolOutcome(
             f"The artifact editor changed nothing in “{name}” (`{slug}`) and said:\n{outcome.reply}\n\n"
             "Relay that to the user. If the request needs data or work the artifact's files cannot provide, say "
-            "so; do not make the change another way unless the user asks.", ok=True)
+            "so; do not make the change another way unless the user asks." + (f"\n{back_at}" if back_at else ""), ok=True)
         return
 
+    if restyled:
+        store.update(slug, style=restyled)
     _track_artifact(session, store, slug, summary=f"Edited: {task[:160]}")
     track_edits_since(session, store, before, after=after)
     live_lines = await _relaunch_live_apps(session, store, before, after=after)
@@ -369,6 +447,17 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
         lines.append(f"What changed: {outcome.reply}")
     lines += _check_lines(outcome, label, published=published_only)
     lines += live_lines
+    if start_error is not None:
+        still_up = await asyncio.to_thread(backend.running)
+        app_state = "the app still runs its old code" if still_up else "the app is stopped"
+        lines.append(
+            f"The files are changed, but {app_state}: the new backend code did not start. {start_error}\n"
+            "Fix it with edit_artifact, or tell the user the change does not work yet and why.")
+        yield ToolOutcome("\n".join(lines), ok=False, reason="launch_failed")
+        return
+    if restarted_at:
+        lines.append(f"The running app was restarted on the new backend code at {restarted_at}. "
+                     "Give the user this address, never an earlier one.")
     if status == "passed":
         lines.append(
             "The change is applied and a browser loaded the page without finding a problem. Do NOT re-read, "
@@ -403,8 +492,11 @@ RENAME_HINT = "To rename an artifact, call `update_artifact(slug, name=...)`"
 EDIT_ARTIFACT_PROMPT = f"""EDITING AN EXISTING ARTIFACT:
 For page edits to a registered artifact (style, label, chart, filter, sort, bug fix, or \
 failed browser check), call `edit_artifact(slug, task)` directly (`slug` may be its \
-name — no `list_artifacts` needed first); do not patch in scratchpad or rebuild with \
-`generate_artifact` unless asked. For figure-verification updates, ALWAYS call \
+name — no `list_artifacts` needed first); do not patch in scratchpad. A whole-page \
+redesign, new structure or "match <site>" is a rebuild: `generate_artifact` with the \
+existing slug and the full request (with `style_reference` from `capture_site_style`); a \
+change to part of a page in a site's look (one slide) is an edit with `style_reference`. For \
+figure-verification updates, ALWAYS call \
 `edit_artifact` to add a visible verification note on the page even if unchanged. \
 Registered artifacts only — never for plain project files (edit those in scratchpad). \
 {RENAME_HINT}; edit_artifact edits the page.
@@ -425,8 +517,9 @@ def _tool():
     return ToolDef(
         name="edit_artifact",
         description=(
-            "Change a registered artifact’s layout or behavior (restyle, relabel, filter/sort/chart, "
-            "verification notes, bug/browser-check fixes). Reads, patches, browser-checks, and "
+            "Change part of a registered artifact (restyle, relabel, filter/sort/chart, "
+            "verification notes, bug/browser-check fixes); not a whole-page redesign. Reads, patches, "
+            "browser-checks, and "
             "rolls back on failure. Registered artifacts only — never plain project files. "
             f"{RENAME_HINT}; this tool edits the page. Cannot fetch or change its data: use the "
             "`refresh-artifact-data` skill."
@@ -436,6 +529,14 @@ def _tool():
             "properties": {
                 "slug": {"type": "string", "description": "Artifact slug or name."},
                 "task": {"type": "string", "description": "Concrete requested changes."},
+                "style_reference": {
+                    "type": "string",
+                    "description": "Id from `capture_site_style` when the change should take a site's look.",
+                },
+                "style": {
+                    "type": "string",
+                    "description": "Catalog style slug to restyle the page into (picked on the style cards).",
+                },
             },
             "required": ["slug", "task"],
         },
@@ -453,7 +554,8 @@ _GENERATE_EDIT_SENTENCE = (
     "For an EDIT, pass the existing slug instead of name so the existing artifact is updated."
 )
 _GENERATE_EDIT_WITH_EDITOR = (
-    "To change an existing page’s layout or behavior, call edit_artifact instead; pass an existing slug here only to rebuild."
+    "To change part of an existing page, call edit_artifact instead; pass an existing slug here to rebuild "
+    "(a whole-page redesign)."
 )
 
 # (old, new) pairs applied to the system prompt's ARTIFACTS section when

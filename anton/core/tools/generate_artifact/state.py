@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from anton.core.artifacts.live_app_slots import LiveAppLaunchError, LiveAppLaunchResult
     from anton.core.artifacts.render_check import CheckedView, Comparison, RenderScreenshot, RenderStatus, ViewCoverage
     from anton.core.tools.tool_handlers import PageKey
+    from anton.core.artifacts.style_reference import StyleReference
     from anton.utils.datasources import DatasourceCatalog
 
 # ── Budgets (see design spec) ────────────────────────────────────────────────
@@ -388,6 +389,34 @@ class GenState:
     # them (S-01). Data files are read by the gathering step; assets are
     # copied into the artifact by `orchestrator._stage_attachments`.
     attachments: list["Attachment"] = field(default_factory=list)
+    # The look of a site the user pointed at (ENG-5524, `capture_site_style`):
+    # its files are copied into the artifact by `_stage_style_reference`, which
+    # records them in `style_assets` (staged paths) and `style_staged`
+    # (reference file name -> path the page uses). `style_checked` is set once
+    # the built page was compared with the reference's screenshot.
+    style_reference: "StyleReference | None" = None
+    style_assets: list["Attachment"] = field(default_factory=list)
+    style_staged: dict[str, str] = field(default_factory=dict)
+    # The paths staging created (not reused), removed when the page does not keep them (`style.cleanup`).
+    style_created: list[str] = field(default_factory=list)
+    style_checked: bool = False
+    # The catalog style the page is built in (ENG-5738, `design`).
+    # `catalog_style_requested` is the call's `style` (the user's pick), the
+    # only input `design.settle` takes as chosen. `catalog_style` is fixed by
+    # it, a style the request names, the artifact's stored style or the org's
+    # house style, else chosen by the spec step among `catalog_style_choices`
+    # (code's shortlist) or, on the fast path, their first.
+    # `catalog_style_kind` is the page kind, which picks the translation.
+    catalog_style: str = ""
+    catalog_style_requested: str = ""
+    catalog_style_choices: list[str] = field(default_factory=list)
+    catalog_style_kind: str = ""
+    # The org brand's logo staged into the artifact (`design.stage_logo`):
+    # embedded into a single-file page like the other staged assets, and
+    # `brand_created` is what `design.cleanup` removes when the page does not
+    # keep it.
+    brand_assets: list["Attachment"] = field(default_factory=list)
+    brand_created: list[str] = field(default_factory=list)
     # Where the launched backend answers (fullstack only, set by `run_app`).
     # Reported as the app's entry point: `static/index.html` opened from disk
     # cannot reach its `/api/*`, so the file path is not one.
@@ -511,11 +540,11 @@ class GenState:
     # `announce_brief` sent it in this call, or (acting first) an earlier turn
     # showed it — set by `orchestrator.run` from the entry. Not persisted.
     brief_shown: bool = False
-    # A gathering question timed out. The user is away, so the brief is
-    # written but not shown for confirmation: the run hands back
-    # `needs_confirmation`, and their late answer to the still-open card
-    # arrives as a repeat call carrying it. Not persisted.
-    question_unanswered: bool = False
+    # The question that timed out, from gathering or the brief's closing line.
+    # The user is away, so nothing more is asked or built and the run's result
+    # carries it, which ends the turn. Their late answer to the still-open
+    # card arrives as a repeat call. Not persisted.
+    unanswered_question: str = ""
     # The steps the write gate refused, in every builder loop of this run,
     # because the page builder only reads. The result names them. Saved in
     # the checkpoint, so a call that continues the run names them too.

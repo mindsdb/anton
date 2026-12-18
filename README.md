@@ -150,6 +150,7 @@ For the full architecture of Anton, and the developer guide, see **[anton/README
 ---
 
 ## Workspace layout
+
 When you run `anton` in a directory:
 
 - `.anton/` — workspace folder containing scratchpad state, episodic memory, and local secrets.
@@ -164,6 +165,10 @@ Override the working folder:
 ```bash
 anton --folder /path/to/workspace
 ```
+
+Hosts can run a chat's local scratchpad cells in a separate worktree by setting `ChatSessionConfig.cell_working_directory` to its absolute path. Relative paths and restored cell modules use that worktree. Anton keeps its memory, artifacts, output (`.anton/output`, which cells find in `ANTON_SCRATCHPAD_OUTPUT_DIR`), virtual environments, and conversation snapshots in the original workspace. By default, cells run in the workspace. `ChatSessionConfig.worktree_dirs` lists the chat's other checkouts.
+
+In a worktree chat, the file tools narrow too. `read_text_file` and `read_image` resolve relative paths in the worktree. In the original workspace they read only its artifacts, skill drafts, uploads and output folder. They refuse any other file there with an answer that names the same file in the worktree, or as hidden when the path has a dot-folder or dot-file in it. Outside the original workspace, `read_image` reads any file an ordinary chat's `read_image` reads, while `read_text_file` reads only the worktrees, those folders and the conversation's attachments. `select_path` searches only the chat's checkouts. `generate_image` saves only in the chat's checkouts or an artifact's folder, and it reads reference images by `read_image`'s rules. `generate_artifact` takes attachments from the folders `read_text_file` reads. On a confined desktop, the host also grants the cells the chat's checkouts through the sandbox's `worktree_dirs`.
 
 ---
 
@@ -231,6 +236,16 @@ Or add it to your workspace config (`.anton/.env`):
 ```
 ANTON_LANGFUSE_HEADERS=1
 ```
+
+---
+
+## Observe a turn's model usage
+
+A host can wrap a turn in `observe_usage(sink)` from `anton.core.llm.provider`. Each `ProviderUsageRecord` carries the attempt ID, provider reply ID when available, timestamp, latency, provider, role, requested model, served model when reported, and token counts. Two attempts can share a provider reply ID. Use `attempt_id` to deduplicate a redelivered receipt. A host can opt into Factory's model failover policy with `disable_model_failover=True`.
+
+Local scratchpad helpers report SDK usage through the cell process. The host assigns the `scratchpad` role, payer and turn. Local cells wait for in-flight observed helper calls before returning. The transport preserves long IDs across multiple frames. For receipts exceeding one million characters, oversized upstream IDs are represented by their SHA-256 digest and oversized model names are recorded as unknown. The remote scratchpad transport forwards trace context only.
+
+Artifact planning and coding receipts share an invocation ID, and memory tasks retain the originating observer after the turn ends. An accepted reply with incomplete usage produces an unpriced `error` receipt. A reply with complete usage keeps its `ok` receipt even if Anton later rejects the content. Records contain no prompts or reply text. [Usage record and observer](anton/core/llm/call_usage.py)
 
 ---
 

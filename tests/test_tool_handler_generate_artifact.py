@@ -409,7 +409,7 @@ def test_the_tool_schema_has_no_context_parameter():
     }
     assert set(props) == {
         "slug", "name", "user_request", "user_language", "agent_understanding",
-        "known_data", "user_preferences", "attachments",
+        "known_data", "user_preferences", "attachments", "style_reference", "style",
     }
 
 

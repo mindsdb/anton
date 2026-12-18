@@ -60,12 +60,12 @@ async def _classify(handler, timeout_s=2.0):
 
 def test_questions_carry_the_production_rubric():
     q = _jev_questions()
-    assert list(q["status"]["criteria"]) == ["COMPLETE", "WAITING", "INCOMPLETE", "STUCK"]
+    assert list(q["status"]["criteria"]) == ["COMPLETE", "WAITING", "PARTIAL_REFUSAL", "FULL_REFUSAL", "INCOMPLETE", "STUCK"]
     # The criteria are the verifier's own bullets, not a second copy.
     assert q["status"]["criteria"]["STUCK"] in _VerifierVerdict.model_fields["status"].description
 
 
-def test_questions_refuse_a_rubric_without_all_four_bullets():
+def test_questions_refuse_a_rubric_without_all_bullets():
     with pytest.raises(ValueError):
         jev.build_questions("Classify:\n- COMPLETE: done\n- WAITING: asks\n", "rubric", "small")
 
@@ -81,6 +81,13 @@ async def test_classify_reads_the_verdict_and_sends_the_request():
     result = await _classify(handler)
     assert (result.status, result.p_status, result.p_complete, result.error) == ("INCOMPLETE", 0.01, 0.12, "")
     assert seen == {"url": "https://api.example/v1/decisions", "auth": "Bearer k"}
+
+
+async def test_classify_accepts_a_refusal():
+    result = await _classify(lambda _: _answer(body={"answers": {"status": {
+        "choice": "FULL_REFUSAL", "probabilities": {"FULL_REFUSAL": 0.99, "COMPLETE": 0.01},
+    }}}))
+    assert (result.status, result.p_status, result.error) == ("FULL_REFUSAL", 0.99, "")
 
 
 @pytest.mark.parametrize(
@@ -180,12 +187,12 @@ class _Stream:
         return self._items.pop(0)
 
 
-def _one_turn():
+def _one_turn(reply="Done: 1."):
     """A turn's model calls: one tool call, then the answer."""
     calls = iter([
         LLMResponse(content="Running.", tool_calls=[ToolCall(id="t1", name="scratchpad", input={"action": "exec", "name": "m", "code": "print(1)"})],
                     usage=Usage(input_tokens=10, output_tokens=5), stop_reason="tool_use"),
-        LLMResponse(content="Done: 1.", tool_calls=[], usage=Usage(input_tokens=10, output_tokens=5), stop_reason="end_turn"),
+        LLMResponse(content=reply, tool_calls=[], usage=Usage(input_tokens=10, output_tokens=5), stop_reason="end_turn"),
     ])
     return lambda **kwargs: _Stream([StreamComplete(response=next(calls))])
 
@@ -268,6 +275,41 @@ async def test_plain_reply_before_any_tool_calls(workspace, scheduled, verdict, 
         await session.close()
 
 
+@pytest.mark.parametrize("backend", ["jev", "llm"])
+@pytest.mark.parametrize("with_tools", [True, False])
+@pytest.mark.parametrize("status, expected", [
+    ("FULL_REFUSAL", "task_refused"),
+    ("PARTIAL_REFUSAL", "partial_refusal"),
+    ("WAITING", "question_unanswered"),
+])
+async def test_scheduled_terminal_verdict(workspace, backend, with_tools, status, expected):
+    from anton.core.llm.provider import StreamTurnEnded
+
+    session, llm = _session(workspace, scheduled_run=True, llm_status=status)
+    reply = {
+        "FULL_REFUSAL": "I cannot post as someone else.",
+        "PARTIAL_REFUSAL": "I saved the draft, but I cannot post as someone else.",
+        "WAITING": "Please confirm before I post.",
+    }[status]
+    if with_tools:
+        session._verify_min_tool_rounds = 1
+        llm.plan_stream = _one_turn(reply)
+    else:
+        session._verify_min_tool_rounds = 2
+        llm.plan_stream = lambda **kwargs: _Stream([StreamComplete(response=LLMResponse(
+            content=reply, tool_calls=[], usage=Usage(input_tokens=10, output_tokens=5), stop_reason="end_turn",
+        ))])
+    decision = _jev(status, 0.97) if backend == "jev" else jev.JevVerdict(error="timeout")
+    try:
+        with patch("anton.core.llm.jev.classify", new=AsyncMock(return_value=decision)):
+            endings = [event.ended_by async for event in session.turn_stream("Post the update")
+                       if isinstance(event, StreamTurnEnded)]
+        assert endings == [expected]
+        assert llm.generate_object_code.call_count == int(backend == "llm" or status != "WAITING")
+    finally:
+        await session.close()
+
+
 @pytest.mark.parametrize("status", ["COMPLETE", "WAITING"])
 async def test_a_confident_jev_verdict_skips_the_llm(workspace, status):
     session, llm = _session(workspace)
@@ -280,6 +322,8 @@ async def test_a_confident_jev_verdict_skips_the_llm(workspace, status):
 @pytest.mark.parametrize(
     "result",
     [
+        _jev("FULL_REFUSAL", 0.99),
+        _jev("PARTIAL_REFUSAL", 0.99),
         _jev("COMPLETE", 0.6),  # below the threshold
         _jev("INCOMPLETE", 0.95, p_complete=0.02),  # needs the LLM's reason
         _jev("STUCK", 0.95, p_complete=0.01),
@@ -450,10 +494,11 @@ async def test_a_clean_reply_still_needs_jev_to_clear_the_configured_threshold(w
     assert (event["jev_checks"], event["jev_decided"]) == ("1", "0")
 
 
-async def test_a_turn_whose_page_verified_still_gets_its_completion_check(workspace):
+async def test_a_turn_whose_page_verified_still_gets_its_completion_check(workspace, monkeypatch):
     """A verified page does not prove the rest of the request was done, so the check still runs."""
     from anton.core.tools.registry import ToolOutcome
 
+    monkeypatch.delenv("ANTON_VERIFY_MIN_TOOL_ROUNDS")
     session, llm = _session(workspace)
     page = json.dumps({"status": "generated", "verified_in_browser": True})
     session.tool_registry.dispatch_tool = AsyncMock(return_value=ToolOutcome(content=page, ok=True))
@@ -524,3 +569,42 @@ async def test_a_page_turn_stays_off_the_fast_path_after_a_message_added_mid_tur
 
     classify.assert_awaited_once()
     assert event["verification_skipped"] == "false"
+
+
+@pytest.mark.parametrize("decision", ["verifier", "bulk"])
+async def test_observer_receives_each_successful_decision_http_reply_once(decision):
+    from anton.core.llm.call_usage import observe_usage
+
+    records = []
+    responses = iter([_answer(), _answer(status_code=503), _answer(body={"usage": {"input_tokens": 5, "output_tokens": 0}})])
+    args = dict(base_url="https://api.mindshub.ai/v1", api_key="local-test", model="jev-1.13.0",
+                state={}, questions=_jev_questions(), timeout_s=2.0)
+    ask = jev.classify if decision == "verifier" else jev.decide
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: next(responses))) as client:
+        with observe_usage(records.append):
+            for _ in range(3):
+                await ask(client=client, **args)
+    (record,) = records
+    assert (record.model, record.provider, record.input_tokens, record.output_tokens) == ("jev", "mindshub", 1700, 0)
+    assert record.gateway_session_id is None
+
+@pytest.mark.parametrize("kind", ["verifier", "decision"])
+@pytest.mark.parametrize("payer", ["mindshub", "openai-compatible"])
+async def test_explicit_payer_on_private_decision_endpoint(kind, payer):
+    from anton.core.llm.call_usage import observe_usage
+
+    records = []
+    def retain_then_fail(record):
+        records.append(record)
+        raise RuntimeError("host callback unavailable")
+
+    args = dict(base_url="https://private.example/v1", api_key="test", model="own-model", usage_provider=payer,
+                state={}, questions=_jev_questions(), timeout_s=2.0)
+    ask = jev.classify if kind == "verifier" else jev.decide
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: _answer())) as client:
+        with observe_usage(retain_then_fail):
+            result = await ask(client=client, **args)
+    assert not result.error
+    (record,) = records
+    assert record.provider == payer
+    assert record.model == ("jev" if payer == "mindshub" else "own-model")

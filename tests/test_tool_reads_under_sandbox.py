@@ -372,6 +372,56 @@ async def test_read_text_file_without_a_policy_keeps_the_layout_rule(cowork, pro
     assert out.ok is True
 
 
+# ── a chat the host gave checkouts of its own ────────────────────────
+
+
+async def test_a_project_file_no_checkout_holds_is_refused_after_the_grant_is_asked(tmp_path, bob, project, policy):
+    """A Project file that no checkout's repository holds is refused as
+    outside this chat's checkouts only after the read grants are asked. A
+    grant admits a file the tool's own rules call outside, so asking it
+    after that refusal would serve the Project file: through the person's
+    Landlock grant on the Project for read_text_file, and through a turn's
+    attachment folder on a host that narrows the image tools."""
+    from anton.core.backends.seatbelt import SeatbeltSandbox
+    from anton.core.tools.file_access import REFUSED_OUTSIDE_CHECKOUTS
+    from anton.core.tools.tool_handlers import _image_references
+    from tests.conftest import link_worktree
+
+    first = link_worktree(project / "alpha", bob / "worktrees" / "first")
+    second = link_worktree(project / "beta", bob / "worktrees" / "second")
+    notes = _text(project / "notes.md", "the Project's own notes\n")
+    cover = _png(project / "attachments" / "cover.png")
+
+    def session(*, cell_sandbox=None, seatbelt_sandbox=None):
+        return SimpleNamespace(_workspace=SimpleNamespace(base=project), _scratchpads=SimpleNamespace(
+            worktree_dirs=(first, second), cell_sandbox=cell_sandbox, seatbelt_sandbox=seatbelt_sandbox,
+        ))
+
+    landlock = session(cell_sandbox=policy)
+    assert policy.allows_read(notes)
+    out = await _read_text(landlock, str(notes))
+    assert (out.ok, out.reason) == (False, "access_denied")
+    assert out.content == (
+        f"Error: access denied: {notes} is {REFUSED_OUTSIDE_CHECKOUTS}. "
+        "If the user wants you to use this file, ask them to attach it to the conversation."
+    )
+
+    (tmp_path / "denied").mkdir()
+    narrowed = session(seatbelt_sandbox=SeatbeltSandbox(
+        project_dir=project, private_dir=tmp_path / "private", denied_roots=(tmp_path / "denied",),
+        attachment_dirs=(cover.parent,),
+    ))
+    narrowed._tool_allowlist = frozenset({"read_image", "generate_image"})
+    assert narrowed._scratchpads.seatbelt_sandbox.admits_attachment(cover)
+    image = await _read(narrowed, str(cover))
+    assert (image.ok, image.reason) == (False, "access_denied")
+    assert image.content == (
+        f"Error: access denied: {cover} is {REFUSED_OUTSIDE_CHECKOUTS}. If the user wants "
+        "you to see this image, ask them to attach it to the conversation."
+    )
+    assert _image_references(narrowed, [str(cover)]) == ([], f"access denied: {cover} is {REFUSED_OUTSIDE_CHECKOUTS}.")
+
+
 # ── generate_artifact's attachments under the same policy ────────────
 
 

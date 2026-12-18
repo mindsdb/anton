@@ -26,6 +26,7 @@ from anton.core.utils.write_check import (
     HttpWrite,
     HttpWriteRule,
     ProjectSnapshot,
+    SnapshotLabel,
     SqlWrite,
     UncheckedCause,
     find_cell_writes,
@@ -252,18 +253,32 @@ class WriteGate:
     async def begin_turn(self, *, manager: ScratchpadManager) -> None:
         self.unanswered = False
         taken_at = time.time()
-        roots: list[tuple[Literal["project", "shared"], Path]] = []
-        if manager.workspace_path is not None:
-            roots.append(("project", manager.workspace_path))
+        roots: list[tuple[SnapshotLabel, Path]] = []
+        if manager.cell_working_directory is not None:
+            roots.append(("project", manager.cell_working_directory))
+        if manager.workspace_path is not None and manager.workspace_path != manager.cell_working_directory:
+            # Only the cell cwd matches a relative filename. The Project
+            # checkout still matters when a cell writes to its absolute path.
+            roots.append(("checkout", manager.workspace_path))
         policy = cell_sandbox_of(manager)
         if policy is not None and policy.shared_dir is not None:
             roots.append(("shared", policy.shared_dir))
-        self.snapshots = tuple([
-            await asyncio.to_thread(
-                snapshot_project_files, root=root, label=label, taken_at=taken_at
+
+        def take_snapshots():
+            # Preserve the Project/shared labels ordinary chats already use.
+            # Extra checkouts come from the host's canonical worktree paths.
+            seen = {root for _, root in roots}
+            for tree in getattr(manager, "worktree_dirs", ()):
+                if tree not in seen:
+                    roots.append(("worktree", tree))
+                    seen.add(tree)
+            return tuple(
+                snapshot_project_files(root=root, label=label, taken_at=taken_at,
+                                       stores_workspace=root == manager.workspace_path)
+                for label, root in roots
             )
-            for label, root in roots
-        ])
+
+        self.snapshots = await asyncio.to_thread(take_snapshots)
 
 
 class WriteApprovalDecision(BaseModel):
@@ -340,6 +355,8 @@ def _wholes(change: FileChange) -> str:
     wholes = []
     if change.whole_project:
         wholes.append("the whole project folder")
+    if change.whole_worktree:
+        wholes.append("this agent's worktree")
     if change.whole_shared:
         wholes.append("the whole shared folder")
     return " and ".join(wholes)
@@ -1078,7 +1095,7 @@ def workspace_discovery_names(manager) -> dict:
         pads = []
     root_names: list[str] = []
     try:
-        root = manager.workspace_path
+        root = manager.cell_working_directory
         if root is not None:
             # Hidden entries are excluded deliberately: this block ships to
             # the model, and filenames hinting at secret locations (.env,
@@ -1353,49 +1370,8 @@ async def prepare_scratchpad_exec(session: ChatSession, tc_input: dict, *, origi
     return pad, code, description, estimated_time, estimated_seconds
 
 
-_STRUCT_SEP_RE = re.compile(r"\}\s*,\s*\{|\]\s*,\s*\[")
-_LLM_LINE_COMPACT_MIN = 6_000
-_LLM_LINE_HEAD = 2_400
-_LLM_LINE_TAIL = 1_400
 _LLM_LOGS_MAX = 1_200
 _LLM_STDERR_MAX = 2_500
-
-
-def _compact_stdout_for_llm(
-    stdout: str, *, max_output: int, truncation_prefix: str, note_fn
-) -> str:
-    """Compact oversized raw scratchpad stdout for LLM context while keeping
-    headers, exact computed summaries, 2-5 KB structured query results,
-    truncation notes, and cwd notes intact."""
-    orig_len = len(stdout)
-    lines = stdout.splitlines(keepends=True)
-    new_lines: list[str] = []
-    changed = False
-    trunc_marker = truncation_prefix.strip()
-    for ln in lines:
-        body = ln.rstrip("\r\n")
-        eol = ln[len(body):]
-        if (
-            len(body) > _LLM_LINE_COMPACT_MIN
-            and trunc_marker not in body
-            and len(_STRUCT_SEP_RE.findall(body)) >= 12
-        ):
-            omitted = len(body) - _LLM_LINE_HEAD - _LLM_LINE_TAIL
-            if omitted > 300:
-                new_lines.append(
-                    f"{body[:_LLM_LINE_HEAD]} ... [{omitted:,} chars of repetitive structured "
-                    f"data omitted; summarize or filter in Python if needed] ... "
-                    f"{body[-_LLM_LINE_TAIL:]}{eol}"
-                )
-                changed = True
-                continue
-        new_lines.append(ln)
-    out = "".join(new_lines) if changed else stdout
-
-    # Output the scratchpad already cut keeps its own cut and note; cutting again would misstate it.
-    if len(out) > max_output and truncation_prefix not in out:
-        return out[:max_output] + note_fn(orig_len)
-    return out
 
 
 def format_cell_result(cell) -> str:
@@ -1407,21 +1383,14 @@ def format_cell_result(cell) -> str:
     [stderr] — warnings and stderr writes
     [error]  — Python traceback if the cell raised an exception
 
-    cowork-server's figure sources read these labels, the truncation note and
-    the no-output sentence (cowork/harnesses/anton_harness/stream_formatter.py),
+    cowork-server's figure sources read these labels and the no-output
+    sentence (cowork/harnesses/anton_harness/stream_formatter.py),
     so a change here needs the same change there.
     """
     parts: list[str] = []
     if cell.stdout:
-        from anton.core.backends.wire import MAX_OUTPUT, TRUNCATION_PREFIX, truncation_note
-
-        stdout = _compact_stdout_for_llm(
-            cell.stdout,
-            max_output=MAX_OUTPUT,
-            truncation_prefix=TRUNCATION_PREFIX,
-            note_fn=truncation_note,
-        )
-        parts.append(f"[output]\n{stdout}")
+        # The scratchpad already limits stdout length and marks its own cuts.
+        parts.append(f"[output]\n{cell.stdout}")
     if cell.logs if hasattr(cell, "logs") else False:
         logs = cell.logs.strip()
         if len(logs) > _LLM_LOGS_MAX:

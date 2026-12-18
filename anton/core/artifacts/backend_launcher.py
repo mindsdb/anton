@@ -17,17 +17,22 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import logging
 import os
 import re
 import shutil
 import signal
 import socket
+import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 import weakref
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -36,7 +41,7 @@ import psutil
 from anton.core.artifacts import backend_record
 from anton.core.artifacts.file_io import artifact_io_paths
 from anton.core.artifacts.store import BACKEND_LOG_FILENAME
-from anton.core.backends.appcontainer import AppContainerSandbox
+from anton.core.backends.appcontainer import AppContainerSandbox, KillOnCloseJob
 from anton.core.backends.seatbelt import seatbelt_of
 from anton.core.backends.sandbox import (
     BACKENDS_OFF_MESSAGE,
@@ -52,6 +57,24 @@ from anton.utils.nofollow import open_append_nofollow, read_bytes_nofollow, rela
 
 
 _log = logging.getLogger(__name__)
+
+_WINDOWS = sys.platform == "win32"
+
+#: How long a stopping backend has between SIGTERM and SIGKILL, to flush its
+#: state: the grace ``backend_record.stop_process_tree`` and a session's own
+#: reap give it too.
+_TERM_GRACE = 3.0
+
+#: The least time a worktree process group gets between SIGTERM and SIGKILL,
+#: for its members the drain doesn't know: what a backend started after its
+#: own launcher exited.
+_GROUP_TERM_FLOOR = 0.25
+
+# Browsers refuse to open some ports up to 10080, so an app saved on one of those gets a new port.
+_LOWEST_KEPT_PORT = 10081
+# Ports an app is starting on again, so a second app saved with the same port doesn't start there too.
+_PORTS_HELD: set[int] = set()
+_EXITED_EARLY = "Error: backend exited early"
 
 # Told to the agent about a full-stack app that declares saved connections,
 # where the app reaches the user only once published: the publisher sends a
@@ -368,8 +391,8 @@ _FOLDER_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, a
 LOG_TAIL_WINDOW = 256 * 1024
 
 
-def _scrubbed_log_tail(log_fd: int) -> str:
-    """Return the last 2000 characters of the backend log, scrubbed first.
+def _scrubbed_log_tail(log_fd: int, since: int = 0) -> str:
+    """Return the last 2000 characters of the backend log from offset `since`, scrubbed first.
 
     Read from the descriptor the launcher validated, never by name. Scrubbed
     before the cut, so a cut between a key and its token cannot strip the key;
@@ -377,9 +400,9 @@ def _scrubbed_log_tail(log_fd: int) -> str:
     thread.
     """
     size = os.fstat(log_fd).st_size
-    start = max(0, size - LOG_TAIL_WINDOW)
+    start = max(0, since, size - LOG_TAIL_WINDOW)
     if hasattr(os, "pread"):
-        data = os.pread(log_fd, size - start, start)
+        data = os.pread(log_fd, max(0, size - start), start)
     else:
         # Windows has no pread. This descriptor shares its offset with the
         # backend's stdout, so it is moved only here, once the backend has
@@ -396,6 +419,241 @@ def _scrubbed_log_tail(log_fd: int) -> str:
     return scrub_output(data.decode("utf-8", errors="replace"))[-2000:]
 
 
+async def _spawn_backend(*cmd, env: dict[str, str], seatbelt=None, public_port=None, backend_port=None,
+                         **kwargs) -> asyncio.subprocess.Process:
+    if seatbelt is not None:
+        seatbelt.prepare()
+        if isinstance(seatbelt, AppContainerSandbox):
+            cmd = seatbelt.wrap_server(cmd, public_port=public_port, inner_port=backend_port)
+        else:
+            cmd = seatbelt.wrap(cmd)
+        env = seatbelt.child_env(env)
+    return await asyncio.create_subprocess_exec(*cmd, env=env, **kwargs)
+
+
+@dataclass(frozen=True)
+class TrackedBackend:
+    """One backend in a caller's ``tracked_backends`` table, keyed by slug.
+
+    The table holds it as ``as_entry()``'s dict, the shape hosts read:
+    cowork-server reads its own table's entries as its ``LaunchedBackend``.
+    """
+
+    proc: asyncio.subprocess.Process | None
+    port: int | None
+    pid: int | None = None
+    log_path: str = ""
+
+    @classmethod
+    def from_entry(cls, *, entry: object) -> TrackedBackend:
+        # The table is the caller's, so an entry may not be one this module wrote.
+        if not isinstance(entry, dict):
+            return cls(proc=None, port=None)
+        return cls(proc=entry.get("proc"), port=entry.get("port"), pid=entry.get("pid"),
+                   log_path=entry.get("log_path") or "")
+
+    def as_entry(self) -> dict:
+        return {"proc": self.proc, "port": self.port, "pid": self.pid, "log_path": self.log_path}
+
+
+class BackendOwner:
+    """Starts a chat's app backends, and stops them when its host asks.
+
+    This plain owner starts each one with ``_spawn_backend`` and stops none
+    itself: the holder of the ``tracked_backends`` table reaps them (the
+    session's ``close``, or a host's own shutdown).
+    """
+
+    async def spawn(self, *cmd: str, **kwargs: Any) -> asyncio.subprocess.Process:
+        return await _spawn_backend(*cmd, **kwargs)
+
+    async def close(self) -> None:
+        """Stop every backend this owner started."""
+
+
+#: The owner of the backends a caller starts without one of its own.
+PLAIN_BACKEND_OWNER = BackendOwner()
+
+
+def backend_owner_of(*, session: object) -> BackendOwner:
+    """The owner of the backends ``session`` starts (``ChatSession._backend_owner``).
+    A session object without one (a test double, whose attribute may be a
+    mock) gets the plain owner."""
+    owner = getattr(session, "_backend_owner", None)
+    return owner if isinstance(owner, BackendOwner) else PLAIN_BACKEND_OWNER
+
+
+class WorktreeBackendOwner(BackendOwner):
+    """The backends of a chat whose worktree can pass to another agent.
+
+    It keeps each process it spawns apart from the slug table: another session
+    can replace a slug, and a cancelled launch may never finish its readiness
+    check or reach that table. ``close`` stops them all, with what they
+    started, before the host hands the worktree on. On POSIX they share one
+    process group. On Windows with no sandbox they share a kill-on-close job,
+    which holds a grandchild whose parent already exited; under the
+    AppContainer sandbox the launcher's own job holds each one's tree.
+    """
+
+    def __init__(self) -> None:
+        self._starting: set[asyncio.Task] = set()
+        self._owned: dict[asyncio.subprocess.Process, set[psutil.Process]] = {}
+        self._closing = False
+        self._group = None
+        self._job: KillOnCloseJob | None = None
+        self._drain_task: asyncio.Task | None = None
+        self._group_signaled = False
+        self._group_lock = asyncio.Lock()
+
+    async def _group_id(self) -> int:
+        # A live leader reserves its PGID even when a backend's launcher exits.
+        # The pipe closes on host exit. No backend inherits its write end.
+        async with self._group_lock:
+            if self._group is None:
+                # If the host exits without teardown, EOF also stops the group.
+                guardian = "import os, signal, sys; sys.stdin.buffer.read(); os.killpg(0, signal.SIGKILL)"
+                self._group = await asyncio.to_thread(
+                    subprocess.Popen, [sys.executable, "-I", "-S", "-c", guardian],
+                    process_group=0, env={}, cwd="/", stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+            # Keep our direct child unreaped (including on an early exit).
+            # That reserves its numeric PID until our last signal to its group.
+            return self._group.pid
+
+    def _stop_group(self, members: list[psutil.Process]) -> None:
+        group = self._group
+        if group is None:
+            return
+        if not self._group_signaled:
+            try:
+                floor = time.monotonic() + _GROUP_TERM_FLOOR
+                os.killpg(group.pid, signal.SIGTERM)
+                # A backend's SIGTERM handler may flush its state; the members
+                # known by now get the grace a tracked backend gets, and the
+                # group's other members at least the floor.
+                backend_record.wait_exited(processes=members, timeout=_TERM_GRACE)
+                time.sleep(max(0.0, floor - time.monotonic()))
+                os.killpg(group.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                # Darwin returns EPERM when every member has exited but a
+                # zombie still pins the group. Reap our guardian and require
+                # the kernel to confirm the entire group is gone below.
+                if sys.platform != "darwin":
+                    raise
+            self._group_signaled = True
+            group.stdin.close()
+        group.wait(timeout=3)
+        # Only probe after reaping the leader. Retries never signal a reused
+        # process group. The kernel checks membership without inspecting other
+        # users' processes or scanning the desktop's whole process table.
+        deadline = time.monotonic() + 3
+        while True:
+            try:
+                os.killpg(group.pid, 0)
+            except ProcessLookupError:
+                self._group = None
+                return
+            except PermissionError:
+                # A still-unreaped orphan on Darwin also produces EPERM for
+                # signal zero. Keep the lease until ESRCH or proven PID reuse.
+                if sys.platform != "darwin":
+                    raise
+            # The kernel can reuse the leader's PID only after the original
+            # group has disappeared. A busy host may already have reused it.
+            if psutil.pid_exists(group.pid):
+                self._group = None
+                return
+            if time.monotonic() >= deadline:
+                raise RuntimeError("A worktree backend is still running.")
+            time.sleep(0.05)
+
+    def _stop_job(self) -> None:
+        job = self._job
+        if job is None:
+            return
+        if not job.stop(timeout=_TERM_GRACE):
+            raise RuntimeError("A worktree backend is still running.")
+        job.close()
+        self._job = None
+
+    async def spawn(self, *args, **kwargs) -> asyncio.subprocess.Process:
+        if self._closing:
+            raise RuntimeError("The worktree turn is closing.")
+
+        async def start():
+            if not _WINDOWS:
+                kwargs["process_group"] = await self._group_id()
+            proc = await _spawn_backend(*args, **kwargs)
+            self._owned[proc] = set()
+            if _WINDOWS and kwargs.get("seatbelt") is None:
+                # Python starts its interpreter before any backend code runs,
+                # so the backend joins the job before it can start a child.
+                try:
+                    if self._job is None:
+                        self._job = KillOnCloseJob()
+                    self._job.add(pid=proc.pid)
+                except OSError:
+                    proc.kill()
+                    raise
+            return proc
+
+        task = asyncio.create_task(start())
+        self._starting.add(task)
+        # The caller still owns the open log descriptors needed for this spawn.
+        # Finish acquiring the process handle before even a repeated Stop returns.
+        cancelled = None
+        try:
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError as error:
+                    cancelled = error
+            proc = task.result()
+        except Exception as error:
+            # A Stop that came while the spawn failed still stops the caller.
+            if cancelled is not None:
+                raise cancelled from error
+            raise
+        finally:
+            self._starting.discard(task)
+        if cancelled is not None:
+            raise cancelled
+        return proc
+
+    async def close(self) -> None:
+        self._closing = True
+        if self._drain_task is None or self._drain_task.done():
+            self._drain_task = asyncio.create_task(self._drain())
+        await asyncio.shield(self._drain_task)
+
+    async def _drain(self) -> None:
+        if self._starting:
+            await asyncio.wait(tuple(self._starting))
+        for proc, remaining in tuple(self._owned.items()):
+            if proc.returncode is None:
+                try:
+                    process = psutil.Process(proc.pid)
+                    # Keep descendant identities across an incomplete close, even
+                    # when the root has already exited by the time of the retry.
+                    remaining.add(process)
+                    remaining.update(await asyncio.to_thread(process.children, recursive=True))
+                except psutil.NoSuchProcess:
+                    pass
+        members = [process for remaining in self._owned.values() for process in remaining]
+        await asyncio.to_thread(self._stop_group, members)
+        await asyncio.to_thread(self._stop_job)
+        for proc, remaining in tuple(self._owned.items()):
+            for process in tuple(remaining):
+                if process.is_running() and not await asyncio.to_thread(backend_record.stop_process_tree, process):
+                    raise RuntimeError("A worktree backend is still running.")
+                remaining.discard(process)
+            await proc.wait()
+            self._owned.pop(proc)
+
+
 def _folder_lock(folder: Path) -> asyncio.Lock:
     # A lock that was waited on keeps a reference to its loop, so the weak key
     # alone never drops a closed loop's table.
@@ -409,15 +667,14 @@ async def _stop_previous(slug: str, folder: Path, tracked_backends: dict[str, di
     """Stop the folder's previous backend: the one this caller tracks, and the
     one the folder's record names, which another session may have started."""
     # The dict is the caller's, so its entry may not hold a real process.
-    prev = tracked_backends.pop(slug, None)
-    prev = prev if isinstance(prev, dict) else {}
-    prev_proc = prev.get("proc")
+    prev = TrackedBackend.from_entry(entry=tracked_backends.pop(slug, None))
+    prev_proc = prev.proc
     targets: list[tuple[psutil.Process, int | None]] = []
     # asyncio has not reaped a process whose returncode is still None, so its
     # pid cannot belong to anything else yet.
     if prev_proc is not None and getattr(prev_proc, "returncode", 0) is None:
         try:
-            targets.append((psutil.Process(prev_proc.pid), prev.get("port")))
+            targets.append((psutil.Process(prev_proc.pid), prev.port))
         except psutil.NoSuchProcess:
             pass
         except (psutil.Error, TypeError, ValueError) as exc:
@@ -472,6 +729,22 @@ async def _discard_failed(slug: str, folder: Path, proc: asyncio.subprocess.Proc
         _log.warning("failed backend of %s is still running (pid %s, port %s)", slug, proc.pid, port)
 
 
+class BackendPreviewDirectory(tempfile.TemporaryDirectory):
+    """Private storage allocated by the host for a validated artifact copy.
+
+    Keep this object alive while its preview is mounted. Only this launch's
+    child receives read access. The host writes its log and process record.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(prefix="anton-backend-preview-")
+        self.root = Path(self.name).resolve()
+
+    def check_folder(self, folder: Path) -> None:
+        if folder == self.root or not folder.is_relative_to(self.root) or folder.resolve(strict=True) != folder:
+            raise ValueError("The preview artifact must be inside its allocated directory")
+
+
 async def launch_artifact_backend(
     *,
     slug: str,
@@ -486,6 +759,9 @@ async def launch_artifact_backend(
     health_path: str = "/",
     health_timeout: float = 10.0,
     reuse_running: bool = False,
+    backend_owner: BackendOwner = PLAIN_BACKEND_OWNER,
+    preview_directory: BackendPreviewDirectory | None = None,
+    preferred_port: int | None = None,
 ) -> dict | str:
     """Launch the artifact's backend script in its scratchpad venv.
 
@@ -503,12 +779,19 @@ async def launch_artifact_backend(
     folder lock behind the agent's launch would stop the backend the agent
     has just started.
 
+    The new backend keeps the port of the one it replaces, or `preferred_port`
+    when none is running, if that port is free: the app's links keep working.
+
     `tracked_backends` is a dict the caller owns; the launcher stores the
     spawned `asyncio.subprocess.Process` under `slug` and reaps any
     previously-tracked process for the same slug before spawning. The
     folder's backend record is checked as well, so a backend started by
     another caller or session is stopped too. The caller is responsible for
-    cleaning the dict on shutdown.
+    cleaning the dict on shutdown. Each entry is a `TrackedBackend.as_entry()`.
+
+    `backend_owner` starts the process. A chat's own owner
+    (`backend_owner_of(session=session)`) can stop what it started before its host
+    hands a worktree on; the plain one leaves stopping to the dict's holder.
 
     `extra_env` is merged over the inherited `os.environ` for the spawned
     process only (e.g. datasource `DS_*` secrets) — it never mutates the
@@ -534,6 +817,12 @@ async def launch_artifact_backend(
         return SLOT_ONLY_MESSAGE if live_apps_enabled() else BACKENDS_OFF_MESSAGE
     extra_args = list(extra_args or [])
     folder = artifact_folder
+    if preview_directory is not None:
+        preview_directory.check_folder(folder)
+        desktop = seatbelt_of(scratchpad_pool)
+        if desktop and any(preview_directory.root.is_relative_to(grant)
+                           for grant in (desktop.project_dir, desktop.private_dir)):
+            raise ValueError("Preview storage must be outside agent-writable folders")
 
     script = (folder / path).resolve()
     try:
@@ -563,10 +852,13 @@ async def launch_artifact_backend(
             running = await _running_recorded_backend(slug, folder)
             if running is not None:
                 return running
-        install_error = await _install_requirements(slug, folder, scratchpad_pool)
+        install_error = await _install_requirements(
+            slug, folder, scratchpad_pool, preview_directory=preview_directory
+        )
         if install_error is not None:
             return install_error
-        return await _relaunch_locked(
+        relaunch = functools.partial(
+            _relaunch_locked,
             slug=slug,
             folder=folder,
             script=script,
@@ -577,10 +869,22 @@ async def launch_artifact_backend(
             health_path=health_path,
             health_timeout=health_timeout,
             tracked_backends=tracked_backends,
+            backend_owner=backend_owner,
             scratchpad_pool=scratchpad_pool,
+            preview_directory=preview_directory,
             inherit_server_env=inherits_server_env(pad),
             workspace_overlay=workspace_overlay,
         )
+        running_port = await _recorded_port(slug, folder)
+        await _stop_previous(slug, folder, tracked_backends)
+        async with _kept_port(preferred_port if running_port is None else running_port) as port:
+            if port is not None:
+                result = await relaunch(port=port)
+                # A server without SO_REUSEADDR can't bind a port that was just visited.
+                if not (isinstance(result, str) and result.startswith(_EXITED_EARLY)
+                        and "already in use" in result.lower()):
+                    return result
+        return await relaunch(port=_free_port())
 
 
 async def _running_recorded_backend(slug: str, folder: Path) -> dict | None:
@@ -612,20 +916,66 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
+async def _recorded_port(slug: str, folder: Path) -> int | None:
+    try:
+        recorded = await asyncio.to_thread(backend_record.find_recorded_process, folder)
+    except Exception as exc:
+        _log.warning("could not look up the port of %s: %s", slug, exc)
+        return None
+    return None if recorded is None else recorded.port
+
+
+@contextlib.asynccontextmanager
+async def _kept_port(port: int | None) -> AsyncIterator[int | None]:
+    """`port` if a backend can start on it, else None. Held, so no other launch here keeps it meanwhile."""
+    usable = port is not None and port >= _LOWEST_KEPT_PORT and await asyncio.to_thread(_port_is_free, port)
+    if not usable or port in _PORTS_HELD:
+        yield None
+        return
+    _PORTS_HELD.add(port)
+    try:
+        yield port
+    finally:
+        _PORTS_HELD.discard(port)
+
+
+def _port_is_free(port: int) -> bool:
+    if _port_accepts(port):
+        return False  # also a server on all interfaces, which the bind below would not notice
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        if os.name == "posix":
+            # As most servers bind: connections the old backend just closed don't count.
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind(("127.0.0.1", port))
+        except (OSError, OverflowError):
+            return False
+        return True
+
+
 def _port_accepts(port: int) -> bool:
     try:
         with socket.create_connection(("127.0.0.1", port), timeout=0.5):
             return True
-    except OSError:
+    except (OSError, OverflowError):
         return False
 
 
 async def _install_requirements(
-    slug: str, folder: Path, scratchpad_pool: ScratchpadPoolLike
+    slug: str, folder: Path, scratchpad_pool: ScratchpadPoolLike,
+    *, preview_directory: BackendPreviewDirectory | None = None,
 ) -> str | None:
     """Install the folder's requirements.txt into the venv; the error to return, if any."""
     try:
-        req_text = read_artifact_text(folder, "requirements.txt", scratchpad_pool)
+        if preview_directory is None:
+            req_text = read_artifact_text(folder, "requirements.txt", scratchpad_pool)
+        else:
+            try:
+                req_text = read_bytes_nofollow(
+                    preview_directory.root, folder / "requirements.txt", limit=_ARTIFACT_FILE_LIMIT
+                ).decode("utf-8")
+            except FileNotFoundError:
+                return None
     except OSError as exc:
         return f"Error: could not read `requirements.txt`: {exc}"
     if req_text is None:
@@ -642,7 +992,8 @@ async def _install_requirements(
         f"({datetime.now(timezone.utc).isoformat(timespec='seconds')}) ===\n"
     )
     try:
-        with _open_backend_log(folder, trusted_root=_trusted_root(scratchpad_pool)) as install_log:
+        log_root = preview_directory.root if preview_directory else _trusted_root(scratchpad_pool)
+        with _open_backend_log(folder, trusted_root=log_root) as install_log:
             install_log.write(banner.encode("utf-8"))
             install_log.write(install_result.encode("utf-8"))
             install_log.write(b"\n")
@@ -665,25 +1016,27 @@ async def _relaunch_locked(
     health_path: str,
     health_timeout: float,
     tracked_backends: dict[str, dict],
+    backend_owner: BackendOwner,
     scratchpad_pool: ScratchpadPoolLike,
     inherit_server_env: bool,
     workspace_overlay: dict[str, str] | None,
+    port: int,
+    preview_directory: BackendPreviewDirectory | None = None,
 ) -> dict | str:
-    """Stop the previous backend, spawn, record and health-check the new one.
+    """Spawn, record and health-check the new backend; the previous one is stopped.
 
     Runs under the folder lock through the health check: a second launch of the
     same folder waits, then stops this backend and starts its own, so exactly
     one runs at the end even though two were started.
     """
-    await _stop_previous(slug, folder, tracked_backends)
-
-    port = _free_port()
     seatbelt = seatbelt_of(scratchpad_pool)
     # The host can't connect into an AppContainer, so there the backend listens
     # on a port of its own and the launcher relays `port` to it.
     relayed = isinstance(seatbelt, AppContainerSandbox)
     backend_port = _free_port() if relayed else port
 
+    # Read before the start: a file changed while it starts then counts as not running yet.
+    code = await asyncio.to_thread(backend_record.code_digest, folder, script)
     cmd = [venv_python, str(script), "--port", str(backend_port), *extra_args]
     env = build_backend_env(
         extra_env,
@@ -691,21 +1044,19 @@ async def _relaunch_locked(
         inherit_server_env=inherit_server_env,
         workspace_overlay=workspace_overlay,
     )
-    if seatbelt is not None:
-        # On a desktop the backend runs under the session's sandbox.
-        seatbelt.prepare()
-        if relayed:
-            cmd = seatbelt.wrap_server(cmd, public_port=port, inner_port=backend_port)
-        else:
-            cmd = seatbelt.wrap(cmd)
-        env = seatbelt.child_env(env)
+    # On a desktop the backend runs under the session's sandbox, which
+    # `_spawn_backend` prepares and wraps it in.
+    if seatbelt is not None and preview_directory is not None:
+        seatbelt = replace(seatbelt, read_only_dirs=(*seatbelt.read_only_dirs, preview_directory.root))
     log_path = folder / BACKEND_LOG_FILENAME
     try:
-        log_fd = _open_backend_log(folder, trusted_root=_trusted_root(scratchpad_pool))
+        log_root = preview_directory.root if preview_directory else _trusted_root(scratchpad_pool)
+        log_fd = _open_backend_log(folder, trusted_root=log_root)
     except OSError as exc:
         return f"Error: could not open the backend log: {exc}"
     # The failure tail is read from this validated file, not reopened by name.
     tail_fd = os.dup(log_fd.fileno())
+    log_start = os.fstat(tail_fd).st_size  # an earlier run's error is not this one's
     try:
 
         # PR_SET_PDEATHSIG so the backend dies with the parent on Linux. macOS
@@ -725,8 +1076,9 @@ async def _relaunch_locked(
             preexec_fn = _set_pdeathsig
 
         try:
-            proc = await asyncio.create_subprocess_exec(
+            proc = await backend_owner.spawn(
                 *cmd,
+                seatbelt=seatbelt, public_port=port, backend_port=backend_port,
                 cwd=str(folder),
                 stdout=log_fd,
                 stderr=log_fd,
@@ -745,7 +1097,8 @@ async def _relaunch_locked(
 
         try:
             await asyncio.to_thread(
-                backend_record.write_record, folder, pid=proc.pid, port=port, script=script
+                backend_record.write_record, folder, pid=proc.pid, port=port, script=script,
+                extra_args=extra_args, code=code, health_timeout=health_timeout,
             )
         except (OSError, psutil.Error) as exc:
             _log.warning("could not record backend of %s (pid %s): %s", slug, proc.pid, exc)
@@ -758,16 +1111,15 @@ async def _relaunch_locked(
         last_err: str | None = None
         while loop.time() < deadline:
             if proc.returncode is not None:
-                # Children it started are no longer its children, so nothing here
-                # can find or stop them.
+                # Worktree teardown retains ownership of the backend's process group.
                 backend_record.remove_record(folder)
                 tail = ""
                 try:
-                    tail = await asyncio.to_thread(_scrubbed_log_tail, tail_fd)
+                    tail = await asyncio.to_thread(_scrubbed_log_tail, tail_fd, log_start)
                 except OSError:
                     pass
                 return (
-                    f"Error: backend exited early (rc={proc.returncode}) before "
+                    f"{_EXITED_EARLY} (rc={proc.returncode}) before "
                     f"binding to :{port}.\nLog tail:\n{tail}"
                 )
             url = f"http://127.0.0.1:{port}{health_path}"
@@ -801,7 +1153,7 @@ async def _relaunch_locked(
             await _discard_failed(slug, folder, proc, port)
             tail = ""
             try:
-                tail = await asyncio.to_thread(_scrubbed_log_tail, tail_fd)
+                tail = await asyncio.to_thread(_scrubbed_log_tail, tail_fd, log_start)
             except OSError:
                 pass
             return (
@@ -809,12 +1161,9 @@ async def _relaunch_locked(
                 f"{health_timeout}s (last error: {last_err}).\nLog tail:\n{tail}"
             )
 
-        tracked_backends[slug] = {
-            "proc": proc,
-            "port": port,
-            "pid": proc.pid,
-            "log_path": str(log_path),
-        }
+        tracked_backends[slug] = TrackedBackend(
+            proc=proc, port=port, pid=proc.pid, log_path=str(log_path),
+        ).as_entry()
 
         return {
             "slug": slug,

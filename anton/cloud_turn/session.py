@@ -106,6 +106,18 @@ CLOUD_TOOL_ALLOWLIST = frozenset(
         # through its published preview (app_backends_reachable=False below).
         "generate_artifact",
         "edit_artifact",
+        # A website's look for an artifact to follow (ENG-5524): GETs of a
+        # public site through web_fetch's private-address guard, saved into a
+        # host temp folder and then into an artifact folder; no site script
+        # is ever saved. Core registers it wherever the artifact tools are.
+        "capture_site_style",
+        # Style cards (ENG-5738): a widget built in code into an artifact
+        # folder, no network. Core registers it only where the host declared
+        # `inline_visuals`, so the session exempts it when withheld.
+        "show_style_options",
+        # One shell command as a scratchpad cell: the same sandbox and write
+        # check as `scratchpad`, which the prompt sends shell commands to.
+        "run_command",
     }
 )
 
@@ -126,6 +138,7 @@ _CORE_TOOL_NAMES = frozenset(
         "web_fetch",
         "launch_backend",
         "browser",
+        "computer",
         # Host tools of other surfaces that the session's dispatch treats specially.
         "connect_new_datasource",
         "publish_or_preview",
@@ -969,6 +982,9 @@ _POD_PROMPT_SUFFIX_WITH_TEMPLATES = "\n\n".join(
     (CLOUD_ARTIFACT_DELIVERY_GUIDANCE, _CREDENTIAL_CONTEXT_WITH_TEMPLATES)
 )
 
+#: Heads the missing-connection rule in a turn that offers no database connection.
+_NO_DATASOURCE_HEADER = "No database connection is offered in this turn."
+
 _FOREIGN_ARTIFACTS_RULE = (
     "Some artifacts in this project are read-only for you in this turn. `list_artifacts` marks each one "
     "`access: read-only for you`. You may read them, but never change, rename or delete their files, "
@@ -1015,7 +1031,11 @@ def build_cloud_chat_session(
     from anton.config.settings import AntonSettings
     from anton.core.backends.local import local_scratchpad_runtime_factory
     from anton.core.llm.client import LLMClient
-    from anton.core.llm.identity import build_runtime_context, render_custom_api_notes
+    from anton.core.llm.identity import (
+        MISSING_DATASOURCE_RULE,
+        build_runtime_context,
+        render_custom_api_notes,
+    )
     from anton.core.session import ChatSession, ChatSessionConfig, SystemPromptContext
     from anton.workspace import Workspace
 
@@ -1079,6 +1099,10 @@ def build_cloud_chat_session(
         and any_read_only_artifact(artifacts_root)
         else ""
     )
+    # A turn with connections states the rule in its datasource block instead.
+    no_datasource_rule = (
+        f"\n\n{_NO_DATASOURCE_HEADER} {MISSING_DATASOURCE_RULE}" if request.datasource is None else ""
+    )
     settings.resolve_workspace(str(base))
     if request.model:
         settings.planning_model = request.model
@@ -1096,6 +1120,9 @@ def build_cloud_chat_session(
     if not request.web_search:
         # Zero data retention: the scratchpad offers no web_search().
         settings.scratchpad_web_search = "off"
+    if request.multi_file_artifacts:
+        # The host builds HTML artifacts as folders (ENG-5509).
+        settings.multi_file_artifacts = True
     # The tenant's limits replace anton's own defaults, as the desktop harness
     # overlays them for an in-process turn. Without them a web turn stopped at
     # the defaults whatever the tenant set.
@@ -1262,6 +1289,7 @@ def build_cloud_chat_session(
                 (f"{custom_api_notes}\n\n" if custom_api_notes else "")
                 + (_POD_PROMPT_SUFFIX_WITH_TEMPLATES if connector_drafts is not None else _POD_PROMPT_SUFFIX)
                 + read_only_rule
+                + no_datasource_rule
                 + render_always_on_skills(_always_on_skills(turn_skills))
             ),
         ),
@@ -1292,10 +1320,16 @@ def build_cloud_chat_session(
         user_progress=request.user_progress,
         # The user's UI language (ENG-4149); the session drops a bad value.
         ui_locale=request.ui_locale,
+        brand=request.brand,
         cortex=cortex,                      # org memory; writes are reported, not stored
         episodic=None,
         self_awareness=None,
         data_vault=data_vault,              # connectors ON iff request.oauth is set
+        # Database and custom API connections ride by reference, outside the vault.
+        has_datasources=bool(
+            (request.datasource and request.datasource.connections)
+            or (request.custom_api and request.custom_api.connections)
+        ),
         connector_usage_notes=_connector_usage_notes(request.connectors),
         history_store=None,                 # disk history OFF (DB authoritative)
         tools=extra_tools,                   # this turn's MCP and custom MCP tools, the connector draft tool and host tool proxies

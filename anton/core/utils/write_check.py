@@ -280,6 +280,7 @@ __all__ = [
     "HttpWriteRule",
     "PACKAGE_FILE_SUFFIXES",
     "ProjectSnapshot",
+    "SnapshotLabel",
     "SqlWrite",
     "find_cell_writes",
     "http_write_rule_matches",
@@ -357,10 +358,15 @@ class FileChange(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     action: Literal["delete", "rename", "move", "overwrite", "append"]
-    # Snapshot paths, the shared folder's prefixed with "shared folder: ".
-    # Empty when the code picks the path when it runs.
+    # Snapshot paths as `_card_paths` names them: the shared folder's prefixed
+    # with "shared folder: ", an assigned checkout's and the Project
+    # checkout's absolute. Empty when the code picks the path when it runs.
     paths: tuple[str, ...] = ()
     whole_project: bool = False
+    # The cells' own folder taken whole in a chat whose cells run in a
+    # checkout of their own (`_locate`), which the card calls this agent's
+    # worktree; `whole_project` stays False then.
+    whole_worktree: bool = False
     whole_shared: bool = False
     call: str
     line: int
@@ -553,13 +559,22 @@ class EarlierCell(BaseModel):
 _DiskReads = dict[tuple[str, str, str, bool], list[str]]
 
 
+# Which root a snapshot records. "project": the folder the cells run in, where
+# a relative path lands (the project, or in a chat the host gave checkouts of
+# its own, the first of them). "shared": the sandbox's shared folder.
+# "worktree": another checkout the host assigned. "checkout": the Project
+# checkout of a chat whose cells run in a checkout of their own. A card names
+# a "worktree" or "checkout" path by its absolute path.
+SnapshotLabel = Literal["project", "shared", "worktree", "checkout"]
+
+
 class ProjectSnapshot(BaseModel):
     """The paths under one root when the turn began, relative and POSIX."""
 
     model_config = ConfigDict(frozen=True)
 
     root: Path
-    label: Literal["project", "shared"]
+    label: SnapshotLabel
     files: frozenset[str] = frozenset()
     dirs: frozenset[str] = frozenset()
     unwalked: frozenset[str] = frozenset()
@@ -819,9 +834,10 @@ def _folds_case(folder: Path) -> bool:
 def snapshot_project_files(
     *,
     root: Path,
-    label: Literal["project", "shared"],
+    label: SnapshotLabel,
     taken_at: float,
     cap: int = _SNAPSHOT_CAP,
+    stores_workspace: bool = False,
 ) -> ProjectSnapshot:
     """Record the files and folders under `root`.
 
@@ -850,7 +866,7 @@ def snapshot_project_files(
         for dirpath, dirnames, filenames in os.walk(real, onerror=_on_error):
             rel_dir = os.path.relpath(dirpath, real)
             rel_dir = "" if rel_dir == "." else rel_dir.replace(os.sep, "/")
-            hosts = label == "project" and rel_dir == ".anton"
+            hosts = (label == "project" or stores_workspace) and rel_dir == ".anton"
             walk = []
             for name in dirnames:
                 rel = posixpath.join(rel_dir, name) if rel_dir else name
@@ -8941,11 +8957,12 @@ class _Targets(BaseModel):
 
     paths: tuple[str, ...] = ()
     whole_project: bool = False
+    whole_worktree: bool = False
     whole_shared: bool = False
     unknown: bool = False
 
     def found(self) -> bool:
-        return bool(self.paths or self.whole_project or self.whole_shared or self.unknown)
+        return bool(self.paths or self.whole_project or self.whole_worktree or self.whole_shared or self.unknown)
 
 
 @dataclass(frozen=True)
@@ -9039,6 +9056,9 @@ def _locate(
     whole: set[str] = set()
     unknown = False
     project = next((s for s in snapshots if s.label == "project"), None)
+    # A "checkout" snapshot is taken only when the cells run in a checkout of
+    # their own (`WriteGate.begin_turn`): then the project root is that checkout.
+    in_worktree = any(s.label == "checkout" for s in snapshots)
     for raw in patterns:
         pattern = raw.replace("\\", "/")
         if _TEMP_PATH in pattern:
@@ -9068,7 +9088,12 @@ def _locate(
                     continue
                 if rel == "" or _above(rel):
                     if not existing_files:
-                        whole.add(snap.label)
+                        if snap.label in ("worktree", "checkout"):
+                            hits.append(str(snap.root))
+                        elif snap.label == "project" and in_worktree:
+                            whole.add("worktree")
+                        else:
+                            whole.add(snap.label)
                 elif any(ch in rel for ch in "*?["):
                     hits += _card_paths(snap, snap.matching(pattern=rel, made=made, disk=disk),
                                         files_only=files_only, existing_files=existing_files, made=made)
@@ -9079,6 +9104,7 @@ def _locate(
     return _Targets(
         paths=tuple(dict.fromkeys(hits)),
         whole_project="project" in whole,
+        whole_worktree="worktree" in whole,
         whole_shared="shared" in whole,
         unknown=unknown,
     )
@@ -9088,13 +9114,18 @@ def _card_paths(
     snap: ProjectSnapshot, found: list[str], *, files_only: bool, existing_files: bool = False,
     made: _Made | None = None,
 ) -> list[str]:
-    """Snapshot paths as a card names them, the shared folder's prefixed.
-    With `existing_files`, only the files the turn began with, `made` read
-    as `ProjectSnapshot.file_at_start` reads it."""
-    prefix = "" if snap.label == "project" else "shared folder: "
+    """Snapshot paths as a card names them: the shared folder's prefixed, an
+    assigned checkout's and the Project checkout's absolute. With
+    `existing_files`, only the files the turn began with, `made` read as
+    `ProjectSnapshot.file_at_start` reads it."""
     if existing_files:
         found = [f for f in (snap.file_at_start(rel=p, made=made) for p in found) if f is not None]
-    return [prefix + p for p in found if not (files_only and snap.is_dir(rel=p))]
+    kept = [p for p in found if not (files_only and snap.is_dir(rel=p))]
+    if snap.label in ("worktree", "checkout"):
+        # Joined by the platform's own rules, so a Windows card shows one kind of separator.
+        return [str(snap.root / p) for p in kept]
+    prefix = {"project": "", "shared": "shared folder: "}[snap.label]
+    return [prefix + p for p in kept]
 
 
 def _through_links(
@@ -10520,7 +10551,8 @@ class _FileFinder:
         call = self.report.call if self.report is not None else scrub_output(self.cell.source(node))
         self.out.append(FileChange(
             action=action, paths=targets.paths, whole_project=targets.whole_project,
-            whole_shared=targets.whole_shared, call=call, line=self.line(node), held=held, statements=statements,
+            whole_worktree=targets.whole_worktree, whole_shared=targets.whole_shared,
+            call=call, line=self.line(node), held=held, statements=statements,
             script=self.report.script if self.report is not None else self.cell.script,
         ))
 
@@ -20199,7 +20231,7 @@ def _added_holds(*, found: list[FileChange], maybe: list[FileChange]) -> list[Fi
     as one more file unless `found` holds one at that call too."""
 
     def unplaced(change: FileChange) -> bool:
-        return not (change.paths or change.whole_project or change.whole_shared)
+        return not (change.paths or change.whole_project or change.whole_worktree or change.whole_shared)
 
     held: dict[tuple[str, int, str], list[FileChange]] = {}
     for change in found:
@@ -20215,9 +20247,12 @@ def _added_holds(*, found: list[FileChange], maybe: list[FileChange]) -> list[Fi
             continue
         paths = tuple(p for p in change.paths if all(p not in s.paths for s in same))
         project = change.whole_project and not any(s.whole_project for s in same)
+        worktree = change.whole_worktree and not any(s.whole_worktree for s in same)
         shared = change.whole_shared and not any(s.whole_shared for s in same)
-        if paths or project or shared:
-            out.append(change.model_copy(update={"paths": paths, "whole_project": project, "whole_shared": shared}))
+        if paths or project or worktree or shared:
+            out.append(change.model_copy(update={
+                "paths": paths, "whole_project": project, "whole_worktree": worktree, "whole_shared": shared,
+            }))
     return out
 
 

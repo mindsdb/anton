@@ -20,6 +20,7 @@ import pytest
 from anton.core.backends.sandbox import cell_sandbox_of, read_policy_of
 from anton.core.backends.seatbelt import CACHE_ENV, SeatbeltSandbox, SeatbeltUnavailable, seatbelt_of
 
+from tests.windows.test_agent_code_spawn_env import private_index  # noqa: E402,F401  (fixture)
 
 darwin = pytest.mark.skipif(sys.platform != "darwin", reason="Seatbelt is macOS only")
 
@@ -52,6 +53,56 @@ def layout(tmp_path: Path) -> SimpleNamespace:
 def test_a_grant_that_holds_a_denied_root_is_refused(tmp_path):
     with pytest.raises(ValueError, match="holds the denied root"):
         SeatbeltSandbox(project_dir=tmp_path, private_dir=tmp_path / "p", denied_roots=(tmp_path / "home",))
+
+
+def test_grants_only_the_assigned_worktree_inside_a_denied_home(layout):
+    from dataclasses import replace
+
+    tree = layout.home / "worktrees" / "assigned"
+    tree.mkdir(parents=True)
+    policy = replace(layout.sandbox, worktree_dirs=(tree,))
+    assert policy.allows_read(tree / "change.py")
+    assert tree in policy._writable
+    assert not policy.allows_read(tree.parent / "sibling" / "change.py")
+    assert not policy.allows_read(layout.home / ".master_key")
+    with pytest.raises(ValueError, match="holds the denied root"):
+        replace(policy, worktree_dirs=(layout.home,))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="creating directory symlinks needs privileges")
+def test_worktree_symlinks_cannot_expand_the_grant(layout):
+    from dataclasses import replace
+
+    alias = layout.home / "alias"
+    alias.symlink_to(layout.project, target_is_directory=True)
+    with pytest.raises(ValueError, match="canonical directory"):
+        replace(layout.sandbox, worktree_dirs=(alias,))
+
+
+@darwin
+def test_seatbelt_executes_in_the_assigned_worktree_and_denies_its_sibling(layout):
+    from dataclasses import replace
+
+    trees = layout.home / "worktrees"
+    assigned, sibling = trees / "assigned", trees / "sibling"
+    assigned.mkdir(parents=True)
+    sibling.mkdir()
+    policy = replace(layout.sandbox, worktree_dirs=(assigned,))
+    code = (
+        "import pathlib, sys\n"
+        "pathlib.Path('change.txt').write_text('one')\n"
+        "try:\n"
+        "    pathlib.Path(sys.argv[1]).write_text('two')\n"
+        "except PermissionError:\n"
+        "    pass\n"
+        "else:\n"
+        "    sys.exit('sibling was writable')\n"
+    )
+    run = subprocess.run(policy.wrap([sys.executable, "-c", code, str(sibling / "change.txt")]),
+                         cwd=assigned, capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr
+    assert (assigned / "change.txt").read_text() == "one"
+    assert not (sibling / "change.txt").exists()
 
 
 def test_reads_follow_the_grants_inside_a_denied_root(layout):
@@ -468,6 +519,33 @@ def test_the_failure_tail_reads_without_pread(tmp_path, monkeypatch):
 
 
 @darwin
+async def test_a_sandboxed_install_reaches_a_private_index_through_the_proxy(layout, monkeypatch, private_index):  # noqa: F811 (the shared fixture)
+    """uv runs under the sandbox; the proxy runs in this process and holds the password."""
+    from anton.core.backends.local import LocalScratchpadRuntime
+
+    monkeypatch.setenv("UV_INDEX_URL", private_index.url)
+    monkeypatch.chdir(layout.project)
+    # The test package's build backend reports into the sandbox's private folder.
+    sandbox = SeatbeltSandbox(
+        project_dir=layout.project, private_dir=private_index.report.parent,
+        denied_roots=layout.sandbox.denied_roots,
+    )
+    pad = LocalScratchpadRuntime(
+        "private-index", coding_provider="openai", coding_model="", coding_api_key="", coding_base_url="",
+        workspace_path=layout.project, seatbelt_sandbox=sandbox,
+    )
+    await pad.start()
+    try:
+        result = await pad.install_packages(["planted-probe-pkg"])
+    finally:
+        await pad.close()
+
+    assert "fail" not in result.lower(), result
+    build_env = json.loads(private_index.report.read_text())
+    assert not any("s3cret-index-pass" in value for value in build_env.values())
+
+
+@darwin
 def test_a_tool_walking_up_from_the_project_finds_nothing_rather_than_an_error(layout):
     """uv and git look for config in the folders above the project. Under a
     denied root a missing file must read as missing; content stays refused."""
@@ -672,6 +750,60 @@ def test_staging_copies_an_allowed_asset_under_the_policy(layout):
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows follows links")
+async def test_a_worktree_chats_assets_are_kept_and_staged_from_every_checkout_under_the_policy(layout, monkeypatch):
+    """Under the desktop sandbox an attachment in an assigned checkout, which
+    sits outside the project grant, is kept and copied into the page; one in
+    the Project checkout is not."""
+    from dataclasses import replace
+
+    from anton.core.tools.generate_artifact import engine, orchestrator
+    from anton.core.tools.generate_artifact.attachments import REFUSED_OUTSIDE
+
+    trees = (layout.home / "worktrees" / "first", layout.home / "worktrees" / "second")
+    logos = []
+    for tree in trees:
+        tree.mkdir(parents=True)
+        logos.append(tree / "assets" / f"{tree.name}.png")
+        logos[-1].parent.mkdir()
+        logos[-1].write_bytes(b"PNG-" + tree.name.encode())
+    secret = layout.project / "secret.png"
+    secret.write_bytes(b"PNG-project")
+    policy = replace(layout.sandbox, worktree_dirs=trees)
+    session = SimpleNamespace(
+        act_first=False,
+        _workspace=SimpleNamespace(base=layout.project, artifacts_dir=layout.project / ".anton" / "artifacts"),
+        _scratchpads=SimpleNamespace(worktree_dirs=trees, cell_sandbox=None, seatbelt_sandbox=policy),
+    )
+    folder = layout.project / ".anton" / "artifacts" / "app"
+    folder.mkdir(parents=True)
+    seen = {}
+
+    async def fake_run(state, *, entry):
+        state.artifact_path = folder
+        orchestrator._stage_attachments(state)
+        seen["state"] = state
+        return {"status": "generated", "files_written": [], "internal_files": [], "trace": []}
+
+    from anton.core.tools.generate_artifact import fast_static
+
+    monkeypatch.setattr(fast_static, "prepare", lambda state: _coroutine(False))
+    monkeypatch.setattr(orchestrator, "run", fake_run)
+    monkeypatch.setattr(engine, "_scratchpads_context", lambda session: "")
+    monkeypatch.setattr(orchestrator, "_datasource_catalog", lambda session: None)
+    await engine.generate(
+        session=session, slug="app", artifact_path=folder, artifact_type="html-app",
+        user_request="r", agent_understanding="u", attachments=[*map(str, logos), str(secret)],
+    )
+    state = seen["state"]
+    assert [a.name for a in state.attachments] == ["first.png", "second.png"]
+    assert all(a.staged and not a.skipped for a in state.attachments), [a.skipped for a in state.attachments]
+    assert (folder / "first.png").read_bytes() == b"PNG-first"
+    assert (folder / "second.png").read_bytes() == b"PNG-second"
+    rec = [r for r in state.trace if r.node == "attachments"][0]
+    assert f"{secret}: {REFUSED_OUTSIDE}" in rec.detail
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows follows links")
 def test_staging_never_writes_through_a_link_at_the_destination(layout):
     """The host copies; a link the cell planted at the name must not take the bytes."""
     from anton.core.tools.generate_artifact.attachments import KIND_ASSET, Attachment, stage_assets
@@ -826,6 +958,20 @@ def test_a_seatbelt_pad_reads_venv_files_without_following_links(tmp_path):
     runtime._installed_packages = set()
     runtime._load_requirements()
     assert runtime._installed_packages == {"somepkg"}
+
+
+@darwin
+def test_installer_config_lookup_uses_the_pads_file_permissions(layout, monkeypatch):
+    from anton.core.backends.local import LocalScratchpadRuntime
+
+    runtime = object.__new__(LocalScratchpadRuntime)
+    runtime._seatbelt_sandbox = layout.sandbox
+    runtime._venv_dir = str(layout.project)
+    for directory, allowed in ((layout.project, True), (layout.home, False)):
+        config = directory / "selected.ini"
+        config.write_text("[install]\nproxy=http://fixture.example:3128\n")
+        monkeypatch.setattr(runtime, "_unsandboxed_check_env", lambda: {"PIP_CONFIG_FILE": str(config)})
+        assert (runtime._installer_pip_settings().get("PIP_PROXY") == "http://fixture.example:3128") is allowed
 
 
 # ── venv creation ────────────────────────────────────────────────────────────

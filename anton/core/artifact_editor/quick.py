@@ -123,6 +123,16 @@ def _metadata(folder: Path) -> dict:
         return {}
 
 
+def _record_style(folder: Path, style: str) -> None:
+    """The restyled page's style into its metadata (ENG-5738); best effort."""
+    from anton.core.artifacts.store import ArtifactStore
+
+    try:
+        ArtifactStore(folder.parent).update(folder.name, style=style)
+    except (OSError, ValueError):
+        _log.info("the quick edit's style was not recorded", exc_info=True)
+
+
 def _failure_summary(error: str, check: CheckResult | None) -> str:
     if check is not None and check.status == "failed":
         first = check.findings[0].message if check.findings else ""
@@ -146,6 +156,8 @@ async def run_quick_edit(
     name: str = "",
     role: Literal["planning", "coding"] = "planning",
     images: bool = True,
+    multi_file: bool = False,
+    brand: dict | None = None,
 ) -> QuickEditResult:
     """Make the change MESSAGE asks for in the artifact at FOLDER, check it, fix it, or hand it back.
 
@@ -154,6 +166,10 @@ async def run_quick_edit(
     ``on_progress`` gets ``{"stage": "reading" | "writing" | "checking" |
     "fixing", ...}`` as the edit moves on ("fixing" carries ``round`` and
     ``findings``). ``primary`` / ``name`` default to the folder's metadata.
+    ``multi_file`` is the host's ``multi_file_artifacts`` setting: an html-app
+    may then gain text files next to its page (ENG-5509). ``brand`` is the
+    org brand (`artifacts.styles.brand.parse_brand`): the edit stays in the
+    page's catalog style and the brand, and "make it <style>" restyles.
     """
     from anton.core.artifact_editor.checkers import select_checker
     from anton.core.artifact_editor.editor import ArtifactEditor
@@ -176,15 +192,19 @@ async def run_quick_edit(
         candidate = meta.get("primary")
         primary = candidate if isinstance(candidate, str) and candidate and (folder / candidate).is_file() else None
     try:
-        ws = ArtifactWorkspace(folder, kind=kind, primary=primary)
+        ws = ArtifactWorkspace(folder, kind=kind, primary=primary, multi_file=multi_file)
     except (ValueError, OSError) as exc:
         return result("failed", "This artifact can't be edited from the bar.", error=str(exc))
     if checker is None:
         checker = select_checker(kind, slug=folder.name)
     progress = _StageProgress(on_progress)
+    from anton.core.artifacts.styles.brand import parse_brand
+    from anton.core.artifacts.styles.render import render_for_edit
+
+    design, restyled = render_for_edit(meta, message, brand=parse_brand(brand))
     editor = ArtifactEditor(
         ws, llm, checker, progress, role=role, slug=folder.name, name=name or str(meta.get("name") or ""),
-        images=images, escalation=True, max_fix_rounds=max(0, int(max_fix_rounds)),
+        images=images, escalation=True, max_fix_rounds=max(0, int(max_fix_rounds)), design=design,
     )
     try:
         outcome = await editor.edit(_task(message, history))
@@ -203,6 +223,8 @@ async def run_quick_edit(
         return result("failed", _failure_summary(outcome.error, outcome.check), error=outcome.error, **common)
     if outcome.status == "answered" or not outcome.files:
         return result("noop", outcome.reply or "Nothing needed to change.", **common)
+    if restyled:
+        _record_style(folder, restyled)
     summary = outcome.reply or f"Updated {', '.join(outcome.files)}."
     return result("applied", summary, changed=list(outcome.files), **common)
 
