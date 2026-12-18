@@ -183,7 +183,7 @@ def screen_text(obs: Observation) -> str:
 
 
 def _image(obs: Observation) -> list[dict]:
-    if obs.frame is None:
+    if obs.frame is None or not obs.frame.jpeg_b64:
         return []
     return [{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": obs.frame.jpeg_b64}}]
 

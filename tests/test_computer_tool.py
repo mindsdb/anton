@@ -194,6 +194,17 @@ def test_fixtures_round_trip_through_the_models():
     assert ConfirmAnswer.model_validate(fixture("confirm-response.json")).approved is False
 
 
+def test_contract_v1_1_fixtures_read_through_the_models():
+    obs = Observation.model_validate(fixture("observe.json"))
+    assert [el.path for el in obs.elements.items] == ["New Message > Toolbar", "New Message", "Inbox > Toolbar"]
+    only = Observation.model_validate(fixture("observe-elements-only.json"))
+    assert only.frame.jpeg_b64 is None and computer_tool._image(only) == []
+    assert only.elements.get(3).path == "Sound > Output"
+    window = Observation.model_validate(fixture("observe-window.json"))
+    assert max(window.frame.width, window.frame.height) <= 768 and window.elements is None
+    assert computer_tool._image(window)[0]["source"]["media_type"] == "image/jpeg"
+
+
 def test_act_request_fixture_is_what_our_lines_send():
     obs = Observation.model_validate(fixture("observe.json"))
     lines = (

@@ -53,7 +53,8 @@ class Frame(_Answer):
     display: int
     changed: bool = True
     changed_rect: list[int] | None = None
-    jpeg_b64: str
+    #: None for an elements-only observe (contract v1.1, ``frame: false``).
+    jpeg_b64: str | None = None
 
 
 class Element(_Answer):
@@ -72,6 +73,9 @@ class Element(_Answer):
     w: int = 0
     h: int = 0
     secure: bool = False
+    #: Where it sits: the named containers above it, outermost first, the
+    #: last three joined by " > " (contract v1.1). Untrusted text too.
+    path: str = ""
 
     def contains(self, x: int, y: int) -> bool:
         return abs(x - self.x) * 2 <= self.w and abs(y - self.y) * 2 <= self.h

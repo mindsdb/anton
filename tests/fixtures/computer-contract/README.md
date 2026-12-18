@@ -4,6 +4,8 @@ This contract is shared by **mindsdb/anton**, **mindsdb/cowork-server** and **mi
 
 If you change a shape here, change it in all three repos. The fixtures under `computer-contract/` are byte-identical in every repo, and each repo's tests load them.
 
+**v1.1 (additive, bridge version stays `1`):** element items carry `path`; `/observe` takes `frame: false` (elements only, no capture) and `window: true` (the target app's window alone, long edge at most 768). A client that sends neither sees v1 unchanged, apart from the extra `path` field.
+
 The reference implementation is Freefall (https://github.com/walidboulanouar/freefall, MIT, commit 8fc22dd). Any file ported or adapted from it carries this header:
 
 ```
@@ -63,11 +65,14 @@ Request (every field is optional):
 ```json
 {"display": 1, "target_app": "Safari",
  "elements": true, "max_edge": 1280,
- "after_seq": 41, "timeout_ms": 1500}
+ "after_seq": 41, "timeout_ms": 1500,
+ "frame": true, "window": false}
 ```
 
 - `after_seq`: wait up to `timeout_ms` for a frame whose `seq` is greater than this. If none arrives, return the newest frame with `"changed": false`.
 - `target_app`: when set, the element table is that app's. Otherwise it is the frontmost app's.
+- `frame` (contract v1.1, default `true`): `false` reads the element table alone. Nothing is captured and Screen Recording is not needed (Accessibility is). The answer's `frame` has the target window's display in its own points (`width`/`height` are points, so the items' `x`/`y` are too), a fresh `seq` that `/act` maps like any other, `changed_rect: null` and `"jpeg_b64": null`. Without Accessibility, `frame` and `elements` are null and `frames_held` is `{"reason": "accessibility_off"}`. `after_seq` is ignored. See `observe-elements-only.json`.
+- `window` (contract v1.1, default `false`): `true` captures the target app's frontmost window alone, never the rest of the screen, one shot, long edge at most 768 (or `max_edge` if smaller), JPEG, password fields blacked out or the frame held as above. The frame's pixels map to that window's bounds, so `/act` coordinates on its `seq` land in the window. `elements` follows the `elements` field as usual, mapped to the same window frame. If the app has no window on screen the call fails with `element_missing`. `frame: false` with `window: true` is refused (`bad_request`). macOS 14 or later; earlier systems fail with `helper_unavailable`. See `observe-window.json`.
 
 Response:
 
@@ -79,7 +84,8 @@ Response:
  "elements": {"table_id": "t42", "truncated": false, "app": "Safari", "bundle": "com.apple.Safari", "pid": 123,
               "items": [{"n": 1, "role": "button", "name": "Reply", "value": null, "enabled": true,
                          "layer": "sheet" | null, "dialog": "Delete Report?" | null,
-                         "x": 734, "y": 144, "w": 60, "h": 24, "secure": false}]} | null,
+                         "x": 734, "y": 144, "w": 60, "h": 24, "secure": false,
+                         "path": "Inbox > Toolbar"}]} | null,
  "frontmost": {"app": "Safari", "bundle": "com.apple.Safari", "pid": 123},
  "pointer": {"x": 600, "y": 400},
  "frames_held": null | {"reason": "password_field_unbounded" | "accessibility_off" | "ax_read_failed" | "mask_scan_incomplete", "since": 1734450000.0},
@@ -94,6 +100,8 @@ Rules for `frame` and `elements`:
 - `items[].x` and `items[].y` are the element's **centre** in frame pixels.
 - At most 150 items. Open menus, sheets and dialogs come first, then enabled actionable elements, then the rest, in reading order.
 - `name` and `value` are capped at 60 characters.
+- `path` (contract v1.1): where the element sits, the names of the containers above it (window, sheet, group, toolbar, tab group, split group, scroll area, outline, list, table, browser, web area) outermost first, the last three joined by `" > "`. `""` when no container above it is named. Capped like `name`, per container.
+- `role` is the lowercased AX role without `AX` (`button`, `textfield`, `searchfield`, `checkbox`, `menuitem`, `row`...). Clients map roles in one place of their own.
 - Secure (password) fields are never listed, and neither is anything inside them.
 - Password fields are blacked out in the JPEG.
 - If the helper cannot prove there is no unmasked password field on screen, `frame` is `null` and `frames_held` is set.
@@ -285,6 +293,8 @@ A confirm goes to the bridge's `/confirm`, so the widget pill shows it. A "no" s
 ## 5. Fixtures (computer-contract/)
 
 - `observe.json`: a sample `/observe` response with 3 elements.
+- `observe-elements-only.json`: a sample `/observe` response to `{"frame": false}` (contract v1.1).
+- `observe-window.json`: a sample `/observe` response to `{"window": true, "elements": false}` (contract v1.1).
 - `act-request.json` and `act-response.json`
 - `confirm-request.json` and `confirm-response.json`
 - `healthz.json`
