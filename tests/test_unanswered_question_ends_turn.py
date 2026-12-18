@@ -435,3 +435,88 @@ async def test_a_failure_after_the_unanswered_notice_does_not_repeat_it(project,
     assert set(_tool_uses(session)) == set(_tool_results(session))
     assert seen.ended_by == "question_unanswered"
     assert seen.events[-1] == StreamTurnEnded(ended_by="question_unanswered")
+
+
+# ─── a question the page builder asks inside generate_artifact ──────────
+
+
+BUILDER_QUESTION = "What is your business called?"
+BRIEF = "## Goal\nA landing page for a bakery.\n\nShall I go ahead?"
+
+
+def _build(call_id: str = "tc_build") -> ToolCall:
+    return ToolCall(id=call_id, name="generate_artifact", input={
+        "name": "Bakery", "user_request": "a landing page for my bakery",
+        "agent_understanding": "a one-page site", "user_language": "English",
+    })
+
+
+def _builder_call(name: str, args: dict) -> LLMResponse:
+    return LLMResponse(
+        content="", tool_calls=[ToolCall(id=f"tc_{name}", name=name, input=args)],
+        usage=Usage(input_tokens=1, output_tokens=1), stop_reason="tool_use",
+    )
+
+
+def _builder_text(text: str) -> LLMResponse:
+    return LLMResponse(
+        content=text, tool_calls=[], usage=Usage(input_tokens=1, output_tokens=1), stop_reason="end_turn",
+    )
+
+
+_BUILDER_FINISH = _builder_call("finish_gathering", {"summary": "ok", "artifact_type": "html-app"})
+_BUILDER_ASK = _builder_call("ask_user", {
+    "question": BUILDER_QUESTION,
+    "options": [{"value": "a", "label": "I'll type it"}, {"value": "b", "label": "Use a placeholder"}],
+})
+
+
+_PAGE = "<!doctype html><html><head><title>Bakery</title></head><body><h1>Your Business</h1></body></html>"
+
+
+def _builder_session(project: Path, model: _Model, *replies: LLMResponse, act_first: bool) -> ChatSession:
+    """A session whose page builder is sent `replies`, then a finished page for
+    any later call: a builder that goes on past the question writes one."""
+    session, _ = _session(project, model, TIMEOUT)
+    session._act_first = act_first
+    left = list(replies)
+    agent = model.plan_stream
+
+    def stream(**kwargs: object):
+        # One client serves both: only the agent is offered generate_artifact.
+        if any(t.get("name") == "generate_artifact" for t in kwargs.get("tools") or []):
+            return agent(**kwargs)
+
+        async def gen():
+            yield StreamComplete(response=left.pop(0) if left else _builder_text(_PAGE))
+
+        return gen()
+
+    session._llm.plan_stream = session._llm.code_stream = stream
+    session._llm.stream_budget = MagicMock(return_value=8192)
+    return session
+
+
+@pytest.mark.parametrize("act_first,replies,status,names", [
+    (True, [_BUILDER_ASK, _BUILDER_FINISH], "question_unanswered", BUILDER_QUESTION),
+    (False, [_BUILDER_ASK, _BUILDER_FINISH, _builder_text(BRIEF), _builder_text("## Goal\nThe PRD.")],
+     "needs_confirmation", BUILDER_QUESTION),
+    (False, [_BUILDER_FINISH, _builder_text(BRIEF), _builder_text("## Goal\nThe PRD.")],
+     "needs_confirmation", "Shall I go ahead?"),
+], ids=["acting first", "gathering", "brief confirmation"])
+async def test_a_page_builder_question_that_times_out_ends_the_turn(project, act_first, replies, status, names):
+    """Acting first, the builder went on and built the page on a guess. Asking
+    first, the agent could call generate_artifact again in the same turn, which
+    the builder takes as the user's agreement."""
+    model = _Model([_build()], [_build("tc_again")])
+    session = _builder_session(project, model, *replies, act_first=act_first)
+    seen = await _run(session)
+    assert f'"status": "{status}"' in _tool_results(session)["tc_build"]
+    assert not list((project / "artifacts").rglob("index.html")), "no page was built"
+    assert model.calls == 1, "the model is not asked for another response after the question"
+    assert session.question_count == 1
+    closing = session._history[-1]
+    assert closing["role"] == "assistant"
+    assert f'I asked: "{names}"' in closing["content"]
+    assert _text(seen.events).endswith(closing["content"])
+    assert seen.ended_by == "question_unanswered"

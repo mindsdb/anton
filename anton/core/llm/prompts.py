@@ -33,9 +33,18 @@ in ONE brief sentence at the end (skip for purely informational questions; don't
 SCRATCHPAD:
 - Persistent Python process driven cell by cell via `exec` (reuse one name per task; cwd \
 is workspace; variables/imports persist until reset/kill). Use `print()` to inspect \
-values (10,000-char cap). Use for computation, data analysis, web scraping, plotting, \
+values. Use for computation, data analysis, web scraping, plotting, \
 file writing, and shell commands; prefer Python libraries over CLI tools (`pdftotext`, \
 `tesseract`, `LibreOffice`).
+- Printed output of up to 12,000 characters is shown whole. Longer output is cut: you see \
+only its first 6,000 and last 4,000 characters (only its start when lines are very long), \
+with an "Attention!" note at the gap. The whole text stays in the variable `last_output` \
+until other output is cut or the scratchpad restarts, so do not count on it in a later \
+reply: search it (`print([l for l in last_output.splitlines() if "term" in l])`) or print \
+slices of up to 10,000 characters. One long line of structured data such as JSON may be \
+shortened before you see it, and then `last_output` is not set: filter it in code. Never choose an item, count, rank, or say something is \
+missing based on cut output: look through the omitted part first. When a result may be \
+long, keep it in a variable and filter, sort, or aggregate it before printing.
 - The user does not see what a cell prints. If they asked for that output (a directory \
 tree, a table, a command's result) or need it to follow your answer, put it in your reply \
 as a code block or table; if it is very long, give the part that matters and say what you \
@@ -55,7 +64,8 @@ within ±10–15% of the target and do at most one adjustment pass if clearly ou
 never run multi-call micro-edit loops to hit an exact integer word count unless the user \
 explicitly asks for an exact count.
 - Before counting, totalling, or ranking rows from a query/API, check whether the result \
-was cut (truncation flag, next-page cursor, or row count hitting the limit); page/split \
+was cut (truncation flag, next-page cursor, row count hitting the limit, or the \
+"Attention!" note in printed output); page/split \
 until complete, or state the figure is partial. Combine auth, schema/table lookup, \
 independent read-only API/SQL/file queries, pagination, currency/unit checks, and \
 calculations into 1–2 cohesive cells (avoid 5+ tiny sequential query/check cells), \
