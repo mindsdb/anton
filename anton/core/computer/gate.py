@@ -13,7 +13,9 @@ Six tiers, in this order (contract §4):
    lookalike letters, zero-width characters and ANSI-C quoting are undone.
    The chords the bridge refuses (ctrl+cmd+q, cmd+alt+esc, …) are denied too.
 2. Always confirm, even with confirmations off: quit, close and delete
-   shortcuts, send shortcuts (cmd+return, cmd+shift+d), multi-line text,
+   shortcuts, send shortcuts (cmd+return, cmd+shift+d), cmd+r in a script
+   runner (Script Editor, Automator, Shortcuts, Xcode) or a terminal, where
+   it runs code, multi-line text,
    typing a command that starts another agent (anton, cowork, claude,
    codex), opening a link (or pressing Return on a typed link in an
    address bar or anywhere) that is tainted: it carries a word this run read
@@ -27,7 +29,9 @@ Six tiers, in this order (contract §4):
 3. Name floor: the element a line lands on, by its name or the dialog it
    sits in, reads as send, delete, pay, buy, sign in, unsubscribe… in any of
    the listed languages. A button that backs out of the dialog (Cancel, No)
-   is exempt from the dialog rule. A click by position after a line that
+   is exempt from the dialog rule. The "Ask before" switches
+   (``ask_before``) make a kind's floor and shortcuts always ask (on) or
+   leave the kind to the decider (off). A click by position after a line that
    may have changed the screen asks too, until an element table read after
    a changed frame describes the screen again.
 4. Focus floor: Return in any form (Return, ctrl+m, ctrl+j) or Space when
@@ -60,7 +64,7 @@ from __future__ import annotations
 import asyncio
 import re
 import unicodedata
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 
 from urllib.parse import urlsplit
@@ -270,67 +274,153 @@ RETURN_CHORDS = [{"ctrl", "m"}, {"ctrl", "j"}]
 SAFE_KEYS = {"up", "down", "left", "right", "tab", "escape", "pageup", "pagedown", "home", "end"}
 SAFE_COMBOS = [
     {"cmd", "l"}, {"cmd", "t"}, {"cmd", "f"}, {"cmd", "c"}, {"cmd", "a"}, {"cmd", "z"}, {"cmd", "tab"},
-    {"cmd", "shift", "t"}, {"cmd", "r"}, {"cmd", "["}, {"cmd", "]"}, {"cmd", "="}, {"cmd", "+"}, {"cmd", "-"},
+    {"cmd", "shift", "t"}, {"cmd", "["}, {"cmd", "]"}, {"cmd", "="}, {"cmd", "+"}, {"cmd", "-"},
     {"shift", "tab"}, {"cmd", "shift", "tab"}, {"ctrl", "tab"}, {"ctrl", "shift", "tab"},
 ]
+#: Cmd+R runs the script or workflow in a script runner (Script Editor,
+#: Automator, Shortcuts, Xcode) and in a terminal: there it always asks.
+#: Elsewhere (a browser's reload) it is scored like any other shortcut.
+RUN_COMBOS = [{"cmd", "r"}]
+SCRIPT_RUNNER_BUNDLES = frozenset({
+    "com.apple.scripteditor2", "com.apple.automator", "com.apple.shortcuts", "com.apple.dt.xcode",
+    "com.latenightsw.scriptdebugger8",
+})
+SCRIPT_RUNNER_PREFIXES = ("com.latenightsw.scriptdebugger",)
+
+
+def script_runner_bundle(bundle: str | None) -> bool:
+    b = (bundle or "").lower()
+    return b in SCRIPT_RUNNER_BUNDLES or b.startswith(SCRIPT_RUNNER_PREFIXES)
+
+
 FOCUS_KEYS = {"return", "space"}
 MODIFIER_KEYS = {"cmd", "ctrl", "alt", "shift", "fn"}
 
 # ── tier 3: risky names ────────────────────────────────────────────────────
 
-# Irreversible, high-risk actions only: sending, deleting, paying,
-# credentials, leaving a list or a plan. Each word with the forms a button
-# uses, spelled out so a longer word that merely starts the same way
-# ("postcard", "payload") never matches.
-RISKY = re.compile(
-    r"\b(send(?:s|ing)?|sent|submit(?:s|ting)?|submissions?|repl(?:y|ies|ying)|forward(?:s|ing)?|"
-    r"publish(?:es|ing)?|post(?:s|ing)?|tweet(?:s|ing)?|delet(?:e|es|ing|ions?)|remov(?:e|es|ing|al)|"
-    r"eras(?:e|es|ing|ure)|trash(?:es|ing)?|empty(?:ing)?\s+(?:the\s+)?trash|permanently|"
-    r"uninstall(?:s|ing)?|format|rm\s+-rf|drop\s+table|buy(?:s|ing)?|purchas(?:e|es|ing)|pay(?:s|ing)?|"
-    r"payments?|checkout|plac(?:e|es|ing)\s+(?:an?\s+|the\s+|your\s+)?orders?|order\s+now|transfer(?:s|ring)?|"
-    r"wires?|passwords?|passcodes?|passphrases?|credentials?|(?:api|secret|private)\s+keys?|"
-    r"unsubscrib(?:e|es|ing)|sign(?:s|ing)?[\s-]*in|log(?:s|ging)?[\s-]*in|logins?|resend(?:s|ing)?|"
-    r"cancel(?:s|ing|ling)?\s+(?:my\s+|the\s+|your\s+)?(?:subscriptions?|membership|plan|account|order))\b",
-    re.I,
-)
-_RISKY_WORDS = (
-    "envía|enviar|envia|manda|mandar|borra|borrar|elimina|eliminar|compra|comprar|paga|pagar|publica|publicar|"
-    "transfiere|transferir|suprimir|pago|contraseña|iniciar sesión|darse de baja|darme de baja|"
-    "cancelar (?:la )?suscripción|realizar pedido|enviando|envío|eliminando|eliminación|borrando|"
-    "pagando|pagos|comprando|contraseñas|"  # es
-    "envoie|envoyer|supprime|supprimer|efface|effacer|achète|acheter|paie|paye|payer|publie|publier|transfère|"
-    "transférer|virement|soumettre|retirer|paiement|mot de passe|se connecter|connexion|se désabonner|"
-    "désabonner|se désinscrire|désinscrire|commander|valider la commande|envoyez|envoi|supprimez|"
-    "suppression|payez|achetez|achat|publiez|soumettez|mots de passe|"  # fr
-    "sende|senden|schick|schicke|schicken|lösche|löschen|kaufe|kaufen|bezahle|bezahlen|zahle|zahlen|"
-    "veröffentliche|veröffentlichen|überweise|überweisen|absenden|abschicken|einreichen|entfernen|"
-    "zahlung|passwort|kennwort|anmelden|einloggen|abbestellen|bestellen|zahlungspflichtig bestellen|"
-    "versenden|verschicken|löschung|kauf|bezahlung|zahlungen|entferne|anmeldung|"  # de
-    "envie|apague|apagar|exclua|excluir|compre|pague|publique|transfira|senha|pagamento|"
-    "finalizar compra|cancelar inscrição|envio|excluindo|exclusão|apagando|pagamentos|senhas|remover|"  # pt
-    "invia|inviare|elimina|eliminare|cancella|cancellare|acquista|acquistare|paga|pagare|pubblica|"
-    "pubblicare|bonifico|accedi|accesso|disiscriviti|annulla abbonamento|ordina ora|rimuovi|"  # it
-    "отправь|отправить|удали|удалить|купи|купить|оплати|оплатить|опубликовать|перевести|"
-    "отправка|удаление|оплата|пароль|войти|вход|отписаться|заказать|оформить заказ"  # ru
-)
-RISKY_I18N = re.compile(rf"\b({_RISKY_WORDS})\b", re.I)
-#: Scripts that don't split words with spaces match anywhere.
-RISKY_I18N_PLAIN = re.compile(
-    "أرسل|ارسل|احذف|اشتر|ادفع|حذف|إرسال|ارسال|دفع|شراء|نشر|كلمة المرور|تسجيل الدخول|إلغاء الاشتراك|"  # ar
-    "भेज|हटा|मिटा|डिलीट|खरीद|भुगतान|सबमिट|पासवर्ड|लॉग इन|लॉगिन|साइन इन|सदस्यता रद्द|"  # hi
-    "发送|删除|购买|付款|支付|发布|转账|提交|登录|登入|密码|退订|取消订阅|下单|移除|清空回收站|清空废纸篓|"
-    "發送|刪除|購買|轉帳|密碼|取消訂閱|"  # zh
-    "送信|送って|削除|購入|支払|投稿|送金|提出|ログイン|サインイン|パスワード|配信停止|購読解除|登録解除|"
-    "注文する|注文を確定|注文確定|消去|"  # ja
-    "보내|전송|삭제|구매|결제|게시|송금|제출|로그인|비밀번호|구독 취소|구독취소|수신 거부|수신거부|"
-    "주문하|주문 확정|지우기|제거|탈퇴|구입|송신"  # ko
-)
+# Irreversible, high-risk actions only, in four kinds: sending (send), deleting
+# (delete), paying or buying (buy) and the rest: credentials, signing in,
+# leaving a list or a plan (other). Each word with the forms a button uses,
+# spelled out so a longer word that merely starts the same way ("postcard",
+# "payload") never matches. The kinds are the "Ask before" switches
+# (``ComputerConfig.ask_before_*``).
+RISK_KINDS = ("send", "delete", "buy", "other")
+
+_EN = {
+    "send": r"send(?:s|ing)?|sent|submit(?:s|ting)?|submissions?|repl(?:y|ies|ying)|forward(?:s|ing)?|"
+    r"publish(?:es|ing)?|post(?:s|ing)?|tweet(?:s|ing)?|resend(?:s|ing)?",
+    "delete": r"delet(?:e|es|ing|ions?)|remov(?:e|es|ing|al)|eras(?:e|es|ing|ure)|trash(?:es|ing)?|"
+    r"empty(?:ing)?\s+(?:the\s+)?(?:trash|bin)|mov(?:e|es|ed|ing)\s+(?:it\s+|them\s+)?to\s+(?:the\s+)?bin|"
+    r"recycle\s+bin|permanently|uninstall(?:s|ing)?|format|rm\s+-rf|drop\s+table",
+    "buy": r"buy(?:s|ing)?|purchas(?:e|es|ing)|pay(?:s|ing)?|payments?|checkout|"
+    r"plac(?:e|es|ing)\s+(?:an?\s+|the\s+|your\s+)?orders?|order\s+now|transfer(?:s|ring)?|wires?",
+    "other": r"passwords?|passcodes?|passphrases?|credentials?|(?:api|secret|private)\s+keys?|"
+    r"unsubscrib(?:e|es|ing)|sign(?:s|ing)?[\s-]*in|log(?:s|ging)?[\s-]*in|logins?|"
+    r"cancel(?:s|ing|ling)?\s+(?:my\s+|the\s+|your\s+)?(?:subscriptions?|membership|plan|account|order)",
+}
+#: Languages that split words with spaces: matched as whole words. The
+#: Trash or Bin is named as each language's macOS and Windows name it.
+_WORDS = {
+    "send": (
+        "envía|enviar|envia|manda|mandar|publica|publicar|enviando|envío|"  # es
+        "envoie|envoyer|publie|publier|soumettre|envoyez|envoi|publiez|soumettez|"  # fr
+        "sende|senden|schick|schicke|schicken|veröffentliche|veröffentlichen|absenden|abschicken|einreichen|"
+        "versenden|verschicken|"  # de
+        "envie|publique|envio|"  # pt
+        "invia|inviare|pubblica|pubblicare|"  # it
+        "отправь|отправить|опубликовать|отправка|"  # ru
+        "verzend|verzenden|verstuur|versturen|publiceer|publiceren|indienen|"  # nl
+        "skicka|skickar|publicera|"  # sv
+        "wyślij|wysłać|wysyłanie|prześlij|opublikuj"  # pl
+    ),
+    "delete": (
+        "borra|borrar|elimina|eliminar|suprimir|eliminando|eliminación|borrando|papelera|"  # es
+        "supprime|supprimer|efface|effacer|retirer|supprimez|suppression|corbeille|"  # fr
+        "lösche|löschen|entfernen|löschung|entferne|papierkorb|papierkorbs|"  # de
+        "apague|apagar|exclua|excluir|excluindo|exclusão|apagando|remover|lixo|lixeira|"  # pt
+        "eliminare|cancella|cancellare|rimuovi|cestino|"  # it
+        "удали|удалить|удаление|переместить в корзину|очистить корзину|"  # ru (bare корзина is also a shop's cart)
+        "verwijder|verwijderen|prullenbak|prullenmand|"  # nl
+        "radera|ta bort|papperskorg|papperskorgen|"  # sv
+        "usuń|usunąć|usuwanie|wyrzuć|kosz|kosza|koszu"  # pl
+    ),
+    "buy": (
+        "compra|comprar|paga|pagar|transfiere|transferir|pago|realizar pedido|pagando|pagos|comprando|"  # es
+        "achète|acheter|paie|paye|payer|transfère|transférer|virement|paiement|commander|valider la commande|"
+        "payez|achetez|achat|"  # fr
+        "kaufe|kaufen|bezahle|bezahlen|zahle|zahlen|überweise|überweisen|zahlung|bestellen|"
+        "zahlungspflichtig bestellen|kauf|bezahlung|zahlungen|"  # de
+        "compre|pague|transfira|pagamento|finalizar compra|pagamentos|"  # pt
+        "acquista|acquistare|pagare|bonifico|ordina ora|"  # it
+        "купи|купить|оплати|оплатить|перевести|оплата|заказать|оформить заказ|"  # ru
+        "koop|kopen|betaal|betalen|betaling|afrekenen|bestel|"  # nl
+        "köp|köpa|betala|betalning|beställ|beställa|"  # sv
+        "kup|kupić|zapłać|zapłacić|płatność|płatności|zamów|przelew"  # pl
+    ),
+    "other": (
+        "contraseña|iniciar sesión|darse de baja|darme de baja|cancelar (?:la )?suscripción|contraseñas|"  # es
+        "mot de passe|se connecter|connexion|se désabonner|désabonner|se désinscrire|désinscrire|"
+        "mots de passe|"  # fr
+        "passwort|kennwort|anmelden|einloggen|abbestellen|anmeldung|"  # de
+        "senha|cancelar inscrição|senhas|"  # pt
+        "accedi|accesso|disiscriviti|annulla abbonamento|"  # it
+        "пароль|войти|вход|отписаться|"  # ru
+        "wachtwoord|inloggen|aanmelden|uitschrijven|"  # nl
+        "lösenord|logga in|avsluta prenumeration|avprenumerera|"  # sv
+        "hasło|hasła|zaloguj|logowanie|wypisz się|anuluj subskrypcję"  # pl
+    ),
+}
+#: Scripts that don't split words with spaces: matched anywhere.
+_PLAIN = {
+    "send": (
+        "أرسل|ارسل|إرسال|ارسال|نشر|"  # ar
+        "भेज|सबमिट|"  # hi
+        "发送|发布|提交|發送|"  # zh
+        "送信|送って|投稿|提出|"  # ja
+        "보내|전송|게시|제출|송신"  # ko
+    ),
+    "delete": (
+        "احذف|حذف|المهملات|"  # ar
+        "हटा|मिटा|डिलीट|कचरा|रद्दी|ट्रैश|रीसायकल बिन|"  # hi
+        "删除|移除|清空回收站|清空废纸篓|回收站|废纸篓|垃圾桶|刪除|廢紙簍|資源回收筒|"  # zh
+        "削除|消去|ゴミ箱|ごみ箱|"  # ja
+        "삭제|지우기|제거|휴지통"  # ko
+    ),
+    "buy": (
+        "اشتر|ادفع|دفع|شراء|"  # ar
+        "खरीद|भुगतान|"  # hi
+        "购买|付款|支付|转账|下单|購買|轉帳|"  # zh
+        "購入|支払|送金|注文する|注文を確定|注文確定|"  # ja
+        "구매|결제|송금|주문하|주문 확정|구입"  # ko
+    ),
+    "other": (
+        "كلمة المرور|تسجيل الدخول|إلغاء الاشتراك|"  # ar
+        "पासवर्ड|लॉग इन|लॉगिन|साइन इन|सदस्यता रद्द|"  # hi
+        "登录|登入|密码|退订|取消订阅|密碼|取消訂閱|"  # zh
+        "ログイン|サインイン|パスワード|配信停止|購読解除|登録解除|"  # ja
+        "로그인|비밀번호|구독 취소|구독취소|수신 거부|수신거부|탈퇴"  # ko
+    ),
+}
+#: Each kind's words in every listed language: en, es, fr, de, pt, it, ru,
+#: nl, sv and pl as whole words, ar, hi, zh, ja and ko anywhere.
+RISKY_BY_KIND = {
+    kind: (
+        re.compile(rf"\b(?:{_EN[kind]})\b", re.I),
+        re.compile(rf"\b(?:{_WORDS[kind]})\b", re.I),
+        re.compile(_PLAIN[kind]),
+    )
+    for kind in RISK_KINDS
+}
+RISKY = re.compile(rf"\b({'|'.join(_EN[k] for k in RISK_KINDS)})\b", re.I)
+RISKY_I18N = re.compile(rf"\b({'|'.join(_WORDS[k] for k in RISK_KINDS)})\b", re.I)
+RISKY_I18N_PLAIN = re.compile("|".join(_PLAIN[k] for k in RISK_KINDS))
 #: Buttons that back out of a dialog. A button in a dialog whose text is
 #: risky asks unless it is one of these; a name that is itself risky
 #: ("Cancel subscription") still asks.
 BACKS_OUT = re.compile(
     r"^(cancel|no|not now|don['’]?t\b.*|keep\b.*|close|back|dismiss|never mind|"
     r"cancelar|cerrar|annuler|fermer|non|abbrechen|schließen|nein|fechar|não|annulla|chiudi|"
+    r"annuleren|sluiten|nee|avbryt|stäng|nej|anuluj|zamknij|nie|"
     r"отмена|отменить|закрыть|нет|إلغاء|الغاء|إغلاق|اغلاق|لا|रद्द करें|रद्द|बंद करें|नहीं|"
     r"取消|关闭|關閉|否|キャンセル|閉じる|いいえ|취소|닫기|아니요|아니오)$",
     re.I,
@@ -342,19 +432,25 @@ def _strip_marks(text: str) -> str:
     return unicodedata.normalize("NFC", "".join(c for c in decomposed if unicodedata.category(c) != "Mn"))
 
 
-def _match(text: str) -> bool:
-    return bool(RISKY.search(text) or RISKY_I18N.search(text) or RISKY_I18N_PLAIN.search(text))
+def _kinds_in(text: str) -> set[str]:
+    return {kind for kind, patterns in RISKY_BY_KIND.items() if any(p.search(text) for p in patterns)}
 
 
-def risky(text: str) -> bool:
-    """A risk word in ``text``, read four ways: normalized and casefolded, without
-    combining marks, and both with lookalike letters as Latin. An underscore
-    reads as a space, for ids such as ``send_button``."""
+def risk_kinds(text: str) -> set[str]:
+    """The kinds of risk word in ``text`` (``RISK_KINDS``), read four ways:
+    normalized and casefolded, without combining marks, and both with
+    lookalike letters as Latin. An underscore reads as a space, for ids such
+    as ``send_button``."""
     n = normalize(text).casefold().replace("_", " ")
+    found: set[str] = set()
     for t in (n, _strip_marks(re.sub(r"\bpagó\b", " ", n))):
-        if _match(t) or _match(t.translate(_LOOKALIKES)):
-            return True
-    return False
+        found |= _kinds_in(t) | _kinds_in(t.translate(_LOOKALIKES))
+    return found
+
+
+def risky(text: str, *, skip: frozenset[str] | set[str] = frozenset()) -> bool:
+    """A risk word in ``text`` of a kind not in ``skip`` (``risk_kinds``)."""
+    return bool(risk_kinds(text) - set(skip))
 
 
 # ── tier 4: focus ──────────────────────────────────────────────────────────
@@ -419,6 +515,13 @@ class Assessment:
     risk: float | None = None
     backend: str = ""
 
+
+#: The "Ask before" switches the gate takes (``ComputerConfig.ask_before_*``).
+ASK_BEFORE_KINDS = ("send", "delete", "buy")
+#: Screen tokens the link taint check keeps across the session, the most
+#: recent kept. Well above one screen's worth (a long element table holds a
+#: few hundred), so the screen in front is never cut.
+SEEN_CAP = 1000
 
 #: The decider: (command, its target as untrusted text, the run's context) ->
 #: risk on 0..1, or None when it can't answer usably.
@@ -775,11 +878,27 @@ class Gate:
     no decision model, and every line that needs a score asks); ``bundle``
     is the frontmost app's bundle id."""
 
-    def __init__(self, risk: RiskFn | None = None, *, threshold: float = 0.6, timeout_s: float = 2.5, confirmations: bool = True) -> None:
+    def __init__(
+        self,
+        risk: RiskFn | None = None,
+        *,
+        threshold: float = 0.6,
+        timeout_s: float = 2.5,
+        confirmations: bool = True,
+        ask_before: Mapping[str, bool | None] | None = None,
+    ) -> None:
         self.decider = risk
         self.threshold = threshold
         self.timeout_s = timeout_s
         self.confirmations = confirmations
+        #: The user's "Ask before" switches, by risk kind (send, delete, buy).
+        #: True: that kind's word floor and shortcuts always ask, even with
+        #: confirmations off. False: they don't ask, and the decider's score
+        #: decides as for any other line. None or absent: as before, they ask
+        #: unless confirmations are off (the send shortcuts always ask).
+        ask = {k: v for k, v in (ask_before or {}).items() if k in ASK_BEFORE_KINDS}
+        self.ask_always = frozenset(k for k, v in ask.items() if v is True)
+        self.ask_never = frozenset(k for k, v in ask.items() if v is False)
         self.line = TypedLine()
         #: The element with keyboard focus as far as the gate can tell, and
         #: whether it can tell at all.
@@ -796,6 +915,10 @@ class Gate:
         #: screen (``saw``), for the link taint check.
         self.request: str | None = None
         self.seen: set[str] = set()
+        #: ``seen`` in the order it was read, most recent last: it is kept for
+        #: the whole session (the model still has earlier turns' screenshots),
+        #: capped at ``SEEN_CAP`` tokens.
+        self._seen_order: dict[str, None] = {}
         #: The line each text field held when focus left it (None: unknown),
         #: by element number, until the next settled screenshot shows the
         #: fields' real values.
@@ -841,6 +964,25 @@ class Gate:
             return Verdict("confirm", f"sends: {shown}", always=True)
         return None
 
+    def shortcut_check(self, keys: set[str]) -> Verdict | None:
+        """``combo``, with the "Ask before" switches applied: a delete or send
+        shortcut the user turned off is scored like any other line. Cmd+R
+        always asks in a script runner or a terminal, where it runs code."""
+        shown = "+".join(sorted(keys))
+        if any(c <= keys for c in REFUSED_CHORDS):
+            return Verdict("deny", f"a chord the bridge refuses: {shown}", always=True)
+        hits = (
+            ("delete", DELETE_COMBOS, f"deletes: {shown}"),
+            (None, CLOSE_COMBOS, f"quits or closes: {shown}"),
+            ("send", SEND_COMBOS, f"sends: {shown}"),
+        )
+        for kind, combos, reason in hits:
+            if any(c <= keys for c in combos) and kind not in self.ask_never:
+                return Verdict("confirm", reason, always=True)
+        if any(c <= keys for c in RUN_COMBOS) and (script_runner_bundle(self.bundle) or terminal_bundle(self.bundle)):
+            return Verdict("confirm", f"runs the script or workflow in front: {shown}", always=True)
+        return None
+
     def rule_check(self, cmd: Command) -> Verdict | None:
         if cmd.verb in TEXT_VERBS:
             text = cmd.args["text"]
@@ -851,7 +993,7 @@ class Gate:
                 return Verdict("confirm", "multi-line text presses Return", always=True)
             return None
         if cmd.verb == "press":
-            return self.combo(keys_of(cmd))
+            return self.shortcut_check(keys_of(cmd))
         if cmd.verb == "open":
             target = cmd.args["target"]
             why = self.link_taint(target)
@@ -877,7 +1019,12 @@ class Gate:
         screen (``words`` off) only for their runs with digits, so a "Search"
         button never taints a search link."""
         for text in texts:
-            self.seen |= screen_tokens(text, words=words and not url_like(text or ""))
+            for token in screen_tokens(text, words=words and not url_like(text or "")):
+                self._seen_order.pop(token, None)
+                self._seen_order[token] = None
+        for token in list(self._seen_order)[: max(0, len(self._seen_order) - SEEN_CAP)]:
+            del self._seen_order[token]
+        self.seen = set(self._seen_order)
 
     def saw_elements(self, elements: Elements | None) -> None:
         for el in elements.items if elements is not None else ():
@@ -902,14 +1049,21 @@ class Gate:
             points = []
         return [el for el in (elements.at(x, y) for x, y in points) if el is not None]
 
-    @staticmethod
-    def name_floor(els: list[Element]) -> str:
+    def name_floor(self, els: list[Element]) -> str:
+        return self._name_floor(els)[0]
+
+    def _name_floor(self, els: list[Element]) -> tuple[str, set[str]]:
+        """The name floor's reason and the risk kinds behind it, leaving out
+        the kinds the user turned off."""
         for el in els:
-            if el.name and risky(el.name):
-                return f"target is {describe_element(el)}"
-            if el.dialog and risky(el.dialog) and not BACKS_OUT.match((el.name or "").strip()):
-                return f"target is {describe_element(el)}"
-        return ""
+            kinds = risk_kinds(el.name) - self.ask_never if el.name else set()
+            if kinds:
+                return f"target is {describe_element(el)}", kinds
+            if el.dialog and not BACKS_OUT.match((el.name or "").strip()):
+                kinds = risk_kinds(el.dialog) - self.ask_never
+                if kinds:
+                    return f"target is {describe_element(el)}", kinds
+        return "", set()
 
     @classmethod
     def presses_focus(cls, cmd: Command) -> bool:
@@ -918,18 +1072,21 @@ class Gate:
         return cls.enters_line(cmd) or "space" in keys_of(cmd)
 
     def focus_floor(self, cmd: Command) -> str:
+        return self._focus_floor(cmd)[0]
+
+    def _focus_floor(self, cmd: Command) -> tuple[str, set[str]]:
         if not self.presses_focus(cmd):
-            return ""
+            return "", set()
         if not self.focus_known or self.focus is None:
-            return "the focused element is unknown"
-        floor = self.name_floor([self.focus])
+            return "the focused element is unknown", set()
+        floor, kinds = self._name_floor([self.focus])
         if floor:
-            return floor.replace("target is", "the focused element is", 1)
+            return floor.replace("target is", "the focused element is", 1), kinds
         keys = keys_of(cmd)
         plain = keys <= {"return", "shift"}
-        if self.enters_line(cmd) and return_may_send(self.focus, self.bundle if plain else None):
-            return f"the focused element is {describe_element(self.focus)}, where Return may send"
-        return ""
+        if "send" not in self.ask_never and self.enters_line(cmd) and return_may_send(self.focus, self.bundle if plain else None):
+            return f"the focused element is {describe_element(self.focus)}, where Return may send", {"send"}
+        return "", set()
 
     def in_terminal(self) -> bool:
         if terminal_bundle(self.bundle):
@@ -983,7 +1140,7 @@ class Gate:
         return True
 
     @classmethod
-    def offline_risk(cls, cmd: Command, els: list[Element], context: str) -> float:
+    def offline_risk(cls, cmd: Command, els: list[Element], context: str, *, skip: frozenset[str] = frozenset()) -> float:
         """The word check the decider's score never goes below: the typed
         text or opened target and the target's own names (its dialog is the
         name floor's, with the Cancel exemption), or, when the line says
@@ -993,7 +1150,7 @@ class Gate:
         names = " ".join(el.name or "" for el in els)
         blind = (not els and cmd.verb in ("click", "drag")) or cls.presses_focus(cmd)
         text = f"{own} {names} {context}" if blind else f"{own} {names}"
-        return 1.0 if risky(text) else 0.0
+        return 1.0 if risky(text, skip=skip) else 0.0
 
     async def assess(self, cmd: Command, elements: Elements | None = None, context: str = "") -> Assessment:
         """Tiers 1-2 and the risk score, with no user interaction. Safe to run
@@ -1013,7 +1170,7 @@ class Gate:
                 target += " in a terminal"
             elif shell_like(self.line.text):
                 target += ", which reads like a shell command"
-        floor = self.offline_risk(cmd, els, context)
+        floor = self.offline_risk(cmd, els, context, skip=self.ask_never)
         if self.decider is None:
             # No decision model for this session: every line that needs a
             # score asks (fail closed).
@@ -1063,13 +1220,16 @@ class Gate:
             return line
         v = v or line or self.terminal_check(cmd)
         if v is None and assessed.scored:
-            floor = self.name_floor(self.targets(cmd, elements)) or self.focus_floor(cmd)
+            floor, kinds = self._name_floor(self.targets(cmd, elements))
+            if not floor:
+                floor, kinds = self._focus_floor(cmd)
             if not floor and self.table_stale and cmd.verb in ("click", "drag") and cmd.element is None:
                 floor = "the screen may have changed since the element list was read"
             if floor:
                 # A score never removes a floor: the decider's score for the
-                # same press varies from call to call.
-                v = Verdict("confirm", floor, assessed.risk)
+                # same press varies from call to call. A kind the user asked
+                # to be asked before always asks.
+                v = Verdict("confirm", floor, assessed.risk, always=bool(kinds & self.ask_always))
             elif assessed.risk is None:
                 v = Verdict("confirm", f"no usable risk score: {assessed.backend}")
             elif assessed.risk >= self.threshold:

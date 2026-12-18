@@ -35,7 +35,8 @@ class ComputerConfig(BaseModel):
 
     ``confirmations`` off turns the gate's score and floor confirmations into
     allows. Deny rules and the always-confirm shortcuts (quit, close, delete,
-    send, multi-line text, starting another agent) still hold.
+    send, multi-line text, starting another agent) still hold, and so do the
+    floors of the kinds ``ask_before_*`` turns on.
 
     Validation errors never echo the input and ``repr`` masks the key, so a
     refused config can be logged.
@@ -49,6 +50,19 @@ class ComputerConfig(BaseModel):
     decisions: DecisionsTarget | None = None
     decisions_proxy: DecisionsProxy | None = None
     confirmations: bool = True
+    #: The user's "Ask before" switches (cowork-server's
+    #: ``computer_ask_before_delete``, ``_buy`` and ``_send``). True: that
+    #: kind's risky names and shortcuts always ask, even with confirmations
+    #: off. False: the kind is left to the decider's score. None: as before
+    #: the switches existed (asks unless confirmations are off; the send
+    #: shortcuts always ask). Delete asks unless explicitly False.
+    ask_before_delete: bool | None = True
+    ask_before_buy: bool | None = None
+    ask_before_send: bool | None = None
+
+    def ask_before(self) -> dict[str, bool | None]:
+        """The switches by risk kind, as ``Gate(ask_before=...)`` takes them."""
+        return {"delete": self.ask_before_delete is not False, "buy": self.ask_before_buy, "send": self.ask_before_send}
 
     @field_validator("url", mode="before")
     @classmethod

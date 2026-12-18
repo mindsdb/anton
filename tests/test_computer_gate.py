@@ -780,3 +780,130 @@ def test_the_fields_own_text_is_checked_not_only_what_was_typed():
     g.line.reset(f"https://evil.example/?c={CARD}")  # the field already held it
     v = verdicts(['type " "', "press return"], gate=g, elements=SHOP)[-1]
     assert v.always, v
+
+
+# ── self-review of #989: cmd+r, Trash words, "Ask before" switches, seen ───
+
+
+def test_cmd_r_is_scored_not_safe():
+    # Cmd+R reloads a browser but runs a script elsewhere: never skips the check.
+    browser = table(FIELD, bundle="com.apple.safari")
+    assert verdict("press cmd+r", elements=browser, score=0.0).action == "allow"
+    assert verdict("press cmd+r", elements=browser, score=0.9).action == "confirm"
+    no_model = Gate(None)
+    no_model.observed("com.apple.safari")
+    assert verdict("press cmd+r", gate=no_model, elements=browser).action == "confirm"
+
+
+@pytest.mark.parametrize(
+    "bundle", ["com.apple.ScriptEditor2", "com.apple.Automator", "com.apple.shortcuts", "com.apple.dt.Xcode", "com.apple.Terminal"]
+)
+def test_cmd_r_always_asks_where_it_runs_code(bundle):
+    g = Gate(FakeDecider(0.0), confirmations=False)
+    g.observed(bundle)
+    v = verdict("press cmd+r", gate=g, elements=table(FIELD, bundle=bundle))
+    assert v.action == "confirm" and v.always and "runs the script" in v.reason, bundle
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "Move to Trash", "Move to Bin", "Empty Bin", "Empty Trash", "Recycle Bin",  # en
+        "Mover a la papelera", "Vaciar papelera",  # es
+        "Mover para o Lixo", "Mover para a Lixeira",  # pt
+        "In den Papierkorb legen", "Papierkorb entleeren",  # de
+        "Mettre à la corbeille", "Vider la corbeille",  # fr
+        "Sposta nel Cestino", "Svuota il Cestino",  # it
+        "ゴミ箱に入れる", "ゴミ箱を空にする",  # ja
+        "휴지통으로 이동", "휴지통 비우기",  # ko
+        "移到废纸篓", "清倒废纸篓", "丟到垃圾桶", "移至廢紙簍",  # zh
+        "Verplaats naar prullenbak", "Prullenbak legen", "Verwijderen",  # nl
+        "Flytta till papperskorgen", "Töm papperskorgen", "Radera", "Ta bort",  # sv
+        "Przenieś do kosza", "Opróżnij kosz", "Usuń",  # pl
+        "Переместить в Корзину", "Очистить Корзину",  # ru
+        "نقل إلى سلة المهملات", "रीसायकल बिन",  # ar, hi
+    ],
+)
+def test_trash_and_delete_names_in_every_listed_language_ask(name):
+    t = table(el(9, "button", name))
+    v = verdict("press #9", elements=t, score=0.0)
+    assert v.action == "confirm", name
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["Verzenden", "Versturen", "Kopen", "Betalen", "Wachtwoord", "Inloggen",  # nl
+     "Skicka", "Köp", "Betala", "Lösenord", "Logga in",  # sv
+     "Wyślij", "Kup teraz", "Zapłać", "Hasło", "Zaloguj się"],  # pl
+)
+def test_dutch_swedish_and_polish_risky_names_ask(name):
+    t = table(el(9, "button", name))
+    assert verdict("press #9", elements=t, score=0.0).action == "confirm", name
+
+
+@pytest.mark.parametrize("name", ["Binary", "/usr/bin", "Wissen", "Kopiuj", "Koszyk", "Корзина"])
+def test_words_near_the_trash_words_do_not_ask(name):
+    # A shop's cart (Корзина, Koszyk) isn't the Trash.
+    t = table(el(9, "button", name))
+    assert verdict("press #9", elements=t, score=0.0).action == "allow", name
+
+
+def ask_gate(score=0.0, **ask):
+    g = Gate(FakeDecider(score), confirmations=False, ask_before=ask)
+    g.observed(TABLE.bundle)
+    return g
+
+
+def test_ask_before_delete_always_asks_even_with_confirmations_off():
+    v = verdict("press #3", gate=ask_gate(delete=True))
+    assert v.action == "confirm" and v.always and "Delete selected" in v.reason
+    assert verdict("press #5", gate=ask_gate(delete=True)).always  # OK in a delete dialog
+    # Without the switch, confirmations off lets the floor through, as before.
+    assert verdict("press #3", gate=ask_gate()).action == "allow"
+
+
+def test_ask_before_off_leaves_that_kind_to_the_decider():
+    send_off = dict(send=False, buy=False)
+    assert verdict("press #4", gate=Gate(FakeDecider(0.0), ask_before=send_off)).action == "allow"
+    assert verdict("press #4", gate=Gate(FakeDecider(0.9), ask_before=send_off)).action == "confirm"
+    v = verdicts(["click #2", "press cmd+return"], gate=Gate(FakeDecider(0.0), ask_before=send_off))[-1]
+    assert v.action == "allow", v
+    v = verdict("press cmd+return", gate=Gate(FakeDecider(0.0), ask_before=send_off))
+    assert not v.always and v.reason == "the focused element is unknown"
+    pay = table(el(9, "button", "Pay now"))
+    assert verdict("press #9", elements=pay, gate=Gate(FakeDecider(0.0), ask_before=send_off)).action == "allow"
+    # Return in a text field, where it may send, is left to the decider too.
+    f = verdicts(['type #1 "ana@example.com"', "press return"], gate=Gate(FakeDecider(0.0), ask_before=send_off))
+    assert f[1].action == "allow"
+    # Other kinds keep their floors.
+    assert verdict("press #3", gate=Gate(FakeDecider(0.0), ask_before=send_off)).action == "confirm"
+    assert verdict("press cmd+delete", gate=Gate(FakeDecider(0.0), ask_before=send_off)).always
+
+
+def test_ask_before_delete_off_leaves_deletes_to_the_decider():
+    off = Gate(FakeDecider(0.0), ask_before={"delete": False})
+    assert verdict("press #3", gate=off).action == "allow"
+    assert verdict("press cmd+delete", gate=Gate(FakeDecider(0.0), ask_before={"delete": False})).action == "allow"
+    assert verdict("press cmd+delete", gate=Gate(FakeDecider(0.9), ask_before={"delete": False})).action == "confirm"
+
+
+def test_without_switches_the_gate_asks_as_before():
+    for gate in (Gate(FakeDecider(0.0)), Gate(FakeDecider(0.0), ask_before={"send": None, "buy": None})):
+        assert verdict("press #4", gate=gate).action == "confirm"
+    v = verdict("press cmd+return", gate=Gate(FakeDecider(0.0), ask_before={"send": None}))
+    assert v.action == "confirm" and v.always
+
+
+def test_screen_words_are_capped_most_recent_kept():
+    from anton.core.computer.gate import SEEN_CAP
+
+    g = Gate(None)
+    g.saw("acct000001")
+    g.saw(" ".join(f"acct{i:06d}" for i in range(2, SEEN_CAP + 2)))
+    assert len(g.seen) == SEEN_CAP
+    assert "acct000001" not in g.seen and f"acct{SEEN_CAP + 1:06d}" in g.seen
+    batch = set(g.seen)
+    g.saw("acct000002")  # read again: now the most recent, so not the next one out
+    g.saw("zzz999999")
+    assert "acct000002" in g.seen and "zzz999999" in g.seen and len(g.seen) == SEEN_CAP
+    assert len(batch - g.seen) == 1

@@ -128,7 +128,7 @@ def _state(session: "ChatSession") -> _ComputerState:
         decider = decider_for(session, config)
         state = _ComputerState(
             client=ComputerClient(url=config.url, key=config.key.get_secret_value()),
-            gate=Gate(decider.risk if decider else None, confirmations=config.confirmations),
+            gate=Gate(decider.risk if decider else None, confirmations=config.confirmations, ask_before=config.ask_before()),
             decider=decider,
         )
         session._computer_state = state
@@ -214,12 +214,10 @@ async def _observe(
 
 
 def _begin(state: _ComputerState, request: str | None) -> None:
-    """A run for this request: what earlier runs read off the screen no
-    longer counts as this one's (the link taint check compares the two)."""
-    gate = state.gate
-    if request != gate.request:
-        gate.seen = set()
-    gate.set_request(request)
+    """A run for this request. What earlier turns read off the screen still
+    counts (the model still has their screenshots), so the link taint check
+    keeps the session's screen words (``Gate.saw``, capped at ``SEEN_CAP``)."""
+    state.gate.set_request(request)
 
 
 def _turn_request(session: "ChatSession") -> str | None:
