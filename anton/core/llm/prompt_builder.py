@@ -59,6 +59,16 @@ SESSION_CONTEXT_MARKER = "\n\n# SESSION CONTEXT (this project and conversation)\
 # `instructions`, while Claude places its second cache breakpoint here.
 VOLATILE_CONTEXT_MARKER = "\n\n# CONVERSATION CONTEXT (current turn and workspace)\n"
 
+
+def with_session_context(static: str, *session: str) -> str:
+    """`static`, then `SESSION_CONTEXT_MARKER` and the non-empty `session`
+    parts, or `static` alone when there are none. The transports that split
+    at the marker cache the static part on its own, so it is shared by every
+    prompt with the same static text whatever follows the marker."""
+    tail = "\n\n".join(part for part in session if part)
+    return static + (SESSION_CONTEXT_MARKER + tail if tail else "")
+
+
 # Patterns for dynamic / per-workspace / per-conversation clauses inside a host
 # suffix (e.g. local project/artifact paths, attachments, working folders, live
 # app instances, picked Drive files). Extracting them into the volatile tail
@@ -662,4 +672,5 @@ __all__ = [
     "SystemPromptContext",
     "SESSION_CONTEXT_MARKER",
     "VOLATILE_CONTEXT_MARKER",
+    "with_session_context",
 ]
