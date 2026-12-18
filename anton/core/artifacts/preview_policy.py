@@ -8,9 +8,19 @@ file, the Tailwind v4 rule) stay with the checks and take their host from here.
 
 from __future__ import annotations
 
+import logging
+import re
 from dataclasses import dataclass
 
+_log = logging.getLogger(__name__)
+
 JSDELIVR = "cdn.jsdelivr.net"
+VERSION = 1
+# A lower-case DNS name with at least one dot: no scheme, port, path or wildcard.
+_HOST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]")
+# Hosts per list: enough for any real policy, and it keeps prompts short.
+_MAX_HOSTS = 16
+_HOST_LISTS = ("script_hosts", "style_hosts", "img_hosts", "connect_hosts")
 # How prose names a host; any other host is named as written.
 _HOST_NAMES = {JSDELIVR: "jsDelivr"}
 
@@ -75,3 +85,45 @@ def host_names(hosts: tuple[str, ...]) -> str:
 def no_host_but(hosts: tuple[str, ...]) -> str:
     """`no host but jsDelivr`, or `no other host` when there is none."""
     return f"no host but {host_names(hosts)}" if hosts else "no other host"
+
+
+def parse_preview_policy(value: object) -> PreviewPolicy:
+    """The policy a host sent, or DEFAULT when it sent none or one that does not parse.
+
+    Wire shape: `{"version": 1, "static": {...}, "live_app": {...}}`, each page
+    kind holding lists of hosts under `script_hosts`, `style_hosts`, `img_hosts`
+    and `connect_hosts`. A missing list allows nothing; other keys are ignored.
+    A policy with any bad part is dropped whole, never applied in part."""
+    if value is None:
+        return DEFAULT
+    try:
+        if not isinstance(value, dict) or value.get("version") != VERSION or isinstance(value.get("version"), bool):
+            raise ValueError("not a version 1 policy")
+        policy = PreviewPolicy(static=_parse_page(value.get("static")), live_app=_parse_page(value.get("live_app")))
+    except ValueError as error:
+        _log.warning("preview policy ignored, using the default: %s", error)
+        return DEFAULT
+    return policy
+
+
+def _parse_page(value: object) -> PagePolicy:
+    if not isinstance(value, dict):
+        raise ValueError("a page kind is not an object")
+    lists = {name: _parse_hosts(value.get(name, []), name) for name in _HOST_LISTS}
+    if not lists["script_hosts"]:
+        raise ValueError("a page kind has no script host")
+    return PagePolicy(**lists)
+
+
+def _parse_hosts(value: object, name: str) -> tuple[str, ...]:
+    if not isinstance(value, list) or len(value) > _MAX_HOSTS:
+        raise ValueError(f"{name} is not a list of at most {_MAX_HOSTS} hosts")
+    if not all(isinstance(host, str) and _HOST.fullmatch(host) for host in value):
+        raise ValueError(f"{name} holds a value that is not a lower-case host name")
+    return tuple(dict.fromkeys(value))
+
+
+def preview_policy_of(session: object) -> PreviewPolicy:
+    """The policy a session was built with, or DEFAULT for one that has none."""
+    policy = getattr(session, "preview_policy", None)
+    return policy if isinstance(policy, PreviewPolicy) else DEFAULT
