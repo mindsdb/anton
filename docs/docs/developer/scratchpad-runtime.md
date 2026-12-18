@@ -87,7 +87,7 @@ under `<workspace>/.anton/scratchpad-venvs/<name>/` (falling back to
   set by a cell is left alone; the note then says the output was not saved.
   The variable holds the text before scrubbing, so the output of a cell that
   names it is also checked for parts of saved secrets a slice cut in two, and
-  so are its error text and any output recovered after a timeout.
+  so are its stderr, logs, error text and any output recovered after a timeout.
   One exception: compaction of long structured lines (one-line JSON) still
   shortens a line over 6,000 characters before the model sees it, and
   `last_output` is not set for it. That is handled separately.

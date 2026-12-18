@@ -763,6 +763,20 @@ async def test_an_error_raised_from_a_slice_of_the_saved_output_does_not_show_ha
         assert secret[start : start + 8] not in cell.error
 
 
+@pytest.mark.parametrize("reading", [
+    "import sys\nprint(last_output[12020:12100], file=sys.stderr)",
+    "import logging\nlogging.getLogger('x').warning(last_output[12020:12100])",
+], ids=["stderr", "log"])
+async def test_a_slice_of_the_saved_output_written_elsewhere_does_not_show_half_a_secret(tmp_path, reading):
+    secret = _secret_of(40)
+    cell = await _print_saved_secret(tmp_path, secret, "'x ' * 6000 + secret + ' y' * 6000", reading)
+
+    written = cell.stderr + cell.logs
+    assert "[REDACTED_TOKEN]" in written
+    for start in range(len(secret) - 7):
+        assert secret[start : start + 8] not in written
+
+
 async def test_a_killed_cell_that_printed_a_slice_does_not_show_half_a_secret(tmp_path, monkeypatch):
     for key, value in _TIMEOUT_ENV.items():
         monkeypatch.setenv(key, value)

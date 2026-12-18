@@ -2130,14 +2130,15 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
                 saved=result_data["last_output_saved"],
             )
         error = result_data.get("error")
+        stderr = result_data.get("stderr", "")
         if LAST_OUTPUT_NAME in code:
-            stdout = _redact_cut_secrets(stdout)
+            stdout, stderr, logs = (_redact_cut_secrets(text) for text in (stdout, stderr, logs))
             if error:
                 error = _redact_cut_secrets(error)
         cell = Cell(
             code=code,
             stdout=stdout,
-            stderr=result_data.get("stderr", ""),
+            stderr=stderr,
             error=error,
             description=description,
             estimated_time=estimated_time,
