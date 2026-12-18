@@ -3506,6 +3506,16 @@ def _skill() -> str:
     return path.read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize("skill", ["build-html-dashboard", "refresh-artifact-data"])
+def test_the_skills_quote_the_host_line_for_a_deployment_with_no_browser_check(skill):
+    """The skill's exception names the host's exact sentence. A looser match
+    would let a page's own console text in the same lint block trigger it."""
+    path = Path(__file__).resolve().parents[1] / f"anton/core/memory/builtin_skills/{skill}/SKILL.md"
+    sentence = tool_handlers._NO_PAGE_CHECK.split(". ")[0]
+    assert f"`{sentence}`" in path.read_text(encoding="utf-8")
+    assert "do what that line says" not in path.read_text(encoding="utf-8")
+
+
 def test_the_skill_names_the_preview_rules_and_the_tested_recipe():
     skill = _skill()
     for rule in (
