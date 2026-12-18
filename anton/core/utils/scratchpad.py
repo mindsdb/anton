@@ -14,7 +14,6 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict
 
 from anton.core.backends.sandbox import cell_sandbox_of, validate_pad_name
-from anton.core.backends.wire import LAST_OUTPUT_NAME, TRUNCATION_PREFIX
 from anton.core.llm.prompts import ANTON_NOTE
 from anton.core.llm.provider import usable_call_id
 from anton.core.settings import UncheckedMode
@@ -1354,43 +1353,8 @@ async def prepare_scratchpad_exec(session: ChatSession, tc_input: dict, *, origi
     return pad, code, description, estimated_time, estimated_seconds
 
 
-_STRUCT_SEP_RE = re.compile(r"\}\s*,\s*\{|\]\s*,\s*\[")
-_LLM_LINE_COMPACT_MIN = 6_000
-_LLM_LINE_HEAD = 2_400
-_LLM_LINE_TAIL = 1_400
 _LLM_LOGS_MAX = 1_200
 _LLM_STDERR_MAX = 2_500
-
-
-def _compact_stdout_for_llm(stdout: str, *, compact_lines: bool = True) -> str:
-    """Compact oversized raw scratchpad stdout for LLM context while keeping
-    headers, exact computed summaries, 2-5 KB structured query results, and
-    cwd notes intact. The scratchpad itself limits the length; output it cut
-    keeps its notes, which shortening it again would misstate."""
-    if TRUNCATION_PREFIX in stdout:
-        return stdout
-    lines = stdout.splitlines(keepends=True)
-    new_lines: list[str] = []
-    changed = False
-    for ln in lines:
-        body = ln.rstrip("\r\n")
-        eol = ln[len(body):]
-        if (
-            compact_lines
-            and len(body) > _LLM_LINE_COMPACT_MIN
-            and len(_STRUCT_SEP_RE.findall(body)) >= 12
-        ):
-            omitted = len(body) - _LLM_LINE_HEAD - _LLM_LINE_TAIL
-            if omitted > 300:
-                new_lines.append(
-                    f"{body[:_LLM_LINE_HEAD]} ... [{omitted:,} chars of repetitive structured "
-                    f"data omitted; summarize or filter in Python if needed] ... "
-                    f"{body[-_LLM_LINE_TAIL:]}{eol}"
-                )
-                changed = True
-                continue
-        new_lines.append(ln)
-    return "".join(new_lines) if changed else stdout
 
 
 def format_cell_result(cell) -> str:
@@ -1408,12 +1372,8 @@ def format_cell_result(cell) -> str:
     """
     parts: list[str] = []
     if cell.stdout:
-        stdout = _compact_stdout_for_llm(
-            cell.stdout,
-            # A slice of the saved output is the text the model asked to see.
-            compact_lines=LAST_OUTPUT_NAME not in (cell.code or ""),
-        )
-        parts.append(f"[output]\n{stdout}")
+        # The scratchpad already limits stdout length and marks its own cuts.
+        parts.append(f"[output]\n{cell.stdout}")
     if cell.logs if hasattr(cell, "logs") else False:
         logs = cell.logs.strip()
         if len(logs) > _LLM_LOGS_MAX:

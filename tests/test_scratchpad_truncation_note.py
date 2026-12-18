@@ -1,3 +1,4 @@
+import json
 import re
 from pathlib import Path
 
@@ -22,8 +23,8 @@ from tests.test_scratchpad import make_scratchpad
 ROWS = "print(''.join(f\"('id{i:06d}', 'Article title number {i:03d}')\\n\" for i in range(1, %d)), end='')"
 
 
-def _cell(stdout: str, *, code: str = "x") -> Cell:
-    return Cell(code=code, stdout=stdout, stderr="", error=None)
+def _cell(stdout: str) -> Cell:
+    return Cell(code="x", stdout=stdout, stderr="", error=None)
 
 
 @pytest.fixture
@@ -67,19 +68,15 @@ def test_what_the_model_is_told_matches_the_split(text):
     assert f"{TAIL_OUTPUT:,}" in text
 
 
-def test_output_already_cut_reaches_the_model_as_it_is():
-    """The pad's cut and its notes stand, however long the line at the start is."""
-    line = "[" + ", ".join(f'{{"id": {i}}}' for i in range(2_000))
-    stdout = cut_output(line[:MAX_OUTPUT], "", omitted=len(line) - MAX_OUTPUT, rest=(MAX_OUTPUT, len(line))) + "(cwd is the project folder)"
+def test_a_long_json_line_below_the_limit_reaches_the_model_whole():
+    """A record in the middle of the line may override one near its start."""
+    notes = [{"id": i, "text": f"Policy note {i:02d}: " + "general guidance " * 6} for i in range(1, 61)]
+    notes[4]["text"] = "Online orders can be returned within 30 days."
+    notes[30]["text"] = "Replaces note 5: online orders can be returned within 14 days."
+    line = json.dumps(notes) + "\n"
+    assert 6_000 < len(line) < WHOLE_OUTPUT_MAX
 
-    assert format_cell_result(_cell(stdout)) == f"[output]\n{stdout}"
-
-
-def test_a_slice_of_the_saved_output_is_not_compacted():
-    line = "[" + ", ".join(f'{{"id": {i}}}' for i in range(1_000))[:9_000] + "\n"
-
-    assert line in format_cell_result(_cell(line, code="print(last_output[6000:15000])"))
-    assert line not in format_cell_result(_cell(line))
+    assert format_cell_result(_cell(line)) == f"[output]\n{line}"
 
 
 async def test_output_up_to_the_flexible_limit_is_shown_whole(pad):
