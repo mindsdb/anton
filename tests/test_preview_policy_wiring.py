@@ -1,0 +1,156 @@
+"""A session's preview policy reaches the prompts and checks that build and edit its pages."""
+
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from anton.core.artifact_editor.checkers import ChainChecker, select_checker
+from anton.core.artifact_editor.editor import ArtifactEditor
+from anton.core.artifact_editor.workspace import ArtifactWorkspace
+from anton.core.artifacts.geography_guidance import geography_guidance
+from anton.core.artifacts.preview_policy import JSDELIVR, PagePolicy, PreviewPolicy
+from anton.core.llm.prompt_builder import ChatSystemPromptBuilder, SystemPromptContext
+from anton.core.llm.provider import LLMResponse, StreamComplete
+from anton.core.tools.generate_artifact import component_page, fast_static, orchestrator, prompts
+from anton.core.tools.generate_artifact.state import BrowserCheck, GenState, VerifyResult
+from anton.core.tools.generate_artifact.verifiers import verify_frontend
+
+CDN = "cdn.example.test"
+DATA = "data.example.test"
+BASE = f"https://{CDN}/npm/"
+POLICY = PreviewPolicy(
+    static=PagePolicy(script_hosts=(CDN,), connect_hosts=(DATA,)),
+    live_app=PagePolicy(script_hosts=(CDN,), style_hosts=(CDN,), connect_hosts=(DATA,)),
+)
+PROGRAM = "await CoworkPage({title:'Revenue',lang:'en',sections:[{type:'text',title:'T',text:'x'}]});"
+
+
+@pytest.mark.parametrize("build", [
+    lambda: prompts.build_subagent_system_prompt(None, policy=POLICY),
+    lambda: prompts.build_subagent_system_prompt(None, presentation=True, policy=POLICY),
+    lambda: prompts.build_frontend_system_prompt(None, live_app=True, policy=POLICY),
+    lambda: prompts.build_tech_spec_instruction(SimpleNamespace(session=SimpleNamespace(preview_policy=POLICY))),
+    lambda: geography_guidance(POLICY),
+])
+def test_a_generator_prompt_names_the_policys_hosts_and_not_the_default(build):
+    text = build()
+    assert BASE in text
+    assert JSDELIVR not in text and "{library_base}" not in text and "{data_hosts}" not in text
+
+
+@pytest.mark.parametrize("build", [prompts.build_subagent_system_prompt, prompts.build_frontend_system_prompt])
+def test_the_project_rules_are_not_filled_like_the_fixed_prompt(build):
+    system = build(None, project_rules="Keep {library_base} as written.", policy=POLICY)
+    assert "Keep {library_base} as written." in system
+
+
+LIVE_CDN = "live.example.test"
+SPLIT = PreviewPolicy(
+    static=PagePolicy(script_hosts=(CDN,), connect_hosts=(DATA,)),
+    live_app=PagePolicy(script_hosts=(LIVE_CDN,), connect_hosts=(LIVE_CDN,),
+                        style_hosts=(FONTS := "fonts.example.test",), img_hosts=(IMAGES := "img.example.test",)),
+)
+
+
+def test_a_live_apps_prompt_names_only_the_live_app_hosts():
+    system = prompts.build_frontend_system_prompt(None, live_app=True, policy=SPLIT)
+    assert f"https://{LIVE_CDN}/npm/" in system and CDN not in system and DATA not in system
+    assert f"https://{IMAGES}" in system and f"https://{FONTS}" in system
+
+
+def test_a_live_apps_tailwind_hint_names_the_live_app_library_host():
+    page = '<html><head><script src="https://live.example.test/npm/tailwindcss@4"></script></head><body></body></html>'
+    errors = verify_frontend(page, is_fullstack=True, live_app=True, policy=SPLIT).errors
+    assert any(f"https://{LIVE_CDN}/npm/@tailwindcss/browser@4" in e for e in errors)
+
+
+def test_a_page_with_no_data_host_is_not_told_of_one():
+    policy = PreviewPolicy(static=PagePolicy(script_hosts=(CDN,)), live_app=PagePolicy(script_hosts=(CDN,)))
+    for system in (prompts.build_subagent_system_prompt(None, policy=policy),
+                   prompts.build_frontend_system_prompt(None, live_app=True, policy=policy)):
+        assert "{data_files}" not in system and "data files from ." not in system
+
+
+def test_the_chat_prompt_carries_the_geography_recipe_for_the_policy():
+    system = ChatSystemPromptBuilder().build(
+        conversation_started="2026-12-18", system_prompt_context=SystemPromptContext(),
+        proactive_dashboards=False, output_dir="/tmp/artifacts", preview_policy=POLICY,
+    )
+    assert geography_guidance(POLICY) in system
+
+
+def test_the_discovery_prompt_carries_the_geography_recipe_for_the_policy(tmp_path):
+    state = GenState(session=SimpleNamespace(preview_policy=POLICY, question_count=0, _scratchpads=None),
+                     artifact_type="html-app", artifact_path=tmp_path, slug="globe")
+    assert geography_guidance(POLICY) in state.pipeline_system
+
+
+async def test_the_generator_writes_and_checks_a_page_against_the_sessions_policy(tmp_path, monkeypatch):
+    seen: dict = {}
+
+    async def fake_loop(**kw):
+        seen["system"] = kw["system"]
+        (tmp_path / "index.html").write_text("<html></html>", encoding="utf-8")
+        return {"files_written": ["index.html"], "rounds_used": 1, "summary": "s"}
+
+    def fake_verify(html, **kw):
+        seen["policy"] = kw.get("policy")
+        return VerifyResult(errors=["stop here"])
+
+    monkeypatch.setattr(orchestrator.engine, "_run_loop", fake_loop)
+    monkeypatch.setattr(orchestrator.verifiers, "verify_frontend", fake_verify)
+    monkeypatch.setattr(orchestrator, "_fit_deck", lambda state, entry: None)
+    session = SimpleNamespace(preview_policy=POLICY, _scratchpads=None, _data_vault=None)
+    state = GenState(session=session, artifact_type="html-app", artifact_path=tmp_path, slug="page", brief="b")
+    await orchestrator._gen_verify_frontend(state)
+    assert seen["policy"] is POLICY
+    assert BASE in seen["system"] and JSDELIVR not in seen["system"]
+
+
+async def test_the_fast_path_builds_a_component_page_on_the_policys_library_host(tmp_path, monkeypatch):
+    (tmp_path / "observed-data.json").write_text(json.dumps({"revenue": 42}))
+    calls = []
+
+    async def stream(**kwargs):
+        calls.append(kwargs)
+        yield StreamComplete(LLMResponse(content=PROGRAM))
+
+    monkeypatch.setattr(fast_static.verifiers, "verify_frontend_live", lambda *a, **kw: BrowserCheck(status="passed"))
+    session = SimpleNamespace(history=[], preview_policy=POLICY, _llm=SimpleNamespace(code_stream=stream))
+    state = GenState(session=session, artifact_type="html-app", artifact_path=tmp_path, slug="page", act_first=True)
+    assert (await fast_static.run(state))["status"] == "generated"
+    assert geography_guidance(POLICY) in calls[0]["system"]
+    page = (tmp_path / "index.html").read_text()
+    assert BASE in page and JSDELIVR not in page
+
+
+def test_a_component_page_loads_its_libraries_from_the_base_it_is_given():
+    page = component_page.document(PROGRAM, library_base=BASE)
+    assert BASE in page and JSDELIVR not in page
+
+
+def test_the_editor_is_told_the_policys_data_hosts(tmp_path):
+    (tmp_path / "index.html").write_text("<html></html>")
+    ws = ArtifactWorkspace(tmp_path, kind="html-app")
+    editor = ArtifactEditor(ws, object(), None, None, preview_policy=POLICY)
+    assert f"no host but {DATA}" in editor.system
+
+
+@pytest.mark.parametrize(("host", "flagged"), [(DATA, False), (JSDELIVR, True)])
+async def test_the_editors_static_check_lets_a_page_call_only_the_policys_data_hosts(tmp_path, host, flagged):
+    (tmp_path / "index.html").write_text(
+        '<!doctype html><html lang="en"><head><meta name="viewport" content="width=device-width"></head>'
+        f"<body><script>fetch('https://{host}/api/v1/prices')</script></body></html>"
+    )
+    ws = ArtifactWorkspace(tmp_path, kind="html-app")
+    chain = select_checker("html-app", preview_policy=POLICY)
+    static = ChainChecker([chain.checkers[1]])
+    result = await static.check(ws, ["index.html"])
+    assert any(f.kind == "data_service" for f in result.findings) is flagged
+
+
+async def test_a_sessions_own_system_prompt_carries_the_geography_recipe_for_its_policy(make_session):
+    assert geography_guidance(POLICY) in await make_session(preview_policy=POLICY)._build_system_prompt("hi")

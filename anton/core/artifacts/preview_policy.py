@@ -38,6 +38,11 @@ class PagePolicy:
     # Hosts a page may fetch a pinned data file from.
     connect_hosts: tuple[str, ...] = ()
 
+    @property
+    def library_base(self) -> str:
+        """The npm base anton names in the library URLs it writes for this page."""
+        return f"https://{self.script_hosts[0]}/npm/"
+
 
 @dataclass(frozen=True)
 class PreviewPolicy:
@@ -50,13 +55,9 @@ class PreviewPolicy:
         return self.live_app if live_app else self.static
 
     @property
-    def library_host(self) -> str:
-        """The host anton names in the library and data-file URLs it writes."""
-        return self.static.script_hosts[0]
-
-    @property
     def library_base(self) -> str:
-        return f"https://{self.library_host}/npm/"
+        """The npm base of a static page, which every prompt but a live app's names."""
+        return self.static.library_base
 
 
 DEFAULT = PreviewPolicy(
@@ -87,6 +88,13 @@ def no_host_but(hosts: tuple[str, ...]) -> str:
     return f"no host but {host_names(hosts)}" if hosts else "no other host"
 
 
+def fill_hosts(text: str, policy: PreviewPolicy, *, live_app: bool = False) -> str:
+    """Fill a prompt's `{library_base}` and `{data_files}` for one kind of page."""
+    page = policy.page(live_app=live_app)
+    data_files = f" and data files from {host_names(page.connect_hosts)}" if page.connect_hosts else ""
+    return text.replace("{library_base}", page.library_base).replace("{data_files}", data_files)
+
+
 def parse_preview_policy(value: object) -> PreviewPolicy:
     """The policy a host sent, or DEFAULT when it sent none or one that does not parse.
 
@@ -112,6 +120,9 @@ def _parse_page(value: object) -> PagePolicy:
     lists = {name: _parse_hosts(value.get(name, []), name) for name in _HOST_LISTS}
     if not lists["script_hosts"]:
         raise ValueError("a page kind has no script host")
+    # Prompts and the page runtime fetch data files, such as the world atlas, from the library host.
+    if lists["script_hosts"][0] not in lists["connect_hosts"]:
+        raise ValueError("a page kind's first script host is not one of its data hosts")
     return PagePolicy(**lists)
 
 

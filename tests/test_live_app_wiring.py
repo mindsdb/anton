@@ -18,6 +18,7 @@ from anton.core.artifacts import backend_launcher
 from anton.core.artifacts import live_app_slots as las
 from anton.core.artifacts.live_app_slots import LiveAppLaunchError, LiveAppLaunchResult, MissingConnection, ProbeResult
 from anton.core.artifacts.page_copies import TurnPages
+from anton.core.artifacts.preview_policy import DEFAULT
 from anton.core.artifacts.store import ArtifactStore
 from anton.core.backends.sandbox import BACKENDS_OFF_MESSAGE, CellSandbox
 from anton.core.tools import tool_handlers
@@ -739,7 +740,7 @@ async def _verify_frontend_live_app(tmp_path, policy, monkeypatch, seen: dict | 
         )
         return {"files_written": ["static/index.html"], "rounds_used": 1, "summary": "s"}
 
-    def fake_verify(html, *, is_fullstack, api_paths=None, live_app=False, geography=None, presentation=False):
+    def fake_verify(html, *, is_fullstack, api_paths=None, live_app=False, geography=None, presentation=False, policy=None):
         seen["live_app"] = live_app
         return VerifyResult(errors=[])
 
@@ -823,7 +824,7 @@ def test_only_a_live_apps_frontend_prompt_carries_its_script_rule(tmp_path):
     plain = prompts.build_frontend_system_prompt(tmp_path)
     live = prompts.build_frontend_system_prompt(tmp_path, live_app=True)
     assert "## Live app scripts" in live and "## Live app scripts" not in plain
-    assert live.replace("\n\n" + prompts._LIVE_APP_SCRIPTS, "") == plain
+    assert live.replace("\n\n" + prompts._live_app_scripts(DEFAULT), "") == plain
 
 
 async def test_a_live_apps_backend_installs_nothing_and_names_what_it_lacks(tmp_path, policy):

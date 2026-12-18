@@ -574,7 +574,7 @@ def existing_program(html):
     return match.group(1).strip() if match else None
 
 
-def document(program):
+def document(program, *, library_base: str = DEFAULT.library_base):
     program = program.strip()
     fenced = re.fullmatch(r"```(?:javascript|js)?\s*\n(.*?)\n```", program, re.S | re.I)
     if fenced:
@@ -620,7 +620,7 @@ def document(program):
     lang = _extract_page_lang(program)
     runtime = "\n".join((HERE / name).read_text() for name in ("presentation_contract.js", "presentation.js", "presentation_data.js", "presentation_geography.js",
                                                      "presentation_reconcile.js"))
-    runtime = _with_library_base(runtime, DEFAULT.library_base)
+    runtime = _with_library_base(runtime, library_base)
     return (f'<!doctype html><html lang="{lang}"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width, initial-scale=1.0">'
             "<title>Artifact</title><style>" + css + "</style></head><body>"

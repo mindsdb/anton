@@ -26,7 +26,7 @@ import uuid
 from pydantic import BaseModel, Field, field_validator
 
 from anton.core.artifacts.geography import GeographyRequirement
-from anton.core.artifacts.preview_policy import DEFAULT as DEFAULT_PREVIEW_POLICY, PreviewPolicy
+from anton.core.artifacts.preview_policy import DEFAULT as DEFAULT_PREVIEW_POLICY, PreviewPolicy, preview_policy_of
 from anton.core.artifacts.styles.brand import parse_brand
 from anton.core.tools.show_style_options import SHOW_STYLE_OPTIONS_TOOL, remember_choice
 from anton.core.backends.base import Cell, ScratchpadRuntimeFactory
@@ -3633,6 +3633,7 @@ class ChatSession:
             ),
             deployment_identity=getattr(self, "_deployment_identity", None),
             fullstack_offered=getattr(self, "_fullstack_offered", True),
+            preview_policy=preview_policy_of(self),
             app_backends_reachable=getattr(self, "_app_backends_reachable", True),
             internet_research=getattr(self, "_internet_research_enabled", True),
             classify=getattr(self, "_classify_enabled", True),

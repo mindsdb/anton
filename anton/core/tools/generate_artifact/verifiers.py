@@ -712,10 +712,10 @@ def verify_frontend(
         html_no_comments = _strip_html_comments_linear(html)
         for tag in _SCRIPT_TAG.finditer(html_no_comments):
             src = _attr_value(_SRC_ATTR, tag.group())
-            if src and _tailwind_v4_cdn(policy.library_host).match(src.strip()):
+            if src and _tailwind_v4_cdn(page.script_hosts[0]).match(src.strip()):
                 errors.append(
                     f"Tailwind v4 script {_shown_value(src)} has no browser build; "
-                    f"load {policy.library_base}@tailwindcss/browser@4 instead (or use inline CSS)."
+                    f"load {page.library_base}@tailwindcss/browser@4 instead (or use inline CSS)."
                 )
                 break
 

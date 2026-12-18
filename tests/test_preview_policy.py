@@ -121,7 +121,7 @@ def test_a_data_host_that_extends_another_is_not_taken_for_it():
 _SENT = {
     "version": 1,
     "static": {"script_hosts": [JSDELIVR], "style_hosts": [FONTS], "connect_hosts": [JSDELIVR]},
-    "live_app": {"script_hosts": [JSDELIVR], "style_hosts": [JSDELIVR]},
+    "live_app": {"script_hosts": [JSDELIVR], "style_hosts": [JSDELIVR], "connect_hosts": [JSDELIVR]},
 }
 
 
@@ -129,7 +129,7 @@ def test_a_policy_the_host_sends_is_read():
     policy = parse_preview_policy(_SENT)
     assert policy.static.style_hosts == (FONTS,)
     assert policy.static.img_hosts == ()
-    assert policy.live_app.connect_hosts == ()
+    assert policy.live_app.img_hosts == ()
 
 
 @pytest.mark.parametrize("sent", [
@@ -146,7 +146,9 @@ def test_a_policy_the_host_sends_is_read():
     {**_SENT, "static": {"script_hosts": ["https://cdn.example.test"]}},
     {**_SENT, "static": {"script_hosts": ["cdn.example.test'</script>"]}},
     {**_SENT, "static": {"script_hosts": ["localhost"]}},
-    {**_SENT, "static": {"script_hosts": [JSDELIVR], "img_hosts": [f"h{i}.example.test" for i in range(17)]}},
+    {**_SENT, "static": {"script_hosts": [JSDELIVR], "connect_hosts": [JSDELIVR],
+                         "img_hosts": [f"h{i}.example.test" for i in range(17)]}},
+    {**_SENT, "live_app": {"script_hosts": [JSDELIVR], "connect_hosts": ["data.example.test"]}},
 ])
 def test_no_policy_or_one_that_does_not_parse_gives_the_default(sent):
     assert parse_preview_policy(sent) is DEFAULT

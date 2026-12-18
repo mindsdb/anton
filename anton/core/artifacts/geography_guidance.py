@@ -1,8 +1,9 @@
 """Shared geography requirements for artifact planning, generation and repair."""
 
-from anton.core.artifacts.preview_policy import DEFAULT
+from anton.core.artifacts.preview_policy import PreviewPolicy, fill_hosts
 
-GEOGRAPHY_GUIDANCE = """\
+# Holds `{library_base}`: `geography_guidance` fills it for a session's policy.
+GEOGRAPHY_TEMPLATE = """\
 - MAPS AND GLOBES (Earth geography only): for geographic maps or Earth globes, render \
 real coastlines and country geometry. Never invent or hand-transcribe coastlines, outlines, \
 SVG paths, or coordinate arrays; never substitute a blank sphere, blobs, or a schematic. \
@@ -27,4 +28,8 @@ When repairing a map/globe, preserve its real geography, requested views and int
 fix the failure instead of deleting geography or replacing it with hand-drawn shapes or a \
 blank sphere (applies during repairs without recalling a skill).
 Keep library names, CDN URLs, and loading steps out of the user-facing brief.\
-""".replace("{library_base}", DEFAULT.library_base)
+"""
+
+
+def geography_guidance(policy: PreviewPolicy) -> str:
+    return fill_hosts(GEOGRAPHY_TEMPLATE, policy)

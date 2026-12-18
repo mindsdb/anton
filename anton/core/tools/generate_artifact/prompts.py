@@ -16,10 +16,10 @@ import json
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from anton.core.artifacts.geography_guidance import GEOGRAPHY_GUIDANCE
+from anton.core.artifacts.geography_guidance import GEOGRAPHY_TEMPLATE, geography_guidance
 from anton.core.artifacts.live_data_guidance import LIVE_DATA_BACKEND, LIVE_DATA_PAGE, LIVE_DATA_POLLING
 from anton.core.artifacts.presentation_guidance import CRAFT_GUIDANCE, PRESENTATION_GUIDANCE
-from anton.core.artifacts.preview_policy import DEFAULT, host_names
+from anton.core.artifacts.preview_policy import DEFAULT, PreviewPolicy, fill_hosts, preview_policy_of
 from anton.core.artifacts.styles.select import PAGE_KINDS
 from anton.core.artifacts.web_fonts import WEB_FONTS_GUIDANCE
 from anton.core.llm.prompt_builder import with_session_context
@@ -35,13 +35,6 @@ from .state import REPLY_BODY_CHARS, language_name
 if TYPE_CHECKING:
     from anton.core.memory.skills import Skill
     from anton.utils.datasources import CatalogConnection, DatasourceCatalog
-
-
-def _name_hosts(text: str) -> str:
-    """Fill a prompt block's `{library_base}` and `{data_hosts}` from the preview policy."""
-    return text.replace("{library_base}", DEFAULT.library_base).replace(
-        "{data_hosts}", host_names(DEFAULT.static.connect_hosts)
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -198,7 +191,7 @@ VISUAL DESIGN (for every HTML file you produce):
   with `echarts.init(dom)`. Either way a transparent background and the
   page's own palette and type.
   NEVER use Plotly, matplotlib, or other chart libraries unless explicitly asked.
-""" + GEOGRAPHY_GUIDANCE + "\n" + CRAFT_GUIDANCE + """
+""" + GEOGRAPHY_TEMPLATE + "\n" + CRAFT_GUIDANCE + """
 - PREVIEW POLICY: the web app preview runs the page in a sandboxed frame
   under a content security policy that blocks what it does not allow. Build
   to that policy so the page renders on every deployment: no external
@@ -262,7 +255,6 @@ VISUAL DESIGN (for every HTML file you produce):
   Credentials were already used server-side; serialise only the resulting data.\
 """
 
-_DESIGN_RULES = _name_hosts(_DESIGN_RULES)
 
 _VERIFIER_CONTRACT = """\
 A static verifier checks each of these after `finish`; a violation fails the
@@ -297,7 +289,6 @@ step and costs a regeneration, unless the item says it is only a warning:
   warning, but the app preview does not load it: keep styles in `<style>`
   and embed images as `data:` URIs.\
 """
-_VERIFIER_CONTRACT = _name_hosts(_VERIFIER_CONTRACT)
 
 # The browser gate, one bullet per page kind: the html-app page is loaded
 # from disk right after the static checks (`verify_frontend_live`), the
@@ -689,7 +680,7 @@ root-relative path instead of `api()`, or one whose `fetch()` names a path
   the verifier contract). The only external resources are the CDN scripts
   named in the design rules (Tailwind, ECharts) and, for a map or globe, the
   recipe packages and world atlas named there, plus the WEB FONTS
-  stylesheets and data files from {data_hosts}.
+  stylesheets{data_files}.
 - Include the api-base meta tag in `<head>`:
   ```html
   <meta name="api-base" content="">
@@ -719,7 +710,6 @@ root-relative path instead of `api()`, or one whose `fetch()` names a path
   The page itself is in `static/`, so reference such a file by its name
   there: `app.js`, not `static/app.js` or `/static/app.js`.\
 """ + "\n" + LIVE_DATA_POLLING
-_FRONTEND_RULES = _name_hosts(_FRONTEND_RULES)
 
 
 # ---------------------------------------------------------------------------
@@ -779,7 +769,6 @@ def _gen_html_inputs(*, fullstack: bool = False, backend: bool = False) -> str:
 
 
 def _gen_html_task(target: str, *, fullstack: bool = False) -> str:
-    data_hosts = host_names(DEFAULT.static.connect_hosts)
     if fullstack:
         body = f"""\
 Produce ONE self-contained HTML file named exactly `{target}`: the
@@ -787,8 +776,7 @@ complete frontend of a fullstack app. Inline your own CSS and all JS, each
 view's code in a `<script>` of its own as the verifier contract says; the
 only external resources allowed are the Tailwind and ECharts `<script>` tags
 from the CDNs named in the design rules and, for a map or globe, the recipe
-packages and world atlas named there, plus the WEB FONTS stylesheets and
-data files from {data_hosts}. The backend is generated in parallel
+packages and world atlas named there, plus the WEB FONTS stylesheets{{data_files}}. The backend is generated in parallel
 and serves the endpoints listed under `## API Specification`: take exact
 paths and response shapes from there and call every one of them through the
 `api()` helper (see Fullstack rules). Embed no data — the page fetches it
@@ -810,7 +798,7 @@ replaces each such reference with the asset itself as a `data:` URI, since
 the app preview shows only the page. The only external resources allowed
 are the Tailwind and ECharts `<script>` tags from the CDNs named in the
 design rules and, for a map or globe, the recipe packages and world atlas
-named there, plus the WEB FONTS stylesheets and data files from {data_hosts}."""
+named there, plus the WEB FONTS stylesheets{{data_files}}."""
     return f"""\
 You are a single-purpose worker inside an artifact-generation pipeline. This
 step is `generate_frontend`.
@@ -1026,6 +1014,7 @@ def build_subagent_system_prompt(
     artifact_skills: str = "",
     presentation: bool = False,
     design: str = "",
+    policy: PreviewPolicy = DEFAULT,
 ) -> str:
     """System prompt for the single-generator path — the `html-app` page.
 
@@ -1061,7 +1050,7 @@ def build_subagent_system_prompt(
         ("## Slide presentation\n" + PRESENTATION_GUIDANCE) if presentation else "",
     ]
     return with_session_context(
-        "\n\n".join(part for part in static if part),
+        fill_hosts("\n\n".join(part for part in static if part), policy),
         project_rules, artifact_skills, design, _ui_language(user_language),
     )
 
@@ -1443,19 +1432,27 @@ def build_backend_kickoff(
 FULLSTACK_FRONTEND_TARGET = "static/index.html"
 
 
+def _only_from(hosts: tuple[str, ...]) -> str:
+    return "only from " + (" or ".join(f"`https://{h}`" for h in hosts) if hosts else "the page itself")
+
+
 # A live app's page opens at its own address, whose content security policy
-# loads scripts from one host only, so the verifier fails any other script.
-# Names the script hosts for stylesheets too: the default allows the same one for both.
-_LIVE_APP_SCRIPTS = (
-    "## Live app scripts\n"
-    "This app runs as a live app, whose content security policy loads scripts and "
-    f"stylesheets only from {' or '.join(f'`https://{h}`' for h in DEFAULT.live_app.script_hosts)}, "
-    "fonts only from the page itself and the WEB FONTS packages there, and images only from the page "
-    "itself. A script from any other host, or one "
-    f"written as `//{DEFAULT.live_app.script_hosts[0]}/...`, fails the step instead of warning, "
-    "in a `<script src>`, an import or an import map alike: load every library as "
-    f"`{DEFAULT.library_base}<package>@<version>/...`."
-)
+# loads scripts only from its script hosts, so the verifier fails any other script.
+def _live_app_scripts(policy: PreviewPolicy) -> str:
+    page = policy.live_app
+    if page.style_hosts == page.script_hosts:
+        scripts = f"scripts and stylesheets {_only_from(page.script_hosts)}"
+    else:
+        scripts = f"scripts {_only_from(page.script_hosts)}, stylesheets {_only_from(page.style_hosts)}"
+    return (
+        "## Live app scripts\n"
+        f"This app runs as a live app, whose content security policy loads {scripts}, "
+        "fonts only from the page itself and the WEB FONTS packages there, "
+        f"and images {_only_from(page.img_hosts)}. A script from any other host, or one "
+        f"written as `//{page.script_hosts[0]}/...`, fails the step instead of warning, "
+        "in a `<script src>`, an import or an import map alike: load every library as "
+        f"`{page.library_base}<package>@<version>/...`."
+    )
 
 
 def build_frontend_system_prompt(
@@ -1466,26 +1463,29 @@ def build_frontend_system_prompt(
     project_rules: str = "",
     artifact_skills: str = "",
     design: str = "",
+    policy: PreviewPolicy = DEFAULT,
 ) -> str:
     # `artifact_path` is not quoted, for the same reason as in the html-app
     # builder: every path the model writes is relative to the artifact root.
     target = FULLSTACK_FRONTEND_TARGET
-    contract = _verifier_contract(served=True)
+    contract = fill_hosts(_verifier_contract(served=True), policy, live_app=live_app)
     sections = [
-        _gen_html_task(target, fullstack=True),
-        _gen_html_inputs(fullstack=True),
-        _gen_html_workflow(target, fullstack=True),
-        _gen_html_output_protocol(target),
-        _GEN_SIZE_RULES,
+        *(fill_hosts(part, policy, live_app=live_app) for part in (
+            _gen_html_task(target, fullstack=True),
+            _gen_html_inputs(fullstack=True),
+            _gen_html_workflow(target, fullstack=True),
+            _gen_html_output_protocol(target),
+            _GEN_SIZE_RULES,
+        )),
         contract,
-        "## Fullstack rules\n" + _FRONTEND_RULES,
-        "## Design rules\n" + _DESIGN_RULES,
+        fill_hosts("## Fullstack rules\n" + _FRONTEND_RULES, policy, live_app=live_app),
+        fill_hosts("## Design rules\n" + _DESIGN_RULES, policy, live_app=live_app),
         _GEN_TOOLS,
     ]
     if live_app:
         # Right after the contract it tightens. Without live apps the prompt
         # is as it was, byte for byte.
-        sections.insert(sections.index(contract) + 1, _LIVE_APP_SCRIPTS)
+        sections.insert(sections.index(contract) + 1, _live_app_scripts(policy))
     return with_session_context(
         "\n\n".join(sections), project_rules, artifact_skills, design, _ui_language(user_language),
     )
@@ -1868,7 +1868,7 @@ def build_tech_spec_instruction(state) -> str:
         + "\n".join(content)
         + "\n\n## Fixed stack\n"
         + _TECH_SPEC_STACK
-        + "\n\n" + GEOGRAPHY_GUIDANCE
+        + "\n\n" + geography_guidance(preview_policy_of(getattr(state, "session", None)))
         + "\n\nKeep the whole document short: it complements the PRD, and "
         "every line is context the build step carries on every round.\n\n"
         "## Language\n"

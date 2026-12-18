@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+from anton.core.artifacts.preview_policy import DEFAULT, fill_hosts
 from anton.core.datasources.data_vault import LocalDataVault
 from anton.core.tools.generate_artifact import engine, prompts, sub_tools
 from anton.core.tools.generate_artifact.state import GenState
@@ -530,7 +531,7 @@ def test_design_rules_recommend_tailwind_but_keep_hand_written_css():
     allowed, and no other library may be loaded. Both frontend prompts and
     the spec writer's stack block must agree, or the spec forbids what the
     frontend step is told to do."""
-    rules = prompts._DESIGN_RULES
+    rules = fill_hosts(prompts._DESIGN_RULES, DEFAULT)
     assert "https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4" in rules
     assert "recommended" in rules
     assert "Hand-written CSS" in rules
