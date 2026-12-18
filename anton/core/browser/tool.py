@@ -846,6 +846,19 @@ def _stale_suggestions(body: dict, before: Page, after: Page) -> bool:
     return held != _folded(str(body.get("text", ""))).casefold().strip()
 
 
+def _focus_moved(body: dict, after: Page) -> Element | None:
+    """The text field the focus is in after a click on another element: a
+    site can open a field over the one clicked ("Where else?" over "Where
+    to?") or a button can open a search box. None when it stayed on the
+    clicked element or is not in a text field."""
+    if body.get("action") != "click" or _has_position(body):
+        return None
+    focused = next((el for el in after.elements if el.focused), None)
+    if focused is None or focused.id == body.get("element") or not _is_text_entry(focused):
+        return None
+    return focused
+
+
 def _new_field_typed(body: dict, before: Page, after: Page) -> Element | None:
     """The one field that holds the typed text and wasn't on ``before``, when
     the step's own field doesn't: a site can open a field over the one the
@@ -1379,7 +1392,9 @@ async def _do_act(session: "ChatSession", tc_input: dict) -> str | ToolOutcome:
     stale = f" {STALE_SUGGESTIONS}" if _stale_suggestions(body, current, page) else ""
     new_field = _new_field_typed(body, current, page)
     went = f" The text went into [{new_field.id}] {_named(new_field)}, a new field, not [{body['element']}]." if new_field else ""
-    return f"Done: {_describe(body)}.{went}{_scrolled_to(current, body)}{stale}{tab_failed}\n\n{checked or _show(state, page)}"
+    focus = _focus_moved(body, page)
+    focus_line = f" The focus is now in [{focus.id}] {_named(focus)}." if focus else ""
+    return f"Done: {_describe(body)}.{went}{focus_line}{_scrolled_to(current, body)}{stale}{tab_failed}\n\n{checked or _show(state, page)}"
 
 
 def _step_alias(action: str) -> Callable[["ChatSession", dict], Awaitable[str | ToolOutcome]]:

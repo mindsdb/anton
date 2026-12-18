@@ -110,6 +110,9 @@ class Element(_Answer):
     context: str = ""
     #: Inside an open dialog, which is what a step on that page is about.
     in_dialog: bool = False
+    #: The focus is on it: what typing would go into now. False from a host
+    #: that doesn't say.
+    focused: bool = False
     #: The text it shows, when that differs from its name: a date picker's
     #: day is named "Monday, 4 January 2027" and shows "4".
     text: str = ""

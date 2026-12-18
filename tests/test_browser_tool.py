@@ -1386,6 +1386,37 @@ async def test_a_type_says_when_the_text_went_into_a_new_field(after, went):
         assert "new field" not in first
 
 
+def _focus_page(focused: int | None) -> dict:
+    """"Where to?" [1], the field a click opened over it [72], a search button [5]."""
+    elements = [
+        {"id": 1, "role": "combobox", "name": "Where to?"},
+        {"id": 72, "role": "combobox", "name": "Where else?"},
+        {"id": 5, "role": "button", "name": "Search places"},
+    ]
+    return {"url": "https://flights.example/", "title": "Flights", "text": "",
+            "elements": [{**el, **({"focused": True} if el["id"] == focused else {})} for el in elements]}
+
+
+@pytest.mark.parametrize(("element", "focused", "line"), [
+    (1, 72, ' The focus is now in [72] combobox "Where else?".'),
+    # A button that opens a search box and puts the focus in it.
+    (5, 72, ' The focus is now in [72] combobox "Where else?".'),
+    (1, 1, None),
+    (72, 5, None),
+    # A host that doesn't say where the focus is.
+    (1, None, None),
+])
+async def test_a_click_says_when_the_focus_landed_in_another_text_field(element, focused, line):
+    session = make_session(FakeHost(pages=[_focus_page(None), _focus_page(focused)]))
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "click", "element": element}})
+    assert result.ok
+    first = result.content.split("\n", 1)[0]
+    if line:
+        assert first == f"Done: click [{element}].{line}"
+    else:
+        assert "focus" not in first
+
+
 async def test_run_lists_the_new_field_a_typed_step_went_into(fake_jev):
     host = FakeHost(pages=[_overlay_page(), _overlay_page(new={92: "New York"})])
     session = make_session(host)
