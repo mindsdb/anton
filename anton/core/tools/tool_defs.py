@@ -49,7 +49,10 @@ SCRATCHPAD_TOOL = ToolDef(
     description=(
         "Run Python in a persistent scratchpad (variables/imports persist; reuse one name "
         "per task). Actions: `exec`, `view`, `dump`, `install`, `reset`, `remove`. Use "
-        "`print()` (10,000-char cap; use `read_text_file` for text files). Cells are kept "
+        "`print()`; output over 12,000 characters is cut to its first 6,000 and last 4,000 "
+        "(only its start when lines are very long), and `last_output` holds the whole text until "
+        "other output is cut: search it or print a slice before you rely on cut output. "
+        "Use `read_text_file` for text files. Cells are kept "
         "alive automatically (sleeps/blocking calls safe); pass "
         "`estimated_execution_time_seconds` (budget ~= 2x), `one_line_description`, and "
         "`packages` for extra PyPI libs (persists across resets). After a kill (if session "
@@ -231,7 +234,9 @@ def lean_scratchpad_description(*, internet_research: bool = True, classify: boo
         helpers.append("web_search(query)")
     helpers.append("sample(var)")
     text = (
-        "Persistent Python scratchpad (print cap 10k; set estimated_execution_time_seconds). "
+        "Persistent Python scratchpad (set estimated_execution_time_seconds). Printed output over "
+        "12,000 chars is cut to its first 6,000 and last 4,000 (only its start when lines are very long); "
+        "`last_output` holds all of it until other output is cut. "
         "Globals: " + ", ".join(helpers) + "."
     )
     if classify:

@@ -27,6 +27,7 @@ from anton.core.artifacts.internal_files import (
 )
 from anton.core.artifacts import live_app_slots
 from anton.core.llm.client import asked_model
+from anton.core.llm.tracing import in_subpipeline
 from anton.core.artifacts.store import BACKEND_LOG_FILENAME
 from anton.core.backends.sandbox import BACKENDS_OFF_MESSAGE, CellSandbox, cell_sandbox_of, read_policy_of
 from anton.core.utils.scratchpad import WriteGate
@@ -328,6 +329,7 @@ def _data_stop(*, state: GenState, reasoning: str, required: RequiredData | None
     return _not_enough_data(state=state, reasoning=reasoning, required=required)
 
 
+# Unlabelled, like the specs below: the router reads each call's own prompt, as before.
 async def _data_phase(state: GenState) -> str | None:
     """The emergency data loop: define -> can-fetch -> fetch, bounded.
 
@@ -452,6 +454,9 @@ async def _data_phase(state: GenState) -> str | None:
     return state.error
 
 
+# Unlabelled on purpose: continuing the gathering conversation, the router detects its
+# prompt as discovery (same model, warm cache); on a cold start it stays main planning.
+# A writer label would move the spec every code generator follows to the cheaper model.
 async def _write_tech_spec(state: GenState) -> str | None:
     state.step_started("make_tech_spec")
     if state.messages:
@@ -550,6 +555,7 @@ def _spec_context(state: GenState) -> str:
     return "\n\n".join(parts)
 
 
+# Unlabelled, like the tech spec.
 async def _make_api_spec(state: GenState) -> str | None:
     state.step_started("make_api_spec")
     stateless = state.artifact_type == "fullstack-stateless-app"
@@ -901,6 +907,7 @@ def _terminal_error(
     )
 
 
+@in_subpipeline("artifact_writer")
 async def _gen_verify_backend(state: GenState, extra_context: str = "") -> str | None:
     stateless = state.artifact_type == "fullstack-stateless-app"
     system = prompts.build_backend_system_prompt(
@@ -1083,6 +1090,7 @@ class _AttemptCheck(NamedTuple):
     entry: Path
 
 
+@in_subpipeline("artifact_writer")
 async def _gen_verify_frontend(
     state: GenState, extra_context: str = ""
 ) -> "str | BrowserCheckFailed | None":
@@ -1434,6 +1442,7 @@ def _launch_datasource_env(state: GenState) -> dict[str, str]:
     )
 
 
+@in_subpipeline("artifact_writer")
 async def _run_and_verify_app(state: GenState) -> "str | object | None":
     if _runs_live_apps(state):
         return await _run_and_verify_app_in_slot(state)
@@ -2030,7 +2039,28 @@ def _brief_fields(state: GenState) -> dict:
     return {}
 
 
+def _mark_presentation(state: GenState) -> None:
+    """Record in metadata whether this build was a slide deck.
+
+    The same test that gave the build the deck rules and the deck check, so
+    the flag names what was built. Written on every successful build, so a
+    deck later rebuilt as something else loses it.
+    """
+    from anton.core.tools.tool_handlers import resolve_artifact_store
+
+    deck = not state.is_fullstack and is_presentation_request(
+        state.user_request, state.agent_understanding
+    )
+    store = resolve_artifact_store(state.session)
+    if store is None:
+        return
+    current = store.read_metadata(state.slug)
+    if current is not None and current.presentation != deck:
+        store.update(state.slug, presentation=deck)
+
+
 def _finish(state: GenState) -> dict:
+    _mark_presentation(state)
     _save_checkpoint(state, cp.STAGE_GENERATED)
     return {"status": "generated", **_result_shell(state, built=True), **_brief_fields(state)}
 
@@ -2128,10 +2158,14 @@ async def _run(state: GenState, *, entry: str) -> "dict | str | BrowserCheckFail
             # second has to mention the budget or the user never learns why
             # the work stopped short.
             if state.winding_down():
-                return _stopped_over_budget(
+                result = _stopped_over_budget(
                     state, "budget reached at the brief"
                 )
-            return _needs_confirmation(state)
+            else:
+                result = _needs_confirmation(state)
+            if state.unanswered_question:
+                result["unanswered_question"] = state.unanswered_question
+            return result
         _invalidate_specs(state)
         _save_checkpoint(state, cp.STAGE_PRD_WRITTEN)
 

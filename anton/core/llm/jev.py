@@ -15,7 +15,7 @@ import threading
 import time
 from dataclasses import dataclass
 
-STATUSES = ("COMPLETE", "WAITING", "INCOMPLETE", "STUCK")
+STATUSES = ("COMPLETE", "WAITING", "PARTIAL_REFUSAL", "FULL_REFUSAL", "INCOMPLETE", "STUCK")
 
 
 @dataclass(frozen=True)
@@ -35,9 +35,9 @@ class JevVerdict:
 
 
 def build_questions(status_description: str, rubric: str, close_to_done_description: str) -> dict:
-    """The verifier's rubric as one Choice over the four statuses, plus the extra yes/no field."""
+    """The verifier's rubric as one Choice over the statuses, plus the extra yes/no field."""
     preamble = status_description[: status_description.index("- COMPLETE:")].strip()
-    bullets = dict(re.findall(r"^- (COMPLETE|WAITING|INCOMPLETE|STUCK): (.*)$", status_description, re.M))
+    bullets = dict(re.findall(r"^- ([A-Z_]+): (.*)$", status_description, re.M))
     if set(bullets) != set(STATUSES):
         raise ValueError("status description no longer has one bullet per status")
     return {
@@ -280,7 +280,7 @@ async def decide(
 
 
 def detach_conversation(headers: dict[str, str]) -> dict[str, str]:
-    """Move the Langfuse session id into the metadata header; returns a new dict.
+    """Move the session id into the metadata header; returns a new dict.
 
     The console marks a conversation failed when any call in it fails, and a
     refused decision is one the turn recovers from. The conversation rides in
@@ -288,6 +288,7 @@ def detach_conversation(headers: dict[str, str]) -> dict[str, str]:
     """
     headers = dict(headers)
     conversation_id = headers.pop("Langfuse-Session-Id", None)
+    headers.pop("X-Fusion-Session-Id", None)
     if conversation_id and "Langfuse-Metadata" in headers:
         metadata = json.loads(headers["Langfuse-Metadata"])
         metadata["conversation_id"] = conversation_id

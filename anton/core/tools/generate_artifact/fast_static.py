@@ -18,6 +18,7 @@ from anton.core.artifacts.deck_fit import looks_like_deck, settle_deck_fit
 from anton.core.artifacts.presentation_guidance import CRAFT_GUIDANCE, PRESENTATION_GUIDANCE, is_presentation_request
 from anton.core.artifacts.geography_pages import generated_requirement
 from anton.core.backends.sandbox import read_policy_of
+from anton.core.llm.tracing import in_subpipeline
 from anton.core.llm.structured import looks_truncated
 from anton.utils.datasources import scrub_output
 from anton.utils.nofollow import read_bytes_nofollow
@@ -319,6 +320,7 @@ def _append_static_pipeline_instructions(base: str, extra: str) -> str:
     return base + extra
 
 
+@in_subpipeline("artifact_discovery")
 async def prepare(state):
     """Keep the existing source-access tools and let discovery settle the type."""
     from .discovery.engine import run_gathering_loop
@@ -419,6 +421,8 @@ async def prepare(state):
     state.known_data_verified = []
     state.last_exec_failed = False
     await run_gathering_loop(state)
+    if state.unanswered_question:
+        return False
     final_type = state.final_artifact_type or state.artifact_type
     if (
         final_type == "html-app"
@@ -478,6 +482,7 @@ async def prepare(state):
     return True
 
 
+@in_subpipeline("artifact_writer")
 async def run(state):
     from anton.core.tools.tool_handlers import render_screenshots_refused
 
