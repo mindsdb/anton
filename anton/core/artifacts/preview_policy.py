@@ -39,6 +39,11 @@ class PagePolicy:
     connect_hosts: tuple[str, ...] = ()
 
     @property
+    def hosts(self) -> tuple[str, ...]:
+        """Every host this page may reach, for a gate that does not tell resource types apart."""
+        return tuple(dict.fromkeys(self.script_hosts + self.style_hosts + self.img_hosts + self.connect_hosts))
+
+    @property
     def library_base(self) -> str:
         """The npm base anton names in the library URLs it writes for this page."""
         return f"https://{self.script_hosts[0]}/npm/"

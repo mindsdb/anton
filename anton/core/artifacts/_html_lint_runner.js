@@ -152,6 +152,8 @@ app.whenReady().then(() => {
   const isUrl = /^https?:\/\//i.test(targetPath);
   // A file served over HTTP (desktop Seatbelt) is still a static page.
   const staticPage = !isUrl || process.env.ANTON_HTML_LINT_STATIC === '1';
+  // The hosts a static page may reach, comma-separated; unset means jsDelivr alone.
+  const allowedHosts = (process.env.ANTON_HTML_LINT_HOSTS ?? 'cdn.jsdelivr.net').split(',').filter(Boolean);
   if (httpOnly && !isUrl) {
     app.exit(2);
     return;
@@ -238,10 +240,10 @@ app.whenReady().then(() => {
     const isLocal = url.protocol === 'file:';
     const isLoopback = url.hostname === 'localhost' || url.hostname === '127.0.0.1' || url.hostname === '::1';
     // A static page is loaded the way the app preview and a published
-    // page load it: they reach no host but jsDelivr (ENG-5126). Without this a
+    // page load it: they reach only the preview policy's hosts. Without this a
     // page that fetched a market API passed here and showed nothing there.
     const isWeb = ['http:', 'https:', 'ws:', 'wss:'].includes(url.protocol);
-    if (staticPage && isWeb && !isLoopback && url.hostname !== 'cdn.jsdelivr.net') {
+    if (staticPage && isWeb && !isLoopback && !allowedHosts.includes(url.hostname)) {
       result.blockedRequests.push({ url: details.url });
       callback({ cancel: true });
       return;
