@@ -158,3 +158,14 @@ def test_a_session_without_a_policy_uses_the_default():
 
     assert preview_policy_of(object()) is DEFAULT
     assert preview_policy_of(Session()).static.style_hosts == (FONTS,)
+
+
+@pytest.mark.parametrize("url", [
+    "https://cdn.jsdelivr.net.evil.test/api/v1/prices",
+    "https://cdn.jsdelivr.net@evil.test/api/v1/prices",
+    "http://cdn.jsdelivr.net/api/v1/prices",
+])
+def test_a_data_service_that_only_starts_like_an_allowed_host_is_caught(url):
+    from anton.core.artifacts.live_data_guidance import data_service_in_page
+
+    assert data_service_in_page(f"<script>fetch('{url}')</script>") == url

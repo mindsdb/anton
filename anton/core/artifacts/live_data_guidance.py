@@ -15,6 +15,7 @@ to its page writers.
 """
 
 import re
+from urllib.parse import urlsplit
 
 from anton.core.artifacts.preview_policy import DEFAULT
 
@@ -162,10 +163,20 @@ def data_service_in_page(html: str, *, allowed_hosts: tuple[str, ...] = DEFAULT.
     the gathered data and data blocks (JSON, ld+json) are skipped: they hold
     source URLs, not browser calls.
     """
-    allowed = tuple(f"https://{host}" for host in allowed_hosts)
     for body in _inline_script_bodies(html):
         for match in _DATA_SERVICE_URL.finditer(body):
             url = match.group(1)
-            if not url.lower().startswith(allowed):
+            if not _on_hosts(url, allowed_hosts):
                 return url
     return None
+
+
+def _on_hosts(url: str, hosts: tuple[str, ...]) -> bool:
+    """An https URL whose host is one of `hosts`, compared as parsed: a string
+    prefix would take `cdn.jsdelivr.net.evil.com` or `cdn.jsdelivr.net@evil.com`."""
+    parts = urlsplit(url)
+    try:
+        port = parts.port
+    except ValueError:
+        return False
+    return parts.scheme.lower() == "https" and parts.hostname in hosts and port in (None, 443)
