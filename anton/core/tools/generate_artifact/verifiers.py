@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from anton.core.artifacts.web_fonts import is_font_url, is_web_font_stylesheet
 from anton.core.artifacts import html_lint, render_check
 from anton.core.artifacts.geography import GeographyRequirement, check_geography
 from anton.core.artifacts.html_lint import lint_html, lint_url
@@ -360,11 +361,33 @@ def _external_host(url: str) -> str | None:
     return m.group(1).lower() if m else None
 
 
+# A URL in CSS: an `@import`, or a `url(...)` such as a `@font-face` source.
+_CSS_URL = re.compile(
+    r"""@import\s+(?:url\(\s*)?['"]?(?P<imported>[^'")\s;]+)|url\(\s*['"]?(?P<url>(?:https?:)?//[^'")\s]+)""", re.I
+)
+
+
+def _unlisted_fonts(html: str) -> list[str]:
+    """Font stylesheets and files the page loads from outside the verified
+    list (`web_fonts`), in page order without repeats."""
+    found: list[str] = []
+    for tag in _LINK_TAG.finditer(html):
+        body = _TAG_BODY.match(html, tag.start())
+        href = _attr_value(_HREF_ATTR, body.group() if body else "")
+        if href and is_font_url(href) and not is_web_font_stylesheet(href):
+            found.append(href)
+    for m in _CSS_URL.finditer(html):
+        url = m["imported"] or m["url"]
+        if is_font_url(url) and not is_web_font_stylesheet(url):
+            found.append(url)
+    return list(dict.fromkeys(found))
+
+
 def _resources_the_preview_blocks(html: str, page: PagePolicy) -> list[str]:
     """External scripts, stylesheets and images from a host the policy does
-    not allow for their type, in page order without repeats. Matched by host,
-    not by library name, so a library from another CDN is flagged whatever it
-    is called."""
+    not allow for their type, in page order without repeats; a listed web
+    font's stylesheet is allowed on any page. Matched by host, not by library
+    name, so a library from another CDN is flagged whatever it is called."""
     found: list[tuple[int, str]] = []
     for tag in _SCRIPT_TAG.finditer(html):
         src = _attr_value(_SRC_ATTR, tag.group())
@@ -381,7 +404,12 @@ def _resources_the_preview_blocks(html: str, page: PagePolicy) -> list[str]:
         rels = (rel["quoted"] or rel["bare"] or "").lower().split() if rel else []
         href = _attr_value(_HREF_ATTR, text)
         host = _external_host(href) if href else None
-        if "stylesheet" in rels and host is not None and host not in page.style_hosts:
+        if (
+            "stylesheet" in rels
+            and host is not None
+            and host not in page.style_hosts
+            and not is_web_font_stylesheet(href)
+        ):
             found.append((tag.start(), href))
     for tag in _IMG_TAG.finditer(html):
         src = _attr_value(_SRC_ATTR, tag.group())
@@ -720,6 +748,18 @@ def verify_frontend(
                 "version these rules name, or write the code into the page."
             )
 
+    # A font from anywhere but the verified list: an unpinned or unhashed file
+    # could change under the page, and the hosts allow only these.
+    fonts = _unlisted_fonts(html)
+    if fonts:
+        listed = ", ".join(_shown_value(url) for url in fonts[:_EXTERNAL_SHOWN])
+        if len(fonts) > _EXTERNAL_SHOWN:
+            listed += f" and {len(fonts) - _EXTERNAL_SHOWN} more"
+        errors.append(
+            f"Font not in the verified list: {listed}. Load only the `<link>` tags the STYLE section "
+            "lists, copied whole with their `integrity`, or use system font stacks."
+        )
+
     # ── Warnings (advisory) ────────────────────────────────────────────────
     # Block-level containers without any stable id — weak anchors for the
     # comment layer. Advisory only (never fails the step).
@@ -754,7 +794,7 @@ def verify_frontend(
         )
         warnings.append(
             f"External resource the app preview does not load: {listed}. The preview loads "
-            f"scripts only from {host_urls(page.script_hosts)} and {loads}: {_fix_styles_and_images(page)}."
+            f"scripts only from {host_urls(page.script_hosts)}, {loads}: {_fix_styles_and_images(page)}."
         )
 
     return VerifyResult(errors=errors, warnings=warnings)
