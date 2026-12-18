@@ -38,6 +38,7 @@ import logging
 import re
 import unicodedata
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol
 from urllib.parse import parse_qs, urlparse
@@ -62,6 +63,7 @@ from anton.core.browser.policy import (
     step_request,
     target_request,
 )
+from anton.core.tools.progress import ToolProgress
 from anton.core.tools.registry import ToolOutcome
 from anton.core.utils.scratchpad import _fence, ask_approval_card, ask_approval_choice, refusal_why
 
@@ -456,6 +458,7 @@ async def _jev(session: "ChatSession", *, jev_state: dict, questions: dict):
     turn, whose pod never holds the model's key). Otherwise Jev on the
     session's MindsHub connection, for either browser, unless Jev is turned
     off. None too once the endpoint refused (403)."""
+    _send_status("choosing")
     if _jev_mode(session) == "off":
         return None
     config = session._browser_config
@@ -617,8 +620,10 @@ async def _ensure_open(session: "ChatSession", url: str | None = None) -> None:
         # The host relaunches the browser on the same profile by itself if it
         # was reaped for idleness, so only a new URL needs a call here.
         if url:
+            _send_status("loading")
             await state.client.act(session_id=state.session_id, step={"action": "navigate", "url": url, "include_page": False})
         return
+    _send_status("opening")
     await state.client.open_session(session_id=state.session_id, url=url)
     state.opened = True
     from anton.core.llm.provider import StreamBrowserSession
@@ -678,6 +683,7 @@ async def _do_open(session: "ChatSession", tc_input: dict) -> str:
     state = _state(session)
     url = tc_input.get("url") or None
     await _ensure_open(session, url)
+    _send_status("reading")
     page = await state.client.page(session_id=state.session_id)
     if url:
         _note_load(state, url, page.url)
@@ -692,6 +698,7 @@ async def _do_open(session: "ChatSession", tc_input: dict) -> str:
 async def _do_page(session: "ChatSession", tc_input: dict) -> str:
     state = _state(session)
     await _ensure_open(session)
+    _send_status("reading")
     page = await state.client.page(session_id=state.session_id)
     return await _unless_human_check(session, page) or _show(state, page, full=True)
 
@@ -1074,6 +1081,77 @@ def _step_key(body: dict) -> str:
         return json.dumps(body, sort_keys=True, default=str)
 
 
+#: How much of a page-given name a step label shows: names are page text.
+_LABEL_NAME_CHARS = 60
+#: The line queue of the browser call this task runs, set by
+#: `_browser_with_lines` only for a host that draws the lines.
+_CALL_LINES: ContextVar[asyncio.Queue | None] = ContextVar("browser_call_lines", default=None)
+
+
+def _send_line(text: str, kind: str = "step") -> None:
+    queue = _CALL_LINES.get()
+    if queue is not None:
+        queue.put_nowait(ToolProgress(text, kind))
+
+
+def _send_status(code: Literal["opening", "loading", "reading", "choosing", ""]) -> None:
+    """What the call waits for now, as a code the host words; "" clears it
+    before the call waits on the user under a row of its own."""
+    _send_line(code, "status")
+
+
+def _label_text(text: str) -> str:
+    # Format characters (bidi overrides, zero-width ones) would let a page
+    # make a step line read as another action.
+    text = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    text = " ".join(text.split())
+    if len(text) > _LABEL_NAME_CHARS:
+        text = text[: _LABEL_NAME_CHARS - 1].rstrip() + "…"
+    return json.dumps(text, ensure_ascii=False)
+
+
+def _label_target(el: Element) -> str:
+    """The element as a step label names it: its name, never what is written
+    in a text field, which an unlabelled editable box is named by."""
+    if _is_text_entry(el):
+        name = " ".join(el.name.split())
+        value = " ".join((el.value or "").split())
+        if not name or (value and (value in name or name in value)):
+            return el.role or "field"
+        return _label_text(name)
+    for text in (el.name, el.text, el.context):
+        if text.strip():
+            return _label_text(text)
+    return el.role or "element"
+
+
+def _step_label(body: dict, element: Element | None) -> str:
+    """The step as the chat shows it while it runs: never the text it types,
+    the value it picks or a full address."""
+    action = str(body.get("action", ""))
+    if action == "navigate":
+        host = urlparse(str(body.get("url", ""))).hostname
+        return f"open {host}" if host else "open a page"
+    if action == "scroll" and element is None:
+        return f"scroll {body.get('direction', 'down')}"
+    if action == "press" and element is None:
+        key = str(body.get("key", ""))
+        return "press a key" if _is_editing_key(key) or not key else f"press {key}"
+    if element is None or _has_position(body) or action == "drag":
+        return action
+    target = _label_target(element)
+    if action == "type":
+        return f"type into {target}"
+    if action == "select":
+        return f"choose in {target}"
+    if action == "press":
+        key = str(body.get("key", ""))
+        return f"press {'a key' if _is_editing_key(key) or not key else key} in {target}"
+    if action == "scroll":
+        return f"scroll {body.get('direction', 'down')} in {target}"
+    return f"{action} {target}"
+
+
 def _step_words(body: dict, element: Element | None, held: HeldStep | None = None) -> str:
     """The step as the approval card says it: on the names the browser holds it
     on when it gave them, else on the element's role and name."""
@@ -1186,6 +1264,7 @@ async def _gate(session: "ChatSession", *, state: _BrowserState, body: dict, pag
         approve = "Take this step once"
     else:
         return None
+    _send_status("")
     cause = await ask_approval_card(
         session, _card_prompt(hold=hold, url=page.url, step=_step_words(body, element)),
         approve_detail=approve, cancel_detail="Leave the page as it is", log_label="browser step",
@@ -1245,6 +1324,7 @@ async def _send_step(session: "ChatSession", *, state: _BrowserState, body: dict
     raises as usual."""
     from anton.core.interaction.elicit import AskOption
 
+    _send_status("loading")
     try:
         return await _act_once(state, body)
     except BrowserError as exc:
@@ -1258,6 +1338,7 @@ async def _send_step(session: "ChatSession", *, state: _BrowserState, body: dict
     # With no readable held, a step by position may land on a commit control
     # the tool can't see, so its card says it may commit something.
     hold: Hold = held.kind if held is not None else ("position" if _has_position(body) else "commit")
+    _send_status("")
     choice = await ask_approval_choice(
         session,
         _card_prompt(
@@ -1277,6 +1358,7 @@ async def _send_step(session: "ChatSession", *, state: _BrowserState, body: dict
     if choice.cause is not None:
         state.refused[(page.url, _step_key(body))] = refusal_why(choice.cause)
         return _not_approved(body, refusal_why(choice.cause))
+    _send_status("loading")
     try:
         return await _act_once(state, {**body, "pending_id": refusal.pending_id})
     except BrowserError as exc:
@@ -1290,6 +1372,7 @@ async def _do_act(session: "ChatSession", tc_input: dict) -> str | ToolOutcome:
     body = _step_body(tc_input)
     await _ensure_open(session)
     # The page as it is now, which is what the host would act on.
+    _send_status("reading")
     current = await state.client.page(session_id=state.session_id)
     moved = _moved_element(seen=state.page, current=current, body=body)
     if moved is not None:
@@ -1306,6 +1389,7 @@ async def _do_act(session: "ChatSession", tc_input: dict) -> str | ToolOutcome:
     if isinstance(result, ToolOutcome):
         return result
     state.steps.append(_describe(body, typed=False))
+    _send_line(_step_label(body, _element(current, body.get("element"))))
     tab_failed = ""
     switched: Tab | None = None
     if opens_tabs:
@@ -1486,6 +1570,7 @@ async def _hand_over(session: "ChatSession", *, reason: str, wait_for: WaitFor |
     """
     state = _state(session)
     await _ensure_open(session)
+    _send_status("")
     # The card names the page's host, as the browser's own banner does, so
     # a lookalike page can't pass its words off as this site's request.
     # It reads the page the browser shows now: a step or a new tab can land on
@@ -1744,6 +1829,7 @@ async def _do_run(session: "ChatSession", tc_input: dict) -> str:
     min_p = float(_setting(session, "browser_jev_min_p", DEFAULT_MIN_P))
     limit = int(_setting(session, "browser_max_steps", DEFAULT_MAX_STEPS))
     max_steps = max(1, min(int(tc_input.get("max_steps") or limit), limit))
+    _send_status("reading")
     page = await state.client.page(session_id=state.session_id)
     if url:
         _note_load(state, url, page.url)
@@ -1790,6 +1876,7 @@ async def _do_run(session: "ChatSession", tc_input: dict) -> str:
                 kept_here.add(signature(page))
                 state.kept.append({"url": page.url, "title": page.title, "text": page.text[:KEPT_PAGE_CHARS]})
                 taken.append(f"kept {page.title or page.url}")
+                _send_line(f"kept {_label_text(page.title or _host_and_path(page.url))}")
                 if len(state.kept) >= MAX_KEPT_PAGES:
                     return _handback(state, f"Kept {MAX_KEPT_PAGES} pages, the most one run keeps. Check them and go on.", taken, page)
                 continue
@@ -1841,6 +1928,7 @@ async def _do_run(session: "ChatSession", tc_input: dict) -> str:
             acted += 1
             taken.append(_describe(body))
             state.steps.append(_describe(body, typed=False))
+            _send_line(_step_label(body, _element(seen, body.get("element"))))
             page = result.page or await state.client.page(session_id=state.session_id)
             if _types_into_suggestions(body, seen):
                 # Jev can't tell a fresh suggestion from a stale one; the model picks.
@@ -2344,6 +2432,42 @@ BROWSER_TOOL_SCHEMA = {
 }
 
 
+async def _browser_with_lines(session: "ChatSession", tc_input: dict):
+    """`handle_browser`, yielding the call's step lines as they happen to a
+    host that declared `browser_step_lines`. Each call gets its own queue, so
+    a cancelled call leaves nothing for the next one."""
+    if not getattr(session, "browser_step_lines", False):
+        yield await handle_browser(session, tc_input)
+        return
+    queue: asyncio.Queue = asyncio.Queue()
+    token = _CALL_LINES.set(queue)
+    try:
+        work = asyncio.ensure_future(handle_browser(session, tc_input))
+    finally:
+        _CALL_LINES.reset(token)
+    reader = asyncio.ensure_future(queue.get())
+    try:
+        while True:
+            done, _ = await asyncio.wait({reader, work}, return_when=asyncio.FIRST_COMPLETED)
+            if reader in done:
+                yield reader.result()
+                reader = asyncio.ensure_future(queue.get())
+            elif work in done:
+                break
+    finally:
+        reader.cancel()
+        if not work.done():
+            # A cancelled turn waits for the call to unwind (its card, its
+            # step in flight) before the turn's own teardown runs.
+            work.cancel()
+            await asyncio.wait({work})
+            if not work.cancelled() and work.exception() is not None:
+                logger.debug("browser call failed while it was cancelled", exc_info=work.exception())
+    while not queue.empty():
+        yield queue.get_nowait()
+    yield work.result()
+
+
 def build_browser_tool():
     from anton.core.tools.tool_defs import ToolDef
 
@@ -2354,6 +2478,6 @@ def build_browser_tool():
             "click, type, select and scroll, and hand over to the user for sign-ins and confirmations."
         ),
         input_schema=BROWSER_TOOL_SCHEMA,
-        handler=handle_browser,
+        handler=_browser_with_lines,
         prompt=BROWSER_TOOL_PROMPT,
     )

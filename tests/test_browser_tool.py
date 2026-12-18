@@ -33,6 +33,7 @@ from anton.core.browser.policy import parse_step, signed_in_request, step_reques
 from anton.core.interaction.elicit import APPROVAL_KIND, AskAnswer
 from anton.core.llm import jev
 from anton.core.llm.provider import StreamAskUser, StreamAskUserAnswered, StreamBrowserSession
+from anton.core.tools.progress import ToolProgress
 
 BASE = "https://app.example.test/browser"
 SID = "t-1"
@@ -3052,6 +3053,208 @@ def test_the_card_names_an_unnamed_control_and_a_held_reload_plainly():
     assert browser_tool._step_words({"action": "click", "element": 7}, None, held) == "click an unnamed control"
     reload = browser_tool.HeldStep(kind="commit", action="reload", names=[""], url="https://shop.example/")
     assert browser_tool._step_words({"action": "reload"}, None, reload) == "reload the page, which sends its form again"
+
+
+def _label(body, element=None):
+    return browser_tool._step_label(body, element)
+
+
+def test_a_step_label_names_the_element_and_never_the_typed_text_or_picked_value():
+    search = browser_tool.Element(id=1, role="button", name="Search")
+    field = browser_tool.Element(id=2, role="textbox", name="Destination", value="Lisbon")
+    color = browser_tool.Element(id=3, role="combobox", name="Color", value="Blue")
+    assert _label({"action": "click", "element": 1}, search) == 'click "Search"'
+    assert _label({"action": "hover", "element": 1}, search) == 'hover "Search"'
+    typed = _label({"action": "type", "element": 2, "text": "Lisbon", "submit": True}, field)
+    assert typed == 'type into "Destination"'
+    assert _label({"action": "select", "element": 3, "value": "Blue"}, color) == 'choose in "Color"'
+    assert "Blue" not in _label({"action": "select", "element": 3, "value": "Blue"}, color)
+
+
+def test_a_step_label_for_press_scroll_and_steps_without_an_element():
+    field = browser_tool.Element(id=2, role="textbox", name="Message")
+    panel = browser_tool.Element(id=5, role="list", name="Results")
+    assert _label({"action": "press", "element": 2, "key": "Enter"}, field) == 'press Enter in "Message"'
+    assert _label({"action": "press", "element": 2, "key": "a"}, field) == 'press a key in "Message"'
+    assert _label({"action": "press", "key": "Backspace"}) == "press a key"
+    assert _label({"action": "press", "key": "Escape"}) == "press Escape"
+    assert _label({"action": "scroll", "direction": "up"}) == "scroll up"
+    assert _label({"action": "scroll", "element": 5, "direction": "down"}, panel) == 'scroll down in "Results"'
+    assert _label({"action": "back"}) == "back"
+    assert _label({"action": "click", "x": 10, "y": 20}) == "click"
+    assert _label({"action": "drag", "from": {"element": 5}, "to": {"x": 1, "y": 2}}, panel) == "drag"
+
+
+def test_a_step_label_never_names_a_text_field_by_what_is_written_in_it():
+    # An unlabelled contenteditable box is named by its own text.
+    box = browser_tool.Element(id=4, role="textbox", name="Hi, my card ends 4242", value="Hi, my card ends 4242")
+    assert _label({"action": "click", "element": 4}, box) == "click textbox"
+    assert _label({"action": "type", "element": 4, "text": "more"}, box) == "type into textbox"
+    clipped = browser_tool.Element(id=4, role="textbox", name="Hi, my card", value="Hi, my card ends 4242")
+    assert _label({"action": "click", "element": 4}, clipped) == "click textbox"
+    unnamed = browser_tool.Element(id=4, role="searchbox", name="", text="typed words")
+    assert _label({"action": "click", "element": 4}, unnamed) == "click searchbox"
+
+
+def test_a_step_label_falls_back_and_clips_page_given_names():
+    by_text = browser_tool.Element(id=6, role="link", name="", text="4")
+    by_context = browser_tool.Element(id=6, role="button", name=" ", context="Select dates › January")
+    bare = browser_tool.Element(id=6, role="button", name="")
+    assert _label({"action": "click", "element": 6}, by_text) == 'click "4"'
+    assert _label({"action": "click", "element": 6}, by_context) == 'click "Select dates › January"'
+    assert _label({"action": "click", "element": 6}, bare) == "click button"
+    long = browser_tool.Element(id=6, role="link", name="Hotel " * 50 + "\nend")
+    label = _label({"action": "click", "element": 6}, long)
+    assert len(label) <= len('click ""') + 60 and label.endswith('…"') and "\n" not in label
+
+
+def test_a_step_label_drops_characters_that_would_make_it_read_as_another_action():
+    # A right-to-left override would show "click" as "kcilc"-style text.
+    tricky = browser_tool.Element(id=6, role="link", name="Cancel\u202e\u200b order")
+    assert _label({"action": "click", "element": 6}, tricky) == 'click "Cancel order"'
+
+
+def test_a_step_label_for_a_missing_element_or_an_address_shows_no_detail():
+    assert _label({"action": "click", "element": 99}) == "click"
+    assert _label({"action": "type", "element": 99, "text": "secret words"}) == "type"
+    opened = _label({"action": "navigate", "url": "https://www.booking.com/search?token=abc123&q=lisbon"})
+    assert opened == "open www.booking.com"
+    assert _label({"action": "navigate", "url": "not a url"}) == "open a page"
+
+
+# ── step lines ─────────────────────────────────────────────────────────────
+
+
+async def _items_of(session, tc_input):
+    """The call's (kind, text) lines through the tool's own handler, and its result."""
+    session.browser_step_lines = True
+    items, result = [], None
+    async for item in browser_tool._browser_with_lines(session, tc_input):
+        if isinstance(item, ToolProgress):
+            items.append((item.kind, item.text))
+        else:
+            result = item
+    return items, result
+
+
+async def _lines_of(session, tc_input):
+    items, result = await _items_of(session, tc_input)
+    return [text for kind, text in items if kind == "step"], result
+
+
+async def test_a_run_says_what_it_waits_for_between_its_steps(fake_jev):
+    clicked = {**PAGE, "url": "https://shop.example/s"}
+    session = make_session(FakeHost(pages=[PAGE, clicked]))
+    fake_jev.queue += [jev_answers("click", target="e2"), jev_answers("done")]
+    items, _ = await _items_of(session, {"action": "run", "goal": "search"})
+    assert items == [
+        ("status", "opening"), ("status", "reading"), ("status", "choosing"), ("status", "loading"),
+        ("step", 'click "Search"'), ("status", "choosing"),
+    ]
+
+
+async def test_the_status_clears_before_a_card_waits_on_the_user(fake_jev, elicit_answers):
+    held = make_session(FakeHost(pages=[CHECKOUT]), elicitor=FakeElicitor())
+    elicit_answers.answers.append("cancel")
+    fake_jev.queue.append(jev_answers("click", target="e7"))
+    items, _ = await _items_of(held, {"action": "run", "goal": "buy it"})
+    assert items[-2:] == [("status", "loading"), ("status", "")]
+    risky = make_session(FakeHost(), elicitor=FakeElicitor())
+    elicit_answers.answers.append("cancel")
+    fake_jev.queue.append(jev_answers("click", target="e2", risky=0.9))
+    items, _ = await _items_of(risky, {"action": "run", "goal": "buy it"})
+    assert items[-2:] == [("status", "choosing"), ("status", "")]
+
+
+async def test_the_status_clears_before_a_hand_over(elicit_answers):
+    session = make_session(FakeHost(pages=[PAGE]), elicitor=FakeElicitor())
+    elicit_answers.answers.append("later")
+    await browser_tool.handle_browser(session, {"action": "page"})
+    items, _ = await _items_of(session, {"action": "hand_to_user", "reason": "Please sign in"})
+    assert ("status", "") in items and all(kind == "status" for kind, _ in items)
+
+
+async def test_a_run_sends_one_line_per_step_it_took_in_order_without_typed_text(fake_jev):
+    typed = {**PAGE, "elements": [{**PAGE["elements"][0], "value": "MacBook Air"}, *PAGE["elements"][1:]]}
+    results = {**PAGE, "url": "https://shop.example/s?q=mac", "elements": [{"id": 9, "role": "link", "name": "MacBook Air 13"}]}
+    product = {**PAGE, "url": "https://shop.example/p/9", "elements": [{"id": 11, "role": "button", "name": "Add to cart"}]}
+    session = make_session(FakeHost(pages=[PAGE, typed, results, product]))
+    fake_jev.queue += [
+        jev_answers("type", target="e1", input_key="search"),
+        jev_answers("click", target="e2"),
+        jev_answers("click", target="e9"),
+        jev_answers("done"),
+    ]
+    lines, result = await _lines_of(
+        session, {"action": "run", "goal": "find a MacBook Air", "inputs": {"search": "MacBook Air"}},
+    )
+    assert "Jev reports the goal is done" in result.content
+    assert lines == ['type into "Search"', 'click "Search"', 'click "MacBook Air 13"']
+
+
+async def test_an_act_sends_its_step_line_after_the_step_ran():
+    host = FakeHost(pages=[PAGE])
+    session = make_session(host)
+    await browser_tool.handle_browser(session, {"action": "page"})
+    lines, _ = await _lines_of(session, {"action": "act", "step": {"action": "click", "element": 2}})
+    assert lines == ['click "Search"'] and len(host.posted("/action")) == 1
+
+
+async def test_a_step_held_by_the_web_browser_and_cancelled_sends_no_line(fake_jev, elicit_answers):
+    session = make_session(FakeHost(pages=[CHECKOUT]), elicitor=FakeElicitor())
+    elicit_answers.answers.append("cancel")
+    fake_jev.queue.append(jev_answers("click", target="e7"))
+    lines, result = await _lines_of(session, {"action": "run", "goal": "buy it"})
+    assert lines == [] and "Paused at click [7]" in result.content
+    acted, outcome = await _lines_of(session, {"action": "act", "step": {"action": "click", "element": 7}})
+    assert acted == [] and outcome.reason == "browser_step_not_approved"
+
+
+async def test_a_refused_or_unconfirmed_step_sends_no_line(elicit_answers):
+    host = FakeHost(pages=[CHECKOUT])
+    session = make_session(host, elicitor=FakeElicitor())
+    await browser_tool.handle_browser(session, {"action": "page"})
+    secret = {"action": "act", "step": {"action": "type", "element": 6, "text": "hunter2"}}
+    lines, outcome = await _lines_of(session, secret)
+    assert lines == [] and outcome.reason == "browser_secret_field"
+    original = host.handler
+
+    def busy(request):
+        if request.url.path.endswith("/action"):
+            return httpx.Response(409, json={"error": "page_busy", "message": "the page did not answer"})
+        return original(request)
+
+    answer_with(session, busy)
+    lines, outcome = await _lines_of(session, {"action": "act", "step": {"action": "click", "element": 9}})
+    assert lines == [] and outcome.reason == "browser_unreachable"
+
+
+async def test_no_line_goes_out_to_a_host_that_draws_none():
+    session = make_session(FakeHost(pages=[PAGE]))
+    await browser_tool.handle_browser(session, {"action": "page"})
+    items = [item async for item in browser_tool._browser_with_lines(session, {"action": "act", "step": {"action": "click", "element": 2}})]
+    assert len(items) == 1 and not isinstance(items[0], ToolProgress)
+
+
+async def test_a_closed_call_stops_its_work_and_leaves_no_queue_behind(monkeypatch):
+    stopped = asyncio.Event()
+
+    async def handler(session, tc_input):
+        browser_tool._send_line("click \"A\"")
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            stopped.set()
+            raise
+
+    monkeypatch.setattr(browser_tool, "handle_browser", handler)
+    session = SimpleNamespace(browser_step_lines=True)
+    call = browser_tool._browser_with_lines(session, {})
+    first = await call.__anext__()
+    await call.aclose()
+    # Closing waits for the call to unwind.
+    assert stopped.is_set()
+    assert first.text == 'click "A"' and browser_tool._CALL_LINES.get() is None
 
 
 async def test_a_step_that_answers_page_busy_may_have_run(elicit_answers):
