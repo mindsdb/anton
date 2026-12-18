@@ -161,6 +161,36 @@ jobs:
       - name: Run the Windows tests
         run: uv run --locked --group dev pytest tests/windows/ -v -rs
 
+  formal-verification:
+    # Exhaustive TLA+ model checking + live `everystate conform` trace conformance
+    # across all stateful protocol specs in `formal/tla/` (native Rust, no JVM).
+    # Advisory: pull requests only, and not part of `run-tests`, so it never
+    # gates the staging/main release workflows that call this file.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install everystate CLI
+        run: npm install --ignore-scripts --no-save --prefix "$RUNNER_TEMP/everystate" everystate@0.4.6
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.11.30"
+      - name: Set up Python
+        run: uv python install 3.12
+      - name: Run TLA+ model checks and negative mutations
+        env:
+          EVERYSTATE_BIN: ${{ runner.temp }}/everystate/node_modules/everystate/native/linux-x64/everystate
+        run: uv run --locked --group dev python scripts/check_formal_tla.py
+      - name: Run formal TLA+ and live conform pytest suite
+        env:
+          ANTON_REQUIRE_FORMAL: "1"
+          EVERYSTATE_BIN: ${{ runner.temp }}/everystate/node_modules/everystate/native/linux-x64/everystate
+        run: uv run --locked --group dev pytest tests/test_formal_tla.py tests/test_formal_conform.py -v -rs
+
   # Each caller's terminal check. pr-tests.yml selects the staging run's
   # "unit-tests / run-tests" by name. Fail even if a dependency was skipped.
   run-tests:
