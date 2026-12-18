@@ -41,8 +41,7 @@ only its first 6,000 and last 4,000 characters (only its start when lines are ve
 with an "Attention!" note at the gap. The whole text stays in the variable `last_output` \
 until other output is cut or the scratchpad restarts, so do not count on it in a later \
 reply: search it (`print([l for l in last_output.splitlines() if "term" in l])`) or print \
-slices of up to 10,000 characters. One long line of structured data such as JSON may be \
-shortened before you see it, and then `last_output` is not set: filter it in code. Never choose an item, count, rank, or say something is \
+slices of up to 10,000 characters. Never choose an item, count, rank, or say something is \
 missing based on cut output: look through the omitted part first. When a result may be \
 long, keep it in a variable and filter, sort, or aggregate it before printing.
 - The user does not see what a cell prints. If they asked for that output (a directory \
