@@ -208,6 +208,24 @@ def test_the_browser_events_go_to_posthog_with_every_property(monkeypatch):
     assert captured[2][1]["properties"]["state"] == "checked"
 
 
+@pytest.mark.parametrize("status", ["asked", "answered", "cancelled", "timeout", "limit", "unavailable", "error"])
+def test_question_events_go_to_posthog(monkeypatch, status):
+    """The collector drops their names, so questions asked and left unanswered
+    went uncounted."""
+    from types import SimpleNamespace
+
+    from anton.core.tools.tool_handlers import _send_ask_user_event
+
+    _clear_ci(monkeypatch)
+    captured = _capture_posthog(monkeypatch)
+
+    _send_ask_user_event(
+        SimpleNamespace(_settings=_PosthogSettings()), f"ask_user_{status}", {"select": "one", "options": "2"})
+
+    assert captured[0][1]["event"] == f"ask_user_{status}"
+    assert {"select": "one", "options": "2"}.items() <= captured[0][1]["properties"].items()
+
+
 @pytest.mark.parametrize("event", sorted(analytics._POSTHOG_EVENTS))
 def test_every_posthog_event_names_the_deployment_that_sent_it(monkeypatch, event):
     """A staging or eval turn must be separable from a user's without reading

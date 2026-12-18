@@ -37,7 +37,6 @@ def test_output_flooding_truncated(cfg, stub, tmp_path):
     tool_results = _tool_result_contents(stub.requests)
     assert tool_results, "No tool result message found in stub requests"
     flood_result = tool_results[0]
-    # scratchpad._MAX_OUTPUT = 10_000; all truncation paths emit "... (truncated"
     assert "truncated" in flood_result, f"Truncation marker missing. Result: {flood_result[:500]!r}"
     assert len(flood_result) < 20_000, f"Tool result too large ({len(flood_result)} chars)"
 

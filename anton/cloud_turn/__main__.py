@@ -299,6 +299,7 @@ async def _stream_turn(
         StreamToolUseDelta,
         StreamToolUseEnd,
         StreamToolUseStart,
+        StreamServedModels,
         StreamTurnEnded,
         WindowAllowanceExhaustedError,
     )
@@ -479,6 +480,8 @@ async def _stream_turn(
                 wire({"kind": "round_end",
                       "stop_reason": event.response.stop_reason,
                       "had_tool_calls": bool(event.response.tool_calls)})
+            elif isinstance(event, StreamServedModels):
+                wire({"kind": "served_models", "calls": [list(call) for call in event.calls]})
             elif isinstance(event, StreamTurnEnded):
                 logger.info("turn handed back: %s", event.ended_by)
                 wire({"kind": "turn_ended", "ended_by": event.ended_by})

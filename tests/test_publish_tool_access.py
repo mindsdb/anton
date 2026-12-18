@@ -47,6 +47,8 @@ def _session(tmp_path):
     # silently shadow the patch (ENG-1424). The session-carries-settings path
     # is covered in tests/test_publish_session_identity.py.
     s._settings = None
+    # No scratchpad pool: a Mock one would be read as a sandbox policy.
+    s._scratchpads = None
     return s
 
 

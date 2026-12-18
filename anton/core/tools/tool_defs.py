@@ -49,7 +49,10 @@ SCRATCHPAD_TOOL = ToolDef(
     description=(
         "Run Python in a persistent scratchpad (variables/imports persist; reuse one name "
         "per task). Actions: `exec`, `view`, `dump`, `install`, `reset`, `remove`. Use "
-        "`print()` (10,000-char cap; use `read_text_file` for text files). Cells are kept "
+        "`print()`; output over 12,000 characters is cut to its first 6,000 and last 4,000 "
+        "(only its start when lines are very long), and `last_output` holds the whole text until "
+        "other output is cut: search it or print a slice before you rely on cut output. "
+        "Use `read_text_file` for text files. Cells are kept "
         "alive automatically (sleeps/blocking calls safe); pass "
         "`estimated_execution_time_seconds` (budget ~= 2x), `one_line_description`, and "
         "`packages` for extra PyPI libs (persists across resets). After a kill (if session "
@@ -166,6 +169,7 @@ LEAN_TOOL_DESCRIPTIONS = {
     ),
     "connect_new_datasource": "Save user-pasted credentials via known_variables; use via DS_<ENGINE>_<NAME>__<FIELD>.",
     "publish_or_preview": "Check/preview/publish an HTML artifact ('publish' publishes directly when asked).",
+    "run_command": "Run one shell command line; get stdout+stderr and exit code. Not interactive. Use the scratchpad for Python.",
     "create_skill_draft": "Claim a skill staging folder and write SKILL.md to skill_file (never project skills/).",
 }
 
@@ -188,8 +192,10 @@ def lean_tool_description(tool: dict, tools: dict[str, dict]) -> str | None:
                  + (", and launches fullstack backends" if fullstack else "") + ". Do not fetch its data first"
                  + (" or call create_artifact" if single else "") + ". Follow the instruction in its result.")
         if editor:
-            text += (" Pass an existing slug only to rebuild; for page edits use edit_artifact." if single
-                     else " For page edits to an existing artifact use edit_artifact.")
+            text += (" Pass an existing slug only to rebuild (a whole-page redesign); for page edits use "
+                     "edit_artifact." if single
+                     else " For page edits to an existing artifact use edit_artifact; a whole-page redesign "
+                     "rebuilds here.")
         return text
     if name == "create_artifact":
         direct = "fully specified" in tool["description"]
@@ -229,7 +235,9 @@ def lean_scratchpad_description(*, internet_research: bool = True, classify: boo
         helpers.append("web_search(query)")
     helpers.append("sample(var)")
     text = (
-        "Persistent Python scratchpad (print cap 10k; set estimated_execution_time_seconds). "
+        "Persistent Python scratchpad (set estimated_execution_time_seconds). Printed output over "
+        "12,000 chars is cut to its first 6,000 and last 4,000 (only its start when lines are very long); "
+        "`last_output` holds all of it until other output is cut. "
         "Globals: " + ", ".join(helpers) + "."
     )
     if classify:
@@ -489,7 +497,8 @@ GENERATE_ARTIFACT_TOOL = ToolDef(
                 "type": "string",
                 "description": (
                     "1-2 sentences covering only what they said or implied. Do not add "
-                    "features/styling (put brief corrections here with `user_request` unchanged)."
+                    "features/styling (put brief corrections here with `user_request` unchanged; "
+                    "a site's look the user pointed at goes in `style_reference`)."
                 ),
             },
             "known_data": {
@@ -515,6 +524,20 @@ GENERATE_ARTIFACT_TOOL = ToolDef(
                     "Only files the user actually provided (`.cowork/files/...`, "
                     "`.anton/uploads/...`) or `generate_image` outputs; paths outside "
                     "the workspace or under `.anton/` other than uploads/artifacts refused."
+                ),
+            },
+            "style_reference": {
+                "type": "string",
+                "description": (
+                    "Id from `capture_site_style` when the user wants the look of a site: its "
+                    "fonts, logo and CSS go to the builder. Pass it on every call of this build."
+                ),
+            },
+            "style": {
+                "type": "string",
+                "description": (
+                    "Catalog style slug the user picked on the style cards or named (\"make it Bauhaus\"). "
+                    "Omit to let the build choose."
                 ),
             },
         },

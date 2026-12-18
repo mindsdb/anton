@@ -300,18 +300,6 @@ class TestScratchpadEdgeCases:
         finally:
             await pad.close()
 
-    async def test_output_truncation(self):
-        """stdout exceeding _MAX_OUTPUT is capped in the boot script."""
-        pad = make_scratchpad(name="test")
-        await pad.start()
-        try:
-            cell = await pad.execute("print('x' * 20000)")
-            assert "truncated" in cell.stdout
-            assert len(cell.stdout) < 20000
-            assert cell.error is None
-        finally:
-            await pad.close()
-
     async def test_dead_process_auto_resumes(self):
         """If the process dies, the NEXT exec call auto-resumes instead of
         just reporting it dead (ENG-1273) — no explicit reset needed."""

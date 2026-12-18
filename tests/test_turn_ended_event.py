@@ -25,9 +25,11 @@ from tests.test_turn_cost_terminals import (
     _verdict_llm,
 )
 
+from anton.core.llm.tracing import get_call_subpipeline
 from anton.core.llm.provider import (
     LLMResponse,
     StreamComplete,
+    StreamServedModels,
     StreamTaskProgress,
     StreamTextDelta,
     StreamTurnEnded,
@@ -158,6 +160,44 @@ async def test_completed_turn_sends_no_reason(workspace):
     events, booked = await _drain(_completed(workspace))
     assert booked == "completed"
     assert not any(isinstance(e, StreamTurnEnded) for e in events)
+
+
+async def test_a_turn_names_the_models_that_answered_before_it_ends(workspace):
+    # ENG-5543: the books the client fills reach the host as one event.
+    mock_llm = _verdict_llm("COMPLETE")
+    plan = mock_llm.plan_stream.side_effect
+
+    def _answered(**kw):
+        mock_llm.served_listener("planning", "auto", "opus-5-5")
+        return plan(**kw)
+
+    mock_llm.plan_stream = MagicMock(side_effect=_answered)
+    events, booked = await _drain(_plain(workspace, mock_llm))
+    assert booked == "completed"
+    served = [e for e in events if isinstance(e, StreamServedModels)]
+    assert served == [StreamServedModels(calls=(("planning", "auto", "opus-5-5"),))]
+
+
+async def test_a_cancelled_turn_names_no_answering_model(workspace):
+    # The books hold a served call, but a Stop is not a result worth naming a model for.
+    mock_llm = _verdict_llm("COMPLETE")
+    plan = mock_llm.plan_stream.side_effect
+    session = _plain(workspace, mock_llm)
+
+    def _answered_then_cancelled(**kw):
+        mock_llm.served_listener("planning", "auto", "opus-5-5")
+        session._cancel_event.set()
+        return plan(**kw)
+
+    mock_llm.plan_stream = MagicMock(side_effect=_answered_then_cancelled)
+    events, booked = await _drain(session)
+    assert booked == "cancelled"
+    assert not any(isinstance(e, StreamServedModels) for e in events)
+
+
+async def test_a_turn_with_no_answering_model_sends_none(workspace):
+    events, _ = await _drain(_completed(workspace))
+    assert not any(isinstance(e, StreamServedModels) for e in events)
 
 
 async def test_failed_turn_sends_no_reason(workspace):
@@ -477,3 +517,44 @@ async def test_filtered_main_reply_names_the_filter(workspace):
     events, booked = await _drain(session)
     assert booked == "content_filter"
     assert events[-1] == StreamTurnEnded(ended_by="content_filter")
+
+
+async def test_the_completion_verifier_call_carries_its_subpipeline_label(workspace):
+    # The router reads the label off the verifier's own call, not off the turn around it.
+    seen: list[str | None] = []
+
+    async def _verdict(*args, **kwargs):
+        seen.append(get_call_subpipeline())
+        return _VerifierVerdict(status="COMPLETE", reason="ok")
+
+    mock_llm = _verdict_llm("COMPLETE")
+    mock_llm.generate_object_code = AsyncMock(side_effect=_verdict)
+    await _drain(_plain(workspace, mock_llm))
+    assert seen == ["completion_verifier"]
+    assert get_call_subpipeline() is None
+
+
+@pytest.mark.parametrize(
+    "vault_has,hint,expected",
+    [
+        (None, None, None),
+        (None, False, False),
+        (None, True, True),
+        (False, False, False),
+        (False, True, True),
+        (True, False, True),
+        (True, None, True),
+    ],
+)
+def test_a_turns_data_sources_are_the_vaults_or_the_hosts(workspace, vault_has, hint, expected):
+    vault = None
+    if vault_has is not None:
+        vault = MagicMock()
+        vault.list_connections.return_value = [object()] if vault_has else []
+    session = ChatSession(
+        ChatSessionConfig(
+            llm_client=make_mock_llm(), workspace=workspace, session_id="conv-t",
+            data_vault=vault, has_datasources=hint,
+        )
+    )
+    assert session._turn_has_datasources() is expected
