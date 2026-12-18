@@ -846,17 +846,19 @@ def _stale_suggestions(body: dict, before: Page, after: Page) -> bool:
     return held != _folded(str(body.get("text", ""))).casefold().strip()
 
 
-def _focus_moved(body: dict, after: Page) -> Element | None:
-    """The text field the focus is in after a click on another element: a
+def _focus_moved(body: dict, before: Page, after: Page) -> Element | None:
+    """The text field the focus moved into with a click on another element: a
     site can open a field over the one clicked ("Where else?" over "Where
-    to?") or a button can open a search box. None when it stayed on the
-    clicked element or is not in a text field."""
-    if body.get("action") != "click" or _has_position(body):
+    to?") or a button can open a search box. None when the focus stayed where
+    it was (an option picked while the field keeps it), landed on the clicked
+    element, or is not in a text field."""
+    if body.get("action") != "click":
         return None
     focused = next((el for el in after.elements if el.focused), None)
     if focused is None or focused.id == body.get("element") or not _is_text_entry(focused):
         return None
-    return focused
+    was = next((el for el in before.elements if el.focused), None)
+    return None if was is not None and was.id == focused.id else focused
 
 
 def _new_field_typed(body: dict, before: Page, after: Page) -> Element | None:
@@ -1392,7 +1394,7 @@ async def _do_act(session: "ChatSession", tc_input: dict) -> str | ToolOutcome:
     stale = f" {STALE_SUGGESTIONS}" if _stale_suggestions(body, current, page) else ""
     new_field = _new_field_typed(body, current, page)
     went = f" The text went into [{new_field.id}] {_named(new_field)}, a new field, not [{body['element']}]." if new_field else ""
-    focus = _focus_moved(body, page)
+    focus = _focus_moved(body, current, page)
     focus_line = f" The focus is now in [{focus.id}] {_named(focus)}." if focus else ""
     return f"Done: {_describe(body)}.{went}{focus_line}{_scrolled_to(current, body)}{stale}{tab_failed}\n\n{checked or _show(state, page)}"
 
@@ -1911,6 +1913,9 @@ async def _do_run(session: "ChatSession", tc_input: dict) -> str:
             new_field = _new_field_typed(body, seen, page)
             if new_field is not None:
                 taken[-1] += f", which went into new field [{new_field.id}] {_named(new_field)}"
+            focus = _focus_moved(body, seen, page)
+            if focus is not None:
+                taken[-1] += f", after which the focus is in [{focus.id}] {_named(focus)}"
             if _types_into_suggestions(body, seen):
                 # Jev can't tell a fresh suggestion from a stale one; the model picks.
                 stale = f" {STALE_SUGGESTIONS}" if _stale_suggestions(body, seen, page) else ""

@@ -1417,6 +1417,28 @@ async def test_a_click_says_when_the_focus_landed_in_another_text_field(element,
         assert "focus" not in first
 
 
+async def test_a_click_says_nothing_of_the_focus_when_it_stayed_in_the_field():
+    # An option picked from the suggestions while the field keeps the focus.
+    session = make_session(FakeHost(pages=[_focus_page(72), _focus_page(72)]))
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "click", "element": 5}})
+    assert result.ok and "focus" not in result.content.split("\n", 1)[0]
+
+
+async def test_a_click_by_position_says_when_the_focus_landed_in_a_text_field(elicit_answers):
+    session = make_session(FakeHost(pages=[_focus_page(None), _focus_page(72)]), elicitor=FakeElicitor())
+    elicit_answers.answers.append("approve")
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "click", "x": 412, "y": 230}})
+    assert ' The focus is now in [72] combobox "Where else?".' in result.content.split("\n", 1)[0]
+
+
+async def test_run_lists_where_the_focus_went_after_a_click(fake_jev):
+    host = FakeHost(pages=[_focus_page(None), _focus_page(72)])
+    session = make_session(host)
+    fake_jev.queue += [jev_answers("click", target="e1"), jev_answers("done")]
+    result = await browser_tool.handle_browser(session, {"action": "run", "goal": "find flights to New York"})
+    assert '1. click [1], after which the focus is in [72] combobox "Where else?"' in result.content
+
+
 async def test_run_lists_the_new_field_a_typed_step_went_into(fake_jev):
     host = FakeHost(pages=[_overlay_page(), _overlay_page(new={92: "New York"})])
     session = make_session(host)
