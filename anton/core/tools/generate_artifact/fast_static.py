@@ -15,6 +15,7 @@ from anton.core.artifacts.bundle import multi_file_artifacts_enabled
 from anton.core.artifacts.geography_guidance import GEOGRAPHY_GUIDANCE
 from anton.core.artifacts.live_data_guidance import LIVE_DATA_GATHER, LIVE_DATA_PAGE
 from anton.core.artifacts.deck_fit import looks_like_deck, settle_deck_fit
+from anton.core.artifacts.preview_policy import DEFAULT
 from anton.core.artifacts.presentation_guidance import CRAFT_GUIDANCE, PRESENTATION_GUIDANCE, is_presentation_request
 from anton.core.artifacts.web_fonts import WEB_FONTS_GUIDANCE
 from anton.core.artifacts.geography_pages import generated_requirement
@@ -596,9 +597,8 @@ async def run(state):
         "identifiers and codes intact. Include viewport meta, responsive layout, "
         "legible phone tables and an explicit body. Fulfil requested map or 3D views as actual views. "
         "The preview is an opaque sandboxed iframe: no localStorage, cookies, relative asset files, "
-        "backend, or external fonts but WEB FONTS. The only external host is "
-        "https://cdn.jsdelivr.net/npm/, for scripts, data files and WEB FONTS at pinned exact "
-        "versions; requests to any other host fail once the "
+        f"backend, or external fonts but WEB FONTS. The only external host is {DEFAULT.library_base}, for "
+        "scripts, data files and WEB FONTS at pinned exact versions; requests to any other host fail once the "
         "page is published. Prefer SVG/CSS/native browser capabilities for non-geographic presentation where suitable. "
         "Factor repeated card, chart, and table builders into small helpers, omit dead CSS and verbose "
         "comments, and avoid infinite CSS animations or requestAnimationFrame loops unless the user "

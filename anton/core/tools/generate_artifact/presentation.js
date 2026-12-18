@@ -1,13 +1,14 @@
 /* Self-contained presentation primitives. Data, scope and conclusions come from the caller. */
 (() => {
   const library = new Map();
+  const base = 'https://cdn.jsdelivr.net/npm/';
   const urls = {
-    echarts: 'https://cdn.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js',
-    d3: 'https://cdn.jsdelivr.net/npm/d3@7.9.0/dist/d3.min.js',
-    topojson: 'https://cdn.jsdelivr.net/npm/topojson-client@3.1.0/dist/topojson-client.min.js',
-    globe: 'https://cdn.jsdelivr.net/npm/globe.gl@2.34.2/dist/globe.gl.min.js',
+    echarts: base + 'echarts@5.5.1/dist/echarts.min.js',
+    d3: base + 'd3@7.9.0/dist/d3.min.js',
+    topojson: base + 'topojson-client@3.1.0/dist/topojson-client.min.js',
+    globe: base + 'globe.gl@2.34.2/dist/globe.gl.min.js',
   };
-  const atlas = 'https://cdn.jsdelivr.net/npm/world-atlas@2.0.2/countries-110m.json';
+  const atlas = base + 'world-atlas@2.0.2/countries-110m.json';
   const allWords = {en: 'All', es: 'Todos', fr: 'Tous', de: 'Alle', pt: 'Todos', it: 'Tutti'};
   const focusWords = {en: 'Focus', es: 'Enfocar', fr: 'Cibler', de: 'Fokus', pt: 'Focar', it: 'Evidenzia'};
   const resetWords = {en: 'Reset', es: 'Restablecer', fr: 'Réinitialiser', de: 'Zurücksetzen', pt: 'Redefinir', it: 'Ripristina'};
