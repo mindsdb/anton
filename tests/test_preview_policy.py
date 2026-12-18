@@ -119,3 +119,9 @@ def test_a_deck_loads_its_libraries_from_the_library_base():
     assert "const base = 'https://cdn.example.test/npm/';" in moved
     assert "cdn.jsdelivr.net" not in moved
     assert component_page._with_library_base(runtime, DEFAULT.library_base) == runtime
+
+
+def test_a_data_host_that_extends_another_is_not_taken_for_it():
+    policy = _with_static(connect_hosts=("cdn.x.test", "cdn.x.test.cn"))
+    page = "<!doctype html><html><body><script>fetch('https://cdn.x.test.cn/npm/a@1.0.0/f.json')</script></body></html>"
+    assert not any("Absolute URL" in e for e in verify_frontend(page, is_fullstack=False, policy=policy).errors)

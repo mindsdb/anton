@@ -102,9 +102,9 @@ def _fetch_allowed_absolute(via_api: bool, url: str, hosts: tuple[str, ...]) -> 
     if via_api:
         return False
     for host in hosts:
-        origin = f"https://{host}"
+        origin = f"https://{host}/"
         if url[: len(origin)].lower() == origin:
-            path = re.split(r"[?#]", url[len(origin):], maxsplit=1)[0]
+            path = re.split(r"[?#]", url[len(origin) - 1:], maxsplit=1)[0]
             return "%2e" not in path.lower() and _PINNED_DATA_PATH.fullmatch(path) is not None
     return False
 
