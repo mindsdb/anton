@@ -963,3 +963,15 @@ def test_without_a_turn_number_reads_clear_a_stop_as_before():
     out = run(session, action="observe")
     assert out.reason == "computer_stopped" and bridge.stop_state is None
     assert "keep_stop" not in bridge.paths("/observe")[-1]
+
+
+def test_contract_v1_5_text_and_tabs_read_through_the_models():
+    obs = fixture("observe.json")
+    assert Observation.model_validate(obs).elements.text is None
+    obs["elements"]["text"] = {"lines": [{"text": "Ana: on my way", "path": "Messages > Transcript"}], "cut": True}
+    obs["elements"]["items"].append({"n": 9, "role": "tab", "name": "Inbox", "x": 5, "y": 5})
+    parsed = Observation.model_validate(obs).elements
+    assert parsed.text.cut and parsed.text.lines[0].text == "Ana: on my way"
+    assert parsed.text.lines[0].path == "Messages > Transcript" and parsed.get(9).role == "tab"
+    readme = (FIXTURES / "README.md").read_text()
+    assert "`text` (contract v1.5" in readme

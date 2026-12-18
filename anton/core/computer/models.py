@@ -81,6 +81,19 @@ class Element(_Answer):
         return abs(x - self.x) * 2 <= self.w and abs(y - self.y) * 2 <= self.h
 
 
+class TextLine(_Answer):
+    text: str
+    path: str = ""
+
+
+class ElementsText(_Answer):
+    """What the app's windows say (contract v1.5, ``observe`` with ``text: true``):
+    static text in reading order, never a field's value. Untrusted text."""
+
+    lines: list[TextLine] = []
+    cut: bool = False
+
+
 class Elements(_Answer):
     table_id: str
     truncated: bool = False
@@ -88,6 +101,8 @@ class Elements(_Answer):
     bundle: str | None = None
     pid: int | None = None
     items: list[Element] = []
+    #: Only when the observe asked for ``text`` (contract v1.5); anton doesn't yet.
+    text: ElementsText | None = None
 
     def get(self, n: int) -> Element | None:
         return next((el for el in self.items if el.n == n), None)
