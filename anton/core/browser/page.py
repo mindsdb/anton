@@ -266,6 +266,12 @@ def _side(el: Element, viewport: int) -> str:
     return "above" if el.y < 0 else ""
 
 
+def _quoted(text: str) -> str:
+    """Website text in a summary, quoted as a full element line quotes a
+    name, so a name like "Insurance (checked)" can't pass for a state."""
+    return json.dumps(text, ensure_ascii=False)
+
+
 def _label(name: str) -> str:
     """A summary label: the name without a trailing count, cut at a word."""
     label = _TRAILING_COUNT.sub("", name).strip() or name.strip()
@@ -278,7 +284,7 @@ def _label(name: str) -> str:
 def _control_item(el: Element) -> str:
     """``[111] Очень хорошо: 8+ (checked)``: a numbered control with its state.
     Unchecked is left unsaid: a summary of 40 filters is shorter without it."""
-    item = f"[{el.id}] {_label(el.name)}"
+    item = f"[{el.id}] {_quoted(_label(el.name))}"
     if el.value and not el.secret:
         value = el.value if len(el.value) <= VALUE_CHARS else el.value[:VALUE_CHARS] + "…"
         item += f" value={json.dumps(value, ensure_ascii=False)}"
@@ -299,7 +305,7 @@ def _repeats(elements: list[Element]) -> tuple[list[str], set[int]]:
     items, covered = [], set()
     for name, ids in counts.items():
         if len(ids) > 2:
-            items.append(f"{json.dumps(_label(name), ensure_ascii=False)} ×{len(ids)}")
+            items.append(f"{_quoted(_label(name))} ×{len(ids)}")
             covered.update(ids)
     return items, covered
 
@@ -313,7 +319,7 @@ def _section_line(title: str, elements: list[Element]) -> tuple[str, list[Elemen
     others = [el for el in rest if el.role not in CONTROL_ROLES and el.name]
     items = [_control_item(el) for el in controls[:SECTION_CONTROLS]]
     items += repeated
-    items += [json.dumps(_label(el.name), ensure_ascii=False) for el in others[:SECTION_NAMES]]
+    items += [_quoted(_label(el.name)) for el in others[:SECTION_NAMES]]
     more = len(controls[SECTION_CONTROLS:]) + len(others[SECTION_NAMES:]) + sum(1 for el in rest if el.role not in CONTROL_ROLES and not el.name)
     if more:
         items.append(f"{more} more")
@@ -323,7 +329,7 @@ def _section_line(title: str, elements: list[Element]) -> tuple[str, list[Elemen
 def _card_line(title: str, titles: list[str], elements: list[Element], max_titles: int = CARD_TITLES, repeats: bool = True) -> str:
     """A card group's summary: how many cards, a few titles, repeated names."""
     items = sorted({el.card.item for el in elements if el.card is not None})
-    named = [titles[i] for i in items if i < len(titles) and titles[i]][:max_titles]
+    named = [_quoted(titles[i]) for i in items if i < len(titles) and titles[i]][:max_titles]
     more = ", …" if len(items) > len(named) else ""
     line = f"  {title}: {len(items)} cards"
     if named:
@@ -367,14 +373,14 @@ def _blocks(page: Page, elements: list[Element]) -> list[_Block]:
         if kind == "card":
             group = groups[ref]
             section = sections.get(group.section) if group.section is not None else None
-            title = section.title if section and section.title else "Cards"
+            title = _quoted(section.title) if section and section.title else "Cards"
             elements = members[(kind, ref)]
             lines = [_card_line(title, group.titles, elements, count) for count in range(CARD_TITLES, -1, -1)]
             lines.append(_card_line(title, group.titles, elements, 0, repeats=False))
             blocks.append(_Block(group.section, lines[0], elements, [], list(dict.fromkeys(lines))))
         else:
             section = sections.get(ref) if ref is not None else None
-            title = section.title if section and section.title else "Other"
+            title = _quoted(section.title) if section and section.title else "Other"
             line, numbered = _section_line(title, members[(kind, ref)])
             blocks.append(_Block(ref, line, members[(kind, ref)], numbered))
     return blocks
@@ -419,8 +425,8 @@ def _fit(blocks: list[_Block], budget: int) -> list[_Block]:
 
 
 def _further(label: str, sections: list[Section]) -> list[str]:
-    """``Further below: Отзывы гостей, Похожие объекты``, cut at FURTHER_BYTES."""
-    titles = [section.title for section in sections if section.title]
+    """``Further below: "Отзывы гостей", "Похожие объекты"``, cut at FURTHER_BYTES."""
+    titles = [_quoted(section.title) for section in sections if section.title]
     if not titles:
         return []
     line = f"{label}: "
@@ -687,7 +693,7 @@ def _zone_diff(before: Page, page: Page, *, max_text: int) -> str | None:
         for el in now.numbered(side):
             old = earlier.get(el.id)
             if old is not None and (old.name, old.checked, old.value, old.disabled) != (el.name, el.checked, el.value, el.disabled):
-                title = sections.get(el.section, "Other") if el.section is not None else "Other"
+                title = _quoted(sections[el.section]) if el.section in sections else "Other"
                 if title not in titles:
                     titles.append(title)
         if titles:
