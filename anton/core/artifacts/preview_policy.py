@@ -119,6 +119,9 @@ def _parse_page(value: object) -> PagePolicy:
     lists = {name: _parse_hosts(value.get(name, []), name) for name in _HOST_LISTS}
     if not lists["script_hosts"]:
         raise ValueError("a page kind has no script host")
+    # Prompts and the page runtime fetch data files, such as the world atlas, from the library host.
+    if lists["script_hosts"][0] not in lists["connect_hosts"]:
+        raise ValueError("a page kind's first script host is not one of its data hosts")
     return PagePolicy(**lists)
 
 

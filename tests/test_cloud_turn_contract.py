@@ -587,8 +587,9 @@ def _preview_policy_request(value):
 def test_a_preview_policy_in_the_request_is_read():
     sent = {
         "version": 1,
-        "static": {"script_hosts": ["cdn.jsdelivr.net"], "img_hosts": ["images.example.test"]},
-        "live_app": {"script_hosts": ["cdn.jsdelivr.net"]},
+        "static": {"script_hosts": ["cdn.jsdelivr.net"], "connect_hosts": ["cdn.jsdelivr.net"],
+                   "img_hosts": ["images.example.test"]},
+        "live_app": {"script_hosts": ["cdn.jsdelivr.net"], "connect_hosts": ["cdn.jsdelivr.net"]},
     }
     assert _preview_policy_request(sent).preview_policy.static.img_hosts == ("images.example.test",)
 
