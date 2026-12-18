@@ -134,6 +134,7 @@ _CORE_TOOL_NAMES = frozenset(
         "web_fetch",
         "launch_backend",
         "browser",
+        "computer",
         # Host tools of other surfaces that the session's dispatch treats specially.
         "connect_new_datasource",
         "publish_or_preview",

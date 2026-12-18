@@ -454,6 +454,7 @@ if TYPE_CHECKING:
     from anton.context.self_awareness import SelfAwarenessContext
     from anton.chat_ui import EscapeWatcher
     from anton.core.browser.config import BrowserConfig
+    from anton.core.computer.config import ComputerConfig
     from anton.core.artifacts.live_app_slots import LiveAppHost
     from anton.core.llm.client import LLMClient
     from anton.core.mcp.client import McpSession
@@ -2185,6 +2186,12 @@ class ChatSessionConfig:
     # browser, and the cloud pod for the MindsHub browser router. None means no
     # browser tool, and nothing falls back to settings or the environment.
     browser: "BrowserConfig | None" = None
+    # The Cowork desktop app's computer bridge the `computer` tool drives
+    # (ENG-5748); the tool is registered only with one. cowork-server builds
+    # it in its own process from the runtime credential the desktop app
+    # registered. None means no computer tool, and nothing falls back to
+    # settings or the environment.
+    computer: "ComputerConfig | None" = None
     # Asks the user's open preview of an artifact whether it runs (ENG-4207):
     # `await preview_checker(artifact_slug, timeout_s)` returns the host's
     # answer, `{"status": "passed" | "failed" | "unavailable", "errors": [...],
@@ -2392,6 +2399,9 @@ class ChatSession:
         self._workspace = config.workspace
         self._browser_config = config.browser
         self._browser_state = None
+        self._computer_config = config.computer
+        self._computer_state = None
+        self._turn_user_text: str | None = None
         self._tidy_browser = False
         self._data_vault = config.data_vault
         self._has_datasources_hint = config.has_datasources
@@ -3997,6 +4007,12 @@ class ChatSession:
 
             self.tool_registry.register_tool(build_browser_tool())
 
+        # The user's Mac, through the desktop app's bridge: only when the host gave one.
+        if self._computer_config is not None:
+            from anton.core.computer.tool import build_computer_tool
+
+            self.tool_registry.register_tool(build_computer_tool())
+
     def _image_tool(self) -> ToolDef:
         """`generate_image`, advertising the pad's helper only where the pad
         can use it (`_settle_image_offer`)."""
@@ -4106,14 +4122,18 @@ class ChatSession:
                 # Provider clients own an HTTP pool. This runs even if the
                 # steps above raise, or the pool outlives the process.
                 try:
-                    if self._browser_state is not None:
-                        # Jev may close a browser the task is done with; its tabs are noted.
-                        # A turn tidies once: after the cloud turn's own tidy
-                        # before `turn_completed`, this finds nothing to do.
-                        from anton.core.browser.tool import tidy_after_turn
+                    try:
+                        if self._browser_state is not None:
+                            # Jev may close a browser the task is done with; its tabs are noted.
+                            # A turn tidies once: after the cloud turn's own tidy
+                            # before `turn_completed`, this finds nothing to do.
+                            from anton.core.browser.tool import tidy_after_turn
 
-                        await tidy_after_turn(self)
-                        await self._browser_state.aclose()
+                            await tidy_after_turn(self)
+                            await self._browser_state.aclose()
+                    finally:
+                        if self._computer_state is not None:
+                            await self._computer_state.aclose()
                     if self._jev_http is not None:
                         await self._jev_http.aclose()
                 finally:
@@ -6793,6 +6813,10 @@ class ChatSession:
             user_input if isinstance(user_input, str)
             else "\n".join(block.get("text", "") for block in user_input if block.get("type") == "text")
         )
+        # The user's own words this turn, recorded as the turn starts: the
+        # computer tool's link check compares links against them. Never read
+        # back from history, where notices and summaries also sit.
+        self._turn_user_text = self._artifact_geography_request
         # Stamp the inbound user turn here, not in _append_history: tool_result
         # and synthetic user-role messages also flow through append and must
         # NOT be stamped.
