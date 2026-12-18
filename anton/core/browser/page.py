@@ -634,6 +634,17 @@ def format_diff(before: Page, page: Page, *, max_text: int = 3000) -> str | None
     return "\n".join(lines)
 
 
+def _id_runs(ids: list[int]) -> str:
+    """``[9]–[16], [20]``: ids in their order, consecutive runs joined."""
+    runs: list[list[int]] = []
+    for i in ids:
+        if runs and i == runs[-1][-1] + 1:
+            runs[-1].append(i)
+        else:
+            runs.append([i])
+    return ", ".join(f"[{run[0]}]" if len(run) == 1 else f"[{run[0]}]–[{run[-1]}]" for run in runs)
+
+
 def _placed_line(el: Element, side: str) -> str:
     """An element's line in a diff, saying when it is past the screen."""
     return element_line(_in_full(el)) + (f" ({side} the screen)" if side else "")
@@ -683,6 +694,10 @@ def _zone_diff(before: Page, page: Page, *, max_text: int) -> str | None:
             summary.append(f"{word} changed: " + ", ".join(titles))
     lines = [*_head(page), *_zone_rest_lines(now), ""]
     lines.append("Changes since the last page you read (element numbers stay valid):")
+    # Elements that only moved between the screen and its margin keep their
+    # lines, so after a scroll the model learns which are on the screen here.
+    if scrolled:
+        lines.append(f"On screen now: {_id_runs([el.id for el in now.screen]) or 'no numbered element'}")
     if added:
         on_screen = [el for el in added if not el.offscreen]
         lines += ["New in view:", *_element_lines(page, on_screen)]
@@ -698,7 +713,7 @@ def _zone_diff(before: Page, page: Page, *, max_text: int) -> str | None:
             side = now.side(new)
             lines.append(_changed_line(_in_full(old), _in_full(new)) + (f" ({side} the screen)" if side else ""))
     lines += summary
-    if not (added or left or gone or gone_numbered or changed or summary):
+    if not (scrolled or added or left or gone or gone_numbered or changed or summary):
         lines.append("No element changed.")
     text = page.text[:max_text]
     if text and text != before.text[:max_text]:

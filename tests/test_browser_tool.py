@@ -683,6 +683,24 @@ def test_format_diff_reports_a_renamed_element_that_the_detail_edge_moved_past(m
     assert '[100] link "New name"' in diff and 'was "Old name"' in diff
 
 
+def test_format_diff_after_a_scroll_names_what_is_on_screen_now():
+    def links_at(scroll_y: int) -> dict:
+        els = []
+        for n in range(1, 41):
+            y = (n - 1) * 100 - scroll_y
+            el = {"id": n, "role": "link", "name": f"Link {n}"}
+            if not 0 <= y < 800:
+                el.update(offscreen=True, y=y)
+            els.append(el)
+        els.sort(key=lambda el: el.get("offscreen", False))
+        return {"url": "https://x.example/", "title": "X", "elements": els, "scroll": {"y": scroll_y, "height": 4000, "viewport": 800}}
+
+    diff = format_diff(model(links_at(0)), model(links_at(800)))
+    assert diff is not None
+    assert "On screen now: [9]–[16]" in diff
+    assert "No element changed" not in diff
+
+
 def test_format_diff_reports_what_a_scroll_took_out_of_view(monkeypatch):
     monkeypatch.setattr(page_module, "DETAIL_BYTES", 400)
     before = results_page(screen_links=10, cards=0)
