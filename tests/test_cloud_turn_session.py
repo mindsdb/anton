@@ -638,8 +638,9 @@ _DAY_TWO = _stdlib_datetime(2030, 1, 2, 0, 5)
 
 
 # Withheld by a pod turn that reports no surface: `generate_image` with no images
-# API (ENG-4024), `inspect_artifact` outside a Cowork surface (ENG-4684).
-_WITHHELD_WITHOUT_SURFACE = {"generate_image", "inspect_artifact"}
+# API (ENG-4024), `inspect_artifact` and the style cards outside a Cowork
+# surface (ENG-4684, ENG-5738).
+_WITHHELD_WITHOUT_SURFACE = {"generate_image", "inspect_artifact", "show_style_options"}
 
 
 def _real_cloud_session(tmp_path, monkeypatch, **req_overrides):
@@ -1896,6 +1897,8 @@ def test_no_pod_tool_can_capture_a_credential(tmp_path, monkeypatch):
         # goes to that site only, and nothing keeps its query or credentials
         # (`style_reference.display_url`); no field asks for a credential.
         "capture_site_style",
+        # Takes the request's words, a page kind and a title: no credential field.
+        "show_style_options",
         # Takes a command line, a folder and a timeout, and runs it as a
         # scratchpad cell: no field asks for a credential.
         "run_command",
@@ -2018,6 +2021,17 @@ def test_a_minds_cloud_turn_does_not_import_the_anthropic_sdk(tmp_path):
         capture_output=True, text=True, env=env, cwd=str(_REPO_ROOT),
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_the_session_reads_the_brand_and_drops_its_bad_keys(tmp_path, monkeypatch):
+    """ENG-5738: parsed once, in the session; a bad key never fails the turn."""
+    session = _real_cloud_session(tmp_path, monkeypatch, brand={
+        "name": "Acme", "accent": "#00AA77", "background_light": "white", "font": "mono", "radius": 8,
+        "house_style": "swiss", "allowed_styles": ["swiss", "nope"], "logo_data_uri": "https://x/logo.png",
+    })
+    assert session._brand == {"name": "Acme", "accent": "#00aa77", "font": "mono", "radius": 8,
+                              "house_style": "swiss", "allowed_styles": ["swiss"]}
+    assert _real_cloud_session(tmp_path, monkeypatch, brand={"accent": 3})._brand is None
 
 
 # ── ENG-4684: inspect_artifact only where the request sets inline_visuals ─────
