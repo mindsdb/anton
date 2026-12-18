@@ -693,7 +693,7 @@ def _zone_diff(before: Page, page: Page, *, max_text: int) -> str | None:
         for el in now.numbered(side):
             old = earlier.get(el.id)
             if old is not None and (old.name, old.checked, old.value, old.disabled) != (el.name, el.checked, el.value, el.disabled):
-                title = _quoted(sections[el.section]) if el.section in sections else "Other"
+                title = _quoted(sections[el.section]) if sections.get(el.section) else "Other"
                 if title not in titles:
                     titles.append(title)
         if titles:

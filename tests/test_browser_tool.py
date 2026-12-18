@@ -745,6 +745,16 @@ def test_format_diff_reports_a_numbered_summary_control_that_went():
     assert "No element changed" not in diff
 
 
+def test_format_diff_names_a_changed_summary_section_with_no_title_as_other():
+    before = results_page()
+    next(section for section in before["sections"] if section["id"] == 7)["title"] = ""
+    after = json.loads(json.dumps(before))
+    next(el for el in after["elements"] if el["id"] == 246)["checked"] = True
+    diff = format_diff(model(before), model(after))
+    assert diff is not None
+    assert diff.split("\n")[-1] == "Below changed: Other"
+
+
 def test_a_page_whose_loading_was_stopped_says_so_in_the_full_page_and_in_both_diffs():
     stopped = model({**hotels({"id": 4, "role": "button", "name": "Sort: rating"}), "stopped": True})
     assert format_page(stopped).split("\n")[:3] == ["URL: https://hotels.example/results", "Title: Results", STOPPED_LINE]
