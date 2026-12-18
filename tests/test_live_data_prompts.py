@@ -113,7 +113,7 @@ def test_the_local_browser_check_fails_a_page_that_calls_another_host():
 
 def test_the_runner_blocks_other_hosts_only_for_a_static_page():
     runner = (Path(html_lint.__file__).parent / "_html_lint_runner.js").read_text()
-    assert "if (!isUrl && isWeb && !isLoopback && url.hostname !== 'cdn.jsdelivr.net')" in runner
+    assert "if (staticPage && isWeb && !isLoopback && url.hostname !== 'cdn.jsdelivr.net')" in runner
     assert "result.blockedRequests.push" in runner
     # Websockets to another host are blocked too; data: and blob: never are.
     assert "['http:', 'https:', 'ws:', 'wss:'].includes(url.protocol)" in runner

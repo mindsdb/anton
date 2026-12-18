@@ -150,6 +150,8 @@ app.whenReady().then(() => {
   // its /api/*, so a failing route counts as the page's own problem).
   const httpOnly = process.env.ANTON_HTML_LINT_HTTP_ONLY === '1';
   const isUrl = /^https?:\/\//i.test(targetPath);
+  // A file served over HTTP (desktop Seatbelt) is still a static page.
+  const staticPage = !isUrl || process.env.ANTON_HTML_LINT_STATIC === '1';
   if (httpOnly && !isUrl) {
     app.exit(2);
     return;
@@ -235,11 +237,11 @@ app.whenReady().then(() => {
     }
     const isLocal = url.protocol === 'file:';
     const isLoopback = url.hostname === 'localhost' || url.hostname === '127.0.0.1' || url.hostname === '::1';
-    // A static page (a file) is loaded the way the app preview and a published
+    // A static page is loaded the way the app preview and a published
     // page load it: they reach no host but jsDelivr (ENG-5126). Without this a
     // page that fetched a market API passed here and showed nothing there.
     const isWeb = ['http:', 'https:', 'ws:', 'wss:'].includes(url.protocol);
-    if (!isUrl && isWeb && !isLoopback && url.hostname !== 'cdn.jsdelivr.net') {
+    if (staticPage && isWeb && !isLoopback && url.hostname !== 'cdn.jsdelivr.net') {
       result.blockedRequests.push({ url: details.url });
       callback({ cancel: true });
       return;
