@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING
 from anton.core.artifacts.geography_guidance import GEOGRAPHY_GUIDANCE
 from anton.core.artifacts.live_data_guidance import LIVE_DATA_BACKEND, LIVE_DATA_PAGE, LIVE_DATA_POLLING
 from anton.core.artifacts.presentation_guidance import CRAFT_GUIDANCE, PRESENTATION_GUIDANCE
+from anton.core.artifacts.preview_policy import DEFAULT, PreviewPolicy, host_names
 from anton.utils.datasources import DATASOURCES_HEADER
 
 from .discovery.notes import EXEC_OUTPUT_MAX
@@ -90,6 +91,13 @@ digraph artifact_generation {
 # and carry the write protocol in `_gen_html_output_protocol`; the write half
 # that used to be stacked on top of this block (`_ROLE_WRITE`, `_ROLE`)
 # reached no live prompt and was removed.
+def _name_hosts(text: str, policy: PreviewPolicy = DEFAULT) -> str:
+    """Fill a prompt block's `{library_base}` and `{data_hosts}` from the preview policy."""
+    return text.replace("{library_base}", policy.library_base).replace(
+        "{data_hosts}", host_names(policy.static.connect_hosts)
+    )
+
+
 _ROLE_COMMON = """\
 You are a focused, single-purpose worker inside an artifact-generation pipeline.
 You do exactly the job your task section describes, then call `finish`.
@@ -170,7 +178,7 @@ VISUAL DESIGN (for every HTML file you produce):
   for it with padding.
 - STYLING: Tailwind CSS is the recommended way to style the page. Load it
   once in `<head>` via CDN:
-  `<script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4.3.3"></script>`
+  `<script src="{library_base}@tailwindcss/browser@4.3.3"></script>`
   and use utility classes for layout, spacing, typography and colour
   (`bg-[#0d1117] text-[#e6edf3]` for a dark dashboard). Hand-written CSS in a
   `<style>` block stays allowed wherever utilities fall short — keyframes,
@@ -179,13 +187,13 @@ VISUAL DESIGN (for every HTML file you produce):
   these rules (Tailwind, ECharts) and, for a map or globe, the recipe
   packages under MAPS AND GLOBES, each at exactly the version shown, are the
   ONLY external resources a page may load, besides data files from
-  `https://cdn.jsdelivr.net/npm/<package>@<exact version>/...`; a request to
+  `{library_base}<package>@<exact version>/...`; a request to
   any other host fails once the page is published. Scripts are fetched every
   time the page opens, so a page that must work OFFLINE or without external
   resources (brief or PRD says so) skips Tailwind and styles itself with
   hand-written CSS.
 - ALWAYS use Apache ECharts for interactive charts via CDN:
-  `<script src="https://cdn.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js"></script>`
+  `<script src="{library_base}echarts@5.5.1/dist/echarts.min.js"></script>`
   On a dark page initialise with `echarts.init(dom, 'dark')`; on a light page
   with `echarts.init(dom)`. Either way a transparent background and the
   page's own palette and type.
@@ -252,13 +260,15 @@ VISUAL DESIGN (for every HTML file you produce):
   Credentials were already used server-side; serialise only the resulting data.\
 """
 
+_DESIGN_RULES = _name_hosts(_DESIGN_RULES)
+
 _VERIFIER_CONTRACT = """\
 A static verifier checks each of these after `finish`; a violation fails the
 step and costs a regeneration, unless the item says it is only a warning:
 - A complete HTML document with an explicit `<body>`...`</body>`.
 - `<meta name="viewport" content="width=device-width, initial-scale=1.0">`.
 - No absolute URL in any `fetch()` or `new EventSource()` call, quoted or in
-  a template literal, except a data file from `https://cdn.jsdelivr.net/npm/`,
+  a template literal, except a data file from `{library_base}`,
   and no data service in any script: no `ws://`/`wss://` address and no URL
   of an `api.` host or with an `/api/` or `/v1/`-style path on another host
   (a data service is called from the browser otherwise).
@@ -280,7 +290,7 @@ step and costs a regeneration, unless the item says it is only a warning:
 - Significant block containers (`div`, `section`, `table`, `main`,
   `article`) carry stable `id` attributes — the host app attaches comments
   to them. A missing `id` is only a warning.
-- A script from any host but `https://cdn.jsdelivr.net/npm/`, an external
+- A script from any host but `{library_base}`, an external
   stylesheet or an external image is only a warning, but the app preview
   does not load it: keep styles in `<style>` and embed images as `data:` URIs.\
 """
@@ -291,6 +301,8 @@ step and costs a regeneration, unless the item says it is only a warning:
 # (`verify_app_live`, S-02). Two texts because the html-app prompt must not
 # speak of a fullstack app, and the failure it can see differs (a local file
 # under file://, a URL of the page's own origin over http).
+_VERIFIER_CONTRACT = _name_hosts(_VERIFIER_CONTRACT)
+
 _BROWSER_GATE_HTML = """\
 - Where a headless browser is available, the page is also loaded once right
   after these checks, on a deployment that supports it the way the app
@@ -674,7 +686,7 @@ root-relative path instead of `api()`, or one whose `fetch()` names a path
   inline `<script>` elements, each view's code in a script of its own (see
   the verifier contract). The only external resources are the CDN scripts
   named in the design rules (Tailwind, ECharts) and, for a map or globe, the
-  recipe packages and world atlas named there, plus data files from jsDelivr.
+  recipe packages and world atlas named there, plus data files from {data_hosts}.
 - Include the api-base meta tag in `<head>`:
   ```html
   <meta name="api-base" content="">
@@ -704,6 +716,7 @@ root-relative path instead of `api()`, or one whose `fetch()` names a path
   The page itself is in `static/`, so reference such a file by its name
   there: `app.js`, not `static/app.js` or `/static/app.js`.\
 """ + "\n" + LIVE_DATA_POLLING
+_FRONTEND_RULES = _name_hosts(_FRONTEND_RULES)
 
 
 # ---------------------------------------------------------------------------
@@ -763,6 +776,7 @@ def _gen_html_inputs(*, fullstack: bool = False, backend: bool = False) -> str:
 
 
 def _gen_html_task(target: str, *, fullstack: bool = False) -> str:
+    data_hosts = host_names(DEFAULT.static.connect_hosts)
     if fullstack:
         body = f"""\
 Produce ONE self-contained HTML file named exactly `{target}`: the
@@ -770,7 +784,7 @@ complete frontend of a fullstack app. Inline your own CSS and all JS, each
 view's code in a `<script>` of its own as the verifier contract says; the
 only external resources allowed are the Tailwind and ECharts `<script>` tags
 from the CDNs named in the design rules and, for a map or globe, the recipe
-packages and world atlas named there, plus data files from jsDelivr. The
+packages and world atlas named there, plus data files from {data_hosts}. The
 backend is generated in parallel
 and serves the endpoints listed under `## API Specification`: take exact
 paths and response shapes from there and call every one of them through the
@@ -793,7 +807,7 @@ replaces each such reference with the asset itself as a `data:` URI, since
 the app preview shows only the page. The only external resources allowed
 are the Tailwind and ECharts `<script>` tags from the CDNs named in the
 design rules and, for a map or globe, the recipe packages and world atlas
-named there, plus data files from jsDelivr."""
+named there, plus data files from {data_hosts}."""
     return f"""\
 You are a single-purpose worker inside an artifact-generation pipeline. This
 step is `generate_frontend`.
@@ -1431,13 +1445,15 @@ FULLSTACK_FRONTEND_TARGET = "static/index.html"
 
 # A live app's page opens at its own address, whose content security policy
 # loads scripts from one host only, so the verifier fails any other script.
+# Names the script hosts for stylesheets too: the default allows the same one for both.
 _LIVE_APP_SCRIPTS = (
     "## Live app scripts\n"
     "This app runs as a live app, whose content security policy loads scripts and "
-    "stylesheets only from `https://cdn.jsdelivr.net`, and images and fonts only from the "
-    "page itself. A script from any other host, or one written as `//cdn.jsdelivr.net/...`, "
-    "fails the step instead of warning, in a `<script src>`, an import or an import map "
-    "alike: load every library as `https://cdn.jsdelivr.net/npm/<package>@<version>/...`."
+    f"stylesheets only from {' or '.join(f'`https://{h}`' for h in DEFAULT.live_app.script_hosts)}, "
+    "and images and fonts only from the page itself. A script from any other host, or one "
+    f"written as `//{DEFAULT.live_app.script_hosts[0]}/...`, fails the step instead of warning, "
+    "in a `<script src>`, an import or an import map alike: load every library as "
+    f"`{DEFAULT.library_base}<package>@<version>/...`."
 )
 
 
