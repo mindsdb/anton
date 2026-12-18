@@ -206,7 +206,7 @@ def _lint_target(
         "ANTON_HTML_LINT_HTTP_ONLY": "1" if policy is not None else "0",
         "ANTON_HTML_LINT_TARGET": target,
         **({"ANTON_HTML_LINT_SCOPE": scope} if scope else {}),
-        **({"ANTON_HTML_LINT_STATIC": "1"} if static_page else {}),
+        "ANTON_HTML_LINT_STATIC": "1" if static_page else "0",
         "ANTON_HTML_LINT_RUNNER": str(_RUNNER_SCRIPT),
     }
     started = time.monotonic()

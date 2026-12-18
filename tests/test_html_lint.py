@@ -184,7 +184,7 @@ def test_lint_url_hands_the_runner_the_url_as_target(monkeypatch):
     monkeypatch.setattr(html_lint.subprocess, "run", fake_run)
     assert lint_url("http://127.0.0.1:5000", cell_sandbox=None) == []
     assert seen["target"] == "http://127.0.0.1:5000"
-    assert seen["static"] is None
+    assert seen["static"] == "0"
 
 
 def test_browser_starts_without_x11_and_keeps_the_runner_first(monkeypatch, clean_page: Path):
