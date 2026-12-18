@@ -87,6 +87,13 @@ def no_host_but(hosts: tuple[str, ...]) -> str:
     return f"no host but {host_names(hosts)}" if hosts else "no other host"
 
 
+def fill_hosts(text: str, policy: PreviewPolicy) -> str:
+    """Fill a prompt's `{library_base}` and `{data_hosts}` from `policy`."""
+    return text.replace("{library_base}", policy.library_base).replace(
+        "{data_hosts}", host_names(policy.static.connect_hosts)
+    )
+
+
 def parse_preview_policy(value: object) -> PreviewPolicy:
     """The policy a host sent, or DEFAULT when it sent none or one that does not parse.
 
