@@ -645,11 +645,11 @@ def verify_frontend(
 
     # 4b. No data service called from the browser (ENG-5126): a page that did
     #     showed nothing in the preview and once published.
-    hit = data_service_in_page(html, allowed_hosts=policy.static.connect_hosts)
+    hit = data_service_in_page(html, allowed_hosts=page.connect_hosts)
     if hit:
         errors.append(
             f"A data service is called from the browser: {hit[:80]!r}. The preview and a "
-            f"published page reach {no_host_but(policy.static.connect_hosts)}: gather the data into the page."
+            f"published page reach {no_host_but(page.connect_hosts)}: gather the data into the page."
         )
 
     # 4a. No root-relative path in a `src`/`href` value or a literal `fetch()`

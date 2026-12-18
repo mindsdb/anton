@@ -13,6 +13,8 @@ from anton.core.artifacts.preview_policy import (
     PreviewPolicy,
     host_names,
     no_host_but,
+    parse_preview_policy,
+    preview_policy_of,
 )
 from anton.core.tools.generate_artifact.verifiers import verify_frontend
 
@@ -114,3 +116,65 @@ def test_a_data_host_that_extends_another_is_not_taken_for_it():
     policy = _with_static(connect_hosts=("cdn.x.test", "cdn.x.test.cn"))
     page = "<!doctype html><html><body><script>fetch('https://cdn.x.test.cn/npm/a@1.0.0/f.json')</script></body></html>"
     assert not any("Absolute URL" in e for e in verify_frontend(page, is_fullstack=False, policy=policy).errors)
+
+
+_SENT = {
+    "version": 1,
+    "static": {"script_hosts": [JSDELIVR], "style_hosts": [FONTS], "connect_hosts": [JSDELIVR]},
+    "live_app": {"script_hosts": [JSDELIVR], "style_hosts": [JSDELIVR]},
+}
+
+
+def test_a_policy_the_host_sends_is_read():
+    policy = parse_preview_policy(_SENT)
+    assert policy.static.style_hosts == (FONTS,)
+    assert policy.static.img_hosts == ()
+    assert policy.live_app.connect_hosts == ()
+
+
+@pytest.mark.parametrize("sent", [
+    None,
+    "not an object",
+    {**_SENT, "version": 2},
+    {**_SENT, "version": True},
+    {**_SENT, "static": None},
+    {**_SENT, "static": {"script_hosts": []}},
+    {**_SENT, "live_app": {"script_hosts": "cdn.jsdelivr.net"}},
+    {**_SENT, "static": {"script_hosts": ["*.example.test"]}},
+    {**_SENT, "static": {"script_hosts": ["CDN.example.test"]}},
+    {**_SENT, "static": {"script_hosts": ["cdn.example.test:443"]}},
+    {**_SENT, "static": {"script_hosts": ["https://cdn.example.test"]}},
+    {**_SENT, "static": {"script_hosts": ["cdn.example.test'</script>"]}},
+    {**_SENT, "static": {"script_hosts": ["localhost"]}},
+    {**_SENT, "static": {"script_hosts": [JSDELIVR], "img_hosts": [f"h{i}.example.test" for i in range(17)]}},
+])
+def test_no_policy_or_one_that_does_not_parse_gives_the_default(sent):
+    assert parse_preview_policy(sent) is DEFAULT
+
+
+def test_a_session_without_a_policy_uses_the_default():
+    class Session:
+        preview_policy = parse_preview_policy(_SENT)
+
+    assert preview_policy_of(object()) is DEFAULT
+    assert preview_policy_of(Session()).static.style_hosts == (FONTS,)
+
+
+@pytest.mark.parametrize("url", [
+    "https://cdn.jsdelivr.net.evil.test/api/v1/prices",
+    "https://cdn.jsdelivr.net@evil.test/api/v1/prices",
+    "https://evil.test\\@cdn.jsdelivr.net/api/v1/prices",
+    "http://cdn.jsdelivr.net/api/v1/prices",
+])
+def test_a_data_service_that_only_starts_like_an_allowed_host_is_caught(url):
+    from anton.core.artifacts.live_data_guidance import data_service_in_page
+
+    assert data_service_in_page(f"<script>fetch('{url}')</script>") == url
+
+
+def test_a_session_keeps_the_policy_its_host_set_and_the_default_otherwise(make_session):
+    policy = parse_preview_policy(_SENT)
+
+    assert make_session(preview_policy=policy).preview_policy is policy
+    assert make_session().preview_policy is DEFAULT
+    assert make_session(preview_policy=_SENT).preview_policy is DEFAULT

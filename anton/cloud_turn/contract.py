@@ -184,6 +184,9 @@ web_search(): the organization has zero data retention.
 A request with `ui_locale` (a tag in `anton.core.llm.ui_locale.UI_LOCALE_NAMES`:
 en, es, pt-BR, de, fr, it, ja, ko, zh-CN) tells the agent which
 language the user's app is set to (ENG-4149); absent or unsupported adds nothing.
+A request with `preview_policy` ({"version": 1, "static": {...}, "live_app":
+{...}}, host lists per resource type) sets the hosts a web artifact may load
+from; absent or malformed keeps the built-in jsDelivr policy.
 A request with `brand` (an object: name, accent, background_light,
 background_dark, font, radius, logo_data_uri, guidelines, house_style,
 allowed_styles; all optional) builds artifacts in the organization's brand and
@@ -234,6 +237,7 @@ from dataclasses import dataclass, field
 
 from pydantic import BaseModel, ConfigDict
 
+from anton.core.artifacts.preview_policy import DEFAULT as DEFAULT_PREVIEW_POLICY, PreviewPolicy, parse_preview_policy
 from anton.core.browser.config import BrowserConfig
 from anton.core.tools.skill_format import validate_name
 
@@ -1052,6 +1056,11 @@ class TurnRequestV1:
     #: `true` turns it on: without a host that answers, every artifact edit
     #: would wait out the check's timeout for nothing.
     preview_checks: bool = False
+    #: The hosts a web artifact may load from, which cowork-server owns:
+    #: {"version": 1, "static": {...}, "live_app": {...}}, read by
+    #: `parse_preview_policy`. Absent, malformed or another version keeps the
+    #: built-in default, never a looser one.
+    preview_policy: PreviewPolicy = DEFAULT_PREVIEW_POLICY
     #: Per-engine connector data cowork-server resolved for this turn:
     #: {engine: {"usage_notes": str}}. Rendered only for engines the turn's
     #: vault connects and, apart and as data, for the connector ids of the
@@ -1133,6 +1142,7 @@ class TurnRequestV1:
             ui_locale=d.get("ui_locale") if isinstance(d.get("ui_locale"), str) else None,
             brand=d.get("brand") if isinstance(d.get("brand"), dict) else None,
             preview_checks=d.get("preview_checks") is True,
+            preview_policy=parse_preview_policy(d.get("preview_policy")),
             # Same defensive isinstance check as oauth/trace.
             connectors=(
                 d.get("connectors") if isinstance(d.get("connectors"), dict) else None
