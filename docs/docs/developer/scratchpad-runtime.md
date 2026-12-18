@@ -90,8 +90,8 @@ under `<workspace>/.anton/scratchpad-venvs/<name>/` (falling back to
   The variable holds the text before scrubbing, so the output of a cell that
   names it is also checked for parts of saved secrets a slice cut in two, and
   so are its stderr, logs, error text and any output recovered after a timeout.
-  `format_cell_result` passes stdout on as it is: a long one-line JSON
-  below the limit reaches the model whole.
+  This cut is the only limit on stdout: `format_cell_result` passes it on
+  unchanged.
 - **Timeouts**: `compute_timeouts(estimated_seconds)` derives a total timeout
   (roughly 2x the LLM's `estimated_execution_time_seconds`) and an inactivity
   timeout (default 30s, extended by `progress()` calls). On timeout the whole
