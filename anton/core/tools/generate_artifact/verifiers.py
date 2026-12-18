@@ -972,10 +972,10 @@ def verify_frontend_live(
     app directory, not the cwd.
     """
     hosts = policy.static.hosts
-    policy = read_policy if read_policy is not None else cell_sandbox
+    read = read_policy if read_policy is not None else cell_sandbox
     if render_check.configured_url() is not None:
         outcome = render_check.check_file(
-            entry.resolve(), cell_sandbox=policy,
+            entry.resolve(), cell_sandbox=read,
             screenshot=screenshot, previous_html=previous_html,
         )
         if outcome.status == "unverified":
@@ -989,7 +989,7 @@ def verify_frontend_live(
             status="passed" if verdict.ok else "failed", verdict=verdict, screenshot=outcome.screenshot,
             coverage=outcome.coverage, views=tuple(outcome.views), comparison=outcome.comparison,
         )
-    findings = lint_html(entry.absolute(), cell_sandbox=policy, hosts=hosts)
+    findings = lint_html(entry.absolute(), cell_sandbox=read, hosts=hosts)
     if findings is None:
         return BrowserCheck(
             status="unverified", reason=browser_check_skip_reason(sandboxed=cell_sandbox is not None)
