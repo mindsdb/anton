@@ -4,7 +4,7 @@ This contract is shared by **mindsdb/anton**, **mindsdb/cowork-server** and **mi
 
 If you change a shape here, change it in all three repos. The fixtures under `computer-contract/` are byte-identical in every repo, and each repo's tests load them.
 
-**v1.7, terminals (ENG-5770, additive, bridge version stays `1`):** a terminal's output is the one field value a read carries. For a terminal app alone (macOS: Terminal, iTerm2, Warp, kitty, WezTerm, Alacritty, Ghostty; Windows: Windows Terminal, the console host and OpenConsole), the element table lists its output area as one read-only element with `role: "terminal"`, `name: "Terminal output"` and its last line as `value`, and `text: true` puts its last lines first in `elements.text`, each with `path: "terminal"` (at most 80 lines and 4000 characters, the newest kept; `cut` is `true` when the buffer holds more). The lines end where the view does, so a terminal scrolled back reads what it shows. Secret-shaped values in them (`NAME_KEY=…`, `token: …`, `--password …`, `Bearer …`, `sk-…`, `ghp_…`, `AKIA…`, a long mixed-case key) read `[redacted]`: the desktop masks them before the answer leaves it. `el_press`, `el_focus` and `el_type` on it fail with `element_disabled`. Every other field's value stays unread. See `observe-terminal.json`.
+**v1.7, terminals and running apps (ENG-5770, additive, bridge version stays `1`):** the helper request `windows` adds `running`, and its `frontmost` is the app in front as it is now (see `windows` below). A terminal's output is the one field value a read carries. For a terminal app alone (macOS: Terminal, iTerm2, Warp, kitty, WezTerm, Alacritty, Ghostty; Windows: Windows Terminal, the console host and OpenConsole), the element table lists its output area as one read-only element with `role: "terminal"`, `name: "Terminal output"` and its last line as `value`, and `text: true` puts its last lines first in `elements.text`, each with `path: "terminal"` (at most 80 lines and 4000 characters, the newest kept; `cut` is `true` when the buffer holds more). The lines end where the view does, so a terminal scrolled back reads what it shows. Secret-shaped values in them (`NAME_KEY=…`, `token: …`, `--password …`, `Bearer …`, `sk-…`, `ghp_…`, `AKIA…`, a long mixed-case key) read `[redacted]`: the desktop masks them before the answer leaves it. `el_press`, `el_focus` and `el_type` on it fail with `element_disabled`. Every other field's value stays unread. See `observe-terminal.json`.
 
 **v1.6, Windows (ENG-5822, additive, bridge version stays `1`; nothing changes on a Mac):** the desktop registers `"platform": "win32"` when its helper is the Windows one (native/computer-helper-windows, UI Automation). Everything below holds on both, except the key names, which are per OS (see `press`): on Windows the desktop and the helper press a stray `cmd` as Ctrl, drop `fn`, and refuse Ctrl+Shift+Esc, Ctrl+Alt+Delete and Win+L on top of the list below. `bundle` on Windows is the app's lowercased .exe file name (`chrome.exe`; `explorer.exe` is the desktop, the taskbar and File Explorer). On Windows `permissions.screen` and `permissions.accessibility` are always `true` (Windows asks for neither), and an app running as administrator can't be read or acted on. `/act` fails with `permission_missing` and the helper's message says so. A read of it carries `elements.blocked: "elevated"`. A frame held because such an app is in front has `frames_held.reason: "elevated"` (v1.6; Windows only). Global coordinates are the helper's own: Quartz points on a Mac, physical pixels on Windows; `/act` maps frame pixels with the frame's own `geometry` either way.
 
@@ -219,10 +219,13 @@ Not a bridge route: Electron main asks its helper directly, to describe the pers
 ```json
 → {"frontmost": {"app": "Slack", "bundle": "com.tinyspeck.slackmacgap", "pid": 812, "own": false},
    "pointer": {"x": 640.0, "y": 410.0},
-   "windows": [{"pid": 812, "app": "Slack", "title": "general", "own": false, "x": 0.0, "y": 25.0, "width": 1200.0, "height": 800.0}]}
+   "windows": [{"pid": 812, "app": "Slack", "title": "general", "own": false, "x": 0.0, "y": 25.0, "width": 1200.0, "height": 800.0}],
+   "running": [{"app": "Slack", "bundle": "com.tinyspeck.slackmacgap", "pid": 812, "hidden": false},
+               {"app": "Notes", "bundle": "com.apple.Notes", "pid": 901, "hidden": false}]}
 ```
 
-- `frontmost`: the frontmost app, Cowork included (`own`: one of the helper's owner apps).
+- `frontmost`: the frontmost app, Cowork included (`own`: one of the helper's owner apps). As it is now (v1.7): on a Mac the app Accessibility says has focus, else the owner of the topmost normal window, else NSWorkspace's frontmost app, which lags an activation by up to seconds; on Windows the foreground window's app. Every read of the front app (`observe`, the front check before an act) uses the same answer.
+- `running` (v1.7): every regular app that runs, wherever its windows are (another Space or virtual desktop, full screen, minimised, hidden), each once, the front one first, then those with a window in `windows`, then the rest. Never one of the helper's owner apps. On a Mac, the regular apps NSWorkspace lists and the owners of normal windows on any Space; on Windows, the apps with a top-level window of their own, cloaked or minimised included. `hidden` is always `false` on Windows. A helper before v1.7 leaves it out.
 - `windows`: the normal windows on screen, front to back, in global points: layer 0, not transparent, at least 50 pt each way. A minimised window, or one on another Space, isn't listed. `title` is empty without Screen Recording.
 - `pointer`: the mouse, in global points.
 
@@ -322,6 +325,7 @@ A confirm goes to the bridge's `/confirm`, so the widget pill shows it. A "no" s
 - `observe-elements-only.json`: a sample `/observe` response to `{"frame": false}` (contract v1.1).
 - `observe-window.json`: a sample `/observe` response to `{"window": true, "elements": false}` (contract v1.1).
 - `observe-terminal.json`: a sample `/observe` response to `{"frame": false, "text": true}` on a terminal (contract v1.7): its output element and its last lines, one masked.
+- `windows.json`: a sample answer to the helper request `windows` (contract v1.7): the one app on this Space, and the apps that run on others in `running`.
 - `act-request.json` and `act-response.json`
 - `confirm-request.json` and `confirm-response.json`
 - `healthz.json`
