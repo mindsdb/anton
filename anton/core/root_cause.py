@@ -380,6 +380,9 @@ _SENTINEL_REASONS = {
     # came back. Only the user can change that, but the cause is
     # not certain, so it does not trip.
     "computer_permission_missing": (TIER_UNCLASSIFIED, "unclassified"),
+    # The app couldn't be brought to the front before a pointer or key action
+    # (another window holds the foreground): the agent tries opening it or asks.
+    "computer_not_front": (TIER_UNCLASSIFIED, "unclassified"),
     "computer_no_screen": (TIER_UNCLASSIFIED, "unclassified"),
     # Any other error the bridge reported; its code doesn't say whose fault.
     "computer_error": (TIER_UNCLASSIFIED, "unclassified"),

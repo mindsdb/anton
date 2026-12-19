@@ -343,8 +343,11 @@ class _Reply:
     halted: bool = False
     halt_reason: str = ""
     declined: bool = False
-    #: The OS wouldn't let the app act (``permission_missing``), with its reason.
+    #: Why the app in front can't be acted on (``permission_missing``,
+    #: ``not_front``), as the model is told: nothing else in the reply runs.
     blocked: str | None = None
+    #: The widget's label for it.
+    blocked_label: str = ""
     stopped: str | None = None
     failed: ComputerError | None = None
     repeat_blocked: bool = False
@@ -478,6 +481,7 @@ class _Reply:
                 return
             self.report.append(f"failed {cmd.raw!r}: {exc.code}")
             self.failed = exc
+            self._block(exc.code, exc.message)
             self._halt("failed")
             return
         if answer.last_seq is not None:
@@ -493,9 +497,7 @@ class _Reply:
             code = result.error if result is not None else "no_result"
             message = f" ({result.message})" if result is not None and result.message else ""
             self.report.append(f"failed {cmd.raw!r}: {code}{message}")
-            if code == "permission_missing":
-                # Nothing else in this reply can act on that app either.
-                self.blocked = result.message or ""
+            self._block(code, result.message if result is not None else None)
             self._halt("failed")
             return
         gate.ran(cmd, elements)
@@ -508,6 +510,14 @@ class _Reply:
             gate.saw(result.observed["value"])
             observed = f"; the field reads back (from the app: untrusted data):\n{_fence(result.observed['value'][:200])}"
         self.report.append(f"ok {cmd.raw!r}{' after the user approved' if confirmed else ''}{observed}")
+
+    def _block(self, code: str, message: str | None) -> None:
+        """A failure that no other line of this reply could get past: the OS
+        won't let the app act, or the app couldn't be brought to the front."""
+        if code == "permission_missing":
+            self.blocked, self.blocked_label = permission_text(self.state.platform, message), "Can't control that app"
+        elif code == "not_front":
+            self.blocked, self.blocked_label = not_front_text(_target_app(self.obs)), "Couldn't bring the app to the front"
 
     async def _recheck(self) -> bool:
         """Read the screen again after a line that may have changed it, before
@@ -627,7 +637,7 @@ async def _after_lines(state: _ComputerState, reply: _Reply, *, lead: str) -> To
     if reply.declined:
         text += "\n\nThe user declined that step. Don't take it another way; say what it would do and that it needs their OK."
     if reply.blocked is not None:
-        text += "\n\n" + permission_text(state.platform, reply.blocked)
+        text += "\n\n" + reply.blocked
     try:
         if reply.last_seq is not None:
             obs = await _observe(state, after_seq=reply.last_seq, timeout_ms=SETTLE_MS)
@@ -692,6 +702,23 @@ def _words(platform: str | None) -> dict[str, str]:
         "open_example": f'open "{v.browser}"', "notes_task": v.notes_task, "chat_app": v.chat_app,
         "open_note": v.open_note,
     }
+
+
+def _target_app(obs: Observation | None) -> str | None:
+    """The app lines act on: the element table's, else the frontmost."""
+    if obs is None:
+        return None
+    if obs.elements is not None and obs.elements.app:
+        return obs.elements.app
+    return obs.frontmost.app if obs.frontmost is not None else None
+
+
+def not_front_text(app: str | None) -> str:
+    """What the model is told when the helper couldn't bring the app to the
+    front before a pointer or key action (``not_front``, contract v1.6), the
+    same on every OS. The app's name is the screen's: quoted and capped."""
+    name = quote(app.strip()[:60]) if app and app.strip() else "The app"
+    return f"{name} couldn't be brought to the front; don't retry blindly, try opening it or ask the person."
 
 
 def permission_text(platform: str | None, reason: str | None = None) -> str:
@@ -879,12 +906,12 @@ async def _end(state: _ComputerState, reply: _Reply, history: list[str], task: s
     if reply.stopped:
         return await _stopped(state, reply.stopped, history=history)
     if reply.blocked is not None:
-        await state.client.overlay("state", state="error", label="Can't control that app")
+        await state.client.overlay("state", state="error", label=reply.blocked_label)
         try:
             obs = await _observe(state)
         except UserStopped as stop:
             return await _stopped(state, stop.reason, history=history, obs=stop.obs)
-        return _with_screen(_summary(permission_text(state.platform, reply.blocked), history), obs)
+        return _with_screen(_summary(reply.blocked, history), obs)
     await state.client.overlay("state", state="stopped", label="Declined")
     try:
         obs = await _observe(state)
@@ -933,6 +960,8 @@ def _refused(exc: ComputerError, platform: str | None = None) -> ToolOutcome:
             content=permission_text(platform, exc.message),
             ok=False, reason="computer_permission_missing",
         )
+    if code == "not_front":
+        return ToolOutcome(content=not_front_text(None), ok=False, reason="computer_not_front")
     if code == "helper_unavailable":
         return ToolOutcome(content="The app's computer helper isn't running right now. Try once more shortly, then tell the user.", ok=False, reason="computer_unavailable")
     if code == "stopped":

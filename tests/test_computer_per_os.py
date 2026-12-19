@@ -642,3 +642,78 @@ def test_delete_after_opening_a_folder_asks_like_alt_f4():
     assert v is not None and v.reason.startswith("deletes") and v.always
     g.observed("notepad.exe")  # the screen settled on Notepad: Delete is editing again
     assert g.shortcut_check({"forwarddelete"}) is None
+
+
+# ── not_front (contract v1.6): the app couldn't be brought to the front ────
+
+
+def _not_front_per_command(bridge):
+    def answer(body):
+        return {"ok": True, "results": [{"i": 0, "ok": False, "error": "not_front",
+                                         "message": "Safari couldn't be brought to the front."}],
+                "stopped": None, "last_seq": bridge.seq}
+
+    bridge.act_answer = answer
+
+
+def _not_front_request(bridge):
+    handler = bridge.handler
+
+    def refuse(request):
+        if request.url.path == "/act":
+            return httpx.Response(409, json={"ok": False, "error": "not_front", "message": "not in front"})
+        return handler(request)
+
+    return refuse
+
+
+def _text(out):
+    return "\n".join(b["text"] for b in out.content if b["type"] == "text") if isinstance(out.content, list) else out.content
+
+
+def test_the_not_front_wording_is_one_template():
+    assert computer_tool.not_front_text("Notepad") == (
+        "\"Notepad\" couldn't be brought to the front; don't retry blindly, try opening it or ask the person."
+    )
+    assert computer_tool.not_front_text(None).startswith("The app couldn't be brought to the front")
+
+
+@pytest.mark.parametrize("platform", [None, "darwin", "win32"])
+def test_act_stops_at_not_front_and_names_the_app(platform):
+    session, bridge = _win_session()
+    session._computer_state.platform = platform
+    session._computer_state.gate = Gate(None, platform=platform, confirmations=False)
+    _run(session, action="observe")
+    _not_front_per_command(bridge)
+    out = _run(session, action="act", lines="press tab\npress tab")
+    text = _text(out)
+    app = json.loads((Path(__file__).parent / "fixtures" / "computer-contract" / "observe.json").read_text())["elements"]["app"]
+    assert f"\"{app}\" couldn't be brought to the front; don't retry blindly, try opening it or ask the person." in text
+    assert len(bridge.acts()) == 1  # the rest of the reply didn't run
+
+
+@pytest.mark.parametrize("platform", [None, "win32"])
+def test_do_ends_at_not_front(platform):
+    from tests.test_computer_tool import FakeLLM
+
+    llm = FakeLLM(["press tab\n", 'done "ok"\n'])
+    session, bridge = _win_session(llm)
+    session._computer_state.platform = platform
+    session._computer_state.gate = Gate(None, platform=platform, confirmations=False)
+    _not_front_per_command(bridge)
+    out = _run(session, action="do", task="move to the next field")
+    assert "couldn't be brought to the front; don't retry blindly" in _text(out)
+    assert len(llm.calls) == 1
+    assert {"op": "state", "state": "error", "label": "Couldn't bring the app to the front"} in bridge.paths("/overlay")
+
+
+def test_a_not_front_answer_for_the_whole_act_stops_it_too():
+    session, bridge = _win_session()
+    session._computer_state.gate = Gate(None, platform="win32", confirmations=False)
+    _run(session, action="observe")
+    session._computer_state.client = ComputerClient(
+        url=URL, key=KEY, http=httpx.AsyncClient(transport=httpx.MockTransport(_not_front_request(bridge))),
+    )
+    out = _run(session, action="act", lines="press tab\npress tab")
+    assert "couldn't be brought to the front; don't retry blindly" in _text(out)
+    assert computer_tool._refused(ComputerError(409, "not_front", "x")).reason == "computer_not_front"
