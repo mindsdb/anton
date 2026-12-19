@@ -139,26 +139,38 @@ _REMOTE_SCRIPT = (
 # Windows' own (cmd.exe and PowerShell), denied on every OS: a Mac shell
 # never runs them, so they cost nothing there. Formatting or partitioning a
 # disk, recursive quiet deletes (del /s /q, rd /s, Remove-Item -Recurse
-# -Force in any order or abbreviation), running a download (iwr | iex,
-# Invoke-Expression of a web request, a DownloadString), deleting machine
-# registry keys, boot configuration, wiping free space, deleting shadow
-# copies, opening the execution policy, and a scheduled task that fetches
-# or runs a remote payload.
+# -Force, in any order, abbreviation or spacing, also piped from gci), running
+# a download (iwr | iex, Invoke-Expression of a web request, a
+# DownloadString, a scriptblock made from one, a script or program saved
+# with -OutFile, certutil -urlcache), an encoded command (powershell -enc),
+# deleting machine registry keys, boot configuration, wiping free space,
+# deleting shadow copies, opening the execution policy, and a scheduled task
+# that fetches or runs a remote payload. Outside a terminal or the Run
+# dialog they count only on a line shaped like a command
+# (``windows_command_line``), so prose about them can still be typed.
 _PS_FETCH = (
     r"(?:\b(?:iwr|irm|curl|wget|invoke-webrequest|invoke-restmethod|start-bitstransfer)\b"
     r"|\.download(?:string|data|file)\b|\bnet\.webclient\b|\bbitsadmin\b|\bcertutil\b[^\r\n]*-urlcache)"
 )
 _PS_RUN = r"(?:\biex\b|\binvoke-expression\b)"
 _REMOVE_ITEM = r"\b(?:remove-item|ri|rmdir|rd|del|erase|rm)\b"
+#: PowerShell's -Recurse and -Force, however abbreviated.
+_PS_RECURSE = r"\s-r(?:e(?:c(?:u(?:r(?:s(?:e)?)?)?)?)?)?\b"
+_PS_FORCE = r"\s-fo(?:r(?:c(?:e)?)?)?\b"
+_RUNNABLE = r"\.(?:ps1|psm1|bat|cmd|exe|msi|vbs|vbe|js|jse|wsf|hta|scr|dll)\b"
 _WINDOWS_DENY = (
     r"(?<![\w-])format(?:\.com)?\s+[a-z]:"
     r"|\bdiskpart\b"
-    r"|\b(?:del|erase)\b[^\r\n;&|]*\s/s\b[^\r\n;&|]*\s/q\b|\b(?:del|erase)\b[^\r\n;&|]*\s/q\b[^\r\n;&|]*\s/s\b"
-    r"|\b(?:rd|rmdir)\b[^\r\n;&|]*\s/s\b"
-    rf"|{_REMOVE_ITEM}[^\r\n;&|]*\s-r(?:e(?:c(?:u(?:r(?:s(?:e)?)?)?)?)?)?\b[^\r\n;&|]*\s-fo(?:r(?:c(?:e)?)?)?\b"
-    rf"|{_REMOVE_ITEM}[^\r\n;&|]*\s-fo(?:r(?:c(?:e)?)?)?\b[^\r\n;&|]*\s-r(?:e(?:c(?:u(?:r(?:s(?:e)?)?)?)?)?)?\b"
+    r"|\b(?:del|erase)\b(?=[^\r\n;&|]*/s\b)(?=[^\r\n;&|]*/q\b)"
+    r"|\b(?:rd|rmdir)\b(?=[^\r\n;&|]*/s\b)"
+    rf"|{_REMOVE_ITEM}(?=[^\r\n;&|]*{_PS_RECURSE})(?=[^\r\n;&|]*{_PS_FORCE})"
+    rf"|\b(?:gci|get-childitem|ls|dir)\b(?=[^\r\n]*(?:{_PS_RECURSE}|\s/s\b))[^\r\n]*\|[^\r\n]*\b(?:remove-item|ri|rm|del|erase)\b"
     rf"|{_PS_FETCH}[^\r\n]*\|\s*(?:{_PS_RUN}|{_PS})"
     rf"|{_PS_RUN}[^\r\n]*{_PS_FETCH}"
+    rf"|\[scriptblock\]\s*::\s*create\b[^\r\n]*{_PS_FETCH}|{_PS_FETCH}[^\r\n]*\[scriptblock\]\s*::\s*create\b"
+    rf"|{_PS_FETCH}[^\r\n]*\s-{{1,2}}(?:o(?:ut(?:f(?:ile)?|put)?)?|destination)\s+['\"]?[^\s'\";|&]*{_RUNNABLE}"
+    r"|\bcertutil\b[^\r\n]*-urlcache"
+    rf"|{_PS}[^\r\n;&|]*\s-e(?:c|n(?:c(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)?)?)?)?)?)?)?\b"
     r"|\breg(?:\.exe)?\s+delete\s+[\"']?(?:hklm|hkey_local_machine)"
     r"|\bremove-item\b[^\r\n;&|]*\b(?:hklm|hkey_local_machine):"
     r"|\bbcdedit\b"
@@ -168,9 +180,10 @@ _WINDOWS_DENY = (
     rf"|\bschtasks\b[^\r\n]*\s/create\b[^\r\n]*(?:https?://|(?<![\w:])\\|{_PS_FETCH}|-enc(?:odedcommand)?\b)"
     r"|\bclear-disk\b|\bformat-volume\b|\binitialize-disk\b"
 )
+WINDOWS_DENY_TEXT = re.compile(_WINDOWS_DENY, re.I | re.M)
 DENY_TEXT = re.compile(
     r"(rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|\bsudo\b|\bmkfs\b|\bdd\s+if=|:\(\)\s*\{|"
-    rf"{_REMOTE_SCRIPT}|\bdiskutil\s+erase|csrutil\s+disable|{_WINDOWS_DENY})",
+    rf"{_REMOTE_SCRIPT}|\bdiskutil\s+erase|csrutil\s+disable)",
     re.I | re.M,
 )
 
@@ -237,6 +250,8 @@ def ansi_c_spells_command(text: str) -> bool:
     return False
 
 
+#: Dashes PowerShell reads as "-" before a parameter.
+_DASHES = str.maketrans({ch: "-" for ch in "\u2010\u2011\u2012\u2013\u2014\u2015\u2212"})
 #: Readings joined so a rule never spans two of them.
 _READINGS_SEP = "\n;\n"
 _CONTINUATION = re.compile(rf"\\[{_BREAKS}]")
@@ -247,9 +262,10 @@ def normalize_for_deny(text: str) -> str:
     out and compatibility forms folded, lookalike letters as Latin, ${IFS}
     as a space, a backslash before a line break joining the lines, $'...'
     decoded, quotes inside a word dropped (ba''sh, 'sh') and a backslash
-    before a letter dropped (s\\udo). The typed text itself is unchanged;
-    another reading can only add a deny."""
-    base = normalize(text)
+    before a letter dropped (s\\udo), and Unicode dashes as "-" (a
+    PowerShell parameter takes –Recurse as -Recurse). The typed text itself
+    is unchanged; another reading can only add a deny."""
+    base = normalize(text).translate(_DASHES)
     out = []
     for reading in dict.fromkeys((base, base.translate(_LOOKALIKES))):
         r = re.sub(r"\$\{IFS\}|\$IFS", " ", reading)
@@ -340,7 +356,6 @@ def script_runner_bundle(bundle: str | None) -> bool:
 
 
 FOCUS_KEYS = {"return", "space"}
-MODIFIER_KEYS = {"cmd", "ctrl", "alt", "shift", "fn", "win"}
 
 # Windows' shortcuts (ENG-5822), in the same categories as a Mac's above.
 #: Ctrl+Alt+Delete (the security screen), Ctrl+Shift+Esc (Task Manager, the
@@ -395,6 +410,14 @@ class ChordRules:
     line_unknowable: tuple[set[str], ...] = ()
     #: A press holding these keys pastes, whatever else it holds.
     paste: tuple[set[str], ...] = ()
+    #: Shortcuts that open a box which runs what is typed (Windows' Win+R):
+    #: until it closes, it counts as a terminal.
+    run_prompt: list[set[str]] = field(default_factory=list)
+    #: Dialogs (by title, lowercase) whose field runs what is typed: a terminal too.
+    run_dialogs: frozenset[str] = frozenset()
+    #: Return on a line that reads like a command (``windows_command_line``)
+    #: always asks, wherever it is typed.
+    command_line_return: bool = False
 
 # ── tier 3: risky names ────────────────────────────────────────────────────
 
@@ -710,14 +733,42 @@ def _rm_destroys(args: str) -> bool:
     return recursive and (force or roots)
 
 
-def destroys(text: str) -> bool:
+#: Windows' removes (PowerShell's and cmd.exe's) and their arguments up to the command's end.
+_WIN_REMOVE = re.compile(r"(?<![\w.-])(?:remove-item|ri|del|erase|rd|rmdir)(?=\s)([^;&|\n)`]*)", re.I)
+
+
+def _win_remove_destroys(args: str) -> bool:
+    """A Windows remove that is recursive (-Recurse however abbreviated, /s)
+    and forced (-Force, /q) or aimed at a drive, a system folder or the profile."""
+    recursive = bool(re.search(r"(?:^|\s)-r(?:e(?:c(?:u(?:r(?:s(?:e)?)?)?)?)?)?(?=\s|$)|/s\b", args, re.I))
+    force = bool(re.search(r"(?:^|\s)-fo(?:r(?:c(?:e)?)?)?(?=\s|$)|/q\b", args, re.I))
+    roots = any(_RM_ROOTS.search(word) for word in args.split() if not word.startswith(("-", "/")))
+    return recursive and (force or roots)
+
+
+def windows_destroys(line: str) -> bool:
+    """Windows' destructive commands (``_WINDOWS_DENY``) and recursive removes of a root."""
+    if WINDOWS_DENY_TEXT.search(line):
+        return True
+    return any(_win_remove_destroys(m.group(1)) for m in _WIN_REMOVE.finditer(line))
+
+
+def destroys(text: str, *, strict: bool = True) -> bool:
     """Shell or script text that deletes in bulk or wipes a disk, read the
     ways ``normalize_for_deny`` reads it: rm with -r and -f however the
     flags are split, ordered or spelled (-r -f, -Rf, --recursive --force),
     rm -r of a home or system folder, find -delete, shutil.rmtree, removes
-    in a loop, and writes to a raw disk."""
+    in a loop, and writes to a raw disk; and Windows' own (``windows_destroys``).
+    ``strict`` off (outside a terminal or the Run dialog), Windows' count
+    only on a line shaped like a command (``windows_command_line``)."""
     for reading in normalize_for_deny(text).split(_READINGS_SEP):
         if DENY_TEXT.search(reading):
+            return True
+        if strict and windows_destroys(reading):
+            return True
+        if not strict and any(
+            windows_command_line(line) and windows_destroys(line) for line in re.split(f"[{_BREAKS}]", reading)
+        ):
             return True
         if any(_rm_destroys(m.group(1)) for m in _RM.finditer(reading)):
             return True
@@ -799,6 +850,47 @@ def shell_like(line: str) -> bool:
     if first.rsplit("/", 1)[-1] in _SHELL_WORDS or first.startswith(("/", "./", "../", "~/")):
         return True
     return any(re.match(r"^(?:--?[A-Za-z]|/|~/|\./|\.\./)", w) for w in words[1:3])
+
+
+#: Commands a line typed on Windows starts with when it runs something:
+#: cmd.exe's and PowerShell's, and the programs they start.
+_WIN_COMMAND_WORDS = frozenset({
+    "cmd", "powershell", "pwsh", "wsl", "bash", "sh", "del", "erase", "rd", "rmdir", "rm", "ri", "format", "diskpart",
+    "reg", "regedit", "bcdedit", "cipher", "vssadmin", "wmic", "schtasks", "iwr", "irm", "iex", "curl", "wget",
+    "certutil", "bitsadmin", "msiexec", "mshta", "rundll32", "regsvr32", "cscript", "wscript", "taskkill",
+    "netsh", "shutdown", "gci", "dir", "ls", "robocopy", "xcopy", "takeown", "icacls", "attrib", "sudo",
+    "python", "python3", "py", "node", "npm", "npx", "pip", "git", "winget", "choco", "scoop",
+})
+#: PowerShell's verbs that run, change or remove things.
+_WIN_VERB = re.compile(
+    r"^(?:invoke|remove|set|start|stop|new|clear|format|initialize|add|install|uninstall|disable|enable|"
+    r"register|unregister|restart|move|copy|rename|get)-[a-z]", re.I,
+)
+
+
+#: A call (``& "x"``), a dot-source or relative script (``. x``, ``.\\x``), a
+#: variable set or read from the environment, a static call (``[IO.File]::``),
+#: a ``%VAR%`` or a drive path.
+_WIN_COMMAND_START = re.compile(
+    r"&\s*[('\"\w$]|\.(?:\s+\S|[\\/]\S)|\$(?:env:|[a-z_]\w*\s*=)|\[[a-z][\w.]*\]\s*::|%[a-z_]\w*%|[a-z]:[\\/]", re.I,
+)
+
+
+def windows_command_line(line: str) -> bool:
+    """A line that reads like a cmd.exe or PowerShell command: it starts
+    (after a prompt such as ``PS C:\\>``) with a command word, a PowerShell
+    verb, a call (``&``, ``.``), a variable, a type, or a path or variable
+    in ``%…%`` or ``$env:``. Prose that merely starts with a dot or a
+    bracket ("...ok", "(sorry)") doesn't count."""
+    text = re.sub(r"^\s*(?:PS\s+[^>\r\n]*>|[A-Za-z]:[^>\r\n]*>|>)\s*", "", line).strip()
+    if not text:
+        return False
+    if re.match(_WIN_COMMAND_START, text):
+        return True
+    first = re.split(r"[\s(;|&]", text, maxsplit=1)[0].strip("'\"").lower()
+    first = re.split(r"[\\/]", first)[-1]
+    first = re.sub(r"\.(?:exe|com|bat|cmd)$", "", first)
+    return first in _WIN_COMMAND_WORDS or bool(_WIN_VERB.match(first))
 
 
 def terminal_like(el: Element | None) -> bool:
@@ -975,7 +1067,8 @@ CHORD_RULES = {
         run=WIN32_RUN_COMBOS, safe=WIN32_SAFE_COMBOS, shell_refused=WIN32_SHELL_REFUSED_CHORDS,
         shell_bundles=WIN32_SHELL_BUNDLES, file_delete=WIN32_FILE_DELETE_COMBOS, line_start=({"home"},),
         line_end=({"end"},), step_left=({"left"},), step_right=({"right"},), line_unknowable=_WIN32_LINE_UNKNOWABLE,
-        paste=({"ctrl", "v"},),
+        paste=({"ctrl", "v"},), run_prompt=[{"win", "r"}], run_dialogs=frozenset({"run"}),
+        command_line_return=True,
     ),
 }
 
@@ -1053,6 +1146,9 @@ class Gate:
         #: An ``open`` ran since the last observe: the frontmost app the gate
         #: knows may not be the one in front now.
         self.app_uncertain = False
+        #: A box that runs what is typed (Windows' Run, ``ChordRules.run_prompt``)
+        #: was opened and hasn't closed as far as the gate can tell.
+        self.run_prompt = False
         #: The user's request (``set_request``) and the words read off the
         #: screen (``saw``), for the link taint check.
         self.request: str | None = None
@@ -1085,7 +1181,7 @@ class Gate:
     # -- tiers 1 and 2 --
 
     def text_rules(self, text: str) -> Verdict | None:
-        if destroys(text):
+        if destroys(text, strict=self.in_terminal()):
             return Verdict("deny", "dangerous shell text", always=True)
         if starts_agent(text):
             return Verdict("confirm", "starts another agent", always=True)
@@ -1113,7 +1209,7 @@ class Gate:
     def _deletes(self, keys: set[str]) -> bool:
         if any(c <= keys for c in self.rules.delete):
             return True
-        return any(c <= keys for c in self.rules.file_delete) and (self.bundle or "").lower() in self.rules.shell_bundles
+        return bool(self.rules.file_delete) and any(c <= keys for c in self.rules.file_delete) and self.in_shell()
 
     def combo(self, keys: set[str]) -> Verdict | None:
         """The OS's shortcut rules alone, without the "Ask before" switches."""
@@ -1255,8 +1351,18 @@ class Gate:
             return f"the focused element is {describe_element(self.focus)}, where Return may send", {"send"}
         return "", set()
 
+    def in_run_box(self) -> bool:
+        """The Run box (Win+R) is open, or the focused field sits in it."""
+        if self.run_prompt:
+            return True
+        focus = self.focus if self.focus_known else None
+        if focus is None or not self.rules.run_dialogs:
+            return False
+        titles = (focus.dialog or "", (focus.path or "").split(" > ")[0])
+        return any(t.strip().casefold() in self.rules.run_dialogs for t in titles)
+
     def in_terminal(self) -> bool:
-        if terminal_bundle(self.bundle):
+        if terminal_bundle(self.bundle) or self.in_run_box():
             return True
         focus = self.focus if self.focus_known else None
         if terminal_editor_bundle(self.bundle) and focus is None:
@@ -1275,6 +1381,10 @@ class Gate:
             where = "in an editor with a terminal, on a line that reads like a shell command"
         elif self.app_uncertain:
             where = "while the app in front is uncertain (an app was just opened)"
+        elif self.rules.command_line_return and windows_command_line(
+            self.line.text + (cmd.args["text"] if cmd.verb in TEXT_VERBS else "")
+        ):
+            where = "on a line that reads like a command"
         else:
             return self.address_check(cmd)
         return Verdict("confirm", f"Return runs a command {where}: {self.typed_line_shown()}", always=True)
@@ -1433,6 +1543,15 @@ class Gate:
         """Note what a line that ran (or that the user approved) did to the
         focus, the typed line and the element table."""
         focus_before = self.focus if self.focus_known else None
+        keys = keys_of(cmd)
+        if any(c <= keys for c in self.rules.run_prompt):
+            self.run_prompt = True
+        elif self.run_prompt and (
+            self.enters_line(cmd) or "escape" in keys or "f4" in keys
+            or cmd.verb in ("click", "drag", "el_press", "el_focus", "el_type", "open")
+        ):
+            # Return ran it, Esc or Alt+F4 closed it, or focus moved elsewhere.
+            self.run_prompt = False
         if self.changes_screen(cmd, focus_before):
             self.table_stale = True
         self._follow_line_focus(cmd, elements, focus_before)
