@@ -495,6 +495,9 @@ def test_format_gone_names_what_a_full_read_no_longer_has_up_to_its_limit():
     dropped = {**HOTELS, "elements": [e for e in HOTELS["elements"] if e["id"] not in (2, 3)]}
     gone = format_gone(model(HOTELS), model(dropped), limit=1)
     assert gone == 'Gone since the last page you read (their numbers no longer work):\n[2] link "Hotel Sol"\nand 1 more'
+    # A result's long name is cut, and its context left out.
+    long_name = {**HOTELS, "elements": [{"id": 9, "role": "link", "name": "x" * 200, "context": "Results"}]}
+    assert format_gone(model(long_name), model(HOTELS)).endswith(f'\n[9] link "{"x" * 59}…"')
     assert format_gone(model(HOTELS), model(HOTELS)) is None
     cut = format_gone(model(HOTELS), model({**dropped, "truncated": True}))
     assert cut.startswith("No longer listed since the last page you read (their numbers may no longer work):")
@@ -715,6 +718,17 @@ def test_format_diff_reports_what_went_from_the_detailed_zone_when_the_new_page_
     assert diff is not None
     assert "Removed:" in diff and '[100] option "Option 0"' in diff
     assert "No element changed" not in diff
+
+
+def test_format_gone_counts_what_the_model_read_around_the_screen_too():
+    on_screen = [{"id": n, "role": "button", "name": f"Button {n}"} for n in range(1, 7)]
+    near = [{"id": 100 + n, "role": "option", "name": f"Option {n}", "offscreen": True, "y": VIEWPORT + 100 + 10 * n} for n in range(3)]
+    before = {"url": "https://x.example/", "title": "X", "elements": [*on_screen, *near], "scroll": {"y": 0, "height": 3000, "viewport": VIEWPORT}}
+    assert '[100] option "Option 0"' in format_gone(model(before), model({**before, "elements": on_screen}))
+    # A control numbered in the "Below" summary.
+    results = results_page()
+    without = {**results, "elements": [el for el in results["elements"] if el["id"] != 246]}
+    assert '[246] checkbox "Превосходно: 9+: 2117 вариантов жилья"' in format_gone(model(results), model(without))
 
 
 def test_format_diff_names_a_summary_section_whose_control_changed():
