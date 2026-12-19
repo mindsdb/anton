@@ -493,3 +493,25 @@ async def test_two_notion_workspaces_with_long_names_both_stay_callable(monkeypa
     outcome = await fetch_def.handler(None, {"id": "abc"})
     assert (outcome.ok, outcome.content) == (True, "page abc")
     await wiring.close_mcp_sessions(sessions)
+
+
+async def test_sync_discover_mcp_tools_detaches_and_reopens_on_live_loop(monkeypatch):
+    import asyncio
+
+    server = MCPServer(name="sync-wrap-stub")
+
+    @server.tool()
+    def add(a: int, b: int) -> str:
+        return str(a + b)
+
+    vault = FakeDataVault({("hubspot", "acme"): {"_method": "mcp", "_access_mode": "write", "access_token": "tok"}})
+    monkeypatch.setattr(wiring, "McpSession", lambda **kw: McpSession(server=server))
+    tool_defs, sessions = await asyncio.to_thread(
+        wiring.discover_mcp_tools, vault, [{"engine": "hubspot", "name": "acme"}]
+    )
+    assert len(sessions) == 1
+    assert sessions[0]._client is None and sessions[0]._needs_reopen is True
+    add_def = next(d for d in tool_defs if d.name == "hubspot__add")
+    outcome = await add_def.handler(None, {"a": 19, "b": 23})
+    assert outcome.ok is True and outcome.content == "42"
+    await wiring.close_mcp_sessions(sessions)
