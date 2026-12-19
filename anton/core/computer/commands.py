@@ -4,7 +4,7 @@
 
     move X Y | click X Y [left|right|middle] [xN] | double X Y
     drag X1 Y1 X2 Y2 | scroll X Y DX DY
-    type "text" | press KEY[+KEY] | wait MS | open "Safari" | open "https://…"
+    type "text" | press KEY[+KEY] | wait MS | open "App" | open "https://…"
     say "…" | done "summary"
     press #N | click #N | focus #N | type #N "text"
 
@@ -13,6 +13,11 @@ left, and a point outside it is rejected, never clamped. ``#N`` names an
 element of the table shown with that screenshot; it must be in that table.
 Lines parse to the bridge's commands (``Command.wire``); ``say`` and
 ``done`` stay in anton.
+
+Key names are the OS's own (``platform``): a Mac's cmd, ctrl, alt, shift
+and fn; Windows' ctrl, alt, shift and win, where Delete is the key that
+deletes forward and Backspace the one that deletes back. Either way they go
+to the bridge as the contract names them.
 
 The parser is lenient with what models write: bullets, numbering,
 backticks, code fences, smart quotes, commas between numbers and call
@@ -30,6 +35,7 @@ from typing import Any, Union
 from urllib.parse import unquote, urlsplit
 
 from anton.core.computer.models import Element, Elements
+from anton.core.computer.per_os import DARWIN, WIN32, os_of, vocabulary
 
 MAX_TYPE_CHARS = 2_000
 MAX_WAIT_MS = 10_000
@@ -87,19 +93,42 @@ KEY_ALIASES = {
 }
 
 
-def normalize_key(name: str) -> str | None:
-    """The canonical key name (contract: modifiers cmd ctrl alt shift fn), or None."""
+#: Windows' keys (ENG-5822): ctrl, alt, shift and win are the modifiers, sent
+#: as written ("win" is the Windows key). A Mac habit still reads right: cmd
+#: is ctrl, which is what the Windows helper presses for it. Delete is the
+#: key that deletes forward (``forwarddelete`` on the wire) and Backspace
+#: the one that deletes back (``delete``). There is no fn key.
+WIN32_MODIFIERS = frozenset({"ctrl", "alt", "shift", "win"})
+WIN32_KEYS = WIN32_MODIFIERS | _NAMED_KEYS | _CHAR_KEYS
+WIN32_KEY_ALIASES = {
+    **KEY_ALIASES,
+    "cmd": "ctrl", "command": "ctrl", "⌘": "ctrl", "rightcmd": "ctrl",
+    "win": "win", "windows": "win", "meta": "win", "super": "win", "⊞": "win", "lwin": "win", "rwin": "win",
+    "rightwin": "win",
+    "delete": "forwarddelete", "del": "forwarddelete",
+}
+#: Each OS's modifiers, keys and key aliases.
+MODIFIERS_BY_OS = {DARWIN: MODIFIERS, WIN32: WIN32_MODIFIERS}
+KEYS_BY_OS = {DARWIN: KEYS, WIN32: WIN32_KEYS}
+KEY_ALIASES_BY_OS = {DARWIN: KEY_ALIASES, WIN32: WIN32_KEY_ALIASES}
+
+
+def normalize_key(name: str, platform: str | None = None) -> str | None:
+    """The canonical key name on ``platform`` (a Mac's modifiers cmd ctrl alt
+    shift fn; Windows' ctrl alt shift win), or None."""
+    os_ = os_of(platform)
+    keys = KEYS_BY_OS[os_]
     k = name.strip().lower()
     if not k:
         return None
-    if len(k) == 1 and k in KEYS:
+    if len(k) == 1 and k in keys:
         return k
-    k = KEY_ALIASES.get(k, k)
-    return k if k in KEYS else None
+    k = KEY_ALIASES_BY_OS[os_].get(k, k)
+    return k if k in keys else None
 
 
-def parse_combo(combo: str) -> list[str] | None:
-    """``cmd+shift+t`` -> ["cmd", "shift", "t"]; None if any key is unknown."""
+def parse_combo(combo: str, platform: str | None = None) -> list[str] | None:
+    """``cmd+shift+t`` -> ["cmd", "shift", "t"]; None if any key is unknown on ``platform``."""
     text = combo.strip().replace(" ", "")
     if not text or text == "+":
         return None
@@ -109,7 +138,7 @@ def parse_combo(combo: str) -> list[str] | None:
         parts = parts[:-2] + ["+"]
     keys: list[str] = []
     for part in parts:
-        key = normalize_key(part) if part else None
+        key = normalize_key(part, platform) if part else None
         if key is None:
             return None
         if key not in keys:
@@ -305,12 +334,16 @@ def _element_line(verb: str, verb_raw: str, verb_word: str, rest: str, raw: str,
     return Command(kind, args, raw, index, element=el)
 
 
-def parse_line(line: str, *, width: int | None = None, height: int | None = None, index: int = 0, elements: Elements | None = None) -> Parsed | None:
+def parse_line(
+    line: str, *, width: int | None = None, height: int | None = None, index: int = 0, elements: Elements | None = None,
+    platform: str | None = None,
+) -> Parsed | None:
     """One line as a Command or a Rejected; None for a blank line or prose.
 
     ``width``/``height`` are the screenshot's size in pixels, ``elements`` the
     element table shown with it. Without a table, ``#N`` lines are rejected
-    so the model falls back to coordinates."""
+    so the model falls back to coordinates. ``platform`` names the OS whose
+    keys ``press`` takes."""
     s = clean(line)
     if not s or s.startswith("#") or s.startswith("//"):
         return None
@@ -418,8 +451,9 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
         if not tokens:
             return bad("bad_args", "press needs KEY[+KEY]")
         if len(tokens) > 1 and "+" not in rest:
-            return None if verb_word[0].isupper() else bad("unknown_key", f"press takes one key or combo, e.g. press cmd+l; got {rest!r}")
-        keys = parse_combo(rest)
+            example = f"press {vocabulary(platform).mod}+l"
+            return None if verb_word[0].isupper() else bad("unknown_key", f"press takes one key or combo, e.g. {example}; got {rest!r}")
+        keys = parse_combo(rest, platform)
         if keys is None:
             return bad("unknown_key", f"unknown key in {rest!r}")
         return Command("press", {"keys": keys}, raw, index)
@@ -439,11 +473,12 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
 class LineParser:
     """Feed streamed text; get complete, validated lines back as soon as each
     line ends. ``width``/``height`` are the screenshot's size, ``elements``
-    the table shown with it."""
+    the table shown with it, ``platform`` the OS whose keys ``press`` takes."""
 
     width: int | None = None
     height: int | None = None
     elements: Elements | None = None
+    platform: str | None = None
     buffer: str = ""
     count: int = 0
     in_fence: bool = False
@@ -470,7 +505,9 @@ class LineParser:
             if not rest or (re.fullmatch(r"[A-Za-z0-9_-]+", rest) and rest.lower() not in VERBS):
                 return []
             line = rest
-        parsed = parse_line(line, width=self.width, height=self.height, index=self.count, elements=self.elements)
+        parsed = parse_line(
+            line, width=self.width, height=self.height, index=self.count, elements=self.elements, platform=self.platform,
+        )
         if parsed is None:
             if stripped:
                 self.prose.append(stripped)
@@ -479,9 +516,12 @@ class LineParser:
         return [parsed]
 
 
-def parse_all(text: str, *, width: int | None = None, height: int | None = None, elements: Elements | None = None) -> tuple[list[Parsed], list[str]]:
+def parse_all(
+    text: str, *, width: int | None = None, height: int | None = None, elements: Elements | None = None,
+    platform: str | None = None,
+) -> tuple[list[Parsed], list[str]]:
     """Every line of ``text``, and the prose lines left out."""
-    parser = LineParser(width=width, height=height, elements=elements)
+    parser = LineParser(width=width, height=height, elements=elements, platform=platform)
     parsed = parser.feed(text) + parser.flush()
     return parsed, parser.prose
 

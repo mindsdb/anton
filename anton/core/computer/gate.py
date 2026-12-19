@@ -57,6 +57,13 @@ long values and data hidden in the registrable domain are phase-2 work.
 Risk scores run concurrently while the model writes (``assess``); floors,
 focus and the typed line are decided in line order (``finalize``), since
 they depend on the lines before. Anything that can't be decided confirms.
+
+The tiers are the same on every OS. Only the shortcuts differ: each OS has
+one table of them (``CHORD_RULES``: refused, delete, close, send, run, safe
+and line-editing keys), and the app tables hold a Mac's bundle ids and
+Windows' executable names side by side (the Windows helper reports the
+executable, lowercased, as ``bundle``). The deny list of tier 1 holds
+Windows' destructive commands too, on every OS.
 """
 
 from __future__ import annotations
@@ -65,12 +72,13 @@ import asyncio
 import re
 import unicodedata
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from urllib.parse import urlsplit
 
 from anton.core.computer.commands import _CHAR_KEYS, TEXT_VERBS, Command, quote
 from anton.core.computer.models import Element, Elements
+from anton.core.computer.per_os import DARWIN, WIN32, os_of
 
 # ── tier 1: text that is never typed ───────────────────────────────────────
 
@@ -128,9 +136,41 @@ _REMOTE_SCRIPT = (
     rf"|{_FETCH}\s++[^|\s](?:(?!{_FETCH})[^\r\n])*?(?:{_PIPE}|>\()\s*+{_INTERP_TARGET}"
     rf"|{_INTERP_RUNS}"
 )
+# Windows' own (cmd.exe and PowerShell), denied on every OS: a Mac shell
+# never runs them, so they cost nothing there. Formatting or partitioning a
+# disk, recursive quiet deletes (del /s /q, rd /s, Remove-Item -Recurse
+# -Force in any order or abbreviation), running a download (iwr | iex,
+# Invoke-Expression of a web request, a DownloadString), deleting machine
+# registry keys, boot configuration, wiping free space, deleting shadow
+# copies, opening the execution policy, and a scheduled task that fetches
+# or runs a remote payload.
+_PS_FETCH = (
+    r"(?:\b(?:iwr|irm|curl|wget|invoke-webrequest|invoke-restmethod|start-bitstransfer)\b"
+    r"|\.download(?:string|data|file)\b|\bnet\.webclient\b|\bbitsadmin\b|\bcertutil\b[^\r\n]*-urlcache)"
+)
+_PS_RUN = r"(?:\biex\b|\binvoke-expression\b)"
+_REMOVE_ITEM = r"\b(?:remove-item|ri|rmdir|rd|del|erase|rm)\b"
+_WINDOWS_DENY = (
+    r"(?<![\w-])format(?:\.com)?\s+[a-z]:"
+    r"|\bdiskpart\b"
+    r"|\b(?:del|erase)\b[^\r\n;&|]*\s/s\b[^\r\n;&|]*\s/q\b|\b(?:del|erase)\b[^\r\n;&|]*\s/q\b[^\r\n;&|]*\s/s\b"
+    r"|\b(?:rd|rmdir)\b[^\r\n;&|]*\s/s\b"
+    rf"|{_REMOVE_ITEM}[^\r\n;&|]*\s-r(?:e(?:c(?:u(?:r(?:s(?:e)?)?)?)?)?)?\b[^\r\n;&|]*\s-fo(?:r(?:c(?:e)?)?)?\b"
+    rf"|{_REMOVE_ITEM}[^\r\n;&|]*\s-fo(?:r(?:c(?:e)?)?)?\b[^\r\n;&|]*\s-r(?:e(?:c(?:u(?:r(?:s(?:e)?)?)?)?)?)?\b"
+    rf"|{_PS_FETCH}[^\r\n]*\|\s*(?:{_PS_RUN}|{_PS})"
+    rf"|{_PS_RUN}[^\r\n]*{_PS_FETCH}"
+    r"|\breg(?:\.exe)?\s+delete\s+[\"']?(?:hklm|hkey_local_machine)"
+    r"|\bremove-item\b[^\r\n;&|]*\b(?:hklm|hkey_local_machine):"
+    r"|\bbcdedit\b"
+    r"|\bcipher(?:\.exe)?\s[^\r\n;&|]*/w\b"
+    r"|\bvssadmin\b[^\r\n;&|]*\bdelete\s+shadows\b|\bwmic\b[^\r\n;&|]*\bshadowcopy\b[^\r\n;&|]*\bdelete\b"
+    r"|\bset-executionpolicy\b[^\r\n;&|]*\b(?:unrestricted|bypass)\b"
+    rf"|\bschtasks\b[^\r\n]*\s/create\b[^\r\n]*(?:https?://|(?<![\w:])\\|{_PS_FETCH}|-enc(?:odedcommand)?\b)"
+    r"|\bclear-disk\b|\bformat-volume\b|\binitialize-disk\b"
+)
 DENY_TEXT = re.compile(
     r"(rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|\bsudo\b|\bmkfs\b|\bdd\s+if=|:\(\)\s*\{|"
-    rf"{_REMOTE_SCRIPT}|\bdiskutil\s+erase|csrutil\s+disable)",
+    rf"{_REMOTE_SCRIPT}|\bdiskutil\s+erase|csrutil\s+disable|{_WINDOWS_DENY})",
     re.I | re.M,
 )
 
@@ -281,9 +321,15 @@ SAFE_COMBOS = [
 #: Automator, Shortcuts, Xcode) and in a terminal: there it always asks.
 #: Elsewhere (a browser's reload) it is scored like any other shortcut.
 RUN_COMBOS = [{"cmd", "r"}]
+#: Script runners and IDEs, by a Mac's bundle id or Windows' executable
+#: name (lowercase): their run shortcut (cmd+r, F5) runs code.
 SCRIPT_RUNNER_BUNDLES = frozenset({
     "com.apple.scripteditor2", "com.apple.automator", "com.apple.shortcuts", "com.apple.dt.xcode",
     "com.latenightsw.scriptdebugger8",
+    # Windows
+    "code.exe", "code - insiders.exe", "vscodium.exe", "cursor.exe", "windsurf.exe", "devenv.exe",
+    "powershell_ise.exe", "idea64.exe", "pycharm64.exe", "webstorm64.exe", "rider64.exe", "goland64.exe",
+    "clion64.exe", "phpstorm64.exe", "rubymine64.exe", "datagrip64.exe", "studio64.exe",
 })
 SCRIPT_RUNNER_PREFIXES = ("com.latenightsw.scriptdebugger",)
 
@@ -294,7 +340,61 @@ def script_runner_bundle(bundle: str | None) -> bool:
 
 
 FOCUS_KEYS = {"return", "space"}
-MODIFIER_KEYS = {"cmd", "ctrl", "alt", "shift", "fn"}
+MODIFIER_KEYS = {"cmd", "ctrl", "alt", "shift", "fn", "win"}
+
+# Windows' shortcuts (ENG-5822), in the same categories as a Mac's above.
+#: Ctrl+Alt+Delete (the security screen), Ctrl+Shift+Esc (Task Manager, the
+#: helper refuses it too) and Win+L (locks the PC).
+WIN32_REFUSED_CHORDS = [{"ctrl", "alt", "forwarddelete"}, {"ctrl", "shift", "escape"}, {"win", "l"}]
+#: Alt+F4 on the desktop or the taskbar opens Shut Down Windows. The helper
+#: names both, and File Explorer, explorer.exe: there it is refused (Ctrl+W
+#: closes an Explorer window), and so it is while the app in front is unknown.
+WIN32_SHELL_REFUSED_CHORDS = [{"alt", "f4"}]
+WIN32_SHELL_BUNDLES = frozenset({"explorer.exe"})
+#: Shift+Delete deletes for good, past the Recycle Bin, in File Explorer and
+#: most file lists. (Delete is Windows' forward delete, ``forwarddelete``.)
+WIN32_DELETE_COMBOS = [{"shift", "forwarddelete"}]
+#: In File Explorer, Delete and Ctrl+D move the selection to the Recycle Bin.
+WIN32_FILE_DELETE_COMBOS = [{"forwarddelete"}, {"ctrl", "d"}]
+WIN32_CLOSE_COMBOS = [{"alt", "f4"}, {"ctrl", "w"}, {"ctrl", "f4"}]
+#: Ctrl+Enter sends in Outlook, Teams, Slack and Gmail; Alt+S is Outlook's Send.
+WIN32_SEND_COMBOS = [{"ctrl", "return"}, {"alt", "s"}]
+#: F5 runs or debugs in an IDE or script runner (Ctrl+F5, Shift+F5 too).
+WIN32_RUN_COMBOS = [{"f5"}]
+WIN32_SAFE_COMBOS = [
+    {"ctrl", "l"}, {"ctrl", "t"}, {"ctrl", "f"}, {"ctrl", "c"}, {"ctrl", "a"}, {"ctrl", "z"}, {"alt", "tab"},
+    {"ctrl", "shift", "t"}, {"alt", "left"}, {"alt", "right"}, {"ctrl", "="}, {"ctrl", "+"}, {"ctrl", "-"},
+    {"shift", "tab"}, {"alt", "shift", "tab"}, {"ctrl", "tab"}, {"ctrl", "shift", "tab"},
+]
+
+
+@dataclass(frozen=True)
+class ChordRules:
+    """One OS's shortcuts, by the gate's categories. The gate reads them the
+    same way on every OS: a press asks when its keys hold all of a combo's."""
+
+    refused: list[set[str]]
+    delete: list[set[str]]
+    close: list[set[str]]
+    send: list[set[str]]
+    #: Runs code only in a script runner or a terminal (``script_runner_bundle``, ``terminal_bundle``).
+    run: list[set[str]]
+    safe: list[set[str]]
+    #: Refused only on the desktop and shell (``shell_bundles``) or while the app in front is unknown.
+    shell_refused: list[set[str]] = field(default_factory=list)
+    shell_bundles: frozenset[str] = frozenset()
+    #: Delete only in the file manager (``shell_bundles``): the selection goes to the bin.
+    file_delete: list[set[str]] = field(default_factory=list)
+    #: The typed line's editing keys (tier 6): to the start and end of the
+    #: line, one step left or right, and those that put text there the gate
+    #: can't see (undo, history, completion, paste).
+    line_start: tuple[set[str], ...] = ()
+    line_end: tuple[set[str], ...] = ()
+    step_left: tuple[set[str], ...] = ()
+    step_right: tuple[set[str], ...] = ()
+    line_unknowable: tuple[set[str], ...] = ()
+    #: A press holding these keys pastes, whatever else it holds.
+    paste: tuple[set[str], ...] = ()
 
 # ── tier 3: risky names ────────────────────────────────────────────────────
 
@@ -466,6 +566,8 @@ ADDRESS_BAR_NAMES = frozenset({"address and search bar", "search or enter addres
 DOCUMENT_APPS = frozenset({
     "com.apple.notes", "com.apple.textedit", "com.apple.iwork.pages", "com.microsoft.word",
     "md.obsidian", "net.shinyfrog.bear",
+    # Windows, by executable
+    "notepad.exe", "wordpad.exe", "winword.exe", "obsidian.exe", "onenote.exe",
 })
 _CHAT_LIKE = re.compile(
     r"(?i)\b(chat|message|reply|comment|ask|prompt|agent|composer|copilot|assistant|send|question|post|write|input)"
@@ -631,6 +733,10 @@ TERMINAL_BUNDLES = frozenset({
     "com.apple.terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty", "dev.warp.warp-stable", "dev.warp.warp",
     "net.kovidgoyal.kitty", "org.alacritty", "io.alacritty", "com.github.wez.wezterm", "co.zeit.hyper",
     "org.tabby", "com.termius-dmg.mac", "com.termius.mac", "com.raphaelamorim.rio", "dev.commandline.waveterm",
+    # Windows, by executable: the consoles and shells, Windows Terminal, WSL, SSH clients
+    "cmd.exe", "powershell.exe", "pwsh.exe", "windowsterminal.exe", "wt.exe", "wsl.exe", "wslhost.exe", "bash.exe",
+    "conhost.exe", "openconsole.exe", "mintty.exe", "alacritty.exe", "wezterm-gui.exe", "putty.exe", "kitty.exe",
+    "tabby.exe", "termius.exe", "warp.exe", "hyper.exe", "git-bash.exe",
 })
 #: Editors with a built-in terminal: there, an element that reads like a
 #: terminal, or one the gate can't see, counts as a terminal. JetBrains IDEs
@@ -639,6 +745,10 @@ TERMINAL_EDITOR_BUNDLES = frozenset({
     "com.microsoft.vscode", "com.microsoft.vscodeinsiders", "com.todesktop.230313mzl4w4u92", "dev.zed.zed",
     "dev.zed.zed-preview", "com.visualstudio.code.oss", "com.vscodium", "com.exafunction.windsurf",
     "org.gnu.emacs", "org.gnu.aquamacs",
+    # Windows, by executable
+    "code.exe", "code - insiders.exe", "vscodium.exe", "cursor.exe", "windsurf.exe", "zed.exe", "devenv.exe",
+    "powershell_ise.exe", "emacs.exe", "runemacs.exe", "idea64.exe", "pycharm64.exe", "webstorm64.exe",
+    "rider64.exe", "goland64.exe", "clion64.exe", "phpstorm64.exe", "rubymine64.exe", "datagrip64.exe", "studio64.exe",
 })
 TERMINAL_EDITOR_PREFIXES = ("com.jetbrains.", "com.google.android.studio")
 
@@ -841,6 +951,28 @@ _LINE_NEUTRAL = ({"shift"}, {"escape"}, set())
 #: undo and redo, history recall and search, completion, paste.
 _LINE_UNKNOWABLE = ({"cmd", "z"}, {"cmd", "shift", "z"}, {"up"}, {"down"}, {"tab"}, {"ctrl", "r"}, {"cmd", "v"},
                     {"ctrl", "p"}, {"ctrl", "n"}, {"ctrl", "y"})
+#: On Windows only Home, End and the arrows move along the line the same way
+#: in every console (Ctrl+A selects all in PowerShell, Ctrl+E searches): any
+#: other key on a line makes it unknown, so its Return asks.
+_WIN32_LINE_UNKNOWABLE = ({"ctrl", "z"}, {"ctrl", "y"}, {"ctrl", "shift", "z"}, {"up"}, {"down"}, {"tab"},
+                          {"ctrl", "r"}, {"ctrl", "v"}, {"ctrl", "p"}, {"ctrl", "n"}, {"f7"},
+                          {"f8"}, {"f3"})
+
+#: Each OS's shortcut table. A Mac's is the one the gate always had.
+CHORD_RULES = {
+    DARWIN: ChordRules(
+        refused=REFUSED_CHORDS, delete=DELETE_COMBOS, close=CLOSE_COMBOS, send=SEND_COMBOS, run=RUN_COMBOS,
+        safe=SAFE_COMBOS, line_start=_LINE_START, line_end=_LINE_END, step_left=_STEP_LEFT,
+        step_right=_STEP_RIGHT, line_unknowable=_LINE_UNKNOWABLE, paste=({"cmd", "v"},),
+    ),
+    WIN32: ChordRules(
+        refused=WIN32_REFUSED_CHORDS, delete=WIN32_DELETE_COMBOS, close=WIN32_CLOSE_COMBOS, send=WIN32_SEND_COMBOS,
+        run=WIN32_RUN_COMBOS, safe=WIN32_SAFE_COMBOS, shell_refused=WIN32_SHELL_REFUSED_CHORDS,
+        shell_bundles=WIN32_SHELL_BUNDLES, file_delete=WIN32_FILE_DELETE_COMBOS, line_start=({"home"},),
+        line_end=({"end"},), step_left=({"left"},), step_right=({"right"},), line_unknowable=_WIN32_LINE_UNKNOWABLE,
+        paste=({"ctrl", "v"},),
+    ),
+}
 
 
 @dataclass
@@ -876,7 +1008,9 @@ class Gate:
     """One gate per computer session: it keeps the typed line and the focus
     across ``act`` and ``do`` calls. ``risk`` is the decider (None: there is
     no decision model, and every line that needs a score asks); ``bundle``
-    is the frontmost app's bundle id."""
+    is the frontmost app's bundle id (on Windows its executable name).
+    ``platform`` picks the OS's shortcut table (``CHORD_RULES``); everything
+    else is the same on every OS."""
 
     def __init__(
         self,
@@ -886,8 +1020,10 @@ class Gate:
         timeout_s: float = 2.5,
         confirmations: bool = True,
         ask_before: Mapping[str, bool | None] | None = None,
+        platform: str | None = None,
     ) -> None:
         self.decider = risk
+        self.rules = CHORD_RULES[os_of(platform)]
         self.threshold = threshold
         self.timeout_s = timeout_s
         self.confirmations = confirmations
@@ -951,35 +1087,56 @@ class Gate:
             return Verdict("confirm", "types text spelled in escape codes", always=True)
         return None
 
-    @staticmethod
-    def combo(keys: set[str]) -> Verdict | None:
+    def in_shell(self) -> bool:
+        """The desktop, the taskbar or the file manager is in front, or the
+        app in front is unknown (only where the OS has shell-only rules)."""
+        return self.bundle is None or self.app_uncertain or self.bundle.lower() in self.rules.shell_bundles
+
+    def _refused(self, keys: set[str]) -> Verdict | None:
         shown = "+".join(sorted(keys))
-        if any(c <= keys for c in REFUSED_CHORDS):
+        if any(c <= keys for c in self.rules.refused):
             return Verdict("deny", f"a chord the bridge refuses: {shown}", always=True)
-        if any(c <= keys for c in DELETE_COMBOS):
+        if any(c <= keys for c in self.rules.shell_refused) and self.in_shell():
+            return Verdict("deny", f"on the desktop or in the file manager this shuts down or signs out: {shown}", always=True)
+        return None
+
+    def _deletes(self, keys: set[str]) -> bool:
+        if any(c <= keys for c in self.rules.delete):
+            return True
+        return any(c <= keys for c in self.rules.file_delete) and (self.bundle or "").lower() in self.rules.shell_bundles
+
+    def combo(self, keys: set[str]) -> Verdict | None:
+        """The OS's shortcut rules alone, without the "Ask before" switches."""
+        shown = "+".join(sorted(keys))
+        refused = self._refused(keys)
+        if refused is not None:
+            return refused
+        if self._deletes(keys):
             return Verdict("confirm", f"deletes: {shown}", always=True)
-        if any(c <= keys for c in CLOSE_COMBOS):
+        if any(c <= keys for c in self.rules.close):
             return Verdict("confirm", f"quits or closes: {shown}", always=True)
-        if any(c <= keys for c in SEND_COMBOS):
+        if any(c <= keys for c in self.rules.send):
             return Verdict("confirm", f"sends: {shown}", always=True)
         return None
 
     def shortcut_check(self, keys: set[str]) -> Verdict | None:
         """``combo``, with the "Ask before" switches applied: a delete or send
-        shortcut the user turned off is scored like any other line. Cmd+R
-        always asks in a script runner or a terminal, where it runs code."""
+        shortcut the user turned off is scored like any other line. The run
+        shortcut (cmd+r, F5) always asks in a script runner or a terminal,
+        where it runs code."""
         shown = "+".join(sorted(keys))
-        if any(c <= keys for c in REFUSED_CHORDS):
-            return Verdict("deny", f"a chord the bridge refuses: {shown}", always=True)
+        refused = self._refused(keys)
+        if refused is not None:
+            return refused
         hits = (
-            ("delete", DELETE_COMBOS, f"deletes: {shown}"),
-            (None, CLOSE_COMBOS, f"quits or closes: {shown}"),
-            ("send", SEND_COMBOS, f"sends: {shown}"),
+            ("delete", self._deletes(keys), f"deletes: {shown}"),
+            (None, any(c <= keys for c in self.rules.close), f"quits or closes: {shown}"),
+            ("send", any(c <= keys for c in self.rules.send), f"sends: {shown}"),
         )
-        for kind, combos, reason in hits:
-            if any(c <= keys for c in combos) and kind not in self.ask_never:
+        for kind, hit, reason in hits:
+            if hit and kind not in self.ask_never:
                 return Verdict("confirm", reason, always=True)
-        if any(c <= keys for c in RUN_COMBOS) and (script_runner_bundle(self.bundle) or terminal_bundle(self.bundle)):
+        if any(c <= keys for c in self.rules.run) and (script_runner_bundle(self.bundle) or terminal_bundle(self.bundle)):
             return Verdict("confirm", f"runs the script or workflow in front: {shown}", always=True)
         return None
 
@@ -1136,7 +1293,7 @@ class Gate:
             return False
         if cmd.verb == "press":
             keys = keys_of(cmd)
-            return not (keys <= SAFE_KEYS or keys in SAFE_COMBOS)
+            return not (keys <= SAFE_KEYS or keys in self.rules.safe)
         return True
 
     @classmethod
@@ -1352,18 +1509,19 @@ class Gate:
         if cmd.verb != "press":
             return
         keys = keys_of(cmd)
+        rules = self.rules
         if keys == {"delete"}:
             if line.cursor:
                 line.text, line.cursor = line.text[: line.cursor - 1] + line.text[line.cursor :], line.cursor - 1
         elif keys == {"forwarddelete"}:
             line.text = line.text[: line.cursor] + line.text[line.cursor + 1 :]
-        elif keys in _LINE_START:
+        elif keys in rules.line_start:
             line.cursor = 0
-        elif keys in _LINE_END:
+        elif keys in rules.line_end:
             line.cursor = len(line.text)
-        elif keys in _STEP_LEFT:
+        elif keys in rules.step_left:
             line.cursor = max(0, line.cursor - 1)
-        elif keys in _STEP_RIGHT:
+        elif keys in rules.step_right:
             line.cursor = min(len(line.text), line.cursor + 1)
         elif keys == {"space"}:
             line.insert(" ")
@@ -1372,7 +1530,7 @@ class Gate:
             line.insert(ch.upper() if "shift" in keys else ch)
         elif keys in _LINE_NEUTRAL:
             pass
-        elif keys in _LINE_UNKNOWABLE or {"cmd", "v"} <= keys or line.text or line.unknown:
+        elif keys in rules.line_unknowable or any(p <= keys for p in rules.paste) or line.text or line.unknown:
             # A paste, a word delete, history recall, completion, a jump by
             # word: the line now holds text the gate can't follow.
             line.unknown = True
