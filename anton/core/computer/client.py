@@ -101,19 +101,24 @@ class ComputerClient:
     async def observe(
         self, *, elements: bool = True, max_edge: int = 1280, after_seq: int | None = None,
         timeout_ms: int | None = None, target_app: str | None = None, display: int | None = None,
-        keep_stop: bool = False, skip_own: bool = False,
+        keep_stop: bool = False, skip_own: bool = False, text: bool = False, frame: bool = True,
     ) -> Observation:
         """``keep_stop`` (contract v1.3): report a pending stop and leave it
         pending, so the next ``/act`` is still refused. ``skip_own`` (v1.2):
-        read the frontmost app that isn't the bridge's owner. Both are sent
-        only when on, so an older bridge sees the request it always did."""
+        read the frontmost app that isn't the bridge's owner. ``text``
+        (v1.5): add what the app's windows say, a terminal's last lines first
+        (v1.7). ``frame`` off (v1.1): the element table alone. Each is sent
+        only when it differs from the default, so an older bridge sees the
+        request it always did."""
         body: dict = {"elements": elements, "max_edge": max_edge}
         for name, value in (("after_seq", after_seq), ("timeout_ms", timeout_ms), ("target_app", target_app), ("display", display)):
             if value is not None:
                 body[name] = value
-        for name, on in (("keep_stop", keep_stop), ("skip_own", skip_own)):
+        for name, on in (("keep_stop", keep_stop), ("skip_own", skip_own), ("text", text)):
             if on:
                 body[name] = True
+        if not frame:
+            body["frame"] = False
         wait_s = (timeout_ms or 0) / 1000
         return await self._read(Observation, "POST", "/observe", json=body, timeout=REQUEST_TIMEOUT_S + wait_s)
 
