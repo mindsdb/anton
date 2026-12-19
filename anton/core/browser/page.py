@@ -713,6 +713,24 @@ def format_diff(before: Page, page: Page, *, max_text: int = 3000) -> str | None
     return "\n".join(lines)
 
 
+def format_gone(before: Page, page: Page, *, limit: int = 8) -> str | None:
+    """What the model read on ``before`` that ``page``, a full read of the same
+    document, no longer has, at most ``limit`` lines. A full page carries no
+    "Removed:" list, and a number the model still holds would point nowhere."""
+    present = {el.id for el in page.elements}
+    gone = [el for el in listed(before) if el.id not in present]
+    if not gone:
+        return None
+    lines = _gone_lines(before, gone)
+    if len(lines) > limit:
+        lines = [*lines[:limit], f"and {len(lines) - limit} more"]
+    if before.truncated or page.truncated:
+        heading = "No longer listed since the last page you read (their numbers may no longer work):"
+    else:
+        heading = "Gone since the last page you read (their numbers no longer work):"
+    return "\n".join([heading, *lines])
+
+
 def _placed_line(el: Element, side: str) -> str:
     """An element's line in a diff, saying when it is past the screen."""
     return element_line(_in_full(el)) + (f" ({side} the screen)" if side else "")

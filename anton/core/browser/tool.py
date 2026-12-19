@@ -57,6 +57,7 @@ from anton.core.browser.page import (
     CAPTCHA_NAME,
     day_cell,
     format_diff,
+    format_gone,
     format_page,
     human_check,
     past_screen,
@@ -655,6 +656,10 @@ def _show(state: _BrowserState, page: Page, *, full: bool = False) -> str:
     text = None if full else _page_diff(state, before, page)
     if text is None:
         text = format_page(page)
+        same_document = before is not None and not state.new_document and before.url == page.url
+        gone = format_gone(before, page) if same_document else None
+        if gone:
+            text = f"{gone}\n\n{text}"
         state.baseline_generation = state.history_generation
         state.new_document = False
     kind = human_check(page)
@@ -2363,7 +2368,7 @@ BROWSER: you and the user share a real browser. The user sees it beside this cha
 - After typing into a field that offers suggestions (a city, an airport, an address), pick one by clicking its option in the list, not by pressing ArrowDown or Enter blind. After the search, check that the results title names the place you picked.
 - A calendar comes as a grid per month, its name above it. After picking a date, read the date field's value and check the day and the month before the next step; if it's wrong, pick again.
 - The page lists what is on screen in full. It may list more around it the same way, with "--- start of screen ---" and "--- end of screen ---" marking the screen; "Above" and "Below" then sum up the controls further out (unchecked unless marked), and "Further above" / "Further below" name the sections past them. Use any element number shown as it is: the browser scrolls to it. Reach the rest by scrolling the page, by {"action":"scroll","element":N,"direction":"down"} on a visible element inside a panel that scrolls (a list, a results pane), or by closing what covers them.
-- After a step, a page of the same document may come as its changes since the page before it; element numbers you have read stay valid until a full page replaces them. Use action=page to read the page in full.
+- After a step, a page of the same document may come as its changes since the page before it; element numbers you have read stay valid until a full page replaces them. Then use only the numbers on that full page; it names what went. Use action=page to read the page in full.
 - Where the page list has nothing to point at (a canvas, a drawing, a map), use pixels from your latest screenshot: {"action":"click","x":412,"y":230}. Clicks also take "button":"right" and "clicks":2. Drag with {"action":"drag","from":{"element":5} or {"x":…,"y":…},"to":{…}}; that's how shapes get drawn, sliders moved and items reordered.
 - Never ask for, read out, or type a password, one-time code, or card number; the tool refuses to type into a secret field. For sign-ins, CAPTCHAs, two-factor codes and payments, call action=hand_to_user with a short reason and let the user do it in the browser.
 - Never tick, agree to or affirm a policy, consent, terms or "I've read and understood" box for the user, and never make a choice only they can make; those are theirs, through hand_to_user too. A cookie banner is the one exception: close or reject it when it offers that, and accept it only when accepting is the only way past and the banner covers cookies alone. A banner that also asks to agree to terms, a policy or anything beyond cookies is the user's.

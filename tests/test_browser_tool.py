@@ -24,6 +24,7 @@ from anton.core.browser.page import (
     PERIPHERY_BYTES,
     STOPPED_LINE,
     format_diff,
+    format_gone,
     format_page,
     human_check,
     shortlist,
@@ -488,6 +489,15 @@ def test_format_diff_tells_a_scroll_from_a_removal():
     assert 'Removed:\n[3] link "Hotel Mar"' in format_diff(model(HOTELS), model(dropped))
     cut = format_diff(model(HOTELS), model({**dropped, "truncated": True}))
     assert 'No longer listed:\n[3] link "Hotel Mar"' in cut and "Removed" not in cut
+
+
+def test_format_gone_names_what_a_full_read_no_longer_has_up_to_its_limit():
+    dropped = {**HOTELS, "elements": [e for e in HOTELS["elements"] if e["id"] not in (2, 3)]}
+    gone = format_gone(model(HOTELS), model(dropped), limit=1)
+    assert gone == 'Gone since the last page you read (their numbers no longer work):\n[2] link "Hotel Sol"\nand 1 more'
+    assert format_gone(model(HOTELS), model(HOTELS)) is None
+    cut = format_gone(model(HOTELS), model({**dropped, "truncated": True}))
+    assert cut.startswith("No longer listed since the last page you read (their numbers may no longer work):")
 
 
 def test_format_diff_gives_way_to_the_full_page_when_most_of_it_changed():
@@ -3590,6 +3600,34 @@ async def test_each_diff_lists_only_what_changed_since_the_page_before_it():
     assert _diffed(second) and '[300] checkbox "1 February"' in second.content
     assert 'Removed:\n[200] checkbox "1 January"' in second.content
     assert "December" not in second.content
+
+
+async def test_a_full_page_of_the_same_document_names_what_went_since_the_page_before():
+    """A date picker redraws on a pick: most numbers change, the page comes in
+    full, and the model hears its old Apply button and days are gone."""
+    controls = [{"id": n, "role": "button", "name": f"Control {n}"} for n in range(1, 4)]
+
+    def picker(first_id: int, apply_id: int) -> dict:
+        days = [
+            {"id": first_id + d, "role": "button", "name": f"{d + 1} March", "text": str(d + 1), "cell": {"grid": 1, "row": 0, "col": d}}
+            for d in range(6)
+        ]
+        return {
+            "url": "https://flights.example/", "title": "Flights", "text": "Dates",
+            "grids": [{"id": 1, "label": "March 2027"}],
+            "elements": [*controls, *days, {"id": apply_id, "role": "button", "name": "Apply"}],
+        }
+
+    before, after = picker(100, 356), picker(200, 427)
+    host = FakeHost(pages=[before, before, after])
+    session = make_session(host)
+    await browser_tool.handle_browser(session, {"action": "page"})
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "click", "element": 103}})
+    assert not _diffed(result) and '[427] button "Apply"' in result.content
+    gone = 'Gone since the last page you read (their numbers no longer work):\n[356] button "Apply"\n6 cells of grid "March 2027"\n\n'
+    assert gone in result.content
+    again = await browser_tool.handle_browser(session, {"action": "page"})
+    assert "Gone since" not in again.content
 
 
 @pytest.mark.parametrize("step", [{"action": "reload"}, {"action": "back"}, {"action": "navigate", "url": HOTELS["url"]}])
