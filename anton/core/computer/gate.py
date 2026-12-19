@@ -76,7 +76,7 @@ from dataclasses import dataclass, field
 
 from urllib.parse import urlsplit
 
-from anton.core.computer.commands import _CHAR_KEYS, TEXT_VERBS, Command, quote
+from anton.core.computer.commands import _CHAR_KEYS, TEXT_VERBS, Command, os_keys, quote
 from anton.core.computer.models import Element, Elements
 from anton.core.computer.per_os import DARWIN, WIN32, os_of
 
@@ -670,7 +670,12 @@ def describe_element(el: Element) -> str:
 #: An ``rm`` at a command word (also /bin/rm, \rm, command rm) and its arguments up to the command's end.
 _RM = re.compile(r"(?<![\w.-])rm(?=\s)([^;&|\n)`]*)")
 #: Targets whose recursive removal is a disaster even without -f.
-_RM_ROOTS = re.compile(r"^['\"]?(?:/|~|\$HOME|\$\{HOME\})/?\*?['\"]?$|^['\"]?/(?:Users|System|Applications|Library|private|etc|usr|var)\b")
+_RM_ROOTS = re.compile(
+    r"^['\"]?(?:/|~|\$HOME|\$\{HOME\})/?\*?['\"]?$|^['\"]?/(?:Users|System|Applications|Library|private|etc|usr|var)\b"
+    # Windows (PowerShell's rm): a drive's root, its Users, Windows or ProgramData, the profile.
+    r"|(?i:^['\"]?[a-z]:[\\/]?\*?['\"]?$|^['\"]?[a-z]:[\\/]?(?:users|windows|programdata)[\\/]?\*?['\"]?$"
+    r"|^['\"]?(?:\$env:(?:userprofile|systemroot|systemdrive|homedrive)|%(?:userprofile|systemroot|systemdrive)%))"
+)
 _BULK_DELETE = (
     re.compile(r"\bfind\b[^;&|\n]*\s-delete\b"),
     re.compile(r"\bfind\b[^;&|\n]*\s-exec(?:dir)?\s+(?:\S*/)?(?:rm|unlink|shred)\b"),
@@ -1023,6 +1028,7 @@ class Gate:
         platform: str | None = None,
     ) -> None:
         self.decider = risk
+        self.platform = platform
         self.rules = CHORD_RULES[os_of(platform)]
         self.threshold = threshold
         self.timeout_s = timeout_s
@@ -1087,13 +1093,17 @@ class Gate:
             return Verdict("confirm", "types text spelled in escape codes", always=True)
         return None
 
+    def shown_keys(self, keys: set[str]) -> str:
+        """``keys`` as the OS names them, for a reason the user may see."""
+        return "+".join(sorted(os_keys(keys, self.platform)))
+
     def in_shell(self) -> bool:
         """The desktop, the taskbar or the file manager is in front, or the
         app in front is unknown (only where the OS has shell-only rules)."""
         return self.bundle is None or self.app_uncertain or self.bundle.lower() in self.rules.shell_bundles
 
     def _refused(self, keys: set[str]) -> Verdict | None:
-        shown = "+".join(sorted(keys))
+        shown = self.shown_keys(keys)
         if any(c <= keys for c in self.rules.refused):
             return Verdict("deny", f"a chord the bridge refuses: {shown}", always=True)
         if any(c <= keys for c in self.rules.shell_refused) and self.in_shell():
@@ -1107,7 +1117,7 @@ class Gate:
 
     def combo(self, keys: set[str]) -> Verdict | None:
         """The OS's shortcut rules alone, without the "Ask before" switches."""
-        shown = "+".join(sorted(keys))
+        shown = self.shown_keys(keys)
         refused = self._refused(keys)
         if refused is not None:
             return refused
@@ -1124,7 +1134,7 @@ class Gate:
         shortcut the user turned off is scored like any other line. The run
         shortcut (cmd+r, F5) always asks in a script runner or a terminal,
         where it runs code."""
-        shown = "+".join(sorted(keys))
+        shown = self.shown_keys(keys)
         refused = self._refused(keys)
         if refused is not None:
             return refused

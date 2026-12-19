@@ -103,6 +103,9 @@ class Elements(_Answer):
     items: list[Element] = []
     #: Only when the observe asked for ``text`` (contract v1.5); anton doesn't yet.
     text: ElementsText | None = None
+    #: Why the app can't be read or acted on, when it can't: ``"elevated"``,
+    #: an app running as administrator on Windows (ENG-5822).
+    blocked: str | None = None
 
     def get(self, n: int) -> Element | None:
         return next((el for el in self.items if el.n == n), None)

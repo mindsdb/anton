@@ -69,7 +69,8 @@ def test_windows_prompts_have_no_mac_wording():
             assert word not in text, (word, text)
     planner = computer_tool.planner_prompt("win32")
     assert "user's PC" in planner and "press ctrl+l" in planner and "press ctrl+shift+t" in planner
-    assert 'open "Edge"                 (open' in planner and "not the Start menu or alt+tab" in planner
+    assert 'open "Microsoft Edge"       (open or switch to an app by its Start menu name' in planner
+    assert "not the Start menu or alt+tab" in planner and 'open "Microsoft Edge"' in tool.prompt
     assert "user's PC" in tool.prompt and "administrator" in texts[-1]
     # Only the words differ: the same template, line for line.
     assert len(planner.splitlines()) == len(GOLDEN["planner_prompt"].splitlines())
@@ -405,11 +406,14 @@ def test_act_on_windows_sends_windows_keys_and_gates_them():
     session, bridge = _win_session()
     _run(session, action="observe")
     _run(session, action="act", lines="press ctrl+l\npress win+e\npress delete")
-    assert [c["keys"] for c in bridge.acts()] == [["ctrl", "l"], ["win", "e"], ["forwarddelete"]]
+    # Windows' names on the wire (contract v1.6): Delete is "delete", Backspace "backspace".
+    bridge.confirm_answers = [True]  # shift+del deletes for good: it asks first
+    _run(session, action="act", lines="press backspace\npress shift+del")
+    assert [c["keys"] for c in bridge.acts()] == [["ctrl", "l"], ["win", "e"], ["delete"], ["backspace"], ["shift", "delete"]]
     # ctrl+w asks on the widget; declined, it never reaches the helper.
     bridge.confirm_answers = [False]
     _run(session, action="act", lines="press ctrl+w")
-    assert len(bridge.paths("/confirm")) == 1 and ["ctrl", "w"] not in [c["keys"] for c in bridge.acts()]
+    assert len(bridge.paths("/confirm")) == 2 and ["ctrl", "w"] not in [c["keys"] for c in bridge.acts()]
     # win+l is refused outright.
     out = _run(session, action="act", lines="press win+l")
     assert "refused" in str(out.content) and ["win", "l"] not in [c["keys"] for c in bridge.acts()]
@@ -434,3 +438,85 @@ def test_a_permission_error_on_windows_names_administrator():
     session._computer_state.client = ComputerClient(url=URL, key=KEY, http=httpx.AsyncClient(transport=httpx.MockTransport(refuse)))
     out = _run(session, action="observe")
     assert out.reason == "computer_permission_missing" and "administrator" in out.content and "macOS" not in out.content
+
+
+def test_windows_keys_go_out_in_windows_names_and_a_mac_keeps_its_own():
+    assert parse_line("press delete", platform="win32").wire()["keys"] == ["delete"]
+    assert parse_line("press backspace", platform="win32").wire()["keys"] == ["backspace"]
+    assert parse_line("press ctrl+alt+del", platform="win32").wire()["keys"] == ["ctrl", "alt", "delete"]
+    for platform in (None, "darwin"):
+        assert parse_line("press delete", platform=platform).wire()["keys"] == ["delete"]
+        assert parse_line("press del", platform=platform).wire()["keys"] == ["forwarddelete"]
+        assert parse_line("press backspace", platform=platform).wire()["keys"] == ["delete"]
+    # The pill and the gate's reasons name Windows' keys too.
+    v = win_check("press shift+delete", "msedge.exe")
+    assert v.reason == "deletes: delete+shift"
+    assert computer_tool._pill(parse_line("press shift+del", platform="win32"), "Explorer") == "Press shift+delete in Explorer?"
+
+
+def test_open_on_windows_takes_https_and_mailto_only():
+    assert parse_line('open "http://example.com"', platform="win32").code == "bad_target"
+    assert parse_line('open "https://example.com"', platform="win32").verb == "open"
+    assert parse_line('open "Microsoft Edge"', platform="win32").verb == "open"
+    assert parse_line('open "http://example.com"').verb == "open"  # a Mac opens http too
+
+
+def test_an_elevated_app_is_named_on_screen():
+    from anton.core.computer.models import Observation
+
+    obs = Observation.model_validate({
+        "ok": True, "frame": None, "frontmost": {"app": "Registry Editor", "bundle": "regedit.exe", "pid": 7},
+        "elements": {"table_id": "t1", "app": "Registry Editor", "bundle": "regedit.exe", "items": [], "blocked": "elevated"},
+    })
+    text = computer_tool.screen_text(obs)
+    assert "runs as administrator" in text and "Don't try it another way" in text
+
+
+def _elevated_bridge(bridge):
+    def answer(body):
+        return {"ok": True, "results": [{"i": 0, "ok": False, "error": "permission_missing",
+                                         "message": "That app is running as administrator, so Cowork can't control it."}],
+                "stopped": None, "last_seq": bridge.seq}
+
+    bridge.act_answer = answer
+
+
+def test_act_on_an_elevated_app_says_so():
+    session, bridge = _win_session()
+    _run(session, action="observe")
+    _elevated_bridge(bridge)
+    out = _run(session, action="act", lines="press ctrl+l\npress ctrl+c")
+    text = "\n".join(b["text"] for b in out.content if b["type"] == "text")
+    assert "running as administrator" in text and "Don't try it another way" in text
+    assert len(bridge.acts()) == 1  # the rest of the reply didn't run
+
+
+def test_do_on_an_elevated_app_ends_the_run():
+    from tests.test_computer_tool import FakeLLM
+
+    llm = FakeLLM(["press ctrl+l\n", 'done "ok"\n'])
+    session, bridge = _win_session(llm)
+    _elevated_bridge(bridge)
+    out = _run(session, action="do", task="focus the address bar")
+    text = "\n".join(b["text"] for b in out.content if b["type"] == "text")
+    assert text.startswith("Windows won't let the Cowork app control that app")
+    assert "The computer said: \"That app is running as administrator" in text
+    assert len(llm.calls) == 1  # no second planner turn
+
+
+def test_a_mac_permission_error_keeps_its_message():
+    out = computer_tool._refused(ComputerError(403, "permission_missing", "screen recording off"), None)
+    assert out.content == GOLDEN["permission_missing"]
+
+
+@pytest.mark.parametrize(
+    "text", ["rm -r C:\\", "rm -r C:\\Users", "rm -r 'C:/Windows'", "rm -r $env:USERPROFILE", "rm -r %USERPROFILE%", "rm -r d:\\*"]
+)
+def test_powershell_rm_of_a_windows_root_is_denied(text):
+    assert destroys(text), text
+
+
+def test_rm_of_an_ordinary_windows_folder_is_not():
+    assert not destroys("rm -r C:\\Users\\me\\Downloads\\old-build")
+    assert not destroys("rm -r .\\dist")
+    assert not destroys("rm -r C:/Users/me/old")

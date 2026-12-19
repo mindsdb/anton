@@ -4,6 +4,8 @@ This contract is shared by **mindsdb/anton**, **mindsdb/cowork-server** and **mi
 
 If you change a shape here, change it in all three repos. The fixtures under `computer-contract/` are byte-identical in every repo, and each repo's tests load them.
 
+**v1.6, Windows (ENG-5822, additive, bridge version stays `1`; nothing changes on a Mac):** the desktop registers `"platform": "win32"` when its helper is the Windows one (native/computer-helper-windows, UI Automation). Everything below holds on both, except the key names, which are per OS (see `press`): on Windows the desktop and the helper press a stray `cmd` as Ctrl, drop `fn`, and refuse Ctrl+Shift+Esc, Ctrl+Alt+Delete and Win+L on top of the list below. `bundle` on Windows is the app's lowercased .exe file name (`chrome.exe`; `explorer.exe` is the desktop, the taskbar and File Explorer). On Windows `permissions.screen` and `permissions.accessibility` are always `true` (Windows asks for neither), and an app running as administrator can't be acted on: `/act` fails with `permission_missing` and says so. Global coordinates are the helper's own: Quartz points on a Mac, physical pixels on Windows; `/act` maps frame pixels with the frame's own `geometry` either way.
+
 **v1.1 (additive, bridge version stays `1`):** element items carry `path`; `/observe` takes `frame: false` (elements only, no capture) and `window: true` (the target app's window alone, long edge at most 768). A client that sends neither sees v1 unchanged, apart from the extra `path` field.
 
 The reference implementation is Freefall (https://github.com/walidboulanouar/freefall, MIT, commit 8fc22dd). Any file ported or adapted from it carries this header:
@@ -138,7 +140,7 @@ Commands (`op`):
 | `drag` | `x1, y1, x2, y2` | down, 8 interpolated steps, up |
 | `scroll` | `x, y, dx, dy` | pixels; lines = -round(d/40), at least ±1 |
 | `type` | `text` (≤2000 chars) | Unicode events in chunks of 20 UTF-16 units; independent of keyboard layout |
-| `press` | `keys: ["cmd","shift","t"]` | modifiers: cmd ctrl alt shift fn |
+| `press` | `keys: ["cmd","shift","t"]` | per OS. **macOS**: modifiers `cmd ctrl alt shift fn`; `delete` is Backspace, `forwarddelete` is Delete. **Windows** (v1.6): modifiers `ctrl alt shift win`; `delete` and `del` are Delete, `backspace` is Backspace; a stray `cmd` is Ctrl, `fn` is dropped. Both: letters, digits, punctuation, `return tab space escape home end pageup pagedown left right up down f1`–`f12` |
 | `wait` | `ms` (≤10000) | |
 | `open` | `target` (app name, bundle id, folder name, `https://` / `mailto:` URL; ≤200 chars) | |
 | `el_press` | `n` | AX press, falling back to a click at the centre |
@@ -235,7 +237,7 @@ Desktop main registers the bridge on startup, and again on every server restart:
 ```
 PUT    /api/v1/runtime-credential/computer   (requires X-Cowork-Window-Proof, like browser)
        {"url": "http://127.0.0.1:<port>", "key": "<bearer>", "version": 1,
-        "platform": "darwin", "permissions": {...same as healthz...}}
+        "platform": "darwin" | "win32", "permissions": {...same as healthz...}}
 DELETE /api/v1/runtime-credential/computer
 ```
 

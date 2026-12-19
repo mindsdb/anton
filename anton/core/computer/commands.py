@@ -16,8 +16,10 @@ Lines parse to the bridge's commands (``Command.wire``); ``say`` and
 
 Key names are the OS's own (``platform``): a Mac's cmd, ctrl, alt, shift
 and fn; Windows' ctrl, alt, shift and win, where Delete is the key that
-deletes forward and Backspace the one that deletes back. Either way they go
-to the bridge as the contract names them.
+deletes forward and Backspace the one that deletes back. Inside anton a key
+has one name on every OS (a Mac's: ``delete`` is Backspace,
+``forwarddelete`` Delete), so the gate reads one vocabulary; on the wire and
+on screen each OS's own names are used (contract v1.6, ``os_keys``).
 
 The parser is lenient with what models write: bullets, numbering,
 backticks, code fences, smart quotes, commas between numbers and call
@@ -107,6 +109,18 @@ WIN32_KEY_ALIASES = {
     "rightwin": "win",
     "delete": "forwarddelete", "del": "forwarddelete",
 }
+#: Windows' names for the keys anton names a Mac's way (contract v1.6): on
+#: the wire and on screen Backspace is ``backspace`` and Delete is ``delete``.
+WIN32_KEY_NAMES = {"delete": "backspace", "forwarddelete": "delete"}
+
+
+def os_keys(keys, platform: str | None = None) -> list[str]:
+    """``keys`` as ``platform`` names them on the wire and on screen."""
+    if os_of(platform) != WIN32:
+        return list(keys)
+    return [WIN32_KEY_NAMES.get(k, k) for k in keys]
+
+
 #: Each OS's modifiers, keys and key aliases.
 MODIFIERS_BY_OS = {DARWIN: MODIFIERS, WIN32: WIN32_MODIFIERS}
 KEYS_BY_OS = {DARWIN: KEYS, WIN32: WIN32_KEYS}
@@ -159,10 +173,16 @@ class Command:
     raw: str
     index: int = 0
     element: Element | None = None
+    #: The OS the line was written for: its keys go to the bridge in that OS's names.
+    platform: str | None = None
 
     def wire(self) -> dict | None:
         """The bridge command, or None for ``say`` and ``done``."""
-        return None if self.verb in LOCAL_VERBS else {"op": self.verb, **self.args}
+        if self.verb in LOCAL_VERBS:
+            return None
+        if self.verb == "press":
+            return {"op": self.verb, **self.args, "keys": os_keys(self.args["keys"], self.platform)}
+        return {"op": self.verb, **self.args}
 
     def as_json(self) -> dict:
         """The structured form ``lines.expected.json`` pins."""
@@ -256,10 +276,11 @@ def _nums(tokens: list[str], n: int) -> list[int] | None:
     return out
 
 
-def open_target_error(target: str) -> str | None:
+def open_target_error(target: str, platform: str | None = None) -> str | None:
     """Why ``open`` refuses the target, or None. A name (app, bundle id,
-    folder) is the bridge's to resolve; a URL must be http(s) or a mailto
-    draft with only a subject and a body."""
+    folder; on Windows a Start menu app or a folder) is the bridge's to
+    resolve; a URL must be http(s) (on Windows https, which is all its
+    helper opens) or a mailto draft with only a subject and a body."""
     name = target.strip()
     if not name or len(name) > MAX_OPEN_CHARS or not name.isprintable():
         return f"open needs an app, folder or link (1-{MAX_OPEN_CHARS} printable characters)"
@@ -269,6 +290,8 @@ def open_target_error(target: str) -> str | None:
         return None
     if name.partition(":")[0].lower() not in {"http", "https", "mailto"}:
         return "open takes only https://, http:// or mailto: links"
+    if os_of(platform) == WIN32 and name.partition(":")[0].lower() == "http":
+        return "open takes only https:// or mailto: links on Windows"
     if re.search(r'[\s\\"<>]|%(?![0-9a-fA-F]{2})', name) or not unquote(name).isprintable():
         return "open: check the address and encode spaces as %20"
     try:
@@ -389,7 +412,7 @@ def parse_line(
                 return bad("too_long", f"type text is longer than {MAX_TYPE_CHARS} characters")
             return Command("type", {"text": text}, raw, index)
         if verb == "open":
-            error = open_target_error(text)
+            error = open_target_error(text, platform)
             if error:
                 return bad("bad_target", error)
             return Command("open", {"target": text.strip()}, raw, index)
@@ -456,7 +479,7 @@ def parse_line(
         keys = parse_combo(rest, platform)
         if keys is None:
             return bad("unknown_key", f"unknown key in {rest!r}")
-        return Command("press", {"keys": keys}, raw, index)
+        return Command("press", {"keys": keys}, raw, index, platform=platform)
 
     if verb == "wait":
         v = _nums(tokens, 1)

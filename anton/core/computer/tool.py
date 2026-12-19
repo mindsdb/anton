@@ -61,6 +61,7 @@ from anton.core.computer.commands import (
     Parsed,
     Rejected,
     describe,
+    os_keys,
     quote,
 )
 from anton.core.computer.decide import Decider, decider_for
@@ -191,6 +192,11 @@ def screen_text(obs: Observation) -> str:
     if obs.frontmost is not None and obs.frontmost.app:
         bundle = f" ({obs.frontmost.bundle[:80]})" if obs.frontmost.bundle else ""
         untrusted.append(f"Frontmost app: {obs.frontmost.app[:80]}{bundle}")
+    if obs.elements is not None and obs.elements.blocked == "elevated":
+        lines.append(
+            "That app runs as administrator, so the computer can't read or control it. Don't try it another way: "
+            "tell the user to do it themselves, or to restart the app without administrator rights."
+        )
     if obs.elements is not None and obs.elements.items:
         untrusted.extend(element_line(el) for el in obs.elements.items)
         if obs.elements.truncated:
@@ -297,7 +303,7 @@ def _pill(cmd: Command, app: str | None, gate: Gate | None = None) -> str:
     elif cmd.verb == "type":
         what = "Type this text"
     elif cmd.verb == "press":
-        what = "Press " + "+".join(cmd.args["keys"])
+        what = "Press " + "+".join(os_keys(cmd.args["keys"], cmd.platform))
     elif cmd.verb == "open":
         what = f"Open {cmd.args['target'][:60]}"
     elif cmd.verb == "drag":
@@ -337,6 +343,8 @@ class _Reply:
     halted: bool = False
     halt_reason: str = ""
     declined: bool = False
+    #: The OS wouldn't let the app act (``permission_missing``), with its reason.
+    blocked: str | None = None
     stopped: str | None = None
     failed: ComputerError | None = None
     repeat_blocked: bool = False
@@ -485,6 +493,9 @@ class _Reply:
             code = result.error if result is not None else "no_result"
             message = f" ({result.message})" if result is not None and result.message else ""
             self.report.append(f"failed {cmd.raw!r}: {code}{message}")
+            if code == "permission_missing":
+                # Nothing else in this reply can act on that app either.
+                self.blocked = result.message or ""
             self._halt("failed")
             return
         gate.ran(cmd, elements)
@@ -615,6 +626,8 @@ async def _after_lines(state: _ComputerState, reply: _Reply, *, lead: str) -> To
         raise reply.failed
     if reply.declined:
         text += "\n\nThe user declined that step. Don't take it another way; say what it would do and that it needs their OK."
+    if reply.blocked is not None:
+        text += "\n\n" + permission_text(state.platform, reply.blocked)
     try:
         if reply.last_seq is not None:
             obs = await _observe(state, after_seq=reply.last_seq, timeout_ms=SETTLE_MS)
@@ -654,7 +667,7 @@ scroll X Y DX DY            (DY > 0 scrolls down by about DY pixels)
 type "text"                 (types into the focused field; \\n is a new line, which asks the user first)
 press KEY[+KEY]             (e.g. press {mod}+l, press return, press {mod}+shift+t)
 wait MS                     (at most 10000)
-{open_example:<28}(open or switch to an app or a folder; or open "https://…" or a "mailto:…" draft)
+{open_example:<28}({open_note})
 say "short reply"           (shown to the user; keep it brief)
 done "summary"              (the whole task is complete; one short sentence)
 
@@ -677,7 +690,19 @@ def _words(platform: str | None) -> dict[str, str]:
     return {
         "computer": v.computer, "mod": v.mod, "browser": v.browser, "launcher": v.launcher, "switcher": v.switcher,
         "open_example": f'open "{v.browser}"', "notes_task": v.notes_task, "chat_app": v.chat_app,
+        "open_note": v.open_note,
     }
+
+
+def permission_text(platform: str | None, reason: str | None = None) -> str:
+    """What the model is told when the OS won't let the app read or act:
+    the OS's message, and on Windows the helper's reason (its app run as
+    administrator), quoted and capped."""
+    v = vocabulary(platform)
+    reason = (reason or "").strip()
+    if v.permission_reason and reason:
+        return f"{v.permission_missing} The computer said: {quote(reason[:200])}"
+    return v.permission_missing
 
 
 def planner_prompt(platform: str | None = None) -> str:
@@ -786,7 +811,7 @@ async def _do_do(session: "ChatSession", tc_input: dict) -> ToolOutcome:
                     f"{len(reply.skipped)} line(s) after the stopped line did not run: "
                     + "; ".join(repr(s[:80]) for s in reply.skipped[:5])
                 )
-            if reply.stopped or reply.declined or (reply.failed is not None and reply.failed.status == 0):
+            if reply.stopped or reply.declined or reply.blocked is not None or (reply.failed is not None and reply.failed.status == 0):
                 return await _end(state, reply, history, task)
             if not in_time:
                 outcome = "ran out of time"
@@ -853,6 +878,13 @@ async def _end(state: _ComputerState, reply: _Reply, history: list[str], task: s
         raise reply.failed
     if reply.stopped:
         return await _stopped(state, reply.stopped, history=history)
+    if reply.blocked is not None:
+        await state.client.overlay("state", state="error", label="Can't control that app")
+        try:
+            obs = await _observe(state)
+        except UserStopped as stop:
+            return await _stopped(state, stop.reason, history=history, obs=stop.obs)
+        return _with_screen(_summary(permission_text(state.platform, reply.blocked), history), obs)
     await state.client.overlay("state", state="stopped", label="Declined")
     try:
         obs = await _observe(state)
@@ -898,7 +930,7 @@ def _refused(exc: ComputerError, platform: str | None = None) -> ToolOutcome:
         )
     if code == "permission_missing":
         return ToolOutcome(
-            content=vocabulary(platform).permission_missing,
+            content=permission_text(platform, exc.message),
             ok=False, reason="computer_permission_missing",
         )
     if code == "helper_unavailable":
