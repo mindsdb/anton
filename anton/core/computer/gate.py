@@ -1293,6 +1293,9 @@ class Gate:
         for el in elements.items if elements is not None else ():
             self.saw(el.name, el.dialog, words=False)
             self.saw(el.value)
+        # A terminal's output is data read off the screen, like a field's value.
+        for line in elements.terminal_lines() if elements is not None else ():
+            self.saw(line)
 
     # -- tiers 3 and 4 --
 
@@ -1563,7 +1566,9 @@ class Gate:
             # Clicking a text field focuses it; clicking anything else may
             # open a sheet whose default button takes Return, so focus is unknown.
             hit = self.targets(cmd, elements)
-            field = hit[-1] if hit and role(hit[-1]) in TEXT_INPUT_ROLES else None
+            # A text field, or a terminal's output (contract v1.7): clicking
+            # it focuses the terminal, so Return there runs a command.
+            field = hit[-1] if hit and (role(hit[-1]) in TEXT_INPUT_ROLES or role(hit[-1]) == "terminal") else None
             self.focus, self.focus_known = field, field is not None
         elif cmd.verb == "open" or (cmd.verb == "press" and keys_of(cmd) - {"shift", "space", "delete"} - _CHAR_KEYS):
             self.focus, self.focus_known = None, False

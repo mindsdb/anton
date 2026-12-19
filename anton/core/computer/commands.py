@@ -36,7 +36,7 @@ from dataclasses import dataclass, field
 from typing import Any, Union
 from urllib.parse import unquote, urlsplit
 
-from anton.core.computer.models import Element, Elements
+from anton.core.computer.models import TERMINAL_ROLE, Element, Elements
 from anton.core.computer.per_os import DARWIN, WIN32, os_of, vocabulary
 
 MAX_TYPE_CHARS = 2_000
@@ -349,6 +349,14 @@ def _element_line(verb: str, verb_raw: str, verb_word: str, rest: str, raw: str,
     el = elements.get(n)
     if el is None:
         return bad("no_element", f"no element #{n} in the table")
+    if (el.role or "").lower() == TERMINAL_ROLE:
+        # Contract v1.7: the output area is read only; typing goes to the
+        # terminal's own focus, through the gate's terminal rules.
+        return bad(
+            "read_only",
+            f"#{n} is the terminal's output and is read only; to type a command, use type \"…\" in the "
+            "focused terminal (click its window first if it isn't)",
+        )
     if kind != "el_focus" and not el.enabled:
         return bad("element_disabled", f"element #{n} is disabled")
     args: dict[str, Any] = {"n": n}

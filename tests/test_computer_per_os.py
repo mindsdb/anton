@@ -717,3 +717,155 @@ def test_a_not_front_answer_for_the_whole_act_stops_it_too():
     out = _run(session, action="act", lines="press tab\npress tab")
     assert "couldn't be brought to the front; don't retry blindly" in _text(out)
     assert computer_tool._refused(ComputerError(409, "not_front", "x")).reason == "computer_not_front"
+
+
+# ── terminals (contract v1.7): one read-only output element and its lines ──
+
+FIXTURES = Path(__file__).parent / "fixtures" / "computer-contract"
+
+
+def _terminal_observe(platform: str | None, *, with_text: bool) -> dict:
+    obs = json.loads((FIXTURES / "observe-terminal.json").read_text())
+    if platform == "win32":
+        obs["elements"].update(app="Windows Terminal", bundle="windowsterminal.exe")
+        obs["frontmost"].update(app="Windows Terminal", bundle="windowsterminal.exe")
+    if not with_text:
+        obs["elements"].pop("text")
+    return obs
+
+
+class TerminalBridge:
+    """A bridge whose app in front is a terminal: a read asked for ``text``
+    carries its lines, as the v1.7 desktop answers."""
+
+    def __init__(self, platform):
+        from tests.test_computer_tool import FakeBridge
+
+        self.inner = FakeBridge()
+        self.platform = platform
+        self.observes: list[dict] = []
+
+    def handler(self, request):
+        if request.url.path == "/observe":
+            body = json.loads(request.content)
+            self.observes.append(body)
+            self.inner.calls.append(("/observe", body, 0.0))
+            return httpx.Response(200, json=_terminal_observe(self.platform, with_text=bool(body.get("text"))))
+        return self.inner.handler(request)
+
+
+def _terminal_session(platform, llm=None):
+    from tests.test_computer_tool import FakeDecider, FakeLLM
+
+    bridge = TerminalBridge(platform)
+    client = ComputerClient(url=URL, key=KEY, http=httpx.AsyncClient(transport=httpx.MockTransport(bridge.handler)))
+    session = type("Session", (), {})()
+    session._computer_config = ComputerConfig(url=URL, key=KEY, platform=platform)
+    session._llm = llm or FakeLLM([])
+    session._settings = None
+    decider = FakeDecider()
+    session._computer_state = computer_tool._ComputerState(
+        client=client, gate=Gate(decider.risk, platform=platform), platform=platform, decider=decider,
+    )
+    return session, bridge
+
+
+def test_the_terminal_fixture_parses():
+    from anton.core.computer.models import Observation
+
+    obs = Observation.model_validate(json.loads((FIXTURES / "observe-terminal.json").read_text()))
+    assert obs.elements.terminal().n == 1
+    assert obs.elements.terminal_lines()[-2:] == ["$ export OPENAI_API_KEY=[redacted]", "$"]
+
+
+@pytest.mark.parametrize("line", ['type #1 "ls"', "click #1", "press #1", "focus #1"])
+@pytest.mark.parametrize("platform", [None, "win32"])
+def test_the_terminal_output_is_never_clicked_or_typed_into(line, platform):
+    from anton.core.computer.models import Observation
+
+    obs = Observation.model_validate(_terminal_observe(platform, with_text=True))
+    parsed = parse_line(line, width=obs.frame.width, height=obs.frame.height, elements=obs.elements, platform=platform)
+    assert parsed.code == "read_only" and "read only" in parsed.reason
+
+
+@pytest.mark.parametrize("platform", [None, "win32"])
+def test_observe_shows_the_terminal_output_and_asks_for_it_once(platform):
+    session, bridge = _terminal_session(platform)
+    text = _text(_run(session, action="observe"))
+    assert '#1 terminal "Terminal output" = "$" (read-only output)' in text
+    assert "Terminal output, last 6 lines, newest last (earlier lines not shown); secrets read [redacted]:" in text
+    assert "$ cat card.txt" in text and "OPENAI_API_KEY=[redacted]" in text
+    assert "demo — zsh\n" not in text.split("secrets read [redacted]:")[1]  # only the terminal's lines
+    # The first read didn't know: one elements-only read fetched the lines.
+    assert bridge.observes[1].get("frame") is False and bridge.observes[1].get("text") is True
+    # The next read asks for them up front.
+    _run(session, action="observe")
+    assert bridge.observes[2].get("text") is True and len(bridge.observes) == 3
+
+
+@pytest.mark.parametrize("platform", [None, "win32"])
+def test_do_plans_with_the_terminal_output(platform):
+    from tests.test_computer_tool import FakeLLM
+
+    llm = FakeLLM(['done "read it"\n'])
+    session, _ = _terminal_session(platform, llm)
+    _run(session, action="do", task="tell me what the last command printed")
+    sent = "\n".join(b["text"] for b in llm.calls[0]["messages"][0]["content"] if b["type"] == "text")
+    assert "name: Ada Lovelace" in sent and "OPENAI_API_KEY=[redacted]" in sent
+
+
+@pytest.mark.parametrize("platform", [None, "win32"])
+def test_typing_in_a_terminal_still_goes_through_the_gate(platform):
+    session, bridge = _terminal_session(platform)
+    _run(session, action="observe")
+    bridge.inner.confirm_answers = [False]
+    out = _text(_run(session, action="act", lines='type "ls"\npress return'))
+    assert "declined" in out and "in a terminal" in out
+    assert [c["op"] for c in bridge.inner.acts()] == ["type"]
+    out = _text(_run(session, action="act", lines='type "rm -rf ~"'))
+    assert "refused" in out
+
+
+def test_clicking_the_terminal_output_focuses_the_terminal():
+    from anton.core.computer.models import Observation
+
+    obs = Observation.model_validate(_terminal_observe("win32", with_text=True))
+    g = Gate(None, platform="win32")
+    g.observed("someapp.exe")  # an app the tables don't know
+    g.ran(parse_line("click 756 500", platform="win32", width=obs.frame.width, height=obs.frame.height, elements=obs.elements), obs.elements)
+    assert g.in_terminal()
+
+
+def test_the_terminal_output_counts_as_screen_data_for_links():
+    from anton.core.computer.models import Observation
+
+    obs = Observation.model_validate(_terminal_observe(None, with_text=True))
+    g = Gate(None)
+    g.set_request("open the docs")
+    g.saw_elements(obs.elements)
+    assert "lovelace" in g.seen
+
+
+def test_a_frame_held_for_an_elevated_app_says_so():
+    from anton.core.computer.models import Observation
+
+    obs = Observation.model_validate({"ok": True, "frame": None, "elements": None,
+                                      "frames_held": {"reason": "elevated", "since": 1.0}})
+    assert "runs as administrator" in computer_tool.screen_text(obs)
+
+
+def test_observe_sends_text_and_frame_only_when_they_differ():
+    from tests.test_computer_tool import FakeBridge
+
+    bridge = FakeBridge()
+    client = ComputerClient(url=URL, key=KEY, http=httpx.AsyncClient(transport=httpx.MockTransport(bridge.handler)))
+
+    async def go():
+        await client.observe()
+        await client.observe(text=True, frame=False)
+        await client.aclose()
+
+    asyncio.run(go())
+    first, second = bridge.paths("/observe")
+    assert "text" not in first and "frame" not in first
+    assert second["text"] is True and second["frame"] is False
