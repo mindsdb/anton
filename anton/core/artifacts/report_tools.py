@@ -30,6 +30,8 @@ import re
 from html.parser import HTMLParser
 from pathlib import Path
 
+from anton.core.artifacts.web_fonts import is_web_font_stylesheet
+
 __all__ = [
     "Html", "page", "section", "para", "bullets", "table", "bar_chart", "filter_table",
     "link", "inline", "rel_link", "data", "save", "check", "update", "insert",
@@ -272,7 +274,7 @@ def link(href: str, text: str) -> Html:
 
 
 def inline(*parts) -> Html:
-    """Text and links run together, for use inside para, bullets or table cells."""
+    """Text, links or whole blocks run together, for one para, list item, table cell or ``update``."""
     return Html("".join(_esc(p) for p in parts))
 
 
@@ -393,7 +395,8 @@ class _Reader(HTMLParser):
 # `script-src`), where the html-app generator loads Tailwind, ECharts and its
 # map libraries. Matched by host, as the generator's verifier matches it
 # (`generate_artifact.verifiers._PREVIEW_SCRIPT_HOST`); the preview loads no
-# external stylesheet or image from any host.
+# external image from any host, and no external stylesheet but a listed web
+# font's (`web_fonts`).
 _PREVIEW_SCRIPT_HOST = "cdn.jsdelivr.net"
 _EXTERNAL_URL = re.compile(r"\s*(?:https?:)?//([^/?#\s:]+)", re.I)
 
@@ -419,7 +422,8 @@ def check(path) -> dict:
     """Read a saved page back. Raises ValueError on structural problems.
 
     Checks: lang and viewport present, no external scripts (but scripts from
-    the app preview's script host, `cdn.jsdelivr.net`), styles or images,
+    the app preview's script host, `cdn.jsdelivr.net`), styles (but a listed
+    web font's stylesheet) or images,
     unique element ids, every local link resolving to an existing file, and no
     HTML tags shown to the reader as text (markup passed as a plain string is
     escaped; wrap trusted markup from these helpers, or pass it to ``section``).
@@ -437,7 +441,9 @@ def check(path) -> dict:
         problems.append("no viewport meta tag")
     external = [
         url for tag, url in reader.resources
-        if (host := _external_host(url)) is not None and not (tag == "script" and host == _PREVIEW_SCRIPT_HOST)
+        if (host := _external_host(url)) is not None
+        and not (tag == "script" and host == _PREVIEW_SCRIPT_HOST)
+        and not (tag == "link" and is_web_font_stylesheet(url))
     ]
     if external:
         problems.append(f"external resources: {external}")

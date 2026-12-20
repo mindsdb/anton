@@ -10,6 +10,9 @@ from anton.core.artifacts.presentation_guidance import (
     PRESENTATION_GUIDANCE,
     is_presentation_request,
 )
+from anton.core.artifacts.styles import catalog
+from anton.core.artifacts.styles.render import contrast, tokens
+from anton.core.llm.prompt_builder import SESSION_CONTEXT_MARKER
 from anton.core.llm.provider import LLMResponse, StreamComplete
 from anton.core.tools.generate_artifact import component_page, fast_static, observed_data, prompts
 from anton.core.tools.generate_artifact.state import BrowserCheck, GenState
@@ -25,8 +28,8 @@ def test_only_a_deck_build_carries_the_deck_rules_after_the_shared_prefix(tmp_pa
     deck = prompts.build_subagent_system_prompt(tmp_path, presentation=True)
     assert PRESENTATION_GUIDANCE not in page
     assert deck.count(PRESENTATION_GUIDANCE) == 1
-    # Everything before the deck block is the page build's prompt: one cached prefix.
-    assert deck.startswith(page[: page.index("## UI language")].rstrip())
+    # Everything before the deck block is the page build's static prompt: one cached prefix.
+    assert deck.startswith(page.split(SESSION_CONTEXT_MARKER)[0])
     # A fullstack frontend is never a deck.
     assert PRESENTATION_GUIDANCE not in prompts.build_frontend_system_prompt(tmp_path)
 
@@ -44,15 +47,17 @@ def test_a_deck_is_recognised_in_the_request(text, deck):
     assert is_presentation_request(text, None) is deck
 
 
-def test_the_deck_rules_replace_the_app_defaults_and_load_no_web_font():
-    assert "replace the app defaults (the dark theme, the system sans, cards)" in PRESENTATION_GUIDANCE
+def test_the_deck_takes_its_look_from_the_style_and_loads_no_unlisted_web_font():
+    # The fonts are the STYLE section's (test_web_fonts); no other host, @import or @font-face.
+    assert "replace the app defaults (cards, dense panels)" in PRESENTATION_GUIDANCE
     assert "without the\n  'dark' theme on a light deck" in PRESENTATION_GUIDANCE
+    assert "the STYLE section's deck translation and tokens are the\n  deck's look" in PRESENTATION_GUIDANCE
     for rules in (CRAFT_GUIDANCE, PRESENTATION_GUIDANCE):
         assert not re.search(r"fonts\.(googleapis|gstatic)\.com|@import|@font-face", rules)
-    palettes = [line for line in PRESENTATION_GUIDANCE.splitlines() if line.count("#") >= 5]
-    assert len(palettes) == 6
-    for line in palettes:
-        assert all(re.fullmatch(r"#[0-9a-f]{6}", c) for c in re.findall(r"#\w+", line))
+    # The palettes and pairings are the catalog's now (ENG-5738).
+    assert not re.search(r"#[0-9a-f]{6}", PRESENTATION_GUIDANCE)
+    for gone in ("PALETTES", "TYPE PAIRINGS", "WEB FONT PAIRINGS", "one palette"):
+        assert gone not in PRESENTATION_GUIDANCE, gone
     for must in ("arrow keys", "counter", "full-screen", "URL hash", "@page", "Speaker notes"):
         assert must in PRESENTATION_GUIDANCE, must
 
@@ -98,7 +103,10 @@ async def test_a_data_backed_deck_skips_the_component_writer(tmp_path, monkeypat
     assert not calls[0]["system"].startswith(component_page.SYSTEM)
     assert calls[0]["system"].count(PRESENTATION_GUIDANCE) == 1
     assert calls[0]["system"].count(CRAFT_GUIDANCE) == 1
-    assert observed_data.strip_binding((tmp_path / "index.html").read_text()) == html
+    from anton.core.artifacts.deck_fit import ensure_deck_fit
+
+    # The page as written, with the host's fit script (ENG-5521).
+    assert observed_data.strip_binding((tmp_path / "index.html").read_text()) == ensure_deck_fit(html)
 
 
 def test_a_slide_always_fits_the_window_without_scrolling():
@@ -107,8 +115,10 @@ def test_a_slide_always_fits_the_window_without_scrolling():
     from anton.core.artifacts.presentation_guidance import PRESENTATION_GUIDANCE
 
     assert "nobody\n  scrolls up or down to read one" in PRESENTATION_GUIDANCE
-    assert "transform: scale(min(innerWidth / 1920" in PRESENTATION_GUIDANCE
-    assert "`overflow: hidden`" in PRESENTATION_GUIDANCE
+    # The host scales the marked stage (ENG-5521); the model writes no fit code.
+    assert "marked\n  `data-deck-stage`" in PRESENTATION_GUIDANCE
+    assert "write no scale, zoom or centring code of your own" in PRESENTATION_GUIDANCE
+    assert "transform: scale(min(innerWidth / 1920" not in PRESENTATION_GUIDANCE
     assert "Never let a slide's height\n  follow its content" in PRESENTATION_GUIDANCE
     assert "the\n  whole slide shows without scrolling" in PRESENTATION_GUIDANCE
 
@@ -139,3 +149,64 @@ def test_a_deck_must_scale_to_the_window_both_ways(page, fits):
     # Only decks are checked.
     page_check = verifiers.verify_frontend(html, is_fullstack=False)
     assert not any(e.startswith("A slide must fit") for e in page_check.errors)
+
+
+@pytest.mark.parametrize("slug", catalog.slugs())
+def test_every_style_reads(slug):
+    """Ink clears 4.5:1 on the ground text sits on (the page, or for a desktop
+    style its windows), and the text on the accent 3:1, as on a button."""
+    values = tokens(catalog.get(slug), None)
+    assert max(contrast(values["fg"], values["bg"]), contrast(values["fg"], values["surface"])) >= 4.5
+    assert contrast(values["on-accent"], values["accent"]) >= 3
+
+
+def test_the_deck_rules_are_a_starting_kit_not_a_cage():
+    """Decks came out plain: the rules read as limits, and nothing said the
+    page can do what slide software cannot."""
+    assert "a starting kit, not a cage" in PRESENTATION_GUIDANCE
+    assert "Only MECHANICS and the\n  checks at the end are fixed" in PRESENTATION_GUIDANCE
+    for idea in ("asymmetric grids", "counts up", "stroke-dashoffset", "startViewTransition", "feTurbulence"):
+        assert idea in PRESENTATION_GUIDANCE, idea
+
+
+def test_deck_controls_and_titles_never_cover_text():
+    """A deck's controls sat on its footer and a two-line title ran into the
+    subtitle under it."""
+    assert "never over a footer, source line or title" in PRESENTATION_GUIDANCE
+    assert "give a\n  title that may wrap the room for its second line" in PRESENTATION_GUIDANCE
+    assert "no text touches other text or the controls" in PRESENTATION_GUIDANCE
+
+
+def test_the_design_direction_follows_the_page_kind(tmp_path):
+    """Every page used to start from the dark dashboard look, a landing page too."""
+    rules = prompts.build_subagent_system_prompt(tmp_path)
+    flat = " ".join(rules.split())
+    for kind in ("a dashboard or data tool is scanned", "a report reads top to bottom",
+                 "a landing page persuades", "never the dashboard look",
+                 "the STYLE section after these rules sets the look"):
+        assert kind in flat, kind
+    assert "- Dark theme: background" not in rules
+    assert "#0d1117" not in rules
+    assert "customise background to #0d1117" not in rules
+    assert "LAYOUT SAFETY: text never lands on other text" in rules
+    assert "Page kind: dashboard | report | landing | deck | event | tool" in prompts._TECH_SPEC_CONTENT
+    assert "landing page, product page, website or editorial" in component_page.SYSTEM
+
+
+def test_decks_get_transitions_and_visualization_ideas_that_run_in_the_preview():
+    """Decks came out static. The kit names motion and charts that work with
+    what the preview loads: CSS, SVG, canvas, Web Animations, View
+    Transitions, ECharts and globe.gl."""
+    for idea in ("view-transition-name", "clip-path", "perspective", "Kinetic type", "Builds:",
+                 "universalTransition", "animationDelay", "endLabel", "sankey", "globe.gl",
+                 "particle field"):
+        assert idea in PRESENTATION_GUIDANCE, idea
+    # Motion ends, respects reduced motion and prints still.
+    assert "everything\n  shows in its final state at once" in PRESENTATION_GUIDANCE
+    assert "pauses on hidden slides" in PRESENTATION_GUIDANCE
+    # The fast path's rule against endless loops holds for decks too.
+    assert "no endless loop unless the user\n  asks for motion" in PRESENTATION_GUIDANCE
+    assert "animation ends in a still final frame that prints" in PRESENTATION_GUIDANCE
+    # No library the preview blocks.
+    for blocked in ("gsap", "three.js", "anime.js", "lottie", "d3-transition"):
+        assert blocked not in PRESENTATION_GUIDANCE.lower(), blocked

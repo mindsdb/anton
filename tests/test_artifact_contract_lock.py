@@ -388,8 +388,10 @@ RULES: tuple[Rule, ...] = (
     Rule("errors", "A data service is called from the browser: ",
          _both(_FRONT_BOTH, "a data service is called from the")),
     # ENG-5126: a deck's slide scaled by one axis ran past the window's edge.
-    Rule("errors", "A slide must fit the window's width and height: scale the stage by ",
-         (("deck", "scale(min(innerWidth / 1920"),)),
+    # ENG-5521: the host's fit script scales the stage the deck marks; an
+    # unmarked deck must still scale both ways itself.
+    Rule("errors", "A slide must fit the window's width and height: no element is marked ",
+         (("deck", "data-deck-stage"),)),
     # Root-relative paths. This does not reopen I-17 above: that decision is
     # about ABSOLUTE URLs, which stay unchecked. A value that starts with a
     # single `/` is a different defect — the page is served under a path
@@ -417,6 +419,9 @@ RULES: tuple[Rule, ...] = (
     # policy loads scripts only from cdn.jsdelivr.net.
     Rule("errors", "Script from a host a live app does not load: ",
          (("frontend", "https://cdn.jsdelivr.net/npm/"),)),
+    # Any font but a verified one (ENG-5738): both builders carry WEB FONTS.
+    Rule("errors", "Font not in the verified list: ",
+         (("html", "No other font URL or host"), ("frontend", "No other font URL or host"))),
     # The same policy's stylesheets and images: advisory, as for the preview.
     Rule("warnings", "External resource a live app does not load: ",
          (("frontend", "https://cdn.jsdelivr.net/npm/"),)),
@@ -432,6 +437,8 @@ RULES: tuple[Rule, ...] = (
          (("html", "local file that does not exist"),)),
     Rule("errors", "Loaded in a headless browser from the running backend, the page requested a URL that failed: ",
          (("frontend", "a URL that failed"),)),
+    Rule("errors", "Loaded in a headless browser, text was drawn over other text: ",
+         _both(_FRONT_BOTH, "text drawn over other")),
     Rule("warnings", "Loaded in a headless browser, the page rendered no visible text or elements.",
          _both(_FRONT_BOTH, "no visible text")),
     # ── _render_verdict: the render-check service loads the html-app page the

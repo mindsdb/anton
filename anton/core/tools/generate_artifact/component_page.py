@@ -15,7 +15,8 @@ Prefer CoworkPage for all dashboards, charts, Gantt/timeline views, network/flow
 graph/sankey with built-in click-a-node link highlighting), route/point maps, globes, and
 filterable/expandable tables. Return USE_HTML_WRITER only if the request genuinely requires custom
 interactive widgets this API cannot express (such as editable form calculators or non-globe 3D
-scenes). Never omit a requirement to fit.
+scenes), or if it is not a dashboard at all: a landing page, product page, website or editorial
+piece needs its own design, never this runtime's dashboard look. Never omit a requirement to fit.
 
 Use `await CoworkPage(config)`. API:
 config = {title, lang:'en' (the user's language code), subtitle?, overview?:{lead?,metrics?}, emptyText?, loadingText?, errorText?, controls?:[

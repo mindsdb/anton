@@ -8,7 +8,8 @@
 // blob between RESULT_JSON_START/RESULT_JSON_END on stdout: console errors
 // scoped to the target's own directory (excludes Electron's own internal
 // diagnostics, e.g. its CSP warning — filtered by source, not content),
-// failed local (file://) asset requests, and whether the renderer crashed.
+// failed local (file://) asset requests, whether the renderer crashed, and
+// text drawn over other text (OVERLAP_CHECK).
 //
 // Network policy (onBeforeRequest below): runs automatically per cell,
 // unlike a human opening the artifact, so it's tighter than normal runtime.
@@ -47,9 +48,102 @@ const EMPTY_PAGE_CHECK = `(() => {
   return visibleChildren.length === 0 && !hasText;
 })()`;
 
+// Text drawn on top of other text: a headline whose second line runs into
+// the subtitle under it, a deck's controls over its footer. Each visible
+// text run is measured as the browser drew it (Range rects follow
+// transforms, so a scaled slide stage is measured as shown) and every pair
+// from two unrelated elements is compared. Skipped, so a page that hides
+// text on purpose is not flagged: SVG text (chart labels place themselves),
+// aria-hidden and form-option text, anything nearly transparent, anything
+// clipped away by an overflow ancestor, and text under a fixed or sticky
+// bar with an opaque background (the bar covers it; the reader sees one).
+// Web fonts are waited for (at most a second) and running animations are
+// finished first, so the final frame is measured in its own type.
+// At most five pairs, each named by the start of both texts.
+const OVERLAP_CHECK = `(async () => {
+  const root = document.body;
+  if (!root) return [];
+  // A web font that arrives late resets every line it sets.
+  if (document.fonts) {
+    await Promise.race([document.fonts.ready, new Promise((done) => setTimeout(done, 1000))]);
+  }
+  // Measure the final frame: an entrance animation still running at the
+  // check (staggered words sliding in) is not an overlap. An infinite
+  // animation cannot finish and is measured where it is.
+  for (const animation of document.getAnimations ? document.getAnimations() : []) {
+    try { animation.finish(); } catch (_) {}
+  }
+  const IGNORE = 'svg, [aria-hidden="true"], script, style, template, noscript, select, option, datalist';
+  const alpha = (color) => {
+    const m = /rgba?\\(([^)]+)\\)/.exec(color || '');
+    if (!m) return 0;
+    const parts = m[1].split(/[ ,\\/]+/).filter(Boolean);
+    return parts.length > 3 ? parseFloat(parts[3]) : 1;
+  };
+  const pinned = (el) => {
+    for (let e = el; e && e !== root; e = e.parentElement) {
+      const pos = getComputedStyle(e).position;
+      if (pos === 'fixed' || pos === 'sticky') return e;
+    }
+    return null;
+  };
+  const opaqueUpTo = (el, top) => {
+    for (let e = el; e; e = e.parentElement) {
+      const cs = getComputedStyle(e);
+      if (alpha(cs.backgroundColor) >= 0.95 || cs.backgroundImage !== 'none') return true;
+      if (e === top) return false;
+    }
+    return false;
+  };
+  const shown = (el) => {
+    let opacity = 1;
+    for (let e = el; e; e = e.parentElement) opacity *= parseFloat(getComputedStyle(e).opacity);
+    return opacity >= 0.1 && getComputedStyle(el).visibility === 'visible';
+  };
+  const unclipped = (el, r) => {
+    for (let e = el.parentElement; e && e !== document.documentElement; e = e.parentElement) {
+      const cs = getComputedStyle(e);
+      if (cs.overflowX === 'visible' && cs.overflowY === 'visible') continue;
+      const c = e.getBoundingClientRect();
+      if (r.right <= c.left || r.left >= c.right || r.bottom <= c.top || r.top >= c.bottom) return false;
+    }
+    return true;
+  };
+  const runs = [];
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  for (let node = walker.nextNode(); node && runs.length < 800; node = walker.nextNode()) {
+    const text = node.textContent.replace(/\\s+/g, ' ').trim();
+    const el = node.parentElement;
+    if (!text || !el || el.closest(IGNORE) || !shown(el)) continue;
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    for (const r of range.getClientRects()) {
+      if (r.width > 2 && r.height > 4 && unclipped(el, r)) runs.push({ el, r, text, pin: pinned(el) });
+    }
+  }
+  const found = [];
+  const seen = new Set();
+  for (let i = 0; i < runs.length; i++) {
+    for (let j = i + 1; j < runs.length; j++) {
+      const a = runs[i], b = runs[j];
+      if (a.el === b.el || a.el.contains(b.el) || b.el.contains(a.el)) continue;
+      const w = Math.min(a.r.right, b.r.right) - Math.max(a.r.left, b.r.left);
+      const h = Math.min(a.r.bottom, b.r.bottom) - Math.max(a.r.top, b.r.top);
+      if (w < 8 || h < 0.4 * Math.min(a.r.height, b.r.height)) continue;
+      if (a.pin !== b.pin && ((a.pin && opaqueUpTo(a.el, a.pin)) || (b.pin && opaqueUpTo(b.el, b.pin)))) continue;
+      const key = a.text + '\\u0000' + b.text;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      found.push({ a: a.text.slice(0, 60), b: b.text.slice(0, 60) });
+      if (found.length >= 5) return found;
+    }
+  }
+  return found;
+})()`;
+
 app.whenReady().then(() => {
   const targetPath = process.env.ANTON_HTML_LINT_TARGET;
-  const result = { consoleErrors: [], failedRequests: [], blockedRequests: [], crashed: false, crashDetails: null, emptyPage: false };
+  const result = { consoleErrors: [], failedRequests: [], blockedRequests: [], crashed: false, crashDetails: null, emptyPage: false, overlaps: [] };
 
   if (!targetPath) {
     emitAndExit(result);
@@ -72,6 +166,9 @@ app.whenReady().then(() => {
 
   const win = new BrowserWindow({
     show: false,
+    // A laptop screen, so the overlap check measures the desktop layout.
+    width: 1280,
+    height: 800,
     webPreferences: {
       offscreen: true,
       sandbox: true,
@@ -171,6 +268,7 @@ app.whenReady().then(() => {
         clearTimeout(hardTimeout);
         if (!result.crashed) {
           result.emptyPage = await win.webContents.executeJavaScript(EMPTY_PAGE_CHECK).catch(() => false);
+          result.overlaps = await win.webContents.executeJavaScript(OVERLAP_CHECK).catch(() => []);
         }
         emitAndExit(result);
       }, SETTLE_MS);

@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from anton.core.artifacts.web_fonts import is_font_url, is_web_font_stylesheet
 from anton.core.artifacts import html_lint, render_check
 from anton.core.artifacts.geography import GeographyRequirement, check_geography
 from anton.core.artifacts.html_lint import lint_html, lint_url
@@ -220,8 +221,9 @@ _HINT_API_CALL = (
 _HINT_EMBED = "Embed the data in the page instead of fetching it."
 # The one host the app preview's content security policy lets a page load a
 # script from (cowork's web shell, `script-src`). Its `style-src` and
-# `img-src` name no host a page can use, so an external stylesheet or image
-# never loads there at all. Matched by host, not by library name, so a
+# `font-src` name the same host for the verified web fonts
+# (`web_fonts`), and its `img-src` names none, so any other external
+# stylesheet, and every external image, never loads there at all. Matched by host, not by library name, so a
 # library from another CDN is flagged whatever it is called.
 _PREVIEW_SCRIPT_HOST = "cdn.jsdelivr.net"
 _SCRIPT_TAG = re.compile(r"<script\b[^>]*>", re.I)
@@ -355,9 +357,32 @@ def _external_host(url: str) -> str | None:
     return m.group(1).lower() if m else None
 
 
+# A URL in CSS: an `@import`, or a `url(...)` such as a `@font-face` source.
+_CSS_URL = re.compile(
+    r"""@import\s+(?:url\(\s*)?['"]?(?P<imported>[^'")\s;]+)|url\(\s*['"]?(?P<url>(?:https?:)?//[^'")\s]+)""", re.I
+)
+
+
+def _unlisted_fonts(html: str) -> list[str]:
+    """Font stylesheets and files the page loads from outside the verified
+    list (`web_fonts`), in page order without repeats."""
+    found: list[str] = []
+    for tag in _LINK_TAG.finditer(html):
+        body = _TAG_BODY.match(html, tag.start())
+        href = _attr_value(_HREF_ATTR, body.group() if body else "")
+        if href and is_font_url(href) and not is_web_font_stylesheet(href):
+            found.append(href)
+    for m in _CSS_URL.finditer(html):
+        url = m["imported"] or m["url"]
+        if is_font_url(url) and not is_web_font_stylesheet(url):
+            found.append(url)
+    return list(dict.fromkeys(found))
+
+
 def _resources_the_preview_blocks(html: str) -> list[str]:
-    """External scripts from a host other than `_PREVIEW_SCRIPT_HOST`, and
-    every external stylesheet and image, in page order without repeats."""
+    """External scripts from a host other than `_PREVIEW_SCRIPT_HOST`, every
+    external stylesheet but a listed web font's, and every external image, in
+    page order without repeats."""
     found: list[tuple[int, str]] = []
     for tag in _SCRIPT_TAG.finditer(html):
         src = _attr_value(_SRC_ATTR, tag.group())
@@ -373,7 +398,7 @@ def _resources_the_preview_blocks(html: str) -> list[str]:
         rel = _LINK_REL.search(text)
         rels = (rel["quoted"] or rel["bare"] or "").lower().split() if rel else []
         href = _attr_value(_HREF_ATTR, text)
-        if "stylesheet" in rels and href and _external_host(href) is not None:
+        if "stylesheet" in rels and href and _external_host(href) is not None and not is_web_font_stylesheet(href):
             found.append((tag.start(), href))
     for tag in _IMG_TAG.finditer(html):
         src = _attr_value(_SRC_ATTR, tag.group())
@@ -522,7 +547,16 @@ _READS_HEIGHT = re.compile(r"\b(?:innerHeight|clientHeight|\d*vh)\b")
 
 
 def _fits_both_ways(html: str) -> bool:
-    return "scale(" in html and bool(_READS_WIDTH.search(html)) and bool(_READS_HEIGHT.search(html))
+    # The host's fit script does it (ENG-5521) for a page that marks its
+    # stage. The script alone, with nothing marked, may find nothing to fit,
+    # and its own text reads both axes, so it is never taken as the page's
+    # own fit code: an unmarked page must still scale both ways itself.
+    from anton.core.artifacts.deck_fit import has_deck_fit, has_deck_stage, strip_deck_fit
+
+    if has_deck_fit(html) and has_deck_stage(html):
+        return True
+    own = strip_deck_fit(html)
+    return "scale(" in own and bool(_READS_WIDTH.search(own)) and bool(_READS_HEIGHT.search(own))
 
 
 def verify_frontend(
@@ -552,8 +586,10 @@ def verify_frontend(
     # 2b. A deck's slides fit the window both ways.
     if presentation and not _fits_both_ways(html):
         errors.append(
-            "A slide must fit the window's width and height: scale the stage by "
-            "min(innerWidth / 1920, innerHeight / 1080)."
+            "A slide must fit the window's width and height: no element is marked "
+            "data-deck-stage. Build every slide inside ONE element with width: 1920px; "
+            "height: 1080px and the attribute data-deck-stage; the host's script scales "
+            "and centres that element to the window."
         )
 
     # 3. api-base meta (fullstack only).
@@ -689,6 +725,18 @@ def verify_frontend(
                 "version these rules name, or write the code into the page."
             )
 
+    # A font from anywhere but the verified list: an unpinned or unhashed file
+    # could change under the page, and the hosts allow only these.
+    fonts = _unlisted_fonts(html)
+    if fonts:
+        listed = ", ".join(_shown_value(url) for url in fonts[:_EXTERNAL_SHOWN])
+        if len(fonts) > _EXTERNAL_SHOWN:
+            listed += f" and {len(fonts) - _EXTERNAL_SHOWN} more"
+        errors.append(
+            f"Font not in the verified list: {listed}. Load only the `<link>` tags the STYLE section "
+            "lists, copied whole with their `integrity`, or use system font stacks."
+        )
+
     # ── Warnings (advisory) ────────────────────────────────────────────────
     # Block-level containers without any stable id — weak anchors for the
     # comment layer. Advisory only (never fails the step).
@@ -720,8 +768,9 @@ def verify_frontend(
             listed += f" and {len(blocked) - _EXTERNAL_SHOWN} more"
         warnings.append(
             f"External resource the app preview does not load: {listed}. The preview loads "
-            "scripts only from https://cdn.jsdelivr.net/npm/ and no external stylesheet or "
-            "image: put styles in a <style> block and embed images as data: URIs."
+            "scripts only from https://cdn.jsdelivr.net/npm/, no external stylesheet but a "
+            "listed web font's, and no external image: put styles in a <style> block and "
+            "embed images as data: URIs."
         )
 
     return VerifyResult(errors=errors, warnings=warnings)
@@ -1023,6 +1072,10 @@ def _render_verdict(findings: list[RenderFinding]) -> VerifyResult:
             errors.append(
                 f"Loaded in a headless browser, the page is wider than the screen: {detail} ({where})"
             )
+        elif kind == "overlap":
+            errors.append(
+                f"Loaded in a headless browser, text was drawn over other text: {detail} ({where})"
+            )
         elif kind == "loading_label":
             errors.append(
                 "Loaded in a headless browser, a loading message still showed over a view that had "
@@ -1088,6 +1141,10 @@ def _browser_verdict(findings, *, served: bool) -> VerifyResult:
             errors.append(
                 "Loaded in a headless browser, the page broke the app preview's content "
                 f"security policy (it reaches no host but https://cdn.jsdelivr.net): {f.detail}"
+            )
+        elif f.kind == "overlap":
+            errors.append(
+                f"Loaded in a headless browser, text was drawn over other text: {f.detail}"
             )
         elif f.kind == "empty_page":
             # A warning, not an error: the runner calls this a heuristic. A

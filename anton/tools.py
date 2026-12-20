@@ -506,6 +506,22 @@ def _share_org_refused(console: "Console", err: "ArtifactShareOrgRequiredError")
     return f"PUBLISH FAILED: {err.reason} {SHARE_ORG_REQUIRED_INSTRUCTION}"
 
 
+def _session_read_policy(session: object) -> object | None:
+    """The session's sandbox read policy for the publisher, or None.
+
+    A session whose `_scratchpads` is not a real pool (a host that never set
+    one up, a test double) has no policy to hold to: `read_policy_of` rejects
+    anything but a real sandbox there with TypeError, which must not fail a
+    publish that would otherwise go out unsandboxed exactly as before.
+    """
+    from anton.core.backends.sandbox import read_policy_of
+
+    try:
+        return read_policy_of(getattr(session, "_scratchpads", None))
+    except TypeError:
+        return None
+
+
 async def handle_publish_or_preview(session: ChatSession, tc_input: dict) -> str:
     """Interactive preview/publish flow after dashboard creation.
 
@@ -706,6 +722,8 @@ async def handle_publish_or_preview(session: ChatSession, tc_input: dict) -> str
                 access_version=access_version,
                 previous_access=prev,
                 title=link_title,
+                multi_file=getattr(settings, "multi_file_artifacts", False) is True,
+                policy=_session_read_policy(session),
             )
         except ArtifactOwnedByOtherUserError as e:
             console.print(f"  [anton.error]{e}[/]")
@@ -735,6 +753,8 @@ async def handle_publish_or_preview(session: ChatSession, tc_input: dict) -> str
                         pwd_version=pwd_version,
                         access_version=access_version,
                         title=link_title,
+                        multi_file=getattr(settings, "multi_file_artifacts", False) is True,
+                        policy=_session_read_policy(session),
                     )
                 except ArtifactShareOrgRequiredError as e2:
                     return _share_org_refused(console, e2)
