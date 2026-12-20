@@ -236,7 +236,7 @@ def test_staging_assets_may_read_the_staging_folder(session, staging, monkeypatc
 
     seen: dict = {}
 
-    def stage_assets(items, artifact_path, *, static, owned_roots, policy):
+    def stage_assets(items, artifact_path, *, static, owned_roots, policy, into_assets=False):
         seen["owned_roots"] = owned_roots
         return []
 

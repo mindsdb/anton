@@ -41,6 +41,7 @@ Every rejected patch is written to the editor's JSONL record (``records``).
 from __future__ import annotations
 
 import asyncio
+import os
 import json
 import logging
 import re
@@ -51,9 +52,10 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from anton.core.artifact_editor import prompts
 from anton.core.artifact_editor.checkers import CheckResult, Checker
-from anton.core.artifact_editor.patch import PatchParseError, apply_patch, parse_patch
+from anton.core.artifact_editor.page_shape import page_damage
+from anton.core.artifact_editor.patch import Diagnosis, PatchParseError, apply_patch, parse_patch
 from anton.core.artifact_editor.records import EditRecord
-from anton.core.artifact_editor.workspace import ArtifactWorkspace, Snapshot, WorkspaceError
+from anton.core.artifact_editor.workspace import HTML_SUFFIXES, ArtifactWorkspace, Snapshot, WorkspaceError
 
 if TYPE_CHECKING:
     from anton.core.llm.provider import LLMResponse, ToolCall
@@ -278,6 +280,7 @@ class ArtifactEditor:
         conversation_id: str = "",
         escalation: bool = False,
         max_fix_rounds: int | None = None,
+        design: str = "",
     ) -> None:
         self.ws = workspace
         self.llm = llm
@@ -294,8 +297,14 @@ class ArtifactEditor:
         # failures by MAX_CHECK_FAILURES). A number: at most that many failed
         # checks of any channel go back for repair; the next one gives up.
         self.max_fix_rounds = max_fix_rounds
-        self._base_system = prompts.INSTRUCTIONS + (prompts.QUICK_EDIT_INSTRUCTIONS if escalation else "")
-        self.system = self._base_system
+        self._base_system = prompts.instructions(
+            multi_file=getattr(workspace, "multi_file", False) is True
+        ) + (prompts.QUICK_EDIT_INSTRUCTIONS if escalation else "")
+        # The page's style and the org brand (ENG-5738,
+        # `artifacts.styles.render`): after the static instructions, so those
+        # stay one cached prefix for every page.
+        self.design = design
+        self.system = self._system()
         self._has_cowork_page = False
         self.tools = [*prompts.TOOLS, prompts.HAND_TO_AGENT_TOOL] if escalation else prompts.TOOLS
         self._reset()
@@ -305,6 +314,10 @@ class ArtifactEditor:
         self.served: dict[str, str] = {}
         self.used: dict[str, int] = {}
         self.applied: list[str] = []
+        # Pages only the host's deck fit script changed (ENG-5521): still
+        # written, undone and versioned with the edit, but not named to the
+        # user as something the edit updated.
+        self._fit_only: set[str] = set()
         self.attempted: list[str] = []
         self.unplaced: list[str] = []
         self.read_paths: list[str] = []
@@ -322,11 +335,20 @@ class ArtifactEditor:
         self._snapshots: list[Snapshot] = []
         self._snapshotted: set[str] = set()
         self._restored = False
-        self.system = self._base_system
+        self.system = self._system()
         self._has_cowork_page = False
+
+    def _system(self, *, cowork_page: bool = False) -> str:
+        from anton.core.llm.prompt_builder import with_session_context
+
+        if cowork_page:  # the component runtime keeps its own theme
+            return self._base_system + prompts.COWORK_PAGE_API
+        return with_session_context(self._base_system, self.design)
 
     # ── the run ──────────────────────────────────────────────────────
 
+    # Unlabelled: the router already spots the quick-edit bar's diff calls by their tools,
+    # and the edit_artifact tool's calls stay on the session's model, as before.
     async def edit(self, task: str) -> Outcome:
         """Make the change ``task`` asks for. Never raises except on cancellation.
 
@@ -420,7 +442,7 @@ class ArtifactEditor:
                 if shape:
                     shapes.append(f"{entry.path}: window.ARTIFACT_DATA = {shape}")
         self._has_cowork_page = has_cowork_page
-        self.system = self._base_system + (prompts.COWORK_PAGE_API if has_cowork_page else "")
+        self.system = self._system(cowork_page=has_cowork_page)
         if shapes:
             intro += ("\n\nEMBEDDED DATA (shown in the page as an anton:keep line; its shape, with the first item "
                       "of each list):\n" + "\n".join(shapes))
@@ -535,7 +557,7 @@ class ArtifactEditor:
                     result = await self._check()
                     if result.status == "failed":
                         raise _GiveUp("the model stopped answering, and the check failed", result)
-                    return self._outcome("Updated " + ", ".join(self.applied) + ".", result)
+                    return self._outcome(self._updated(), result)
                 self.empties = 0
                 self._assistant(reply, [])
                 if self.applied:
@@ -574,7 +596,7 @@ class ArtifactEditor:
                     self.complete, self.closing = False, ""
                     self._check_failed(result)
                     continue
-                return self._outcome(self.closing or "Updated " + ", ".join(self.applied) + ".", result)
+                return self._outcome(self.closing or self._updated(), result)
         raise _OutOfRounds()
 
     def _assistant(self, text: str, calls: Sequence[ToolCall]) -> None:
@@ -826,7 +848,17 @@ class ArtifactEditor:
         self._snapshot(list(files))
         self.ws.write(files)
 
+    def _page_damage(self, path: str, before: str | None, after: str) -> str | None:
+        if os.path.splitext(path)[1].lower() not in HTML_SUFFIXES:
+            return None
+        damage = page_damage(before, after)
+        # A CoworkPage page shows only its program, which is not HTML; saving it guards the page around it.
+        if damage and self.ws.is_component_html(self.ws.read_check_text(path) or ""):
+            return None
+        return damage
+
     def _landed(self, paths: Sequence[str]) -> None:
+        self._fit_only.difference_update(paths)
         for path in paths:
             if path not in self.applied:
                 self.applied.append(path)
@@ -903,13 +935,15 @@ class ArtifactEditor:
             return _ToolResult(f"The patch was refused; nothing was changed.{budget}\n\n{detail}", ok=False,
                                detail=["refused: " + _clip(refused[0], 100)])
         unreadable: list[str] = []
+        originals: dict[str, str | None] = {}
 
         def read(path: str) -> str | None:
             try:
-                return self.ws.read(path)
+                originals[path] = self.ws.read(path)
             except WorkspaceError as exc:
                 unreadable.append(str(exc))
                 return None
+            return originals[path]
 
         result = apply_patch(edits, read=read)
         if unreadable:
@@ -917,6 +951,15 @@ class ArtifactEditor:
             self._reject(patch, paths, reasons=[{"kind": "unreadable", "message": u} for u in unreadable],
                          detail=detail, placed=[])
             return _ToolResult(f"The patch could not be applied; nothing was changed.{budget}\n\n{detail}", ok=False)
+        for path in list(result.written):
+            damage = self._page_damage(path, originals[path], result.written[path])
+            if damage:
+                del result.written[path]
+                message = f"this file was not saved, because {damage}."
+                if not any(edit.create for edit in edits if edit.path == path):
+                    message += (f" A line without a prefix is kept, not removed: to replace old lines, start each "
+                                f"with '-', or use @+{path} followed by the whole new page.")
+                result.failed[path] = [Diagnosis(path, -1, "broken_page", message)]
         written = dict(result.written)
         if written:
             try:
@@ -964,7 +1007,57 @@ class ArtifactEditor:
 
     # ── the check ────────────────────────────────────────────────────
 
+    def _fit_decks(self) -> None:
+        """Give a deck page the host's fit script before it is checked (ENG-5521).
+
+        The edited pages and the primary page: an edit to a deck's styles
+        alone still gets its page fitted, and a page an older check wrongly
+        took for a deck gets the script taken off. Written like any other
+        edit, so a failed edit puts it back with the rest.
+        """
+        from anton.core.artifacts.deck_fit import has_deck_fit, looks_like_deck, settle_deck_fit
+
+        primary = getattr(self.ws, "primary", None)
+        paths = [p for p in dict.fromkeys([*self.applied, *([primary] if primary else [])])
+                 if os.path.splitext(p)[1].lower() in HTML_SUFFIXES]
+        for path in paths:
+            view = self._view(path)
+            if not view:
+                continue
+            deck = looks_like_deck(view)
+            if not deck and not has_deck_fit(view):
+                continue
+            # A CoworkPage page shows only its program: the script would land
+            # outside it, and the workspace refuses that write.
+            try:
+                raw = (self.ws.folder / path).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if self.ws.is_component_html(raw):
+                continue
+            fitted = settle_deck_fit(view, deck)
+            if fitted == view:
+                continue
+            what = "add the deck fit script to" if deck else "take the deck fit script off"
+            try:
+                self._write({path: fitted})
+            except WorkspaceError as exc:
+                self.progress.log(f"could not {what} {path}: {_clip(str(exc), 120)}")
+                continue
+            fit_only = path not in self.applied
+            unplaced = self.unplaced
+            self._landed([path])
+            self.unplaced = unplaced  # the script landed, not the model's edit
+            if fit_only:
+                self._fit_only.add(path)
+            self.progress.log(("added the deck fit script to " if deck else "took the deck fit script off ") + path)
+
     async def _check(self) -> CheckResult:
+        if self.applied:
+            try:
+                await asyncio.to_thread(self._fit_decks)
+            except Exception:  # noqa: BLE001 — the fit is a help, never a reason to fail the edit
+                _log.debug("the deck fit script was not added", exc_info=True)
         self._stage("checking")
         self.progress.status("Checking the page...")
         started = time.monotonic()
@@ -1008,8 +1101,17 @@ class ArtifactEditor:
         image = (result.screenshot_b64, result.screenshot_media_type) if result.screenshot_b64 else None
         self._say(prompts.CHECK_FAILED + result.describe(), image=image)
 
+    def _updated(self) -> str:
+        """The fallback reply: the files the edit changed, not those only the deck fit script touched."""
+        named = [p for p in self.applied if p not in self._fit_only] or list(self.applied)
+        return "Updated " + ", ".join(named) + "."
+
     def _outcome(self, reply: str, check: CheckResult | None, *, rewrote: bool = False) -> Outcome:
-        return Outcome("applied", reply=reply.strip(), files=list(self.applied), check=check, rewrote=rewrote)
+        reply = reply.strip()
+        if self.unplaced:
+            # The model's own words may claim an edit that never landed.
+            reply = f"{reply} Not saved: the last edit to {', '.join(self.unplaced)}.".strip()
+        return Outcome("applied", reply=reply, files=list(self.applied), check=check, rewrote=rewrote)
 
     # ── the last resort ──────────────────────────────────────────────
 
@@ -1047,6 +1149,9 @@ class ArtifactEditor:
                 raise _GiveUp(f"the model returned no content for {path}")
             if not content.strip() and current.strip():
                 raise _GiveUp(f"refusing to empty {path}: the model returned no content for it")
+            damage = self._page_damage(path, current, content)
+            if damage:
+                raise _GiveUp(f"the rewrite of {path} was not saved, because {damage}")
             try:
                 await asyncio.to_thread(self._write, {path: content})
             except WorkspaceError as exc:

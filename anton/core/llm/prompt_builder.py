@@ -59,6 +59,16 @@ SESSION_CONTEXT_MARKER = "\n\n# SESSION CONTEXT (this project and conversation)\
 # `instructions`, while Claude places its second cache breakpoint here.
 VOLATILE_CONTEXT_MARKER = "\n\n# CONVERSATION CONTEXT (current turn and workspace)\n"
 
+
+def with_session_context(static: str, *session: str) -> str:
+    """`static`, then `SESSION_CONTEXT_MARKER` and the non-empty `session`
+    parts, or `static` alone when there are none. The transports that split
+    at the marker cache the static part on its own, so it is shared by every
+    prompt with the same static text whatever follows the marker."""
+    tail = "\n\n".join(part for part in session if part)
+    return static + (SESSION_CONTEXT_MARKER + tail if tail else "")
+
+
 # Patterns for dynamic / per-workspace / per-conversation clauses inside a host
 # suffix (e.g. local project/artifact paths, attachments, working folders, live
 # app instances, picked Drive files). Extracting them into the volatile tail
@@ -206,6 +216,7 @@ WORKING
 - Connected data sources are listed under SESSION CONTEXT. Their credentials are environment variables named DS_<ENGINE>_<NAME>__<FIELD>; use them directly in code, never read ~/.anton/data_vault/ files, and never print a credential or a token response.
 - Project files are in the working directory. Read only what the task needs; for a long PDF, search its text for the terms you need instead of printing it.
 - Before you count, total or rank rows from a query or API, check whether the result was cut (a truncation flag, a next-page cursor, a row count equal to the limit). If it was, page or split the query until you have every row, or say the figure is partial.
+- Printed output over 12,000 characters is cut in the middle, with an "Attention!" note at the gap. The whole text is in the variable `last_output` until other output is cut or the scratchpad restarts: search it or print a slice before you choose an item, count, rank or say something is missing.
 - If a query or cell fails, read the error and change the approach. Do not repeat the same call. After two or three different attempts, say what failed.
 - When a listed skill matches the task, recall it before you start and follow it.
 - For a page, dashboard, chart or map, follow the ARTIFACTS section below.
@@ -661,4 +672,5 @@ __all__ = [
     "SystemPromptContext",
     "SESSION_CONTEXT_MARKER",
     "VOLATILE_CONTEXT_MARKER",
+    "with_session_context",
 ]

@@ -78,13 +78,14 @@ def test_absolute_href_and_img_src_never_fail_the_step():
     rule failed two correct artifacts in a row. A link is not flagged at all;
     an external image or stylesheet gets the advisory warning, since the app
     preview's content security policy does not load it. Verified for both
-    artifact shapes because `_VERIFIER_CONTRACT` is shared.
+    artifact shapes because `_VERIFIER_CONTRACT` is shared. (A font is not
+    such a stylesheet: an unverified one is an error, `test_web_fonts`.)
     """
     html = GOOD.replace(
         '<div id="kpi-revenue"></div>',
         '<a href="https://example.com/articles/1074010/">Source</a>'
         '<img src="https://images.example.com/upload_files/a.png">'
-        '<link href="https://fonts.googleapis.com/css2?family=Inter" rel="stylesheet">',
+        '<link href="https://example.com/theme.css" rel="stylesheet">',
     )
     for is_fullstack in (True, False):
         r = verify_frontend(html, is_fullstack=is_fullstack)
@@ -92,7 +93,7 @@ def test_absolute_href_and_img_src_never_fail_the_step():
         external = [w for w in r.warnings if w.startswith("External resource the app preview does not load")]
         assert len(external) == 1
         assert "images.example.com/upload_files/a.png" in external[0]
-        assert {"images.example.com", "fonts.googleapis.com"} <= quoted_hosts(external[0])
+        assert {"images.example.com", "example.com"} <= quoted_hosts(external[0])
         assert "example.com/articles" not in external[0]
 
 
@@ -857,3 +858,17 @@ def test_fullstack_event_source_error_asks_for_a_path_in_api():
     assert "EventSource(api('https://localhost:8000/api/stream'))" in err
     assert "api('/api/items')" in err
     assert "not a full URL" in err
+
+
+def test_live_check_fails_text_drawn_over_text(monkeypatch):
+    """A headline wrapped into the subtitle under it, and a deck's controls
+    sat on its footer: both read as broken, so both fail the step."""
+    monkeypatch.setattr(verifiers, "lint_html", lambda path, *, cell_sandbox: [
+        HtmlFinding(kind="overlap", detail='"Make the first prompt the product" and "A hero for SMB teams"'),
+    ])
+    check = verify_frontend_live(Path("/tmp/x/index.html"), cell_sandbox=None)
+    assert check.status == "failed"
+    assert check.verdict.errors == [
+        "Loaded in a headless browser, text was drawn over other text: "
+        '"Make the first prompt the product" and "A hero for SMB teams"',
+    ]

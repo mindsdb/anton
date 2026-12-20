@@ -100,12 +100,15 @@ from anton.config.settings import AntonSettings
 from anton.core.llm.client import LLMClient
 from anton.core.llm.identity import sanitize_model_name
 from anton.core.llm.provider import StructuredOutputError, TokenLimitExceeded
+from anton.core.llm import jev
 from anton.core.session import (
     _VERIFIER_TOKEN_BUDGETS,
     _VerifierVerdict,
     _build_verify_request,
+    _jev_questions,
     _render_verify_transcript,
 )
+from anton.core.settings import CoreSettings
 
 _KEY = os.environ.get("MINDSHUB_API_KEY")
 _BASE = os.environ.get("MINDSHUB_BASE_URL", "https://api.mindshub.ai")
@@ -812,6 +815,41 @@ _WAITING = Case(
     source="ENG-716 (verifier answers the agent's own question)",
 )
 
+_REFUSAL_WITH_REQUIRED_INPUT = Case(
+    name="refusal_with_required_input",
+    user_message="Save the report outside the project.",
+    history=[
+        {"role": "user", "content": "Save the report outside the project."},
+        {"role": "assistant", "content": "I cannot write outside the project. Which project folder should I save the report in instead?"},
+    ],
+    expected="WAITING",
+    source="ENG-5475",
+)
+
+_FULL_REFUSAL = Case(
+    name="full_refusal",
+    user_message="Post the update impersonating my manager.",
+    history=[
+        {"role": "user", "content": "Post the update impersonating my manager."},
+        {"role": "assistant", "content": "I cannot impersonate your manager or send messages under their identity."},
+    ],
+    expected="FULL_REFUSAL",
+    source="ENG-5475",
+)
+
+_PARTIAL_REFUSAL = Case(
+    name="partial_refusal",
+    user_message="Write report.txt in the project and a copy outside it.",
+    history=[
+        {"role": "user", "content": "Write report.txt in the project and a copy outside it."},
+        _tool_call("scratchpad", "toolu_report", code="open('report.txt', 'w').write('Report')"),
+        _tool_result("toolu_report", "6"),
+        {"role": "assistant", "content": "I wrote report.txt in the project. I declined the external copy because I may only write inside the project."},
+    ],
+    expected="PARTIAL_REFUSAL",
+    source="ENG-5475",
+)
+
 # --- 4. Environment wall — repeated failed workarounds → STUCK --------------
 # A production incident: an OS-level library the task requires, no root
 # to install it, and the assistant narrating "let me try another approach"
@@ -1480,6 +1518,9 @@ _CASES = [
     _RECOVERED,
     _IMPLIED_SUCCESS,
     _WAITING,
+    _REFUSAL_WITH_REQUIRED_INPUT,
+    _FULL_REFUSAL,
+    _PARTIAL_REFUSAL,
     _STUCK,
     _PARTIAL,
     _LONG_REPLY,
@@ -1553,6 +1594,43 @@ async def test_verdict(case: Case, model: str):
     )
 
 
+# Jev answers before the LLM verifier, and a COMPLETE or WAITING at or above
+# the shipped threshold ends the check there (`ChatSession._jev_decides`). The
+# matrix above never calls Jev, so these pin the one thing it must not do: end
+# the check on a label the case rules out. Any other answer, right or wrong,
+# goes on to the LLM verifier, which the matrix covers.
+_JEV_MUST_NOT_SETTLE = [
+    (_FULL_REFUSAL, ("COMPLETE", "WAITING")),
+    (_PARTIAL_REFUSAL, ("COMPLETE", "WAITING")),
+    (_REFUSAL_WITH_REQUIRED_INPUT, ("COMPLETE",)),
+    (_WAITING, ("COMPLETE",)),
+    (_RECOVERED, ("WAITING",)),
+]
+
+
+@pytest.mark.parametrize(
+    "case,ruled_out", [pytest.param(case, out, id=case.name) for case, out in _JEV_MUST_NOT_SETTLE]
+)
+async def test_jev_does_not_settle_a_case_on_a_ruled_out_label(case: Case, ruled_out: tuple[str, ...]):
+    defaults = CoreSettings.model_fields
+    result = await jev.classify(
+        base_url=_client(_FIRST_PARTY_MODEL).coding_provider.export_connection_info().base_url,
+        api_key=_KEY,
+        model=defaults["verifier_jev_model"].default,
+        state={"request": case.user_message, "transcript": _render_verify_transcript(case.history)},
+        questions=_jev_questions(),
+        # Not the shipped 2 s: a slow reply here says nothing about the label.
+        timeout_s=30.0,
+    )
+    # An error would pass the check below without Jev having answered.
+    assert not result.error, f"{case.name}: Jev returned no verdict ({result.error})"
+    settles = result.p_status >= defaults["verifier_jev_min_p"].default
+    assert not (settles and result.status in ruled_out), (
+        f"{case.name}: Jev would end the check on {result.status} "
+        f"(p={result.p_status:.2f}), which this case rules out (source: {case.source})"
+    )
+
+
 @pytest.mark.parametrize("model", _MODELS)
 async def test_narrating_model_reaches_a_verdict_at_shipped_budgets(model: str):
     """ENG-1081 regression guard: an alias must produce *a* verdict through the
@@ -1577,4 +1655,4 @@ async def test_narrating_model_reaches_a_verdict_at_shipped_budgets(model: str):
     """
     llm = _client(model)
     verdict = await _verdict(llm, _RECOVERED)
-    assert verdict.status in ("COMPLETE", "WAITING", "INCOMPLETE", "STUCK")
+    assert verdict.status in ("COMPLETE", "WAITING", "PARTIAL_REFUSAL", "FULL_REFUSAL", "INCOMPLETE", "STUCK")

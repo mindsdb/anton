@@ -511,6 +511,7 @@ async def test_the_cell_runs_the_installed_boot_script_through_the_launcher(
         "stdin": asyncio.subprocess.PIPE,
         "stdout": asyncio.subprocess.PIPE,
         "stderr": asyncio.subprocess.PIPE,
+        "limit": local._PAD_LINE_MAX,
         "env": _LAUNCHER_ENV,
         "cwd": str(project),
         "start_new_session": sys.platform != "win32",
@@ -621,7 +622,7 @@ async def test_installs_run_pip_through_the_launcher_and_never_uv(project, polic
     monkeypatch.setattr(local.asyncio, "create_subprocess_exec", capture)
     assert await pad.install_packages(["pandas"]) == "installed"
     args, kwargs = seen["args"], seen["kwargs"]
-    assert _launcher_argv(args, kwargs) == [pad._venv_python, "-m", "pip", "install", "--no-input", "pandas"]
+    assert _launcher_argv(args, kwargs) == [pad._venv_python, "-m", "pip", "install", "--no-input", "--client-cert", "", "pandas"]
     assert kwargs == {
         "stdout": asyncio.subprocess.PIPE,
         "stderr": asyncio.subprocess.STDOUT,
@@ -792,7 +793,7 @@ async def test_the_launch_backend_tool_relays_the_refusal(tmp_path, policy, monk
     folder = tmp_path / "artifacts" / "app"
     folder.mkdir(parents=True)
     store = SimpleNamespace(
-        open=lambda slug: SimpleNamespace(datasources=[], slug=slug, name=slug),
+        open=lambda slug: SimpleNamespace(datasources=[], port=None, slug=slug, name=slug),
         folder_for=lambda slug: folder,
         is_read_only=lambda slug: False,
     )
@@ -1138,3 +1139,12 @@ def test_a_venv_folder_that_resolves_outside_the_venvs_is_never_deleted(project,
     with pytest.raises(ValueError, match="outside"):
         pad._ensure_venv()
     assert _unchanged(victim)
+
+
+def test_a_pip_config_reader_that_fails_leaves_the_install_unrouted(monkeypatch):
+    runtime = object.__new__(local.LocalScratchpadRuntime)
+    runtime._venv_dir = "unused"
+    monkeypatch.setattr(runtime, "_unsandboxed_check_env", lambda: {})
+    for script in ("raise SystemExit(1)", "print('not json')", "print('[]')"):
+        monkeypatch.setattr(runtime, "_confined", lambda argv, env, script=script: ([sys.executable, "-c", script], env))
+        assert runtime._installer_pip_settings() == {}

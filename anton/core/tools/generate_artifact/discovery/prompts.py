@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from anton.core.artifacts.geography_guidance import GEOGRAPHY_GUIDANCE
 from anton.core.artifacts.live_data_guidance import LIVE_DATA_CHOICE, LIVE_DATA_GATHER
-from anton.core.llm.prompt_builder import SESSION_CONTEXT_MARKER
+from anton.core.llm.prompt_builder import with_session_context
 from anton.core.llm.prompts import ANTON_NOTE
 from anton.core.utils.scratchpad import WriteGate
 
@@ -53,7 +53,11 @@ def build_pipeline_system_prompt(state: PrdState) -> str:
         "- `gathering` — facts only: the artifact type, the external data the "
         "artifact reads (each source verified with a real sample), and the "
         "points only the user can decide. No requirements, no feature lists, "
-        "no design. The artifact type is yours to settle from the request: "
+        "no design. Design the user GIVES is a fact, though: a brand, colours, "
+        "fonts, a logo or attached asset, a reference site or screenshot. "
+        "Record each as given, with where it lives (file path, URL), and for a "
+        "reference site note what to take from it (sections, layout, type, "
+        "colours). The artifact type is yours to settle from the request: "
         "the current type is only the agent's first guess, so change it when "
         "the request calls for another and never ask the user to choose a "
         "type or any other technical option. Ask only what only the user can "
@@ -111,9 +115,7 @@ def build_pipeline_system_prompt(state: PrdState) -> str:
     state._pipeline_cached_skill_tool_ids = cached_skill_ids
     if recalled_skills:
         project_blocks.append(recalled_skills)
-    if project_blocks:
-        return static_prompt + SESSION_CONTEXT_MARKER + "\n\n".join(project_blocks)
-    return static_prompt
+    return with_session_context(static_prompt, *project_blocks)
 
 
 SCRATCHPADS_HEADER = "## Scratchpads already in this session"
@@ -164,6 +166,12 @@ def build_call_kickoff(state: PrdState, *, include_connections: bool = True) -> 
     connections = datasources_or_none(state) if include_connections else ""
     pads = (state.scratchpads_context or "").strip()
     attached = render_for_gathering(state.attachments)
+    ref = getattr(state, "style_reference", None)
+    if ref is not None:
+        # The design is settled by the site the user pointed at (ENG-5524).
+        from anton.core.artifacts.style_reference import render_for_gathering as style_for_gathering
+
+        attached = (f"{attached}\n\n" if attached else "") + style_for_gathering(ref)
     return (
         f"## Artifact target\n"
         f"Artifact slug: {state.slug}\n"
@@ -287,7 +295,8 @@ _WHEN_TO_ASK = (
     "- When the request leaves something open, either ask the user or write "
     "your choice as ONE line under `assumptions`. Ask only when the answer "
     "changes the artifact type or a data source, or the artifact would be "
-    "useless if guessed wrong. Taste and style are never worth a question. "
+    "useless if guessed wrong. Taste and style are never worth a question, "
+    "but a brand or reference the user names is recorded, never dropped. "
     "One question with options beats several.\n"
 )
 
