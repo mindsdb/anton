@@ -869,3 +869,30 @@ def test_observe_sends_text_and_frame_only_when_they_differ():
     first, second = bridge.paths("/observe")
     assert "text" not in first and "frame" not in first
     assert second["text"] is True and second["frame"] is False
+
+
+# ── other windows (contract v1.7): named, never read ───────────────────────
+
+
+def test_the_apps_other_windows_are_one_compact_line():
+    from anton.core.computer.models import Observation
+
+    obs = Observation.model_validate(json.loads((FIXTURES / "observe-other-windows.json").read_text()))
+    text = computer_tool.screen_text(obs)
+    line = 'Other windows of this app (not read): "Signup form - Google Chrome", "Project plan - Fixture Docs - Google Chrome"'
+    assert line in text
+    assert text.index(line) > text.index(ELEMENT_HEADING_PREFIX)  # inside the untrusted fence
+
+
+def test_many_other_windows_are_capped_and_a_read_without_them_is_unchanged():
+    from anton.core.computer.models import Observation
+
+    obs = json.loads((FIXTURES / "observe-other-windows.json").read_text())
+    obs["elements"]["other_windows"] = [f"Doc {i}" for i in range(14)] + ["  ", "x" * 200]
+    text = computer_tool.screen_text(Observation.model_validate(obs))
+    assert '"Doc 9" and 5 more' in text  # the blank title is dropped and '"Doc 10"' not in text
+    obs["elements"].pop("other_windows")
+    assert "Other windows" not in computer_tool.screen_text(Observation.model_validate(obs))
+
+
+ELEMENT_HEADING_PREFIX = computer_tool.ELEMENTS_HEADING

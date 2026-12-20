@@ -111,6 +111,9 @@ class Elements(_Answer):
     #: Why the app can't be read or acted on, when it can't: ``"elevated"``,
     #: an app running as administrator on Windows (ENG-5822).
     blocked: str | None = None
+    #: The titles of the app's other windows (contract v1.7): only the
+    #: focused window is read, these are named, never read. Untrusted text.
+    other_windows: list[str] = []
 
     def terminal(self) -> Element | None:
         """The terminal's output area (contract v1.7), read only, when the app is a terminal."""
