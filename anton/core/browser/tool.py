@@ -1420,7 +1420,14 @@ async def _do_act(session: "ChatSession", tc_input: dict) -> str | ToolOutcome:
     if refusal is not None:
         return refusal
     opens_tabs = body.get("action") in _TAB_OPENING_STEPS
-    tabs_before = {tab.id for tab in await state.client.tabs(session_id=state.session_id)} if opens_tabs else set()
+    tabs_before: set[str] = set()
+    if opens_tabs:
+        # A failed read here only costs the tab switch; the step still goes out.
+        try:
+            tabs_before = {tab.id for tab in await state.client.tabs(session_id=state.session_id)}
+        except BrowserError as exc:
+            logger.info("browser tab list before a step unreadable, no tab switch: %s", exc.code)
+            opens_tabs = False
     result = await _send_step(session, state=state, body=body, page=current)
     if isinstance(result, ToolOutcome):
         return result
