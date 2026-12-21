@@ -273,6 +273,7 @@ class MemoryManage:
                         new_history = self.history_store.rebuild_from_episodic(self.episodic)
                         if self.session is not None:
                             self.session._history[:] = new_history
+                            self.session.history_generation += 1
                     self.console.print("[anton.cyan]Deleted[/]")
                 return await self.episodes()
             else:
