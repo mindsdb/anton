@@ -154,6 +154,24 @@ def test_interactive_is_false_unless_a_real_true(value):
     assert _interactive_request(value).interactive is False
 
 
+def _brand_request(value):
+    body = {"protocol_version": 1, "conversation_id": "c", "input": "hi"}
+    if value is not ...:
+        body["brand"] = value
+    return TurnRequestV1.from_json(json.dumps(body))
+
+
+def test_the_brand_is_passed_on_as_sent():
+    """ENG-5738: like `ui_locale`, the session reads it (`parse_brand`)."""
+    raw = {"name": "Acme", "accent": "teal", "allowed_styles": ["swiss", "nope"]}
+    assert _brand_request(raw).brand == raw
+
+
+@pytest.mark.parametrize("value", [..., None, "acme", [], 3])
+def test_a_brand_that_is_not_an_object_is_none(value):
+    assert _brand_request(value).brand is None
+
+
 def _connector_drafts_request(value):
     body = {"protocol_version": 1, "conversation_id": "c", "input": "hi"}
     if value is not ...:

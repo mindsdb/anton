@@ -9,7 +9,7 @@ from __future__ import annotations
 from anton.core.artifacts.geography_guidance import geography_guidance
 from anton.core.artifacts.preview_policy import preview_policy_of
 from anton.core.artifacts.live_data_guidance import LIVE_DATA_CHOICE, LIVE_DATA_GATHER
-from anton.core.llm.prompt_builder import SESSION_CONTEXT_MARKER
+from anton.core.llm.prompt_builder import with_session_context
 from anton.core.llm.prompts import ANTON_NOTE
 from anton.core.utils.scratchpad import WriteGate
 
@@ -116,9 +116,7 @@ def build_pipeline_system_prompt(state: PrdState) -> str:
     state._pipeline_cached_skill_tool_ids = cached_skill_ids
     if recalled_skills:
         project_blocks.append(recalled_skills)
-    if project_blocks:
-        return static_prompt + SESSION_CONTEXT_MARKER + "\n\n".join(project_blocks)
-    return static_prompt
+    return with_session_context(static_prompt, *project_blocks)
 
 
 SCRATCHPADS_HEADER = "## Scratchpads already in this session"

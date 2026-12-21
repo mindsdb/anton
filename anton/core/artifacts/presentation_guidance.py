@@ -6,34 +6,34 @@ Two blocks, read after the stack rules (theme, Tailwind, ECharts):
   motion and the tells of a generated page. Hosts and web fonts are left to
   the design rules and the browser check.
 - `PRESENTATION_GUIDANCE`, added after the shared prefix only to a deck's
-  build (`is_presentation_request`): the deck's fixed mechanics, then a
-  starting kit of palettes, type pairings and ideas that replace the app
-  defaults and leave the model room to compose.
+  build (`is_presentation_request`): the deck's fixed mechanics and ideas
+  that leave the model room to compose. Its look (palette, type) is the
+  catalog style's deck translation (`artifacts.styles`, ENG-5738).
 
 The rules distil two open design skills, restated in our own words:
 taste-skill (https://github.com/Leonxlnx/taste-skill, MIT, (c) 2026
-Leonxlnx), from which the deck palette values are taken, and impeccable
-(https://github.com/pbakaus/impeccable, Apache-2.0). Fonts are system stacks
-because a published page may not load a web font (PREVIEW POLICY), which also
-keeps pages fast.
+Leonxlnx) and impeccable (https://github.com/pbakaus/impeccable,
+Apache-2.0). Fonts are the STYLE section's: system stacks, or the verified
+web fonts it lists (`web_fonts`).
 """
 
 import re
 
 
 CRAFT_GUIDANCE = """\
-- CRAFT: at most two font families from system stacks (a serif display stack
-  such as `Charter, 'Bitstream Charter', Cambria, serif` may title a reading
-  page); one size scale, each step about 1.25x, nothing under 12px; headings
+- CRAFT: at most two font families (the STYLE's, when there is one); one
+  size scale, each step about 1.25x, nothing under 12px; headings
   weight 600, letter-spacing -0.01em, `text-wrap: balance`; prose at most ~72
   characters a line at line-height 1.5; `font-variant-numeric: tabular-nums`
   on figures. Colours as CSS variables per role, with ONE accent for the key
   number or series, actions and focus; body text contrast at least 4.5:1; the
   key chart series in the accent, the rest muted, never colour alone. One
   spacing scale (4 8 12 16 24 32 48 64), equal margins, group with space
-  before boxes, no nested cards, one radius, a border or a shadow (not both).
+  before boxes, no nested cards, one radius, a border or a shadow (not both)
+  unless the STYLE's signature moves call for them.
   Motion only for feedback: 150-250ms ease-out, transform and opacity, none
-  under `prefers-reduced-motion`. Avoid the tells of a generated page:
+  under `prefers-reduced-motion`. Unless the STYLE asks for one, avoid the
+  tells of a generated page:
   purple-blue gradients, gradient text, glass panels (`backdrop-filter`),
   glows, a pill label over every heading, rows of identical icon cards,
   side-stripe cards, a small all-caps label (eyebrow) above headings, emoji
@@ -44,7 +44,7 @@ CRAFT_GUIDANCE = """\
 
 PRESENTATION_GUIDANCE = """\
 - SLIDE PRESENTATION (this request is one). A deck is not an app: these
-  rules replace the app defaults (the dark theme, the system sans, cards),
+  rules replace the app defaults (cards, dense panels),
   and their sizes and timings replace CRAFT's screen scale and motion; the
   rest of CRAFT and SCOPE still hold. Charts: `echarts.init(dom)` without the
   'dark' theme on a light deck, with a transparent background.
@@ -79,42 +79,10 @@ PRESENTATION_GUIDANCE = """\
   1920px 1080px; margin: 0 }`), every slide in its final state, no
   controls. Speaker notes, when the request has them, stay hidden until the
   presenter presses N, and never print.
-  DIRECTION FIRST: what should the room feel? Light for a lit room or a
-  shared screen, dark for a stage. A brand, template or colours the user
-  gives win. Otherwise take ONE palette and ONE pairing below as the base
-  and keep to them across the deck; tint or extend them, never mix two.
-  PALETTES (background / surface / ink / muted / accent / text on accent):
-    Sheet and biro       #ffffff #f4f4f4 #111111 #6b6b6b #1a4be0 / #ffffff
-    Paper and vermilion  #f6f1e7 #ece4d3 #1d1a16 #6e655a #c63b20 / #ffffff
-    Frost and slate      #f7f9fa #ecf0f2 #1f3038 #5d6b72 #0d7480 / #ffffff
-    Blush and plum       #fbeff0 #f3dfe2 #2a1424 #7a5a6c #8e2a63 / #ffffff
-    Stone and blueprint  #dfdedb #d3d2ce #26251e #5f5d55 #2456d6 / #ffffff
-    Oxblood and grey     #e2e2e2 #d6d6d6 #7d0c14 #7a4a4e #7d0c14 / #ffffff
-    Charcoal and sage    #1c1c1c #262626 #f1f1ef #9a9b96 #8fa68e / #1c1c1c
-    Forest and brass     #13251e #1c3329 #eef2ea #9fb3a6 #d6a85c / #13251e
-    Midnight and coral   #0f1424 #182038 #eef0f7 #9aa3bd #ff6b5a / #0f1424
-    Ink and acid         #0e0f0c #1a1c17 #f2f3ea #9a9d8f #d4ff3a / #0e0f0c
-    Graphite and orange  #18191b #222427 #eff0f1 #9c9ea3 #ff4a1f / #18191b
-  Section-divider slides may invert (ink as background, or the accent as a
-  full-bleed field).
-  TYPE PAIRINGS (display / text), system stacks only:
-    Editorial  `Charter, 'Bitstream Charter', 'Sitka Text', Cambria, serif` /
-               `Seravek, 'Gill Sans Nova', Ubuntu, Calibri, 'DejaVu Sans', sans-serif`
-    Classic    `'Iowan Old Style', 'Palatino Linotype', 'URW Palladio L', P052, serif` /
-               the same serif for text
-    Modern     `Avenir, 'Avenir Next', Corbel, 'URW Gothic', sans-serif` / the same
-    Fashion    `Didot, 'Bodoni 72', 'Bodoni MT', 'Noto Serif Display', serif` /
-               `'Avenir Next', Avenir, 'Segoe UI', sans-serif`
-    Swiss      `'Helvetica Neue', Helvetica, Arial, sans-serif` at 700, tight
-               tracking / the same at 400
-    Geometric  `Futura, 'Century Gothic', 'URW Gothic', sans-serif` /
-               `'Avenir Next', Avenir, 'Segoe UI', sans-serif`
-    Slab       `Rockwell, 'Roboto Slab', 'Courier New', serif` /
-               `'Gill Sans', 'Gill Sans MT', Calibri, sans-serif`
-    Technical  `'Avenir Next', 'Segoe UI', sans-serif` / labels and figures in
-               `'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace`
-    Bold       `Bahnschrift, 'DIN Alternate', 'Franklin Gothic Medium', 'Nimbus Sans Narrow', sans-serif` /
-               `Seravek, 'Gill Sans Nova', Ubuntu, Calibri, 'DejaVu Sans', sans-serif`
+  DIRECTION: the STYLE section's deck translation and tokens are the
+  deck's look (a BRAND block, or a brand, template or colours the user
+  gives, win); keep them on every slide. Section-divider slides may invert
+  (ink as background, or the accent as a full-bleed field).
   Sizes at 1920x1080: slide title 64-96px, lead 36-44px, body 28-32px,
   labels and sources 20-22px, never under 20px; a title slide, a section
   number or one key figure may go to 160-320px. Mix weight and italic
@@ -194,9 +162,9 @@ PRESENTATION_GUIDANCE = """\
   whole slide shows without scrolling in a short wide window and a tall
   narrow one; nothing overflows or overlaps at 16:9, in a narrow window or
   in print, and no text touches other text or the controls; every
-  animation ends in a still final frame that prints; one palette,
-  one pairing, one accent; navigation, counter, full screen, hash and print
-  all work.
+  animation ends in a still final frame that prints; the STYLE's tokens,
+  fonts and one accent throughout; navigation, counter, full screen, hash
+  and print all work.
 """
 
 

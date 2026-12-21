@@ -2511,6 +2511,13 @@ async def handle_generate_artifact(session: "ChatSession", tc_input: dict):
             )
             return
 
+    from anton.core.artifacts.styles.catalog import requested_style
+
+    catalog_style, style_error = requested_style(tc_input)
+    if style_error:
+        yield style_error
+        return
+
     folder = store.folder_for(slug)
     from anton.core.llm.client import model_route
     from anton.core.tools.generate_artifact import generate
@@ -2619,6 +2626,7 @@ async def handle_generate_artifact(session: "ChatSession", tc_input: dict):
                     progress=queue,
                     attachments=attachments,
                     style_reference=style_ref,
+                    catalog_style=catalog_style,
                     previous_page=previous_page,
                     page_lock=page_lock,
                     abandoned=abandoned,

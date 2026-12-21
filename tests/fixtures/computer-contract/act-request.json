@@ -1,0 +1,15 @@
+{"frame_seq": 42, "table_id": "t42",
+ "commands": [
+   {"op": "el_type", "n": 3, "text": "invoice"},
+   {"op": "press", "keys": ["return"]},
+   {"op": "click", "x": 640, "y": 400, "button": "left", "count": 1},
+   {"op": "scroll", "x": 640, "y": 400, "dx": 0, "dy": -400},
+   {"op": "type", "text": "hello"},
+   {"op": "drag", "x1": 10, "y1": 10, "x2": 200, "y2": 200},
+   {"op": "move", "x": 5, "y": 5},
+   {"op": "wait", "ms": 300},
+   {"op": "open", "target": "Safari"},
+   {"op": "el_press", "n": 1},
+   {"op": "el_focus", "n": 2}
+ ],
+ "confirmed": [9]}
