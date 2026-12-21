@@ -508,7 +508,9 @@ class TestSkillDescriptionsSteerAway:
 
     def test_skill_bodies_are_untouched(self, store):
         """Design decision 1: bodies are not rewritten, the manual path still needs them."""
-        html = store.load("build-html-dashboard").declarative_md
+        from anton.core.artifacts.preview_policy import DEFAULT, fill_hosts
+
+        html = fill_hosts(store.load("build-html-dashboard").declarative_md, DEFAULT)
         assert "REROUND DISCIPLINE" in html
         assert "cdn.jsdelivr.net/npm/echarts" in html
         backend = store.load("build-fullstack-backend").declarative_md

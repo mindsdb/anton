@@ -783,6 +783,7 @@ def _for_surface(session: "ChatSession", skill):
         published_apps_backend_skill,
     )
 
+    skill = _with_session_hosts(session, skill)
     if skill.label != BACKEND_SKILL_LABEL or app_backends_reachable(session):
         return skill, ""
     try:
@@ -790,6 +791,17 @@ def _for_surface(session: "ChatSession", skill):
     except ValueError:
         return skill, PUBLISHED_APPS_BACKEND_PREFACE
     return dataclasses.replace(skill, declarative_md=body), ""
+
+
+def _with_session_hosts(session, skill):
+    """A built-in skill with the session's preview hosts filled in; any other skill as written."""
+    from anton.core.artifacts.preview_policy import fill_hosts, preview_policy_of
+    from anton.core.tools.published_apps_skill import BACKEND_SKILL_LABEL
+
+    if skill.provenance != "builtin":
+        return skill
+    body = fill_hosts(skill.declarative_md, preview_policy_of(session), live_app=skill.label == BACKEND_SKILL_LABEL)
+    return dataclasses.replace(skill, declarative_md=body)
 
 
 def _recall_one(
