@@ -4017,11 +4017,12 @@ class ChatSession:
 
             self.tool_registry.register_tool(build_browser_tool())
 
-        # The user's Mac, through the desktop app's bridge: only when the host gave one.
+        # The user's computer (a Mac or a Windows PC), through the desktop
+        # app's bridge: only when the host gave one.
         if self._computer_config is not None:
             from anton.core.computer.tool import build_computer_tool
 
-            self.tool_registry.register_tool(build_computer_tool())
+            self.tool_registry.register_tool(build_computer_tool(self._computer_config.platform))
 
     def _image_tool(self) -> ToolDef:
         """`generate_image`, advertising the pad's helper only where the pad
