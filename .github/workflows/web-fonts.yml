@@ -33,7 +33,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # Standard library only, so the runner's own python3 runs it.
       - name: Re-fetch every font URL and check its hash
         run: python3 scripts/check_web_fonts.py
