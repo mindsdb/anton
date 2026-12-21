@@ -111,6 +111,10 @@ CLOUD_TOOL_ALLOWLIST = frozenset(
         # host temp folder and then into an artifact folder; no site script
         # is ever saved. Core registers it wherever the artifact tools are.
         "capture_site_style",
+        # Style cards (ENG-5738): a widget built in code into an artifact
+        # folder, no network. Core registers it only where the host declared
+        # `inline_visuals`, so the session exempts it when withheld.
+        "show_style_options",
         # One shell command as a scratchpad cell: the same sandbox and write
         # check as `scratchpad`, which the prompt sends shell commands to.
         "run_command",
@@ -134,6 +138,7 @@ _CORE_TOOL_NAMES = frozenset(
         "web_fetch",
         "launch_backend",
         "browser",
+        "computer",
         # Host tools of other surfaces that the session's dispatch treats specially.
         "connect_new_datasource",
         "publish_or_preview",
@@ -1315,6 +1320,7 @@ def build_cloud_chat_session(
         user_progress=request.user_progress,
         # The user's UI language (ENG-4149); the session drops a bad value.
         ui_locale=request.ui_locale,
+        brand=request.brand,
         cortex=cortex,                      # org memory; writes are reported, not stored
         episodic=None,
         self_awareness=None,
