@@ -882,6 +882,22 @@ def _stale_suggestions(body: dict, before: Page, after: Page) -> bool:
     return held != _folded(str(body.get("text", ""))).casefold().strip()
 
 
+def _slider_line(body: dict, slid: Element | None) -> str:
+    """What a slider shows after a select, and where it stopped when that is
+    not the number asked for: a slider that moves in steps of 60 from 40 has
+    no 180, and "160" alone reads like what was asked."""
+    if slid is None or slid.range is None:
+        return ""
+    line = f" It now shows {json.dumps(slid.value or '', ensure_ascii=False)}."
+    try:
+        wanted = float(str(body.get("value", "")).strip())
+    except ValueError:
+        return line
+    if wanted != slid.range.now:
+        line += f" That is {slid.range.now:g} on its scale, not {wanted:g}: check that it still fits the request."
+    return line
+
+
 def _focus_moved(body: dict, before: Page, after: Page) -> Element | None:
     """The text field the focus moved into with a click on another element: a
     site can open a field over the one clicked ("Where else?" over "Where
@@ -1432,8 +1448,7 @@ async def _do_act(session: "ChatSession", tc_input: dict) -> str | ToolOutcome:
     went = f" The text went into [{new_field.id}] {_named(new_field)}, a new field, not [{body['element']}]." if new_field else ""
     focus = _focus_moved(body, current, page)
     focus_line = f" The focus is now in [{focus.id}] {_named(focus)}." if focus else ""
-    slid = _element(page, body.get("element")) if body.get("action") == "select" else None
-    slider_line = f" It now shows {json.dumps(slid.value or '', ensure_ascii=False)}." if slid is not None and slid.range is not None else ""
+    slider_line = _slider_line(body, _element(page, body.get("element"))) if body.get("action") == "select" else ""
     return f"Done: {_describe(body)}.{went}{focus_line}{slider_line}{_scrolled_to(current, body)}{stale}{tab_failed}\n\n{checked or _show(state, page)}"
 
 

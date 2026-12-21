@@ -1478,6 +1478,15 @@ async def test_a_select_on_a_slider_says_what_it_now_shows():
     assert host.posted("/action")[-1] == {"action": "select", "element": 1139, "value": "180", "include_page": True}
 
 
+async def test_a_select_on_a_slider_says_when_it_stopped_off_the_number():
+    """Aviasales: a slider in steps from 40 has no 180 and stops at 160."""
+    host = FakeHost(pages=[_slider_page(1420, "23h 40m"), _slider_page(160, "2h 40m")])
+    session = make_session(host)
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "select", "element": 1139, "value": "180"}})
+    first = result.content.split("\n", 1)[0]
+    assert first.endswith('. It now shows "2h 40m". That is 160 on its scale, not 180: check that it still fits the request.')
+
+
 async def test_a_select_on_a_slider_sends_a_json_number_as_a_string():
     host = FakeHost(pages=[_slider_page(1420, "23h 40m"), _slider_page(180, "3h 0m")])
     session = make_session(host)
