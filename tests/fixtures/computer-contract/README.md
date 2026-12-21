@@ -229,6 +229,64 @@ Not a bridge route: Electron main asks its helper directly, to describe the pers
 - `running` (v1.7): every regular app that runs, wherever its windows are (another Space or virtual desktop, full screen, minimised, hidden), each once, the front one first, then those with a window in `windows`, then the rest. Never one of the helper's owner apps. On a Mac, the regular apps NSWorkspace lists and the owners of normal windows on any Space; on Windows, the apps with a top-level window of their own, cloaked or minimised included. `hidden` is always `false` on Windows. A helper before v1.7 leaves it out.
 - `windows`: the normal windows on screen, front to back, in global points: layer 0, not transparent, at least 50 pt each way. A minimised window, or one on another Space, isn't listed. `title` is empty without Screen Recording.
 - `pointer`: the mouse, in global points.
+- `desktops` (v1.8, a Mac): every desktop (Mission Control Space) on every display, from CGSCopyManagedDisplaySpaces and CGSGetActiveSpace (private calls looked up at run time, read only): `current` is the number of the one the person is on, and each of `list` has `id` (the Space's own id, which never changes), `number` (from 1 across displays, in Mission Control's order now: it changes when macOS rearranges Spaces by recent use), `display` (from 0), `index` ("Desktop N" on its display, as ctrl+N switches to it; 0 for a full-screen app's Space), `full_screen` and `shown` (what its display shows now). `null` when the calls are missing; absent from a PC's helper and a helper before v1.8.
+- `everywhere` (v1.8, a Mac): every normal window of a regular app on any desktop, minimised ones included, front to back, at most 80, from CGWindowListCopyWindowInfo with kCGWindowListOptionAll: `id` (the window number), `on_screen`, and `desktop` (its desktop's number, from CGSCopySpacesForWindows; `null` when minimised or unknown). `title` is empty without Screen Recording.
+- `running[].on_screen` and `running[].desktops` (v1.8, a Mac): whether the app has a window on the current desktop, and the desktops its windows are on.
+
+### Helper request `desktop` (contract v1.8, a Mac only)
+
+Not a bridge route: Electron main asks its helper, for the voice call only. A PC's helper answers `bad_command`: Windows can tell whether a window is on the current virtual desktop (IVirtualDesktopManager) but has no documented call that switches to another.
+
+```json
+→ {"op": "switch", "space": 7}
+← {"ok": true, "from": 1, "to": 2, "from_space": 3, "to_space": 7, "via": "keys", "ms": 640}
+→ {"op": "window", "id": 102, "title": "build — zsh"}
+← {"ok": true, "raised": true, "from": 1, "from_space": 3, "to": 2, "via": "activate", "ms": 410}
+```
+
+- `switch`: to the desktop with Space id `space` (else number `to`). The way back goes by `space`: with "Automatically rearrange Spaces based on most recent use" on (as macOS ships), visiting a desktop moves it, and the numbers after it shift. It gets there with ctrl+arrow a Space at a time (on as macOS ships; never when turned off in Keyboard Shortcuts), then ctrl+N when "Switch to Desktop N" is on. Each press waits for CGSGetActiveSpace to change (1.5 s at most), never a fixed sleep. `via`: `here`, `keys` or `desktop_key`; null when it didn't get there (`ok: false`). A desktop on another display isn't reached by the keys.
+- `window`: window `id` (an `everywhere` id) in front on whatever desktop it is: its app activated (macOS moves to a Space with its windows), else the keys to its desktop; then that window raised (AXRaise), found by its number, else by `title`, once Accessibility lists it. `via`: `here`, `activate`, `keys`, `desktop_key` or `none`.
+- Both run on the act queue, never in the middle of an act, and post only tagged events.
+
+### Helper request `attention` (contract v1.9, a Mac only)
+Where the person's attention is while they speak, for the voice call (never over HTTP). Accessibility reads only, each with a 0.1 s timeout: no capture, no input.
+```
+→ {"id": 7, "method": "attention", "params": {}}
+← see attention.json
+```
+- `front`: the frontmost app (`own` for Cowork's). `window`: its focused window's `title` and `id` (the window number, as `everywhere` has it), and since ENG-5836 its `url` (AXDocument: the page or file it shows) where the app says.
+- `focused`: the focused element's table `role` and `name`. A secure field gets `secure: true` and nothing else. For any other field, `selection` (its selected text, at most 500 characters) and `range` ([location, length]) when something is selected.
+- `under_pointer`: the element under the pointer (AXUIElementCopyElementAtPosition): `role`, `name`, `app`, `pid`, `window_id`, and since ENG-5836 `bounds` {x, y, width, height} (for a teach anchor's crop). Absent over Cowork's own windows. Both additions are optional: main reads an older helper's answer as before.
+- `pointer`, `space` (CGSGetActiveSpace's id), `clipboard_count` (NSPasteboard's change count: never the contents), `ms`.
+- A PC's helper answers `bad_command`, and main uses `windows` instead (front app, pointer).
+
+### Act command `el_set` (contract v1.11; ENG-5836, the background lane)
+`{"op": "el_set", "n": 3, "text": "Lighthouse"}` sets an element's value by Accessibility (Mac: kAXValueAttribute) or UI Automation (PC: ValuePattern) alone. It never focuses, clicks or sends keys, and never brings the table's app to the front: a batch of only `el_set` skips the front check. It fails with `not_settable` rather than falling back to the screen, and `element_disabled` for a disabled control. The answer has `via: "ax-set"` and the value read back. Main sends it only for the v2 background lane (`element.set` with `background: true`). A helper before v1.11 answers `bad_command`.
+
+### Helper request `desktop`, ops `create` and `remove` (contract v1.12; ENG-5836)
+`{"op": "create"}` makes a new desktop for a task, the way a person does it. On a Mac, the helper opens Mission Control, presses the Dock's "add desktop" button in the Spaces bar, and closes Mission Control. It answers `{ok, space, number, via: "mission_control", ms}`: `space` is the new Space's id, read from the CGS map before and after. On a PC it presses Win+Ctrl+D, which also goes to the new desktop. Windows gives the desktop no public id, so `space` is null and `via` is `"keys"`.
+
+`{"op": "remove", "space": id}` (Mac) removes that desktop with the Spaces bar's `AXRemoveDesktop` action. The helper refuses with these errors:
+- `shown`: the desktop is the one shown;
+- `full_screen`: it's a full-screen app's Space;
+- `last_desktop`: it's the display's last desktop;
+- `no_such_desktop`: no Space has that id.
+
+On a PC, `{"op": "remove", "current": true}` presses Win+Ctrl+F4, which closes the desktop that's shown. Without `current: true` the PC answers `not_current`.
+
+Main keeps the registry of the desktops Cowork made (voice-desktops.ts, `memory/voice_v2/desktops.json` under the home), and asks to remove only those, never one of the person's own. A PC's main removes only right after it made the desktop. Other errors: `no_mission_control`, `element_missing`, `not_created`, `not_removed`, `not_supported`. A helper before v1.12 answers `bad_command` (Mac) or `bad_command` for the unknown method (PC).
+
+### Helper requests `window` and `menu` (contract v1.10; ENG-5836)
+A window's own steps and a menu item, for the voice call (never over HTTP). A Mac takes `id` from `everywhere`; a PC (no desktops) lists each window's handle as `id` in `windows` and takes that: SetWindowPos inside the monitor's work area, WindowPattern (else ShowWindow) to minimise, maximise and restore, WindowPattern's Close (else WM_CLOSE), and UI Automation's MenuBar → MenuItem by path. A helper before v1.10 answers `bad_command`, and main says it can't do that yet. On the act queue: never in the middle of an act. Cowork's own windows are refused (`own_window`): the desktop moves its widget windows itself.
+```
+→ {"id": 8, "method": "window", "params": {"op": "tile", "id": 102, "title": "build — zsh", "side": "left"}}
+← {"id": 8, "ok": true, "result": {"ok": true, "op": "tile", "frame": {"x": 0, "y": 25, "width": 756, "height": 920}}}
+→ {"id": 9, "method": "menu", "params": {"path": ["Format", "Font", "Bold"]}}
+← {"id": 9, "ok": true, "result": {"ok": true, "path": ["Format", "Font", "Bold"]}}
+```
+- `window` `op`: `move` (`x`, `y`), `resize` (`width`, `height`), `frame` (all four), `tile` (`side`: `left`, `right`, `top`, `bottom`, `top_left`, `top_right`, `bottom_left`, `bottom_right`), `maximize` (the display's usable area), `minimize`, `restore` (unminimized, raised, its app activated), `close` (the window's close button: an app with unsaved work asks), `raise`. `id` is the window number (`everywhere`'s); `title` is the fallback. Global Quartz points. A size is kept between 120 points and the display's usable area.
+- `menu` `path`: up to 6 titles, matched without case or a trailing ellipsis, in the front app's menu bar; the last one is pressed.
+- Errors (`ok: false`): `bad_command`, `no_such_window`, `own_window`, `not_settable`, `no_menu`, `element_missing`, `element_disabled`. A PC's helper answers `bad_command` (unknown method) for both, and main says it can't do that yet.
 
 ### Stop and pause, detected by the helper
 
@@ -327,8 +385,10 @@ A confirm goes to the bridge's `/confirm`, so the widget pill shows it. A "no" s
 - `observe-window.json`: a sample `/observe` response to `{"window": true, "elements": false}` (contract v1.1).
 - `observe-terminal.json`: a sample `/observe` response to `{"frame": false, "text": true}` on a terminal (contract v1.7): its output element and its last lines, one masked.
 - `observe-other-windows.json`: a sample `/observe` response to `{"frame": false}` on an app with other windows (contract v1.7): they are named in `other_windows`, never read.
-- `windows.json`: a sample answer to the helper request `windows` (contract v1.7): the one app on this Space, and the apps that run on others in `running`.
+- `windows.json`: a sample answer to the helper request `windows` (contract v1.8): the one app on this Space, the apps that run on others in `running`, three desktops (one a full-screen app's) and every window on them in `everywhere`.
+- `attention.json`: a sample answer to the helper request `attention` (contract v1.9): a form field focused with text selected, the pointer over another field.
 - `act-request.json` and `act-response.json`
+- `action-catalog.schema.json`: the v2 action catalog (ENG-5836; JSON Schema 2020-12, `x-version` names the draft). Every kind the executor will run, with its args, target, confirm rule and whether v1 runs it today (`x-kinds[].today`), plus the anchor, demonstration, lane, queue op and result shapes. A draft until Phase 1 ships: the voice computer evals (cowork `tests/voice-computer`, cowork-server `evals/voice_agent/datasets/v2`) check their cases against it.
 - `confirm-request.json` and `confirm-response.json`
 - `healthz.json`
 - `runtime-credential.json`
