@@ -19,7 +19,7 @@ Use this procedure for chat and scheduled data refreshes. Use the page editor fo
    ```
 
    Use the folder from step 1 for `artifact_folder`. Pass only the value stored under the page's data key, in the same shape, not `{key: value}`. The helper preserves the existing data key and page code, refreshes derived map and figure data, and writes the page and canonical data file together. It refuses incompatible data and pages with zero or multiple embedded datasets. Report refusals; ask before proposing a rebuild that could change the layout. In a scheduled run nobody can answer: rebuild with `generate_artifact` on the existing slug and say the layout may have changed.
-4. Read the scratchpad’s artifact lint result. If the browser check fails, undo in the same scratchpad and report the failure: first `page.write_bytes(original)` if you changed figures written as text, then `undo_refresh()` if you ran step 3. If no browser check was available, say the page is unverified. On success, report the artifact and the period its new figures cover.
+4. Read the scratchpad’s artifact lint result. If the browser check fails, undo in the same scratchpad and report the failure: first `page.write_bytes(original)` if you changed figures written as text, then `undo_refresh()` if you ran step 3. If no browser check was available, say the page is unverified, unless the lint line is the host's own `not checked in a browser: this deployment has no browser check, so that says nothing about the page`: then do not call the page unverified or say it may not display correctly, and do not call it browser-verified, tested or working. On success, report the artifact and the period its new figures cover.
 
 ## A page that holds its figures as text
 
