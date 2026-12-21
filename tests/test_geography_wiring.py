@@ -16,6 +16,7 @@ TABLE = '<html><head><meta name="viewport" content="width=device-width"></head><
 @pytest.fixture
 def pages(tmp_path, monkeypatch):
     monkeypatch.delenv("ANTON_RENDER_CHECK_URL", raising=False)
+    monkeypatch.setenv("ANTON_HTML_LINT_BROWSER", "electron")
     monkeypatch.setattr("anton.core.artifacts.html_lint.lint_html", lambda *a, **kw: [])
     store = ArtifactStore(tmp_path)
     artifact = store.create(name="World map", description="Show sites on a world map", type="html-app", primary="index.html")
@@ -53,6 +54,7 @@ async def test_direct_requirement_does_not_spill_into_secondary_page(pages):
 
 async def test_ambiguous_multiple_artifacts_get_advice_without_failure(tmp_path, monkeypatch):
     monkeypatch.delenv("ANTON_RENDER_CHECK_URL", raising=False)
+    monkeypatch.setenv("ANTON_HTML_LINT_BROWSER", "electron")
     monkeypatch.setattr("anton.core.artifacts.html_lint.lint_html", lambda *a, **kw: [])
     store = ArtifactStore(tmp_path)
     artifacts = [store.create(name=name, description="", type="html-app", primary="index.html") for name in ("First", "Second")]
@@ -111,6 +113,7 @@ async def test_streaming_exec_uses_current_user_request_and_next_turn_resets_it(
     from tests.test_streaming_exec_artifact_lint import _FakeAsyncIter, _scratchpad_exec_response, _text_response
 
     monkeypatch.delenv("ANTON_RENDER_CHECK_URL", raising=False)
+    monkeypatch.setenv("ANTON_HTML_LINT_BROWSER", "electron")
     monkeypatch.setattr("anton.core.artifacts.html_lint.lint_html", lambda *a, **kw: [])
     workspace = MagicMock(base=tmp_path)
     workspace.artifacts_dir = tmp_path / "artifacts"
@@ -240,6 +243,7 @@ async def test_separate_direct_map_and_globe_outputs_keep_their_own_kind(tmp_pat
     from tests.test_geography import ATLAS, D3, GLOBE_POLYGONS, page
 
     monkeypatch.delenv("ANTON_RENDER_CHECK_URL", raising=False)
+    monkeypatch.setenv("ANTON_HTML_LINT_BROWSER", "electron")
     monkeypatch.setattr("anton.core.artifacts.html_lint.lint_html", lambda *a, **kw: [])
     store = ArtifactStore(tmp_path)
     world_map = store.create(name="World map", description="World map of sites", type="html-app", primary="index.html")

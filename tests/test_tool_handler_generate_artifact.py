@@ -409,7 +409,7 @@ def test_the_tool_schema_has_no_context_parameter():
     }
     assert set(props) == {
         "slug", "name", "user_request", "user_language", "agent_understanding",
-        "known_data", "user_preferences", "attachments", "style_reference",
+        "known_data", "user_preferences", "attachments", "style_reference", "style",
     }
 
 
@@ -1411,10 +1411,12 @@ async def _published_instruction(tmp_path: Path, monkeypatch, *, datasources=(),
 
 
 def test_every_generated_instruction_carries_the_url_sentence_the_variant_replaces():
-    for key in ("generated", "generated_unverified", "generated_live_app"):
+    for key in ("generated", "generated_unverified", "generated_unchecked", "generated_live_app"):
         assert th._URL_REPORTING in th._STATUS_INSTRUCTIONS[key], key
     # generated_live_app tells the agent to give the live address, so it has no variant.
-    assert set(th._STATUS_INSTRUCTIONS_PUBLISHED_APPS) == {"generated", "generated_unverified"}
+    assert set(th._STATUS_INSTRUCTIONS_PUBLISHED_APPS) == {
+        "generated", "generated_unverified", "generated_unchecked",
+    }
     for key in th._STATUS_INSTRUCTIONS_PUBLISHED_APPS:
         assert th._URL_REPORTING not in th._STATUS_INSTRUCTIONS_PUBLISHED_APPS[key], key
         assert th._PUBLISHED_APP_REPORTING in th._STATUS_INSTRUCTIONS_PUBLISHED_APPS[key], key

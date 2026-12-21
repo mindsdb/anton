@@ -1148,7 +1148,7 @@ def test_a_live_apps_unchecked_page_is_named_as_a_live_app(tmp_path, live_apps_o
 
     store = ArtifactStore(tmp_path / "artifacts")
     slug, _ = _running_app(tmp_path / "artifacts")
-    (line,) = tool_handlers.page_check_lines(store, checks={PageKey(slug, "static/index.html"): "unverified"})
+    (line,) = tool_handlers.page_check_lines(store, checks={PageKey(slug, "static/index.html"): "unverified"}, sandboxed=True)
     assert line == "“App” was not checked in a browser: it is a live app, so open it at its address to check it."
 
 

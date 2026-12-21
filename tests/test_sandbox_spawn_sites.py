@@ -511,6 +511,7 @@ async def test_the_cell_runs_the_installed_boot_script_through_the_launcher(
         "stdin": asyncio.subprocess.PIPE,
         "stdout": asyncio.subprocess.PIPE,
         "stderr": asyncio.subprocess.PIPE,
+        "limit": local._PAD_LINE_MAX,
         "env": _LAUNCHER_ENV,
         "cwd": str(project),
         "start_new_session": sys.platform != "win32",
@@ -928,7 +929,7 @@ def test_browser_and_office_lints_are_skipped_and_say_so(tmp_path, policy, monke
     before |= _artifact(store.root, "deck", "deck.pptx", b"not a zip")
 
     messages = tool_handlers.lint_changed_artifact_files(store, before, cell_sandbox=policy).messages
-    assert f"page/page.html — {tool_handlers._SANDBOX_BROWSER_SKIP}" in messages
+    assert f"page/page.html — {tool_handlers._NO_PAGE_CHECK}" in messages
     # The in-process structural lint still runs and reports the broken deck.
     assert any(m.startswith("deck/deck.pptx — ") and "LibreOffice" not in m for m in messages)
 
@@ -942,8 +943,8 @@ def test_a_page_the_sandbox_cannot_load_says_so_even_with_no_browser_installed(t
     store = _Store(tmp_path / "artifacts")
     before = _artifact(store.root, "page", "page.html", b"<html></html>")
     lint = tool_handlers.lint_changed_artifact_files(store, before, cell_sandbox=policy)
-    assert lint.messages == [f"page/page.html — {tool_handlers._SANDBOX_BROWSER_SKIP}"]
-    assert tool_handlers._SANDBOX_BROWSER_SKIP.startswith("not checked in a browser: ")
+    assert lint.messages == [f"page/page.html — {tool_handlers._NO_PAGE_CHECK}"]
+    assert tool_handlers._NO_PAGE_CHECK.startswith("not checked in a browser: ")
     assert lint.page_checks == {("page", "page.html"): "unverified"}
 
 

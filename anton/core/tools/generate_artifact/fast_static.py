@@ -16,14 +16,16 @@ from anton.core.artifacts.geography_guidance import GEOGRAPHY_GUIDANCE
 from anton.core.artifacts.live_data_guidance import LIVE_DATA_GATHER, LIVE_DATA_PAGE
 from anton.core.artifacts.deck_fit import looks_like_deck, settle_deck_fit
 from anton.core.artifacts.presentation_guidance import CRAFT_GUIDANCE, PRESENTATION_GUIDANCE, is_presentation_request
+from anton.core.artifacts.web_fonts import WEB_FONTS_GUIDANCE
 from anton.core.artifacts.geography_pages import generated_requirement
 from anton.core.backends.sandbox import read_policy_of
 from anton.core.llm.tracing import in_subpipeline
+from anton.core.llm.prompt_builder import with_session_context
 from anton.core.llm.structured import looks_truncated
 from anton.utils.datasources import scrub_output
 from anton.utils.nofollow import read_bytes_nofollow
 
-from . import attachments, style, sub_tools, verifiers
+from . import attachments, design, style, sub_tools, verifiers
 from .engine import _drain_stream
 from .orchestrator import _finish, _stopped_over_budget
 
@@ -314,10 +316,8 @@ def _append_static_pipeline_instructions(base: str, extra: str) -> str:
     """Append static gathering rules ahead of SESSION_CONTEXT_MARKER if present."""
     from anton.core.llm.prompt_builder import SESSION_CONTEXT_MARKER
 
-    if base.count(SESSION_CONTEXT_MARKER) == 1:
-        static, session = base.split(SESSION_CONTEXT_MARKER, 1)
-        return static + extra + SESSION_CONTEXT_MARKER + session
-    return base + extra
+    static, _, session = base.partition(SESSION_CONTEXT_MARKER)
+    return with_session_context(static + extra, session)
 
 
 @in_subpipeline("artifact_discovery")
@@ -421,6 +421,8 @@ async def prepare(state):
     state.known_data_verified = []
     state.last_exec_failed = False
     await run_gathering_loop(state)
+    if state.unanswered_question:
+        return False
     final_type = state.final_artifact_type or state.artifact_type
     if (
         final_type == "html-app"
@@ -545,6 +547,13 @@ async def run(state):
     components = bool(bound_data) and not deck and state.style_reference is None
     # Its files go into the artifact before the page that names them is written.
     style.stage(state)
+    # One catalog style, the top-ranked one when nothing fixed it (ENG-5738).
+    # The HTML writer gets it and the brand's logo; the component runtime
+    # keeps its own theme.
+    design.settle(state)
+    design.choose(state, None)
+    if not components:
+        design.stage_logo(state)
     existing_html = existing
     if components and (program := component_page.existing_program(existing)):
         existing = "Existing presentation program (preserve correct views and interactions):\n" + program
@@ -587,15 +596,16 @@ async def run(state):
         "identifiers and codes intact. Include viewport meta, responsive layout, "
         "legible phone tables and an explicit body. Fulfil requested map or 3D views as actual views. "
         "The preview is an opaque sandboxed iframe: no localStorage, cookies, relative asset files, "
-        "backend, or external fonts. The only external host is https://cdn.jsdelivr.net/npm/, for "
-        "scripts and data files at pinned exact versions; requests to any other host fail once the "
+        "backend, or external fonts but WEB FONTS. The only external host is "
+        "https://cdn.jsdelivr.net/npm/, for scripts, data files and WEB FONTS at pinned exact "
+        "versions; requests to any other host fail once the "
         "page is published. Prefer SVG/CSS/native browser capabilities for non-geographic presentation where suitable. "
         "Factor repeated card, chart, and table builders into small helpers, omit dead CSS and verbose "
         "comments, and avoid infinite CSS animations or requestAnimationFrame loops unless the user "
         "explicitly asks for motion. Do not use placeholder data or print code as UI. When editing, make the requested change and "
         "keep existing correct figures, views and interactions. Do not claim a check you did not run."
     )
-    system += "\n\n" + GEOGRAPHY_GUIDANCE + "\n" + LIVE_DATA_PAGE + CRAFT_GUIDANCE
+    system += "\n\n" + GEOGRAPHY_GUIDANCE + "\n" + LIVE_DATA_PAGE + CRAFT_GUIDANCE + WEB_FONTS_GUIDANCE + "\n"
     if deck:
         system += "\n## Slide presentation\n" + PRESENTATION_GUIDANCE
     if bound_data:
@@ -620,6 +630,8 @@ async def run(state):
             "replaces that data with the caller-provided data, and the host inserts no "
             "window.ARTIFACT_DATA: embed the caller-provided data in the page and build every view from it."
         )
+    html_rules = system
+    system = with_session_context(html_rules, design.system_section(state))
     component_system = component_page.SYSTEM + (
         "\nEach chart has a Data button exposing its actual plotted values in a readable "
         "table, including flow links. Keep all other requested tables and interactions. "
@@ -673,6 +685,8 @@ async def run(state):
             return None
         if components and response.content.strip() == component_page.FALLBACK:
             components = False
+            design.stage_logo(state)
+            system = with_session_context(html_rules, design.system_section(state))
             full_context = context + ("\n\nExisting full HTML for the ordinary writer:\n" + existing_html if existing_html and existing_html != existing else "")
             messages = [{"role": "user", "content": full_context}]
             state.record("component_writer", "fallback", "request requires the ordinary HTML writer")
@@ -686,10 +700,11 @@ async def run(state):
             # The host's fit script, not the model's (ENG-5521); taken off a
             # page that is not a deck.
             html = settle_deck_fit(html, not components and (deck or looks_like_deck(html)))
-            if state.style_assets and not as_files:
-                # A single-file page carries the site's fonts and logo inside it.
+            staged = [*state.style_assets, *state.brand_assets]
+            if staged and not as_files:
+                # A single-file page carries the site's fonts and logo, and the brand's logo, inside it.
                 html = attachments.embed_assets(
-                    html, state.style_assets, state.artifact_path,
+                    html, staged, state.artifact_path,
                     cell_sandbox=read_policy_of(getattr(session, "_scratchpads", None)),
                 )
         except ValueError as exc:
@@ -727,8 +742,9 @@ async def run(state):
         if not written.get("ok"):
             return written["message"]
         state.verify_warnings = [*initial_warnings, *verdict.warnings]
-        # The site's files staged for this page (ENG-5524) stay among the files written.
-        state.files_written = [written["written"], *data_written, *(a.staged for a in state.style_assets)]
+        # The site's files and the brand logo staged for this page stay among the files written.
+        state.files_written = [written["written"], *data_written,
+                               *(a.staged for a in [*state.style_assets, *state.brand_assets])]
         if components:
             recovery = sub_tools.write_file(
                 state.artifact_path, "presentation-program.js", response.content, policy=policy,
@@ -767,6 +783,8 @@ async def run(state):
             state.checks_skipped.append(live.reason)
         # Compared with the site it should look like; one repair at most (ENG-5524).
         await style.check_and_repair(state)
+        if components:
+            state.catalog_style = ""  # a component page is not in the catalog style
         state.record("fast_static", "done", f"direct writer; observed source handoff; components={components}")
         state.final_artifact_type = "html-app"
         return _finish(state)

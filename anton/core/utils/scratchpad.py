@@ -1353,49 +1353,8 @@ async def prepare_scratchpad_exec(session: ChatSession, tc_input: dict, *, origi
     return pad, code, description, estimated_time, estimated_seconds
 
 
-_STRUCT_SEP_RE = re.compile(r"\}\s*,\s*\{|\]\s*,\s*\[")
-_LLM_LINE_COMPACT_MIN = 6_000
-_LLM_LINE_HEAD = 2_400
-_LLM_LINE_TAIL = 1_400
 _LLM_LOGS_MAX = 1_200
 _LLM_STDERR_MAX = 2_500
-
-
-def _compact_stdout_for_llm(
-    stdout: str, *, max_output: int, truncation_prefix: str, note_fn
-) -> str:
-    """Compact oversized raw scratchpad stdout for LLM context while keeping
-    headers, exact computed summaries, 2-5 KB structured query results,
-    truncation notes, and cwd notes intact."""
-    orig_len = len(stdout)
-    lines = stdout.splitlines(keepends=True)
-    new_lines: list[str] = []
-    changed = False
-    trunc_marker = truncation_prefix.strip()
-    for ln in lines:
-        body = ln.rstrip("\r\n")
-        eol = ln[len(body):]
-        if (
-            len(body) > _LLM_LINE_COMPACT_MIN
-            and trunc_marker not in body
-            and len(_STRUCT_SEP_RE.findall(body)) >= 12
-        ):
-            omitted = len(body) - _LLM_LINE_HEAD - _LLM_LINE_TAIL
-            if omitted > 300:
-                new_lines.append(
-                    f"{body[:_LLM_LINE_HEAD]} ... [{omitted:,} chars of repetitive structured "
-                    f"data omitted; summarize or filter in Python if needed] ... "
-                    f"{body[-_LLM_LINE_TAIL:]}{eol}"
-                )
-                changed = True
-                continue
-        new_lines.append(ln)
-    out = "".join(new_lines) if changed else stdout
-
-    # Output the scratchpad already cut keeps its own cut and note; cutting again would misstate it.
-    if len(out) > max_output and truncation_prefix not in out:
-        return out[:max_output] + note_fn(orig_len)
-    return out
 
 
 def format_cell_result(cell) -> str:
@@ -1407,21 +1366,14 @@ def format_cell_result(cell) -> str:
     [stderr] — warnings and stderr writes
     [error]  — Python traceback if the cell raised an exception
 
-    cowork-server's figure sources read these labels, the truncation note and
-    the no-output sentence (cowork/harnesses/anton_harness/stream_formatter.py),
+    cowork-server's figure sources read these labels and the no-output
+    sentence (cowork/harnesses/anton_harness/stream_formatter.py),
     so a change here needs the same change there.
     """
     parts: list[str] = []
     if cell.stdout:
-        from anton.core.backends.wire import MAX_OUTPUT, TRUNCATION_PREFIX, truncation_note
-
-        stdout = _compact_stdout_for_llm(
-            cell.stdout,
-            max_output=MAX_OUTPUT,
-            truncation_prefix=TRUNCATION_PREFIX,
-            note_fn=truncation_note,
-        )
-        parts.append(f"[output]\n{stdout}")
+        # The scratchpad already limits stdout length and marks its own cuts.
+        parts.append(f"[output]\n{cell.stdout}")
     if cell.logs if hasattr(cell, "logs") else False:
         logs = cell.logs.strip()
         if len(logs) > _LLM_LOGS_MAX:
