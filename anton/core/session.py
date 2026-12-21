@@ -2856,9 +2856,10 @@ class ChatSession:
 
     def _unverified_page_lines(self) -> list[str]:
         """The lines that end the turn's final message on a sandboxed
-        deployment: one per artifact with a page that did not pass its last
-        browser check this turn, then what the turn put back, broke, blanked
-        or removed against the pages as it found them
+        deployment: one per artifact with a page that failed its last browser
+        check this turn, or that no check verified where the deployment has
+        one, then what the turn put back, broke, blanked or removed against
+        the pages as it found them
         (`TurnPages.end_lines`). Written by anton, not the model, so the
         user hears it whatever the reply claims. Empty without a sandbox:
         there each cell's check (`tool_handlers._check_pages`) already tells
@@ -2868,11 +2869,12 @@ class ChatSession:
         # `_page_checks` (`record_page_checks(restored=)`), and still gets its line.
         if not self._page_checks and (turn_pages is None or not turn_pages.has_restored()):
             return []
-        if cell_sandbox_of(self._scratchpads) is None:
+        sandboxed = cell_sandbox_of(self._scratchpads) is not None
+        if not sandboxed:
             return []
         store = resolve_artifact_store(self)
         return [
-            *page_check_lines(store, checks=self._page_checks),
+            *page_check_lines(store, checks=self._page_checks, sandboxed=sandboxed),
             *(turn_pages.end_lines(store, checks=self._page_checks) if turn_pages is not None else []),
         ]
 
