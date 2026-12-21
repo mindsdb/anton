@@ -497,7 +497,7 @@ def test_format_gone_names_what_a_full_read_no_longer_has_up_to_its_limit():
     assert gone == 'Gone since the last page you read (their numbers no longer work):\n[2] link "Hotel Sol"\nand 1 more'
     # A result's long name is cut, and its context left out.
     long_name = {**HOTELS, "elements": [{"id": 9, "role": "link", "name": "x" * 200, "context": "Results"}]}
-    assert format_gone(model(long_name), model(HOTELS)).endswith(f'\n[9] link "{"x" * 59}…"')
+    assert format_gone(model(long_name), model(HOTELS)).endswith(f'\n[9] link "{"x" * (page_module.GONE_NAME_CHARS - 1)}…"')
     assert format_gone(model(HOTELS), model(HOTELS)) is None
     cut = format_gone(model(HOTELS), model({**dropped, "truncated": True}))
     assert cut.startswith("No longer listed since the last page you read (their numbers may no longer work):")
@@ -1548,6 +1548,11 @@ def _slider_page(now: float, shows: str) -> dict:
     ]}
 
 
+def test_a_slider_line_survives_a_scale_that_is_not_finite():
+    page = _slider_page(float("inf"), "x")
+    assert "(inf of 0–1420)" in format_page(model(page))
+
+
 def test_a_slider_line_shows_what_it_is_set_to_and_its_scale():
     text = format_page(model(_slider_page(1420, "23h 40m")))
     assert '[1139] slider "Maximum layover duration" value="23h 40m" (1420 of 0–1420)' in text
@@ -1696,8 +1701,8 @@ async def test_act_refuses_an_element_that_changed_since_the_model_read_it():
     assert host.posted("/action") == []
 
 
-def _day_page(name: str, label: str, *, cell: bool = True) -> dict:
-    day = {"id": 192, "role": "button", "name": name, **({"cell": {"grid": 1, "row": 2, "col": 4}} if cell else {})}
+def _day_page(name: str, label: str, *, cell: bool = True, col: int = 4) -> dict:
+    day = {"id": 192, "role": "button", "name": name, **({"cell": {"grid": 1, "row": 2, "col": col}} if cell else {})}
     return {"url": "https://flights.example/", "title": "Flights", "elements": [day], "grids": [{"id": 1, "label": label}]}
 
 
@@ -1707,6 +1712,8 @@ def _day_page(name: str, label: str, *, cell: bool = True) -> dict:
     (_day_page("12 €408", "март 2027 г."), _day_page("12 €412", "март 2027 г."), False),
     (_day_page("12", "март 2027 г."), _day_page("13 40,3 тыс.₽", "март 2027 г."), True),
     (_day_page("12", "март 2027 г."), _day_page("12 40,3 тыс.₽", "апрель 2027 г."), True),
+    # Two unnamed months side by side: day 12 of the other one sits elsewhere.
+    (_day_page("12", ""), _day_page("12 40,3 тыс.₽", "", col=1), True),
     # A grid with no name: more than a price after the day names another day.
     (_day_page("12 марта 2027", ""), _day_page("12 апреля 2027", ""), True),
     # Not in a grid: any change of name is a change of element, as before.

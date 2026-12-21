@@ -84,6 +84,8 @@ def human_check(page: Page) -> str:
 
 
 def number_text(value: float) -> str:
+    if not math.isfinite(value):
+        return f"{value:g}"
     return str(int(value)) if value == int(value) else f"{value:g}"
 
 

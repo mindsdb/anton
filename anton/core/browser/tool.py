@@ -830,6 +830,9 @@ def _same_grid_day(seen: Page, before: Element, current: Page, now: Element) -> 
     price after the day is another element: "12 марта" against "12 апреля"."""
     if before.cell is None or now.cell is None or before.role != now.role:
         return False
+    # Redrawn in place: the same row and column, or day 12 of another month.
+    if (before.cell.row, before.cell.col) != (now.cell.row, now.cell.col):
+        return False
     was, is_now = day_cell(before.name), day_cell(now.name)
     if was is None or is_now is None or was[0] != is_now[0]:
         return False
@@ -2422,7 +2425,7 @@ BROWSER: you and the user share a real browser. The user sees it beside this cha
 - A calendar comes as a grid per month, its name above it. After picking a date, read the date field's value and check the day and the month before the next step; if it's wrong, pick again.
 - The page lists what is on screen in full. It may list more around it the same way, with "--- start of screen ---" and "--- end of screen ---" marking the screen; "Above" and "Below" then sum up the controls further out (unchecked unless marked), and "Further above" / "Further below" name the sections past them. Use any element number shown as it is: the browser scrolls to it. Reach the rest by scrolling the page, by {"action":"scroll","element":N,"direction":"down"} on a visible element inside a panel that scrolls (a list, a results pane), or by closing what covers them.
 - After a step, a page of the same document may come as its changes since the page before it; element numbers you have read stay valid until a full page replaces them. Then use only the numbers on that full page; it names what went. Use action=page to read the page in full.
-- Where the page list has nothing to point at (a canvas, a drawing, a map), use pixels from your latest screenshot: {"action":"click","x":412,"y":230}. Clicks also take "button":"right" and "clicks":2. Drag with {"action":"drag","from":{"element":5} or {"x":…,"y":…},"to":{…}}; that's how shapes get drawn, sliders moved and items reordered.
+- Where the page list has nothing to point at (a canvas, a drawing, a map), use pixels from your latest screenshot: {"action":"click","x":412,"y":230}. Clicks also take "button":"right" and "clicks":2. Drag with {"action":"drag","from":{"element":5} or {"x":…,"y":…},"to":{…}}; that's how shapes get drawn and items reordered, and how a slider moves when select can't set it.
 - Never ask for, read out, or type a password, one-time code, or card number; the tool refuses to type into a secret field. For sign-ins, CAPTCHAs, two-factor codes and payments, call action=hand_to_user with a short reason and let the user do it in the browser.
 - Never tick, agree to or affirm a policy, consent, terms or "I've read and understood" box for the user, and never make a choice only they can make; those are theirs, through hand_to_user too. A cookie banner is the one exception: close or reject it when it offers that, and accept it only when accepting is the only way past and the banner covers cookies alone. A banner that also asks to agree to terms, a policy or anything beyond cookies is the user's.
 - hand_to_user is only for those. Never use it to hand over work you found hard; if you can't do something with these actions, stop and say so in the chat, with what you tried and another way to get it done.
