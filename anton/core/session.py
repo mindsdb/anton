@@ -2453,6 +2453,9 @@ class ChatSession:
         # how many leading history messages it folded) — lets a host map the
         # compaction back onto its own message list (see `last_compaction`).
         self._seed_len = len(self._history)
+        # Bumped whenever the history is swapped or rewritten: a page diff the
+        # browser tool sends is only readable against a page still in it.
+        self.history_generation = 0
         self._last_compaction: dict | None = None
         # Bookkeeping that keeps `covered_through` in the SEED's coordinates
         # while `_history` drifts away from them: each compaction replaces the
@@ -2861,9 +2864,10 @@ class ChatSession:
 
     def _unverified_page_lines(self) -> list[str]:
         """The lines that end the turn's final message on a sandboxed
-        deployment: one per artifact with a page that did not pass its last
-        browser check this turn, then what the turn put back, broke, blanked
-        or removed against the pages as it found them
+        deployment: one per artifact with a page that failed its last browser
+        check this turn, or that no check verified where the deployment has
+        one, then what the turn put back, broke, blanked or removed against
+        the pages as it found them
         (`TurnPages.end_lines`). Written by anton, not the model, so the
         user hears it whatever the reply claims. Empty without a sandbox:
         there each cell's check (`tool_handlers._check_pages`) already tells
@@ -2873,11 +2877,12 @@ class ChatSession:
         # `_page_checks` (`record_page_checks(restored=)`), and still gets its line.
         if not self._page_checks and (turn_pages is None or not turn_pages.has_restored()):
             return []
-        if cell_sandbox_of(self._scratchpads) is None:
+        sandboxed = cell_sandbox_of(self._scratchpads) is not None
+        if not sandboxed:
             return []
         store = resolve_artifact_store(self)
         return [
-            *page_check_lines(store, checks=self._page_checks),
+            *page_check_lines(store, checks=self._page_checks, sandboxed=sandboxed),
             *(turn_pages.end_lines(store, checks=self._page_checks) if turn_pages is not None else []),
         ]
 
@@ -3291,6 +3296,7 @@ class ChatSession:
                 _TurnSegment(messages=messages, start=len(messages))
             )
         self._history = messages
+        self.history_generation += 1
 
     def _claim_merged_message(self, *, replaced: dict) -> None:
         """Move a merged message into the turn's current segment.
@@ -4026,11 +4032,12 @@ class ChatSession:
 
             self.tool_registry.register_tool(build_browser_tool())
 
-        # The user's Mac, through the desktop app's bridge: only when the host gave one.
+        # The user's computer (a Mac or a Windows PC), through the desktop
+        # app's bridge: only when the host gave one.
         if self._computer_config is not None:
             from anton.core.computer.tool import build_computer_tool
 
-            self.tool_registry.register_tool(build_computer_tool())
+            self.tool_registry.register_tool(build_computer_tool(self._computer_config.platform))
 
     def _image_tool(self) -> ToolDef:
         """`generate_image`, advertising the pad's helper only where the pad
