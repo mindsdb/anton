@@ -83,7 +83,7 @@ def human_check(page: Page) -> str:
     return ""
 
 
-def _number(value: float) -> str:
+def number_text(value: float) -> str:
     return str(int(value)) if value == int(value) else f"{value:g}"
 
 
@@ -98,7 +98,7 @@ def element_line(el: Element, *, values: bool = True) -> str:
     if values and el.value:
         line += f" value={json.dumps(el.value, ensure_ascii=False)}"
     if values and el.range is not None:
-        line += f" ({_number(el.range.now)} of {_number(el.range.min)}–{_number(el.range.max)})"
+        line += f" ({number_text(el.range.now)} of {number_text(el.range.min)}–{number_text(el.range.max)})"
     if el.checked is not None:
         line += " (checked)" if el.checked else " (unchecked)"
     if el.type == "password":

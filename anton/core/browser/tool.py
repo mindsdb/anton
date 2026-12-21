@@ -35,6 +35,7 @@ import asyncio
 import base64
 import json
 import logging
+import math
 import re
 import unicodedata
 from collections.abc import Awaitable, Callable
@@ -60,6 +61,7 @@ from anton.core.browser.page import (
     format_gone,
     format_page,
     human_check,
+    number_text,
     past_screen,
     short_price,
     signature,
@@ -883,9 +885,8 @@ def _stale_suggestions(body: dict, before: Page, after: Page) -> bool:
 
 
 def _slider_line(body: dict, slid: Element | None) -> str:
-    """What a slider shows after a select, and where it stopped when that is
-    not the number asked for: a slider that moves in steps of 60 from 40 has
-    no 180, and "160" alone reads like what was asked."""
+    """What a slider shows after a select, and where it stopped when that is not
+    the number asked for: a slider that moves in steps can stop beside it."""
     if slid is None or slid.range is None:
         return ""
     line = f" It now shows {json.dumps(slid.value or '', ensure_ascii=False)}."
@@ -893,8 +894,10 @@ def _slider_line(body: dict, slid: Element | None) -> str:
         wanted = float(str(body.get("value", "")).strip())
     except ValueError:
         return line
-    if wanted != slid.range.now:
-        line += f" That is {slid.range.now:g} on its scale, not {wanted:g}: check that it still fits the request."
+    scale = slid.range
+    # A host can report a computed value (0.1 * 3) for a fractional step.
+    if math.isfinite(wanted) and abs(wanted - scale.now) > (scale.max - scale.min) * 1e-9:
+        line += f" That is {number_text(scale.now)} on its scale, not {number_text(wanted)}: check that it still fits the request."
     return line
 
 

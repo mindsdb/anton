@@ -1487,6 +1487,23 @@ async def test_a_select_on_a_slider_says_when_it_stopped_off_the_number():
     assert first.endswith('. It now shows "2h 40m". That is 160 on its scale, not 180: check that it still fits the request.')
 
 
+@pytest.mark.parametrize(("now", "asked", "note"), [
+    (0.30000000000000004, "0.3", None),  # a computed value on a fractional step
+    (1234567, "1200000", "That is 1234567 on its scale, not 1200000"),
+    (1420, "nan", None),
+])
+async def test_a_slider_note_formats_numbers_like_the_page_and_ignores_rounding(now, asked, note):
+    page = _slider_page(now, "x")
+    page["elements"][1]["range"]["max"] = 2_000_000
+    host = FakeHost(pages=[_slider_page(1420, "23h 40m"), page])
+    session = make_session(host)
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "select", "element": 1139, "value": asked}})
+    first = result.content.split("\n", 1)[0]
+    assert ("That is" in first) == (note is not None)
+    if note:
+        assert note in first
+
+
 async def test_a_select_on_a_slider_sends_a_json_number_as_a_string():
     host = FakeHost(pages=[_slider_page(1420, "23h 40m"), _slider_page(180, "3h 0m")])
     session = make_session(host)
