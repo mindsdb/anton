@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -184,9 +185,10 @@ async def test_a_printed_secret_holding_an_apostrophe_is_redacted_whole(tmp_path
     assert recorded[-1].stdout == '{"client_secret": "[REDACTED_TOKEN]", "expires_in": 3600}\n'
 
 
-async def _print_saved_secret(tmp_path, secret: str, printed: str):
+async def _print_saved_secret(tmp_path, secret: str, printed: str, *then: str):
     """Run one cell that prints the ``printed`` expression of ``secret``, saved
-    as a postgres password and read from a file so it is not in the code."""
+    as a postgres password and read from a file so it is not in the code, then
+    the ``then`` cells. Returns the last cell."""
     vault = LocalDataVault(tmp_path / "vault")
     vault.save("postgres", "prod", {"host": "db.example.com", "password": secret})
     secret_file = tmp_path / "secret.txt"
@@ -196,7 +198,10 @@ async def _print_saved_secret(tmp_path, secret: str, printed: str):
     pad = LocalScratchpadRuntime(name="cut-secret-cell", **_DEFAULTS)
     await pad.start()
     try:
-        return await pad.execute(f"secret = open({str(secret_file)!r}).read()\nprint({printed})\n")
+        cell = await pad.execute(f"secret = open({str(secret_file)!r}).read()\nprint({printed})\n")
+        for code in then:
+            cell = await pad.execute(code)
+        return cell
     finally:
         await pad.close()
 
@@ -206,11 +211,13 @@ def _secret_of(length: int) -> str:
 
 
 @pytest.mark.parametrize("length, printed", [
-    (33, "'x' * 9967 + ' ' + secret"),
-    (101, "(' ' + secret + chr(10)) * 130 + 'x' * 655 + ' ' + secret + 'y' * 100"),
-    (6000, "'x' * 9095 + ' ' + secret + 'y' * 100"),
+    (33, "'x' * 5980 + ' ' + secret + ' ' + 'y' * 8000"),
+    (33, "'x' * 9000 + ' ' + secret + ' ' + 'y' * 3980"),
+    (101, "(' ' + secret + chr(10)) * 130 + 'x' * 655 + ' ' + secret + 'y' * 9000"),
+    (6000, "'x' * 9095 + ' ' + secret + 'y' * 9000"),
     (6000, "'x' * 20000 + ' ' + secret + chr(10) + ('y' + chr(10)) * 1547"),
-], ids=["at-the-output-limit", "at-the-worker-cut-after-text-the-scrub-shrinks", "longer-than-the-margin",
+], ids=["at-the-end-of-the-kept-start", "at-the-start-of-the-kept-end-sent-whole",
+        "at-the-worker-cut-after-text-the-scrub-shrinks", "longer-than-the-margin",
         "at-the-start-of-the-kept-end"])
 async def test_a_saved_secret_cut_by_the_output_limit_is_still_redacted(tmp_path, length, printed):
     """Long output is cut to its limit; a saved secret across a cut must not
@@ -218,9 +225,9 @@ async def test_a_saved_secret_cut_by_the_output_limit_is_still_redacted(tmp_path
     secret = _secret_of(length)
     cell = await _print_saved_secret(tmp_path, secret, printed)
 
-    assert "chars total)" in cell.stdout
-    # The cut output plus the truncation note, which points at read_text_file.
-    assert len(cell.stdout) < 10_300
+    assert "truncated" in cell.stdout
+    # The cut output plus the two truncation notes.
+    assert len(cell.stdout) < 12_000
     for start in range(len(secret) - 7):
         assert secret[start : start + 8] not in cell.stdout
 
@@ -231,10 +238,76 @@ async def test_the_kept_end_shows_its_safe_text_but_not_a_secret_at_its_edge(tmp
         tmp_path, secret, "'x' * 20000 + ' ' + secret + chr(10) + ('y' + chr(10)) * 1547",
     )
 
-    tail = cell.stdout.split("characters of the output follow.")[1]
+    tail = cell.stdout.split("\n...\n")[2]
     assert "y\n" * 1500 in tail
     for start in range(len(secret) - 7):
         assert secret[start : start + 8] not in cell.stdout
+
+
+@pytest.mark.parametrize("reading", [
+    "print(last_output[12020:13000])",
+    "print(last_output[11000:12020])",
+    "print('part:', last_output[12020:13000])",
+    "print(len(last_output))\nprint(last_output[12020:13000])",
+    "print(last_output[11000:12020])\nprint('done')",
+    "print(last_output[:12020])",
+], ids=["its-end", "its-start", "after-a-label", "on-a-later-line", "before-another-line", "cut-again"])
+async def test_a_slice_of_the_saved_output_does_not_show_half_a_secret(tmp_path, reading):
+    secret = _secret_of(40)
+    cell = await _print_saved_secret(
+        tmp_path, secret, "'x ' * 6000 + secret + ' y' * 6000", reading,
+    )
+
+    assert "[REDACTED_TOKEN]" in cell.stdout
+    for start in range(len(secret) - 7):
+        assert secret[start : start + 8] not in cell.stdout
+
+
+async def test_ordinary_text_that_starts_like_a_secret_is_kept(tmp_path):
+    cell = await _print_saved_secret(
+        tmp_path, "https://hooks.example.com/T0/B0/Q8Q8Q8", "'x ' * 7000",
+        "print('https://docs.example.com', len(last_output))",
+    )
+
+    assert cell.stdout == "https://docs.example.com 14001\n"
+
+
+@pytest.mark.parametrize("rows", [300, 600], ids=["sent-whole", "start-and-end-sent"])
+async def test_the_suggested_slice_skips_no_row_when_the_scrub_changes_lengths(tmp_path, rows):
+    """The placeholder is longer than the secret, so places in the shown text are not places in the saved one."""
+    cut = await _print_saved_secret(
+        tmp_path, "acme-corp", f"''.join(f'row{{i:05d}},https://git.example/{{secret}}/x' + chr(10) for i in range({rows}))",
+    )
+    head, note, tail = cut.stdout.split("\n...\n")
+    start, end = map(int, re.search(r"last_output\[(\d+):(\d+)\]", note).groups())
+    width = len("row00000,https://git.example/acme-corp/x\n")
+
+    assert "acme-corp" not in cut.stdout
+    assert start == head.count("\n") * width
+    if rows == 300:
+        assert end == int(re.search(r"row(\d{5})", tail)[1]) * width
+    else:
+        assert end % width == 0
+
+
+async def test_output_the_scrub_brings_within_the_limit_says_it_replaced_the_saved_output(tmp_path):
+    """The pad saves output by its length before the scrub; shown whole, it must still say so."""
+    secret = _secret_of(122)
+    cell = await _print_saved_secret(
+        tmp_path, secret, "'x' * 11950 + ' ' + secret", "print('y' * 13000)", "print('x' * 11950 + ' ' + secret)",
+        "print(last_output[:3], len(last_output))",
+    )
+
+    assert cell.stdout == "xxx 12074\n"
+
+
+async def test_output_the_scrub_brings_within_the_limit_is_shown_whole_with_a_note(tmp_path):
+    secret = _secret_of(122)
+    cell = await _print_saved_secret(tmp_path, secret, "'x' * 11950 + ' ' + secret")
+
+    assert "Attention!" not in cell.stdout
+    assert cell.stdout.startswith("x" * 11950 + " [DS_POSTGRES_PROD__PASSWORD]\n")
+    assert cell.stdout.endswith("available in the variable `last_output` until other output is cut.)\n")
 
 
 async def test_output_that_scrubs_away_entirely_says_it_was_withheld(tmp_path):
@@ -268,22 +341,22 @@ async def test_a_long_saved_value_that_is_not_secret_does_not_withhold_output(tm
 
 async def test_short_and_cut_output_both_read_as_printed():
     """Output under the limit comes back as printed; output over it keeps its
-    start and its end, with a note giving the full length."""
+    start and its end, with a note saying how much is missing."""
     pad = LocalScratchpadRuntime(name="uncut-field-cell", **_DEFAULTS)
     await pad.start()
     try:
         short = await pad.execute("print('short')\n")
-        long = await pad.execute("print('x' * 12000)\n")
+        long = await pad.execute("print('x' * 13000)\n")
         longer = await pad.execute("print('start\\n' + 'x\\n' * 30000 + 'FAILED test_end')\n")
     finally:
         await pad.close()
 
     assert short.stdout == "short\n"
     assert long.stdout.startswith("x" * 6_000)
-    assert "(truncated, 12001 chars total)" in long.stdout
-    assert long.stdout.endswith("\n" + "x" * 3_999 + "\n")
+    assert "3,001 characters between them have been omitted" in long.stdout
+    assert "\n...\n" + "x" * 3_999 + "\n" in long.stdout
     assert longer.stdout.startswith("start\n")
-    assert longer.stdout.rstrip().endswith("FAILED test_end")
+    assert "FAILED test_end\n\n\nAttention!" in longer.stdout
 
 
 def test_cells_replayed_from_stored_history_are_scrubbed():
@@ -687,3 +760,62 @@ def test_a_shared_replay_list_stays_correct_across_pads():
     assert shared == after_first
     assert shared[0].stdout == '{"access_token": "[REDACTED_TOKEN]"}'
     assert shared[0].code == "fetch()"
+
+
+_TIMEOUT_ENV = {
+    "ANTON_CELL_INACTIVITY_TIMEOUT": "1",
+    "ANTON_CELL_INACTIVITY_MAX": "1",
+    "ANTON_CELL_INACTIVITY_AFTER_PROGRESS": "1",
+    "ANTON_CELL_TIMEOUT_DEFAULT": "2",
+    "ANTON_SCRATCHPAD_HEARTBEAT_INTERVAL": "0.2",
+}
+
+
+async def test_an_error_raised_from_a_slice_of_the_saved_output_does_not_show_half_a_secret(tmp_path):
+    secret = _secret_of(40)
+    cell = await _print_saved_secret(
+        tmp_path, secret, "'x ' * 6000 + secret + ' y' * 6000", "raise ValueError(last_output[12020:12100])",
+    )
+
+    assert cell.error and "ValueError" in cell.error
+    assert "[REDACTED_TOKEN]" in cell.error
+    for start in range(len(secret) - 7):
+        assert secret[start : start + 8] not in cell.error
+
+
+@pytest.mark.parametrize("reading", [
+    "import sys\nprint(last_output[12020:12100], file=sys.stderr)",
+    "import logging\nlogging.getLogger('x').warning(last_output[12020:12100])",
+], ids=["stderr", "log"])
+async def test_a_slice_of_the_saved_output_written_elsewhere_does_not_show_half_a_secret(tmp_path, reading):
+    secret = _secret_of(40)
+    cell = await _print_saved_secret(tmp_path, secret, "'x ' * 6000 + secret + ' y' * 6000", reading)
+
+    written = cell.stderr + cell.logs
+    assert "[REDACTED_TOKEN]" in written
+    for start in range(len(secret) - 7):
+        assert secret[start : start + 8] not in written
+
+
+async def test_a_killed_cell_that_printed_a_slice_does_not_show_half_a_secret(tmp_path, monkeypatch):
+    for key, value in _TIMEOUT_ENV.items():
+        monkeypatch.setenv(key, value)
+    secret = _secret_of(40)
+    cell = await _print_saved_secret(
+        tmp_path, secret, "'x ' * 6000 + secret + ' y' * 6000",
+        "print(last_output[12020:12100], flush=True)\nimport time; time.sleep(30)\n",
+    )
+
+    assert "timed out" in cell.error.lower()
+    assert "[REDACTED_TOKEN]" in cell.stdout
+    for start in range(len(secret) - 7):
+        assert secret[start : start + 8] not in cell.stdout
+
+
+async def test_the_suggested_slice_is_not_cut_short_by_a_line_break_just_after_the_cut(tmp_path):
+    """A very long line after the cut leaves a line break near its start in the part the parent sees."""
+    cut = await _print_saved_secret(tmp_path, "acme-corp", "'x' * 6059 + chr(10) + 'y' * 30000")
+    start, end = map(int, re.search(r"last_output\[(\d+):(\d+)\]", cut.stdout).groups())
+
+    assert end - start > 5_000
+    assert "shows only part of the omitted text" in cut.stdout

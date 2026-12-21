@@ -446,7 +446,7 @@ async def dispatch_ask_user(session: "ChatSession", tc_input: dict) -> dict:
         }
     if answer.status == "timeout":
         # The user is away, so nobody will confirm a brief built on a guess.
-        # The run stops at the brief instead (see `PrdState.question_unanswered`).
+        # The run stops at the brief instead (see `PrdState.unanswered_question`).
         return {
             "tool_result": (
                 "The user has not answered. Do not assume an answer: call "

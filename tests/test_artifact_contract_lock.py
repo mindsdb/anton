@@ -419,6 +419,9 @@ RULES: tuple[Rule, ...] = (
     # policy loads scripts only from cdn.jsdelivr.net.
     Rule("errors", "Script from a host a live app does not load: ",
          (("frontend", "https://cdn.jsdelivr.net/npm/"),)),
+    # Any font but a verified one (ENG-5738): both builders carry WEB FONTS.
+    Rule("errors", "Font not in the verified list: ",
+         (("html", "No other font URL or host"), ("frontend", "No other font URL or host"))),
     # The same policy's stylesheets and images: advisory, as for the preview.
     Rule("warnings", "External resource a live app does not load: ",
          (("frontend", "https://cdn.jsdelivr.net/npm/"),)),

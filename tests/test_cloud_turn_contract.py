@@ -112,6 +112,17 @@ def test_an_engine_that_is_not_a_connector_id_is_dropped(engine):
     assert ref.engine is None
 
 
+def test_a_connection_shared_with_the_person_is_marked():
+    assert _datasource_ref(connection_id=69, credential_version=1, shared=True).shared is True
+    assert _datasource_ref(connection_id=69, credential_version=1).shared is False
+
+
+@pytest.mark.parametrize("shared", [False, 1, "true", None, [], {}])
+def test_a_shared_value_other_than_true_refuses_the_block(shared):
+    with pytest.raises(ValueError, match="datasource connection reference is invalid"):
+        _datasource_ref(connection_id=69, credential_version=1, shared=shared)
+
+
 def test_turn_request_without_a_datasource_block_parses_to_none():
     request = TurnRequestV1.from_json('{"protocol_version":1,"conversation_id":"c","input":"hi"}')
     assert request.datasource is None
@@ -141,6 +152,24 @@ def test_interactive_true_is_read():
 @pytest.mark.parametrize("value", [..., False, None, 1, "true", {"on": True}])
 def test_interactive_is_false_unless_a_real_true(value):
     assert _interactive_request(value).interactive is False
+
+
+def _brand_request(value):
+    body = {"protocol_version": 1, "conversation_id": "c", "input": "hi"}
+    if value is not ...:
+        body["brand"] = value
+    return TurnRequestV1.from_json(json.dumps(body))
+
+
+def test_the_brand_is_passed_on_as_sent():
+    """ENG-5738: like `ui_locale`, the session reads it (`parse_brand`)."""
+    raw = {"name": "Acme", "accent": "teal", "allowed_styles": ["swiss", "nope"]}
+    assert _brand_request(raw).brand == raw
+
+
+@pytest.mark.parametrize("value", [..., None, "acme", [], 3])
+def test_a_brand_that_is_not_an_object_is_none(value):
+    assert _brand_request(value).brand is None
 
 
 def _connector_drafts_request(value):
