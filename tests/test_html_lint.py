@@ -412,7 +412,7 @@ def test_a_static_page_served_over_http_is_held_to_the_same_hosts(tmp_path: Path
     policy = SeatbeltSandbox(project_dir=project, private_dir=tmp_path / "private", denied_roots=(tmp_path / "denied",))
     findings = lint_html(page, cell_sandbox=policy)
     blocked = [f.detail for f in findings if f.kind == "blocked_request"]
-    assert any("query1.finance.yahoo.com" in d for d in blocked)
+    assert "query1.finance.yahoo.com" in {urlparse(d).hostname for d in blocked}
 
 
 def test_overlapping_text_becomes_a_finding():
