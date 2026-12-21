@@ -357,7 +357,7 @@ async def test_failures_come_back_as_messages_to_relay(status, body, headers, co
 @pytest.mark.parametrize("detail, phrase", [
     ("model_restricted", "restricted the model"),
     ("zdr_restricted", "Zero data retention"),
-    ("workspace_read_only", "only view"),
+    ("workspace_read_only", "can no longer use"),
 ])
 async def test_a_gateway_model_rule_keeps_its_own_code(detail, phrase):
     """An admin's rule and zero data retention each keep their code, and neither is retried."""

@@ -516,7 +516,7 @@ def test_a_view_only_workspace_names_itself_on_the_wire():
     }
     events = _drive(_FakeSession(raise_on_stream=_mapped_denial(status=403, body=body)))
     assert events[0]["kind"] == "turn_failed"
-    assert events[0]["error"].startswith("WorkspaceReadOnlyError: You can only view the MindsHub workspace")
+    assert events[0]["error"].startswith("WorkspaceReadOnlyError: You can no longer use the MindsHub workspace")
 
 
 _RESET_AT = "2026-09-26T00:00:00Z"

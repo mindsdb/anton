@@ -1956,7 +1956,7 @@ def test_a_view_only_workspace_raises_its_own_type(carrier, door):
             _raise_anthropic(exc, model="opus")
     assert not isinstance(err.value, (ModelUnavailableError, ProviderAuthError))
     assert err.value.code == "workspace_read_only"
-    assert "only view" in str(err.value)
+    assert "can no longer use" in str(err.value)
 
 
 @pytest.mark.parametrize("host", ["api.mindshub.ai", "mindshub.ai", "api.mdb.ai"])
@@ -2048,6 +2048,38 @@ def test_the_anthropic_twin_gives_a_third_party_no_restriction(carrier):
         _raise_anthropic(exc, model="opus")
     assert type(err.value) is ConnectionError
     assert "admin" not in str(err.value).lower()
+
+
+def _read_only_denial(*, carrier):
+    denial = _restricted_403(carrier="both")
+    error = {**denial.error, "deny_detail": "workspace_read_only"}
+    headers = {**denial.headers, "X-MindsHub-Deny-Detail": "workspace_read_only"}
+    if carrier == "body":
+        headers.pop("X-MindsHub-Deny-Detail")
+    if carrier == "header":
+        error.pop("deny_detail")
+    return error, headers
+
+
+@pytest.mark.parametrize("carrier", ["header", "body", "both"])
+def test_a_third_party_cannot_claim_a_view_only_workspace(carrier):
+    """A foreign host can't force the view-only copy or its no-retry path."""
+    error, headers = _read_only_denial(carrier=carrier)
+    exc = _byok_error("openrouter.ai", status=403, json_body={"error": error}, headers_extra=headers)
+    with pytest.raises(ConnectionError) as err:
+        _raise_for_status_error(exc, "opus")
+    assert type(err.value) is ConnectionError
+    assert "can no longer use" not in str(err.value)
+
+
+def test_a_402_naming_a_view_only_workspace_is_no_read_only_stop():
+    """The view-only stop rides a 403 only; a 402 carrying the detail stays plain."""
+    error, headers = _read_only_denial(carrier="both")
+    exc = _sdk_error(402, json_body={"error": error}, headers=headers)
+    with pytest.raises(ConnectionError) as err:
+        _raise_for_status_error(exc, "opus")
+    assert type(err.value) is ConnectionError
+    assert "can no longer use" not in str(err.value)
 
 
 def test_the_budget_stop_sends_the_user_to_budgets_not_to_buy_credits():

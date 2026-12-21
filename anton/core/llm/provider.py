@@ -1706,8 +1706,9 @@ def mindshub_model_restriction(
     )
     if _WORKSPACE_READ_ONLY in carriers:
         return WorkspaceReadOnlyError(
-            "You can only view the MindsHub workspace this key belongs to, so it can't run models. "
-            "Ask a workspace Admin for access, or switch to another workspace."
+            "You can no longer use the MindsHub workspace this key belongs to "
+            "(your access there is view-only or was removed), so it can't run models. "
+            "Ask a workspace Admin for access, or use a key from another workspace."
         )
     if _ZDR_RESTRICTED in carriers:
         return ZdrRestrictedError(
