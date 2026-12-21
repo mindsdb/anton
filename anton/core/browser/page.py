@@ -244,19 +244,27 @@ def _price_number(number: str) -> float | None:
     return float("".join(groups) + sep + tail)
 
 
-def _cell_mark(el: Element) -> str:
-    """What a grid cell shows: a day with a price as "12·40.3K"."""
+def _runs_as_days(cells: list[Element]) -> bool:
+    """Whether the cells, in row order, start with day numbers that run one by
+    one, as a calendar's do. A price alone reads as a day too ("12 345 ₽"), so
+    a grid of prices is not taken for days."""
+    days = [day_cell(el.text or el.name) for el in cells]
+    return all(days) and all(b[0] == a[0] + 1 for a, b in zip(days, days[1:]))
+
+
+def _cell_mark(el: Element, days: bool) -> str:
+    """What a grid cell shows: in a calendar, a day with a price as "12·40.3K"."""
     text = el.text or el.name
-    cell = day_cell(text)
+    cell = day_cell(text) if days else None
     price = short_price(cell[1]) if cell and cell[1] else None
     return f"{cell[0]}·{price}" if cell and price else text
 
 
-def _cell_day(el: Element) -> str:
-    """A cell's day for the shared-state lines, without its price."""
+def _cell_day(el: Element, days: bool) -> str:
+    """A calendar cell's day for the shared-state lines, without its price."""
     text = el.text or el.name
-    cell = day_cell(text)
-    return str(cell[0]) if cell else text
+    cell = day_cell(text) if days else None
+    return str(cell[0]) if cell and (not cell[1] or short_price(cell[1])) else text
 
 
 def _grid_lines(grid: Grid | None, cells: list[Element]) -> list[str]:
@@ -266,7 +274,8 @@ def _grid_lines(grid: Grid | None, cells: list[Element]) -> list[str]:
     roles = {el.role for el in cells}
     head = f"Grid {json.dumps(grid.label, ensure_ascii=False)}" if grid and grid.label else "Grid"
     lines = [head + (f" of {roles.pop()} cells:" if len(roles) == 1 else ":")]
-    marks = {el.id: _cell_mark(el) if el.disabled else f"[{el.id}]{_cell_mark(el)}" for el in cells}
+    days = _runs_as_days(cells)
+    marks = {el.id: _cell_mark(el, days) if el.disabled else f"[{el.id}]{_cell_mark(el, days)}" for el in cells}
     columns = grid.columns if grid else []
     width = max(len(mark) for mark in [*marks.values(), *columns])
     count = max([el.cell.col + 1 for el in cells] + [len(columns)])
@@ -277,7 +286,7 @@ def _grid_lines(grid: Grid | None, cells: list[Element]) -> list[str]:
         lines.append(" ".join(at.get((row, col), "").ljust(width) for col in range(count)).rstrip())
     for word, picked in (("disabled", [el for el in cells if el.disabled]), ("checked", [el for el in cells if el.checked])):
         if picked:
-            lines.append(f"{word}: {_ranges([_cell_day(el) for el in picked])}")
+            lines.append(f"{word}: {_ranges([_cell_day(el, days) for el in picked])}")
     return lines
 
 

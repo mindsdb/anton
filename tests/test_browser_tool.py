@@ -863,6 +863,27 @@ def test_format_page_draws_a_grid_day_with_its_price_short():
     ) in text
 
 
+def test_format_page_keeps_a_grid_of_prices_as_it_is():
+    """A price alone starts with a number like a day: a fare grid is no calendar."""
+    page = {"url": "https://flights.example/", "title": "Fares", "text": "", "grids": [{"id": 1, "label": "Price grid"}], "elements": [
+        {"id": 10 + n, "role": "button", "name": price, "cell": {"grid": 1, "row": n // 2, "col": n % 2}}
+        for n, price in enumerate(["12 345 ₽", "9 870 ₽", "15 120 ₽", "1 050 €"])
+    ]}
+    page["elements"][1]["checked"] = True
+    text = format_page(model(page))
+    assert "[10]12 345 ₽" in text and "[13]1 050 €" in text
+    assert "checked: 9 870 ₽" in text
+    assert "12·345" not in text
+
+
+def test_format_page_keeps_a_time_slot_after_its_number():
+    page = {"url": "https://flights.example/", "title": "Times", "text": "", "grids": [{"id": 1, "label": ""}], "elements": [
+        {"id": 10 + n, "role": "button", "name": slot, "disabled": True, "cell": {"grid": 1, "row": 0, "col": n}}
+        for n, slot in enumerate(["10 am", "11 am"])
+    ]}
+    assert "disabled: 10 am, 11 am" in format_page(model(page))
+
+
 @pytest.mark.parametrize(("price", "short"), [
     ("40,3 тыс.₽", "40.3K"), ("€451", "451"), ("1 234 $", "1234"), ("40 300 ₽", "40.3K"), ("2,5 млн ₽", "2.5M"),
     ("$451.20", "451"), ("€408,50", "409"), ("USD 99", "99"), ("1.234", "1234"),
