@@ -874,6 +874,20 @@ def test_format_page_keeps_a_grid_of_prices_as_it_is():
     assert "[10]12 345 ₽" in text and "[13]1 050 €" in text
     assert "checked: 9 870 ₽" in text
     assert "12·345" not in text
+    # One fare alone, as a diff lists a cell that just loaded.
+    page["elements"] = page["elements"][:1]
+    assert "[10]12 345 ₽" in format_page(model(page))
+
+
+def test_format_page_draws_a_padded_month_short():
+    """Blank cells and the other month's days around a month leave it a calendar."""
+    names = ["", "30", *[f"{d} {400 + d} €" for d in range(1, 32)], "1"]
+    page = {"url": "https://flights.example/", "title": "Dates", "text": "", "grids": [{"id": 1, "label": "March"}], "elements": [
+        {"id": 100 + n, "role": "button", "name": name, "cell": {"grid": 1, "row": n // 7, "col": n % 7}}
+        for n, name in enumerate(names)
+    ]}
+    text = format_page(model(page))
+    assert "12·412" in text and "[101]30 " in text
 
 
 def test_format_page_keeps_a_time_slot_after_its_number():
