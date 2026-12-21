@@ -2448,6 +2448,9 @@ class ChatSession:
         # how many leading history messages it folded) — lets a host map the
         # compaction back onto its own message list (see `last_compaction`).
         self._seed_len = len(self._history)
+        # Bumped whenever the history is swapped or rewritten: a page diff the
+        # browser tool sends is only readable against a page still in it.
+        self.history_generation = 0
         self._last_compaction: dict | None = None
         # Bookkeeping that keeps `covered_through` in the SEED's coordinates
         # while `_history` drifts away from them: each compaction replaces the
@@ -3283,6 +3286,7 @@ class ChatSession:
                 _TurnSegment(messages=messages, start=len(messages))
             )
         self._history = messages
+        self.history_generation += 1
 
     def _claim_merged_message(self, *, replaced: dict) -> None:
         """Move a merged message into the turn's current segment.
