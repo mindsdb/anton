@@ -895,7 +895,7 @@ def _slider_line(body: dict, slid: Element | None) -> str:
     except ValueError:
         return line
     scale = slid.range
-    # A host can report a computed value (0.1 * 3) for a fractional step.
+    # A host can report a float with rounding error for a fractional step.
     if math.isfinite(wanted) and abs(wanted - scale.now) > (scale.max - scale.min) * 1e-9:
         line += f" That is {number_text(scale.now)} on its scale, not {number_text(wanted)}: check that it still fits the request."
     return line
