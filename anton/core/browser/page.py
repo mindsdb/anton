@@ -200,16 +200,21 @@ def _grid_lines(grid: Grid | None, cells: list[Element]) -> list[str]:
 
 def _element_lines(page: Page, elements: list[Element]) -> list[str]:
     """One line per element; a grid's cells drawn as the grid, where its first
-    cell would be listed."""
+    cell would be listed. A grid wider than MAX_GRID_COLUMNS is listed."""
     grids = {grid.id: grid for grid in page.grids}
     cells: dict[int, list[Element]] = {}
     for el in elements:
         if el.cell is not None:
             cells.setdefault(el.cell.grid, []).append(el)
+    too_wide = {
+        grid for grid, members in cells.items()
+        if any(el.cell.col >= MAX_GRID_COLUMNS for el in members)
+        or (grid in grids and len(grids[grid].columns) > MAX_GRID_COLUMNS)
+    }
     lines: list[str] = []
     drawn: set[int] = set()
     for el in elements:
-        if el.cell is None:
+        if el.cell is None or el.cell.grid in too_wide:
             lines.append(element_line(el))
         elif el.cell.grid not in drawn:
             drawn.add(el.cell.grid)
@@ -240,6 +245,9 @@ CARD_TITLES = 5
 LABEL_CHARS = 25
 #: A value shown in a summary block is cut at this many characters.
 VALUE_CHARS = 20
+#: A grid draws every column up to its widest cell, and a page's colspans can
+#: push that to about a million; a month needs 7.
+MAX_GRID_COLUMNS = 31
 CONTROL_ROLES = frozenset({
     "checkbox", "radio", "switch", "combobox", "listbox", "textbox", "searchbox", "slider", "spinbutton",
 })
@@ -266,6 +274,12 @@ def _side(el: Element, viewport: int) -> str:
     return "above" if el.y < 0 else ""
 
 
+def _quoted(text: str) -> str:
+    """Website text in a summary, quoted as a full element line quotes a
+    name, so a name like "Insurance (checked)" can't pass for a state."""
+    return json.dumps(text, ensure_ascii=False)
+
+
 def _label(name: str) -> str:
     """A summary label: the name without a trailing count, cut at a word."""
     label = _TRAILING_COUNT.sub("", name).strip() or name.strip()
@@ -278,7 +292,7 @@ def _label(name: str) -> str:
 def _control_item(el: Element) -> str:
     """``[111] Очень хорошо: 8+ (checked)``: a numbered control with its state.
     Unchecked is left unsaid: a summary of 40 filters is shorter without it."""
-    item = f"[{el.id}] {_label(el.name)}"
+    item = f"[{el.id}] {_quoted(_label(el.name))}"
     if el.value and not el.secret:
         value = el.value if len(el.value) <= VALUE_CHARS else el.value[:VALUE_CHARS] + "…"
         item += f" value={json.dumps(value, ensure_ascii=False)}"
@@ -299,7 +313,7 @@ def _repeats(elements: list[Element]) -> tuple[list[str], set[int]]:
     items, covered = [], set()
     for name, ids in counts.items():
         if len(ids) > 2:
-            items.append(f"{json.dumps(_label(name), ensure_ascii=False)} ×{len(ids)}")
+            items.append(f"{_quoted(_label(name))} ×{len(ids)}")
             covered.update(ids)
     return items, covered
 
@@ -313,7 +327,7 @@ def _section_line(title: str, elements: list[Element]) -> tuple[str, list[Elemen
     others = [el for el in rest if el.role not in CONTROL_ROLES and el.name]
     items = [_control_item(el) for el in controls[:SECTION_CONTROLS]]
     items += repeated
-    items += [json.dumps(_label(el.name), ensure_ascii=False) for el in others[:SECTION_NAMES]]
+    items += [_quoted(_label(el.name)) for el in others[:SECTION_NAMES]]
     more = len(controls[SECTION_CONTROLS:]) + len(others[SECTION_NAMES:]) + sum(1 for el in rest if el.role not in CONTROL_ROLES and not el.name)
     if more:
         items.append(f"{more} more")
@@ -323,7 +337,7 @@ def _section_line(title: str, elements: list[Element]) -> tuple[str, list[Elemen
 def _card_line(title: str, titles: list[str], elements: list[Element], max_titles: int = CARD_TITLES, repeats: bool = True) -> str:
     """A card group's summary: how many cards, a few titles, repeated names."""
     items = sorted({el.card.item for el in elements if el.card is not None})
-    named = [titles[i] for i in items if i < len(titles) and titles[i]][:max_titles]
+    named = [_quoted(titles[i]) for i in items if i < len(titles) and titles[i]][:max_titles]
     more = ", …" if len(items) > len(named) else ""
     line = f"  {title}: {len(items)} cards"
     if named:
@@ -367,14 +381,14 @@ def _blocks(page: Page, elements: list[Element]) -> list[_Block]:
         if kind == "card":
             group = groups[ref]
             section = sections.get(group.section) if group.section is not None else None
-            title = section.title if section and section.title else "Cards"
+            title = _quoted(section.title) if section and section.title else "Cards"
             elements = members[(kind, ref)]
             lines = [_card_line(title, group.titles, elements, count) for count in range(CARD_TITLES, -1, -1)]
             lines.append(_card_line(title, group.titles, elements, 0, repeats=False))
             blocks.append(_Block(group.section, lines[0], elements, [], list(dict.fromkeys(lines))))
         else:
             section = sections.get(ref) if ref is not None else None
-            title = section.title if section and section.title else "Other"
+            title = _quoted(section.title) if section and section.title else "Other"
             line, numbered = _section_line(title, members[(kind, ref)])
             blocks.append(_Block(ref, line, members[(kind, ref)], numbered))
     return blocks
@@ -419,8 +433,8 @@ def _fit(blocks: list[_Block], budget: int) -> list[_Block]:
 
 
 def _further(label: str, sections: list[Section]) -> list[str]:
-    """``Further below: Отзывы гостей, Похожие объекты``, cut at FURTHER_BYTES."""
-    titles = [section.title for section in sections if section.title]
+    """``Further below: "Отзывы гостей", "Похожие объекты"``, cut at FURTHER_BYTES."""
+    titles = [_quoted(section.title) for section in sections if section.title]
     if not titles:
         return []
     line = f"{label}: "
@@ -634,6 +648,17 @@ def format_diff(before: Page, page: Page, *, max_text: int = 3000) -> str | None
     return "\n".join(lines)
 
 
+def _id_runs(ids: list[int]) -> str:
+    """``[9]–[16], [20]``: ids in their order, consecutive runs joined."""
+    runs: list[list[int]] = []
+    for i in ids:
+        if runs and i == runs[-1][-1] + 1:
+            runs[-1].append(i)
+        else:
+            runs.append([i])
+    return ", ".join(f"[{run[0]}]" if len(run) == 1 else f"[{run[0]}]–[{run[-1]}]" for run in runs)
+
+
 def _placed_line(el: Element, side: str) -> str:
     """An element's line in a diff, saying when it is past the screen."""
     return element_line(_in_full(el)) + (f" ({side} the screen)" if side else "")
@@ -676,13 +701,17 @@ def _zone_diff(before: Page, page: Page, *, max_text: int) -> str | None:
         for el in now.numbered(side):
             old = earlier.get(el.id)
             if old is not None and (old.name, old.checked, old.value, old.disabled) != (el.name, el.checked, el.value, el.disabled):
-                title = sections.get(el.section, "Other") if el.section is not None else "Other"
+                title = _quoted(sections[el.section]) if sections.get(el.section) else "Other"
                 if title not in titles:
                     titles.append(title)
         if titles:
             summary.append(f"{word} changed: " + ", ".join(titles))
     lines = [*_head(page), *_zone_rest_lines(now), ""]
     lines.append("Changes since the last page you read (element numbers stay valid):")
+    # Elements that only moved between the screen and its margin keep their
+    # lines, so after a scroll the model learns which are on the screen here.
+    if scrolled:
+        lines.append(f"On screen now: {_id_runs([el.id for el in now.screen]) or 'no numbered element'}")
     if added:
         on_screen = [el for el in added if not el.offscreen]
         lines += ["New in view:", *_element_lines(page, on_screen)]
@@ -698,7 +727,7 @@ def _zone_diff(before: Page, page: Page, *, max_text: int) -> str | None:
             side = now.side(new)
             lines.append(_changed_line(_in_full(old), _in_full(new)) + (f" ({side} the screen)" if side else ""))
     lines += summary
-    if not (added or left or gone or gone_numbered or changed or summary):
+    if not (scrolled or added or left or gone or gone_numbered or changed or summary):
         lines.append("No element changed.")
     text = page.text[:max_text]
     if text and text != before.text[:max_text]:

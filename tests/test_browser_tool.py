@@ -600,41 +600,41 @@ def _block(text: str, heading: str) -> str:
 def test_format_page_numbers_a_filter_two_screens_down_with_its_state_within_the_summary_budget():
     text = format_page(model(results_page()))
     below = _block(text, "Below (")
-    assert "[246] Превосходно: 9+, [247] Очень хорошо: 8+ (checked)" in below
+    assert '[246] "Превосходно: 9+", [247] "Очень хорошо: 8+" (checked)' in below
     assert len(below.encode()) + 1 <= PERIPHERY_BYTES
     # Four filters a section, the rest counted.
-    assert "  Тип размещения: [211] Тип размещения 1, [212]" in below
+    assert '  "Тип размещения": [211] "Тип размещения 1", [212]' in below
     assert "11 more" in below
-    assert "Further below: Отзывы гостей, Похожие объекты" in text
+    assert 'Further below: "Отзывы гостей", "Похожие объекты"' in text
 
 
 def test_format_page_sums_up_cards_in_one_line_with_no_numbers():
     text = format_page(model(results_page()))
-    assert '  Результаты поиска: 20 cards (Отель 1, Отель 2, Отель 3, Отель 4, Отель 5, …), "Сравнить" ×20, "Показать на карте" ×20' in text
+    assert '  "Результаты поиска": 20 cards ("Отель 1", "Отель 2", "Отель 3", "Отель 4", "Отель 5", …), "Сравнить" ×20, "Показать на карте" ×20' in text
     assert "[501]" not in text
 
 
 def test_format_page_gives_the_summary_budget_to_filter_groups_first_and_cuts_the_card_line_to_fit(monkeypatch):
-    monkeypatch.setattr(page_module, "PERIPHERY_BYTES", 1300)
+    monkeypatch.setattr(page_module, "PERIPHERY_BYTES", 1400)
     page = results_page()
     page["cards"][0]["titles"] = [f"Апартаменты у моря и парка номер {n + 1}" for n in range(20)]
     below = _block(format_page(model(page)), "Below (")
     # Every filter group is listed with numbers, the farthest included.
-    assert "  Оценка по отзывам: [246] Превосходно: 9+, [247] Очень хорошо: 8+ (checked)" in below
-    assert "  Удобства в номере: [236]" in below
-    card_lines = [line for line in below.split("\n") if line.startswith("  Результаты поиска:")]
+    assert '  "Оценка по отзывам": [246] "Превосходно: 9+", [247] "Очень хорошо: 8+" (checked)' in below
+    assert '  "Удобства в номере": [236]' in below
+    card_lines = [line for line in below.split("\n") if line.startswith('  "Результаты поиска":')]
     assert len(card_lines) == 1
-    assert card_lines[0].startswith("  Результаты поиска: 20 cards (Апартаменты у моря и парка номер 1, ")
+    assert card_lines[0].startswith('  "Результаты поиска": 20 cards ("Апартаменты у моря и парка номер 1", ')
     assert "номер 4" not in card_lines[0]
-    assert sum(len(line.encode()) + 1 for line in below.split("\n")[1:]) <= 1300
+    assert sum(len(line.encode()) + 1 for line in below.split("\n")[1:]) <= 1400
 
 
 def test_format_page_keeps_the_count_of_the_cards_below_when_filter_groups_fill_the_summary_budget(monkeypatch):
-    monkeypatch.setattr(page_module, "PERIPHERY_BYTES", 1000)
+    monkeypatch.setattr(page_module, "PERIPHERY_BYTES", 1040)
     below = _block(format_page(model(results_page())), "Below (")
-    assert "  Результаты поиска: 20 cards" in below.split("\n")
-    assert "  Удобства в номере: [236]" in below
-    assert sum(len(line.encode()) + 1 for line in below.split("\n")[1:]) <= 1000
+    assert '  "Результаты поиска": 20 cards' in below.split("\n")
+    assert '  "Удобства в номере": [236]' in below
+    assert sum(len(line.encode()) + 1 for line in below.split("\n")[1:]) <= 1040
 
 
 def test_format_page_lists_a_screen_over_the_detail_budget_in_full_and_no_more():
@@ -684,6 +684,24 @@ def test_format_diff_reports_a_renamed_element_that_the_detail_edge_moved_past(m
     assert '[100] link "New name"' in diff and 'was "Old name"' in diff
 
 
+def test_format_diff_after_a_scroll_names_what_is_on_screen_now():
+    def links_at(scroll_y: int) -> dict:
+        els = []
+        for n in range(1, 41):
+            y = (n - 1) * 100 - scroll_y
+            el = {"id": n, "role": "link", "name": f"Link {n}"}
+            if not 0 <= y < 800:
+                el.update(offscreen=True, y=y)
+            els.append(el)
+        els.sort(key=lambda el: el.get("offscreen", False))
+        return {"url": "https://x.example/", "title": "X", "elements": els, "scroll": {"y": scroll_y, "height": 4000, "viewport": 800}}
+
+    diff = format_diff(model(links_at(0)), model(links_at(800)))
+    assert diff is not None
+    assert "On screen now: [9]–[16]" in diff
+    assert "No element changed" not in diff
+
+
 def test_format_diff_reports_what_a_scroll_took_out_of_view(monkeypatch):
     monkeypatch.setattr(page_module, "DETAIL_BYTES", 400)
     before = results_page(screen_links=10, cards=0)
@@ -714,7 +732,7 @@ def test_format_diff_names_a_summary_section_whose_control_changed():
     next(el for el in after["elements"] if el["id"] == 246)["checked"] = True
     diff = format_diff(model(before), model(after))
     assert diff is not None
-    assert diff.split("\n")[-1] == "Below changed: Оценка по отзывам"
+    assert diff.split("\n")[-1] == 'Below changed: "Оценка по отзывам"'
     assert "No element changed" not in diff
 
 
@@ -726,6 +744,16 @@ def test_format_diff_reports_a_numbered_summary_control_that_went():
     assert diff is not None
     assert "Removed:" in diff and '[246] checkbox "Превосходно: 9+: 2117 вариантов жилья"' in diff
     assert "No element changed" not in diff
+
+
+def test_format_diff_names_a_changed_summary_section_with_no_title_as_other():
+    before = results_page()
+    next(section for section in before["sections"] if section["id"] == 7)["title"] = ""
+    after = json.loads(json.dumps(before))
+    next(el for el in after["elements"] if el["id"] == 246)["checked"] = True
+    diff = format_diff(model(before), model(after))
+    assert diff is not None
+    assert diff.split("\n")[-1] == "Below changed: Other"
 
 
 def test_a_page_whose_loading_was_stopped_says_so_in_the_full_page_and_in_both_diffs():
@@ -748,13 +776,21 @@ def test_a_page_whose_loading_was_stopped_says_so_in_the_full_page_and_in_both_d
 def test_a_summary_label_drops_a_trailing_count_and_keeps_a_number_that_is_the_label(name, label):
     page = results_page(screen_links=80, cards=0)
     page["elements"].append({"id": 990, "role": "checkbox", "name": name, "checked": False, "offscreen": True, "y": 790, "section": 1})
-    assert re.search(rf"\[990\] {re.escape(label)}(,|\n)", format_page(model(page)))
+    assert re.search(rf"\[990\] {re.escape(json.dumps(label, ensure_ascii=False))}(,|\n)", format_page(model(page)))
+
+
+def test_a_summary_quotes_a_name_so_it_cannot_pass_for_a_state():
+    page = results_page(screen_links=80, cards=0)
+    page["elements"].append({"id": 990, "role": "checkbox", "name": "Insurance (checked)", "checked": False, "offscreen": True, "y": 790, "section": 1})
+    text = format_page(model(page))
+    assert '[990] "Insurance (checked)"' in text
+    assert "[990] Insurance (checked)" not in text
 
 
 def test_format_page_takes_a_section_it_does_not_know_as_other():
     page = results_page(screen_links=80, cards=0)
     page["elements"].append({"id": 990, "role": "checkbox", "name": "Pets", "checked": False, "offscreen": True, "y": 790, "section": 42})
-    assert "  Other: [990] Pets\n" in format_page(model(page))
+    assert '  Other: [990] "Pets"\n' in format_page(model(page))
 
 
 def test_format_page_keeps_the_old_list_for_a_host_that_says_nothing_of_where_elements_are():
@@ -779,6 +815,15 @@ def test_format_page_draws_a_grid_of_cells_with_their_shared_states():
     ) in text
     assert '[1] button "Control 1"' in text
     assert "[101]" not in text
+
+
+def test_format_page_lists_the_cells_of_a_grid_with_a_column_past_the_limit():
+    page = month_page(100, "January 2027")
+    page["elements"][-1]["cell"]["col"] = 999_999
+    text = format_page(model(page))
+    assert "Grid" not in text
+    assert '[114] checkbox "14 January 2027"' in text
+    assert len(text) < 3000
 
 
 def test_a_month_change_draws_the_new_month_and_counts_the_old_days():
@@ -1270,6 +1315,25 @@ async def test_a_click_whose_new_tab_cannot_be_read_or_activated_still_says_it_r
     else:
         assert "switch to a new tab it may have opened failed" in result.content
         assert "URL: " in result.content
+
+
+async def test_a_click_is_sent_when_the_tab_list_before_it_cannot_be_read():
+    host = FakeHost(pages=[PAGE, PAGE])
+    handler, tab_reads = host.handler, []
+
+    def flaky(request: httpx.Request) -> httpx.Response:
+        if request.url.path.removeprefix("/browser") == f"/sessions/{SID}/tabs" and request.method == "GET":
+            tab_reads.append(1)
+            if len(tab_reads) == 1:
+                return httpx.Response(502, json={"error": "browser_unavailable", "message": "the browser did not answer"})
+        return handler(request)
+
+    host.handler = flaky
+    session = make_session(host)
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "click", "element": 2}})
+    assert result.ok
+    assert result.content.startswith("Done: click [2].")
+    assert host.posted("/action") == [{"action": "click", "element": 2, "include_page": True}]
 
 
 async def test_a_click_that_opens_no_tab_stays_on_its_tab():
