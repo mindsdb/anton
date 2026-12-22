@@ -192,60 +192,25 @@ def _ranges(texts: list[str]) -> str:
 
 
 _DAY_CELL = re.compile(r"([1-9]|[12]\d|3[01])(?:\s+(.*))?", re.DOTALL)
-_PRICE_MULTIPLIERS = {"тыс": 1e3, "k": 1e3, "млн": 1e6, "m": 1e6}
-_PRICE_WORD = re.compile(r"(?<![^\W\d_])(тыс|млн|[kKmM])\.?(?![^\W\d_])")
-#: A currency written as a short word: "kr", "zł", "US" in "US$", "EUR".
-_CURRENCY_WORD = re.compile(r"(?<![^\W\d_])[^\W\d_]{1,3}\.?(?![^\W\d_])")
-_PRICE_NUMBER = re.compile(r"\d[\d.,]*")
+#: A word of up to three letters in a price: a currency ("kr", "zł", "US" in
+#: "US$") or a unit as the site writes it, in any language.
+_SHORT_WORD = re.compile(r"(?<![^\W\d_])[^\W\d_]{1,3}\.?(?![^\W\d_])")
+_PRICE_DIGITS = re.compile(r"[\d\s.,]*\d[\d\s.,]*")
 
 
 def day_cell(text: str) -> tuple[int, str] | None:
     """The day and the rest, for a cell that shows a day number first: "12"
-    gives (12, ""), "12 40,3 тыс.₽" gives (12, "40,3 тыс.₽")."""
+    gives (12, ""), "12 €408" gives (12, "€408")."""
     match = _DAY_CELL.fullmatch(text.strip())
     return (int(match.group(1)), (match.group(2) or "").strip()) if match else None
 
 
-def short_price(text: str) -> str | None:
-    """A price as a few characters, currency left out: "40,3 тыс.₽" is
-    "40.3K", "€451" is "451". None when ``text`` is more than a price, or its
-    number reads two ways ("1,2345")."""
-    words = _PRICE_WORD.findall(text)
-    if len(words) > 1:
-        return None
-    rest = _PRICE_WORD.sub(" ", text)
-    rest = _CURRENCY_WORD.sub(" ", rest)
-    rest = "".join(" " if unicodedata.category(ch) == "Sc" or ch.isspace() else ch for ch in rest)
-    # Spaces group thousands ("1 234"), so they go before the number is read.
-    number = rest.replace(" ", "")
-    if not _PRICE_NUMBER.fullmatch(number):
-        return None
-    value = _price_number(number)
-    if value is None:
-        return None
-    if words:
-        value *= _PRICE_MULTIPLIERS[words[0].lower()]
-    # Thousands only from five digits up: "1.1K" would hide €1 050 against €1 130.
-    if value >= 1e6:
-        return f"{value / 1e6:.1f}".removesuffix(".0") + "M"
-    if value >= 1e4:
-        return f"{value / 1e3:.1f}".removesuffix(".0") + "K"
-    return str(int(value + 0.5))
-
-
-def _price_number(number: str) -> float | None:
-    """A last "." or "," with one or two digits after it is the decimal
-    point; every other one groups thousands, three digits each."""
-    head, sep, tail = number, "", ""
-    for at in range(len(number) - 1, -1, -1):
-        if number[at] in ".,":
-            if len(number) - at - 1 in (1, 2):
-                head, sep, tail = number[:at], ".", number[at + 1:]
-            break
-    groups = re.split(r"[.,]", head)
-    if any(not group for group in groups) or any(len(group) != 3 for group in groups[1:]):
-        return None
-    return float("".join(groups) + sep + tail)
+def is_price(text: str) -> bool:
+    """Whether ``text`` is only a price as a site writes it: digits with their
+    separators, currency symbols and short words, with no list of either."""
+    rest = _SHORT_WORD.sub(" ", text)
+    rest = "".join(" " if unicodedata.category(ch) == "Sc" else ch for ch in rest)
+    return _PRICE_DIGITS.fullmatch(rest.strip()) is not None
 
 
 def _runs_as_days(cells: list[Element]) -> bool:
@@ -262,18 +227,20 @@ def _runs_as_days(cells: list[Element]) -> bool:
 
 
 def _cell_mark(el: Element, days: bool) -> str:
-    """What a grid cell shows: in a calendar, a day with a price as "12·40.3K"."""
+    """What a grid cell shows: in a calendar, a day and its price as the site
+    writes it, "12·€408"."""
     text = el.text or el.name
     cell = day_cell(text) if days else None
-    price = short_price(cell[1]) if cell and cell[1] else None
-    return f"{cell[0]}·{price}" if cell and price else text
+    if cell and cell[1] and is_price(cell[1]):
+        return f"{cell[0]}·{' '.join(cell[1].split())}"
+    return text
 
 
 def _cell_day(el: Element, days: bool) -> str:
     """A calendar cell's day for the shared-state lines, without its price."""
     text = el.text or el.name
     cell = day_cell(text) if days else None
-    return str(cell[0]) if cell and (not cell[1] or short_price(cell[1])) else text
+    return str(cell[0]) if cell and (not cell[1] or is_price(cell[1])) else text
 
 
 def _grid_lines(grid: Grid | None, cells: list[Element]) -> list[str]:

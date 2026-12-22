@@ -842,25 +842,20 @@ def test_format_page_draws_a_grid_of_cells_with_their_shared_states():
 
 def _priced_month(prices: dict[int, str], disabled: tuple[int, ...] = ()) -> dict:
     """Google's month: buttons named by the day and its price, no other text."""
-    page = month_page(100, "март 2027 г.", disabled=disabled)
+    page = month_page(100, "March 2027", disabled=disabled)
     for day in page["elements"][1:]:
         number = int(day.pop("text"))
         day.update(role="button", name=f"{number} {prices[number]}".strip())
     return page
 
 
-def test_format_page_draws_a_grid_day_with_its_price_short():
-    prices = {n: "" for n in range(1, 15)} | {1: "86,2 тыс.₽", 2: "101 тыс.₽", 3: "€408", 4: "€1 050", 5: "$451.20", 6: "€408,50", 12: "40,3 тыс.₽"}
+def test_format_page_draws_a_grid_day_with_its_price_as_written():
+    prices = {n: "" for n in range(1, 15)} | {1: "€86", 2: "€101", 3: "€408", 4: "€1 050", 5: "$451.20", 12: "1 234 kr"}
     text = format_page(model(_priced_month(prices, disabled=(1, 2))))
     # A disabled day shows its price without a number, and the shared line counts days.
-    assert (
-        'Grid "март 2027 г." of button cells:\n'
-        "Mo            Tu            We            Th            Fr            Sa            Su\n"
-        "                                                        1·86.2K       2·101K        [103]3·408\n"
-        "[104]4·1050   [105]5·451    [106]6·409    [107]7        [108]8        [109]9        [110]10\n"
-        "[111]11       [112]12·40.3K [113]13       [114]14\n"
-        "disabled: 1–2"
-    ) in text
+    for mark in ("1·€86 ", "2·€101 ", "[103]3·€408", "[104]4·€1 050", "[105]5·$451.20", "[106]6 ", "[112]12·1 234 kr"):
+        assert mark in text, mark
+    assert "disabled: 1–2" in text
 
 
 def test_format_page_keeps_a_grid_of_prices_as_it_is():
@@ -887,7 +882,7 @@ def test_format_page_draws_a_padded_month_short():
         for n, name in enumerate(names)
     ]}
     text = format_page(model(page))
-    assert "12·412" in text and "[101]30 " in text
+    assert "12·412 €" in text and "[101]30 " in text
 
 
 def test_format_page_keeps_a_time_slot_after_its_number():
@@ -898,15 +893,16 @@ def test_format_page_keeps_a_time_slot_after_its_number():
     assert "disabled: 10 am, 11 am" in format_page(model(page))
 
 
-@pytest.mark.parametrize(("price", "short"), [
-    ("40,3 тыс.₽", "40.3K"), ("€451", "451"), ("1 234 $", "1234"), ("40 300 ₽", "40.3K"), ("2,5 млн ₽", "2.5M"),
-    ("$451.20", "451"), ("€408,50", "409"), ("USD 99", "99"), ("1.234", "1234"),
-    ("1 234 kr", "1234"), ("1234 zł", "1234"), ("Kč 500", "500"), ("US$408", "408"), ("R$ 1.234", "1234"),
-    # Not only a price, or a number that reads two ways: the cell keeps its text.
-    ("March 2027", None), ("1,2345", None), ("тыс", None), ("2 adults", None),
+@pytest.mark.parametrize(("text", "price"), [
+    # Any language and currency, with no list of words or currencies.
+    ("40,3 тыс.₽", True), ("€451", True), ("1 234 $", True), ("2,5 млн ₽", True), ("1,2 Tsd. €", True),
+    ("4万円", True), ("₹1,234", True), ("USD 99", True), ("1 234 kr", True), ("1234 zł", True),
+    ("Kč 500", True), ("US$408", True), ("R$ 1.234", True),
+    # More than a price.
+    ("March 2027", False), ("2 adults", False), ("kr", False), ("", False), ("Free", False),
 ])
-def test_a_price_reads_as_a_few_characters(price, short):
-    assert page_module.short_price(price) == short
+def test_a_price_is_told_by_its_shape(text, price):
+    assert page_module.is_price(text) is price
 
 
 def test_format_page_lists_the_cells_of_a_grid_with_a_column_past_the_limit():
@@ -1722,16 +1718,16 @@ def _day_page(name: str, label: str, *, cell: bool = True, col: int = 4) -> dict
 
 @pytest.mark.parametrize(("before", "now", "stale"), [
     # Only the day's price arrived or changed.
-    (_day_page("12", "март 2027 г."), _day_page("12 40,3 тыс.₽", "март 2027 г."), False),
-    (_day_page("12 €408", "март 2027 г."), _day_page("12 €412", "март 2027 г."), False),
-    (_day_page("12", "март 2027 г."), _day_page("13 40,3 тыс.₽", "март 2027 г."), True),
-    (_day_page("12", "март 2027 г."), _day_page("12 40,3 тыс.₽", "апрель 2027 г."), True),
+    (_day_page("12", "March 2027"), _day_page("12 €408", "March 2027"), False),
+    (_day_page("12 €408", "March 2027"), _day_page("12 €412", "March 2027"), False),
+    (_day_page("12", "March 2027"), _day_page("13 €408", "March 2027"), True),
+    (_day_page("12", "March 2027"), _day_page("12 €408", "April 2027"), True),
     # Two unnamed months side by side: day 12 of the other one sits elsewhere.
-    (_day_page("12", ""), _day_page("12 40,3 тыс.₽", "", col=1), True),
+    (_day_page("12", ""), _day_page("12 €408", "", col=1), True),
     # A grid with no name: more than a price after the day names another day.
-    (_day_page("12 марта 2027", ""), _day_page("12 апреля 2027", ""), True),
+    (_day_page("12 March 2027", ""), _day_page("12 April 2027", ""), True),
     # Not in a grid: any change of name is a change of element, as before.
-    (_day_page("12", "", cell=False), _day_page("12 40,3 тыс.₽", "", cell=False), True),
+    (_day_page("12", "", cell=False), _day_page("12 €408", "", cell=False), True),
 ])
 async def test_a_grid_day_whose_price_arrived_is_still_the_day_the_model_read(before, now, stale):
     host = FakeHost(pages=[before, now, now])

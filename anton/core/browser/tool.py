@@ -61,9 +61,9 @@ from anton.core.browser.page import (
     format_gone,
     format_page,
     human_check,
+    is_price,
     number_text,
     past_screen,
-    short_price,
     signature,
 )
 from anton.core.browser.policy import (
@@ -826,8 +826,8 @@ def _moved_element(*, seen: Page | None, current: Page, body: dict) -> str | Non
 
 def _same_grid_day(seen: Page, before: Element, current: Page, now: Element) -> bool:
     """A grid day whose price came or changed since the model read it ("12",
-    then "12 40,3 тыс.₽"), in a grid of the same name. Anything more than a
-    price after the day is another element: "12 марта" against "12 апреля"."""
+    then "12 €408"), in a grid of the same name. Anything more than a price
+    after the day is another element: "12 March" against "12 April"."""
     if before.cell is None or now.cell is None or before.role != now.role:
         return False
     # Redrawn in place: the same row and column, or day 12 of another month.
@@ -836,7 +836,7 @@ def _same_grid_day(seen: Page, before: Element, current: Page, now: Element) -> 
     was, is_now = day_cell(before.name), day_cell(now.name)
     if was is None or is_now is None or was[0] != is_now[0]:
         return False
-    if any(rest and short_price(rest) is None for rest in (was[1], is_now[1])):
+    if any(rest and not is_price(rest) for rest in (was[1], is_now[1])):
         return False
 
     def label(page: Page, el: Element) -> str | None:
