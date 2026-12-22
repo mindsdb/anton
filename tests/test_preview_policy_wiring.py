@@ -10,6 +10,7 @@ import pytest
 
 from anton.core.artifact_editor.checkers import ChainChecker, select_checker
 from anton.core.artifact_editor.editor import ArtifactEditor
+from anton.core.artifact_editor.records import LOG_ENV_VAR
 from anton.core.artifact_editor.workspace import ArtifactWorkspace
 from anton.core.artifacts.geography_guidance import geography_guidance
 from anton.core.artifacts.preview_policy import JSDELIVR, PagePolicy, PreviewPolicy, parse_preview_policy
@@ -18,6 +19,7 @@ from anton.core.llm.provider import LLMResponse, StreamComplete
 from anton.core.tools.generate_artifact import component_page, fast_static, orchestrator, prompts
 from anton.core.tools.generate_artifact.state import BrowserCheck, GenState, VerifyResult
 from anton.core.tools.generate_artifact.verifiers import verify_frontend
+from tests.test_artifact_editor_loop import COLOR_PATCH, PAGE, ScriptedChecker, ScriptedLLM, diff, reply
 
 CDN = "cdn.example.test"
 DATA = "data.example.test"
@@ -298,3 +300,23 @@ async def test_the_fast_static_path_gets_the_skill_as_recalled(tmp_path):
 
     assert cached == {"t1"}
     assert "https://static.example.test/npm/echarts@5.5.1" in section and "{library_base}" not in section
+
+
+async def test_a_quick_edit_writes_and_checks_the_page_against_the_policy(tmp_path, monkeypatch):
+    from anton.core.artifact_editor import checkers, quick
+
+    monkeypatch.setenv(LOG_ENV_VAR, str(tmp_path / "record.jsonl"))
+    seen: list = []
+    monkeypatch.setattr(
+        checkers, "select_checker", lambda kind, **kw: seen.append(kw["preview_policy"]) or ScriptedChecker("passed"),
+    )
+    page = tmp_path / "sales"
+    page.mkdir()
+    (page / "index.html").write_text(PAGE)
+    llm = ScriptedLLM([reply(diff(COLOR_PATCH))])
+    result = await quick.run_quick_edit(
+        page, "make the heading navy", kind="html-app", llm=llm, checker=None, preview_policy=POLICY,
+    )
+    assert result.status == "applied"
+    assert f"no host but {DATA}" in llm.calls[0]["system"]
+    assert seen == [POLICY]
