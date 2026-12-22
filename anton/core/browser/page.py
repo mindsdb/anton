@@ -352,7 +352,7 @@ MAX_GRID_COLUMNS = 31
 CONTROL_ROLES = frozenset({
     "checkbox", "radio", "switch", "combobox", "listbox", "textbox", "searchbox", "slider", "spinbutton",
 })
-#: A count after a label: ": 282 варианта жилья", ": 57 stays".
+#: A count after a label: ": 282 properties", ": 57 stays".
 _TRAILING_COUNT = re.compile(r":\s*\d[\d\s.,]*\s+[^\d:]+$")
 
 
@@ -391,7 +391,7 @@ def _label(name: str) -> str:
 
 
 def _control_item(el: Element) -> str:
-    """``[111] Очень хорошо: 8+ (checked)``: a numbered control with its state.
+    """``[111] Very good: 8+ (checked)``: a numbered control with its state.
     Unchecked is left unsaid: a summary of 40 filters is shorter without it."""
     item = f"[{el.id}] {_quoted(_label(el.name))}"
     if el.value and not el.secret:
@@ -405,7 +405,7 @@ def _control_item(el: Element) -> str:
 
 
 def _repeats(elements: list[Element]) -> tuple[list[str], set[int]]:
-    """``"Сравнить" ×20`` for a name on more than 2 of ``elements``, and the
+    """``"Compare" ×20`` for a name on more than 2 of ``elements``, and the
     ids it covers."""
     counts: dict[str, list[int]] = {}
     for el in elements:
@@ -534,7 +534,7 @@ def _fit(blocks: list[_Block], budget: int) -> list[_Block]:
 
 
 def _further(label: str, sections: list[Section]) -> list[str]:
-    """``Further below: "Отзывы гостей", "Похожие объекты"``, cut at FURTHER_BYTES."""
+    """``Further below: "Guest reviews", "Similar properties"``, cut at FURTHER_BYTES."""
     titles = [_quoted(section.title) for section in sections if section.title]
     if not titles:
         return []

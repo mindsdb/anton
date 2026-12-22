@@ -559,24 +559,24 @@ def month_page(first_id: int, month: str, *, controls: int = 1, checked: tuple[i
 
 VIEWPORT = 768
 #: Booking's results page as measured: filter groups down the sidebar, hotel
-#: cards down the main column, "Оценка по отзывам" about 2 screens below.
+#: cards down the main column, "Review score" about 2 screens below.
 FILTER_GROUPS = [
-    (1, "Популярные фильтры", 800, 8), (2, "Правила бронирования", 1000, 1), (3, "Питание", 1100, 2),
-    (4, "Тип размещения", 1200, 15), (5, "Удобства", 1760, 10), (6, "Удобства в номере", 2030, 10),
-    (7, "Оценка по отзывам", 2280, 4),
+    (1, "Popular filters", 800, 8), (2, "Booking conditions", 1000, 1), (3, "Meals", 1100, 2),
+    (4, "Property type", 1200, 15), (5, "Facilities", 1760, 10), (6, "Room facilities", 2030, 10),
+    (7, "Review score", 2280, 4),
 ]
 
 
 def results_page(*, screen_links: int = 80, cards: int = 20) -> dict:
     """A results page from a host that says where each off-screen element is."""
-    screen = [{"id": n, "role": "link", "name": f"Ссылка на карточку отеля номер {n} в центре"} for n in range(1, screen_links + 1)]
+    screen = [{"id": n, "role": "link", "name": f"Link to the card of the hotel number {n} in the centre of the city"} for n in range(1, screen_links + 1)]
     filters, next_id = [], 200
     for section, _title, y, count in FILTER_GROUPS:
         for n in range(count):
-            name = f"{_title} {n + 1}: {100 + n} вариантов жилья"
+            name = f"{_title} {n + 1}: {100 + n} properties"
             if section == 7:
-                name = ["Превосходно: 9+: 2117 вариантов жилья", "Очень хорошо: 8+: 369 вариантов жилья",
-                        "Хорошо: 7+: 512 вариантов жилья", "Удовлетворительно: 6+: 600 вариантов жилья"][n]
+                name = ["Exceptional: 9+: 2117 properties", "Very good: 8+: 369 properties",
+                        "Good: 7+: 512 properties", "Pleasant: 6+: 600 properties"][n]
             filters.append({"id": next_id, "role": "checkbox", "name": name, "checked": section == 7 and n == 1,
                             "offscreen": True, "y": y + 30 * n, "section": section})
             next_id += 1
@@ -585,20 +585,20 @@ def results_page(*, screen_links: int = 80, cards: int = 20) -> dict:
         y = VIEWPORT + 40 + item * 300
         place = {"offscreen": True, "y": y, "section": 9, "card": {"group": 1, "item": item}}
         hotels += [
-            {"id": 500 + 3 * item, "role": "link", "name": f"Отель {item + 1}", **place},
-            {"id": 501 + 3 * item, "role": "checkbox", "name": "Сравнить", "checked": False, **place},
-            {"id": 502 + 3 * item, "role": "button", "name": "Показать на карте", **place},
+            {"id": 500 + 3 * item, "role": "link", "name": f"Hotel {item + 1}", **place},
+            {"id": 501 + 3 * item, "role": "checkbox", "name": "Compare", "checked": False, **place},
+            {"id": 502 + 3 * item, "role": "button", "name": "Show on map", **place},
         ]
     return {
-        "url": "https://hotels.example/results", "title": "Результаты",
+        "url": "https://hotels.example/results", "title": "Search page",
         "scroll": {"y": 0, "height": 10000, "viewport": VIEWPORT},
         "elements": [*screen, *filters, *hotels],
         "sections": [
-            {"id": 9, "title": "Результаты поиска", "y": 0},
+            {"id": 9, "title": "Search results", "y": 0},
             *({"id": section, "title": title, "y": y} for section, title, y, _count in FILTER_GROUPS),
-            {"id": 10, "title": "Отзывы гостей", "y": 9000}, {"id": 11, "title": "Похожие объекты", "y": 9500},
+            {"id": 10, "title": "Guest reviews", "y": 9000}, {"id": 11, "title": "Similar properties", "y": 9500},
         ],
-        "cards": [{"group": 1, "titles": [f"Отель {n + 1}" for n in range(cards)], "section": 9}],
+        "cards": [{"group": 1, "titles": [f"Hotel {n + 1}" for n in range(cards)], "section": 9}],
     }
 
 
@@ -612,46 +612,46 @@ def _block(text: str, heading: str) -> str:
 def test_format_page_numbers_a_filter_two_screens_down_with_its_state_within_the_summary_budget():
     text = format_page(model(results_page()))
     below = _block(text, "Below (")
-    assert '[246] "Превосходно: 9+", [247] "Очень хорошо: 8+" (checked)' in below
+    assert '[246] "Exceptional: 9+", [247] "Very good: 8+" (checked)' in below
     assert len(below.encode()) + 1 <= PERIPHERY_BYTES
     # Four filters a section, the rest counted.
-    assert '  "Тип размещения": [211] "Тип размещения 1", [212]' in below
+    assert '  "Property type": [211] "Property type 1", [212]' in below
     assert "11 more" in below
-    assert 'Further below: "Отзывы гостей", "Похожие объекты"' in text
+    assert 'Further below: "Guest reviews", "Similar properties"' in text
 
 
 def test_format_page_sums_up_cards_in_one_line_with_no_numbers():
     text = format_page(model(results_page()))
-    assert '  "Результаты поиска": 20 cards ("Отель 1", "Отель 2", "Отель 3", "Отель 4", "Отель 5", …), "Сравнить" ×20, "Показать на карте" ×20' in text
+    assert '  "Search results": 20 cards ("Hotel 1", "Hotel 2", "Hotel 3", "Hotel 4", "Hotel 5", …), "Compare" ×20, "Show on map" ×20' in text
     assert "[501]" not in text
 
 
 def test_format_page_gives_the_summary_budget_to_filter_groups_first_and_cuts_the_card_line_to_fit(monkeypatch):
-    monkeypatch.setattr(page_module, "PERIPHERY_BYTES", 1400)
+    monkeypatch.setattr(page_module, "PERIPHERY_BYTES", 1040)
     page = results_page()
-    page["cards"][0]["titles"] = [f"Апартаменты у моря и парка номер {n + 1}" for n in range(20)]
+    page["cards"][0]["titles"] = [f"Sea view apartments by the park, a short walk from the old town, no. {n + 1}" for n in range(20)]
     below = _block(format_page(model(page)), "Below (")
     # Every filter group is listed with numbers, the farthest included.
-    assert '  "Оценка по отзывам": [246] "Превосходно: 9+", [247] "Очень хорошо: 8+" (checked)' in below
-    assert '  "Удобства в номере": [236]' in below
-    card_lines = [line for line in below.split("\n") if line.startswith('  "Результаты поиска":')]
+    assert '  "Review score": [246] "Exceptional: 9+", [247] "Very good: 8+" (checked)' in below
+    assert '  "Room facilities": [236]' in below
+    card_lines = [line for line in below.split("\n") if line.startswith('  "Search results":')]
     assert len(card_lines) == 1
-    assert card_lines[0].startswith('  "Результаты поиска": 20 cards ("Апартаменты у моря и парка номер 1", ')
-    assert "номер 4" not in card_lines[0]
-    assert sum(len(line.encode()) + 1 for line in below.split("\n")[1:]) <= 1400
+    assert card_lines[0].startswith('  "Search results": 20 cards ("Sea view apartments by the park, a short walk from the old town, no. 1", ')
+    assert "no. 4" not in card_lines[0]
+    assert sum(len(line.encode()) + 1 for line in below.split("\n")[1:]) <= 1040
 
 
 def test_format_page_keeps_the_count_of_the_cards_below_when_filter_groups_fill_the_summary_budget(monkeypatch):
-    monkeypatch.setattr(page_module, "PERIPHERY_BYTES", 1040)
+    monkeypatch.setattr(page_module, "PERIPHERY_BYTES", 660)
     below = _block(format_page(model(results_page())), "Below (")
-    assert '  "Результаты поиска": 20 cards' in below.split("\n")
-    assert '  "Удобства в номере": [236]' in below
+    assert '  "Search results": 20 cards' in below.split("\n")
+    assert '  "Room facilities": [236]' in below
     assert sum(len(line.encode()) + 1 for line in below.split("\n")[1:]) <= 1040
 
 
 def test_format_page_lists_a_screen_over_the_detail_budget_in_full_and_no_more():
     page = results_page()
-    screen_lines = [f'[{n}] link "Ссылка на карточку отеля номер {n} в центре"' for n in range(1, 81)]
+    screen_lines = [f'[{n}] link "Link to the card of the hotel number {n} in the centre of the city"' for n in range(1, 81)]
     assert sum(len(line.encode()) + 1 for line in screen_lines) > DETAIL_BYTES
     text = format_page(model(page))
     assert all(line in text for line in screen_lines)
@@ -665,9 +665,9 @@ def test_format_page_lists_a_small_screen_with_more_around_it_between_markers():
     lines = text.split("\n")
     assert lines.index("--- start of screen ---") == lines.index('[900] button "Back to top"') + 1
     end = lines.index("--- end of screen ---")
-    assert lines[end - 1] == '[3] link "Ссылка на карточку отеля номер 3 в центре"'
+    assert lines[end - 1] == '[3] link "Link to the card of the hotel number 3 in the centre of the city"'
     # Past the screen in full, without "(offscreen)": the markers say it.
-    assert lines[end + 1] == '[200] checkbox "Популярные фильтры 1: 100 вариантов жилья" (unchecked)'
+    assert lines[end + 1] == '[200] checkbox "Popular filters 1: 100 properties" (unchecked)'
     assert "(offscreen)" not in text
 
 
@@ -676,7 +676,7 @@ def test_format_diff_reports_no_element_that_only_crossed_the_detail_edge(monkey
     monkeypatch.setattr(page_module, "DETAIL_BYTES", 1000)
     before = results_page(screen_links=3, cards=2)
     after = json.loads(json.dumps(before))
-    after["elements"][0]["name"] += " и ещё сорок байт текста"
+    after["elements"][0]["name"] += " and another forty-odd bytes of text here"
     diff = format_diff(model(before), model(after))
     assert diff is not None
     assert "Changed:\n[1] link" in diff
@@ -724,7 +724,7 @@ def test_format_diff_reports_what_a_scroll_took_out_of_view(monkeypatch):
     after["elements"].append({**first, "offscreen": True, "y": -30, "section": 9})
     diff = format_diff(model(before), model(after))
     assert diff is not None
-    assert 'Left the view (still on the page):\n[1] link "Ссылка на карточку отеля номер 1 в центре" (offscreen)' in diff
+    assert 'Left the view (still on the page):\n[1] link "Link to the card of the hotel number 1 in the centre of the city" (offscreen)' in diff
 
 
 def test_format_diff_reports_what_went_from_the_detailed_zone_when_the_new_page_fits_one_screen():
@@ -746,7 +746,7 @@ def test_format_gone_counts_what_the_model_read_around_the_screen_too():
     # A control numbered in the "Below" summary.
     results = results_page()
     without = {**results, "elements": [el for el in results["elements"] if el["id"] != 246]}
-    assert '[246] checkbox "Превосходно: 9+: 2117 вариантов жилья"' in format_gone(model(results), model(without))
+    assert '[246] checkbox "Exceptional: 9+: 2117 properties"' in format_gone(model(results), model(without))
 
 
 def test_format_diff_names_a_summary_section_whose_control_changed():
@@ -755,7 +755,7 @@ def test_format_diff_names_a_summary_section_whose_control_changed():
     next(el for el in after["elements"] if el["id"] == 246)["checked"] = True
     diff = format_diff(model(before), model(after))
     assert diff is not None
-    assert diff.split("\n")[-1] == 'Below changed: "Оценка по отзывам"'
+    assert diff.split("\n")[-1] == 'Below changed: "Review score"'
     assert "No element changed" not in diff
 
 
@@ -765,7 +765,7 @@ def test_format_diff_reports_a_numbered_summary_control_that_went():
     after["elements"] = [el for el in after["elements"] if el["id"] != 246]
     diff = format_diff(model(before), model(after))
     assert diff is not None
-    assert "Removed:" in diff and '[246] checkbox "Превосходно: 9+: 2117 вариантов жилья"' in diff
+    assert "Removed:" in diff and '[246] checkbox "Exceptional: 9+: 2117 properties"' in diff
     assert "No element changed" not in diff
 
 
@@ -790,8 +790,8 @@ def test_a_page_whose_loading_was_stopped_says_so_in_the_full_page_and_in_both_d
 
 
 @pytest.mark.parametrize(("name", "label"), [
-    ("Превосходно: 9+: 283 варианта жилья", "Превосходно: 9+"),
-    ("Спальни: 2", "Спальни: 2"),
+    ("Exceptional: 9+: 283 properties", "Exceptional: 9+"),
+    ("Bedrooms: 2", "Bedrooms: 2"),
     ("3+", "3+"),
     ("Breakfast included: 57 stays", "Breakfast included"),
     ("Free cancellation without prepayment for every room", "Free cancellation…"),
@@ -1454,8 +1454,8 @@ def _suggestions_page(field_role: str, options: list[str], value: str | None = N
     (_suggestions_page("combobox", []), _suggestions_page("combobox", ["Naples Campania, Italy"]), False),
     (_suggestions_page("combobox", []), _suggestions_page("combobox", ["NAPLES International Airport"]), False),
     # A place can come back in another language or spelling.
-    (_suggestions_page("combobox", []), _suggestions_page("combobox", ["Неаполь, Кампания, Италия"]), False),
-    (_suggestions_page("combobox", ["Москва, Россия"]), _suggestions_page("combobox", ["Napoli, Campania"]), False),
+    (_suggestions_page("combobox", []), _suggestions_page("combobox", ["Naples, Campania, Italy"]), False),
+    (_suggestions_page("combobox", ["Moscow, Russia"]), _suggestions_page("combobox", ["Napoli, Campania"]), False),
     # The model types the same text again into a list that already caught up.
     (_suggestions_page("combobox", ["Naples Italy"], value="Naples"), _suggestions_page("combobox", ["Naples Italy"], value="Naples"), False),
     (_suggestions_page("combobox", []), _suggestions_page("combobox", []), False),
