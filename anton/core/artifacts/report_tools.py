@@ -326,7 +326,7 @@ _SHOWN_TAG = re.compile(
 
 
 # `<link>` relations that name an address and load nothing from it.
-_NAMING_RELS = frozenset({"alternate", "author", "canonical", "help", "license", "next", "prev"})
+_NAMING_RELS = frozenset({"alternate", "author", "canonical", "help", "license"})
 
 
 def _only_names_an_address(rel: str | None) -> bool:
@@ -344,7 +344,7 @@ class _Reader(HTMLParser):
         self.shown_tags, self._code = [], 0
 
     def handle_starttag(self, tag, attrs):
-        a = dict(attrs)
+        a = dict(reversed(attrs))  # a browser keeps the first of a repeated attribute
         if "id" in a:
             self.ids.append(a["id"])
         if tag == "html":
