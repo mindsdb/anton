@@ -47,8 +47,8 @@ async def provider_factory(monkeypatch):
     providers = []
 
     def make(handler, base_url=MINDSHUB, **options):
-        monkeypatch.setattr("anton.core.llm.openai._http_client",
-                            lambda **_: httpx2.AsyncClient(transport=httpx2.MockTransport(handler), trust_env=False))
+        monkeypatch.setattr("anton.core.llm.openai.model_http_client",
+                            lambda *_, **__: httpx2.AsyncClient(transport=httpx2.MockTransport(handler), trust_env=False))
         provider = OpenAIProvider(api_key="test", base_url=base_url, **options)
         provider._client = provider._client.with_options(max_retries=0)
         providers.append(provider)
