@@ -64,6 +64,7 @@ from anton.core.browser.page import (
     is_price,
     number_text,
     past_screen,
+    price_shape,
     signature,
 )
 from anton.core.browser.policy import (
@@ -837,6 +838,9 @@ def _same_grid_day(seen: Page, before: Element, current: Page, now: Element) -> 
     if was is None or is_now is None or was[0] != is_now[0]:
         return False
     if any(rest and not is_price(rest) for rest in (was[1], is_now[1])):
+        return False
+    # Both priced: the price changed, not what it is ("Feb 2027" against "Mar 2027").
+    if was[1] and is_now[1] and price_shape(was[1]) != price_shape(is_now[1]):
         return False
 
     def label(page: Page, el: Element) -> str | None:

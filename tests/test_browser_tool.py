@@ -853,9 +853,14 @@ def test_format_page_draws_a_grid_day_with_its_price_as_written():
     prices = {n: "" for n in range(1, 15)} | {1: "€86", 2: "€101", 3: "€408", 4: "€1 050", 5: "$451.20", 12: "1 234 kr"}
     text = format_page(model(_priced_month(prices, disabled=(1, 2))))
     # A disabled day shows its price without a number, and the shared line counts days.
-    for mark in ("1·€86 ", "2·€101 ", "[103]3·€408", "[104]4·€1 050", "[105]5·$451.20", "[106]6 ", "[112]12·1 234 kr"):
-        assert mark in text, mark
-    assert "disabled: 1–2" in text
+    assert (
+        'Grid "March 2027" of button cells:\n'
+        "Mo               Tu               We               Th               Fr               Sa               Su\n"
+        "                                                                    1·€86            2·€101           [103]3·€408\n"
+        "[104]4·€1 050    [105]5·$451.20   [106]6           [107]7           [108]8           [109]9           [110]10\n"
+        "[111]11          [112]12·1 234 kr [113]13          [114]14\n"
+        "disabled: 1–2"
+    ) in text
 
 
 def test_format_page_keeps_a_grid_of_prices_as_it_is():
@@ -897,7 +902,7 @@ def test_format_page_keeps_a_time_slot_after_its_number():
     # Any language and currency, with no list of words or currencies.
     ("40,3 тыс.₽", True), ("€451", True), ("1 234 $", True), ("2,5 млн ₽", True), ("1,2 Tsd. €", True),
     ("4万円", True), ("₹1,234", True), ("USD 99", True), ("1 234 kr", True), ("1234 zł", True),
-    ("Kč 500", True), ("US$408", True), ("R$ 1.234", True),
+    ("Kč 500", True), ("US$408", True), ("R$ 1.234", True), ("₹1.2 लाख", True), ("฿1,2 พัน", True),
     # More than a price.
     ("March 2027", False), ("2 adults", False), ("kr", False), ("", False), ("Free", False),
 ])
@@ -1726,6 +1731,8 @@ def _day_page(name: str, label: str, *, cell: bool = True, col: int = 4) -> dict
     (_day_page("12", ""), _day_page("12 €408", "", col=1), True),
     # A grid with no name: more than a price after the day names another day.
     (_day_page("12 March 2027", ""), _day_page("12 April 2027", ""), True),
+    # Short month names pass as words of a price; their shape still differs.
+    (_day_page("12 Feb 2027", ""), _day_page("12 Mar 2027", ""), True),
     # Not in a grid: any change of name is a change of element, as before.
     (_day_page("12", "", cell=False), _day_page("12 €408", "", cell=False), True),
 ])

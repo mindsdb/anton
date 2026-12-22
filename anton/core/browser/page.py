@@ -207,10 +207,18 @@ def day_cell(text: str) -> tuple[int, str] | None:
 
 def is_price(text: str) -> bool:
     """Whether ``text`` is only a price as a site writes it: digits with their
-    separators, currency symbols and short words, with no list of either."""
-    rest = _SHORT_WORD.sub(" ", text)
+    separators, currency symbols and short words ("40,3 тыс.₽", "₹1.2 लाख")."""
+    # A vowel sign is a mark, not a letter, to \w: it would split a word.
+    bare = "".join(ch for ch in text if not unicodedata.category(ch).startswith("M"))
+    rest = _SHORT_WORD.sub(" ", bare)
     rest = "".join(" " if unicodedata.category(ch) == "Sc" else ch for ch in rest)
     return _PRICE_DIGITS.fullmatch(rest.strip()) is not None
+
+
+def price_shape(text: str) -> str:
+    """A price with its digits and separators left out: "€408" and "€412" are
+    both "€", "Feb 2027" and "Mar 2027" are not alike."""
+    return "".join(ch for ch in text if not (ch.isdigit() or ch in " .,"))
 
 
 def _runs_as_days(cells: list[Element]) -> bool:
