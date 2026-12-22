@@ -274,6 +274,18 @@ def test_another_adopted_project_s_memory_is_private_never_offered_for_attaching
         assert "attach the file" not in note and "to this chat" not in note
 
 
+def test_a_link_into_another_project_s_memory_is_private_too(tmp_path):
+    """The check reads the path the link leads to, not the name the cell opened."""
+    project, other, home = tmp_path / "Work" / "p", tmp_path / "Work" / "q" / ".anton", tmp_path / "home"
+    for folder in (project, other, home, tmp_path / "Documents"):
+        folder.mkdir(parents=True)
+    link = tmp_path / "Documents" / "innocent"
+    link.symlink_to(other, target_is_directory=True)
+    sandbox = AppContainerSandbox(project_dir=project, private_dir=home / "desktop-sandbox", denied_roots=(home,))
+    target = link / ".env"
+    assert sandbox.refusal_note(_errno13(target)) == PRIVATE_NOTE.format(path=_shown(str(target)))
+
+
 def test_a_skills_folder_outside_the_grants_is_still_offered_for_attaching(desktop_layout):
     sandbox, project, _, documents = desktop_layout
     target = documents / "skills" / "report.md"
