@@ -171,6 +171,22 @@ def test_check_fails_any_other_external_resource(tmp_path, resource):
     assert "jsdelivr.net/npm/echarts" not in str(info.value)
 
 
+@pytest.mark.parametrize("rel, passes", [
+    ("canonical", True), ("Alternate", True), ("author license", True),
+    ("alternate stylesheet", False), ("preload", False), ("icon", False), ("", False),
+])
+def test_check_passes_a_link_that_only_names_an_address(tmp_path, rel, passes):
+    """A canonical link loads nothing; an alternate stylesheet does."""
+    page = tmp_path / "index.html"
+    link = f'<link rel="{rel}" href="https://example.com/report">'
+    page.write_text(f'<!doctype html><html lang="en"><head>{_GENERATED_HEAD}{link}</head><body></body></html>')
+    if passes:
+        rt.check(page)  # raises ValueError on any problem
+    else:
+        with pytest.raises(ValueError, match="external resources"):
+            rt.check(page)
+
+
 def test_check_returns_what_the_page_shows(tmp_path):
     out = rt.save(tmp_path / "r.html", _page(rt.section("Detail", rt.table(COLS, ROWS, id="detail")),
                                              rt.section("Chart", rt.bar_chart(["a"], [1], name="Chart name"))))
