@@ -35,6 +35,7 @@ import asyncio
 import base64
 import json
 import logging
+import math
 import re
 import unicodedata
 from collections.abc import Awaitable, Callable
@@ -53,7 +54,19 @@ from anton.core.browser.client import (
     cut_reason,
 )
 from anton.core.browser.models import ActionResult, Element, HeldStep, Page, SavedTab, Site, StepKey, Tab, WaitFor
-from anton.core.browser.page import CAPTCHA_NAME, format_diff, format_page, human_check, past_screen, signature
+from anton.core.browser.page import (
+    CAPTCHA_NAME,
+    day_cell,
+    format_diff,
+    format_gone,
+    format_page,
+    human_check,
+    is_price,
+    number_text,
+    past_screen,
+    price_shape,
+    signature,
+)
 from anton.core.browser.policy import (
     StepDecision,
     parse_step,
@@ -674,6 +687,10 @@ def _show(state: _BrowserState, page: Page, *, full: bool = False) -> str:
     text = None if full else _page_diff(state, before, page)
     if text is None:
         text = format_page(page)
+        same_document = before is not None and not state.new_document and before.url == page.url
+        gone = format_gone(before, page) if same_document else None
+        if gone:
+            text = f"{gone}\n\n{text}"
         state.baseline_generation = state.history_generation
         state.new_document = False
     kind = human_check(page)
@@ -764,6 +781,9 @@ def _step_body(tc_input: dict) -> dict:
     if any("element" in end and not _is_id(end["element"]) for end in _ends(step)):
         raise ValueError("`element` must be a whole number from the latest page, e.g. 17")
     body = {**step, "include_page": True}
+    # A slider's number often comes as a JSON number; hosts read only strings.
+    if step.get("action") == "select" and isinstance(step.get("value"), (int, float)) and not isinstance(step.get("value"), bool):
+        body["value"] = str(step["value"])
     # The model only ever reads coordinates off a screenshot, which the host
     # scales down on a wide viewport: say so, and the host scales them back.
     if _has_position(step):
@@ -795,12 +815,46 @@ def _moved_element(*, seen: Page | None, current: Page, body: dict) -> str | Non
     if now is None:
         return f"Element [{element_id}] isn't on the page now: it changed since you last read it."
     before = _element(seen, element_id) if seen is not None else None
-    if before is not None and (before.role, before.name) != (now.role, now.name):
-        return (
-            f"Element [{element_id}] is now {_named(now)}, not the {_named(before)} you read: "
-            "the page changed since you last read it."
-        )
-    return None
+    if seen is None or before is None or (before.role, before.name) == (now.role, now.name):
+        return None
+    if _same_grid_day(seen, before, current, now):
+        return None
+    return (
+        f"Element [{element_id}] is now {_named(now)}, not the {_named(before)} you read: "
+        "the page changed since you last read it."
+    )
+
+
+def _same_grid_day(seen: Page, before: Element, current: Page, now: Element) -> bool:
+    """A grid day whose price came or changed since the model read it ("12",
+    then "12 €408"), in a grid of the same name. Anything more than a price
+    after the day is another element: "12 March" against "12 April". A name
+    in full behind the text may differ only by that price."""
+    if before.cell is None or now.cell is None or before.role != now.role:
+        return False
+    # Redrawn in place: the same row and column, or day 12 of another month.
+    if (before.cell.row, before.cell.col) != (now.cell.row, now.cell.col):
+        return False
+    was, is_now = day_cell(before.text or before.name), day_cell(now.text or now.name)
+    if was is None or is_now is None or was[0] != is_now[0]:
+        return False
+    if any(rest and not is_price(rest) for rest in (was[1], is_now[1])):
+        return False
+    # Both priced: the price changed, not what it is ("Feb 2027" against "Mar 2027").
+    if was[1] and is_now[1] and price_shape(was[1]) != price_shape(is_now[1]):
+        return False
+    # A day named in full behind its text: the name may change only by the price its text shows.
+    if (before.text or now.text) and _name_without(before.name, was[1]) != _name_without(now.name, is_now[1]):
+        return False
+
+    def label(page: Page, el: Element) -> str | None:
+        return next((grid.label for grid in page.grids if el.cell is not None and grid.id == el.cell.grid), None)
+
+    return label(seen, before) == label(current, now)
+
+
+def _name_without(name: str, price: str) -> str:
+    return (name.replace(price, "", 1) if price else name).strip(" ,.;:·|-–")
 
 
 def _is_text_entry(el: Element | None) -> bool:
@@ -843,6 +897,58 @@ def _stale_suggestions(body: dict, before: Page, after: Page) -> bool:
     field = _element(before, body.get("element"))
     held = _folded(field.value or "").casefold().strip() if field else ""
     return held != _folded(str(body.get("text", ""))).casefold().strip()
+
+
+def _slider_line(body: dict, slid: Element | None) -> str:
+    """What a slider shows after a select, and where it stopped when that is not
+    the number asked for: a slider that moves in steps can stop beside it."""
+    if slid is None or slid.range is None:
+        return ""
+    line = f" It now shows {json.dumps(slid.value or '', ensure_ascii=False)}."
+    try:
+        wanted = float(str(body.get("value", "")).strip())
+    except ValueError:
+        return line
+    scale = slid.range
+    # A host can report a float with rounding error for a fractional step.
+    if math.isfinite(wanted) and abs(wanted - scale.now) > (scale.max - scale.min) * 1e-9:
+        line += f" That is {number_text(scale.now)} on its scale, not {number_text(wanted)}: check that it still fits the request."
+    return line
+
+
+def _focus_moved(body: dict, before: Page, after: Page) -> Element | None:
+    """The text field the focus moved into with a click on another element: a
+    site can open a field over the one clicked ("Where else?" over "Where
+    to?") or a button can open a search box. None when the focus stayed where
+    it was (an option picked while the field keeps it), is not in a text
+    field, or landed on the element a click by element named."""
+    if body.get("action") != "click":
+        return None
+    focused = next((el for el in after.elements if el.focused), None)
+    if focused is None or focused.id == body.get("element") or not _is_text_entry(focused):
+        return None
+    was = next((el for el in before.elements if el.focused), None)
+    return None if was is not None and was.id == focused.id else focused
+
+
+def _new_field_typed(body: dict, before: Page, after: Page) -> Element | None:
+    """The one field that holds the typed text and wasn't on ``before``, when
+    the step's own field doesn't: a site can open a field over the one the
+    step named and move the focus there. None after a navigation, since a
+    results page's search box holds the query too."""
+    if body.get("action") != "type" or after.url != before.url:
+        return None
+    typed = _folded(str(body.get("text", ""))).casefold().strip()
+
+    def holds(el: Element | None) -> bool:
+        # An inline completion adds to the text: "New York" shows "New York, USA".
+        return el is not None and _folded(el.value or "").casefold().strip().startswith(typed)
+
+    if not typed or holds(_element(after, body.get("element"))):
+        return None
+    known = {el.id for el in before.elements}
+    new = [el for el in after.elements if el.id not in known and _is_text_entry(el) and holds(el)]
+    return new[0] if len(new) == 1 else None
 
 
 def _folded(name: str) -> str:
@@ -1363,7 +1469,12 @@ async def _do_act(session: "ChatSession", tc_input: dict) -> str | ToolOutcome:
     page = result.page or await state.client.page(session_id=state.session_id)
     checked = await _unless_human_check(session, page)
     stale = f" {STALE_SUGGESTIONS}" if _stale_suggestions(body, current, page) else ""
-    return f"Done: {_describe(body)}.{_scrolled_to(current, body)}{stale}{tab_failed}\n\n{checked or _show(state, page)}"
+    new_field = _new_field_typed(body, current, page)
+    went = f" The text went into [{new_field.id}] {_named(new_field)}, a new field, not [{body['element']}]." if new_field else ""
+    focus = _focus_moved(body, current, page)
+    focus_line = f" The focus is now in [{focus.id}] {_named(focus)}." if focus else ""
+    slider_line = _slider_line(body, _element(page, body.get("element"))) if body.get("action") == "select" else ""
+    return f"Done: {_describe(body)}.{went}{focus_line}{slider_line}{_scrolled_to(current, body)}{stale}{tab_failed}\n\n{checked or _show(state, page)}"
 
 
 def _step_alias(action: str) -> Callable[["ChatSession", dict], Awaitable[str | ToolOutcome]]:
@@ -1877,6 +1988,12 @@ async def _do_run(session: "ChatSession", tc_input: dict) -> str:
             taken.append(_describe(body))
             state.steps.append(_describe(body, typed=False))
             page = result.page or await state.client.page(session_id=state.session_id)
+            new_field = _new_field_typed(body, seen, page)
+            if new_field is not None:
+                taken[-1] += f", which went into new field [{new_field.id}] {_named(new_field)}"
+            focus = _focus_moved(body, seen, page)
+            if focus is not None:
+                taken[-1] += f", after which the focus is in [{focus.id}] {_named(focus)}"
             if _types_into_suggestions(body, seen):
                 # Jev can't tell a fresh suggestion from a stale one; the model picks.
                 stale = f" {STALE_SUGGESTIONS}" if _stale_suggestions(body, seen, page) else ""
@@ -2315,10 +2432,12 @@ BROWSER: you and the user share a real browser. The user sees it beside this cha
 - Once the results are open, change filters and search values by clicking the page (untick a filter to remove it), never by editing the address: an edited address can drop the other filters too.
 - Otherwise start with action=run, a goal, and every value it will need in `inputs` (dates as YYYY-MM-DD). run takes the steps it is sure of quickly, keeps what pages on its way show that the goal needs, and hands back with them and the page when it isn't sure; then continue with action=act.
 - To act yourself, use action=act with a step: {"action":"click","element":17}, {"action":"type","element":4,"text":"…","submit":true}, {"action":"select","element":9,"value":"Blue"}, {"action":"scroll","direction":"down"}, {"action":"press","element":4,"key":"Enter"}, {"action":"back"}, {"action":"navigate","url":"…"}. Element numbers come from the latest page.
+- A slider that shows its scale shows what it is set to and its place on that scale: [9] slider "Maximum layover duration" value="23h 40m" (1420 of 0–1420). Set it with {"action":"select","element":9,"value":"180"}, a number on that scale; work the units out from value and the scale (here minutes, so 180 is 3 hours). A range filter has two sliders, its minimum and its maximum: set each one.
 - After typing into a field that offers suggestions (a city, an airport, an address), pick one by clicking its option in the list, not by pressing ArrowDown or Enter blind. After the search, check that the results title names the place you picked.
+- A calendar comes as a grid per month, its name above it. After picking a date, read the date field's value and check the day and the month before the next step; if it's wrong, pick again.
 - The page lists what is on screen in full. It may list more around it the same way, with "--- start of screen ---" and "--- end of screen ---" marking the screen; "Above" and "Below" then sum up the controls further out (unchecked unless marked), and "Further above" / "Further below" name the sections past them. Use any element number shown as it is: the browser scrolls to it. Reach the rest by scrolling the page, by {"action":"scroll","element":N,"direction":"down"} on a visible element inside a panel that scrolls (a list, a results pane), or by closing what covers them.
-- After a step, a page of the same document may come as its changes since the page before it; element numbers you have read stay valid until a full page replaces them. Use action=page to read the page in full.
-- Where the page list has nothing to point at (a canvas, a drawing, a map), use pixels from your latest screenshot: {"action":"click","x":412,"y":230}. Clicks also take "button":"right" and "clicks":2. Drag with {"action":"drag","from":{"element":5} or {"x":…,"y":…},"to":{…}}; that's how shapes get drawn, sliders moved and items reordered.
+- After a step, a page of the same document may come as its changes since the page before it; element numbers you have read stay valid until a full page replaces them. Then use only the numbers on that full page; it names what went. Use action=page to read the page in full.
+- Where the page list has nothing to point at (a canvas, a drawing, a map), use pixels from your latest screenshot: {"action":"click","x":412,"y":230}. Clicks also take "button":"right" and "clicks":2. Drag with {"action":"drag","from":{"element":5} or {"x":…,"y":…},"to":{…}}; that's how shapes get drawn and items reordered, and how a slider moves when select can't set it.
 - Never ask for, read out, or type a password, one-time code, or card number; the tool refuses to type into a secret field. For sign-ins, CAPTCHAs, two-factor codes and payments, call action=hand_to_user with a short reason and let the user do it in the browser.
 - Never tick, agree to or affirm a policy, consent, terms or "I've read and understood" box for the user, and never make a choice only they can make; those are theirs, through hand_to_user too. A cookie banner is the one exception: close or reject it when it offers that, and accept it only when accepting is the only way past and the banner covers cookies alone. A banner that also asks to agree to terms, a policy or anything beyond cookies is the user's.
 - hand_to_user is only for those. Never use it to hand over work you found hard; if you can't do something with these actions, stop and say so in the chat, with what you tried and another way to get it done.

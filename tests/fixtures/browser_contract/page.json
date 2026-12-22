@@ -1,5 +1,5 @@
 {
-  "description": "GET /sessions/{id}/page: the active tab as numbered elements and text. Secret fields (password, one-time code, card) carry value_hidden and never their value. challenges lists only check frames the person can see: a non-empty box in the viewport, not hidden. An element may carry context (the names of up to two containers around it, innermost last, joined by ' › ') and in_dialog (true inside an open dialog). truncated means the element list was cut. text is the text on screen, cut at max_text. A grid's cells (a date picker's days) carry cell (grid, row, col) and text (what the cell shows), and the page lists its grids (id, label, columns). An element may carry y (where its box starts, in CSS pixels from the top of the viewport, negative above), section (an id in the page's sections: id, title, y) and card (group and item in the page's cards: group, titles, section), so the agent can tell what is near the screen and summarize the rest. stopped is true when the browser stopped the page's loading so a read could run: parts of the page may be missing.",
+  "description": "GET /sessions/{id}/page: the active tab as numbered elements and text. Secret fields (password, one-time code, card) carry value_hidden and never their value. challenges lists only check frames the person can see: a non-empty box in the viewport, not hidden. An element may carry context (the names of up to two containers around it, innermost last, joined by ' › ') and in_dialog (true inside an open dialog). The element the focus is on may carry focused (true). A slider may carry value (what the site says it shows) and range (now, min, max: its place on its own scale). truncated means the element list was cut. text is the text on screen, cut at max_text. A grid's cells (a date picker's days) carry cell (grid, row, col) and text (what the cell shows), and the page lists its grids (id, label, columns). An element may carry y (where its box starts, in CSS pixels from the top of the viewport, negative above), section (an id in the page's sections: id, title, y) and card (group and item in the page's cards: group, titles, section), so the agent can tell what is near the screen and summarize the rest. stopped is true when the browser stopped the page's loading so a read could run: parts of the page may be missing.",
   "examples": {
     "a sign-in page with a check frame": {
       "where": "GET /sessions/{id}/page",
@@ -23,7 +23,8 @@
             "id": 2,
             "role": "textbox",
             "name": "Email",
-            "value": "ada@example.test"
+            "value": "ada@example.test",
+            "focused": true
           },
           {
             "id": 3,
@@ -69,6 +70,17 @@
             "id": 9,
             "role": "clickable",
             "name": "Widget containing a Cloudflare security challenge"
+          },
+          {
+            "id": 11,
+            "role": "slider",
+            "name": "Maximum layover duration",
+            "value": "23h 40m",
+            "range": {
+              "now": 1420,
+              "min": 0,
+              "max": 1420
+            }
           },
           {
             "id": 10,
