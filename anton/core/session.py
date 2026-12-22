@@ -101,6 +101,7 @@ from anton.core.llm.provider import (
     ModelUnavailableError,
     ProviderAuthError,
     ProviderOverloadedError,
+    WorkspaceReadOnlyError,
     RequestRefusedError,
     StreamComplete,
     StreamContextCompacted,
@@ -864,14 +865,16 @@ _TRANSIENT_VERDICT_ERRORS: tuple[type[BaseException], ...] = (
 # surfaced to the user as an internal error and an apology).
 #
 # ORDER MATTERS in the verdict loop: this clause must precede
-# _TRANSIENT_VERDICT_ERRORS. ModelUnavailableError subclasses ConnectionError →
-# OSError, so the transient clause would otherwise swallow it as a blip and
+# _TRANSIENT_VERDICT_ERRORS. ModelUnavailableError and WorkspaceReadOnlyError (a key
+# whose owner may only view its workspace) subclass ConnectionError →
+# OSError, so the transient clause would otherwise swallow them as a blip and
 # re-diagnose every turn forever (its pre-ENG-1632 behavior). TokenLimitExceeded
 # is a plain Exception and would fall to the generic "hard" handler instead —
 # wrong the other way: a full-history diagnosis on turn one, latch only at two.
 _DENIED_VERDICT_ERRORS: tuple[type[BaseException], ...] = (
     TokenLimitExceeded,
     ModelUnavailableError,
+    WorkspaceReadOnlyError,
 )
 
 # Verdict-call outcomes that count toward the latch: a provider that rejects
@@ -7110,14 +7113,19 @@ class ChatSession:
                         _replacement_pending = False
                         break
 
-                    # Token/billing limits, model-gate 403s, and endpoint/model
+                    # Token/billing limits, model-gate and view-only-workspace 403s, and endpoint/model
                     # 404s (ENG-1139) are deterministic — the auto-retry below
                     # would just re-send the same doomed request (and burn its
                     # budget) before failing anyway. Don't retry; let the chat
                     # loop / server map them to their cards.
                     if isinstance(
                         _agent_exc,
-                        (TokenLimitExceeded, ModelUnavailableError, EndpointConfigurationError),
+                        (
+                            TokenLimitExceeded,
+                            ModelUnavailableError,
+                            EndpointConfigurationError,
+                            WorkspaceReadOnlyError,
+                        ),
                     ):
                         raise
 

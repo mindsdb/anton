@@ -26,6 +26,7 @@ from anton.core.llm.prompt_builder import SystemPromptContext
 from anton.core.llm.provider import (
     EndpointConfigurationError,
     ModelUnavailableError,
+    WorkspaceReadOnlyError,
     TokenLimitExceeded,
     StreamAskUser,
     StreamComplete,
@@ -1446,7 +1447,8 @@ def _desktop_greeting(console: Console, settings) -> None:
 def _default_turn_error_action(exc: BaseException) -> str:
     """Which action the turn-failure prompt should default to.
 
-    ModelUnavailableError (plan/kill-switch gate) and EndpointConfigurationError
+    ModelUnavailableError (plan/kill-switch gate), WorkspaceReadOnlyError (a key
+    whose owner may only view its workspace) and EndpointConfigurationError
     (wrong base URL / route) are deterministic for the identical request —
     retrying re-sends a doomed call — so the default steers to "setup" (switch
     model / provider / fix endpoint). A provider-auth 401 (ENG-1310) is
@@ -1456,7 +1458,9 @@ def _default_turn_error_action(exc: BaseException) -> str:
     possibly be fixed by retrying (review feedback on ENG-1310). Any other
     ConnectionError (transient) keeps "retry" as the default.
     """
-    if isinstance(exc, (ModelUnavailableError, EndpointConfigurationError)) or _is_provider_auth_error(exc):
+    if isinstance(exc, (ModelUnavailableError, EndpointConfigurationError, WorkspaceReadOnlyError)) or (
+        _is_provider_auth_error(exc)
+    ):
         return "setup"
     return "retry" if isinstance(exc, ConnectionError) else "setup"
 

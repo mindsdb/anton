@@ -688,7 +688,8 @@ def _raise_for_status_error(exc: "openai.APIStatusError", model: str) -> NoRetur
         402s stay generic.
       - 403 with the gateway's ``model_restricted`` deny detail
         (``X-MindsHub-Deny-Detail`` header or ``deny_detail`` in the body)
-        → ModelRestrictedError from ``mindshub_model_restriction``. A 403
+        → ModelRestrictedError from ``mindshub_model_restriction`` (``zdr_restricted`` and
+        ``workspace_read_only`` get their own types there). A 403
         ``permission_denied`` without the detail stays generic.
       - any other 429, one whose body carries only a FastAPI ``detail``
         included → TransientProviderError from ``classify_transient``. The
