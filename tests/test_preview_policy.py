@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import replace
+from urllib.parse import urlparse
 
 import pytest
 
@@ -28,6 +30,15 @@ _STYLED_PAGE = (
 )
 
 
+def _urls(message: str) -> set[str]:
+    """The URLs a warning names, each whole, so a check reads the host it names and not a substring."""
+    return set(re.findall(r"https?://[^\s',]+", message))
+
+
+def _hosts(message: str) -> set[str | None]:
+    return {urlparse(url).hostname for url in _urls(message)}
+
+
 def _with_static(**hosts) -> PreviewPolicy:
     return replace(DEFAULT, static=replace(DEFAULT.static, **hosts))
 
@@ -46,7 +57,7 @@ def test_hosts_read_as_prose():
 
 def test_a_static_pages_external_stylesheet_and_image_warn_under_the_default():
     warnings = verify_frontend(_STYLED_PAGE, is_fullstack=False).warnings
-    assert any("fonts.googleapis.com" in w and "images.example.test" in w for w in warnings)
+    assert any({FONTS, IMAGES} <= _hosts(w) for w in warnings)
 
 
 def test_a_style_and_an_image_host_added_to_the_policy_are_allowed():
@@ -58,7 +69,7 @@ def test_the_warning_names_the_hosts_the_policy_allows():
     policy = _with_static(style_hosts=(FONTS,))
     warnings = verify_frontend(_STYLED_PAGE, is_fullstack=False, policy=policy).warnings
     message = next(w for w in warnings if "does not load" in w)
-    assert "https://fonts.googleapis.com/" in message
+    assert {"https://fonts.googleapis.com/"} <= _urls(message)
     assert "logo.png" in message and "css2" not in message
 
 

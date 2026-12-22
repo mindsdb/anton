@@ -426,8 +426,8 @@ def test_a_static_page_reaches_the_hosts_it_is_given_and_no_other(tmp_path: Path
     )
     blocked = [f.detail for f in lint_html(page, cell_sandbox=None, hosts=("allowed.example.test",))
                if f.kind == "blocked_request"]
-    assert not any("allowed.example.test" in d for d in blocked)
-    assert any("cdn.jsdelivr.net" in d for d in blocked)
+    hosts = {urlparse(d).hostname for d in blocked}
+    assert "cdn.jsdelivr.net" in hosts and "allowed.example.test" not in hosts
 
 
 @requires_browser
@@ -439,7 +439,7 @@ def test_a_static_page_given_no_host_reaches_none(tmp_path: Path):
         "</script></body></html>"
     )
     blocked = [f.detail for f in lint_html(page, cell_sandbox=None, hosts=()) if f.kind == "blocked_request"]
-    assert any("cdn.jsdelivr.net" in d for d in blocked)
+    assert {"cdn.jsdelivr.net"} <= {urlparse(d).hostname for d in blocked}
 
 
 def test_overlapping_text_becomes_a_finding():
