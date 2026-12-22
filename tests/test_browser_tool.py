@@ -646,7 +646,7 @@ def test_format_page_keeps_the_count_of_the_cards_below_when_filter_groups_fill_
     below = _block(format_page(model(results_page())), "Below (")
     assert '  "Search results": 20 cards' in below.split("\n")
     assert '  "Room facilities": [236]' in below
-    assert sum(len(line.encode()) + 1 for line in below.split("\n")[1:]) <= 1040
+    assert sum(len(line.encode()) + 1 for line in below.split("\n")[1:]) <= 660
 
 
 def test_format_page_lists_a_screen_over_the_detail_budget_in_full_and_no_more():
