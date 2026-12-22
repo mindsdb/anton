@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from anton.core.artifacts.bundle import multi_file_artifacts_enabled
+from anton.core.artifacts.preview_policy import preview_policy_of
 from anton.core.tools.registry import ToolOutcome
 
 if TYPE_CHECKING:
@@ -322,6 +323,7 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
         read_policy=read_policy,
         preview_checker=None if published_only else getattr(session, "_preview_checker", None),
         live_app_address=live_address, preview_staged=store.is_staged(slug), backend=backend,
+        preview_policy=preview_policy_of(session),
     )
     settings = getattr(session, "_settings", None)
     queue: asyncio.Queue = asyncio.Queue()
@@ -335,6 +337,7 @@ async def handle_edit_artifact(session: "ChatSession", tc_input: dict):
         ws, getattr(session, "_llm"), checker, _QueueProgress(queue), role=editor_role(settings), slug=slug,
         name=artifact.name, images=screenshots and not images_refused(session),
         conversation_id=str(getattr(session, "_session_id", "") or ""), design=design,
+        preview_policy=preview_policy_of(session),
     )
     checks_before = getattr(session, "_page_checks", None)
     was_failing = isinstance(checks_before, dict) and checks_before.get(key) == "failed"

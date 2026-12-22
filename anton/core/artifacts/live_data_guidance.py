@@ -15,6 +15,9 @@ to its page writers.
 """
 
 import re
+from urllib.parse import urlsplit
+
+from anton.core.artifacts.preview_policy import DEFAULT
 
 
 # The main agent, folded into its artifacts section (prompt_builder), one
@@ -108,7 +111,6 @@ _DATA_SERVICE_URL = re.compile(
 _DATA_SCRIPT_TYPES = frozenset({"application/json", "application/ld+json", "text/plain", "importmap"})
 # The block the host inserts from the gathered data; the writer can't remove it.
 _OBSERVED_MARKER = "data-cowork-observed"
-_ALLOWED_HOST = "https://cdn.jsdelivr.net"
 
 
 def _inline_script_bodies(html: str) -> list[str]:
@@ -154,15 +156,28 @@ def _inline_script_bodies(html: str) -> list[str]:
     return bodies
 
 
-def data_service_in_page(html: str) -> str | None:
+def data_service_in_page(html: str, *, allowed_hosts: tuple[str, ...] = DEFAULT.static.connect_hosts) -> str | None:
     """The first data-service URL a page's inline scripts name, or None.
 
-    Scripts the host inserts from the gathered data and data blocks (JSON, ld+json)
-    are skipped: they hold source URLs, not browser calls.
+    A URL on one of `allowed_hosts` is not one. Scripts the host inserts from
+    the gathered data and data blocks (JSON, ld+json) are skipped: they hold
+    source URLs, not browser calls.
     """
     for body in _inline_script_bodies(html):
         for match in _DATA_SERVICE_URL.finditer(body):
             url = match.group(1)
-            if not url.lower().startswith(_ALLOWED_HOST):
+            if not _on_hosts(url, allowed_hosts):
                 return url
     return None
+
+
+def _on_hosts(url: str, hosts: tuple[str, ...]) -> bool:
+    """An https URL whose host is one of `hosts`, compared as parsed: a string
+    prefix would take `cdn.jsdelivr.net.evil.com` or `cdn.jsdelivr.net@evil.com`."""
+    # Browsers read a backslash in an https URL as a slash; urlsplit does not.
+    parts = urlsplit(url.replace("\\", "/"))
+    try:
+        port = parts.port
+    except ValueError:
+        return False
+    return parts.scheme.lower() == "https" and parts.hostname in hosts and port in (None, 443)

@@ -60,6 +60,14 @@ class Grid(_Answer):
     columns: list[str] = []
 
 
+class SliderRange(_Answer):
+    """A slider's position on its own scale: ``now`` between ``min`` and ``max``."""
+
+    now: float
+    min: float
+    max: float
+
+
 class CardPlace(_Answer):
     """Which card an element is in: item ``item`` of card group ``group``
     (``Page.cards``)."""
@@ -110,6 +118,11 @@ class Element(_Answer):
     context: str = ""
     #: Inside an open dialog, which is what a step on that page is about.
     in_dialog: bool = False
+    #: The focus is on it: what typing would go into now. False from a host
+    #: that doesn't say.
+    focused: bool = False
+    #: A slider's scale; ``value`` is what the site says it shows ("3h 0m").
+    range: SliderRange | None = None
     #: The text it shows, when that differs from its name: a date picker's
     #: day is named "Monday, 4 January 2027" and shows "4".
     text: str = ""

@@ -394,6 +394,14 @@ def test_web_search_sets_the_scratchpad_web_search(tmp_path, monkeypatch, web_se
     assert cfg.web_search_enabled is False
 
 
+def test_the_requests_preview_policy_reaches_the_session(tmp_path, monkeypatch):
+    from anton.core.artifacts.preview_policy import DEFAULT, PagePolicy, PreviewPolicy
+
+    policy = PreviewPolicy(static=PagePolicy(script_hosts=("cdn.example.test",)), live_app=DEFAULT.live_app)
+    _, cfg = _build(tmp_path, monkeypatch, preview_policy=policy)
+    assert cfg.preview_policy is policy
+
+
 @pytest.mark.parametrize("ui_locale", ["es", None])
 def test_ui_locale_reaches_the_session(tmp_path, monkeypatch, ui_locale):
     """ENG-4149: the request's UI language is the session's."""

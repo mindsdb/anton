@@ -3507,8 +3507,11 @@ async def test_a_session_seeded_with_a_refused_tool_image_reads_none(project):
 
 
 def _skill() -> str:
+    """The skill as a session on the default preview policy reads it."""
+    from anton.core.artifacts.preview_policy import DEFAULT, fill_hosts
+
     path = Path(__file__).resolve().parents[1] / "anton/core/memory/builtin_skills/build-html-dashboard/SKILL.md"
-    return path.read_text(encoding="utf-8")
+    return fill_hosts(path.read_text(encoding="utf-8"), DEFAULT)
 
 
 @pytest.mark.parametrize("skill", ["build-html-dashboard", "refresh-artifact-data"])
@@ -4145,7 +4148,7 @@ async def test_on_desktop_a_page_out_of_repair_cells_skips_the_check_with_no_end
     monkeypatch.setenv("ANTON_HTML_LINT_BROWSER", "electron")
     monkeypatch.setattr(
         "anton.core.artifacts.html_lint.lint_html",
-        lambda path, *, cell_sandbox: [HtmlFinding(kind="console_error", detail="boom")],
+        lambda path, *, cell_sandbox, hosts=(): [HtmlFinding(kind="console_error", detail="boom")],
     )
     session, pad, _ = _session_for(project, [
         _write(1), _write(2), _write(3), _llm_response("The globe failed its browser check."),

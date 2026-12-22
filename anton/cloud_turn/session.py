@@ -1320,6 +1320,7 @@ def build_cloud_chat_session(
         user_progress=request.user_progress,
         # The user's UI language (ENG-4149); the session drops a bad value.
         ui_locale=request.ui_locale,
+        preview_policy=request.preview_policy,
         brand=request.brand,
         cortex=cortex,                      # org memory; writes are reported, not stored
         episodic=None,

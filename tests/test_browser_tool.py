@@ -24,6 +24,7 @@ from anton.core.browser.page import (
     PERIPHERY_BYTES,
     STOPPED_LINE,
     format_diff,
+    format_gone,
     format_page,
     human_check,
     shortlist,
@@ -490,6 +491,18 @@ def test_format_diff_tells_a_scroll_from_a_removal():
     assert 'No longer listed:\n[3] link "Hotel Mar"' in cut and "Removed" not in cut
 
 
+def test_format_gone_names_what_a_full_read_no_longer_has_up_to_its_limit():
+    dropped = {**HOTELS, "elements": [e for e in HOTELS["elements"] if e["id"] not in (2, 3)]}
+    gone = format_gone(model(HOTELS), model(dropped), limit=1)
+    assert gone == 'Gone since the last page you read (their numbers no longer work):\n[2] link "Hotel Sol"\nand 1 more'
+    # A result's long name is cut, and its context left out.
+    long_name = {**HOTELS, "elements": [{"id": 9, "role": "link", "name": "x" * 200, "context": "Results"}]}
+    assert format_gone(model(long_name), model(HOTELS)).endswith(f'\n[9] link "{"x" * (page_module.GONE_NAME_CHARS - 1)}…"')
+    assert format_gone(model(HOTELS), model(HOTELS)) is None
+    cut = format_gone(model(HOTELS), model({**dropped, "truncated": True}))
+    assert cut.startswith("No longer listed since the last page you read (their numbers may no longer work):")
+
+
 def test_format_diff_gives_way_to_the_full_page_when_most_of_it_changed():
     big = hotels(
         {"id": 2, "role": "link", "name": "Hotel Lua"},
@@ -546,24 +559,24 @@ def month_page(first_id: int, month: str, *, controls: int = 1, checked: tuple[i
 
 VIEWPORT = 768
 #: Booking's results page as measured: filter groups down the sidebar, hotel
-#: cards down the main column, "Оценка по отзывам" about 2 screens below.
+#: cards down the main column, "Review score" about 2 screens below.
 FILTER_GROUPS = [
-    (1, "Популярные фильтры", 800, 8), (2, "Правила бронирования", 1000, 1), (3, "Питание", 1100, 2),
-    (4, "Тип размещения", 1200, 15), (5, "Удобства", 1760, 10), (6, "Удобства в номере", 2030, 10),
-    (7, "Оценка по отзывам", 2280, 4),
+    (1, "Popular filters", 800, 8), (2, "Booking conditions", 1000, 1), (3, "Meals", 1100, 2),
+    (4, "Property type", 1200, 15), (5, "Facilities", 1760, 10), (6, "Room facilities", 2030, 10),
+    (7, "Review score", 2280, 4),
 ]
 
 
 def results_page(*, screen_links: int = 80, cards: int = 20) -> dict:
     """A results page from a host that says where each off-screen element is."""
-    screen = [{"id": n, "role": "link", "name": f"Ссылка на карточку отеля номер {n} в центре"} for n in range(1, screen_links + 1)]
+    screen = [{"id": n, "role": "link", "name": f"Link to the card of the hotel number {n} in the centre of the city"} for n in range(1, screen_links + 1)]
     filters, next_id = [], 200
     for section, _title, y, count in FILTER_GROUPS:
         for n in range(count):
-            name = f"{_title} {n + 1}: {100 + n} вариантов жилья"
+            name = f"{_title} {n + 1}: {100 + n} properties"
             if section == 7:
-                name = ["Превосходно: 9+: 2117 вариантов жилья", "Очень хорошо: 8+: 369 вариантов жилья",
-                        "Хорошо: 7+: 512 вариантов жилья", "Удовлетворительно: 6+: 600 вариантов жилья"][n]
+                name = ["Exceptional: 9+: 2117 properties", "Very good: 8+: 369 properties",
+                        "Good: 7+: 512 properties", "Pleasant: 6+: 600 properties"][n]
             filters.append({"id": next_id, "role": "checkbox", "name": name, "checked": section == 7 and n == 1,
                             "offscreen": True, "y": y + 30 * n, "section": section})
             next_id += 1
@@ -572,20 +585,20 @@ def results_page(*, screen_links: int = 80, cards: int = 20) -> dict:
         y = VIEWPORT + 40 + item * 300
         place = {"offscreen": True, "y": y, "section": 9, "card": {"group": 1, "item": item}}
         hotels += [
-            {"id": 500 + 3 * item, "role": "link", "name": f"Отель {item + 1}", **place},
-            {"id": 501 + 3 * item, "role": "checkbox", "name": "Сравнить", "checked": False, **place},
-            {"id": 502 + 3 * item, "role": "button", "name": "Показать на карте", **place},
+            {"id": 500 + 3 * item, "role": "link", "name": f"Hotel {item + 1}", **place},
+            {"id": 501 + 3 * item, "role": "checkbox", "name": "Compare", "checked": False, **place},
+            {"id": 502 + 3 * item, "role": "button", "name": "Show on map", **place},
         ]
     return {
-        "url": "https://hotels.example/results", "title": "Результаты",
+        "url": "https://hotels.example/results", "title": "Search page",
         "scroll": {"y": 0, "height": 10000, "viewport": VIEWPORT},
         "elements": [*screen, *filters, *hotels],
         "sections": [
-            {"id": 9, "title": "Результаты поиска", "y": 0},
+            {"id": 9, "title": "Search results", "y": 0},
             *({"id": section, "title": title, "y": y} for section, title, y, _count in FILTER_GROUPS),
-            {"id": 10, "title": "Отзывы гостей", "y": 9000}, {"id": 11, "title": "Похожие объекты", "y": 9500},
+            {"id": 10, "title": "Guest reviews", "y": 9000}, {"id": 11, "title": "Similar properties", "y": 9500},
         ],
-        "cards": [{"group": 1, "titles": [f"Отель {n + 1}" for n in range(cards)], "section": 9}],
+        "cards": [{"group": 1, "titles": [f"Hotel {n + 1}" for n in range(cards)], "section": 9}],
     }
 
 
@@ -599,46 +612,58 @@ def _block(text: str, heading: str) -> str:
 def test_format_page_numbers_a_filter_two_screens_down_with_its_state_within_the_summary_budget():
     text = format_page(model(results_page()))
     below = _block(text, "Below (")
-    assert '[246] "Превосходно: 9+", [247] "Очень хорошо: 8+" (checked)' in below
+    assert '[246] "Exceptional: 9+", [247] "Very good: 8+" (checked)' in below
     assert len(below.encode()) + 1 <= PERIPHERY_BYTES
     # Four filters a section, the rest counted.
-    assert '  "Тип размещения": [211] "Тип размещения 1", [212]' in below
+    assert '  "Property type": [211] "Property type 1", [212]' in below
     assert "11 more" in below
-    assert 'Further below: "Отзывы гостей", "Похожие объекты"' in text
+    assert 'Further below: "Guest reviews", "Similar properties"' in text
 
 
 def test_format_page_sums_up_cards_in_one_line_with_no_numbers():
     text = format_page(model(results_page()))
-    assert '  "Результаты поиска": 20 cards ("Отель 1", "Отель 2", "Отель 3", "Отель 4", "Отель 5", …), "Сравнить" ×20, "Показать на карте" ×20' in text
+    assert '  "Search results": 20 cards ("Hotel 1", "Hotel 2", "Hotel 3", "Hotel 4", "Hotel 5", …), "Compare" ×20, "Show on map" ×20' in text
     assert "[501]" not in text
 
 
 def test_format_page_gives_the_summary_budget_to_filter_groups_first_and_cuts_the_card_line_to_fit(monkeypatch):
-    monkeypatch.setattr(page_module, "PERIPHERY_BYTES", 1400)
+    monkeypatch.setattr(page_module, "PERIPHERY_BYTES", 1040)
     page = results_page()
-    page["cards"][0]["titles"] = [f"Апартаменты у моря и парка номер {n + 1}" for n in range(20)]
+    page["cards"][0]["titles"] = [f"Sea view apartments by the park, a short walk from the old town, no. {n + 1}" for n in range(20)]
     below = _block(format_page(model(page)), "Below (")
     # Every filter group is listed with numbers, the farthest included.
-    assert '  "Оценка по отзывам": [246] "Превосходно: 9+", [247] "Очень хорошо: 8+" (checked)' in below
-    assert '  "Удобства в номере": [236]' in below
-    card_lines = [line for line in below.split("\n") if line.startswith('  "Результаты поиска":')]
+    assert '  "Review score": [246] "Exceptional: 9+", [247] "Very good: 8+" (checked)' in below
+    assert '  "Room facilities": [236]' in below
+    card_lines = [line for line in below.split("\n") if line.startswith('  "Search results":')]
     assert len(card_lines) == 1
-    assert card_lines[0].startswith('  "Результаты поиска": 20 cards ("Апартаменты у моря и парка номер 1", ')
-    assert "номер 4" not in card_lines[0]
-    assert sum(len(line.encode()) + 1 for line in below.split("\n")[1:]) <= 1400
+    assert card_lines[0].startswith('  "Search results": 20 cards ("Sea view apartments by the park, a short walk from the old town, no. 1", ')
+    assert "no. 4" not in card_lines[0]
+    assert sum(len(line.encode()) + 1 for line in below.split("\n")[1:]) <= 1040
+
+
+def test_format_page_counts_the_summary_budget_in_bytes_for_names_in_another_script(monkeypatch):
+    monkeypatch.setattr(page_module, "PERIPHERY_BYTES", 1040)
+    page = results_page()
+    page["cards"][0]["titles"] = [f"Апартаменты у моря и парка, рядом со старым городом, номер {n + 1}" for n in range(20)]
+    below = _block(format_page(model(page)), "Below (")
+    card_lines = [line for line in below.split("\n") if line.startswith('  "Search results":')]
+    assert len(card_lines) == 1
+    assert card_lines[0].startswith('  "Search results": 20 cards ("Апартаменты у моря и парка, рядом со старым городом, номер 1", ')
+    assert "номер 3" not in card_lines[0]
+    assert sum(len(line.encode()) + 1 for line in below.split("\n")[1:]) <= 1040
 
 
 def test_format_page_keeps_the_count_of_the_cards_below_when_filter_groups_fill_the_summary_budget(monkeypatch):
-    monkeypatch.setattr(page_module, "PERIPHERY_BYTES", 1040)
+    monkeypatch.setattr(page_module, "PERIPHERY_BYTES", 660)
     below = _block(format_page(model(results_page())), "Below (")
-    assert '  "Результаты поиска": 20 cards' in below.split("\n")
-    assert '  "Удобства в номере": [236]' in below
-    assert sum(len(line.encode()) + 1 for line in below.split("\n")[1:]) <= 1040
+    assert '  "Search results": 20 cards' in below.split("\n")
+    assert '  "Room facilities": [236]' in below
+    assert sum(len(line.encode()) + 1 for line in below.split("\n")[1:]) <= 660
 
 
 def test_format_page_lists_a_screen_over_the_detail_budget_in_full_and_no_more():
     page = results_page()
-    screen_lines = [f'[{n}] link "Ссылка на карточку отеля номер {n} в центре"' for n in range(1, 81)]
+    screen_lines = [f'[{n}] link "Link to the card of the hotel number {n} in the centre of the city"' for n in range(1, 81)]
     assert sum(len(line.encode()) + 1 for line in screen_lines) > DETAIL_BYTES
     text = format_page(model(page))
     assert all(line in text for line in screen_lines)
@@ -652,9 +677,9 @@ def test_format_page_lists_a_small_screen_with_more_around_it_between_markers():
     lines = text.split("\n")
     assert lines.index("--- start of screen ---") == lines.index('[900] button "Back to top"') + 1
     end = lines.index("--- end of screen ---")
-    assert lines[end - 1] == '[3] link "Ссылка на карточку отеля номер 3 в центре"'
+    assert lines[end - 1] == '[3] link "Link to the card of the hotel number 3 in the centre of the city"'
     # Past the screen in full, without "(offscreen)": the markers say it.
-    assert lines[end + 1] == '[200] checkbox "Популярные фильтры 1: 100 вариантов жилья" (unchecked)'
+    assert lines[end + 1] == '[200] checkbox "Popular filters 1: 100 properties" (unchecked)'
     assert "(offscreen)" not in text
 
 
@@ -663,7 +688,7 @@ def test_format_diff_reports_no_element_that_only_crossed_the_detail_edge(monkey
     monkeypatch.setattr(page_module, "DETAIL_BYTES", 1000)
     before = results_page(screen_links=3, cards=2)
     after = json.loads(json.dumps(before))
-    after["elements"][0]["name"] += " и ещё сорок байт текста"
+    after["elements"][0]["name"] += " and another forty-odd bytes of text here"
     diff = format_diff(model(before), model(after))
     assert diff is not None
     assert "Changed:\n[1] link" in diff
@@ -711,7 +736,7 @@ def test_format_diff_reports_what_a_scroll_took_out_of_view(monkeypatch):
     after["elements"].append({**first, "offscreen": True, "y": -30, "section": 9})
     diff = format_diff(model(before), model(after))
     assert diff is not None
-    assert 'Left the view (still on the page):\n[1] link "Ссылка на карточку отеля номер 1 в центре" (offscreen)' in diff
+    assert 'Left the view (still on the page):\n[1] link "Link to the card of the hotel number 1 in the centre of the city" (offscreen)' in diff
 
 
 def test_format_diff_reports_what_went_from_the_detailed_zone_when_the_new_page_fits_one_screen():
@@ -725,13 +750,24 @@ def test_format_diff_reports_what_went_from_the_detailed_zone_when_the_new_page_
     assert "No element changed" not in diff
 
 
+def test_format_gone_counts_what_the_model_read_around_the_screen_too():
+    on_screen = [{"id": n, "role": "button", "name": f"Button {n}"} for n in range(1, 7)]
+    near = [{"id": 100 + n, "role": "option", "name": f"Option {n}", "offscreen": True, "y": VIEWPORT + 100 + 10 * n} for n in range(3)]
+    before = {"url": "https://x.example/", "title": "X", "elements": [*on_screen, *near], "scroll": {"y": 0, "height": 3000, "viewport": VIEWPORT}}
+    assert '[100] option "Option 0"' in format_gone(model(before), model({**before, "elements": on_screen}))
+    # A control numbered in the "Below" summary.
+    results = results_page()
+    without = {**results, "elements": [el for el in results["elements"] if el["id"] != 246]}
+    assert '[246] checkbox "Exceptional: 9+: 2117 properties"' in format_gone(model(results), model(without))
+
+
 def test_format_diff_names_a_summary_section_whose_control_changed():
     before = results_page()
     after = json.loads(json.dumps(before))
     next(el for el in after["elements"] if el["id"] == 246)["checked"] = True
     diff = format_diff(model(before), model(after))
     assert diff is not None
-    assert diff.split("\n")[-1] == 'Below changed: "Оценка по отзывам"'
+    assert diff.split("\n")[-1] == 'Below changed: "Review score"'
     assert "No element changed" not in diff
 
 
@@ -741,7 +777,7 @@ def test_format_diff_reports_a_numbered_summary_control_that_went():
     after["elements"] = [el for el in after["elements"] if el["id"] != 246]
     diff = format_diff(model(before), model(after))
     assert diff is not None
-    assert "Removed:" in diff and '[246] checkbox "Превосходно: 9+: 2117 вариантов жилья"' in diff
+    assert "Removed:" in diff and '[246] checkbox "Exceptional: 9+: 2117 properties"' in diff
     assert "No element changed" not in diff
 
 
@@ -766,8 +802,8 @@ def test_a_page_whose_loading_was_stopped_says_so_in_the_full_page_and_in_both_d
 
 
 @pytest.mark.parametrize(("name", "label"), [
-    ("Превосходно: 9+: 283 варианта жилья", "Превосходно: 9+"),
-    ("Спальни: 2", "Спальни: 2"),
+    ("Exceptional: 9+: 283 properties", "Exceptional: 9+"),
+    ("Bedrooms: 2", "Bedrooms: 2"),
     ("3+", "3+"),
     ("Breakfast included: 57 stays", "Breakfast included"),
     ("Free cancellation without prepayment for every room", "Free cancellation…"),
@@ -814,6 +850,76 @@ def test_format_page_draws_a_grid_of_cells_with_their_shared_states():
     ) in text
     assert '[1] button "Control 1"' in text
     assert "[101]" not in text
+
+
+def _priced_month(prices: dict[int, str], disabled: tuple[int, ...] = ()) -> dict:
+    """Google's month: buttons named by the day and its price, no other text."""
+    page = month_page(100, "March 2027", disabled=disabled)
+    for day in page["elements"][1:]:
+        number = int(day.pop("text"))
+        day.update(role="button", name=f"{number} {prices[number]}".strip())
+    return page
+
+
+def test_format_page_draws_a_grid_day_with_its_price_as_written():
+    prices = {n: "" for n in range(1, 15)} | {1: "€86", 2: "€101", 3: "€408", 4: "€1 050", 5: "$451.20", 12: "1 234 kr"}
+    text = format_page(model(_priced_month(prices, disabled=(1, 2))))
+    # A disabled day shows its price without a number, and the shared line counts days.
+    assert (
+        'Grid "March 2027" of button cells:\n'
+        "Mo               Tu               We               Th               Fr               Sa               Su\n"
+        "                                                                    1·€86            2·€101           [103]3·€408\n"
+        "[104]4·€1 050    [105]5·$451.20   [106]6           [107]7           [108]8           [109]9           [110]10\n"
+        "[111]11          [112]12·1 234 kr [113]13          [114]14\n"
+        "disabled: 1–2"
+    ) in text
+
+
+def test_format_page_keeps_a_grid_of_prices_as_it_is():
+    """A price alone starts with a number like a day: a fare grid is no calendar."""
+    page = {"url": "https://flights.example/", "title": "Fares", "text": "", "grids": [{"id": 1, "label": "Price grid"}], "elements": [
+        {"id": 10 + n, "role": "button", "name": price, "cell": {"grid": 1, "row": n // 2, "col": n % 2}}
+        for n, price in enumerate(["12 345 ₽", "9 870 ₽", "15 120 ₽", "1 050 €"])
+    ]}
+    page["elements"][1]["checked"] = True
+    text = format_page(model(page))
+    assert "[10]12 345 ₽" in text and "[13]1 050 €" in text
+    assert "checked: 9 870 ₽" in text
+    assert "12·345" not in text
+    # One fare alone, as a diff lists a cell that just loaded.
+    page["elements"] = page["elements"][:1]
+    assert "[10]12 345 ₽" in format_page(model(page))
+
+
+def test_format_page_draws_a_padded_month_short():
+    """Blank cells and the other month's days around a month leave it a calendar."""
+    names = ["", "30", *[f"{d} {400 + d} €" for d in range(1, 32)], "1"]
+    page = {"url": "https://flights.example/", "title": "Dates", "text": "", "grids": [{"id": 1, "label": "March"}], "elements": [
+        {"id": 100 + n, "role": "button", "name": name, "cell": {"grid": 1, "row": n // 7, "col": n % 7}}
+        for n, name in enumerate(names)
+    ]}
+    text = format_page(model(page))
+    assert "12·412 €" in text and "[101]30 " in text
+
+
+def test_format_page_keeps_a_time_slot_after_its_number():
+    page = {"url": "https://flights.example/", "title": "Times", "text": "", "grids": [{"id": 1, "label": ""}], "elements": [
+        {"id": 10 + n, "role": "button", "name": slot, "disabled": True, "cell": {"grid": 1, "row": 0, "col": n}}
+        for n, slot in enumerate(["10 am", "11 am"])
+    ]}
+    assert "disabled: 10 am, 11 am" in format_page(model(page))
+
+
+@pytest.mark.parametrize(("text", "price"), [
+    # Any language and currency, with no list of words or currencies.
+    ("40,3 тыс.₽", True), ("€451", True), ("1 234 $", True), ("2,5 млн ₽", True), ("1,2 Tsd. €", True),
+    ("4万円", True), ("₹1,234", True), ("USD 99", True), ("1 234 kr", True), ("1234 zł", True),
+    ("Kč 500", True), ("US$408", True), ("R$ 1.234", True), ("₹1.2 लाख", True), ("฿1,2 พัน", True),
+    # More than a price.
+    ("March 2027", False), ("2 adults", False), ("kr", False), ("", False), ("Free", False),
+])
+def test_a_price_is_told_by_its_shape(text, price):
+    assert page_module.is_price(text) is price
 
 
 def test_format_page_lists_the_cells_of_a_grid_with_a_column_past_the_limit():
@@ -878,6 +984,10 @@ def test_the_prompt_says_to_pick_a_suggestion_by_clicking_it_and_check_the_place
     prompt = browser_tool.BROWSER_TOOL_PROMPT
     assert "pick one by clicking its option in the list, not by pressing ArrowDown or Enter blind" in prompt
     assert "check that the results title names the place you picked" in prompt
+
+
+def test_the_prompt_says_to_check_the_date_field_after_picking_a_date():
+    assert "After picking a date, read the date field's value and check the day and the month" in browser_tool.BROWSER_TOOL_PROMPT
 
 
 def test_the_prompt_checks_results_opened_by_address_and_changes_them_by_clicks():
@@ -1357,8 +1467,8 @@ def _suggestions_page(field_role: str, options: list[str], value: str | None = N
     (_suggestions_page("combobox", []), _suggestions_page("combobox", ["Naples Campania, Italy"]), False),
     (_suggestions_page("combobox", []), _suggestions_page("combobox", ["NAPLES International Airport"]), False),
     # A place can come back in another language or spelling.
-    (_suggestions_page("combobox", []), _suggestions_page("combobox", ["Неаполь, Кампания, Италия"]), False),
-    (_suggestions_page("combobox", ["Москва, Россия"]), _suggestions_page("combobox", ["Napoli, Campania"]), False),
+    (_suggestions_page("combobox", []), _suggestions_page("combobox", ["Naples, Campania, Italy"]), False),
+    (_suggestions_page("combobox", ["Moscow, Russia"]), _suggestions_page("combobox", ["Napoli, Campania"]), False),
     # The model types the same text again into a list that already caught up.
     (_suggestions_page("combobox", ["Naples Italy"], value="Naples"), _suggestions_page("combobox", ["Naples Italy"], value="Naples"), False),
     (_suggestions_page("combobox", []), _suggestions_page("combobox", []), False),
@@ -1382,6 +1492,162 @@ async def test_run_hands_back_after_typing_into_a_field_with_suggestions(fake_je
     assert "Typed into a field with suggestions; pick one by clicking its option with action=act." in result.content
     assert browser_tool.STALE_SUGGESTIONS in result.content
     assert host.posted("/action") == [{"action": "type", "element": 1, "text": "Naples", "include_page": True}]
+
+
+def _overlay_page(url: str = "https://flights.example/", own: str | None = None, new: dict[int, str] | None = None) -> dict:
+    """The destination field [1], and the fields a click on it opened over it."""
+    field = {"id": 1, "role": "combobox", "name": "Where to?", **({"value": own} if own is not None else {})}
+    opened = [{"id": id_, "role": "combobox", "name": "Where else?", "value": value} for id_, value in (new or {}).items()]
+    return {"url": url, "title": "Flights", "elements": [field, *opened], "text": ""}
+
+
+@pytest.mark.parametrize(("after", "went"), [
+    (_overlay_page(new={92: "New York"}), ' The text went into [92] combobox "Where else?", a new field, not [1].'),
+    # An inline completion adds to what was typed.
+    (_overlay_page(new={92: "new york, USA"}), ' The text went into [92] combobox "Where else?", a new field, not [1].'),
+    (_overlay_page(own="New York", new={92: "New York"}), None),
+    (_overlay_page(new={92: "New York", 93: "New York"}), None),
+    (_overlay_page(new={92: "Boston"}), None),
+    # On a results page the search box holds the query too.
+    (_overlay_page(url="https://flights.example/search?q=ny", new={92: "New York"}), None),
+])
+async def test_a_type_says_when_the_text_went_into_a_new_field(after, went):
+    session = make_session(FakeHost(pages=[_overlay_page(), after]))
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "type", "element": 1, "text": "New York"}})
+    assert result.ok
+    first = result.content.split("\n", 1)[0]
+    if went:
+        assert first.startswith(f"Done: type [1] 'New York'.{went}")
+    else:
+        assert "new field" not in first
+
+
+def _focus_page(focused: int | None) -> dict:
+    """"Where to?" [1], the field a click opened over it [72], a search button [5]."""
+    elements = [
+        {"id": 1, "role": "combobox", "name": "Where to?"},
+        {"id": 72, "role": "combobox", "name": "Where else?"},
+        {"id": 5, "role": "button", "name": "Search places"},
+    ]
+    return {"url": "https://flights.example/", "title": "Flights", "text": "",
+            "elements": [{**el, **({"focused": True} if el["id"] == focused else {})} for el in elements]}
+
+
+@pytest.mark.parametrize(("element", "focused", "line"), [
+    (1, 72, ' The focus is now in [72] combobox "Where else?".'),
+    # A button that opens a search box and puts the focus in it.
+    (5, 72, ' The focus is now in [72] combobox "Where else?".'),
+    (1, 1, None),
+    (72, 5, None),
+    # A host that doesn't say where the focus is.
+    (1, None, None),
+])
+async def test_a_click_says_when_the_focus_landed_in_another_text_field(element, focused, line):
+    session = make_session(FakeHost(pages=[_focus_page(None), _focus_page(focused)]))
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "click", "element": element}})
+    assert result.ok
+    first = result.content.split("\n", 1)[0]
+    if line:
+        assert first == f"Done: click [{element}].{line}"
+    else:
+        assert "focus" not in first
+
+
+async def test_a_click_says_nothing_of_the_focus_when_it_stayed_in_the_field():
+    # An option picked from the suggestions while the field keeps the focus.
+    session = make_session(FakeHost(pages=[_focus_page(72), _focus_page(72)]))
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "click", "element": 5}})
+    assert result.ok and "focus" not in result.content.split("\n", 1)[0]
+
+
+async def test_a_click_by_position_says_when_the_focus_landed_in_a_text_field(elicit_answers):
+    session = make_session(FakeHost(pages=[_focus_page(None), _focus_page(72)]), elicitor=FakeElicitor())
+    elicit_answers.answers.append("approve")
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "click", "x": 412, "y": 230}})
+    assert ' The focus is now in [72] combobox "Where else?".' in result.content.split("\n", 1)[0]
+
+
+def _slider_page(now: float, shows: str) -> dict:
+    """Kayak's layover filter: two sliders on a scale of minutes."""
+    return {"url": "https://flights.example/", "title": "Flights", "text": "", "elements": [
+        {"id": 1138, "role": "slider", "name": "Minimum layover duration", "value": "0h 0m", "range": {"now": 0, "min": 0, "max": 1420}},
+        {"id": 1139, "role": "slider", "name": "Maximum layover duration", "value": shows, "range": {"now": now, "min": 0, "max": 1420}},
+    ]}
+
+
+def test_a_slider_line_survives_a_scale_that_is_not_finite():
+    page = _slider_page(float("inf"), "x")
+    assert "(inf of 0–1420)" in format_page(model(page))
+
+
+def test_a_slider_line_shows_what_it_is_set_to_and_its_scale():
+    text = format_page(model(_slider_page(1420, "23h 40m")))
+    assert '[1139] slider "Maximum layover duration" value="23h 40m" (1420 of 0–1420)' in text
+    assert page_module.element_line(Page.model_validate(_slider_page(2.5, "2.5")).elements[1]).endswith("(2.5 of 0–1420)")
+
+
+async def test_a_select_on_a_slider_says_what_it_now_shows():
+    host = FakeHost(pages=[_slider_page(1420, "23h 40m"), _slider_page(180, "3h 0m")])
+    session = make_session(host)
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "select", "element": 1139, "value": "180"}})
+    assert result.ok
+    assert result.content.split("\n", 1)[0].endswith('. It now shows "3h 0m".')
+    assert host.posted("/action")[-1] == {"action": "select", "element": 1139, "value": "180", "include_page": True}
+
+
+async def test_a_select_on_a_slider_says_when_it_stopped_off_the_number():
+    """Aviasales: a slider in steps from 40 has no 180 and stops at 160."""
+    host = FakeHost(pages=[_slider_page(1420, "23h 40m"), _slider_page(160, "2h 40m")])
+    session = make_session(host)
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "select", "element": 1139, "value": "180"}})
+    first = result.content.split("\n", 1)[0]
+    assert first.endswith('. It now shows "2h 40m". That is 160 on its scale, not 180: check that it still fits the request.')
+
+
+@pytest.mark.parametrize(("now", "asked", "note"), [
+    (0.30000000000000004, "0.3", None),  # a computed value on a fractional step
+    (1234567, "1200000", "That is 1234567 on its scale, not 1200000"),
+    (1420, "nan", None),
+])
+async def test_a_slider_note_formats_numbers_like_the_page_and_ignores_rounding(now, asked, note):
+    page = _slider_page(now, "x")
+    page["elements"][1]["range"]["max"] = 2_000_000
+    host = FakeHost(pages=[_slider_page(1420, "23h 40m"), page])
+    session = make_session(host)
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "select", "element": 1139, "value": asked}})
+    first = result.content.split("\n", 1)[0]
+    assert ("That is" in first) == (note is not None)
+    if note:
+        assert note in first
+
+
+async def test_a_select_on_a_slider_sends_a_json_number_as_a_string():
+    host = FakeHost(pages=[_slider_page(1420, "23h 40m"), _slider_page(180, "3h 0m")])
+    session = make_session(host)
+    await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "select", "element": 1139, "value": 180}})
+    assert host.posted("/action")[-1]["value"] == "180"
+
+
+def test_the_prompt_says_how_to_set_a_slider():
+    prompt = browser_tool.BROWSER_TOOL_PROMPT
+    assert '{"action":"select","element":9,"value":"180"}, a number on that scale' in prompt
+    assert "A range filter has two sliders, its minimum and its maximum: set each one." in prompt
+
+
+async def test_run_lists_where_the_focus_went_after_a_click(fake_jev):
+    host = FakeHost(pages=[_focus_page(None), _focus_page(72)])
+    session = make_session(host)
+    fake_jev.queue += [jev_answers("click", target="e1"), jev_answers("done")]
+    result = await browser_tool.handle_browser(session, {"action": "run", "goal": "find flights to New York"})
+    assert '1. click [1], after which the focus is in [72] combobox "Where else?"' in result.content
+
+
+async def test_run_lists_the_new_field_a_typed_step_went_into(fake_jev):
+    host = FakeHost(pages=[_overlay_page(), _overlay_page(new={92: "New York"})])
+    session = make_session(host)
+    fake_jev.queue += [jev_answers("type", target="e1", input_key="city")]
+    result = await browser_tool.handle_browser(session, {"action": "run", "goal": "find flights to New York", "inputs": {"city": "New York"}})
+    assert '1. type [1] \'New York\', which went into new field [92] combobox "Where else?"' in result.content
 
 
 async def test_a_click_on_an_element_below_the_screen_says_the_page_scrolled_to_it():
@@ -1460,6 +1726,45 @@ async def test_act_refuses_an_element_that_changed_since_the_model_read_it():
     assert 'is now button "Delete account", not the button "Search" you read' in result.content
     assert '[2] button "Delete account"' in result.content
     assert host.posted("/action") == []
+
+
+def _day_page(name: str, label: str, *, cell: bool = True, col: int = 4, text: str = "") -> dict:
+    day = {"id": 192, "role": "button", "name": name, **({"text": text} if text else {}),
+           **({"cell": {"grid": 1, "row": 2, "col": col}} if cell else {})}
+    return {"url": "https://flights.example/", "title": "Flights", "elements": [day], "grids": [{"id": 1, "label": label}]}
+
+
+@pytest.mark.parametrize(("before", "now", "stale"), [
+    # Only the day's price arrived or changed.
+    (_day_page("12", "March 2027"), _day_page("12 €408", "March 2027"), False),
+    (_day_page("12 €408", "March 2027"), _day_page("12 €412", "March 2027"), False),
+    (_day_page("12", "March 2027"), _day_page("13 €408", "March 2027"), True),
+    (_day_page("12", "March 2027"), _day_page("12 €408", "April 2027"), True),
+    # Two unnamed months side by side: day 12 of the other one sits elsewhere.
+    (_day_page("12", ""), _day_page("12 €408", "", col=1), True),
+    # A grid with no name: more than a price after the day names another day.
+    (_day_page("12 March 2027", ""), _day_page("12 April 2027", ""), True),
+    # Short month names pass as words of a price; their shape still differs.
+    (_day_page("12 Feb 2027", ""), _day_page("12 Mar 2027", ""), True),
+    # A day named in full: its text tells the day, as the drawn grid shows it.
+    (_day_page("Friday, 12 February 2027, €408", "", text="12 €408"),
+     _day_page("Friday, 12 February 2027, €412", "", text="12 €412"), False),
+    (_day_page("Friday, 12 February 2027", "", text="12"),
+     _day_page("Friday, 12 February 2027, €408", "", text="12 €408"), False),
+    (_day_page("Friday, 12 February 2027", "", text="12"),
+     _day_page("Friday, 12 March 2027", "", text="12"), True),
+    (_day_page("12.02.2027", "", text="12"), _day_page("12.03.2027", "", text="12"), True),
+    (_day_page("2027-02-12", "", text="12 €408"), _day_page("2027-03-12", "", text="12 €412"), True),
+    # Not in a grid: any change of name is a change of element, as before.
+    (_day_page("12", "", cell=False), _day_page("12 €408", "", cell=False), True),
+])
+async def test_a_grid_day_whose_price_arrived_is_still_the_day_the_model_read(before, now, stale):
+    host = FakeHost(pages=[before, now, now])
+    session = make_session(host)
+    await browser_tool.handle_browser(session, {"action": "page"})
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "click", "element": 192}})
+    assert (result.reason == "browser_stale_element") is stale
+    assert bool(host.posted("/action")) is not stale
 
 
 # ── the code gate ──────────────────────────────────────────────────────────
@@ -3466,6 +3771,34 @@ async def test_each_diff_lists_only_what_changed_since_the_page_before_it():
     assert _diffed(second) and '[300] checkbox "1 February"' in second.content
     assert 'Removed:\n[200] checkbox "1 January"' in second.content
     assert "December" not in second.content
+
+
+async def test_a_full_page_of_the_same_document_names_what_went_since_the_page_before():
+    """A date picker redraws on a pick: most numbers change, the page comes in
+    full, and the model hears its old Apply button and days are gone."""
+    controls = [{"id": n, "role": "button", "name": f"Control {n}"} for n in range(1, 4)]
+
+    def picker(first_id: int, apply_id: int) -> dict:
+        days = [
+            {"id": first_id + d, "role": "button", "name": f"{d + 1} March", "text": str(d + 1), "cell": {"grid": 1, "row": 0, "col": d}}
+            for d in range(6)
+        ]
+        return {
+            "url": "https://flights.example/", "title": "Flights", "text": "Dates",
+            "grids": [{"id": 1, "label": "March 2027"}],
+            "elements": [*controls, *days, {"id": apply_id, "role": "button", "name": "Apply"}],
+        }
+
+    before, after = picker(100, 356), picker(200, 427)
+    host = FakeHost(pages=[before, before, after])
+    session = make_session(host)
+    await browser_tool.handle_browser(session, {"action": "page"})
+    result = await browser_tool.handle_browser(session, {"action": "act", "step": {"action": "click", "element": 103}})
+    assert not _diffed(result) and '[427] button "Apply"' in result.content
+    gone = 'Gone since the last page you read (their numbers no longer work):\n[356] button "Apply"\n6 cells of grid "March 2027"\n\n'
+    assert gone in result.content
+    again = await browser_tool.handle_browser(session, {"action": "page"})
+    assert "Gone since" not in again.content
 
 
 @pytest.mark.parametrize("step", [{"action": "reload"}, {"action": "back"}, {"action": "navigate", "url": HOTELS["url"]}])

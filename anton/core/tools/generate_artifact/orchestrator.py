@@ -36,6 +36,7 @@ from anton.utils.nofollow import read_text_nofollow, relative_parts, write_text_
 
 from anton.core.artifacts.deck_fit import is_component_page, looks_like_deck, settle_deck_fit
 from anton.core.artifacts.presentation_guidance import is_presentation_request
+from anton.core.artifacts.preview_policy import preview_policy_of
 from . import attachments, design, engine, prompts, style, verifiers
 from .discovery import checkpoint as cp
 from .discovery.orchestrator import CANCELLED, run_discovery
@@ -1114,6 +1115,7 @@ async def _gen_verify_frontend(
             project_rules=state.project_rules,
             artifact_skills=state.artifact_skills,
             design=look,
+            policy=preview_policy_of(state.session),
         )
     else:
         system = prompts.build_subagent_system_prompt(
@@ -1124,6 +1126,7 @@ async def _gen_verify_frontend(
             artifact_skills=state.artifact_skills,
             presentation=is_presentation_request(state.user_request, state.agent_understanding),
             design=look,
+            policy=preview_policy_of(state.session),
         )
     verdict = None  # guards the terminal message when no attempt ever verified
     # The loop's failure reason (round budget, no tool calls) is kept separately:
@@ -1239,6 +1242,7 @@ async def _gen_verify_frontend(
                 presentation=not state.is_fullstack
                 and is_presentation_request(state.user_request, state.agent_understanding),
                 geography=generated_requirement(state, entry_file),
+                policy=preview_policy_of(state.session),
             )
             if verdict.ok and not state.is_fullstack:
                 # Second gate, only once the text checks pass and only for the
@@ -1255,6 +1259,7 @@ async def _gen_verify_frontend(
                     read_policy=read_policy_of(getattr(state.session, "_scratchpads", None)),
                     screenshot=not render_screenshots_refused(state.session),
                     previous_html=state.previous_page[1] if state.previous_page is not None else None,
+                    policy=preview_policy_of(state.session),
                 )
                 state.browser_status = live.status
                 state.comparison = live.comparison

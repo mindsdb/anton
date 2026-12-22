@@ -216,7 +216,7 @@ def test_live_check_is_unverified_when_no_browser_can_run(monkeypatch):
     """`None` from lint_html (no ANTON_HTML_LINT_BROWSER, timeout, garbage
     output) is "could not check", not "clean" — the caller must be able to
     tell the two apart, so it comes back `unverified` with the reason."""
-    monkeypatch.setattr(verifiers, "lint_html", lambda path, *, cell_sandbox: None)
+    monkeypatch.setattr(verifiers, "lint_html", lambda path, *, cell_sandbox, hosts=(): None)
     monkeypatch.delenv("ANTON_HTML_LINT_BROWSER", raising=False)
     check = verify_frontend_live(Path("/tmp/x/index.html"), cell_sandbox=None)
     assert check.status == "unverified"
@@ -225,7 +225,7 @@ def test_live_check_is_unverified_when_no_browser_can_run(monkeypatch):
 
 
 def test_live_check_clean_page_is_an_empty_verdict(monkeypatch):
-    monkeypatch.setattr(verifiers, "lint_html", lambda path, *, cell_sandbox: [])
+    monkeypatch.setattr(verifiers, "lint_html", lambda path, *, cell_sandbox, hosts=(): [])
     check = verify_frontend_live(Path("/tmp/x/index.html"), cell_sandbox=None)
     assert check.status == "passed" and check.verdict.ok and check.verdict.warnings == []
 
@@ -234,18 +234,18 @@ def test_the_local_browser_vouches_for_the_page_as_it_opens_only(monkeypatch):
     """It presses no tab or toggle, so its pass covers the page as it opens
     and names nothing it left unopened. A page it could not load names no
     view at all."""
-    monkeypatch.setattr(verifiers, "lint_html", lambda path, *, cell_sandbox: [])
+    monkeypatch.setattr(verifiers, "lint_html", lambda path, *, cell_sandbox, hosts=(): [])
     check = verify_frontend_live(Path("/tmp/x/index.html"), cell_sandbox=None)
     assert check.coverage == ViewCoverage(checked="as it opens", unchecked=[])
 
-    monkeypatch.setattr(verifiers, "lint_html", lambda path, *, cell_sandbox: None)
+    monkeypatch.setattr(verifiers, "lint_html", lambda path, *, cell_sandbox, hosts=(): None)
     assert verify_frontend_live(Path("/tmp/x/index.html"), cell_sandbox=None).coverage is None
 
 
 def test_live_check_maps_findings_to_errors_and_a_warning(monkeypatch):
     """Console errors, missing local files and crashes fail the step with the
     browser's own detail carried through; an empty render is advisory."""
-    monkeypatch.setattr(verifiers, "lint_html", lambda path, *, cell_sandbox: [
+    monkeypatch.setattr(verifiers, "lint_html", lambda path, *, cell_sandbox, hosts=(): [
         HtmlFinding(kind="console_error", detail="Uncaught ReferenceError: state is not defined (line 4)"),
         HtmlFinding(kind="failed_request", detail="file:///tmp/x/missing.js — net::ERR_FILE_NOT_FOUND"),
         HtmlFinding(kind="crashed", detail="renderer process crashed while loading the page"),
@@ -272,7 +272,7 @@ def test_live_check_hands_the_browser_an_absolute_path(monkeypatch):
     and reports the page as not found."""
     seen: list[Path] = []
 
-    def fake_lint(path, *, cell_sandbox):
+    def fake_lint(path, *, cell_sandbox, hosts=()):
         seen.append(path)
         return []
 
@@ -863,7 +863,7 @@ def test_fullstack_event_source_error_asks_for_a_path_in_api():
 def test_live_check_fails_text_drawn_over_text(monkeypatch):
     """A headline wrapped into the subtitle under it, and a deck's controls
     sat on its footer: both read as broken, so both fail the step."""
-    monkeypatch.setattr(verifiers, "lint_html", lambda path, *, cell_sandbox: [
+    monkeypatch.setattr(verifiers, "lint_html", lambda path, *, cell_sandbox, hosts=(): [
         HtmlFinding(kind="overlap", detail='"Make the first prompt the product" and "A hero for SMB teams"'),
     ])
     check = verify_frontend_live(Path("/tmp/x/index.html"), cell_sandbox=None)
