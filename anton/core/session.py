@@ -2623,6 +2623,7 @@ class ChatSession:
             scratchpad_web_search_enabled=self._scratchpad_web_search_enabled,
             image_model=_named_model(getattr(self._llm, "image_model", None)),
             artifact_staging_root=config.artifact_staging_root,
+            preview_policy=self.preview_policy,
         )
         # Sandboxed without live apps, nothing starts an app backend, so the
         # artifact tools and the prompt offer html-apps only.
