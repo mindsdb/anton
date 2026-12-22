@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Callable, NamedTuple
 
 from anton.core.artifacts.geography import GeographyRequirement
 from anton.core.artifacts import geography_pages
+from anton.core.artifacts.preview_policy import DEFAULT as DEFAULT_PREVIEW_POLICY, preview_policy_of
 from anton.core.artifacts.store import normalize_artifact_name
 from anton.core.artifacts.staging import (
     artifact_staging_root_of,
@@ -332,12 +333,15 @@ _RENDER_CHECK_CELL_BUDGET_SECONDS = 45.0
 _RENDER_CHECK_MIN_SECONDS = 5.0
 
 
-# Said once per file when a check that would start a browser or LibreOffice
-# is skipped because agent code runs in a sandbox on this host.
-_SANDBOX_BROWSER_SKIP = (
-    "not checked in a browser: agent code runs in a sandbox on this deployment, "
-    "which starts no browser"
+# Said for a page on a deployment with no browser check at all (the cloud pod):
+# there an unchecked page is the norm, so the user hears nothing about it.
+_NO_PAGE_CHECK = (
+    "not checked in a browser: this deployment has no browser check, so that says nothing about the page. "
+    "Do not tell the user it is unverified or may not display correctly, and do not call it "
+    "browser-verified, tested or working"
 )
+# Said once per file when a LibreOffice check is skipped because agent code
+# runs in a sandbox on this host.
 _SANDBOX_OFFICE_SKIP = "LibreOffice check skipped: agent code runs in a sandbox on this deployment"
 # The cells that may repair one page in one turn: cells that change a page
 # whose last browser check this turn failed, however it came to fail. Past
@@ -623,6 +627,7 @@ def _check_pages(
     geography_requirements: dict[PageKey, GeographyRequirement] | None = None,
     held_back: frozenset[PageKey] = frozenset(),
     editor: bool = False,
+    hosts: tuple[str, ...] = DEFAULT_PREVIEW_POLICY.static.hosts,
 ) -> ArtifactLint:
     """Load the changed artifacts' pages in a browser.
 
@@ -696,7 +701,7 @@ def _check_pages(
     the agent must not edit again.
     """
     from anton.core.artifacts import render_check
-    from anton.core.artifacts.html_lint import discover_browser, lint_html
+    from anton.core.artifacts.html_lint import discover_browser, lint_html, page_check_exists
     from anton.core.artifacts.page_copies import page_order
 
     held = [page for page in pages if page.edited and page.key(store) in held_back]
@@ -799,8 +804,8 @@ def _check_pages(
                 messages.append(f"{label} — {static_findings[page.key(store)]}")
                 messages.append(f"{label} — {_repairs_left_line(left, editor=editor)}")
                 continue
-            if cell_sandbox is not None:
-                messages.append(f"{label} — {_SANDBOX_BROWSER_SKIP}")
+            if not page_check_exists(sandboxed=cell_sandbox is not None):
+                messages.append(f"{label} — {_NO_PAGE_CHECK}")
                 page_checks[page.key(store)] = "unverified"
                 continue
             if page.size > _ARTIFACT_LINT_SIZE_CEILING:
@@ -810,10 +815,10 @@ def _check_pages(
                 )
                 page_checks[page.key(store)] = "unverified"
                 continue
-            findings = lint_html(page.path, cell_sandbox=read_policy)
+            findings = lint_html(page.path, cell_sandbox=read_policy, hosts=hosts)
             if findings is None:
                 reason = (
-                    "no browser on this deployment" if discover_browser() is None
+                    "the configured browser was not found" if discover_browser() is None
                     else "the local browser check gave no answer"
                 )
                 messages.append(f"{label} — not checked in a browser: {reason}")
@@ -987,6 +992,7 @@ def lint_changed_artifact_files(
     geography_requirements: dict[PageKey, GeographyRequirement] | None = None,
     held_back: frozenset[PageKey] = frozenset(),
     editor: bool = False,
+    hosts: tuple[str, ...] = DEFAULT_PREVIEW_POLICY.static.hosts,
 ) -> ArtifactLint:
     """Run the format-appropriate checker on artifact folders this cell
     changed (any content file written, replaced, added or removed since
@@ -1044,7 +1050,7 @@ def lint_changed_artifact_files(
         findings_listed_earlier=findings_listed_earlier,
         failing=failing, repairs_used=repairs_used, failed_views=failed_views, turn_pages=turn_pages,
         geography_request=geography_request, geography_requirements=geography_requirements, held_back=held_back,
-        editor=editor,
+        editor=editor, hosts=hosts,
     )
     return replace(checked, messages=messages + checked.messages)
 
@@ -1184,13 +1190,16 @@ def record_render_screenshots_refused(session: "ChatSession") -> None:
     session._builder_screenshots_refused = {*getattr(session, "_builder_screenshots_refused", ()), builder}
 
 
-def page_check_lines(store, *, checks: "dict[PageKey, RenderStatus]") -> list[str]:
+def page_check_lines(store, *, checks: "dict[PageKey, RenderStatus]", sandboxed: bool) -> list[str]:
     """One line for each artifact with a page that did not pass its last
     browser check, naming the artifact, for the end of the agent's final
-    message. A failed page wins over an unverified one."""
+    message. A failed page wins over an unverified one. An unverified page
+    gets no line where the deployment has no browser check at all;
+    `sandboxed` says whether agent code runs under a cell sandbox here."""
     by_slug: "dict[str, RenderStatus]" = {}
     for key, status in checks.items():
         by_slug[key.slug] = _worse(by_slug.get(key.slug), status)
+    from anton.core.artifacts.html_lint import page_check_exists
     from anton.core.artifacts.live_app_slots import live_apps_enabled
 
     live_apps = live_apps_enabled()
@@ -1205,7 +1214,7 @@ def page_check_lines(store, *, checks: "dict[PageKey, RenderStatus]") -> list[st
             lines.append(f"“{name}” was not checked in a browser: it is a live app, so open it at its address to check it.")
         elif status == "failed":
             lines.append(f"“{name}” failed the browser check, so it may not display correctly in the preview.")
-        else:
+        elif page_check_exists(sandboxed=sandboxed):
             lines.append(f"“{name}” was not verified in a browser, so it may not display correctly in the preview.")
     return lines
 
@@ -1332,7 +1341,7 @@ async def _check_cell_artifacts(
             failing=failing, repairs_used=repairs_used, failed_views=failed_views, turn_pages=turn_pages,
             geography_request=getattr(session, "_artifact_geography_request", ""),
             geography_requirements=geography_pages.requirements_of(session), held_back=held_back,
-            editor=editor_offered(session),
+            editor=editor_offered(session), hosts=preview_policy_of(session).static.hosts,
         )
     except Exception:
         # Best-effort: a lint crash must never fail the cell's own result.
@@ -2199,7 +2208,7 @@ _PUBLISHED_APP_REPORTING = (
 # browser or not.
 _GENERATED_REPORTING = _URL_REPORTING + (
     "`checks_skipped` lists verifier checks that "
-    "could not run (for example, no headless browser to load the page) "
+    "could not run (for example, a check that ran out of time) "
     "and `warnings` what the verifier flagged without failing the step: "
     "when either is non-empty, tell the user in one sentence what was "
     "not checked or flagged — never present a skipped check as passed."
@@ -2238,6 +2247,17 @@ _STATUS_INSTRUCTIONS = {
         "words, that the page is unverified in a browser and may not display "
         "correctly in the preview; never say it works, was tested or renders "
         "correctly. "
+        + _GENERATED_REPORTING
+    ),
+    # `generated` unverified on a deployment with no browser check at all.
+    "generated_unchecked": (
+        "The files listed passed the pipeline's static checks. This deployment "
+        "has no browser check, so no browser loaded the page, and that says "
+        "nothing about the page. Do not tell the user the page is unverified or "
+        "may not display correctly, and never say it works, was tested or "
+        "renders correctly. Reading the files again cannot show how they render, "
+        "so do not open them looking for problems; report the result to the "
+        "user and otherwise act only on problems the user actually reports. "
         + _GENERATED_REPORTING
     ),
     # `generated` for a live app: it opens only at its own address, so no
@@ -2352,7 +2372,7 @@ def _published_apps_variant(text: str) -> str:
 
 _STATUS_INSTRUCTIONS_PUBLISHED_APPS = {
     key: _published_apps_variant(_STATUS_INSTRUCTIONS[key])
-    for key in ("generated", "generated_unverified")
+    for key in ("generated", "generated_unverified", "generated_unchecked")
 }
 
 
@@ -2720,7 +2740,21 @@ async def handle_generate_artifact(session: "ChatSession", tc_input: dict):
         screenshot = None
     instruction_key = status
     if status == "generated" and not result.get("verified_in_browser"):
-        instruction_key = "generated_live_app" if result.get("live_app") else "generated_unverified"
+        from anton.core.artifacts.html_lint import page_check_exists
+        from anton.core.tools.generate_artifact.verifiers import browser_check_skip_reason
+
+        sandboxed = cell_sandbox_of(getattr(session, "_scratchpads", None)) is not None
+        if result.get("live_app"):
+            instruction_key = "generated_live_app"
+        elif page_check_exists(sandboxed=sandboxed):
+            instruction_key = "generated_unverified"
+        else:
+            instruction_key = "generated_unchecked"
+            # The generator's browser-skip line, bare or prefixed: relayed, it is the warning this case drops.
+            no_browser = browser_check_skip_reason(sandboxed=sandboxed)
+            result["checks_skipped"] = [
+                line for line in result.get("checks_skipped") or [] if not line.endswith(no_browser)
+            ]
     from anton.core.artifacts.backend_launcher import CONNECTIONS_NEED_APPROVAL, app_backends_reachable
 
     # Only a full-stack app waits for its publish; an html-app's preview shows the file on disk.
@@ -3601,6 +3635,7 @@ _IMAGE_FAILURE_REASONS = {
     "model_not_found": "image_unavailable",
     "model_restricted": "image_unavailable",
     "zdr_restricted": "image_unavailable",
+    "workspace_read_only": "image_unavailable",
     "model_access_denied": "image_unavailable",
     "model_disabled": "image_unavailable",
     "wallet_empty": "image_unavailable",

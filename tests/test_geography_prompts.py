@@ -6,7 +6,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from anton.core.artifacts.geography_guidance import GEOGRAPHY_GUIDANCE
+from anton.core.artifacts.geography_guidance import geography_guidance
+from anton.core.artifacts.preview_policy import DEFAULT
 from anton.core.llm.prompt_builder import (
     SESSION_CONTEXT_MARKER,
     ChatSystemPromptBuilder,
@@ -17,6 +18,8 @@ from anton.core.tools.generate_artifact import component_page, engine, fast_stat
 from anton.core.tools.generate_artifact.discovery import sub_tools
 from anton.core.tools.generate_artifact.discovery.prompts import step_message
 from anton.core.tools.generate_artifact.state import BrowserCheck, GenState
+
+GEOGRAPHY_GUIDANCE = geography_guidance(DEFAULT)
 
 
 @pytest.mark.parametrize("tool_has_name", [False, True])

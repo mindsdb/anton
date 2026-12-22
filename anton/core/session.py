@@ -26,6 +26,7 @@ import uuid
 from pydantic import BaseModel, Field, field_validator
 
 from anton.core.artifacts.geography import GeographyRequirement
+from anton.core.artifacts.preview_policy import DEFAULT as DEFAULT_PREVIEW_POLICY, PreviewPolicy, preview_policy_of
 from anton.core.artifacts.styles.brand import parse_brand
 from anton.core.tools.show_style_options import SHOW_STYLE_OPTIONS_TOOL, remember_choice
 from anton.core.backends.base import Cell, ScratchpadRuntimeFactory
@@ -99,6 +100,7 @@ from anton.core.llm.provider import (
     ModelUnavailableError,
     ProviderAuthError,
     ProviderOverloadedError,
+    WorkspaceReadOnlyError,
     RequestRefusedError,
     StreamComplete,
     StreamContextCompacted,
@@ -861,14 +863,16 @@ _TRANSIENT_VERDICT_ERRORS: tuple[type[BaseException], ...] = (
 # surfaced to the user as an internal error and an apology).
 #
 # ORDER MATTERS in the verdict loop: this clause must precede
-# _TRANSIENT_VERDICT_ERRORS. ModelUnavailableError subclasses ConnectionError →
-# OSError, so the transient clause would otherwise swallow it as a blip and
+# _TRANSIENT_VERDICT_ERRORS. ModelUnavailableError and WorkspaceReadOnlyError (a key
+# whose owner may only view its workspace) subclass ConnectionError →
+# OSError, so the transient clause would otherwise swallow them as a blip and
 # re-diagnose every turn forever (its pre-ENG-1632 behavior). TokenLimitExceeded
 # is a plain Exception and would fall to the generic "hard" handler instead —
 # wrong the other way: a full-history diagnosis on turn one, latch only at two.
 _DENIED_VERDICT_ERRORS: tuple[type[BaseException], ...] = (
     TokenLimitExceeded,
     ModelUnavailableError,
+    WorkspaceReadOnlyError,
 )
 
 # Verdict-call outcomes that count toward the latch: a provider that rejects
@@ -2077,6 +2081,10 @@ class ChatSessionConfig:
     # unclear. Untrusted like `surface`: an unsupported value is dropped with a
     # warning, and None leaves the prompt exactly as it was.
     ui_locale: str | None = None
+    # The hosts a web artifact may load from, which the host owns
+    # (`anton.core.artifacts.preview_policy`). None, or anything that is not a
+    # PreviewPolicy, keeps the built-in default.
+    preview_policy: PreviewPolicy | None = None
     # The organization's brand (ENG-5738), the shape `artifacts.styles.brand`
     # reads: colours, font, radius, logo as a `data:` URI, guidelines, house
     # style and allowed styles. Untrusted like `ui_locale`: a key of the wrong
@@ -2366,6 +2374,7 @@ class ChatSession:
         # the client themselves (cowork-server) pass their settings to the
         # session, and this is how the deadline setting reaches their client.
         self._llm.model_call_idle_timeout_s = s.model_call_idle_timeout_s
+        self._llm.model_response_headers_timeout_s = s.model_response_headers_timeout_s
         # The image role's model, by the same route (ENG-4024). The client's
         # own wins: `LLMClient.from_settings` already took it from settings.
         image_model = _named_model(getattr(s, "image_model", None))
@@ -2448,6 +2457,9 @@ class ChatSession:
         # how many leading history messages it folded) — lets a host map the
         # compaction back onto its own message list (see `last_compaction`).
         self._seed_len = len(self._history)
+        # Bumped whenever the history is swapped or rewritten: a page diff the
+        # browser tool sends is only readable against a page still in it.
+        self.history_generation = 0
         self._last_compaction: dict | None = None
         # Bookkeeping that keeps `covered_through` in the SEED's coordinates
         # while `_history` drifts away from them: each compaction replaces the
@@ -2489,6 +2501,9 @@ class ChatSession:
         self.live_tool_peek = config.live_tool_peek
         self.tool_messages = config.tool_messages
         self.inline_visuals = config.inline_visuals is True
+        self.preview_policy = (
+            config.preview_policy if isinstance(config.preview_policy, PreviewPolicy) else DEFAULT_PREVIEW_POLICY
+        )
         self._user_id = _validated_account_id(config.user_id)
         self._organization_id = _validated_account_id(config.organization_id)
         # Per-turn token cost books (ENG-1288). Created and armed at each
@@ -2611,6 +2626,7 @@ class ChatSession:
             scratchpad_web_search_enabled=self._scratchpad_web_search_enabled,
             image_model=_named_model(getattr(self._llm, "image_model", None)),
             artifact_staging_root=config.artifact_staging_root,
+            preview_policy=self.preview_policy,
         )
         # Sandboxed without live apps, nothing starts an app backend, so the
         # artifact tools and the prompt offer html-apps only.
@@ -2853,9 +2869,10 @@ class ChatSession:
 
     def _unverified_page_lines(self) -> list[str]:
         """The lines that end the turn's final message on a sandboxed
-        deployment: one per artifact with a page that did not pass its last
-        browser check this turn, then what the turn put back, broke, blanked
-        or removed against the pages as it found them
+        deployment: one per artifact with a page that failed its last browser
+        check this turn, or that no check verified where the deployment has
+        one, then what the turn put back, broke, blanked or removed against
+        the pages as it found them
         (`TurnPages.end_lines`). Written by anton, not the model, so the
         user hears it whatever the reply claims. Empty without a sandbox:
         there each cell's check (`tool_handlers._check_pages`) already tells
@@ -2865,11 +2882,12 @@ class ChatSession:
         # `_page_checks` (`record_page_checks(restored=)`), and still gets its line.
         if not self._page_checks and (turn_pages is None or not turn_pages.has_restored()):
             return []
-        if cell_sandbox_of(self._scratchpads) is None:
+        sandboxed = cell_sandbox_of(self._scratchpads) is not None
+        if not sandboxed:
             return []
         store = resolve_artifact_store(self)
         return [
-            *page_check_lines(store, checks=self._page_checks),
+            *page_check_lines(store, checks=self._page_checks, sandboxed=sandboxed),
             *(turn_pages.end_lines(store, checks=self._page_checks) if turn_pages is not None else []),
         ]
 
@@ -3283,6 +3301,7 @@ class ChatSession:
                 _TurnSegment(messages=messages, start=len(messages))
             )
         self._history = messages
+        self.history_generation += 1
 
     def _claim_merged_message(self, *, replaced: dict) -> None:
         """Move a merged message into the turn's current segment.
@@ -3625,6 +3644,7 @@ class ChatSession:
             ),
             deployment_identity=getattr(self, "_deployment_identity", None),
             fullstack_offered=getattr(self, "_fullstack_offered", True),
+            preview_policy=preview_policy_of(self),
             app_backends_reachable=getattr(self, "_app_backends_reachable", True),
             internet_research=getattr(self, "_internet_research_enabled", True),
             classify=getattr(self, "_classify_enabled", True),
@@ -4017,11 +4037,12 @@ class ChatSession:
 
             self.tool_registry.register_tool(build_browser_tool())
 
-        # The user's Mac, through the desktop app's bridge: only when the host gave one.
+        # The user's computer (a Mac or a Windows PC), through the desktop
+        # app's bridge: only when the host gave one.
         if self._computer_config is not None:
             from anton.core.computer.tool import build_computer_tool
 
-            self.tool_registry.register_tool(build_computer_tool())
+            self.tool_registry.register_tool(build_computer_tool(self._computer_config.platform))
 
     def _image_tool(self) -> ToolDef:
         """`generate_image`, advertising the pad's helper only where the pad
@@ -7018,14 +7039,19 @@ class ChatSession:
                         _replacement_pending = False
                         break
 
-                    # Token/billing limits, model-gate 403s, and endpoint/model
+                    # Token/billing limits, model-gate and view-only-workspace 403s, and endpoint/model
                     # 404s (ENG-1139) are deterministic — the auto-retry below
                     # would just re-send the same doomed request (and burn its
                     # budget) before failing anyway. Don't retry; let the chat
                     # loop / server map them to their cards.
                     if isinstance(
                         _agent_exc,
-                        (TokenLimitExceeded, ModelUnavailableError, EndpointConfigurationError),
+                        (
+                            TokenLimitExceeded,
+                            ModelUnavailableError,
+                            EndpointConfigurationError,
+                            WorkspaceReadOnlyError,
+                        ),
                     ):
                         raise
 

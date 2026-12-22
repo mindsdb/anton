@@ -39,7 +39,7 @@ from anton.core.browser.models import (
     TabsAnswer,
     WaitFor,
 )
-from anton.core.browser.page import PAGE_TEXT_HEADING, format_page, human_check
+from anton.core.browser.page import PAGE_TEXT_HEADING, STOPPED_LINE, format_page, human_check
 
 FIXTURES = Path(__file__).parent / "fixtures" / "browser_contract"
 ROUTER = "https://app.example.test/browser"
@@ -142,9 +142,42 @@ def test_the_page_fixture_reads_as_the_model_sees_it():
     assert '[3] textbox "Password" (password)' in text
     assert '[4] textbox "One-time code" (secret field)' in text
     assert '[2] textbox "Email" value="ada@example.test"' in text
+    assert '[11] slider "Maximum layover duration" value="23h 40m" (1420 of 0–1420)' in text
     assert PAGE_TEXT_HEADING in text
+    assert "Forgot password?" not in text
+    assert "1 more element not visible" in text
+    assert "At the top of the page (screen 1 of 3); scroll for more with" in text
     assert [el.id for el in signin.elements if el.secret] == [3, 4]
     assert "… more elements not shown" in format_page(cart)
+
+
+def test_the_page_fixture_draws_a_date_picker_month_as_a_grid():
+    month = Page.model_validate(_load("page").examples["a date picker month"].body)
+    text = format_page(month)
+    assert 'Grid "January 2027" of checkbox cells:' in text
+    assert "[14]4 [15]5 [16]6 [17]7" in text
+    assert "disabled: 1" in text
+
+
+def test_the_page_fixture_places_elements_in_sections_and_cards():
+    results = Page.model_validate(_load("page").examples["a results page with sections and cards"].body)
+    sections = {section.id: section.title for section in results.sections}
+    superb = next(el for el in results.elements if el.id == 7)
+    assert (superb.y, sections[superb.section]) == (2300, "Review score")
+    compare = [el for el in results.elements if el.name == "Compare"]
+    assert [(el.card.group, el.card.item) for el in compare] == [(1, 0), (1, 1)]
+    assert results.cards[0].titles == ["Hotel Sol", "Casa Luna", "Villa Mare"]
+    assert sections[results.cards[0].section] == "Search results"
+    # A page without them, from an older host, reads as before.
+    month = Page.model_validate(_load("page").examples["a date picker month"].body)
+    assert (month.sections, month.cards, month.elements[0].y) == ([], [], None)
+
+
+def test_the_page_fixture_says_when_the_browser_stopped_the_loading():
+    pages = _load("page").examples
+    stopped = Page.model_validate(pages["a page whose loading was stopped"].body)
+    assert STOPPED_LINE in format_page(stopped)
+    assert not Page.model_validate(pages["a page with no check"].body).stopped
 
 
 def test_the_control_fixture_tells_done_by_the_person_from_any_other_agent_record():

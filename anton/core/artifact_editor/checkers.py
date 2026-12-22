@@ -49,6 +49,7 @@ from typing import TYPE_CHECKING, Literal, Protocol
 
 from anton.core.artifact_editor.workspace import WorkspaceError
 from anton.core.artifacts.live_data_guidance import data_service_in_page
+from anton.core.artifacts.preview_policy import DEFAULT, PreviewPolicy, no_host_but
 
 if TYPE_CHECKING:
     from anton.core.artifact_editor.workspace import ArtifactWorkspace
@@ -200,7 +201,11 @@ class StaticChecker:
 
     channel = "static"
 
-    def __init__(self, *, node: str | None | Literal["auto"] = "auto", cell_sandbox=None, read_policy=None) -> None:
+    def __init__(
+        self, *, node: str | None | Literal["auto"] = "auto", cell_sandbox=None, read_policy=None,
+        preview_policy: PreviewPolicy = DEFAULT,
+    ) -> None:
+        self._connect_hosts = preview_policy.static.connect_hosts
         # Under a sandbox policy no process is started on the agent's files:
         # the JSON, Python and HTML checks still run in this process.
         if cell_sandbox is not None:
@@ -259,12 +264,12 @@ class StaticChecker:
             ))
         # A page never calls a data service from the browser (ENG-5126): the
         # preview and a published page block it, and the page shows nothing.
-        service = data_service_in_page(text)
+        service = data_service_in_page(text, allowed_hosts=self._connect_hosts)
         if service:
             findings.append(Finding(
                 "data_service",
                 f"{path} calls a data service from the browser ({service[:80]}): the preview and a "
-                "published page reach no host but jsDelivr. Show the data the page already has, "
+                f"published page reach {no_host_but(self._connect_hosts)}. Show the data the page already has, "
                 "labelled with its time and source; only a fullstack app's own backend can fetch it live.",
                 source=path,
             ))
@@ -572,9 +577,13 @@ class ElectronChecker:
 
     channel = "electron"
 
-    def __init__(self, *, read_policy: ReadPolicy | None, url: Callable[[], Awaitable[str | None]] | None = None) -> None:
+    def __init__(
+        self, *, read_policy: ReadPolicy | None, url: Callable[[], Awaitable[str | None]] | None = None,
+        hosts: tuple[str, ...] = DEFAULT.static.hosts,
+    ) -> None:
         self.read_policy = read_policy
         self.url = url
+        self.hosts = hosts
 
     async def check(self, ws: "ArtifactWorkspace", changed: list[str]) -> CheckResult:
         from anton.core.artifacts import html_lint
@@ -591,7 +600,9 @@ class ElectronChecker:
             page = _entry_page(ws, changed)
             if page is None:
                 return CheckResult("unverified", self.channel, note="the artifact has no page to load")
-            found = await asyncio.to_thread(html_lint.lint_html, Path(ws.folder) / page, cell_sandbox=self.read_policy)
+            found = await asyncio.to_thread(
+                html_lint.lint_html, Path(ws.folder) / page, cell_sandbox=self.read_policy, hosts=self.hosts,
+            )
         if found is None:
             return CheckResult("unverified", self.channel, note="the local browser check gave no answer",
                                ms=_ms(started))
@@ -720,6 +731,7 @@ def select_checker(
     live_app_address: Callable[[], Awaitable[str | None]] | None = None,
     preview_staged: bool = False,
     backend: "AppBackend | None" = None,
+    preview_policy: PreviewPolicy = DEFAULT,
 ) -> ChainChecker:
     """The checks this environment can run for an artifact of ``kind``.
 
@@ -738,7 +750,7 @@ def select_checker(
     """
     from anton.core.artifacts import html_lint, render_check
 
-    chain: list[Checker] = [PackageChecker(), StaticChecker(cell_sandbox=cell_sandbox, read_policy=read_policy)]
+    chain: list[Checker] = [PackageChecker(), StaticChecker(cell_sandbox=cell_sandbox, read_policy=read_policy, preview_policy=preview_policy)]
     if backend is not None:
         chain.append(BackendChecker(backend))
     service = render_check.configured_url() is not None
@@ -752,7 +764,7 @@ def select_checker(
             chain.append(RenderCheckChecker(previous_html=previous_html, screenshot=screenshot,
                                             cell_sandbox=read_policy if read_policy is not None else cell_sandbox))
         elif cell_sandbox is None and html_lint.discover_browser() is not None:
-            chain.append(ElectronChecker(read_policy=read_policy))
+            chain.append(ElectronChecker(read_policy=read_policy, hosts=preview_policy.static.hosts))
     if preview_checker is not None and slug:
         chain.append(PreviewChecker(preview_checker, slug=slug, staged=preview_staged))
     return ChainChecker(chain)
