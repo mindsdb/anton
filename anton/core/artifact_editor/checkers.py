@@ -49,7 +49,7 @@ from typing import TYPE_CHECKING, Literal, Protocol
 
 from anton.core.artifact_editor.workspace import WorkspaceError
 from anton.core.artifacts.live_data_guidance import data_service_in_page
-from anton.core.artifacts.preview_policy import DEFAULT, PreviewPolicy, no_host_but
+from anton.core.artifacts.preview_policy import DEFAULT, PagePolicy, PreviewPolicy, no_host_but
 
 if TYPE_CHECKING:
     from anton.core.artifact_editor.workspace import ArtifactWorkspace
@@ -79,6 +79,13 @@ CheckStatus = Literal["passed", "failed", "unverified"]
 MAX_FINDINGS_SHOWN = 12
 NODE_TIMEOUT_S = 10.0
 FULLSTACK_KINDS = frozenset({"fullstack-stateless-app", "fullstack-stateful-app"})
+
+
+def edited_page_policy(policy: PreviewPolicy, kind: str) -> PagePolicy:
+    """What the page of an edited artifact may load: a fullstack app's own list where apps run live."""
+    from anton.core.artifacts.live_app_slots import live_apps_enabled
+
+    return policy.page(live_app=kind in FULLSTACK_KINDS and live_apps_enabled())
 
 
 @dataclass
@@ -205,7 +212,7 @@ class StaticChecker:
         self, *, node: str | None | Literal["auto"] = "auto", cell_sandbox=None, read_policy=None,
         preview_policy: PreviewPolicy = DEFAULT,
     ) -> None:
-        self._connect_hosts = preview_policy.static.connect_hosts
+        self._preview_policy = preview_policy
         # Under a sandbox policy no process is started on the agent's files:
         # the JSON, Python and HTML checks still run in this process.
         if cell_sandbox is not None:
@@ -241,7 +248,7 @@ class StaticChecker:
                         source=path,
                     ))
             elif lower.endswith((".html", ".htm")):
-                findings += await self._html(path, text)
+                findings += await self._html(path, text, edited_page_policy(self._preview_policy, ws.kind).connect_hosts)
             elif lower.endswith((".js", ".mjs")) and self._node:
                 error = await _node_check(text, module=lower.endswith(".mjs"), node=self._node)
                 if error:
@@ -249,7 +256,7 @@ class StaticChecker:
         status: CheckStatus = "failed" if findings else "passed"
         return CheckResult(status=status, channel=self.channel, findings=findings, ms=_ms(started))
 
-    async def _html(self, path: str, text: str) -> list[Finding]:
+    async def _html(self, path: str, text: str, connect_hosts: tuple[str, ...]) -> list[Finding]:
         findings: list[Finding] = []
         low = text.lower()
         if "<html" not in low and "<body" not in low:
@@ -264,12 +271,12 @@ class StaticChecker:
             ))
         # A page never calls a data service from the browser (ENG-5126): the
         # preview and a published page block it, and the page shows nothing.
-        service = data_service_in_page(text, allowed_hosts=self._connect_hosts)
+        service = data_service_in_page(text, allowed_hosts=connect_hosts)
         if service:
             findings.append(Finding(
                 "data_service",
                 f"{path} calls a data service from the browser ({service[:80]}): the preview and a "
-                f"published page reach {no_host_but(self._connect_hosts)}. Show the data the page already has, "
+                f"published page reach {no_host_but(connect_hosts)}. Show the data the page already has, "
                 "labelled with its time and source; only a fullstack app's own backend can fetch it live.",
                 source=path,
             ))
