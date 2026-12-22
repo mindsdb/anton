@@ -15,9 +15,12 @@ from anton.core.artifacts.preview_policy import (
     PreviewPolicy,
     host_names,
     no_host_but,
+    pad_preview_policy,
     parse_preview_policy,
+    preview_policy_json,
     preview_policy_of,
 )
+from anton.core.backends.wire import PREVIEW_POLICY_ENV
 from anton.core.tools.generate_artifact.verifiers import verify_frontend
 
 FONTS = "fonts.googleapis.com"
@@ -140,6 +143,30 @@ def test_the_report_check_allows_an_image_host_the_policy_allows(tmp_path):
     with pytest.raises(ValueError, match="external resources"):
         report_tools.check(page)
     report_tools.check(page, policy=_with_static(img_hosts=(IMAGES,)))
+
+
+def test_the_report_check_reads_the_policy_its_runtime_passed(tmp_path, monkeypatch):
+    from anton.core.artifacts import report_tools
+
+    page = tmp_path / "report.html"
+    page.write_text(
+        '<!doctype html><html lang="en"><head><meta name="viewport" content="width=device-width"></head>'
+        '<body><img src="https://images.example.test/logo.png"></body></html>'
+    )
+    monkeypatch.setenv(PREVIEW_POLICY_ENV, preview_policy_json(_with_static(img_hosts=(IMAGES,))))
+    report_tools.check(page)
+    with pytest.raises(ValueError, match="external resources"):
+        report_tools.check(page, policy=DEFAULT)
+
+
+def test_a_policy_passed_to_a_pad_reads_back_as_it_was():
+    policy = replace(_with_static(img_hosts=(IMAGES,)), live_app=replace(DEFAULT.live_app, style_hosts=(FONTS,)))
+    assert pad_preview_policy({PREVIEW_POLICY_ENV: preview_policy_json(policy)}) == policy
+
+
+@pytest.mark.parametrize("raw", [None, "", "not json", "[]", '{"version": 2}', '{"version": 1, "static": {}}'])
+def test_a_pad_with_no_usable_policy_has_the_default(raw):
+    assert pad_preview_policy({} if raw is None else {PREVIEW_POLICY_ENV: raw}) is DEFAULT
 
 
 def test_a_data_host_that_extends_another_is_not_taken_for_it():

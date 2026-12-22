@@ -30,7 +30,7 @@ import re
 from html.parser import HTMLParser
 from pathlib import Path
 
-from anton.core.artifacts.preview_policy import DEFAULT, PagePolicy, PreviewPolicy
+from anton.core.artifacts.preview_policy import PagePolicy, PreviewPolicy, pad_preview_policy
 from anton.core.artifacts.web_fonts import is_web_font_stylesheet
 
 __all__ = [
@@ -417,7 +417,7 @@ def shown_markup(html: str) -> list[str]:
     return reader.shown_tags[:3]
 
 
-def check(path, *, policy: PreviewPolicy = DEFAULT) -> dict:
+def check(path, *, policy: PreviewPolicy | None = None) -> dict:
     """Read a saved page back. Raises ValueError on structural problems.
 
     Checks: lang and viewport present, no external script, stylesheet (but a
@@ -429,7 +429,9 @@ def check(path, *, policy: PreviewPolicy = DEFAULT) -> dict:
     Returns the title, the visible text and each table's columns and rows (as
     shown text), for comparing with the values the page was built from. This
     is not a browser check and says nothing about business correctness.
+    ``policy`` defaults to the session's own.
     """
+    policy = policy or pad_preview_policy(os.environ)
     path = Path(path)
     reader = _Reader()
     reader.feed(_read(path))

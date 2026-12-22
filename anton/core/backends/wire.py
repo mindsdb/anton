@@ -67,6 +67,9 @@ OUTPUT_DIR_ENV = "ANTON_SCRATCHPAD_OUTPUT_DIR"
 # The conversation's staging folder when a cloud turn creates new artifacts
 # there: `.anton/artifacts/<slug>` of a slug staged there maps into it.
 ARTIFACTS_STAGING_ENV = "ANTON_SCRATCHPAD_ARTIFACTS_STAGING"
+# The session's preview policy as JSON, for the pad's report_tools.check().
+# Unset: the session has the default policy.
+PREVIEW_POLICY_ENV = "ANTON_SCRATCHPAD_PREVIEW_POLICY"
 # Cell stdout up to this length is shown whole. It is above `MAX_OUTPUT` so that
 # output barely over the limit is not cut, and so that a printed slice of
 # `MAX_OUTPUT` characters and its line break never is.

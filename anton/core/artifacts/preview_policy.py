@@ -8,9 +8,11 @@ file, the Tailwind v4 rule) stay with the checks and take their host from here.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass
 
 _log = logging.getLogger(__name__)
 
@@ -117,6 +119,25 @@ def parse_preview_policy(value: object) -> PreviewPolicy:
         _log.warning("preview policy ignored, using the default: %s", error)
         return DEFAULT
     return policy
+
+
+def preview_policy_json(policy: PreviewPolicy) -> str:
+    """The policy in the wire shape `parse_preview_policy` reads."""
+    return json.dumps({"version": VERSION, **asdict(policy)})
+
+
+def pad_preview_policy(environ: Mapping[str, str]) -> PreviewPolicy:
+    """The session's policy as its scratchpad runtime passed it, or DEFAULT."""
+    from anton.core.backends.wire import PREVIEW_POLICY_ENV
+
+    raw = environ.get(PREVIEW_POLICY_ENV)
+    if not raw:
+        return DEFAULT
+    try:
+        return parse_preview_policy(json.loads(raw))
+    except ValueError:
+        _log.warning("preview policy ignored, using the default: not JSON")
+        return DEFAULT
 
 
 def _parse_page(value: object) -> PagePolicy:

@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Protocol
 from anton.utils.datasources import scrub_output
 
 if TYPE_CHECKING:
+    from anton.core.artifacts.preview_policy import PreviewPolicy
     from anton.core.backends.sandbox import CellSandbox
 
 # Returns the host's current coding API key, or None when it has none.
@@ -449,4 +450,7 @@ class ScratchpadRuntimeFactory(Protocol):
         # The session's staging folder for new artifacts. The manager passes
         # it only when there is one; without it the pad reads the environment.
         artifact_staging_root: Path | None = None,
+        # The hosts a page may load from, for the pad's report_tools.check().
+        # The manager passes it only when it is not the default.
+        preview_policy: PreviewPolicy | None = None,
     ) -> ScratchpadRuntime: ...

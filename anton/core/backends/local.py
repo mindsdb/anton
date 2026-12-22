@@ -20,6 +20,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TextIO, TypeVar
 
+from anton.core.artifacts.preview_policy import PreviewPolicy, preview_policy_json
 from anton.core.artifacts.staging import cloud_staging_root
 from anton.core.backends.base import ApiKeySupplier, Cell, ScratchpadRuntime, scrub_cell, stopped_line
 from anton.core.backends.index_proxy import IndexProxy, Transport
@@ -59,6 +60,7 @@ from anton.core.backends.wire import (
     INSTALL_START_MARKER,
     CLASSIFY_ENV,
     INTERNET_RESEARCH_ENV,
+    PREVIEW_POLICY_ENV,
     WEB_SEARCH_ENV,
     LAST_OUTPUT_NAME,
     MAX_OUTPUT,
@@ -645,6 +647,7 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         inherit_server_env: bool = False,
         seatbelt_sandbox: SeatbeltSandbox | None = None,
         artifact_staging_root: Path | None = None,
+        preview_policy: PreviewPolicy | None = None,
         _venvs_base: Path | None = None,
         cell_working_directory: Path | None = None,
         artifacts_dir: Path | None = None,
@@ -704,6 +707,8 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
         self._image_model: str | None = image_model
         # The session's staging folder; None reads it from this process's environment.
         self._artifact_staging_root: Path | None = artifact_staging_root
+        # The hosts the pad's report_tools.check() allows; None is the default policy.
+        self._preview_policy: PreviewPolicy | None = preview_policy
         self._credential_path: Path | None = None
         self._credential_written: str | None = None
         # The Landlock policy every spawn of agent code runs under; None runs
@@ -1545,6 +1550,10 @@ class LocalScratchpadRuntime(ScratchpadRuntime):
             env[ARTIFACTS_STAGING_ENV] = str(staging_root)
         else:
             env.pop(ARTIFACTS_STAGING_ENV, None)
+        if self._preview_policy is not None:
+            env[PREVIEW_POLICY_ENV] = preview_policy_json(self._preview_policy)
+        else:
+            env.pop(PREVIEW_POLICY_ENV, None)
         # Set or cleared here, after the workspace overlay, so neither an
         # inherited value nor a project .env decides it.
         if self._internet_research_enabled:
@@ -2843,6 +2852,7 @@ def local_scratchpad_runtime_factory(
     artifacts_dir: Path | None = None,
     output_dir: Path | None = None,
     artifact_staging_root: Path | None = None,
+    preview_policy: PreviewPolicy | None = None,
 ) -> ScratchpadRuntime:
     """Build a local pad; every keyword is ``LocalScratchpadRuntime``'s own."""
     return LocalScratchpadRuntime(
@@ -2870,4 +2880,5 @@ def local_scratchpad_runtime_factory(
         inherit_server_env=inherit_server_env,
         seatbelt_sandbox=seatbelt_sandbox,
         artifact_staging_root=artifact_staging_root,
+        preview_policy=preview_policy,
     )
