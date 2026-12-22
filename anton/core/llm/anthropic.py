@@ -8,6 +8,7 @@ import anthropic
 
 from .call_usage import CallStart, valid_count
 from .effort import LONGEST_SILENCE_S
+from .transport import model_http_client
 from .prompt_builder import SESSION_CONTEXT_MARKER, VOLATILE_CONTEXT_MARKER
 from .provider import register_provider, safe_parse_tool_input, unregister_provider
 from .provider import (
@@ -348,7 +349,11 @@ class AnthropicProvider(LLMProvider):
         kwargs = {}
         if api_key:
             kwargs["api_key"] = api_key
-        self._client = anthropic.AsyncAnthropic(**kwargs, timeout=_SDK_TIMEOUT)
+        self._client = anthropic.AsyncAnthropic(
+            **kwargs,
+            timeout=_SDK_TIMEOUT,
+            http_client=model_http_client(anthropic.DefaultAsyncHttpxClient),
+        )
         register_provider(self)
 
     def export_connection_info(self) -> ProviderConnectionInfo:

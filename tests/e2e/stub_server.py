@@ -23,6 +23,10 @@ streamed steps are used in order and the last one repeats:
     text:<s>                           answer <s> at once
     hold:<secs>[:<s>]                  role chunk, keepalives for <secs>, then <s>
                                        (default "done")
+    stall:<secs>[:<s>]                 nothing at all, not even the response
+                                       headers, for <secs>, then <s> (default
+                                       "done"): a request sent into a dead
+                                       connection
     slow_args:<secs>[:<tool>[:<json>]] a tool call whose argument JSON trickles
                                        out over <secs>
     silent_args:<secs>[:<tool>[:<json>]]
@@ -578,10 +582,10 @@ def _parse_streamed_step(*, step: str) -> _StreamedStep:
     if kind == "text":
         _, text = (step.split(":", 1) + [""])[:2]
         return _StreamedStep(kind=kind, text=text)
-    if kind == "hold":
+    if kind in ("hold", "stall"):
         parts = step.split(":", 2)
         if len(parts) < 2:
-            raise ValueError(f"hold needs seconds: {step!r}")
+            raise ValueError(f"{kind} needs seconds: {step!r}")
         return _StreamedStep(
             kind=kind, secs=float(parts[1]), text=parts[2] if len(parts) > 2 else "done"
         )
@@ -779,10 +783,12 @@ def _send_scripted_stream(
     handler: BaseHTTPRequestHandler, *, step: str, body: dict, keepalive_s: float
 ) -> None:
     parsed = _parse_streamed_step(step=step)
+    if parsed.kind == "stall":
+        time.sleep(parsed.secs)
     out = _ChunkedStream(handler, model=STUB_MODEL_ID)
     budget = _budget(body=body) or 0
 
-    if parsed.kind in ("text", "hold"):
+    if parsed.kind in ("text", "hold", "stall"):
         out.delta({"role": "assistant", "content": ""})
         if parsed.kind == "hold":
             out.hold(secs=parsed.secs, keepalive_s=keepalive_s)
