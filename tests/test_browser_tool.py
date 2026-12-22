@@ -641,6 +641,18 @@ def test_format_page_gives_the_summary_budget_to_filter_groups_first_and_cuts_th
     assert sum(len(line.encode()) + 1 for line in below.split("\n")[1:]) <= 1040
 
 
+def test_format_page_counts_the_summary_budget_in_bytes_for_names_in_another_script(monkeypatch):
+    monkeypatch.setattr(page_module, "PERIPHERY_BYTES", 1040)
+    page = results_page()
+    page["cards"][0]["titles"] = [f"Апартаменты у моря и парка, рядом со старым городом, номер {n + 1}" for n in range(20)]
+    below = _block(format_page(model(page)), "Below (")
+    card_lines = [line for line in below.split("\n") if line.startswith('  "Search results":')]
+    assert len(card_lines) == 1
+    assert card_lines[0].startswith('  "Search results": 20 cards ("Апартаменты у моря и парка, рядом со старым городом, номер 1", ')
+    assert "номер 3" not in card_lines[0]
+    assert sum(len(line.encode()) + 1 for line in below.split("\n")[1:]) <= 1040
+
+
 def test_format_page_keeps_the_count_of_the_cards_below_when_filter_groups_fill_the_summary_budget(monkeypatch):
     monkeypatch.setattr(page_module, "PERIPHERY_BYTES", 660)
     below = _block(format_page(model(results_page())), "Below (")
