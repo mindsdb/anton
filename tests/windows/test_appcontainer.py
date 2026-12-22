@@ -261,6 +261,25 @@ def test_an_adopted_project_offers_the_move_never_attaching_and_no_working_folde
         assert "attach" not in note.replace("don't ask the person to attach it", "")
 
 
+@pytest.mark.parametrize("name", [".anton", ".ANTON"])
+def test_another_adopted_project_s_memory_is_private_never_offered_for_attaching(tmp_path, name):
+    """A folder the container can't read is ungranted, unless it holds a project's ``.anton``, its keys included."""
+    project, other, home = tmp_path / "Work" / "p", tmp_path / "Work" / "q", tmp_path / "home"
+    for folder in (project, other / name, home):
+        folder.mkdir(parents=True)
+    sandbox = AppContainerSandbox(project_dir=project, private_dir=home / "desktop-sandbox", denied_roots=(home,))
+    for target in (other / name / ".env", other / name / "memory" / "notes.md"):
+        note = sandbox.refusal_note(_errno13(target))
+        assert note == PRIVATE_NOTE.format(path=_shown(str(target)))
+        assert "attach the file" not in note and "to this chat" not in note
+
+
+def test_a_skills_folder_outside_the_grants_is_still_offered_for_attaching(desktop_layout):
+    sandbox, project, _, documents = desktop_layout
+    target = documents / "skills" / "report.md"
+    assert sandbox.refusal_note(_errno13(target)) == UNGRANTED_NOTE.format(path=_shown(str(target)), project=_shown(project))
+
+
 def test_a_file_in_the_project_or_its_private_folder_gets_no_note(desktop_layout):
     sandbox, project, _, _ = desktop_layout
     assert sandbox.refusal_note(_refused(project / "data.csv")) is None

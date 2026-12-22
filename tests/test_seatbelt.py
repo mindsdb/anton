@@ -261,6 +261,18 @@ def _adopted(tmp_path):
     return project, home
 
 
+def test_a_mac_keeps_its_notes_for_another_project_s_memory(tmp_path, layout):
+    """A Mac never reaches the ungranted note, so a ``.anton`` path keeps the note it had."""
+    project, _ = _adopted(tmp_path)
+    adopted = SeatbeltSandbox(project_dir=project, private_dir=tmp_path / "private", denied_roots=(tmp_path / "home",))
+    readable = tmp_path / "Work" / "q" / ".anton" / ".env"
+    assert adopted.refusal_note(_errno1(readable)) == WRITE_REFUSED_NOTE.format(
+        path=_shown(str(readable)), project=_shown(adopted.project_dir)
+    )
+    sibling = layout.home / "projects" / "q" / ".anton" / ".env"
+    assert layout.sandbox.refusal_note(_errno1(sibling)) == OTHER_PROJECT_NOTE.format(path=_shown(str(sibling)))
+
+
 def test_a_sandbox_with_its_project_outside_every_denied_root_offers_the_move_and_never_attaching(tmp_path):
     """Other projects can't be placed from an adopted project, so one note covers both cases."""
     project, home = _adopted(tmp_path)

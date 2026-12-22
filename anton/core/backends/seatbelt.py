@@ -299,8 +299,9 @@ class SeatbeltSandbox:
         project lies outside Cowork's data, the two can't be told apart, so
         both get ``PROJECT_OR_PRIVATE_NOTE``. A file the policy
         grants nowhere, on a platform that lists its grants, gets
-        ``UNGRANTED_NOTE``. A file code may read but not write gets
-        ``WRITE_REFUSED_NOTE``. A path inside the writable folders is skipped:
+        ``UNGRANTED_NOTE``, unless it lies in a folder named ``.anton`` in any
+        letter case (another project's memory and keys), which is private. A
+        file code may read but not write gets ``WRITE_REFUSED_NOTE``. A path inside the writable folders is skipped:
         whatever refused it, it wasn't this sandbox. A relative path is
         skipped too, because the cell may have changed folders, and so is one
         the system can't look up (a NUL in printed text): this only explains
@@ -324,6 +325,8 @@ class SeatbeltSandbox:
                     return PRIVATE_NOTE.format(path=_quoted(written))
             except (OSError, ValueError):
                 continue
+            if any(part.casefold() == ".anton" for part in real.parts):
+                return PRIVATE_NOTE.format(path=_quoted(written))
             return UNGRANTED_NOTE.format(path=_quoted(written), project=_quoted(self.project_dir))
         return None
 
